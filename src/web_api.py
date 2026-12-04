@@ -230,6 +230,12 @@ from src.data.transcript_artifact_store import (
 from src.desktop_notification import request_post_processing_fallback_notification
 from src.device_monitor import DeviceMonitor, devices_contain_name, get_device_guard_lock
 from src.local_polishing import LocalPolishing, LocalPolishingError
+from src.meeting_audio_retention import (
+    compact_ready_meeting_audio,
+    mix_covers_sources,
+    retained_mix_path,
+    retained_mix_source,
+)
 from src.meeting_capture import MeetingAudioRecorder, MeetingDeviceLevelProbe
 from src.meeting_finalizer import MeetingFinalizer
 from src.meeting_live_stt import (
@@ -2805,13 +2811,18 @@ def _meeting_audio_asset_is_present(
         return False
     meeting_id = str(detail.get("id") or "").strip()
     relative_path = str(asset.get("relativePath") or "").strip()
-    if not meeting_id or not relative_path:
+    filename = {
+        "multitrack_flac": "meeting-tracks.mka",
+        "playback_microphone": "microphone.opus",
+        "playback_system": "system.opus",
+    }.get(str(asset.get("kind") or ""))
+    if not re.fullmatch(r"[0-9a-f]{32}", meeting_id) or not filename or not relative_path:
         return False
     try:
         meetings_root = (data_dir() / "meetings").resolve()
-        meeting_root = (meetings_root / meeting_id).resolve()
         candidate = (meetings_root / Path(relative_path)).resolve()
-        candidate.relative_to(meeting_root)
+        if candidate != meetings_root / meeting_id / "final" / filename:
+            return False
         stat = candidate.stat()
         expected_bytes = int(asset.get("byteSize") or 0)
         return candidate.is_file() and stat.st_size > 0 and (expected_bytes <= 0 or stat.st_size == expected_bytes)
@@ -2843,24 +2854,27 @@ def _meeting_playback_asset_is_present(
     )
 
 
-def _lossless_meeting_manifest_durations(
+def _lossless_meeting_track_ends(
     archive: Mapping[str, Any] | None,
+    required_microphone_sources: frozenset[str],
 ) -> list[int]:
-    """Validate the minimum immutable FLAC stream evidence needed to reopen it."""
+    """Return each verified FLAC stream's end on the Meeting clock."""
 
     if not isinstance(archive, Mapping):
         return []
     manifest = archive.get("trackManifest")
-    if not isinstance(manifest, list) or not manifest:
+    if not isinstance(manifest, list) or not manifest or len(required_microphone_sources) > 1:
         return []
-    durations: list[int] = []
+    track_ends: list[int] = []
     stream_indexes: set[int] = set()
+    sources: set[str] = set()
     supported_sources = {"microphone", "mic_clean", "system"}
     for item in manifest:
         if not isinstance(item, dict):
             return []
         try:
             stream_index = int(item.get("streamIndex"))
+            origin_ms = int(item.get("timelineOriginMs", 0))
             duration_ms = int(item.get("durationMs"))
             sample_count = int(item.get("sampleCount"))
         except TypeError, ValueError:
@@ -2868,6 +2882,7 @@ def _lossless_meeting_manifest_durations(
         if (
             stream_index < 0
             or stream_index in stream_indexes
+            or origin_ms < 0
             or duration_ms <= 0
             or sample_count <= 0
             or str(item.get("source") or "") not in supported_sources
@@ -2877,8 +2892,33 @@ def _lossless_meeting_manifest_durations(
         ):
             return []
         stream_indexes.add(stream_index)
-        durations.append(duration_ms)
-    return durations
+        sources.add(item["source"])
+        track_ends.append(origin_ms + duration_ms)
+    return track_ends if required_microphone_sources.issubset(sources) else []
+
+
+def _meeting_retranscription_audio(
+    store: MeetingStore, meeting_id: str, assets: Mapping[str, dict[str, Any]]
+) -> tuple[str | None, int]:
+    """Return the retained mix source and the longest selected provider input."""
+    mix = assets.get("playback_mix")
+    archive = assets.get("multitrack_flac")
+    if mix is None and archive is None:
+        return None, 0
+    try:
+        required_mics = store.required_microphone_sources(meeting_id)
+    except OSError, sqlite3.Error:
+        return None, 0
+    if mix is not None and mix_covers_sources(mix, assets.values(), required_microphone_sources=required_mics):
+        try:
+            retained_mix_path(data_dir() / "meetings", meeting_id, mix, verify_hash=False)
+        except OSError, ValueError:
+            pass
+        else:
+            return retained_mix_source(mix), int(mix["durationMs"])
+    if archive and archive.get("equalityVerified") and _meeting_playback_asset_is_present({"id": meeting_id}, archive):
+        return None, max(_lossless_meeting_track_ends(archive, required_mics), default=0)
+    return None, 0
 
 
 async def _meeting_reprocessing_capabilities(
@@ -2919,24 +2959,17 @@ async def _meeting_reprocessing_capabilities(
     )
     assets = {str(item.get("kind") or ""): item for item in detail.get("audioAssets", []) if isinstance(item, dict)}
 
-    archive = assets.get("multitrack_flac")
-    archive_track_durations = _lossless_meeting_manifest_durations(archive)
-    archive_present = bool(
-        archive
-        and bool(archive.get("equalityVerified"))
-        and re.fullmatch(r"[0-9a-f]{64}", str(archive.get("sha256") or ""))
-        and archive_track_durations
-        and _meeting_audio_asset_is_present(detail, archive)
+    mix_source, longest_track_ms = await asyncio.to_thread(
+        _meeting_retranscription_audio, controller._meeting_store, meeting_id, assets
     )
     full_reason = state_reason
-    if not full_reason and not archive_present:
-        full_reason = "The original lossless recording is no longer retained."
+    if not full_reason and not longest_track_ms:
+        full_reason = "No verified recording is available for retranscription."
     if not full_reason and selected_provider not in _MEETING_FINAL_STT_PROVIDERS:
         full_reason = "Choose a supported final transcription provider in Settings."
     if not full_reason:
         full_reason = _provider_readiness_error(selected_provider) or ""
-    if not full_reason and isinstance(archive, dict):
-        longest_track_ms = max(archive_track_durations)
+    if not full_reason:
         duration_limit = meeting_max_duration_seconds(
             selected_provider,
             selected_model,
@@ -2956,6 +2989,8 @@ async def _meeting_reprocessing_capabilities(
         )
         if _meeting_playback_asset_is_present(detail, assets.get(kind))
     }
+    if mix_source is not None and mix_source != "mixed":
+        available_sources.add(mix_source)
     has_eligible_speaker_audio = any(
         str(segment.get("revision") or "canonical") == "canonical"
         and str(segment.get("source") or "") in available_sources
@@ -2964,9 +2999,15 @@ async def _meeting_reprocessing_capabilities(
         for segment in detail.get("segments", [])
         if isinstance(segment, dict)
     )
-    speaker_reason = state_reason or voice_reason
+    speaker_reason = state_reason
     if not speaker_reason and not available_sources:
-        speaker_reason = "Retained speaker playback audio is unavailable."
+        speaker_reason = (
+            "Speaker matching needs a separate microphone or system recording. This meeting has a combined recording."
+            if mix_source == "mixed"
+            else "Retained speaker playback audio is unavailable."
+        )
+    if not speaker_reason:
+        speaker_reason = voice_reason
     if not speaker_reason and not has_eligible_speaker_audio:
         speaker_reason = "No speech segment is long enough for local speaker matching."
 
@@ -3812,25 +3853,13 @@ class ScriberWebController:
 
     async def _resume_pending_meeting_pcm_purges(self) -> None:
         try:
-            meeting_ids = await to_thread_cancellation_barrier(
-                self._meeting_store.meetings_with_pending_audio_chunk_purges
-            )
-            if not meeting_ids:
-                return
-            from src.summarization import generate_text_with_model
-
-            finalizer = MeetingFinalizer(
-                self._meeting_store,
-                data_dir() / "meetings",
-                _create_scriber_pipeline,
-                generate_text_with_model,
-                self._speaker_model,
-                self._speaker_diarizer,
-                self._transcript_artifacts,
-                provider_http_transport=getattr(self, "_provider_http_transport", None),
-            )
+            meeting_ids = await to_thread_cancellation_barrier(self._meeting_store.ready_meetings_with_audio_mix)
             for meeting_id in meeting_ids:
-                await finalizer.resume_pending_pcm_purge(meeting_id)
+                task = self._meeting_tasks.get(meeting_id)
+                if task is None or task.done():
+                    await to_thread_cancellation_barrier(
+                        compact_ready_meeting_audio, self._meeting_store, data_dir() / "meetings", meeting_id
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -15718,23 +15747,33 @@ class ScriberWebController:
                     retry_final_model,
                 )
                 if provider_duration_limit is not None:
-                    durable_timeline_ms = max(
-                        await asyncio.to_thread(
-                            self._meeting_store.next_audio_offset_ms,
+                    durable_timeline_ms = 0
+                    if is_full_reprocess:
+                        retained_assets = await asyncio.to_thread(self._meeting_store.audio_assets, meeting_id)
+                        _, durable_timeline_ms = await asyncio.to_thread(
+                            _meeting_retranscription_audio,
+                            self._meeting_store,
                             meeting_id,
-                            "microphone",
-                        ),
-                        await asyncio.to_thread(
-                            self._meeting_store.next_audio_offset_ms,
-                            meeting_id,
-                            "mic_clean",
-                        ),
-                        await asyncio.to_thread(
-                            self._meeting_store.next_audio_offset_ms,
-                            meeting_id,
-                            "system",
-                        ),
-                    )
+                            {a["kind"]: a for a in retained_assets},
+                        )
+                    if not durable_timeline_ms:
+                        durable_timeline_ms = max(
+                            await asyncio.to_thread(
+                                self._meeting_store.next_audio_offset_ms,
+                                meeting_id,
+                                "microphone",
+                            ),
+                            await asyncio.to_thread(
+                                self._meeting_store.next_audio_offset_ms,
+                                meeting_id,
+                                "mic_clean",
+                            ),
+                            await asyncio.to_thread(
+                                self._meeting_store.next_audio_offset_ms,
+                                meeting_id,
+                                "system",
+                            ),
+                        )
                     if durable_timeline_ms > provider_duration_limit * 1_000:
                         return MeetingProcessingOutcome(
                             status=409,
@@ -16033,6 +16072,9 @@ class ScriberWebController:
 
             await asyncio.to_thread(MeetingFinalizer._publish_global_transcript, detail, refreshed_detail, payload)
             ready = await asyncio.to_thread(self._meeting_store.transition, meeting_id, "ready")
+            await to_thread_cancellation_barrier(
+                compact_ready_meeting_audio, self._meeting_store, data_dir() / "meetings", meeting_id
+            )
             await self.broadcast(meeting_state_event(ready))
             await self.broadcast(meeting_progress_event(meeting_id, "analysis", 1.0, "Meeting analysis ready"))
             import_job = await asyncio.to_thread(self._meeting_import_store.find_by_meeting_id, meeting_id)

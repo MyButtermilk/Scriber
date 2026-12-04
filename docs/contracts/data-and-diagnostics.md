@@ -101,23 +101,22 @@
   and `paused` become resumable `interrupted` capture. `stopping` and
   `finalizing` become `finalization_failed`, and `analyzing` becomes
   `analysis_failed`; never offer capture resume for a post-capture crash.
-- Keep audio format layers separate. LocalVQE v1.3, Silero, Smart Turn, live STT, and
-  checkpoint capture use PCM. The verified long-lived archive is lossless
-  Matroska/FLAC; timeline-aligned mix, clean-microphone, and system Opus files
-  are playback derivatives, not canonical inference input. Persist and validate
-  an explicit source-to-stream manifest for multistream Matroska; its streams
-  are separate mono tracks and must never be described as one 2/3-channel
-  stream. System-only Meeting imports and mic-only capture remain valid archive
-  cases. Purge redundant WAVs only after canonical commit plus archive and all
-  required playback-derivative verification, using durable asset states. Every
-  lossless track manifest includes sample count and canonical decoded-PCM hash;
-  decode the archive track and prove both equal before marking it purge-safe.
-  An archive file hash plus ffprobe metadata alone is insufficient. Bound
-  finalization peak disk use by releasing each temporary PCM track before the
-  next is materialized. Retry/local ONNX may decode a required archive track to
-  a job-scoped temporary WAV. Do not make direct chunked WebM/Opus the default
-  without pre-skip/end-trim timeline tests and multilingual STT/speaker quality
-  evidence.
+- LocalVQE v1.3, Silero, Smart Turn, live STT and checkpoint capture use PCM.
+  Finalize from the separate source tracks and preserve recovery audio through
+  failures. Once the canonical transcript and the `ready` state are durable,
+  retain one timeline-aligned mono Opus file, `final/playback.opus`. Before
+  retiring capture chunks, work files or legacy archives, validate the mix
+  manifest, source coverage, duration, file size and SHA-256. When the
+  echo-cancelled microphone has a gap, retain speech captured by the raw
+  microphone throughout that interval. Keep cleanup
+  retryable across interruptions and scoped to known Meeting-owned files.
+- Playback, audio export and full retranscription use the retained mix. The
+  mix duration includes initial timeline padding and determines provider
+  admission. For older recordings with only a verified Matroska/FLAC archive,
+  retranscription can reopen its individually verified streams. Mixed speech
+  retains `mixed` provenance. Local Voice Library matching and preview
+  backfill require audio attributable to the observed microphone or system
+  source. An explicitly single-source Opus mix can supply that audio.
 - Provider upload encoding is independent of archive encoding. Meeting, File,
   and YouTube must share the frozen route's transport preparation. Soniox async
   may use a task-scoped WebM/Opus derivative for efficient upload, but that file

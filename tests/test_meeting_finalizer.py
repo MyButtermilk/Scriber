@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import wave
+from array import array
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from src.core.provider_audio_formats import AudioInputFormat, AudioSelectionMode
 from src.data.meeting_store import MeetingCreate, MeetingStore
 from src.data.transcript_artifact_store import AttemptState
 from src.meeting_analysis import build_analysis_prompt, parse_and_validate_analysis
+from src.meeting_audio_retention import compact_ready_meeting_audio
 from src.meeting_finalizer import MeetingFinalizer, PreparedMeetingTrack
 from src.provider_transcript import has_speaker_evidence
 from src.runtime.media_tools import require_media_tool
@@ -248,6 +250,97 @@ def _write_meeting_wav(
         output.writeframes(int(sample_value).to_bytes(2, "little", signed=True) * frames)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_indices", "clean_indices", "with_system", "gap"),
+    [
+        ((0, 1, 2), (0, 2), False, False),
+        ((0, 1, 2), (0, 2), True, False),
+        ((0, 1), (1, 2), False, False),
+        ((0, 1, 2), (0, 1, 2), False, True),
+    ],
+)
+async def test_meeting_mix_and_first_transcription_preserve_real_microphone_intervals(
+    monkeypatch, tmp_path, raw_indices, clean_indices, with_system, gap
+):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "mic-intervals.db")
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    meeting = store.create(
+        MeetingCreate(title="Mic intervals", final_provider="onnx_local", auto_analyze=False, consent_confirmed=True)
+    )
+    meeting_id = meeting["id"]
+    store.transition(meeting_id, "finalizing")
+    audio_root = tmp_path / "audio"
+    sources = {"microphone": raw_indices, "mic_clean": clean_indices}
+    if with_system:
+        sources["system"] = (0, 1, 2)
+    for source, indices in sources.items():
+        for index in indices:
+            relative = f"{meeting_id}/audio/{source}-{index:06d}.wav"
+            path = audio_root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Raw is silent during clean-only contributions. A missing middle
+            # clean chunk must use the raw tone instead of padded silence.
+            audible = (source == "mic_clean" and not (gap and index == 1)) or (
+                source == "microphone" and (index not in clean_indices or (gap and index == 1))
+            )
+            pcm = (
+                array("h", (8_000 if i % 32 < 16 else -8_000 for i in range(1_600)))
+                if audible
+                else array("h", [0]) * 1600
+            )
+            with wave.open(str(path), "wb") as out:
+                out.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
+                out.writeframes(pcm.tobytes())
+            store.add_audio_chunk(
+                meeting_id,
+                source=source,
+                sequence=index,
+                relative_path=relative,
+                started_at_ms=index * 100,
+                ended_at_ms=(index + 1) * 100,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+    if gap:
+        store.add_audio_gap(
+            meeting_id, source="mic_clean", started_at_ms=100, ended_at_ms=200, reason="lost-clean-input"
+        )
+
+    async def verify_recording(path, work):
+        decoded = await finalizer._materialize_pcm_wav(path, tmp_path / work)
+        with wave.open(str(decoded), "rb") as wav:
+            for index in range(3):
+                wav.setpos(index * 1600 + 500)
+                signal = array("h", wav.readframes(500))
+                assert max(signal) > 2_000, (work, index)
+                assert min(signal) < -2_000, (work, index)
+
+    calls = []
+
+    def factory(*, on_transcription, **_kwargs):
+        async def transcribe(path):
+            calls.append(Path(path).name)
+            if Path(path).name.startswith("microphone"):
+                await verify_recording(Path(path), "first-stt.wav")
+                on_transcription("The microphone recording is complete.", True)
+
+        return SimpleNamespace(transcribe_file=transcribe)
+
+    finalizer = MeetingFinalizer(store, audio_root, factory, AsyncMock())
+    assert (await finalizer.run(meeting_id, AsyncMock()))["state"] == "ready"
+    assert "microphone.work.flac" in calls
+    (mix,) = store.audio_assets(meeting_id)
+    assert mix["trackManifest"][0]["inputSources"] == (
+        ["microphone", "mic_clean", "system"] if with_system else ["microphone", "mic_clean"]
+    )
+    await verify_recording(audio_root / mix["relativePath"], "saved-mix.wav")
+    assert not list((audio_root / meeting_id).rglob("*.work.flac"))
+    database._close_all_connections()
+
+
 def _stub_two_track_preparation(finalizer: MeetingFinalizer, tmp_path: Path) -> dict[str, PreparedMeetingTrack]:
     tracks = {
         "mic_clean": PreparedMeetingTrack(
@@ -301,7 +394,7 @@ async def test_finalizer_rejects_track_beyond_the_selected_provider_duration(mon
         raise AssertionError("provider must not be called beyond its duration limit")
 
     finalizer = MeetingFinalizer(store, tmp_path / "audio", pipeline_factory, lambda *_args, **_kwargs: None)
-    finalizer._validated_chunks = lambda *_args: [{"sequence": 0}]
+    finalizer._validated_chunks = lambda _meeting_id, source: [{"sequence": 0}] if source == "system" else []
 
     async def prepare(_meeting_id, _source, _chunks):
         return PreparedMeetingTrack(
@@ -834,9 +927,10 @@ async def test_finalizer_recovery_reuses_completed_track_without_second_provider
     assert chunk_states == {"purged"}
     assert not list((audio_root / meeting["id"]).rglob("*.wav"))
     assert not list((audio_root / meeting["id"]).rglob("*.work.flac"))
-    assert (audio_root / meeting["id"] / "final" / "meeting-tracks.mka").is_file()
-    assert (audio_root / meeting["id"] / "final" / "microphone.opus").is_file()
-    assert (audio_root / meeting["id"] / "final" / "system.opus").is_file()
+    final = audio_root / meeting["id"] / "final"
+    assert {path.name for path in final.iterdir()} == {"playback.opus"}
+    assert [asset["kind"] for asset in detail["audioAssets"]] == ["playback_mix"]
+    original_mix = (final / "playback.opus").read_bytes()
     # Startup maintenance can finish a crash stranded after purge_pending.
     with database._get_connection() as conn:
         conn.execute(
@@ -857,9 +951,23 @@ async def test_finalizer_recovery_reuses_completed_track_without_second_provider
     _write_meeting_wav(orphan_final)
     orphan_work = audio_root / meeting["id"] / "final" / "system.work.flac"
     orphan_work.write_bytes(b"stale-working-track")
-    assert await finalizer.resume_pending_pcm_purge(meeting["id"]) is True
-    assert all(not path.exists() for path in [*pending_paths, orphan_final, orphan_work])
+    assert compact_ready_meeting_audio(store, audio_root, meeting["id"]) is True
+    assert all(not path.exists() for path in [*pending_paths, orphan_work])
+    assert orphan_final.is_file()
     assert updates[-1] == ("Meeting ready", 1.0)
+
+    store.reserve_full_reprocess(
+        meeting["id"],
+        final_provider=meeting["finalProvider"],
+        analysis_model=meeting["analysisModel"],
+        voice_library_enabled=False,
+    )
+    assert (await finalizer.run(meeting["id"], progress))["state"] == "ready"
+    detail = store.detail(meeting["id"])
+    assert {segment["source"] for segment in detail["segments"]} == {"mixed"}
+    assert all(segment.get("speakerLabel") != "You" for segment in detail["segments"])
+    assert (final / "playback.opus").read_bytes() == original_mix
+    assert not list(final.glob("*.work.flac"))
     database._close_all_connections()
 
 
@@ -1490,12 +1598,15 @@ async def test_lossless_work_tracks_bound_full_pcm_to_one_source_and_preserve_ch
 
 
 @pytest.mark.asyncio
-async def test_speaker_identity_reprocess_extracts_every_window_before_atomic_store_swap(monkeypatch, tmp_path):
+@pytest.mark.parametrize("retained_source", ["legacy", "mic_clean", "mixed", "system"])
+async def test_speaker_identity_reprocess_extracts_only_verified_matching_source(
+    monkeypatch, tmp_path, retained_source
+):
     meeting_id = "meeting-voice-refresh"
     final_dir = tmp_path / meeting_id / "final"
     final_dir.mkdir(parents=True)
-    microphone_path = final_dir / "microphone.opus"
-    microphone_path.write_bytes(b"retained-opus")
+    microphone_path = final_dir / ("microphone.opus" if retained_source == "legacy" else "playback.opus")
+    microphone_path.write_bytes(b"OggS" + b"\0" * 24 + b"OpusHead")
     microphone_sha256 = hashlib.sha256(microphone_path.read_bytes()).hexdigest()
     committed = []
 
@@ -1511,10 +1622,28 @@ async def test_speaker_identity_reprocess_extracts_every_window_before_atomic_st
                 "state": "ready",
                 "audioAssets": [
                     {
-                        "kind": "playback_microphone",
-                        "relativePath": f"{meeting_id}/final/microphone.opus",
+                        "kind": "playback_microphone" if retained_source == "legacy" else "playback_mix",
+                        "relativePath": f"{meeting_id}/final/{microphone_path.name}",
                         "byteSize": microphone_path.stat().st_size,
                         "sha256": microphone_sha256,
+                        "codec": "opus",
+                        "channels": 1,
+                        "sampleRate": 48_000,
+                        "durationMs": 6_000,
+                        "trackManifestVersion": 2,
+                        "trackManifest": [
+                            {
+                                "source": retained_source,
+                                "codec": "opus",
+                                "channels": 1,
+                                "sampleRate": 48_000,
+                                "durationMs": 6_000,
+                                "sampleCount": 96_000,
+                                "pcmSha256": "f" * 64,
+                                "streamIndex": 0,
+                                "timelineOriginMs": 0,
+                            }
+                        ],
                     }
                 ],
                 "segments": [
@@ -1573,6 +1702,11 @@ async def test_speaker_identity_reprocess_extracts_every_window_before_atomic_st
         artifact_store=SimpleNamespace(),
     )
 
+    if retained_source in {"mixed", "system"}:
+        with pytest.raises(ValueError, match="No retained speaker audio"):
+            await finalizer.reprocess_speaker_identity(meeting_id)
+        assert not committed
+        return
     result = await finalizer.reprocess_speaker_identity(meeting_id)
 
     assert result["processedSegmentCount"] == 1
@@ -2007,7 +2141,7 @@ async def test_finalizer_offloads_chunk_validation_from_event_loop(monkeypatch, 
     async def progress(_status, _amount):
         return None
 
-    with pytest.raises(ValueError, match="lossless Meeting audio"):
+    with pytest.raises(ValueError, match="No durable Meeting audio"):
         await finalizer.run(meeting["id"], progress)
 
     assert observed_threads
@@ -2017,17 +2151,16 @@ async def test_finalizer_offloads_chunk_validation_from_event_loop(monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("track_names", "expected_archive_sources"),
+    "track_names",
     [
-        (("microphone", "mic_clean", "system"), ["microphone", "mic_clean", "system"]),
-        (("microphone", "system"), ["microphone", "system"]),
+        ("microphone", "mic_clean", "system"),
+        ("microphone", "system"),
     ],
 )
-async def test_audio_archive_manifest_matches_deterministic_map_order(
+async def test_mixed_playback_covers_both_sources_and_reopens_without_reencoding(
     monkeypatch,
     tmp_path,
     track_names,
-    expected_archive_sources,
 ):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "archive-map.db")
@@ -2040,8 +2173,6 @@ async def test_audio_archive_manifest_matches_deterministic_map_order(
     tracks = {}
     for source_index, source in enumerate(track_names, start=1):
         path = audio_root / meeting["id"] / "final" / f"{source}.wav"
-        # Distinct PCM proves that equality verification follows map order and
-        # cannot pass after silently swapping raw/clean/system streams.
         _write_meeting_wav(path, sample_value=source_index * 1_000)
         tracks[source] = (path, 100, origins[source])
 
@@ -2049,39 +2180,24 @@ async def test_audio_archive_manifest_matches_deterministic_map_order(
     await finalizer._consolidate_audio_assets(meeting["id"], tracks)
 
     assets = {asset["kind"]: asset for asset in store.audio_assets(meeting["id"])}
-    archive = assets["multitrack_flac"]
-    assert archive["channels"] == 1
-    assert archive["trackManifestVersion"] == 2
-    assert archive["equalityVerified"] is True
-    assert [track["source"] for track in archive["trackManifest"]] == expected_archive_sources
-    assert [track["streamIndex"] for track in archive["trackManifest"]] == list(range(len(expected_archive_sources)))
-    assert {track["codec"] for track in archive["trackManifest"]} == {"flac"}
-    assert {track["sampleRate"] for track in archive["trackManifest"]} == {16_000}
-    assert {track["channels"] for track in archive["trackManifest"]} == {1}
-    assert all(track["sampleCount"] == 1_600 for track in archive["trackManifest"])
-    assert all(len(track["pcmSha256"]) == 64 for track in archive["trackManifest"])
-    assert all(track["equalityVerified"] is True for track in archive["trackManifest"])
-    assert assets["playback_mix"]["channels"] == 1
-    assert assets["playback_mix"]["equalityVerified"] is False
-    assert assets["playback_mix"]["trackManifest"][0]["equalityVerified"] is False
-    assert assets["playback_mix"]["trackManifest"][0]["source"] == "mixed"
-    # Opus decoders commonly expose the codec's 48-kHz granule clock even
-    # though ffmpeg was fed and requested 16-kHz meeting PCM.
-    assert assets["playback_mix"]["sampleRate"] in {16_000, 48_000}
-    assert assets["playback_mix"]["trackManifest"][0]["timelineOriginMs"] == 0
-    expected_playback_kinds = {"playback_system"}
-    if "microphone" in track_names or "mic_clean" in track_names:
-        expected_playback_kinds.add("playback_microphone")
-    assert expected_playback_kinds.issubset(assets)
-    for kind in expected_playback_kinds:
-        assert assets[kind]["codec"] == "opus"
-        assert assets[kind]["trackManifest"][0]["timelineOriginMs"] == 0
-    assert assets["playback_mix"]["durationMs"] >= 190
+    assert set(assets) == {"playback_mix"}
+    mix = assets["playback_mix"]
+    (entry,) = mix["trackManifest"]
+    assert (entry["source"], entry["timelineOriginMs"]) == ("mixed", 0)
+    assert entry["sampleCount"] == 3_200
+    assert mix["durationMs"] >= 200
+    assert entry["equalityVerified"] is False
+    before = (audio_root / mix["relativePath"]).read_bytes()
+    prepared = await finalizer._prepare_tracks_from_retained_archive(meeting["id"])
+    assert set(prepared) == {"mixed"}
+    assert prepared["mixed"].pcm_sha256 == entry["pcmSha256"]
+    assert prepared["mixed"].playback_mix_sha256 == mix["sha256"]
+    assert (audio_root / mix["relativePath"]).read_bytes() == before
     database._close_all_connections()
 
 
 @pytest.mark.asyncio
-async def test_imported_system_only_meeting_gets_archive_and_playback_assets(
+async def test_imported_system_only_mix_preserves_source_and_initial_silence(
     monkeypatch,
     tmp_path,
 ):
@@ -2108,8 +2224,7 @@ async def test_imported_system_only_meeting_gets_archive_and_playback_assets(
     )
 
     assets = {asset["kind"]: asset for asset in store.audio_assets(meeting["id"])}
-    assert set(assets) == {"multitrack_flac", "playback_mix", "playback_system"}
-    assert assets["multitrack_flac"]["trackManifest"][0]["source"] == "system"
+    assert set(assets) == {"playback_mix"}
     assert assets["playback_mix"]["trackManifest"][0]["source"] == "system"
     assert assets["playback_mix"]["trackManifest"][0]["timelineOriginMs"] == 0
     assert assets["playback_mix"]["durationMs"] >= 340
@@ -2188,7 +2303,7 @@ async def test_failed_temporary_verification_preserves_prior_archive_and_commits
     audio_root = tmp_path / "audio"
     system_path = audio_root / meeting["id"] / "final" / "system.wav"
     _write_meeting_wav(system_path)
-    previous = system_path.parent / "meeting-tracks.mka"
+    previous = system_path.parent / "playback.opus"
     previous.write_bytes(b"previous-verified-archive")
     finalizer = MeetingFinalizer(store, audio_root, lambda **_: None, lambda *_: None)
 
@@ -2223,49 +2338,140 @@ async def test_failed_temporary_verification_preserves_prior_archive_and_commits
     database._close_all_connections()
 
 
+@pytest.mark.parametrize(
+    ("source_audio", "started_at", "isolated"),
+    [
+        ({"pcmSha256": "a" * 64}, "2026-07-15T10:01:00Z", True),
+        ({"pcmSha256": "a" * 64}, "2026-07-15T09:59:00Z", False),
+        ({"pcmSha256": "a" * 64, "playbackMixSha256": "b" * 64}, "2026-07-15T10:01:00Z", False),
+    ],
+)
+def test_legacy_reprocess_preserves_already_paid_current_track_evidence(tmp_path, source_audio, started_at, isolated):
+    meeting = {
+        "id": "test",
+        "finalProvider": "soniox_async",
+        "captureMetadata": {"reprocessKind": "full_transcript", "reprocessRequestedAt": "2026-07-15T10:00:00Z"},
+    }
+    attempt = SimpleNamespace(id="attempt", created_at=started_at)
+    finalizer = MeetingFinalizer(
+        SimpleNamespace(get=lambda _: meeting),
+        tmp_path,
+        lambda **_: None,
+        lambda *_: None,
+        artifact_store=SimpleNamespace(
+            latest_recoverable_for_transcript=lambda _: None,
+            latest_resumable_track_attempt=lambda _: SimpleNamespace(attempt=attempt),
+            get_head=lambda _: None,
+            get_route_snapshot=lambda _: finalizer._frozen_meeting_route(meeting).snapshot_draft(),
+            list_track_stage_results=lambda _: [
+                SimpleNamespace(source_track="system", evidence={"sourceAudio": source_audio})
+            ],
+        ),
+    )
+    assert finalizer._resumes_legacy_track_results("test") is isolated
+
+
 @pytest.mark.asyncio
-async def test_lossless_archive_rejects_source_stream_swap(
-    monkeypatch,
-    tmp_path,
+@pytest.mark.parametrize(
+    ("swapped", "partial_mix", "legacy_clean_gap"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+)
+async def test_legacy_flac_reprocessing_validates_stream_identity_before_creating_mix(
+    monkeypatch, tmp_path, swapped, partial_mix, legacy_clean_gap
 ):
+    from src.runtime.ffmpeg_commands import meeting_lossless_archive_args
+
     database._close_all_connections()
-    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "swapped-streams.db")
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "legacy-flac.db")
     database.init_database()
     store = MeetingStore()
     store.initialize()
-    meeting = store.create(MeetingCreate(title="Stream equality", consent_confirmed=True))
+    meeting = store.create(MeetingCreate(title="Legacy archive", consent_confirmed=True))
     audio_root = tmp_path / "audio"
-    microphone = audio_root / meeting["id"] / "final" / "microphone.wav"
-    system = audio_root / meeting["id"] / "final" / "system.wav"
-    _write_meeting_wav(microphone, sample_value=1_000)
-    _write_meeting_wav(system, sample_value=-1_000)
+    directory = audio_root / meeting["id"] / "final"
     finalizer = MeetingFinalizer(store, audio_root, lambda **_: None, lambda *_: None)
-
-    from src.runtime.ffmpeg_commands import meeting_lossless_archive_args as real_builder
-
-    def swapped_builder(ffmpeg, archive_tracks, target, **kwargs):
-        return real_builder(
-            ffmpeg,
-            list(reversed(archive_tracks)),
-            target,
-            **kwargs,
-        )
-
-    monkeypatch.setattr(
-        "src.meeting_finalizer.meeting_lossless_archive_args",
-        swapped_builder,
-    )
-
-    with pytest.raises(RuntimeError, match="PCM does not match"):
-        await finalizer._consolidate_audio_assets(
-            meeting["id"],
+    paths = []
+    manifest = []
+    sources = ("microphone", "mic_clean") if legacy_clean_gap else ("microphone", "system")
+    for index, source in enumerate(sources):
+        path = directory / f"{source}.wav"
+        _write_meeting_wav(path, sample_value=1_000 + 1_000 * index)
+        paths.append((path, source))
+        manifest.append(
             {
-                "microphone": (microphone, 100, 0),
-                "system": (system, 100, 0),
-            },
+                "source": source,
+                "streamIndex": index,
+                "channels": 1,
+                "codec": "flac",
+                "sampleRate": 16_000,
+                "timelineOriginMs": 0,
+                "durationMs": 100,
+                "equalityVerified": True,
+                **finalizer._pcm_wav_fingerprint(path),
+            }
         )
-
-    assert store.audio_assets(meeting["id"]) == []
-    assert not (microphone.parent / "meeting-tracks.mka").exists()
-    assert list(microphone.parent.glob(".*.partial.*")) == []
+    archive = directory / "meeting-tracks.mka"
+    process = await asyncio.create_subprocess_exec(
+        *meeting_lossless_archive_args(require_media_tool("ffmpeg"), paths[::-1] if swapped else paths, archive),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await process.communicate()
+    assert process.returncode == 0, stderr
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    store.add_audio_asset(
+        meeting["id"],
+        kind="multitrack_flac",
+        relative_path=archive.relative_to(audio_root).as_posix(),
+        codec="flac",
+        sample_rate=16_000,
+        channels=1,
+        duration_ms=100,
+        byte_size=archive.stat().st_size,
+        sha256=digest,
+        track_manifest=manifest,
+        equality_verified=True,
+    )
+    if partial_mix:
+        # A previously encoded system-only mix cannot stand in for both tracks.
+        await finalizer._consolidate_audio_assets(meeting["id"], {"system": (paths[1][0], 100, 0)})
+    if legacy_clean_gap:
+        # A legacy mono mix with the correct overall duration still misses
+        # the middle raw-microphone interval. Its original journal survives.
+        original = await finalizer._consolidate_audio_assets(meeting["id"], {"mic_clean": (paths[1][0], 100, 0)})
+        original["trackManifest"][0].pop("inputSources")
+        for source in sources:
+            store.add_audio_chunk(
+                meeting["id"],
+                source=source,
+                sequence=0,
+                relative_path=f"{meeting['id']}/audio/{source}-000000.wav",
+                started_at_ms=0,
+                ended_at_ms=100,
+                sha256="d" * 64,
+            )
+        store.add_audio_gap(
+            meeting["id"], source="mic_clean", started_at_ms=40, ended_at_ms=60, reason="lost-clean-input"
+        )
+        with database._get_connection() as conn:
+            conn.execute("UPDATE meeting_audio_chunks SET state='purged' WHERE meeting_id=?", (meeting["id"],))
+            conn.execute(
+                "UPDATE meeting_audio_assets SET track_manifest_json=? WHERE meeting_id=? AND kind='playback_mix'",
+                (json.dumps(original["trackManifest"]), meeting["id"]),
+            )
+    for path, _ in paths:
+        path.unlink()
+    if swapped:
+        with pytest.raises(RuntimeError, match="PCM verification failed"):
+            await finalizer._prepare_tracks_from_retained_archive(meeting["id"])
+        assert not (directory / "playback.opus").exists()
+    else:
+        prepared = await finalizer._prepare_tracks_from_retained_archive(meeting["id"])
+        assert set(prepared) == ({"microphone"} if legacy_clean_gap else {"mixed"})
+        if legacy_clean_gap:
+            repaired = next(a for a in store.audio_assets(meeting["id"]) if a["kind"] == "playback_mix")
+            assert repaired["trackManifest"][0]["inputSources"] == ["microphone"]
+            assert repaired["sha256"] != original["sha256"]
+        assert (directory / "playback.opus").is_file()
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
     database._close_all_connections()

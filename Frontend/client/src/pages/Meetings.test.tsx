@@ -216,6 +216,52 @@ it("does not construct a playback index when no saved audio is available", () =>
   expect(screen.getByText("Review passage 0")).toBeInTheDocument();
 });
 
+it.each(["en", "de"])(
+  "offers retranscription and explains the effects of rebuilding segments in %s",
+  async (locale) => {
+    const german = locale === "de";
+    const reason =
+      "Speaker matching needs a separate microphone or system recording. This meeting has a combined recording.";
+    renderMeeting({
+      ...meeting(),
+      reprocessing: {
+        speakerIdentityAvailable: false,
+        speakerIdentityUnavailableReason: reason,
+        fullTranscriptAvailable: true,
+        unavailableReason: "",
+        selectedFinalProvider: "deepgram_async",
+        selectedFinalModel: "nova-3",
+        processingRunning: false,
+        speakerIdentityRunning: false,
+      },
+    });
+    if (german) {
+      act(() => {
+        window.dispatchEvent(new StorageEvent("storage", { key: LANGUAGE_STORAGE_KEY, newValue: "de" }));
+      });
+    }
+    fireEvent.click(await screen.findByRole("button", { name: german ? "Erneut verarbeiten" : "Process again" }));
+    expect(
+      screen.getByRole("radio", { name: german ? /Sprecherzuordnungen aktualisieren/ : /Refresh speaker matches/ }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText(german ? /Für dieses Meeting liegt eine gemeinsame Aufnahme vor/ : reason),
+    ).toBeInTheDocument();
+    const full = screen.getByRole("radio", {
+      name: german ? /Neues vollständiges Transkript erstellen/ : /Create a new full transcript/,
+    });
+    expect(full).toBeChecked();
+    expect(full).toHaveAccessibleName(
+      german
+        ? /Auch bei gleichem Wortlaut können manuelle Textkorrekturen, der Bearbeitungsverlauf und bestätigte Sprecherzuordnungen verloren gehen/
+        : /Even when the words stay the same, you may lose manual text corrections, undo history and confirmed speaker assignments/,
+    );
+    expect(
+      screen.getByRole("button", { name: german ? "Neues Transkript erstellen" : "Create new transcript" }),
+    ).toBeEnabled();
+  },
+);
+
 it("stable edit callbacks save and undo using the latest transcript version after playback", async () => {
   const detail = meeting();
   const { audio } = renderMeeting(detail);

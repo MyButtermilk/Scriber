@@ -19,7 +19,7 @@ import shutil
 import sqlite3
 import struct
 import wave
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -213,6 +213,19 @@ class MeetingCreate:
     smart_turn_enabled: bool = True
     auto_analyze: bool = True
     capture_metadata: dict[str, Any] | None = None
+
+
+def valid_mix_inputs(source: str, inputs: Any) -> bool:
+    if not isinstance(inputs, list) or not inputs:
+        return False
+    if not all(isinstance(s, str) and s in ("microphone", "mic_clean", "system") for s in inputs):
+        return False
+    sources = set(inputs)
+    if len(sources) != len(inputs):
+        return False
+    if "system" in sources and len(sources) > 1:
+        return source == "mixed"
+    return source in sources
 
 
 class MeetingStore:
@@ -2757,7 +2770,7 @@ class MeetingStore:
         }
         normalized: builtins.list[dict[str, Any]] = []
         for item in tracks:
-            if not isinstance(item, dict) or set(item) != required:
+            if not isinstance(item, dict) or set(item) not in (required, required | {"inputSources"}):
                 raise ValueError("Meeting audio track manifest fields are invalid.")
             source = str(item.get("source") or "").strip()
             track_codec = str(item.get("codec") or "").strip().lower()
@@ -2810,6 +2823,11 @@ class MeetingStore:
                     "equalityVerified": equality,
                 }
             )
+            if "inputSources" in item:
+                inputs = item["inputSources"]
+                if track_codec != "opus" or not valid_mix_inputs(source, inputs):
+                    raise ValueError("Invalid Meeting mix inputs.")
+                normalized[-1]["inputSources"] = list(inputs)
         if [item["streamIndex"] for item in normalized] != list(range(len(normalized))):
             raise ValueError("Meeting audio track stream indexes must be ordered and contiguous.")
         if len({item["source"] for item in normalized}) != len(normalized):
@@ -2847,6 +2865,103 @@ class MeetingStore:
     def audio_assets(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
         self.get(meeting_id)
         return self._audio_assets_conn(db._get_connection(), meeting_id)
+
+    def ready_meetings_with_audio_mix(self) -> builtins.list[str]:
+        rows = db._get_connection().execute(
+            """SELECT m.id FROM meetings m WHERE m.state='ready' AND EXISTS (
+                 SELECT 1 FROM meeting_audio_assets a WHERE a.meeting_id=m.id AND a.kind='playback_mix'
+               ) ORDER BY m.id"""
+        )
+        return [row["id"] for row in rows]
+
+    def has_unpurged_audio_chunks(self, meeting_id: str) -> bool:
+        return (
+            db._get_connection()
+            .execute(
+                """SELECT 1 FROM meeting_audio_chunks WHERE meeting_id=?
+               AND state IN ('complete','prepared','purge_pending') LIMIT 1""",
+                (meeting_id,),
+            )
+            .fetchone()
+            is not None
+        )
+
+    def recorded_audio_checksums(self, meeting_id: str) -> dict[str, str]:
+        rows = db._get_connection().execute(
+            """SELECT relative_path,sha256 FROM meeting_audio_chunks WHERE meeting_id=?
+               AND state IN ('complete','purge_pending','purged')""",
+            (meeting_id,),
+        )
+        return {row["relative_path"]: row["sha256"] for row in rows}
+
+    def required_microphone_sources(self, meeting_id: str) -> frozenset[str]:
+        """Find intervals where only one of the recorded raw/clean tracks contains audio."""
+        rows = db._get_connection().execute(
+            """SELECT source,started_at_ms,ended_at_ms,0 AS gap FROM meeting_audio_chunks
+               WHERE meeting_id=? AND source IN ('microphone','mic_clean')
+                 AND state IN ('complete','purge_pending','purged')
+               UNION ALL SELECT source,started_at_ms,ended_at_ms,1 AS gap FROM meeting_audio_gaps
+               WHERE meeting_id=? AND source IN ('microphone','mic_clean')""",
+            (meeting_id, meeting_id),
+        )
+        events: dict[int, list[tuple[str, bool, int]]] = {}
+        recorded = set()
+        for source, start, end, gap in rows:
+            if end <= start:
+                continue
+            if not gap:
+                recorded.add(source)
+            events.setdefault(start, []).append((source, bool(gap), 1))
+            events.setdefault(end, []).append((source, bool(gap), -1))
+        if len(recorded) < 2:
+            return frozenset()
+        active = {(s, gap): 0 for s in recorded for gap in (False, True)}
+        required: set[str] = set()
+        for instant in sorted(events):
+            for source, gap, delta in events[instant]:
+                active[source, gap] += delta
+            has_raw = active["microphone", False] > 0 and not active["microphone", True]
+            has_clean = active["mic_clean", False] > 0 and not active["mic_clean", True]
+            if has_raw != has_clean:
+                required.add("microphone" if has_raw else "mic_clean")
+        return frozenset(required)
+
+    def commit_compact_audio(
+        self,
+        meeting_id: str,
+        verified_mix: dict[str, Any],
+        remove_files: Callable[[builtins.list[dict[str, Any]], dict[str, int]], None],
+    ) -> bool:
+        """Serialize retirement with state transitions and publish tombstones only after unlink."""
+        with db._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ready = conn.execute(
+                """SELECT 1 FROM meetings m JOIN canonical_transcript_heads h ON h.transcript_id=m.id
+                   WHERE m.id=? AND m.state='ready'""",
+                (meeting_id,),
+            ).fetchone()
+            assets = self._audio_assets_conn(conn, meeting_id)
+            if not ready or [a for a in assets if a["kind"] == "playback_mix"] != [verified_mix]:
+                return False
+            chunks = conn.execute(
+                """SELECT source, MAX(ended_at_ms) AS end_ms, MAX(state='prepared') AS prepared
+                   FROM meeting_audio_chunks WHERE meeting_id=? GROUP BY source""",
+                (meeting_id,),
+            ).fetchall()
+            if any(row["prepared"] for row in chunks):
+                return False
+            remove_files(assets, {row["source"]: row["end_ms"] for row in chunks})
+            conn.execute(
+                """DELETE FROM meeting_audio_assets WHERE meeting_id=?
+                   AND kind IN ('multitrack_flac','playback_microphone','playback_system')""",
+                (meeting_id,),
+            )
+            conn.execute(
+                """UPDATE meeting_audio_chunks SET state='purged' WHERE meeting_id=?
+                   AND state IN ('complete','purge_pending')""",
+                (meeting_id,),
+            )
+            return True
 
     def expired_audio_meetings(self, *, now: datetime | None = None) -> builtins.list[str]:
         current = (now or datetime.now(UTC)).astimezone(UTC)
@@ -3020,74 +3135,6 @@ class MeetingStore:
                 ),
             )
             conn.commit()
-
-    def mark_audio_chunks_purge_pending(self, meeting_id: str) -> int:
-        """Durably announce that verified archive ownership replaces PCM chunks."""
-        self.get(meeting_id)
-        with db._get_connection() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE meeting_audio_chunks SET state='purge_pending'
-                WHERE meeting_id=? AND state='complete'
-                """,
-                (meeting_id,),
-            )
-            conn.commit()
-            return int(cursor.rowcount or 0)
-
-    def mark_audio_chunks_purged(self, meeting_id: str) -> int:
-        """Keep chunk rows as tombstones only after their files are absent."""
-        self.get(meeting_id)
-        with db._get_connection() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE meeting_audio_chunks SET state='purged'
-                WHERE meeting_id=? AND state='purge_pending'
-                """,
-                (meeting_id,),
-            )
-            conn.commit()
-            return int(cursor.rowcount or 0)
-
-    def pending_audio_chunk_purges(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        rows = (
-            db._get_connection()
-            .execute(
-                """
-            SELECT * FROM meeting_audio_chunks
-            WHERE meeting_id=? AND state='purge_pending'
-            ORDER BY source,sequence
-            """,
-                (meeting_id,),
-            )
-            .fetchall()
-        )
-        return [
-            {
-                "id": row["id"],
-                "meetingId": row["meeting_id"],
-                "source": row["source"],
-                "sequence": row["sequence"],
-                "relativePath": row["relative_path"],
-                "state": row["state"],
-                "sha256": row["sha256"],
-            }
-            for row in rows
-        ]
-
-    def meetings_with_pending_audio_chunk_purges(self) -> builtins.list[str]:
-        rows = (
-            db._get_connection()
-            .execute(
-                """
-            SELECT DISTINCT meeting_id FROM meeting_audio_chunks
-            WHERE state='purge_pending' ORDER BY meeting_id
-            """
-            )
-            .fetchall()
-        )
-        return [str(row["meeting_id"]) for row in rows]
 
     def save_output(
         self,
@@ -3991,10 +4038,12 @@ class MeetingStore:
         observation can be lazily backfilled with a playback reference.
         """
 
+        from src.meeting_audio_retention import retained_mix_source
+
         rows = (
             db._get_connection()
             .execute(
-                """SELECT p.id AS profile_id,o.meeting_id,s.source,s.start_ms,s.end_ms,
+                """SELECT a.*,p.id AS profile_id,s.source,s.start_ms,s.end_ms,
                       COALESCE(o.quality,0.0) AS quality,o.created_at
                FROM speaker_profiles p
                JOIN speaker_profile_observations o ON o.profile_id=p.id
@@ -4002,14 +4051,14 @@ class MeetingStore:
                  AND s.meeting_id=o.meeting_id
                JOIN meetings m ON m.id=o.meeting_id
                JOIN meeting_audio_assets a ON a.meeting_id=o.meeting_id
-                 AND a.kind=CASE
+                 AND (a.kind=CASE
                    WHEN s.source='microphone' THEN 'playback_microphone'
                    WHEN s.source='system' THEN 'playback_system'
-                   ELSE '' END
+                   ELSE '' END OR (a.kind='playback_mix' AND a.relative_path=o.meeting_id||'/final/playback.opus'))
                WHERE m.state IN ('ready','analysis_failed')
                  AND s.source IN ('microphone','system')
                  AND s.end_ms-s.start_ms>=2000
-               ORDER BY p.id,quality DESC,(s.end_ms-s.start_ms) DESC,o.created_at DESC"""
+               ORDER BY p.id,quality DESC,(s.end_ms-s.start_ms) DESC,o.created_at DESC,a.kind='playback_mix'"""
             )
             .fetchall()
         )
@@ -4018,6 +4067,13 @@ class MeetingStore:
             profile_id = str(row["profile_id"])
             if profile_id in selected:
                 continue
+            mix = None
+            if row["kind"] == "playback_mix":
+                mix = self._audio_asset_from_row(row)
+                if retained_mix_source(mix) != row["source"] or int(row["end_ms"]) > mix["durationMs"]:
+                    continue
+                # The renderer constructs the fixed filename from the meeting ID.
+                mix.pop("relativePath")
             segment_start_ms = max(0, int(row["start_ms"]))
             segment_end_ms = max(segment_start_ms, int(row["end_ms"]))
             segment_duration_ms = segment_end_ms - segment_start_ms
@@ -4033,6 +4089,8 @@ class MeetingStore:
                 "endMs": start_ms + duration_ms,
                 "durationMs": duration_ms,
             }
+            if mix is not None:
+                selected[profile_id]["mixAsset"] = mix
         return selected
 
     @staticmethod

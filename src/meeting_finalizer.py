@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import wave
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -44,9 +46,14 @@ from src.data.transcript_artifact_store import (
     TranscriptArtifactStore,
 )
 from src.meeting_analysis import MEETING_ANALYSIS_SCHEMA_VERSION, analyze_meeting
+from src.meeting_audio_retention import (
+    compact_ready_meeting_audio,
+    mix_covers_sources,
+    retained_mix_path,
+    retained_mix_source,
+)
 from src.runtime.ffmpeg_commands import (
     lossless_flac_track_args,
-    meeting_lossless_archive_args,
     meeting_opus_playback_args,
     mp3_transcode_args,
     wav_pcm_transcode_args,
@@ -109,6 +116,8 @@ class PreparedMeetingTrack:
     timeline_origin_ms: int
     sample_count: int
     pcm_sha256: str
+    playback_mix_sha256: str | None = None
+    input_sources: tuple[str, ...] = ()
 
 
 class MeetingFinalizer:
@@ -263,6 +272,7 @@ class MeetingFinalizer:
             "sampleCount": track.sample_count,
             "durationMs": track.duration_ms,
             "timelineOriginMs": track.timeline_origin_ms,
+            **({"playbackMixSha256": track.playback_mix_sha256} if track.playback_mix_sha256 else {}),
         }
 
     @classmethod
@@ -643,38 +653,38 @@ class MeetingFinalizer:
         meeting = self.store.get(meeting_id)
         await progress("Preparing durable audio", 0.05)
         tracks: dict[str, PreparedMeetingTrack] = {}
-        loaded_from_retained_archive = False
-        for source in ("microphone", "mic_clean", "system"):
-            # Verification/concatenation are proportional to meeting length.
-            # Only one full PCM working track exists at a time; it is converted
-            # to verified lossless FLAC before the next source is prepared.
-            chunks = await asyncio.to_thread(self._validated_chunks, meeting_id, source)
-            if chunks:
-                tracks[source] = await self._prepare_lossless_track(
-                    meeting_id,
-                    source,
-                    chunks,
-                )
-        if not tracks:
-            # Ready Meetings normally purge redundant checkpoint PCM after a
-            # checksum-verified lossless archive has been committed.  A later
-            # user-requested retranscription must therefore reopen that archive
-            # instead of incorrectly claiming that the recording disappeared.
-            await progress("Opening retained lossless audio", 0.1)
+        metadata = meeting.get("captureMetadata") or {}
+        full_reprocess = isinstance(metadata, dict) and metadata.get("reprocessKind") == "full_transcript"
+        if full_reprocess:
             tracks = await self._prepare_tracks_from_retained_archive(meeting_id)
-            loaded_from_retained_archive = bool(tracks)
         if not tracks:
-            raise ValueError("No durable meeting audio chunks are available for finalization.")
-        if not loaded_from_retained_archive:
-            await self._consolidate_audio_assets(meeting_id, tracks)
+            raw = await asyncio.to_thread(self._validated_chunks, meeting_id, "microphone")
+            clean = await asyncio.to_thread(self._validated_chunks, meeting_id, "mic_clean")
+            if raw or clean:
+                gaps = self.store.audio_gaps(meeting_id) if raw and clean else []
+                chunks, inputs = self._microphone_chunk_plan(raw, clean, gaps)
+                source = "mic_clean" if inputs == ("mic_clean",) else "microphone"
+                track = await self._prepare_lossless_track(meeting_id, source, chunks)
+                tracks[source] = replace(track, input_sources=inputs)
+            system = await asyncio.to_thread(self._validated_chunks, meeting_id, "system")
+            if system:
+                tracks["system"] = await self._prepare_lossless_track(meeting_id, "system", system)
+            if tracks:
+                await self._consolidate_audio_assets(meeting_id, tracks)
+            elif not full_reprocess:
+                await progress("Opening retained Meeting audio", 0.1)
+                tracks = await self._prepare_tracks_from_retained_archive(meeting_id, prefer_mix=False)
+        if not tracks:
+            raise ValueError("No durable Meeting audio is available for finalization.")
 
         await progress("Creating canonical transcript", 0.2)
         await asyncio.to_thread(self._ensure_transcript_parent, meeting)
-        transcription_tracks = {
-            "microphone": tracks.get("mic_clean") or tracks.get("microphone"),
-            "system": tracks.get("system"),
-        }
-        transcription_tracks = {key: value for key, value in transcription_tracks.items() if value}
+        source_mapping = (
+            ("microphone", "mic_clean" if "mic_clean" in tracks else "microphone"),
+            ("system", "system"),
+            ("mixed", "mixed"),
+        )
+        transcription_tracks = {public: tracks[source] for public, source in source_mapping if source in tracks}
         committed_segments = await _durable_thread_call(
             self._completed_artifact_for_current_finalization, meeting, transcription_tracks
         )
@@ -855,8 +865,7 @@ class MeetingFinalizer:
                 if derivation is not None:
                     selected_units = list(derivation.units)
                 elif (
-                    source in {"microphone", "system"}
-                    and not native_speaker_evidence
+                    not native_speaker_evidence
                     and track_result.evidence.get("diarizationFallback") != "diarization_unavailable"
                     and self.speaker_diarizer is not None
                     and await diarization_component_installed(self.speaker_diarizer)
@@ -1033,7 +1042,7 @@ class MeetingFinalizer:
             detail = self.store.detail(meeting_id)
             await asyncio.to_thread(self._publish_global_transcript, meeting, detail, {})
             ready = self.store.transition(meeting_id, "ready")
-            await self._purge_redundant_pcm_after_ready(meeting_id, tracks)
+            await self._compact_ready_audio(meeting_id)
             await progress("Transcript ready; analysis is available on demand", 1.0)
             return ready
 
@@ -1086,98 +1095,16 @@ class MeetingFinalizer:
         )
         await asyncio.to_thread(self._publish_global_transcript, meeting, self.store.detail(meeting_id), analysis)
         ready = self.store.transition(meeting_id, "ready")
-        await self._purge_redundant_pcm_after_ready(meeting_id, tracks)
+        await self._compact_ready_audio(meeting_id)
         await progress("Meeting ready", 1.0)
         return ready
 
-    async def _purge_redundant_pcm_after_ready(
-        self,
-        meeting_id: str,
-        tracks: dict[str, PreparedMeetingTrack],
-    ) -> None:
-        """Remove redundant WAVs only after durable canonical ownership exists."""
+    async def _compact_ready_audio(self, meeting_id: str) -> None:
         try:
-            head = await _durable_thread_call(self.artifact_store.get_head, meeting_id)
-            assets = {item["kind"]: item for item in self.store.audio_assets(meeting_id)}
-            archive = assets.get("multitrack_flac")
-            required = {"playback_system"} if "system" in tracks else set()
-            if "microphone" in tracks or "mic_clean" in tracks:
-                required.add("playback_microphone")
-            if head is None or archive is None or not archive.get("equalityVerified") or not required.issubset(assets):
-                return
-            root = self.audio_root.resolve()
-            verified_paths: list[Path] = []
-            for kind in {"multitrack_flac", "playback_mix", *required}:
-                asset = assets.get(kind)
-                if asset is None:
-                    return
-                path = (root / str(asset["relativePath"])).resolve()
-                if root not in path.parents or not path.is_file():
-                    return
-                digest = await asyncio.to_thread(self._sha256_file, path)
-                if digest != str(asset.get("sha256") or ""):
-                    return
-                verified_paths.append(path)
-
-            self.store.mark_audio_chunks_purge_pending(meeting_id)
-            pending = self.store.pending_audio_chunk_purges(meeting_id)
-            removal_paths: set[Path] = {track.path.resolve() for track in tracks.values()}
-            for chunk in pending:
-                path = (root / str(chunk["relativePath"])).resolve()
-                if root in path.parents:
-                    removal_paths.add(path)
-            for path in removal_paths:
-                if path in verified_paths:
-                    raise RuntimeError("Refusing to purge a verified Meeting archive asset.")
-                await asyncio.to_thread(path.unlink, True)
-            if any(path.exists() for path in removal_paths):
-                raise RuntimeError("Redundant Meeting PCM could not be fully removed.")
-            self.store.mark_audio_chunks_purged(meeting_id)
+            await _durable_thread_call(compact_ready_meeting_audio, self.store, self.audio_root, meeting_id)
         except Exception as exc:
-            # Meeting readiness and its verified archive are already durable.
-            # Leave purge_pending tombstones for startup/maintenance recovery.
-            logger.warning("Meeting PCM cleanup deferred for {}: {}", meeting_id, exc)
-
-    async def resume_pending_pcm_purge(self, meeting_id: str) -> bool:
-        """Finish an interrupted post-ready PCM purge from durable tombstones."""
-        pending = self.store.pending_audio_chunk_purges(meeting_id)
-        if not pending or self.artifact_store.get_head(meeting_id) is None:
-            return False
-        assets = {item["kind"]: item for item in self.store.audio_assets(meeting_id)}
-        archive = assets.get("multitrack_flac")
-        sources = {str(item["source"]) for item in pending}
-        required = {"playback_system"} if "system" in sources else set()
-        if sources.intersection({"microphone", "mic_clean"}):
-            required.add("playback_microphone")
-        if archive is None or not archive.get("equalityVerified") or not required.issubset(assets):
-            return False
-        root = self.audio_root.resolve()
-        for kind in {"multitrack_flac", "playback_mix", *required}:
-            asset = assets.get(kind)
-            if asset is None:
-                return False
-            path = (root / str(asset["relativePath"])).resolve()
-            if (
-                root not in path.parents
-                or not path.is_file()
-                or await asyncio.to_thread(self._sha256_file, path) != str(asset.get("sha256") or "")
-            ):
-                return False
-        removal_paths: set[Path] = set()
-        for item in pending:
-            path = (root / str(item["relativePath"])).resolve()
-            if root in path.parents:
-                removal_paths.add(path)
-        final_dir = (root / meeting_id / "final").resolve()
-        if final_dir.parent == (root / meeting_id).resolve() and final_dir.is_dir():
-            removal_paths.update(final_dir.glob("*.wav"))
-            removal_paths.update(final_dir.glob("*.work.flac"))
-        for path in removal_paths:
-            await asyncio.to_thread(path.unlink, True)
-        if any(path.exists() for path in removal_paths):
-            return False
-        self.store.mark_audio_chunks_purged(meeting_id)
-        return True
+            # Ready is already durable. Startup can finish interrupted cleanup.
+            logger.warning("Meeting audio cleanup deferred for {}: {}", meeting_id, type(exc).__name__)
 
     @staticmethod
     def _publish_global_transcript(meeting: dict[str, Any], detail: dict[str, Any], analysis: dict[str, Any]) -> None:
@@ -1242,8 +1169,13 @@ class MeetingFinalizer:
                 with wave.open(str(path), "rb") as handle:
                     if (handle.getnchannels(), handle.getsampwidth(), handle.getframerate()) != (1, 2, 16_000):
                         raise ValueError("invalid-pcm-format")
-                    if handle.getnframes() <= 0:
+                    frames = handle.getnframes()
+                    if frames <= 0:
                         raise ValueError("empty-wav")
+                    # A truncated PCM body can still declare a valid WAV header.
+                    handle.setpos(frames - 1)
+                    if len(handle.readframes(1)) != 2:
+                        raise ValueError("truncated-wav")
             except (EOFError, wave.Error, ValueError) as exc:
                 reason = str(exc) or type(exc).__name__
             except OSError as exc:
@@ -1253,7 +1185,7 @@ class MeetingFinalizer:
                 # quarantined as corrupt audio.
                 raise RuntimeError(f"Meeting audio chunk could not be validated ({type(exc).__name__}).") from exc
             if not reason:
-                valid.append(chunk)
+                valid.append({**chunk, "frameCount": frames})
                 continue
             if path.is_file() and root in path.parents:
                 quarantine = path.parent / "quarantine"
@@ -1265,6 +1197,71 @@ class MeetingFinalizer:
             self.store.quarantine_audio_chunk(meeting_id, str(chunk["id"]), reason=f"corrupt-chunk:{reason}")
         return valid
 
+    @staticmethod
+    def _microphone_chunk_plan(
+        raw: list[dict[str, Any]], clean: list[dict[str, Any]], gaps: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+        """Fill holes in valid clean microphone PCM with the same clock's raw frames."""
+        if not raw or not clean:
+            return (clean, ("mic_clean",)) if clean else (raw, ("microphone",))
+
+        # Half-open intervals use actual frames, including a partial last
+        # checkpoint. The reported end time alone cannot prove coverage.
+        spans = {}
+        boundaries: set[int] = set()
+        for source, chunks in (("mic_clean", clean), ("microphone", raw)):
+            entries = []
+            for chunk in sorted(chunks, key=lambda item: item["startedAtMs"]):
+                first = int(chunk["startedAtMs"]) * 16
+                last = first + int(chunk["frameCount"])
+                boundaries.update((first, last))
+                entries.append((first, last, chunk))
+            spans[source] = entries
+
+        gap_changes: dict[int, list[tuple[str, int]]] = {}
+        for gap in gaps:
+            source = gap["source"]
+            if source not in spans:
+                continue
+            start, end = int(gap["startedAtMs"]) * 16, int(gap["endedAtMs"]) * 16
+            if end > start:
+                boundaries.update((start, end))
+                gap_changes.setdefault(start, []).append((source, 1))
+                gap_changes.setdefault(end, []).append((source, -1))
+        selected: list[dict[str, Any]] = []
+        used: set[str] = set()
+        cursors = dict.fromkeys(spans, 0)
+        active_gaps = dict.fromkeys(spans, 0)
+        for start, end in pairwise(sorted(boundaries)):
+            for source, delta in gap_changes.get(start, []):
+                active_gaps[source] += delta
+            # Prefer clean; a documented clean-input gap gives raw priority.
+            order = (
+                ("microphone", "mic_clean")
+                if active_gaps["mic_clean"] and not active_gaps["microphone"]
+                else ("mic_clean", "microphone")
+            )
+            for source in order:
+                entries = spans[source]
+                index = cursors[source]
+                while index < len(entries) and entries[index][1] <= start:
+                    index += 1
+                cursors[source] = index
+                if index == len(entries) or entries[index][0] > start:
+                    continue
+                first, _, chunk = entries[index]
+                selected.append(
+                    {
+                        **chunk,
+                        "startFrame": start,
+                        "offsetFrames": start - first,
+                        "frameCount": end - start,
+                    }
+                )
+                used.add(source)
+                break
+        return selected, tuple(source for source in ("microphone", "mic_clean") if source in used)
+
     async def _apply_speaker_intelligence(self, meeting_id: str, tracks: dict[str, PreparedMeetingTrack]) -> None:
         library_enabled = getattr(self.store, "speaker_library_enabled", None)
         if callable(library_enabled) and not await asyncio.to_thread(library_enabled):
@@ -1273,6 +1270,8 @@ class MeetingFinalizer:
         scheduled_per_speaker: dict[str, int] = {}
         candidates_by_track: dict[str, list[dict[str, Any]]] = {}
         for segment in detail["segments"]:
+            if segment["source"] not in {"microphone", "system"}:
+                continue
             speaker_id = str(segment.get("speakerId") or "")
             if not speaker_id or int(segment["endMs"]) - int(segment["startMs"]) < 2_000:
                 continue
@@ -1408,6 +1407,11 @@ class MeetingFinalizer:
             except (OSError, TypeError, ValueError) as exc:
                 raise ValueError("Retained speaker audio failed its integrity check.") from exc
             source_paths[source] = persisted_path
+        mix = assets.get("playback_mix")
+        if mix is not None:
+            mix_source = retained_mix_source(mix)
+            if mix_source is not None and mix_source in {"microphone", "system"} and mix_source not in source_paths:
+                source_paths[mix_source] = await asyncio.to_thread(retained_mix_path, self.audio_root, meeting_id, mix)
         scheduled_per_speaker: dict[str, int] = {}
         candidates: list[dict[str, Any]] = []
         virtual_microphone_speaker_id = hashlib.sha256(
@@ -1563,12 +1567,31 @@ class MeetingFinalizer:
             chunks,
         )
         expected = await asyncio.to_thread(self._pcm_wav_fingerprint, wav_path)
+        track = await self._verified_working_flac(
+            wav_path, wav_path.with_name(f"{source}.work.flac"), duration_ms, timeline_origin_ms, expected
+        )
+        # Checkpoint WAVs remain available until canonical readiness.
+        await asyncio.to_thread(wav_path.unlink)
+        return track
+
+    async def _verified_working_flac(
+        self,
+        source_path: Path,
+        destination: Path,
+        duration_ms: int,
+        timeline_origin_ms: int,
+        expected: Mapping[str, Any],
+        *,
+        playback_mix_sha256: str | None = None,
+    ) -> PreparedMeetingTrack:
         ffmpeg = require_media_tool("ffmpeg")
         ffprobe = require_media_tool("ffprobe")
-        destination = wav_path.with_name(f"{source}.work.flac")
         temporary = destination.with_name(f".{destination.stem}.{uuid4().hex}.partial{destination.suffix}")
+        args = lossless_flac_track_args(ffmpeg, source_path, temporary)
+        # Match the canonical mono s16le decoder used to fingerprint Opus.
+        args[-1:-1] = ["-sample_fmt", "s16"]
         process = await asyncio.create_subprocess_exec(
-            *lossless_flac_track_args(ffmpeg, wav_path, temporary),
+            *args,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             **hidden_subprocess_kwargs(),
@@ -1597,15 +1620,13 @@ class MeetingFinalizer:
                 raise RuntimeError("Meeting lossless working track does not reproduce its source PCM.")
             temporary.replace(destination)
             replaced = True
-            # The verified FLAC now owns this temporary source representation.
-            # Checkpoint WAVs remain untouched until canonical readiness.
-            await asyncio.to_thread(wav_path.unlink)
             return PreparedMeetingTrack(
                 path=destination,
                 duration_ms=duration_ms,
                 timeline_origin_ms=timeline_origin_ms,
                 sample_count=int(expected["sampleCount"]),
                 pcm_sha256=str(expected["pcmSha256"]),
+                playback_mix_sha256=playback_mix_sha256,
             )
         except BaseException:
             if not replaced:
@@ -1615,19 +1636,31 @@ class MeetingFinalizer:
     async def _prepare_tracks_from_retained_archive(
         self,
         meeting_id: str,
+        *,
+        prefer_mix: bool = True,
     ) -> dict[str, PreparedMeetingTrack]:
-        """Materialize task-local FLAC streams from the verified Meeting archive.
-
-        The archive remains immutable source evidence.  Working tracks are
-        written atomically beside it and are removed by the normal post-ready
-        cleanup.  Compressed playback derivatives are deliberately not accepted
-        as retranscription sources because doing so would silently replace the
-        original lossless evidence with a lossy generation.
-        """
-
+        """Decode the retained mix, falling back to verified legacy FLAC streams."""
         assets = {item["kind"]: item for item in self.store.audio_assets(meeting_id)}
         archive = assets.get("multitrack_flac")
-        if not archive or not bool(archive.get("equalityVerified")):
+        mix = assets.get("playback_mix")
+        required_mics = self.store.required_microphone_sources(meeting_id) if archive or mix else frozenset()
+        if prefer_mix and archive and archive.get("equalityVerified"):
+            prefer_mix = not await asyncio.to_thread(self._resumes_legacy_track_results, meeting_id)
+        mix_path = None
+        if mix is not None:
+            try:
+                if not mix_covers_sources(mix, assets.values(), required_microphone_sources=required_mics):
+                    raise ValueError("The retained Meeting mix does not cover every recorded source.")
+                mix_path = await asyncio.to_thread(retained_mix_path, self.audio_root, meeting_id, mix)
+            except ValueError, FileNotFoundError:
+                if not archive or not archive.get("equalityVerified"):
+                    raise
+            else:
+                if prefer_mix or not archive or not archive.get("equalityVerified"):
+                    return await self._prepare_retained_mix_track(mix, mix_path)
+        if archive is None:
+            return {}
+        if not bool(archive.get("equalityVerified")):
             raise ValueError("The original lossless Meeting audio is no longer available for retranscription.")
         manifest = archive.get("trackManifest")
         if not isinstance(manifest, list) or not manifest:
@@ -1635,7 +1668,8 @@ class MeetingFinalizer:
 
         root = self.audio_root.resolve()
         archive_path = (root / str(archive.get("relativePath") or "")).resolve()
-        if root not in archive_path.parents or not archive_path.is_file():
+        expected_path = root / meeting_id / "final" / "meeting-tracks.mka"
+        if archive_path != expected_path or root not in archive_path.parents or not archive_path.is_file():
             raise ValueError("The retained Meeting archive file is unavailable.")
         expected_sha256 = str(archive.get("sha256") or "").strip().lower()
         actual_sha256 = await asyncio.to_thread(self._sha256_file, archive_path)
@@ -1648,7 +1682,15 @@ class MeetingFinalizer:
             if isinstance(item, dict) and str(item.get("source") or "") in {"microphone", "mic_clean", "system"}
         }
         selected_sources: list[str] = []
-        if "mic_clean" in entries:
+        if not required_mics.issubset(entries):
+            raise ValueError("The retained Meeting archive is missing microphone audio required for this timeline.")
+        if len(required_mics) > 1:
+            if self.store.audio_chunks(meeting_id, "microphone") and self.store.audio_chunks(meeting_id, "mic_clean"):
+                return {}
+            raise ValueError("This legacy Meeting needs both original microphone tracks for complete reprocessing.")
+        if "microphone" in required_mics:
+            selected_sources.append("microphone")
+        elif "mic_clean" in entries:
             selected_sources.append("mic_clean")
         elif "microphone" in entries:
             selected_sources.append("microphone")
@@ -1728,7 +1770,59 @@ class MeetingFinalizer:
                 if not replaced:
                     temporary.unlink(missing_ok=True)
                 raise
+        # Older Meetings may have only the archive. Build the timeline mix
+        # from its verified tracks before the successful ready transition.
+        if mix_path is None:
+            mix = await self._consolidate_audio_assets(meeting_id, prepared)
+            if prefer_mix:
+                mix_path = await asyncio.to_thread(retained_mix_path, self.audio_root, meeting_id, mix)
+                return await self._prepare_retained_mix_track(mix, mix_path)
         return prepared
+
+    def _resumes_legacy_track_results(self, meeting_id: str) -> bool:
+        """Keep already-paid isolated evidence when an older release stopped mid-reprocess."""
+        meeting = self.store.get(meeting_id)
+        metadata = meeting.get("captureMetadata") or {}
+        if not isinstance(metadata, dict) or metadata.get("reprocessKind") != "full_transcript":
+            return False
+        recovered = self.artifact_store.latest_recoverable_for_transcript(meeting_id)
+        partial = self.artifact_store.latest_resumable_track_attempt(meeting_id)
+        attempts = [bundle.attempt for bundle in (recovered, partial) if bundle is not None]
+        head = self.artifact_store.get_head(meeting_id)
+        artifact = self.artifact_store.get_artifact(head.artifact_id) if head else None
+        if artifact:
+            committed = self.artifact_store.get_attempt(artifact.attempt_id)
+            if committed:
+                attempts.append(committed)
+        for attempt in attempts:
+            if not self._attempt_belongs_to_current_reprocess(meeting, attempt):
+                continue
+            route = self.artifact_store.get_route_snapshot(attempt.id)
+            if route is None or not self._route_snapshot_matches(
+                route, self._frozen_meeting_route(meeting).snapshot_draft()
+            ):
+                continue
+            results = self.artifact_store.list_track_stage_results(attempt.id)
+            if results:
+                return all(
+                    item.source_track in {"microphone", "system"}
+                    and not item.evidence.get("sourceAudio", {}).get("playbackMixSha256")
+                    for item in results
+                )
+        return False
+
+    async def _prepare_retained_mix_track(self, mix: dict[str, Any], path: Path) -> dict[str, PreparedMeetingTrack]:
+        entry = mix["trackManifest"][0]
+        source = entry["source"]
+        track = await self._verified_working_flac(
+            path,
+            path.with_name(f"{source}.work.flac"),
+            int(mix["durationMs"]),
+            0,
+            entry,
+            playback_mix_sha256=mix["sha256"],
+        )
+        return {source: track}
 
     async def _materialize_pcm_wav(self, source_path: Path, destination: Path) -> Path:
         """Create a task-scoped canonical WAV for a WAV-only optional consumer."""
@@ -1778,221 +1872,74 @@ class MeetingFinalizer:
     async def _consolidate_audio_assets(
         self,
         meeting_id: str,
-        tracks: dict[str, PreparedMeetingTrack | tuple[Path, int, int]],
-    ) -> None:
+        tracks: Mapping[str, PreparedMeetingTrack | tuple[Path, int, int]],
+    ) -> dict[str, Any]:
         ffmpeg = require_media_tool("ffmpeg")
         ffprobe = require_media_tool("ffprobe")
-        destination_dir = self.audio_root / meeting_id / "final"
+        root = self.audio_root.resolve()
+        destination_dir = root / meeting_id / "final"
+        if destination_dir.resolve() != destination_dir or destination_dir.parent.parent != root:
+            raise ValueError("Invalid Meeting audio destination.")
         destination_dir.mkdir(parents=True, exist_ok=True)
-
-        prepared_tracks = {source: await self._coerce_prepared_track(track) for source, track in tracks.items()}
-
-        archive_tracks: list[tuple[str, str, PreparedMeetingTrack]] = []
-        # The map order is a durable contract. Raw microphone is present only
-        # when a distinct clean microphone track exists; otherwise the sole
-        # microphone track must not be duplicated as both raw and clean.
-        if "microphone" in prepared_tracks and "mic_clean" in prepared_tracks:
-            archive_tracks.append(("microphone", "Microphone raw", prepared_tracks["microphone"]))
-        primary_microphone_source = (
-            "mic_clean" if "mic_clean" in prepared_tracks else ("microphone" if "microphone" in prepared_tracks else "")
+        microphone = "mic_clean" if "mic_clean" in tracks else "microphone"
+        selected = {
+            source: await self._coerce_prepared_track(tracks[source])
+            for source in (microphone, "system")
+            if source in tracks
+        }
+        if not selected:
+            raise ValueError("No supported Meeting tracks are available for playback.")
+        destination = destination_dir / "playback.opus"
+        temporary = destination.with_name(f".playback.{uuid4().hex}.partial.opus")
+        args = meeting_opus_playback_args(
+            ffmpeg,
+            [track.path for track in selected.values()],
+            temporary,
+            timeline_origins_ms=[track.timeline_origin_ms for track in selected.values()],
         )
-        if primary_microphone_source:
-            title = "Microphone clean" if primary_microphone_source == "mic_clean" else "Microphone"
-            archive_tracks.append(
-                (
-                    primary_microphone_source,
-                    title,
-                    prepared_tracks[primary_microphone_source],
-                )
-            )
-        if "system" in prepared_tracks:
-            archive_tracks.append(("system", "System audio", prepared_tracks["system"]))
-        if not archive_tracks:
-            raise ValueError("No supported meeting audio tracks are available for archiving.")
-
-        playback_tracks: list[tuple[str, PreparedMeetingTrack]] = []
-        if primary_microphone_source:
-            playback_tracks.append((primary_microphone_source, prepared_tracks[primary_microphone_source]))
-        if "system" in prepared_tracks:
-            playback_tracks.append(("system", prepared_tracks["system"]))
-
-        archive_sources: list[dict[str, Any]] = []
-        for source, _title, track in archive_tracks:
-            archive_sources.append(
-                {
-                    "source": source,
-                    "timelineOriginMs": track.timeline_origin_ms,
-                    "durationMs": track.duration_ms,
-                    "sampleCount": track.sample_count,
-                    "pcmSha256": track.pcm_sha256,
-                }
-            )
-
-        outputs = [
-            {
-                "kind": "multitrack_flac",
-                "destination": destination_dir / "meeting-tracks.mka",
-                "codec": "flac",
-                "command": lambda temporary: meeting_lossless_archive_args(
-                    ffmpeg,
-                    [(track.path, title) for _source, title, track in archive_tracks],
-                    temporary,
-                    stream_copy=all(track.path.suffix.lower() == ".flac" for _, _, track in archive_tracks),
-                ),
-                "sources": archive_sources,
-            },
-            {
-                "kind": "playback_mix",
-                "destination": destination_dir / "playback.opus",
-                "codec": "opus",
-                "command": lambda temporary: meeting_opus_playback_args(
-                    ffmpeg,
-                    [track.path for _source, track in playback_tracks],
-                    temporary,
-                    timeline_origins_ms=[track.timeline_origin_ms for _source, track in playback_tracks],
-                ),
-                "sources": [
-                    {
-                        "source": ("mixed" if len(playback_tracks) > 1 else playback_tracks[0][0]),
-                        # Playback media is padded onto the meeting clock, so seek
-                        # time zero always means meeting time zero.
-                        "timelineOriginMs": 0,
-                        # Replaced with the verified encoded duration below.
-                        "durationMs": max(track.duration_ms for _source, track in playback_tracks),
-                    }
-                ],
-                "minimumDurationMs": max(
-                    track.timeline_origin_ms + track.duration_ms for _source, track in playback_tracks
-                ),
-            },
-        ]
-        for playback_source, track in playback_tracks:
-            public_kind = "playback_microphone" if playback_source in {"microphone", "mic_clean"} else "playback_system"
-            outputs.append(
-                {
-                    "kind": public_kind,
-                    "destination": destination_dir
-                    / ("microphone.opus" if public_kind == "playback_microphone" else "system.opus"),
-                    "codec": "opus",
-                    "command": lambda temporary, selected=track: meeting_opus_playback_args(
-                        ffmpeg,
-                        [selected.path],
-                        temporary,
-                        timeline_origins_ms=[selected.timeline_origin_ms],
-                    ),
-                    "sources": [
-                        {
-                            "source": playback_source,
-                            "timelineOriginMs": 0,
-                            "durationMs": track.duration_ms,
-                        }
-                    ],
-                    "minimumDurationMs": track.timeline_origin_ms + track.duration_ms,
-                }
-            )
-        for output in outputs:
-            kind = str(output["kind"])
-            destination = Path(output["destination"])
-            codec = str(output["codec"])
-            temporary = destination.with_name(f".{destination.stem}.{uuid4().hex}.partial{destination.suffix}")
-            args = output["command"](temporary)
+        try:
             process = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                **hidden_subprocess_kwargs(),
+                *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, **hidden_subprocess_kwargs()
             )
-            try:
-                _, stderr = await communicate_or_kill_on_cancel(
-                    process,
-                    max_stderr_bytes=1024 * 1024,
-                )
-            except asyncio.CancelledError:
-                temporary.unlink(missing_ok=True)
-                raise
-            if process.returncode != 0 or not temporary.is_file():
-                temporary.unlink(missing_ok=True)
-                reason = stderr.decode("utf-8", errors="replace")[-800:]
-                raise RuntimeError(f"Meeting audio consolidation failed ({kind}): {reason}")
-            replaced = False
-            try:
-                probe = await self._verify_audio_asset(
-                    ffprobe,
-                    temporary,
-                    expected_codec=codec,
-                    expected_streams=len(output["sources"]),
-                )
-                if kind.startswith("playback_") and int(probe["durationMs"]) + 40 < int(output["minimumDurationMs"]):
-                    raise RuntimeError("Meeting playback does not cover the durable meeting timeline.")
-                decoded_fingerprints = [
-                    await self._decoded_pcm_fingerprint(
-                        ffmpeg,
-                        temporary,
-                        stream_index=stream_index,
-                    )
-                    for stream_index in range(len(output["sources"]))
-                ]
-                if kind == "multitrack_flac":
-                    for source, decoded in zip(output["sources"], decoded_fingerprints, strict=True):
-                        if (
-                            decoded["sampleCount"] != source["sampleCount"]
-                            or decoded["pcmSha256"] != source["pcmSha256"]
-                        ):
-                            raise RuntimeError("Meeting lossless archive PCM does not match its source track.")
-                digest = await asyncio.to_thread(self._sha256_file, temporary)
-                if not re.fullmatch(r"[0-9a-f]{64}", digest):
-                    raise RuntimeError(f"Meeting audio consolidation produced no valid hash ({kind}).")
-                manifest = []
-                for stream_index, (source, stream) in enumerate(zip(output["sources"], probe["streams"], strict=True)):
-                    manifest.append(
-                        {
-                            "source": source["source"],
-                            "streamIndex": stream_index,
-                            "codec": stream["codec"],
-                            "sampleRate": stream["sampleRate"],
-                            "channels": stream["channels"],
-                            "timelineOriginMs": int(source["timelineOriginMs"]),
-                            "durationMs": (
-                                int(probe["durationMs"]) if kind.startswith("playback_") else int(source["durationMs"])
-                            ),
-                            "sampleCount": (
-                                int(source["sampleCount"])
-                                if kind == "multitrack_flac"
-                                else int(decoded_fingerprints[stream_index]["sampleCount"])
-                            ),
-                            "pcmSha256": (
-                                str(source["pcmSha256"])
-                                if kind == "multitrack_flac"
-                                else str(decoded_fingerprints[stream_index]["pcmSha256"])
-                            ),
-                            "equalityVerified": kind == "multitrack_flac",
-                        }
-                    )
-                temporary.replace(destination)
-                replaced = True
-                relative = destination.relative_to(self.audio_root).as_posix()
-                self.store.add_audio_asset(
-                    meeting_id,
-                    kind=kind,
-                    relative_path=relative,
-                    codec=codec,
-                    sample_rate=int(probe["streams"][0]["sampleRate"]),
-                    # This is the per-stream channel count, not the number of
-                    # independently addressable streams in the container.
-                    channels=int(probe["streams"][0]["channels"]),
-                    duration_ms=int(probe["durationMs"]),
-                    byte_size=destination.stat().st_size,
-                    sha256=digest,
-                    track_manifest=manifest,
-                    equality_verified=kind == "multitrack_flac",
-                )
-            except BaseException:
-                # Before atomic replacement every failure leaves a prior good
-                # destination and its DB row untouched. If the DB upsert fails
-                # after replacement, retain the verified file for retry/recovery.
-                if not replaced:
-                    temporary.unlink(missing_ok=True)
-                raise
+            _, stderr = await communicate_or_kill_on_cancel(process, max_stderr_bytes=1024 * 1024)
+            if process.returncode != 0:
+                reason = (stderr or b"").decode("utf-8", errors="replace")[-800:]
+                raise RuntimeError(f"Meeting playback mix encoding failed: {reason}")
+            probe = await self._verify_audio_asset(ffprobe, temporary, expected_codec="opus", expected_streams=1)
+            fingerprint = await self._decoded_pcm_fingerprint(ffmpeg, temporary, stream_index=0)
+            end_ms = max(track.timeline_origin_ms + track.duration_ms for track in selected.values())
+            end_sample = max(track.timeline_origin_ms * 16 + track.sample_count for track in selected.values())
+            if int(probe["durationMs"]) + 40 < end_ms or int(fingerprint["sampleCount"]) < end_sample:
+                raise RuntimeError("Meeting playback does not cover the durable meeting timeline.")
+            digest = await _durable_thread_call(self._sha256_file, temporary, sync=True)
+            stream = probe["streams"][0]
+            manifest = {
+                **stream,
+                **fingerprint,
+                "source": "mixed" if len(selected) > 1 else next(iter(selected)),
+                "inputSources": [
+                    physical for key, track in selected.items() for physical in (track.input_sources or (key,))
+                ],
+                "streamIndex": 0,
+                "timelineOriginMs": 0,
+                "durationMs": int(probe["durationMs"]),
+                "equalityVerified": False,
+            }
+            temporary.replace(destination)
+            return self.store.add_audio_asset(
+                meeting_id,
+                kind="playback_mix",
+                relative_path=destination.relative_to(root).as_posix(),
+                codec="opus",
+                sample_rate=int(stream["sampleRate"]),
+                channels=int(stream["channels"]),
+                duration_ms=int(probe["durationMs"]),
+                byte_size=destination.stat().st_size,
+                sha256=digest,
+                track_manifest=[manifest],
+            )
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _pcm_wav_fingerprint(path: Path) -> dict[str, Any]:
@@ -2185,9 +2132,11 @@ class MeetingFinalizer:
         }
 
     @staticmethod
-    def _sha256_file(path: Path) -> str:
+    def _sha256_file(path: Path, *, sync: bool = False) -> str:
         digest = hashlib.sha256()
-        with path.open("rb") as handle:
+        with path.open("r+b" if sync else "rb") as handle:
+            if sync:
+                os.fsync(handle.fileno())
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
         return digest.hexdigest()
@@ -2220,12 +2169,19 @@ class MeetingFinalizer:
                         elif params != current:
                             raise ValueError(f"Meeting {source} chunks do not share one PCM format.")
                         chunk_start_ms = int(chunk.get("startedAtMs", timeline_cursor_ms))
-                        if chunk_start_ms > timeline_cursor_ms:
+                        if "startFrame" in chunk:
+                            silence_frames = int(chunk["startFrame"]) - timeline_origin_ms * 16 - total_frames
+                            source_wave.setpos(int(chunk["offsetFrames"]))
+                        else:
                             silence_frames = round((chunk_start_ms - timeline_cursor_ms) * current[2] / 1000)
+                        if silence_frames > 0:
                             output.writeframes(b"\0" * silence_frames * current[0] * current[1])
                             total_frames += silence_frames
-                        frame_count = source_wave.getnframes()
-                        output.writeframes(source_wave.readframes(frame_count))
+                        frame_count = int(chunk.get("frameCount", source_wave.getnframes()))
+                        pcm = source_wave.readframes(frame_count)
+                        if len(pcm) != frame_count * current[0] * current[1]:
+                            raise ValueError(f"Meeting {source} chunk ended before its declared sample count.")
+                        output.writeframes(pcm)
                         total_frames += frame_count
                         timeline_cursor_ms = max(
                             int(chunk.get("endedAtMs", chunk_start_ms)),

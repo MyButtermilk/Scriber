@@ -198,9 +198,10 @@ Drop in audio, video, or several files at once. Scriber extracts audio, compress
 The Meetings workspace records microphone and Windows system audio locally while
 the call is in progress. LocalVQE v1.3 uses the system-audio reference to reduce
 speaker echo, background noise, and reverberation in the microphone track. The
-single model runs locally on the CPU and is included in the app; the raw source
-is retained for
-recovery. After stop, Scriber creates a timestamped canonical transcript,
+model runs locally on the CPU and is included in the app. Scriber keeps the
+separate audio tracks during capture and processing for crash recovery. After
+successful processing it keeps one synchronized Opus recording for playback,
+audio export and later retranscription. It also creates a timestamped transcript,
 summary, decisions, action items, cited chat answers, and reusable exports.
 
 ![Scriber bot-free meeting workspace](docs/screenshots/meetings.png)
@@ -233,7 +234,7 @@ summary, decisions, action items, cited chat answers, and reusable exports.
   confirmation before changing the local Voice Library
 - Email drafts reuse the selected event's suitable participant addresses and
   show recipients for review before sending
-- Markdown, JSON, PDF, DOCX, multitrack FLAC, and synchronized Opus playback
+- Markdown, JSON, PDF, DOCX and a downloadable Opus recording
 
 ## ✨ The transcript is the beginning, not the result
 

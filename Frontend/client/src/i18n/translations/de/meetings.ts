@@ -59,8 +59,8 @@ export const meetingsTranslations = {
     "Wähle in den Einstellungen eine verfügbare Transkriptionsoption aus.",
   "Choose another available option if this recording is longer than the previous one supports.":
     "Wähle eine andere verfügbare Option aus, wenn diese Aufnahme länger ist, als die vorherige unterstützt.",
-  "Choose exactly what Scriber should rebuild. Your original recording is never changed or overwritten.":
-    "Wähle genau aus, was Scriber neu erstellen soll. Deine Originalaufnahme wird niemals verändert oder überschrieben.",
+  "Choose what to update using the saved recording.":
+    "Wähle, was Scriber anhand der gespeicherten Aufnahme aktualisieren soll.",
   "Choose participant or enter a name…": "Teilnehmende Person auswählen oder Namen eingeben …",
   "Choose the Outlook meeting again or continue without Outlook.":
     "Wähle das Outlook-Meeting erneut aus oder fahre ohne Outlook fort.",
@@ -382,8 +382,8 @@ export const meetingsTranslations = {
   Resume: "Fortsetzen",
   "Resume active meeting": "Aktives Meeting fortsetzen",
   "Resume capture": "Aufnahme fortsetzen",
-  "Retranscribes the complete saved recording with the model currently selected in Settings, then rebuilds timestamps and speaker segments. If the result changes, manual transcript corrections and speaker confirmations are cleared so they cannot point to the wrong words. Notes and the original audio remain unchanged.":
-    "Transkribiert die vollständige gespeicherte Aufnahme mit dem derzeit in den Einstellungen ausgewählten Modell neu und erstellt anschließend Zeitstempel und Sprechersegmente neu. Wenn sich das Ergebnis ändert, werden manuelle Transkriptkorrekturen und Sprecherbestätigungen gelöscht, damit sie nicht auf die falschen Wörter verweisen. Notizen und das Originalaudio bleiben unverändert.",
+  "The model selected in Settings creates new segments and timestamps and assigns each segment an audio source. A combined microphone and system recording counts as one source. Even when the words stay the same, you may lose manual text corrections, undo history and confirmed speaker assignments. Your notes are kept.":
+    "Das in den Einstellungen gewählte Modell erstellt neue Segmente und Zeitstempel und ordnet jedem Segment eine Audioquelle zu. Eine gemeinsame Aufnahme von Mikrofon und Systemton zählt als eine Quelle. Auch bei gleichem Wortlaut können manuelle Textkorrekturen, der Bearbeitungsverlauf und bestätigte Sprecherzuordnungen verloren gehen. Deine Notizen bleiben erhalten.",
   "Risks and open questions": "Risiken und offene Fragen",
   "Room or resource": "Raum oder Ressource",
   "Safety saves": "Sicherungen",
@@ -515,7 +515,10 @@ export const meetingsTranslations = {
     "Die neuesten gespeicherten Stimmen werden jetzt in diesem Meeting berücksichtigt.",
   "The meeting and its existing speaker names were left unchanged. You can try again.":
     "Das Meeting und seine vorhandenen Sprechernamen wurden nicht verändert. Du kannst es erneut versuchen.",
-  "The original recording remains unchanged.": "Die Originalaufnahme bleibt unverändert.",
+  "No verified recording is available for retranscription.":
+    "Für eine erneute Transkription fehlt eine geprüfte Aufnahme.",
+  "Speaker matching needs a separate microphone or system recording. This meeting has a combined recording.":
+    "Die Sprecherzuordnung benötigt eine separate Mikrofon- oder Systemtonspur. Für dieses Meeting liegt eine gemeinsame Aufnahme vor.",
   "The retained source audio is read-only for this operation. You can continue using the current meeting until the new result is ready.":
     "Das aufbewahrte Quellaudio wird für diesen Vorgang nur gelesen. Du kannst das aktuelle Meeting weiter verwenden, bis das neue Ergebnis bereit ist.",
   "The selected transcription option cannot process a five-hour meeting. Choose another in Settings.":

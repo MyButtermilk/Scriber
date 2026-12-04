@@ -2410,7 +2410,6 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
           payload.mode === "speaker_identity"
             ? t("Speaker matches are being refreshed")
             : t("A new full transcript is being created"),
-        description: t("The original recording remains unchanged."),
       });
     },
     onError: (error) =>
@@ -5333,11 +5332,7 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
         <DialogContent className="sm:max-w-[660px]">
           <DialogHeader>
             <DialogTitle>{t("Process this meeting again")}</DialogTitle>
-            <DialogDescription>
-              {t(
-                "Choose exactly what Scriber should rebuild. Your original recording is never changed or overwritten.",
-              )}
-            </DialogDescription>
+            <DialogDescription>{t("Choose what to update using the saved recording.")}</DialogDescription>
           </DialogHeader>
           <fieldset className="grid gap-3 py-1">
             <legend className="sr-only">{t("Choose what to process again")}</legend>
@@ -5390,7 +5385,7 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
                 </span>
                 <span className="mt-1 block text-xs leading-5 text-muted-foreground">
                   {t(
-                    "Retranscribes the complete saved recording with the model currently selected in Settings, then rebuilds timestamps and speaker segments. If the result changes, manual transcript corrections and speaker confirmations are cleared so they cannot point to the wrong words. Notes and the original audio remain unchanged.",
+                    "The model selected in Settings creates new segments and timestamps and assigns each segment an audio source. A combined microphone and system recording counts as one source. Even when the words stay the same, you may lose manual text corrections, undo history and confirmed speaker assignments. Your notes are kept.",
                   )}
                 </span>
                 <span className="mt-2 block rounded-lg bg-background/70 px-2.5 py-2 font-mono text-[11px] text-foreground/80">

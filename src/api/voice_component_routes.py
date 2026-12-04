@@ -31,6 +31,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import wraps
+from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -42,6 +43,7 @@ from src.config import Config
 from src.core.rest_contracts import REST_API_VERSION
 from src.data.audio_admission_store import AudioAdmissionClaim
 from src.data.meeting_store import MeetingNotFound, VoiceLibraryDisabled
+from src.meeting_audio_retention import retained_mix_path, retained_mix_source
 from src.runtime.cancellation import (
     await_with_delayed_cancellation,
     to_thread_cancellation_barrier,
@@ -394,6 +396,7 @@ class SpeakerProfilePreviewGrant:
     source: str
     meeting_id: str = ""
     start_ms: int = 0
+    mix_asset: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -507,24 +510,29 @@ def _voice_enrollment_stop_confirmed(response: Any) -> bool:
     return bool(isinstance(response, dict) and response.get("success") is True)
 
 
+def _speaker_preview_path(meeting_id: str, source: str, mix_asset: dict[str, Any] | None, *, verify_hash: bool) -> Path:
+    if source not in {"microphone", "system"} or not re.fullmatch(r"[0-9a-f]{32}", meeting_id):
+        raise ValueError("Invalid speaker preview source.")
+    meeting_root = (data_dir() / "meetings").resolve()
+    if mix_asset is not None:
+        if retained_mix_source(mix_asset) != source:
+            raise ValueError("The speaker preview requires its own audio source.")
+        asset = {**mix_asset, "relativePath": f"{meeting_id}/final/playback.opus"}
+        return retained_mix_path(meeting_root, meeting_id, asset, verify_hash=verify_hash)
+    source_name = "microphone.opus" if source == "microphone" else "system.opus"
+    source_path = meeting_root / meeting_id / "final" / source_name
+    if source_path.resolve() != source_path or not source_path.is_file():
+        raise FileNotFoundError("Speaker preview audio is unavailable.")
+    return source_path
+
+
 async def _render_speaker_profile_preview(grant: SpeakerProfilePreviewGrant) -> bytes:
     """Decode only the granted interval; never persist another voice sample."""
-    if grant.source not in {"microphone", "system"}:
-        raise ValueError("Unsupported speaker preview source.")
-    if not re.fullmatch(r"[0-9a-f]{32}", grant.meeting_id):
-        raise ValueError("Invalid speaker preview meeting capability.")
     if not (2_000 <= grant.duration_ms <= 4_000) or grant.start_ms < 0:
         raise ValueError("Invalid speaker preview interval.")
-    source_name = "microphone.opus" if grant.source == "microphone" else "system.opus"
-    meeting_root = (data_dir() / "meetings").resolve()
-    source_path = (meeting_root / grant.meeting_id / "final" / source_name).resolve()
-    expected_parent = (meeting_root / grant.meeting_id / "final").resolve()
-    if (
-        expected_parent.parent.parent != meeting_root
-        or source_path.parent != expected_parent
-        or not source_path.is_file()
-    ):
-        raise FileNotFoundError("Speaker preview audio is unavailable.")
+    source_path = await asyncio.to_thread(
+        _speaker_preview_path, grant.meeting_id, grant.source, grant.mix_asset, verify_hash=True
+    )
 
     ffmpeg = require_media_tool("ffmpeg")
     process = await asyncio.create_subprocess_exec(
@@ -814,15 +822,13 @@ async def list_speaker_profiles(request: web.Request) -> web.Response:
             continue
         meeting_id = ""
         start_ms = 0
+        mix_asset = None
         if stored_preview is None:
             meeting_id = str(candidate.get("meetingId") or "")
-            source_name = "microphone.opus" if source == "microphone" else "system.opus"
-            source_path = data_dir() / "meetings" / meeting_id / "final" / source_name
-            if (
-                source not in {"microphone", "system"}
-                or not re.fullmatch(r"[0-9a-f]{32}", meeting_id)
-                or not source_path.is_file()
-            ):
+            mix_asset = candidate.get("mixAsset")
+            try:
+                _speaker_preview_path(meeting_id, source, mix_asset, verify_hash=False)
+            except OSError, ValueError:
                 item["preview"] = None
                 continue
             start_ms = max(0, int(candidate.get("startMs") or 0))
@@ -843,6 +849,7 @@ async def list_speaker_profiles(request: web.Request) -> web.Response:
             source=source,
             meeting_id=meeting_id,
             start_ms=start_ms,
+            mix_asset=mix_asset,
         )
         issued_preview_count += 1
         item["preview"] = {
@@ -955,7 +962,15 @@ async def speaker_profile_preview(request: web.Request) -> web.Response:
         current_candidates = await asyncio.to_thread(deps.meeting_store.speaker_profile_preview_candidates)
     except _STORE_FAILURES as exc:
         return _unknown_speaker_preview_response(state, token, exc)
-    if grant.profile_id not in current_candidates:
+    candidate = current_candidates.get(grant.profile_id)
+    if (
+        not candidate
+        or candidate.get("meetingId") != grant.meeting_id
+        or candidate.get("source") != grant.source
+        or candidate.get("startMs") != grant.start_ms
+        or candidate.get("durationMs") != grant.duration_ms
+        or candidate.get("mixAsset") != grant.mix_asset
+    ):
         state.preview_grants.pop(token, None)
         return web.json_response({"message": "Speaker preview not found"}, status=404)
     try:

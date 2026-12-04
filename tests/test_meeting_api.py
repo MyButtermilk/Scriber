@@ -5377,7 +5377,10 @@ async def test_finalization_retry_can_switch_to_a_ready_compatible_provider(monk
 
 
 @pytest.mark.asyncio
-async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(monkeypatch, tmp_path):
+@pytest.mark.parametrize("retained_mix_ms,expected_status", [(0, 202), (10_800_001, 409)])
+async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(
+    monkeypatch, tmp_path, retained_mix_ms, expected_status
+):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "retry-frozen-model.db")
     monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
@@ -5403,6 +5406,10 @@ async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(monke
     )
     store.transition(meeting["id"], "finalizing")
     store.transition(meeting["id"], "ready")
+    if retained_mix_ms:
+        _persist_meeting_playback(
+            store, meeting["id"], _retained_meeting_mix(tmp_path, meeting["id"], "mixed", retained_mix_ms)
+        )
     store.reserve_full_reprocess(
         meeting["id"],
         final_provider="mistral_async",
@@ -5423,7 +5430,10 @@ async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(monke
             json={"finalProvider": "mistral_async"},
         )
         payload = await response.json()
-        assert response.status == 202
+        assert response.status == expected_status
+        if expected_status == 409:
+            assert "180 minutes" in payload["message"]
+            return
         assert payload["state"] == "finalizing"
         persisted = store.get(meeting["id"])
         assert persisted["captureMetadata"]["reprocessFinalModel"] == ("voxtral-mini-2602")
@@ -6314,7 +6324,8 @@ async def test_meeting_audio_range_requires_auth_and_exports_exclude_voiceprints
 
 
 @pytest.mark.asyncio
-async def test_voice_profile_preview_uses_only_an_opaque_bounded_capability(monkeypatch, tmp_path):
+@pytest.mark.parametrize("asset_source", ["legacy", "system", "mixed", "microphone"])
+async def test_voice_profile_preview_uses_only_an_opaque_bounded_capability(monkeypatch, tmp_path, asset_source):
     monkeypatch.setattr(voice_component_routes.Config, "VOICEPRINT_LIBRARY_OPT_IN", True)
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "meetings.db")
@@ -6347,30 +6358,13 @@ async def test_voice_profile_preview_uses_only_an_opaque_bounded_capability(monk
     )
     store.transition(meeting["id"], "finalizing")
     store.transition(meeting["id"], "ready")
-    with database._get_connection() as conn:
-        conn.execute(
-            """INSERT INTO meeting_audio_assets
-               (id,meeting_id,kind,relative_path,codec,sample_rate,channels,
-                duration_ms,byte_size,sha256,created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                "preview-system-asset",
-                meeting["id"],
-                "playback_system",
-                f"{meeting['id']}/final/system.opus",
-                "opus",
-                16_000,
-                1,
-                4_000,
-                128,
-                "a" * 64,
-                "2026-07-15T10:00:00Z",
-            ),
-        )
-        conn.commit()
-    final_dir = tmp_path / "meetings" / meeting["id"] / "final"
-    final_dir.mkdir(parents=True)
-    (final_dir / "system.opus").write_bytes(b"retained-local-audio")
+    asset = _retained_meeting_mix(tmp_path, meeting["id"], "system" if asset_source == "legacy" else asset_source)
+    if asset_source == "legacy":
+        recording = tmp_path / "meetings" / asset["relativePath"]
+        recording.rename(recording.with_name("system.opus"))
+        asset["kind"] = "playback_system"
+        asset["relativePath"] = f"{meeting['id']}/final/system.opus"
+    _persist_meeting_playback(store, meeting["id"], asset)
 
     class Model:
         @staticmethod
@@ -6384,12 +6378,17 @@ async def test_voice_profile_preview_uses_only_an_opaque_bounded_capability(monk
     payload = json.loads(response.body)
     listed = next(item for item in payload["items"] if item["id"] == profile["profileId"])
     preview = listed["preview"]
+    if asset_source in {"mixed", "microphone"}:
+        assert preview is None
+        database._close_all_connections()
+        return
     assert re.fullmatch(r"[0-9a-f]{32}", preview["token"])
     assert preview["durationMs"] == 4_000
     assert preview["url"].endswith(preview["token"])
     serialized = json.dumps(preview).casefold()
     assert meeting["id"].casefold() not in serialized
     assert "relativepath" not in serialized
+    assert "sha256" not in serialized
     assert "\\" not in serialized
 
     rendered_audio, _rendered_duration_ms = voice_reference_wav(
@@ -6400,6 +6399,12 @@ async def test_voice_profile_preview_uses_only_an_opaque_bounded_capability(monk
     async def render(grant):
         assert grant.profile_id == profile["profileId"]
         assert grant.duration_ms == 4_000
+        assert (
+            voice_component_routes._speaker_preview_path(
+                grant.meeting_id, grant.source, grant.mix_asset, verify_hash=True
+            )
+            == tmp_path / "meetings" / asset["relativePath"]
+        )
         return rendered_audio
 
     monkeypatch.setattr(voice_component_routes, "_render_speaker_profile_preview", render)
@@ -7408,6 +7413,63 @@ def test_smart_turn_usage_survives_bounded_live_session_history():
     assert components["turnDetection"]["failureCount"] == 1
 
 
+def _persist_meeting_playback(store, meeting_id, asset):
+    return store.add_audio_asset(
+        meeting_id,
+        kind=asset["kind"],
+        relative_path=asset["relativePath"],
+        codec="opus",
+        sample_rate=48_000,
+        channels=1,
+        duration_ms=asset["durationMs"],
+        byte_size=asset["byteSize"],
+        sha256=asset["sha256"],
+        track_manifest=asset["trackManifest"],
+    )
+
+
+def _retained_meeting_mix(tmp_path, meeting_id, source, duration_ms=4_000):
+    final = tmp_path / "meetings" / meeting_id / "final"
+    final.mkdir(parents=True, exist_ok=True)
+    recording = final / "playback.opus"
+    recording.write_bytes(b"OggS" + bytes(24) + b"OpusHead" + bytes(28))
+    return {
+        "kind": "playback_mix",
+        "relativePath": f"{meeting_id}/final/playback.opus",
+        "byteSize": recording.stat().st_size,
+        "sha256": hashlib.sha256(recording.read_bytes()).hexdigest(),
+        "codec": "opus",
+        "sampleRate": 48_000,
+        "channels": 1,
+        "durationMs": duration_ms,
+        "trackManifestVersion": 2,
+        "trackManifest": [
+            {
+                "source": source,
+                "streamIndex": 0,
+                "codec": "opus",
+                "sampleRate": 48_000,
+                "channels": 1,
+                "timelineOriginMs": 0,
+                "durationMs": duration_ms,
+                "sampleCount": 16 * duration_ms,
+                "pcmSha256": "a" * 64,
+                "equalityVerified": False,
+            }
+        ],
+    }
+
+
+class _ReprocessStore:
+    @staticmethod
+    def speaker_library_enabled():
+        return True
+
+    @staticmethod
+    def required_microphone_sources(_meeting_id):
+        return frozenset()
+
+
 def _ready_reprocess_detail(tmp_path: Path, meeting_id: str) -> dict:
     final_dir = tmp_path / "meetings" / meeting_id / "final"
     final_dir.mkdir(parents=True)
@@ -7441,6 +7503,7 @@ def _ready_reprocess_detail(tmp_path: Path, meeting_id: str) -> dict:
                         "source": "microphone",
                         "streamIndex": 0,
                         "codec": "flac",
+                        "timelineOriginMs": 0,
                         "durationMs": 4_000,
                         "sampleCount": 64_000,
                         "pcmSha256": "a" * 64,
@@ -7451,6 +7514,7 @@ def _ready_reprocess_detail(tmp_path: Path, meeting_id: str) -> dict:
             {
                 "kind": "playback_microphone",
                 "relativePath": f"{meeting_id}/final/microphone.opus",
+                "durationMs": 4_000,
                 "byteSize": microphone.stat().st_size,
                 "sha256": hashlib.sha256(microphone.read_bytes()).hexdigest(),
             },
@@ -7463,13 +7527,8 @@ async def test_reprocess_capabilities_require_current_models_and_valid_archive(m
     meeting_id = "a" * 32
     detail = _ready_reprocess_detail(tmp_path, meeting_id)
 
-    class Store:
-        @staticmethod
-        def speaker_library_enabled():
-            return True
-
     controller = SimpleNamespace(
-        _meeting_store=Store(),
+        _meeting_store=_ReprocessStore(),
         _speaker_model=SimpleNamespace(status=lambda: {"installed": True}),
     )
     monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
@@ -7486,7 +7545,129 @@ async def test_reprocess_capabilities_require_current_models_and_valid_archive(m
     malformed = await web_api._meeting_reprocessing_capabilities(controller, detail)
 
     assert malformed["fullTranscriptAvailable"] is False
-    assert "lossless" in malformed["fullTranscriptUnavailableReason"].lower()
+    assert "verified recording" in malformed["fullTranscriptUnavailableReason"].lower()
+
+    # A shorter mix must not reduce provider admission below the retained original.
+    archive = detail["audioAssets"][0]
+    archive["durationMs"] = archive["trackManifest"][0]["durationMs"] = 5_000
+    archive["trackManifest"][0]["sampleCount"] = 80_000
+    detail["audioAssets"].append(_retained_meeting_mix(tmp_path, meeting_id, "mixed", duration_ms=3_000))
+    monkeypatch.setattr(web_api, "meeting_max_duration_seconds", lambda *_args: 4)
+    limited = await web_api._meeting_reprocessing_capabilities(controller, detail)
+    assert not limited["fullTranscriptAvailable"]
+    assert "selected model" in limited["fullTranscriptUnavailableReason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_minutes,available", [(60, False), (61, True)])
+async def test_legacy_retranscription_uses_last_track_end_on_the_meeting_clock(
+    monkeypatch, tmp_path, limit_minutes, available
+):
+    meeting_id = "e" * 32
+    detail = _ready_reprocess_detail(tmp_path, meeting_id)
+    archive = detail["audioAssets"][0]
+    archive["trackManifest"].append(
+        {
+            **archive["trackManifest"][0],
+            "source": "system",
+            "streamIndex": 1,
+            "timelineOriginMs": 59 * 60_000,
+            "durationMs": 2 * 60_000,
+            "sampleCount": 2 * 60 * 16_000,
+        }
+    )
+    detail["audioAssets"] = [archive]
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "deepgram_async")
+    monkeypatch.setattr(web_api, "_provider_readiness_error", lambda _provider: None)
+    monkeypatch.setattr(web_api, "meeting_max_duration_seconds", lambda *_args: limit_minutes * 60)
+
+    capabilities = await web_api._meeting_reprocessing_capabilities(
+        SimpleNamespace(_meeting_store=_ReprocessStore()), detail
+    )
+
+    assert capabilities["fullTranscriptAvailable"] is available
+    if not available:
+        assert "60 minutes" in capabilities["fullTranscriptUnavailableReason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_source", ["mixed", "mic_clean"])
+async def test_reprocessing_requires_raw_audio_for_gap_in_clean_microphone(monkeypatch, tmp_path, old_source):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "microphone-gaps.db")
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "deepgram_async")
+    monkeypatch.setattr(web_api.Config, "VOICEPRINT_LIBRARY_OPT_IN", True)
+    monkeypatch.setattr(web_api, "_provider_readiness_error", lambda _provider: None)
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    try:
+        store.set_speaker_library_enabled(True)
+        meeting_id = store.create(MeetingCreate(title="Microphone coverage", consent_confirmed=True))["id"]
+        for source, seq, start, end in (
+            ("microphone", 0, 0, 4_000),
+            ("mic_clean", 0, 0, 1_000),
+            ("mic_clean", 1, 3_000, 4_000),
+        ):
+            store.add_audio_chunk(
+                meeting_id,
+                source=source,
+                sequence=seq,
+                relative_path=f"{meeting_id}/audio/{source}-{seq:06d}.wav",
+                started_at_ms=start,
+                ended_at_ms=end,
+            )
+        detail = _ready_reprocess_detail(tmp_path, meeting_id)
+        raw_archive = detail["audioAssets"][0]
+        detail["audioAssets"] = [_retained_meeting_mix(tmp_path, meeting_id, old_source)]
+        controller = SimpleNamespace(
+            _meeting_store=store, _speaker_model=SimpleNamespace(status=lambda: {"installed": True})
+        )
+        missing_raw = await web_api._meeting_reprocessing_capabilities(controller, detail)
+        assert not missing_raw["fullTranscriptAvailable"]
+        assert not missing_raw["speakerIdentityAvailable"]
+
+        detail["audioAssets"].append(raw_archive)
+        with_raw_archive = await web_api._meeting_reprocessing_capabilities(controller, detail)
+        assert with_raw_archive["fullTranscriptAvailable"]
+        assert not with_raw_archive["speakerIdentityAvailable"]
+    finally:
+        database._close_all_connections()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,speaker_ready", [("mixed", False), ("mic_clean", True), ("system", False)])
+async def test_reprocessing_from_single_retained_opus(monkeypatch, tmp_path, source, speaker_ready):
+    meeting_id = "d" * 32
+    detail = _ready_reprocess_detail(tmp_path, meeting_id)
+    mix = _retained_meeting_mix(tmp_path, meeting_id, source)
+    detail["audioAssets"] = [mix]
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_api.Config, "VOICEPRINT_LIBRARY_OPT_IN", True)
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "deepgram_async")
+    monkeypatch.setattr(web_api, "_provider_readiness_error", lambda _provider: None)
+    controller = SimpleNamespace(
+        _meeting_store=_ReprocessStore(),
+        _speaker_model=SimpleNamespace(status=lambda: {"installed": True}),
+    )
+    caps = await web_api._meeting_reprocessing_capabilities(controller, detail)
+    assert caps["fullTranscriptAvailable"]
+    assert caps["speakerIdentityAvailable"] is speaker_ready
+    if source == "mixed":
+        assert "combined recording" in caps["speakerIdentityUnavailableReason"]
+
+    monkeypatch.setattr(web_api, "meeting_max_duration_seconds", lambda *_args: 3)
+    caps = await web_api._meeting_reprocessing_capabilities(controller, detail)
+    assert not caps["fullTranscriptAvailable"]
+    assert "selected model" in caps["fullTranscriptUnavailableReason"]
+
+    mix["relativePath"] = f"{meeting_id}/final/microphone.opus"
+    caps = await web_api._meeting_reprocessing_capabilities(controller, detail)
+    assert not caps["fullTranscriptAvailable"]
+    assert "verified recording" in caps["fullTranscriptUnavailableReason"]
+    assert not caps["speakerIdentityAvailable"]
 
 
 @pytest.mark.asyncio
@@ -7494,18 +7675,13 @@ async def test_reprocess_capabilities_expose_and_gate_the_active_speaker_task(mo
     meeting_id = "f" * 32
     detail = _ready_reprocess_detail(tmp_path, meeting_id)
 
-    class Store:
-        @staticmethod
-        def speaker_library_enabled():
-            return True
-
     gate = asyncio.Event()
     task = asyncio.create_task(
         gate.wait(),
         name=f"meeting-speaker-refresh-{meeting_id[:8]}",
     )
     controller = SimpleNamespace(
-        _meeting_store=Store(),
+        _meeting_store=_ReprocessStore(),
         _speaker_model=SimpleNamespace(status=lambda: {"installed": True}),
         _meeting_tasks={meeting_id: task},
     )
@@ -7611,13 +7787,8 @@ async def test_reprocess_capabilities_accept_analysis_failed_and_require_playbac
     detail = _ready_reprocess_detail(tmp_path, meeting_id)
     detail["state"] = "analysis_failed"
 
-    class Store:
-        @staticmethod
-        def speaker_library_enabled():
-            return True
-
     controller = SimpleNamespace(
-        _meeting_store=Store(),
+        _meeting_store=_ReprocessStore(),
         _speaker_model=SimpleNamespace(status=lambda: {"installed": True}),
     )
     monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
@@ -7660,13 +7831,8 @@ async def test_speaker_reprocess_requires_system_speaker_but_not_microphone_spea
         "sha256": hashlib.sha256(system_path.read_bytes()).hexdigest(),
     }
 
-    class Store:
-        @staticmethod
-        def speaker_library_enabled():
-            return True
-
     controller = SimpleNamespace(
-        _meeting_store=Store(),
+        _meeting_store=_ReprocessStore(),
         _speaker_model=SimpleNamespace(status=lambda: {"installed": True}),
     )
     monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
@@ -7689,7 +7855,7 @@ async def test_speaker_reprocess_returns_accepted_without_waiting_for_local_mode
     started = asyncio.Event()
     finish = asyncio.Event()
 
-    class Store:
+    class Store(_ReprocessStore):
         @staticmethod
         def detail(_meeting_id):
             assert _meeting_id == meeting_id
@@ -7746,11 +7912,12 @@ async def test_speaker_reprocess_returns_accepted_without_waiting_for_local_mode
 async def test_full_reprocess_reserves_current_settings_and_opens_worker_gate(monkeypatch, tmp_path):
     meeting_id = "c" * 32
     detail = _ready_reprocess_detail(tmp_path, meeting_id)
+    detail["audioAssets"] = [_retained_meeting_mix(tmp_path, meeting_id, "mixed")]
     detail["state"] = "analysis_failed"
     reserved = {}
     broadcasts = []
 
-    class Store:
+    class Store(_ReprocessStore):
         @staticmethod
         def detail(_meeting_id):
             return detail

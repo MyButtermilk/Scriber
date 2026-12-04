@@ -362,8 +362,8 @@ Meetings:
    colliding with the preceding `.partial.wav`. A rejected native command
    disarms the boundary, while unplanned reader/storage failures still reach the
    capture watchdog. Stop and default-device reconnect use the same ordering.
-   Stop then validates chunk hashes/headers, builds FLAC multitrack and Opus
-   playback assets, and runs final provider transcription. Provider-native word
+   Stop then validates chunk hashes/headers, prepares the individual audio
+   tracks and a synchronized Opus mix, and runs final provider transcription. Provider-native word
    or utterance times become canonical segments; explicitly marked estimated
    timing is used only when a provider has no structured timestamps. The
    verified duration is passed into the frozen route so upload, batch, and poll
@@ -391,12 +391,11 @@ Audio format is intentionally tiered rather than conflated with model input:
   PCM frames. Compression is never inserted into this latency-sensitive branch.
 - Recoverable 30-second work chunks remain 16-kHz mono PCM until their two-phase
   publication and the canonical transcript commit are proven durable.
-- The long-lived reprocessing archive is the verified Matroska/FLAC multitrack.
-  Playback has a timeline-aligned Opus mix plus internal clean-microphone and
-  system derivatives. User-facing transcript, citation, and speaker-sample
-  playback always uses the complete mix; isolated derivatives are not exposed
-  as mute/source controls. FLAC remains lossless for future STT/diarization and
-  Opus is not treated as canonical model evidence.
+- The retained Meeting recording is `final/playback.opus`. It starts at Meeting
+  time zero and combines the clean microphone and system audio when both are
+  present. Its manifest distinguishes mixed audio, microphone-only capture and
+  system-only capture or import. Transcript playback, citation seeks and audio
+  export use that same recording.
 - Finalization prepares sources sequentially. It concatenates one source to a
   task-scoped PCM WAV, hashes its canonical decoded samples, encodes a
   `*.work.flac`, decodes that FLAC again to prove sample-count and PCM-hash
@@ -409,32 +408,24 @@ Audio format is intentionally tiered rather than conflated with model input:
   job-scoped decoded WAV per track and delete it in a `finally` boundary. A
   failed FLAC encode keeps the source WAV for retry and never replaces a prior
   verified working track with a partial file.
-- After artifact commit and archive verification, redundant WAV chunks/final
-  WAVs move through durable `purge_pending -> purged` only after the Meeting is
-  durably `ready`. Maintenance resumes interrupted purges after rechecking the
-  canonical head and every required archive/playback hash. Retry and optional
-  local consumers materialize only the required FLAC stream as a task-scoped
-  WAV when their runtime contract cannot consume FLAC directly.
-
-Archive verification is semantic, not just a file checksum. Each lossless track
-manifest carries source, stream index, sample count, timeline origin, and a hash
-of canonical decoded `s16le` PCM. Before WAV purge, the archived stream is
-decoded and must reproduce that sample count and PCM hash; ffprobe codec checks
-and an archive-file SHA-256 alone cannot detect a swapped or truncated track.
-
-Direct 30-second WebM/Opus capture is not the default: WebM is a container, Opus
-is lossy, and independently encoded chunks add codec pre-skip/end-trim mapping
-to the first-class Meeting clock. A compact Opus-only archive may be offered
-later only after multilingual STT and speaker-diarization quality tests prove an
-acceptable regression and the UI discloses loss of lossless reprocessing.
+- Once the canonical transcript and the `ready` state have committed,
+  maintenance verifies the Opus file, its digest, source coverage and duration
+  before retiring capture WAVs, working FLACs and legacy multitrack or isolated
+  playback assets. A failed or interrupted finalization keeps its recovery
+  sources. Cleanup can resume after an interruption.
+- Full retranscription uses the retained Opus recording. Its padded duration is
+  the provider input duration. A combined recording yields a single `mixed`
+  source, while a single-input recording retains its physical source. Older
+  recordings can still use their verified Matroska/FLAC archive. Each legacy
+  stream carries its source, timeline origin, sample count and decoded PCM
+  digest for reopening.
 
 Provider transport is separate from both capture and archive. A frozen route
 may create a provider-specific, job-scoped lossy upload derivative; notably
 Soniox async prefers WebM/Opus over a large WAV upload. The derivative is made
 from verified local evidence, recorded as
-`webm_opus_task_derivative` in the immutable RouteSnapshot, deleted in a
-cancellation-safe provider-release boundary, and never promoted to the lossless
-archive. Meeting finalization applies this policy independently to each missing
+`webm_opus_task_derivative` in the immutable RouteSnapshot and deleted in a
+cancellation-safe provider-release boundary. Meeting finalization applies this policy independently to each missing
 track; a recovered track StageResult therefore never repeats either encoding or
 the paid provider call. An individual microphone or system call may validly
 return no speech; that track contributes no synthetic segment when another
@@ -456,9 +447,8 @@ provider track result and its `track_derivation` provenance.
 
 The storage budget is explicit: 16-kHz, signed-16-bit mono PCM is 115.2 MB per
 hour per track (decimal), so raw mic + clean mic + system peak at 345.6 MB/hour
-before temporary finalization copies. A 64-kbit/s Opus mix is about 28.8 MB/hour;
-FLAC size is content-dependent and is never estimated as a fixed retention
-guarantee. The Meeting capability response treats six GiB of currently free
+before temporary finalization copies. A 64-kbit/s Opus mix is about 28.8 MB/hour.
+The Meeting capability response treats six GiB of currently free
 runtime-volume space as the five-hour readiness floor and also reports an
 estimated capture duration after reserving two GiB for finalization. This is a
 preflight guardrail, not a retention-size promise. It becomes a green five-hour
@@ -492,14 +482,15 @@ bytes.
    finalization, analysis, retries, and recovery preserve it. Only an actual
    transition back to recording clears it so the next Stop records a new end.
    A completed Meeting in either `ready` or `analysis_failed` may be processed
-   again from retained evidence. Speaker-only refresh never calls an STT
-   provider: it verifies the persisted Opus playback asset and its SHA-256,
-   reruns local Voice Library matching, and swaps the identity observations
-   atomically. Microphone segments may use the deterministic microphone-speaker
+   again from retained evidence. Speaker-only refresh verifies an Opus recording
+   attributable to the microphone or system source, checks its SHA-256, reruns
+   local Voice Library matching, and swaps the identity observations atomically.
+   The same source requirement applies when creating a missing Voice Library
+   preview from Meeting audio. Microphone segments may use the deterministic microphone-speaker
    identity even when a provider did not emit a speaker id; system segments are
    eligible only when diarization produced a nonempty speaker id. Full
    retranscription freezes the provider and model currently selected in
-   Settings, reopens the verified lossless FLAC archive, and preserves the old
+   Settings, reopens the verified mix or a legacy FLAC archive, and preserves the old
    canonical transcript until the new artifact commits. If the process exits
    after that artifact commit but before the Meeting projection, retry projects
    the already-paid artifact instead of calling the provider again. Recovery
@@ -1488,7 +1479,7 @@ Key modules:
 - `src/native_overlay.py`: backend facade for the Tauri-owned recording overlay
   controlled through private shell IPC.
 - `src/meeting_capture.py`, `src/meeting_finalizer.py`: durable meeting chunks,
-  canonical provider-timed transcript, multitrack assets, and final analysis.
+  canonical provider-timed transcript, retained Opus recording, and final analysis.
 - `src/data/meeting_store.py`: normalized meeting workflow, speakers, notes,
   outputs, deliveries, FTS, retention, and recovery state.
 - `src/outlook_calendar.py`, `src/speaker_intelligence.py`: optional PKCE/delta
