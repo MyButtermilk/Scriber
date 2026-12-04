@@ -4,8 +4,6 @@ import io
 import json
 import threading
 import wave
-from email.parser import BytesParser
-from email.policy import default
 from functools import partial
 
 import pytest
@@ -26,6 +24,7 @@ from src.cloud_async_stt import (
     gemini_transcript_payload_to_text,
     openai_transcript_payload_to_text,
     speechmatics_transcript_payload_to_text,
+    transcribe_openrouter_file,
     transcribe_with_deepgram_pre_recorded,
     transcribe_with_gemini_audio,
     transcribe_with_openai_audio_transcription,
@@ -119,8 +118,8 @@ def test_openrouter_json_body_reads_audio_in_bounded_base64_chunks():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [None, "microsoft/mai-transcribe-1.5"])
-async def test_openrouter_mai_uses_dedicated_json_stt_contract_without_openai_only_fields(model):
+@pytest.mark.parametrize("model", [None, "microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"])
+async def test_openrouter_wav_file_preserves_model_specific_json_contract(model, tmp_path):
     class Response:
         status = 200
 
@@ -146,33 +145,37 @@ async def test_openrouter_mai_uses_dedicated_json_stt_contract_without_openai_on
 
     session = Session()
     audio = b"RIFF-openrouter-test-audio"
-    payload = await transcribe_with_openrouter_audio_transcription(
+    wav = tmp_path / "dictation.wav"
+    wav.write_bytes(audio)
+    payload = await transcribe_openrouter_file(
         session=session,
         api_key="openrouter-secret",
-        audio_source=audio,
-        filename="dictation.wav",
+        path=wav,
         content_type="audio/wav",
         **({"model": model} if model is not None else {}),
         language="de-DE",
+        request_word_timestamps=True,
     )
     request = json.loads(session.raw_body)
 
     assert session.url == OPENROUTER_STT_URL
     assert session.headers["Authorization"] == "Bearer openrouter-secret"
     assert session.headers["Content-Type"] == "application/json"
+    if model is None:
+        assert request.pop("timestamp_granularities") == ["word"]
+        assert request.pop("provider") == {
+            "options": {"azure": {"enhancedMode": {"enabled": True, "modelOptions": {"transcribeStyle": "clean"}}}}
+        }
     assert request == {
-        "model": model or "microsoft/mai-transcribe-2",
+        "model": model or "microsoft/mai-transcribe-2.5",
         "input_audio": {
             "data": base64.b64encode(audio).decode("ascii"),
             "format": "wav",
         },
-        "response_format": "json",
+        "response_format": "verbose_json" if model is None else "json",
         "temperature": 0,
         "language": "de",
     }
-    assert "timestamp_granularities" not in request
-    assert "prompt" not in request
-    assert "verbose_json" not in session.raw_body.decode("ascii")
     assert payload["text"] == "Hallo von MAI"
 
 
@@ -234,14 +237,18 @@ async def test_openrouter_live_wav_uploads_real_mp3_and_cleans_on_every_exit(mon
         def post(self, url, **kwargs):
             self.calls += 1
             self.body = kwargs["data"]
-            request = BytesParser(policy=default).parsebytes(
-                f"Content-Type: {kwargs['headers']['Content-Type']}\r\n\r\n".encode() + self.body.read()
-            )
             assert url == OPENROUTER_STT_URL
-            file_part = next(part for part in request.iter_parts() if part.get_filename())
-            assert file_part.get_filename() == "audio.mp3"
-            assert file_part.get_content_type() == "audio/mpeg"
-            audio = file_part.get_payload(decode=True)
+            assert kwargs["headers"]["Content-Type"] == "application/json"
+            request = json.load(self.body)
+            assert request["model"] == "microsoft/mai-transcribe-2.5"
+            assert request["provider"]["options"]["azure"]["enhancedMode"] == {
+                "enabled": True,
+                "modelOptions": {"transcribeStyle": "clean"},
+            }
+            assert request["response_format"] == "json"
+            assert "timestamp_granularities" not in request
+            assert request["input_audio"]["format"] == "mp3"
+            audio = base64.b64decode(request["input_audio"]["data"], validate=True)
             assert len(audio) < len(original)
             # Inspect the real encoded payload, not merely its filename/label.
             uploaded = tmp_path / "uploaded.mp3"

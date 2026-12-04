@@ -266,37 +266,42 @@ Use completed-audio processing for long recordings, file imports, and providers 
 
 ### Microsoft MAI through Azure or one OpenRouter key
 
-Microsoft MAI-Transcribe-2 can use either the separate direct Azure setup or
-the OpenRouter option. With OpenRouter, the same API key covers MAI
+Microsoft MAI-Transcribe-2.5 is the default for both Azure direct and
+OpenRouter. With OpenRouter, the same API key covers MAI
 transcription and Scriber's existing OpenRouter summaries and post-processing.
+Scriber enables enhanced mode and requests clean text on both routes.
+Azure direct uses your Speech resource's own key and region. Microsoft lists
+65 supported languages, including German, and supports vocabulary hints for
+specialized terms. [Azure Speech setup and supported regions](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe?pivots=programming-language-rest)
+
 File and YouTube imports that need conversion use compact mono 64-kbit/s MP3
 for OpenRouter. Files that fit the provider's request limits stay intact.
-OpenRouter's multipart limit is 25 MB; the direct Microsoft REST endpoint
+OpenRouter's 25 MB JSON request limit leaves room for up to 18,746,928 bytes of
+MP3 audio per request after base64 encoding. The direct Microsoft REST endpoint
 requires less than 250 MB and less than two hours per request. Larger recordings
 use verified parts with short overlapping context, preferably cut at pauses.
-MAI-Transcribe-2 word timestamps help join matching speech on the original
+MAI-Transcribe-2.5 word timestamps help join matching speech on the original
 timeline. Uncertain boundaries remain visible for review; Scriber does not
-rewrite them with a language model. MAI-Transcribe-1.5 retains its separate
-text-only response contract.
+rewrite them with a language model. Resuming a saved job preserves the model
+and response format originally selected for the job.
 Successful File-job parts are saved before the next request. Eligible failed or
 stopped jobs can resume from their saved parts; a request whose remote outcome
 is unknown is blocked from automatic replay. See the
 [provider limits and recovery contract](docs/ARCHITECTURE.md#provider-boundary)
 for the exact boundaries and remaining limitations.
-The published limited-time model price is **$0.10 per audio hour through the
-end of 2026**.
-The Azure direct option is also recommended for Meeting final transcription:
-MAI-Transcribe-2 supplies native speaker separation, word timestamps, and clean
+Microsoft lists **$0.10 per audio hour through the end of 2026**.
+[Microsoft model and pricing](https://microsoft.ai/models/mai-transcribe-2-5/)
+
+Scriber recommends Azure direct for Meeting final transcription.
+MAI-Transcribe-2.5 supplies native speaker separation, word timestamps, and clean
 text. Optional live Meeting captions still use Soniox. A recorded Meeting has
 two audio tracks, so final transcription is estimated at **$0.20 per meeting
 hour**, plus live-caption costs when enabled; a single imported audio track is
 **$0.10 per audio hour**.
-[Microsoft's launch pricing announcement](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/mai-transcribe-2-highest-quality-transcription-at-the-fastest-speed-and-lowest-c/4550972)
-specifies December 31, 2026 as the end of the introductory price.
 OpenRouter currently charges **5.5% (minimum $0.80) on standard credit
 purchases** or **5% on cryptocurrency purchases**; this is an account-funding
 fee, not a markup on the model's inference price.
-[See the OpenRouter model page.](https://openrouter.ai/microsoft/mai-transcribe-2)
+[See the OpenRouter model page.](https://openrouter.ai/microsoft/mai-transcribe-2.5)
 [See the OpenRouter fee details.](https://openrouter.ai/docs/faq)
 
 ### Meta Muse Voice Transcribe

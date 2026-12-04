@@ -15,6 +15,7 @@ from typing import Any
 
 from src.config import Config
 from src.core.provider_audio_formats import (
+    OPENROUTER_MAI_STRUCTURED_MODELS,
     AudioInputFormat,
     AudioSelectionMode,
     ProviderAudioRouteKind,
@@ -160,7 +161,7 @@ def provider_batch_model(provider: str) -> str:
         "meta_stt_async": Config.META_STT_MODEL,
         "smallest": "pulse",
         "smallest_async": "pulse",
-        "azure_mai": getattr(Config, "AZURE_MAI_MODEL", "MAI-Transcribe-2"),
+        "azure_mai": Config.AZURE_MAI_MODEL,
         "gemini_stt": Config.GEMINI_STT_MODEL,
         "gemini_realtime": Config.GEMINI_REALTIME_STT_MODEL,
         "groq": "whisper-large-v3-turbo",
@@ -213,7 +214,7 @@ def freeze_provider_route(
         "meta_stt_async",
     }
     resolved_model = str(model or provider_batch_model(key)).strip()
-    openrouter_words = key == "openrouter_stt" and resolved_model == "microsoft/mai-transcribe-2"
+    openrouter_words = key == "openrouter_stt" and resolved_model in OPENROUTER_MAI_STRUCTURED_MODELS
     final_text_only = key in {"modulate", "modulate_async"} or (key == "openrouter_stt" and not openrouter_words)
     streaming_only = key in {
         "assemblyai_realtime",
@@ -353,10 +354,8 @@ def freeze_provider_route(
     ):
         raise UnsupportedProviderAudioRoute("Provider endpoint fingerprint is invalid.")
 
-    # OpenRouter's Microsoft MAI transcription contract does not expose a
-    # prompt or phrase-list field. Keep the frozen execution evidence aligned
-    # with the bytes actually sent so later vocabulary changes cannot block an
-    # otherwise identical file or Meeting recovery.
+    # Scriber sends custom vocabulary only on the direct Azure MAI route.
+    # Keep OpenRouter's frozen evidence aligned with the actual request.
     resolved_custom_vocab = (
         "" if key == "openrouter_stt" else str(Config.CUSTOM_VOCAB if custom_vocab is None else custom_vocab)
     )

@@ -1,8 +1,8 @@
+import base64
 import hashlib
 import io
+import json
 import shutil
-from email.parser import BytesParser
-from email.policy import default
 from pathlib import Path
 
 import aiohttp
@@ -71,6 +71,7 @@ async def test_eighteen_mib_mp3_reaches_http_byte_for_byte_without_base64(monkey
                 audio_source=source,
                 filename="private-meeting.mp3",
                 content_type="audio/mpeg",
+                model="microsoft/mai-transcribe-2",
                 language="de",
             )
         assert result == {"text": "Uploaded MP3"}
@@ -114,16 +115,21 @@ async def test_video_extraction_preparation_and_upload_contain_real_mp3(monkeypa
 
     class Session:
         def post(self, _url, **kwargs):
-            message = BytesParser(policy=default).parsebytes(
-                f"Content-Type: {kwargs['headers']['Content-Type']}\r\n\r\n".encode() + kwargs["data"].read()
-            )
-            part = next(part for part in message.iter_parts() if part.get_filename())
-            captured["bytes"] = part.get_payload(decode=True)
-            assert part.get_content_type() == "audio/mpeg"
+            assert kwargs["headers"]["Content-Type"] == "application/json"
+            body = json.load(kwargs["data"])
+            assert body["model"] == "microsoft/mai-transcribe-2.5"
+            assert body["provider"]["options"]["azure"]["enhancedMode"] == {
+                "enabled": True,
+                "modelOptions": {"transcribeStyle": "clean"},
+            }
+            assert body["response_format"] == "verbose_json"
+            assert body["timestamp_granularities"] == ["word"]
+            assert body["input_audio"]["format"] == "mp3"
+            captured["bytes"] = base64.b64decode(body["input_audio"]["data"], validate=True)
             return Response()
 
     async with audio_prepare.prepare_provider_audio_file(
-        extracted, provider="openrouter_stt", model="microsoft/mai-transcribe-2"
+        extracted, provider="openrouter_stt", model="microsoft/mai-transcribe-2.5"
     ) as prepared:
         assert prepared.selected_format == AudioInputFormat.MP3
         expected = prepared.path.read_bytes()
@@ -135,6 +141,7 @@ async def test_video_extraction_preparation_and_upload_contain_real_mp3(monkeypa
                 filename=prepared.path.name,
                 content_type=prepared.content_type,
                 language="de",
+                request_word_timestamps=True,
             )
         assert captured["bytes"] == expected
         generated = prepared.path

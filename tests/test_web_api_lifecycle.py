@@ -1964,7 +1964,7 @@ async def test_settings_selects_openrouter_mai_stt_with_the_shared_key(monkeypat
     assert web_api.Config.OPENROUTER_API_KEY == "one-openrouter-key"
     assert settings["defaultSttService"] == "openrouter_stt"
     assert settings["apiKeys"]["openrouter"] == "one-openrouter-key"
-    assert settings["transcriptionProviderModels"]["openrouter_stt"] == "microsoft/mai-transcribe-2"
+    assert settings["transcriptionProviderModels"]["openrouter_stt"] == "microsoft/mai-transcribe-2.5"
 
     ctl.shutdown()
 

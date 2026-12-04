@@ -324,14 +324,14 @@ class Config:
         "whisper-1",
     }
     DEFAULT_ELEVENLABS_RT_MODEL = "scribe_v3_live"
-    DEFAULT_AZURE_MAI_MODEL = "MAI-Transcribe-2"
-    DEFAULT_OPENROUTER_STT_MODEL = "microsoft/mai-transcribe-2"
+    DEFAULT_AZURE_MAI_MODEL = "MAI-Transcribe-2.5"
+    DEFAULT_OPENROUTER_STT_MODEL = "microsoft/mai-transcribe-2.5"
     DEFAULT_GEMINI_STT_MODEL = "gemini-3.5-transcribe"
     DEFAULT_GEMINI_REALTIME_STT_MODEL = "gemini-3.5-transcribe-live"
     DEFAULT_META_STT_MODEL = "muse-voice-transcribe-1.0"
     META_STT_MODEL = os.getenv("SCRIBER_META_STT_MODEL", DEFAULT_META_STT_MODEL)
     _LEGACY_DEFAULT_GEMINI_STT_MODELS: ClassVar[set[str]] = {"gemini-2.5-flash"}
-    _LEGACY_DEFAULT_AZURE_MAI_MODELS: ClassVar[set[str]] = {"mai-transcribe-1.5"}
+    _LEGACY_DEFAULT_AZURE_MAI_MODELS: ClassVar[set[str]] = {"mai-transcribe-1.5", "MAI-Transcribe-2"}
 
     # API Keys
     SONIOX_API_KEY = os.getenv("SONIOX_API_KEY")

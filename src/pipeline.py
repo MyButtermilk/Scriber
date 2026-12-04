@@ -4039,7 +4039,7 @@ class ScriberPipeline:
                 route_kind=ProviderAudioRouteKind.BATCH,
             )
             azure_region = validate_azure_mai_region(
-                self._execution_provider_region(getattr(Config, "AZURE_MAI_REGION", None))
+                self._execution_provider_region(getattr(Config, "AZURE_MAI_REGION", None)), model=bound_model
             )
             self._bind_execution_provider_endpoint(f"azure-mai-region:{azure_region}")
             return AzureMaiTranscribeSTTService(
@@ -5468,8 +5468,9 @@ class ScriberPipeline:
                 if not api_key:
                     raise ValueError("Azure MAI Speech key is missing")
 
+                bound_model = self._execution_model(Config.AZURE_MAI_MODEL)
                 region = validate_azure_mai_region(
-                    self._execution_provider_region(getattr(Config, "AZURE_MAI_REGION", None))
+                    self._execution_provider_region(getattr(Config, "AZURE_MAI_REGION", None)), model=bound_model
                 )
                 self._bind_execution_provider_endpoint(f"azure-mai-region:{region}")
                 if self.on_progress:
@@ -5487,7 +5488,7 @@ class ScriberPipeline:
                             region=region,
                             content_type=content_type if capability_prepared else azure_mai_content_type(upload_path),
                             language=self._execution_language(),
-                            model=self._execution_model(Config.AZURE_MAI_MODEL),
+                            model=bound_model,
                             custom_vocab=self._execution_custom_vocab(),
                             diarize=self.direct_file_speaker_diarization,
                             on_progress=self.on_progress,

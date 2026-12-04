@@ -187,7 +187,9 @@ def test_unknown_model_and_custom_endpoint_fail_closed():
         resolve_batch_provider_audio_capabilities("unknown", "default")
 
 
-@pytest.mark.parametrize("model", ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"])
+@pytest.mark.parametrize(
+    "model", ["microsoft/mai-transcribe-2.5", "microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"]
+)
 def test_openrouter_mai_is_active_with_exact_formats_and_never_inherits_generic_opus(model):
     capability = resolve_provider_audio_capabilities(
         "openrouter_stt",

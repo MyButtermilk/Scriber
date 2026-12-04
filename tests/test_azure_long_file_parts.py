@@ -66,7 +66,13 @@ async def transcribe_file(path, **kwargs):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "diarize", "requests_words"),
-    [("MAI-Transcribe-2", False, True), ("MAI-Transcribe-2", True, True), ("mai-transcribe-1.5", False, False)],
+    [
+        ("MAI-Transcribe-2.5", False, True),
+        ("MAI-Transcribe-2.5", True, True),
+        ("MAI-Transcribe-2", False, True),
+        ("MAI-Transcribe-2", True, True),
+        ("mai-transcribe-1.5", False, False),
+    ],
 )
 async def test_azure_whole_mp3_unchanged_at_both_limits(monkeypatch, mp3_recording, model, diarize, requests_words):
     original = mp3_recording.read_bytes()

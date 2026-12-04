@@ -182,6 +182,15 @@ async function mountLoaded(settings: Record<string, unknown> = {}) {
   return view;
 }
 
+it.each([
+  [undefined, "MAI-Transcribe-2.5"],
+  ["MAI-Transcribe-2", "MAI-Transcribe-2"],
+])("loads the Azure model field for saved value %s", async (savedModel, expectedModel) => {
+  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } });
+  fireEvent.click(view.container.querySelector('[data-credential-id="Azure"]')!);
+  expect(screen.getByPlaceholderText("MAI-Transcribe-2.5")).toHaveValue(expectedModel);
+});
+
 function cleanupPromptField(locale: "de" | "en"): HTMLTextAreaElement {
   // The multi-line default prompt is the field's placeholder; compare it exactly.
   const field = Array.from(document.querySelectorAll("textarea")).find(

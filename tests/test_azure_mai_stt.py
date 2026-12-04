@@ -33,7 +33,8 @@ from src.runtime.media_tools import find_media_tool
 
 
 @pytest.mark.asyncio
-async def test_native_diarization_rejection_reopens_file_for_one_clean_fallback(tmp_path):
+@pytest.mark.parametrize("model", ["MAI-Transcribe-2", "MAI-Transcribe-2.5"])
+async def test_native_diarization_rejection_reopens_file_for_one_clean_fallback(tmp_path, model):
     audio = tmp_path / "podcast.mp3"
     audio.write_bytes(b"complete audio")
     definitions = []
@@ -59,7 +60,7 @@ async def test_native_diarization_rejection_reopens_file_for_one_clean_fallback(
         region="northeurope",
         content_type="audio/mpeg",
         language="de",
-        model="MAI-Transcribe-2",
+        model=model,
         diarize=True,
         raw_transport=transport,
     )
@@ -198,7 +199,7 @@ def test_azure_mai_service_initializes_complete_pipecat_1_5_settings():
         language="auto",
     )
 
-    assert service._settings.model == "MAI-Transcribe-2"
+    assert service._settings.model == "MAI-Transcribe-2.5"
     assert service._settings.language is None
 
 
@@ -227,30 +228,29 @@ def test_azure_mai_capture_time_candidate_is_frozen_per_service(monkeypatch):
     assert service._capture_encoder is None
 
 
-def test_validate_azure_mai_region_rejects_unsupported():
-    assert validate_azure_mai_region("northeurope") == "northeurope"
-    assert validate_azure_mai_region("southeastasia") == "southeastasia"
-    try:
-        validate_azure_mai_region("westeurope")
-    except ValueError as exc:
-        assert "not supported" in str(exc)
-        assert "northeurope" in str(exc)
-    else:
-        raise AssertionError("Expected unsupported MAI region to fail")
+@pytest.mark.parametrize("model", ["MAI-Transcribe-2", "MAI-Transcribe-2.5"])
+def test_azure_mai_validates_regions_for_the_selected_model(model):
+    assert validate_azure_mai_region("northeurope", model=model) == "northeurope"
+    assert validate_azure_mai_region("southeastasia", model=model) == "southeastasia"
+    assert validate_azure_mai_region("WestEurope", model=model) == "westeurope"
+    with pytest.raises(ValueError, match="not supported.*northeurope"):
+        validate_azure_mai_region("germanywestcentral", model=model)
+    with pytest.raises(ValueError, match="not supported"):
+        validate_azure_mai_region("westeurope", model="mai-transcribe-1.5")
 
 
 def test_build_azure_mai_definition_sets_model_and_optional_locale():
     assert build_azure_mai_definition("auto", custom_vocab="") == {
         "enhancedMode": {
             "enabled": True,
-            "model": "MAI-Transcribe-2",
+            "model": "MAI-Transcribe-2.5",
             "modelOptions": {"transcribeStyle": "clean"},
         }
     }
     assert build_azure_mai_definition("de", custom_vocab="") == {
         "enhancedMode": {
             "enabled": True,
-            "model": "MAI-Transcribe-2",
+            "model": "MAI-Transcribe-2.5",
             "modelOptions": {"transcribeStyle": "clean"},
         },
         "locales": ["de"],
@@ -258,7 +258,7 @@ def test_build_azure_mai_definition_sets_model_and_optional_locale():
 
 
 def test_azure_mai_model_can_be_overridden(monkeypatch):
-    assert azure_mai_model("") == "MAI-Transcribe-2"
+    assert azure_mai_model("") == "MAI-Transcribe-2.5"
 
     monkeypatch.setattr("src.azure_mai_stt.Config.AZURE_MAI_MODEL", "mai-transcribe-1")
     assert build_azure_mai_definition("en", custom_vocab="")["enhancedMode"]["model"] == "mai-transcribe-1"
@@ -289,8 +289,10 @@ def test_azure_mai_phrase_list_uses_custom_vocab_for_transcribe_2():
     assert "phraseList" not in old_model_definition
 
 
-def test_azure_mai_two_requests_native_speakers_and_word_timestamps():
-    definition = build_azure_mai_definition("de", model="MAI-Transcribe-2", custom_vocab="Scriber", diarize=True)
+@pytest.mark.parametrize("model", ["MAI-Transcribe-2", "MAI-Transcribe-2.5"])
+def test_azure_mai_requests_native_speakers_and_word_timestamps(model):
+    definition = build_azure_mai_definition("de", model=model, custom_vocab="Scriber", diarize=True)
+    assert definition["enhancedMode"]["model"] == model
     assert definition["diarization"] == {"enabled": True}
     assert definition["enhancedMode"]["modelOptions"]["timestamps"] == "word"
     assert definition["phraseList"] == {"phrases": ["Scriber"]}

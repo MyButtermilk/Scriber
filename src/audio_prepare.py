@@ -23,6 +23,7 @@ from typing import Any, BinaryIO
 from uuid import uuid4
 
 from src.core.provider_audio_formats import (
+    AZURE_MAI_STRUCTURED_MODELS,
     AudioInputFormat,
     AudioInputSelection,
     AudioSelectionMode,
@@ -327,7 +328,7 @@ def resolve_provider_audio_selection(
     )
     if (
         provider == "azure_mai"
-        and model.casefold() == "mai-transcribe-2"
+        and model.casefold() in AZURE_MAI_STRUCTURED_MODELS
         and selection.mode == AudioSelectionMode.ORIGINAL_PASSTHROUGH
         and probe.audio_format == AudioInputFormat.MP3
         and probe.has_id3_metadata
@@ -432,9 +433,11 @@ async def prepare_provider_audio_file(
         selected = frozen_selection
 
     if selected.mode == AudioSelectionMode.AUDIO_ONLY_REMUX and (
-        provider != "azure_mai" or model.casefold() != "mai-transcribe-2" or probe.audio_format != AudioInputFormat.MP3
+        provider != "azure_mai"
+        or model.casefold() not in AZURE_MAI_STRUCTURED_MODELS
+        or probe.audio_format != AudioInputFormat.MP3
     ):
-        raise ProviderAudioPreparationError("Audio-only remux requires the exact Azure MAI-2 MP3 route.")
+        raise ProviderAudioPreparationError("Audio-only remux requires a supported Azure MAI MP3 route.")
 
     generated = selected.mode != AudioSelectionMode.ORIGINAL_PASSTHROUGH
     generated_path: Path | None = None

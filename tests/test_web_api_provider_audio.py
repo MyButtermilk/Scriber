@@ -259,12 +259,12 @@ async def test_openrouter_mai_freezes_exact_model_route_and_endpoint(monkeypatch
     persisted = controller._job_execution_route(route)
     snapshot_options = route.snapshot_draft().request_options
 
-    assert route.model == "microsoft/mai-transcribe-2"
+    assert route.model == "microsoft/mai-transcribe-2.5"
     assert route.provider_route == "audio_transcriptions"
     assert route.response_shape == "verbose_json_words"
     assert route.timestamp_mode == "word"
     assert route.diarization_mode == "local_fallback_if_enabled"
-    assert route.provider_audio_capability_id == ("openrouter_stt:audio_transcriptions:microsoft/mai-transcribe-2")
+    assert route.provider_audio_capability_id == "openrouter_stt:audio_transcriptions:microsoft/mai-transcribe-2.5"
     assert (
         route.provider_endpoint_sha256
         == hashlib.sha256(b"https://openrouter.ai/api/v1/audio/transcriptions").hexdigest()
@@ -281,8 +281,9 @@ async def test_openrouter_mai_freezes_exact_model_route_and_endpoint(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workload", ["file", "youtube", "meeting"])
-async def test_explicit_legacy_azure_override_freezes_verified_route(monkeypatch, workload):
-    monkeypatch.setattr(Config, "AZURE_MAI_MODEL", "mai-transcribe-1.5")
+@pytest.mark.parametrize("model", ["MAI-Transcribe-2.5", "MAI-Transcribe-2", "mai-transcribe-1.5"])
+async def test_azure_model_override_freezes_verified_route(monkeypatch, workload, model):
+    monkeypatch.setattr(Config, "AZURE_MAI_MODEL", model)
     controller = ScriberWebController(asyncio.get_running_loop())
 
     route = controller._freeze_background_provider_route(
@@ -294,15 +295,24 @@ async def test_explicit_legacy_azure_override_freezes_verified_route(monkeypatch
         audio_preparation_implementation="mp3_mono_64k_v1",
     )
 
-    assert route.model == "mai-transcribe-1.5"
-    assert route.provider_audio_capability_id == "azure_mai:llm_speech_batch:mai-transcribe-1.5"
+    assert route.model == model
+    assert route.provider_audio_capability_id == f"azure_mai:llm_speech_batch:{model}"
     assert route.provider_audio_capability_revision == "provider-audio-formats-v2"
     assert route.audio_input_format_verified is True
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workload", ["file", "youtube"])
-async def test_queued_openrouter_legacy_route_survives_model_upgrade(tmp_path, workload):
+@pytest.mark.parametrize(
+    "model,response_shape,timestamp_mode",
+    [
+        ("microsoft/mai-transcribe-2", "verbose_json_words", "word"),
+        ("microsoft/mai-transcribe-1.5", "final_text", "estimated"),
+    ],
+)
+async def test_queued_openrouter_legacy_route_survives_model_upgrade(
+    tmp_path, workload, model, response_shape, timestamp_mode
+):
     store = JobStore(db_path=tmp_path / "jobs.db")
     controller = ScriberWebController(asyncio.get_running_loop(), job_store=store)
     rec = _record(
@@ -322,10 +332,10 @@ async def test_queued_openrouter_legacy_route_survives_model_upgrade(tmp_path, w
     # registry. Reconstructing it must keep both its model and exact capability.
     legacy = replace(
         current,
-        model="microsoft/mai-transcribe-1.5",
-        response_shape="final_text",
-        timestamp_mode="estimated",
-        provider_audio_capability_id="openrouter_stt:audio_transcriptions:microsoft/mai-transcribe-1.5",
+        model=model,
+        response_shape=response_shape,
+        timestamp_mode=timestamp_mode,
+        provider_audio_capability_id=f"openrouter_stt:audio_transcriptions:{model}",
     )
     job = store.enqueue(
         transcript_id=rec.id,
@@ -338,7 +348,7 @@ async def test_queued_openrouter_legacy_route_survives_model_upgrade(tmp_path, w
         restored = await controller._load_or_freeze_background_route(rec, workload=workload)
 
     assert restored == legacy
-    assert current.model == "microsoft/mai-transcribe-2"
+    assert current.model == "microsoft/mai-transcribe-2.5"
     ready.assert_called_once_with("openrouter_stt")
 
 

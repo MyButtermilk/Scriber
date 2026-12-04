@@ -53,7 +53,8 @@ _AZURE_REPLAY_URL = (
 _AZURE_REPLAY_DEFINITION = {
     "enhancedMode": {
         "enabled": True,
-        "model": "MAI-Transcribe-2",
+        "model": "MAI-Transcribe-2.5",
+        "modelOptions": {"transcribeStyle": "clean"},
     },
     "locales": ["en-US"],
 }

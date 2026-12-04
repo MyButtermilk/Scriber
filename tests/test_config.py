@@ -186,12 +186,13 @@ def _read_fresh_post_processing_fallback_model(
 def _read_fresh_retired_model_config(
     tmp_path: Path,
     *,
+    saved_azure_model: str = "MAI-Transcribe-2",
     explicit_azure_model: str | None = None,
     persist: bool = False,
 ) -> dict[str, object]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / ".env").write_text(
-        "SCRIBER_AZURE_MAI_MODEL=mai-transcribe-1.5\n",
+        f"SCRIBER_AZURE_MAI_MODEL={saved_azure_model}\n",
         encoding="utf-8",
     )
     (tmp_path / "settings.json").write_text(
@@ -313,11 +314,12 @@ def test_builtin_language_model_migration_updates_only_exact_retired_models():
     assert settings["unrelated"] == "z-ai/glm-5.2:nitro"
 
 
-def test_retired_mai_and_muse_models_migrate_and_persist_across_process_start(tmp_path):
-    result = _read_fresh_retired_model_config(tmp_path, persist=True)
+@pytest.mark.parametrize("saved_azure_model", ["mai-transcribe-1.5", "MAI-Transcribe-2"])
+def test_retired_mai_and_muse_models_migrate_and_persist_across_process_start(tmp_path, saved_azure_model):
+    result = _read_fresh_retired_model_config(tmp_path, saved_azure_model=saved_azure_model, persist=True)
 
     assert result == {
-        "azure": "MAI-Transcribe-2",
+        "azure": "MAI-Transcribe-2.5",
         "summary": "muse-spark-1.3",
         "meeting": "muse-spark-1.3-contributor",
         "envPendingBefore": True,
@@ -327,12 +329,12 @@ def test_retired_mai_and_muse_models_migrate_and_persist_across_process_start(tm
     }
     persisted_env = (tmp_path / ".env").read_text(encoding="utf-8")
     persisted_settings = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
-    assert "SCRIBER_AZURE_MAI_MODEL=MAI-Transcribe-2" in persisted_env
+    assert "SCRIBER_AZURE_MAI_MODEL=MAI-Transcribe-2.5" in persisted_env.splitlines()
     assert persisted_settings["summarizationModel"] == "muse-spark-1.3"
     assert persisted_settings["meetingAnalysisModel"] == "muse-spark-1.3-contributor"
 
 
-@pytest.mark.parametrize("explicit_model", ["mai-transcribe-1.5", "mai-transcribe-1"])
+@pytest.mark.parametrize("explicit_model", ["MAI-Transcribe-2", "mai-transcribe-1.5", "mai-transcribe-1"])
 def test_explicit_azure_mai_process_override_survives_retired_default_migration(tmp_path, explicit_model):
     result = _read_fresh_retired_model_config(
         tmp_path,
@@ -536,8 +538,8 @@ def test_azure_mai_versioned_model_env_upgrades_only_persisted_old_default(monke
         legacy_dotenv_defaults=Config._LEGACY_DEFAULT_AZURE_MAI_MODELS,
     )
 
-    assert resolved == "MAI-Transcribe-2"
-    assert os.environ["SCRIBER_AZURE_MAI_MODEL"] == "MAI-Transcribe-2"
+    assert resolved == "MAI-Transcribe-2.5"
+    assert os.environ["SCRIBER_AZURE_MAI_MODEL"] == "MAI-Transcribe-2.5"
     assert config_module._env_settings_migration_pending is True
 
 
@@ -635,10 +637,10 @@ class TestConfig(unittest.TestCase):
     def test_openrouter_stt_reuses_one_key_and_pins_mai_model(self):
         self.assertEqual(Config.SERVICE_API_KEY_MAP["openrouter_stt"], "OPENROUTER_API_KEY")
         self.assertEqual(Config.SERVICE_LABELS["openrouter_stt"], "Microsoft MAI Transcribe via OpenRouter")
-        self.assertEqual(Config.DEFAULT_OPENROUTER_STT_MODEL, "microsoft/mai-transcribe-2")
+        self.assertEqual(Config.DEFAULT_OPENROUTER_STT_MODEL, "microsoft/mai-transcribe-2.5")
         self.assertEqual(
             Config.transcription_provider_models()["openrouter_stt"],
-            "microsoft/mai-transcribe-2",
+            "microsoft/mai-transcribe-2.5",
         )
 
     def test_aws_transcribe_is_not_supported(self):
@@ -726,7 +728,7 @@ def test_persist_to_env_file_includes_azure_mai_model(monkeypatch, tmp_path):
 
     Config.persist_to_env_file(str(target))
 
-    assert "SCRIBER_AZURE_MAI_MODEL=MAI-Transcribe-2" in target.read_text(encoding="utf-8")
+    assert "SCRIBER_AZURE_MAI_MODEL=MAI-Transcribe-2" in target.read_text(encoding="utf-8").splitlines()
 
 
 def test_persist_to_env_file_includes_openrouter_api_key(monkeypatch, tmp_path):

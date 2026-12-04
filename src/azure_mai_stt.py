@@ -35,7 +35,11 @@ from pipecat.utils.time import time_now_iso8601
 
 from src.audio_prepare import PreparedProviderAudio
 from src.config import Config
-from src.core.provider_audio_formats import AZURE_MAI_MAX_AUDIO_BYTES, AZURE_MAI_MAX_AUDIO_DURATION_MS
+from src.core.provider_audio_formats import (
+    AZURE_MAI_MAX_AUDIO_BYTES,
+    AZURE_MAI_MAX_AUDIO_DURATION_MS,
+    AZURE_MAI_STRUCTURED_MODELS,
+)
 from src.core.provider_errors import ProviderTransportError, provider_transport_error, provider_user_error
 from src.provider_transcript import AZURE_MAI_DIARIZATION_FALLBACK_KEY
 from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool
@@ -52,12 +56,17 @@ from src.runtime.subprocess_utils import (
     read_stream_limited,
 )
 
-_AZURE_MAI_DEFAULT_MODEL = "MAI-Transcribe-2"
 _AZURE_MAI_API_VERSION = "2025-10-15"
 _AZURE_MAI_DEFAULT_REGION = "northeurope"
-_AZURE_MAI_SUPPORTED_REGIONS = {"eastus", "northeurope", "southeastasia", "westus"}
-_AZURE_MAI_PHRASE_LIST_MODELS = frozenset({"mai-transcribe-1.5", "mai-transcribe-2"})
-_AZURE_MAI_SUPPORTED_TRANSCRIBE_STYLES = {"verbatim"}
+_AZURE_MAI_LEGACY_REGIONS = {"eastus", "northeurope", "southeastasia", "westus"}
+_AZURE_MAI_SUPPORTED_REGIONS = _AZURE_MAI_LEGACY_REGIONS | {
+    "centralindia",
+    "centralus",
+    "swedencentral",
+    "westeurope",
+    "westus2",
+}
+_AZURE_MAI_PHRASE_LIST_MODELS = AZURE_MAI_STRUCTURED_MODELS | {"mai-transcribe-1.5"}
 _AZURE_MAI_DIRECT_UPLOAD_EXTENSIONS = {".mp3"}
 _AZURE_MAI_CONTENT_TYPES = {
     ".wav": "audio/wav",
@@ -222,7 +231,7 @@ async def transcribe_azure_mai_file(
             if not (
                 attempt == 0
                 and diarize
-                and azure_mai_model(model).casefold() == "mai-transcribe-2"
+                and azure_mai_model(model).casefold() in AZURE_MAI_STRUCTURED_MODELS
                 and exc.status == 503
                 and exc.code == "diarization_unavailable"
             ):
@@ -255,7 +264,7 @@ async def transcribe_azure_mai_file_parts(
     from src.openrouter_audio import OpenRouterAudioPart
 
     selected_model = azure_mai_model(model)
-    words = selected_model.casefold() == "mai-transcribe-2"
+    words = selected_model.casefold() in AZURE_MAI_STRUCTURED_MODELS
 
     async def transcribe(part: OpenRouterAudioPart) -> dict[str, Any]:
         def progress(message: str) -> None:
@@ -324,14 +333,19 @@ def azure_mai_region(region: str | None) -> str:
     return (region or _AZURE_MAI_DEFAULT_REGION).strip().lower() or _AZURE_MAI_DEFAULT_REGION
 
 
-def validate_azure_mai_region(region: str | None) -> str:
+def validate_azure_mai_region(region: str | None, *, model: str | None = None) -> str:
     resolved = azure_mai_region(region)
-    if resolved not in _AZURE_MAI_SUPPORTED_REGIONS:
-        allowed = ", ".join(sorted(_AZURE_MAI_SUPPORTED_REGIONS))
+    selected_model = azure_mai_model(model)
+    regions = (
+        _AZURE_MAI_SUPPORTED_REGIONS
+        if selected_model.casefold() in AZURE_MAI_STRUCTURED_MODELS
+        else _AZURE_MAI_LEGACY_REGIONS
+    )
+    if resolved not in regions:
+        allowed = ", ".join(sorted(regions))
         raise ValueError(
-            "Azure MAI Transcribe is not supported in region "
-            f"'{resolved}'. Use a Speech/Foundry resource in one of: {allowed}. "
-            "The nearest supported Europe region is northeurope."
+            f"Azure MAI Transcribe is not supported in region '{resolved}'. "
+            f"Use a Speech/Foundry resource in one of: {allowed}."
         )
     return resolved
 
@@ -346,8 +360,8 @@ def azure_mai_language_locales(language: Language | str | None) -> list[str]:
 
 
 def azure_mai_model(model: str | None = None) -> str:
-    selected = model or getattr(Config, "AZURE_MAI_MODEL", "") or _AZURE_MAI_DEFAULT_MODEL
-    return selected.strip() or _AZURE_MAI_DEFAULT_MODEL
+    selected = model or Config.AZURE_MAI_MODEL or Config.DEFAULT_AZURE_MAI_MODEL
+    return selected.strip() or Config.DEFAULT_AZURE_MAI_MODEL
 
 
 def azure_mai_phrase_list(custom_vocab: str | None = None) -> list[str]:
@@ -360,15 +374,16 @@ def azure_mai_transcribe_style(
     *,
     model: str | None = None,
 ) -> str | None:
-    selected_model = azure_mai_model(model)
+    selected_model = azure_mai_model(model).casefold()
     raw = str(transcribe_style or "").strip().lower()
+    structured = selected_model in AZURE_MAI_STRUCTURED_MODELS
     if not raw:
-        return "clean" if selected_model.casefold() == "mai-transcribe-2" else None
-    if selected_model.casefold() not in {"mai-transcribe-1.5", "mai-transcribe-2"}:
-        raise ValueError("Azure MAI transcribeStyle requires mai-transcribe-1.5 or MAI-Transcribe-2")
-    supported = _AZURE_MAI_SUPPORTED_TRANSCRIBE_STYLES | (
-        {"clean"} if selected_model.casefold() == "mai-transcribe-2" else set()
-    )
+        return "clean" if structured else None
+    if not structured and selected_model != "mai-transcribe-1.5":
+        raise ValueError(
+            "Azure MAI transcribeStyle requires mai-transcribe-1.5, MAI-Transcribe-2 or MAI-Transcribe-2.5"
+        )
+    supported = {"clean", "verbatim"} if structured else {"verbatim"}
     if raw not in supported:
         allowed = ", ".join(sorted(supported))
         raise ValueError(f"Unsupported Azure MAI transcribeStyle {raw!r}; use one of: {allowed}")
@@ -395,16 +410,16 @@ def build_azure_mai_definition(
     if locales:
         definition["locales"] = locales
     phrases = azure_mai_phrase_list(custom_vocab)
-    is_v2 = selected_model.casefold() == "mai-transcribe-2"
+    structured = selected_model.casefold() in AZURE_MAI_STRUCTURED_MODELS
     if selected_model.casefold() in _AZURE_MAI_PHRASE_LIST_MODELS and phrases:
         definition["phraseList"] = {"phrases": phrases}
-    if is_v2 and diarize:
+    if structured and diarize:
         definition["diarization"] = {"enabled": True}
-    if is_v2 and (diarize or request_word_timestamps):
+    if structured and (diarize or request_word_timestamps):
         definition["enhancedMode"]["modelOptions"] = {"timestamps": "word"}
     selected_style = azure_mai_transcribe_style(transcribe_style, model=selected_model)
     if selected_style is not None:
-        if is_v2:
+        if structured:
             definition["enhancedMode"].setdefault("modelOptions", {})["transcribeStyle"] = selected_style
         else:
             definition["enhancedMode"]["transcribeStyle"] = selected_style
@@ -643,7 +658,7 @@ async def transcribe_with_azure_mai(
     request_word_timestamps: bool = False,
     on_success: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
-    region = validate_azure_mai_region(region)
+    region = validate_azure_mai_region(region, model=model)
     url = (
         f"https://{region}.api.cognitive.microsoft.com/"
         f"speechtotext/transcriptions:transcribe?api-version={_AZURE_MAI_API_VERSION}"
@@ -766,10 +781,8 @@ async def transcribe_with_azure_mai(
 class AzureMaiTranscribeSTTService(STTService):
     """Pipecat STT service for Azure MAI Transcribe's batch REST API.
 
-    MAI-Transcribe-2 is currently exposed through Azure's LLM Speech REST API,
-    not the streaming Azure Speech SDK path used by Pipecat's AzureSTTService.
-    This service keeps the app on Pipecat's STT boundary while buffering audio
-    until a terminal frame before calling MAI once.
+    This service buffers audio until a terminal frame, then sends it through
+    Azure's Fast Transcription REST API in enhanced mode.
     """
 
     def __init__(
@@ -798,7 +811,7 @@ class AzureMaiTranscribeSTTService(STTService):
             ),
         )
         self._speech_key = speech_key
-        self._region = validate_azure_mai_region(region)
+        self._region = validate_azure_mai_region(region, model=selected_model)
         self._language = language or "auto"
         self._model = selected_model
         self._custom_vocab = (

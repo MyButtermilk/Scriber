@@ -37,6 +37,8 @@ from pipecat.utils.time import time_now_iso8601
 from src.audio_prepare import prepare_provider_wav_stream
 from src.config import Config
 from src.core.provider_audio_formats import (
+    OPENROUTER_MAI25_MAX_AUDIO_BYTES,
+    OPENROUTER_MAI_STRUCTURED_MODELS,
     OPENROUTER_STT_MAX_AUDIO_BYTES,
     OPENROUTER_STT_MAX_REQUEST_BYTES,
     SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
@@ -68,9 +70,9 @@ OPENROUTER_STT_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 _OPENROUTER_STT_MAX_ATTEMPTS = 3
 _OPENROUTER_STT_RETRY_WINDOW_SECONDS = 5.0
 OPENROUTER_MAI_TRANSCRIBE_MODEL = Config.DEFAULT_OPENROUTER_STT_MODEL
-# The legacy model is accepted only when explicitly supplied by a frozen
-# execution route. Current admissions and the transport default stay on 2.
-OPENROUTER_MAI_TRANSCRIBE_MODELS = frozenset({OPENROUTER_MAI_TRANSCRIBE_MODEL, "microsoft/mai-transcribe-1.5"})
+_OPENROUTER_MAI25_MODEL = "microsoft/mai-transcribe-2.5"
+# Frozen routes retain their exact historical model and request shape.
+OPENROUTER_MAI_TRANSCRIBE_MODELS = OPENROUTER_MAI_STRUCTURED_MODELS | {"microsoft/mai-transcribe-1.5"}
 _OPENROUTER_AUDIO_FORMAT_BY_SUFFIX = {
     ".flac": "flac",
     ".mp3": "mp3",
@@ -146,6 +148,7 @@ def _build_openrouter_stt_json_body(
     model: str,
     audio_format: str,
     language: str,
+    request_word_timestamps: bool = False,
 ) -> BinaryIO:
     """Build OpenRouter's base64 JSON body with bounded memory use."""
 
@@ -160,6 +163,22 @@ def _build_openrouter_stt_json_body(
     }
     if language:
         request["language"] = language
+    max_audio_bytes = OPENROUTER_STT_MAX_AUDIO_BYTES
+    if model == _OPENROUTER_MAI25_MODEL:
+        max_audio_bytes = min(max_audio_bytes, OPENROUTER_MAI25_MAX_AUDIO_BYTES)
+        request["provider"] = {
+            "options": {
+                "azure": {
+                    "enhancedMode": {
+                        "enabled": True,
+                        "modelOptions": {"transcribeStyle": "clean"},
+                    }
+                }
+            }
+        }
+        if request_word_timestamps:
+            request["response_format"] = "verbose_json"
+            request["timestamp_granularities"] = ["word"]
 
     serialized = json.dumps(request, ensure_ascii=True, separators=(",", ":"))
     encoded_sentinel = json.dumps(_OPENROUTER_JSON_AUDIO_SENTINEL)
@@ -174,7 +193,7 @@ def _build_openrouter_stt_json_body(
         def write_audio(chunk: bytes | memoryview) -> None:
             nonlocal audio_bytes
             audio_bytes += len(chunk)
-            if audio_bytes > OPENROUTER_STT_MAX_AUDIO_BYTES:
+            if audio_bytes > max_audio_bytes:
                 raise provider_transport_error(
                     "openrouter_stt", "audio_preparation", code="audio_limit_exceeded", retryable=False
                 )
@@ -225,9 +244,11 @@ def _build_openrouter_stt_mp3_body(
     Keep an independent body per attempt: aiohttp closes its upload stream,
     while the caller retains the original for an explicitly rejected 429.
     """
+    if model == _OPENROUTER_MAI25_MODEL:
+        raise ValueError("OpenRouter MAI-Transcribe-2.5 requires JSON for enhanced mode.")
     body = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode="w+b")  # noqa: SIM115
     try:
-        words = request_word_timestamps and model == OPENROUTER_MAI_TRANSCRIBE_MODEL
+        words = request_word_timestamps and model in OPENROUTER_MAI_STRUCTURED_MODELS
         fields = {"model": model, "response_format": "verbose_json" if words else "json", "temperature": "0"}
         if words:
             fields["timestamp_granularities[]"] = "word"
@@ -934,7 +955,8 @@ async def transcribe_with_openrouter_audio_transcription(
             # aiohttp owns/closes each uploaded body. Rebuild from the retained
             # audio, never reuse the first request's possibly closed file handle.
             request_content_type = "application/json"
-            if audio_format == "mp3":
+            # Only JSON carries the provider-specific enhanced-mode options for MAI 2.5.
+            if audio_format == "mp3" and selected_model != _OPENROUTER_MAI25_MODEL:
                 boundary = uuid4().hex
                 request_content_type = f"multipart/form-data; boundary={boundary}"
                 preparation = asyncio.to_thread(
@@ -952,6 +974,7 @@ async def transcribe_with_openrouter_audio_transcription(
                     model=selected_model,
                     audio_format=audio_format,
                     language=language_code,
+                    request_word_timestamps=request_word_timestamps,
                 )
             body, pending_cancel = await await_with_delayed_cancellation(preparation)
             try:
@@ -1043,7 +1066,11 @@ async def transcribe_openrouter_file(
     from src.core.provider_audio_formats import OPENROUTER_MAI2_MAX_AUDIO_DURATION_MS
     from src.file_transcription_parts import transcribe_mp3_parts, validate_part_result
 
-    words = request_word_timestamps is not False and model == OPENROUTER_MAI_TRANSCRIBE_MODEL
+    structured = model in OPENROUTER_MAI_STRUCTURED_MODELS
+    words = request_word_timestamps is not False and structured
+    max_audio_bytes = openrouter_audio.OPENROUTER_STT_MAX_AUDIO_BYTES
+    if model == _OPENROUTER_MAI25_MODEL:
+        max_audio_bytes = min(max_audio_bytes, OPENROUTER_MAI25_MAX_AUDIO_BYTES)
 
     if openrouter_audio_format(path.name, content_type) != "mp3":
         # Preserve exact WAV/FLAC requests already frozen in legacy jobs.
@@ -1058,6 +1085,7 @@ async def transcribe_openrouter_file(
                 language=language,
                 on_progress=on_progress,
                 timeout_secs=timeout_secs,
+                request_word_timestamps=words and model == _OPENROUTER_MAI25_MODEL,
             )
 
     async def transcribe(part: openrouter_audio.OpenRouterAudioPart) -> dict[str, Any]:
@@ -1113,8 +1141,8 @@ async def transcribe_openrouter_file(
     return await transcribe_mp3_parts(
         source=path,
         provider="openrouter_stt",
-        max_audio_bytes=openrouter_audio.OPENROUTER_STT_MAX_AUDIO_BYTES,
-        max_duration_ms=OPENROUTER_MAI2_MAX_AUDIO_DURATION_MS if model == OPENROUTER_MAI_TRANSCRIBE_MODEL else None,
+        max_audio_bytes=max_audio_bytes,
+        max_duration_ms=OPENROUTER_MAI2_MAX_AUDIO_DURATION_MS if structured else None,
         target_audio_bytes=openrouter_audio.OPENROUTER_PART_TARGET_BYTES,
         request_shape={
             "provider": "openrouter_stt",
@@ -1122,6 +1150,7 @@ async def transcribe_openrouter_file(
             "language": provider_language_code(language),
             "response_format": "verbose_json" if words else "json",
             "timestamp_granularity": "word" if words else None,
+            **({"enhanced_mode": True, "transcribe_style": "clean"} if model == _OPENROUTER_MAI25_MODEL else {}),
         },
         transcribe=transcribe,
         checkpoint=checkpoint,

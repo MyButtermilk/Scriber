@@ -1605,7 +1605,9 @@ async def test_azure_mai_direct_uses_frozen_model_and_vocab_after_config_changes
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"])
+@pytest.mark.parametrize(
+    "model", ["microsoft/mai-transcribe-2.5", "microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"]
+)
 async def test_openrouter_mai_direct_uses_frozen_model_and_language_without_openai_options(
     monkeypatch, tmp_path, model
 ):
@@ -2059,7 +2061,7 @@ def test_buffered_provider_factories_enable_diarization_for_batch_jobs(monkeypat
     assert assemblyai._speaker_labels is True
 
 
-@pytest.mark.parametrize("model", [None, "microsoft/mai-transcribe-1.5"])
+@pytest.mark.parametrize("model", [None, "microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"])
 def test_openrouter_mai_factory_and_runtime_configuration_use_pinned_batch_route(monkeypatch, model):
     monkeypatch.setattr(Config, "OPENROUTER_API_KEY", "shared-openrouter-key")
     monkeypatch.setattr(Config, "LANGUAGE", "de-DE")
@@ -2074,11 +2076,11 @@ def test_openrouter_mai_factory_and_runtime_configuration_use_pinned_batch_route
 
     assert type(service).__name__ == "OpenRouterSTTProcessor"
     assert service._api_key == "shared-openrouter-key"
-    assert service._model == (model or "microsoft/mai-transcribe-2")
+    assert service._model == (model or "microsoft/mai-transcribe-2.5")
     assert service._language == "de-DE"
     assert service._session is session
     assert configuration["provider"] == "openrouter_stt"
-    assert configuration["model"] == (model or "microsoft/mai-transcribe-2")
+    assert configuration["model"] == (model or "microsoft/mai-transcribe-2.5")
     assert configuration["mode"] == "batch"
     assert configuration["language"] == "de-DE"
 

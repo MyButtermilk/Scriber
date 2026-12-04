@@ -18,7 +18,14 @@ from src.data.transcription_part_store import TranscriptionPartOutcomeUnknown, s
 
 
 @pytest.mark.asyncio
-async def test_local_multipart_cancel_is_resumable_without_any_transport(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "model,body_builder",
+    [
+        ("microsoft/mai-transcribe-2.5", "_build_openrouter_stt_json_body"),
+        ("microsoft/mai-transcribe-2", "_build_openrouter_stt_mp3_body"),
+    ],
+)
+async def test_local_body_cancel_is_resumable_without_any_transport(monkeypatch, tmp_path, model, body_builder):
     source = tmp_path / "source.mp3"
     source.write_bytes(b"test-mp3")
     monkeypatch.setattr(
@@ -33,18 +40,18 @@ async def test_local_multipart_cancel_is_resumable_without_any_transport(monkeyp
         job.id,
         source_digest=source_sha256(source),
         source_path=source,
-        execution_route={"provider": "openrouter_stt", "model": "microsoft/mai-transcribe-2"},
+        execution_route={"provider": "openrouter_stt", "model": model},
     )
     entered = threading.Event()
     release = threading.Event()
-    original_build = cloud_async_stt._build_openrouter_stt_mp3_body
+    original_build = getattr(cloud_async_stt, body_builder)
 
     def blocked_build(*args, **kwargs):
         entered.set()
         assert release.wait(5)
         return original_build(*args, **kwargs)
 
-    monkeypatch.setattr(cloud_async_stt, "_build_openrouter_stt_mp3_body", blocked_build)
+    monkeypatch.setattr(cloud_async_stt, body_builder, blocked_build)
     session = Mock()
     session.post.side_effect = AssertionError("This test must never call transport")
     task = asyncio.create_task(
@@ -52,6 +59,7 @@ async def test_local_multipart_cancel_is_resumable_without_any_transport(monkeyp
             session=session,
             api_key="inert",
             path=source,
+            model=model,
             content_type="audio/mpeg",
             language="de",
             checkpoint=checkpoint,
@@ -91,7 +99,7 @@ async def test_cancel_during_confirmed_rate_limit_backoff_is_resumable(monkeypat
         job.id,
         source_digest=source_sha256(source),
         source_path=source,
-        execution_route={"provider": "openrouter_stt", "model": "microsoft/mai-transcribe-2"},
+        execution_route={"provider": "openrouter_stt", "model": "microsoft/mai-transcribe-2.5"},
     )
     entered = asyncio.Event()
 
@@ -193,7 +201,7 @@ def checkpoint_parts(monkeypatch, tmp_path):
                 job.id,
                 source_digest=source_sha256(source),
                 source_path=source,
-                execution_route={"provider": "openrouter_stt", "model": "microsoft/mai-transcribe-2"},
+                execution_route={"provider": "openrouter_stt", "model": "microsoft/mai-transcribe-2.5"},
             )
 
         return store, job, source, checkpoint
@@ -229,7 +237,7 @@ async def test_received_success_survives_cleanup_cancel_and_resume_without_rebil
             super().close()
 
     def build(*_args, **_kwargs):
-        body = Body(b"multipart-test-body")
+        body = Body(b"test-body")
         bodies.append(body)
         return body
 
@@ -255,7 +263,7 @@ async def test_received_success_survives_cleanup_cancel_and_resume_without_rebil
         async def text(self):
             return json.dumps(payload if cancel_phase else {"text": "remaining part"})
 
-    monkeypatch.setattr(cloud_async_stt, "_build_openrouter_stt_mp3_body", build)
+    monkeypatch.setattr(cloud_async_stt, "_build_openrouter_stt_json_body", build)
     monkeypatch.setattr(checkpoint, "_save_success", save)
     session = Mock()
     session.post.side_effect = lambda *_args, **_kwargs: Reply()

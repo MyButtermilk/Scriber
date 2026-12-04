@@ -139,6 +139,7 @@ from src.core.error_taxonomy import ErrorCategory, classify_error_message, is_re
 from src.core.hot_path_tracer import HotPathTracer
 from src.core.logging_setup import emit_event, run_diagnostic_write, setup_logging
 from src.core.provider_audio_formats import (
+    AZURE_MAI_STRUCTURED_MODELS,
     SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
     AudioInputFormat,
     ProviderAudioRouteKind,
@@ -736,7 +737,7 @@ _MEETING_FINAL_COSTS: dict[str, dict[str, Any]] = {
     "openrouter_stt": {
         "perTrackHourUsd": 0.10,
         "systemDiarizationHourUsd": 0.0,
-        "pricingUrl": "https://openrouter.ai/microsoft/mai-transcribe-2",
+        "pricingUrl": "https://openrouter.ai/microsoft/mai-transcribe-2.5",
         "estimateKind": "published_hourly",
     },
     "modulate_async": {
@@ -760,7 +761,7 @@ _MEETING_FINAL_COSTS: dict[str, dict[str, Any]] = {
     "azure_mai": {
         "perTrackHourUsd": 0.10,
         "systemDiarizationHourUsd": 0.0,
-        "pricingUrl": "https://microsoft.ai/models/mai-transcribe-2/",
+        "pricingUrl": "https://microsoft.ai/models/mai-transcribe-2-5/",
         "estimateKind": "published_hourly",
     },
     "groq": {
@@ -814,7 +815,9 @@ def _meeting_stt_cost_estimate(provider: str, mode: str) -> dict[str, Any]:
         sources.append({"label": f"{_service_label(provider_key)} pricing", "url": final_url})
     return {
         "currency": "USD",
-        "pricingUpdatedAt": _MEETING_PRICING_UPDATED_AT,
+        "pricingUpdatedAt": "2026-12-04"
+        if provider_key in {"azure_mai", "openrouter_stt"}
+        else _MEETING_PRICING_UPDATED_AT,
         "audioTrackAssumption": 2,
         "livePreviewPerMeetingHour": round(_MEETING_LIVE_SONIOX_USD_PER_TRACK_HOUR * 2.0, 2),
         "livePerMeetingHour": live_cost,
@@ -832,7 +835,7 @@ def _meeting_stt_cost_estimate(provider: str, mode: str) -> dict[str, Any]:
                 else ""
             )
             + (
-                " Azure MAI-Transcribe-2 launch pricing applies through December 31, 2026."
+                " Azure MAI-Transcribe-2.5 launch pricing applies through December 31, 2026."
                 if provider_key == "azure_mai"
                 else ""
             )
@@ -13040,7 +13043,7 @@ class ScriberWebController:
                 if provider_replay_execution is not None and provider_replay_execution.provider == "microsoft":
                     live_execution_route = {
                         "language": "en-US",
-                        "model": "MAI-Transcribe-2",
+                        "model": Config.DEFAULT_AZURE_MAI_MODEL,
                         "provider_region": PROVIDER_REPLAY_AZURE_REGION,
                         "custom_vocab": "",
                         "audio_preparation_implementation": (
@@ -18701,7 +18704,7 @@ class ScriberWebController:
                 "celeris": getattr(Config, "CELERIS_API_KEY", "") or "",
                 "azureMaiSpeechKey": getattr(Config, "AZURE_MAI_SPEECH_KEY", "") or "",
                 "azureMaiRegion": getattr(Config, "AZURE_MAI_REGION", "") or "northeurope",
-                "azureMaiModel": getattr(Config, "AZURE_MAI_MODEL", "") or "MAI-Transcribe-2",
+                "azureMaiModel": Config.AZURE_MAI_MODEL or Config.DEFAULT_AZURE_MAI_MODEL,
                 "gladia": Config.GLADIA_API_KEY or "",
                 "groq": Config.GROQ_API_KEY or "",
                 "speechmatics": Config.SPEECHMATICS_API_KEY or "",
@@ -19102,7 +19105,7 @@ class ScriberWebController:
                 Config.AZURE_MAI_REGION = api_keys["azureMaiRegion"].strip() or "northeurope"
                 os.environ["SCRIBER_AZURE_MAI_REGION"] = Config.AZURE_MAI_REGION
             if "azureMaiModel" in api_keys and isinstance(api_keys["azureMaiModel"], str):
-                Config.AZURE_MAI_MODEL = api_keys["azureMaiModel"].strip() or "MAI-Transcribe-2"
+                Config.AZURE_MAI_MODEL = api_keys["azureMaiModel"].strip() or Config.DEFAULT_AZURE_MAI_MODEL
                 os.environ["SCRIBER_AZURE_MAI_MODEL"] = Config.AZURE_MAI_MODEL
 
             if "googleApiKey" in api_keys and isinstance(api_keys["googleApiKey"], str):
@@ -20438,10 +20441,10 @@ def create_app(controller: ScriberWebController) -> web.Application:
             "azure_mai": {
                 "label": "Microsoft MAI",
                 "model": Config.AZURE_MAI_MODEL,
-                "diarization": Config.AZURE_MAI_MODEL.casefold() == "mai-transcribe-2",
+                "diarization": Config.AZURE_MAI_MODEL.casefold() in AZURE_MAI_STRUCTURED_MODELS,
                 "recommendation": (
                     "Native speaker diarization and word timestamps."
-                    if Config.AZURE_MAI_MODEL.casefold() == "mai-transcribe-2"
+                    if Config.AZURE_MAI_MODEL.casefold() in AZURE_MAI_STRUCTURED_MODELS
                     else "Uses the optional local Sherpa-ONNX speaker fallback."
                 ),
             },

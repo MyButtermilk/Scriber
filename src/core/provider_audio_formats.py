@@ -19,11 +19,12 @@ from enum import StrEnum
 
 CAPABILITY_REVISION = "provider-audio-formats-v2"
 CAPABILITY_VERIFIED_AT = date(2026, 8, 26)
-# OpenRouter's documented multipart file limit (decimal MB). New MP3 uploads
-# carry the original bytes directly, so no base64 allowance reduces this cap.
+AZURE_MAI_STRUCTURED_MODELS = frozenset({"mai-transcribe-2", "mai-transcribe-2.5"})
+OPENROUTER_MAI_STRUCTURED_MODELS = frozenset({"microsoft/mai-transcribe-2", "microsoft/mai-transcribe-2.5"})
+# OpenRouter's documented multipart file limit (decimal MB) for legacy jobs.
 # https://openrouter.ai/docs/guides/overview/multimodal/stt
 OPENROUTER_STT_MAX_AUDIO_BYTES = 25_000_000
-# Conservative MAI-2 model-card ceiling. OpenRouter does not document its own
+# Conservative MAI-2 and MAI-2.5 model-card ceiling. OpenRouter does not document its own
 # audio-duration number; its 60-second processing timeout is a different bound.
 OPENROUTER_MAI2_MAX_AUDIO_DURATION_MS = 7_200_000
 # The logical file route splits long/large MP3s before individual HTTP calls.
@@ -33,8 +34,10 @@ OPENROUTER_STT_MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
 AZURE_MAI_MAX_AUDIO_BYTES = 250_000_000 - 1
 AZURE_MAI_MAX_AUDIO_DURATION_MS = 7_200_000 - 1
 AZURE_MAI_MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
-# Retain the conservative serialized JSON budget for frozen WAV/FLAC jobs.
+# Serialized JSON budget for 2.5 provider options and frozen WAV/FLAC jobs.
 OPENROUTER_STT_MAX_REQUEST_BYTES = 25_000_000
+# Leave room for JSON fields before expanding the MP3 bytes to base64.
+OPENROUTER_MAI25_MAX_AUDIO_BYTES = ((OPENROUTER_STT_MAX_REQUEST_BYTES - 4096) // 4) * 3
 SPEECHMATICS_BATCH_DEFAULT_BASE_URL = "https://asr.api.speechmatics.com/v2"
 SPEECHMATICS_REALTIME_DEFAULT_BASE_URL = "wss://eu2.rt.speechmatics.com/v2/agent"
 
@@ -566,71 +569,62 @@ PROVIDER_AUDIO_CAPABILITY_MATRIX: tuple[ProviderAudioInputCapabilities, ...] = (
         preferred_lossless_format=AudioInputFormat.FLAC,
         evidence_reference="https://console.groq.com/docs/speech-to-text",
     ),
-    _capability(
-        "azure_mai",
-        "llm_speech_batch",
-        "MAI-Transcribe-2",
-        ProviderAudioRouteKind.BATCH,
-        batch_formats=_WAV_MP3_FLAC,
-        # Keep the shipped 64-kbit/s MP3 control authoritative.  Provider
-        # acceptance of WAV/FLAC does not by itself promote either source
-        # representation to Scriber's direct-upload path.
-        direct_passthrough_formats=(AudioInputFormat.MP3,),
-        preferred_lossy_format=AudioInputFormat.MP3,
-        preferred_lossless_format=AudioInputFormat.FLAC,
-        # Logical file bound; the adapter enforces per-request bytes/duration.
-        max_upload_bytes=AZURE_MAI_MAX_SOURCE_BYTES,
-        evidence_reference=(
-            "https://learn.microsoft.com/en-us/rest/api/speechtotext/transcriptions/transcribe?view=rest-speechtotext-2025-10-15"
-        ),
-        verified_at=date(2026, 10, 2),
+    # Current and frozen jobs retain their exact model and capability identity.
+    # The adapters split the logical file before enforcing each request's limits.
+    *(
+        _capability(
+            "azure_mai",
+            "llm_speech_batch",
+            model_family,
+            ProviderAudioRouteKind.BATCH,
+            batch_formats=_WAV_MP3_FLAC,
+            direct_passthrough_formats=(AudioInputFormat.MP3,),
+            preferred_lossy_format=AudioInputFormat.MP3,
+            preferred_lossless_format=AudioInputFormat.FLAC,
+            max_upload_bytes=AZURE_MAI_MAX_SOURCE_BYTES,
+            evidence_reference=(
+                "https://learn.microsoft.com/en-us/rest/api/speechtotext/transcriptions/transcribe?view=rest-speechtotext-2025-10-15"
+            ),
+            verified_at=verified_at,
+        )
+        for model_family, verified_at in (
+            ("MAI-Transcribe-2.5", date(2026, 12, 4)),
+            ("MAI-Transcribe-2", date(2026, 10, 2)),
+            ("mai-transcribe-1.5", date(2026, 10, 2)),
+        )
     ),
-    # Preserve the shipped exact contract for supervising-process overrides
-    # and persisted jobs. New default selections use MAI-Transcribe-2.
-    _capability(
-        "azure_mai",
-        "llm_speech_batch",
-        "mai-transcribe-1.5",
-        ProviderAudioRouteKind.BATCH,
-        batch_formats=_WAV_MP3_FLAC,
-        direct_passthrough_formats=(AudioInputFormat.MP3,),
-        preferred_lossy_format=AudioInputFormat.MP3,
-        preferred_lossless_format=AudioInputFormat.FLAC,
-        max_upload_bytes=AZURE_MAI_MAX_SOURCE_BYTES,
-        evidence_reference=(
-            "https://learn.microsoft.com/en-us/rest/api/speechtotext/transcriptions/transcribe?view=rest-speechtotext-2025-10-15"
-        ),
-        verified_at=date(2026, 10, 2),
-    ),
-    _capability(
-        "openrouter_stt",
-        "audio_transcriptions",
-        "microsoft/mai-transcribe-2",
-        ProviderAudioRouteKind.BATCH,
-        batch_formats=_WAV_MP3_FLAC,
-        # New uploads use MP3 at every duration. Retain WAV/FLAC acceptance
-        # only for exact representations already frozen into older jobs.
-        direct_passthrough_formats=(AudioInputFormat.MP3,),
-        preferred_lossy_format=AudioInputFormat.MP3,
-        preferred_lossless_format=AudioInputFormat.FLAC,
-        evidence_reference=("https://openrouter.ai/docs/guides/overview/multimodal/stt"),
-        max_upload_bytes=OPENROUTER_STT_MAX_SOURCE_BYTES,
-        verified_at=date(2026, 10, 2),
-    ),
-    # Frozen routes retain their original model and capability identity across
-    # upgrades, including recovery of an already paid provider result.
-    _capability(
-        "openrouter_stt",
-        "audio_transcriptions",
-        "microsoft/mai-transcribe-1.5",
-        ProviderAudioRouteKind.BATCH,
-        batch_formats=_WAV_MP3_FLAC,
-        direct_passthrough_formats=(AudioInputFormat.MP3,),
-        preferred_lossy_format=AudioInputFormat.MP3,
-        preferred_lossless_format=AudioInputFormat.FLAC,
-        evidence_reference=("https://openrouter.ai/microsoft/mai-transcribe-1.5/providers"),
-        max_upload_bytes=OPENROUTER_STT_MAX_SOURCE_BYTES,
-        verified_at=date(2026, 10, 2),
+    *(
+        _capability(
+            "openrouter_stt",
+            "audio_transcriptions",
+            model_family,
+            ProviderAudioRouteKind.BATCH,
+            batch_formats=_WAV_MP3_FLAC,
+            # New uploads use MP3. Frozen jobs may still specify WAV or FLAC.
+            direct_passthrough_formats=(AudioInputFormat.MP3,),
+            preferred_lossy_format=AudioInputFormat.MP3,
+            preferred_lossless_format=AudioInputFormat.FLAC,
+            evidence_reference=evidence_reference,
+            max_upload_bytes=OPENROUTER_STT_MAX_SOURCE_BYTES,
+            verified_at=verified_at,
+        )
+        for model_family, verified_at, evidence_reference in (
+            (
+                "microsoft/mai-transcribe-2.5",
+                date(2026, 12, 4),
+                "https://openrouter.ai/docs/guides/overview/multimodal/stt",
+            ),
+            (
+                "microsoft/mai-transcribe-2",
+                date(2026, 10, 2),
+                "https://openrouter.ai/docs/guides/overview/multimodal/stt",
+            ),
+            (
+                "microsoft/mai-transcribe-1.5",
+                date(2026, 10, 2),
+                "https://openrouter.ai/microsoft/mai-transcribe-1.5/providers",
+            ),
+        )
     ),
     _capability(
         "gemini_stt",

@@ -1987,11 +1987,13 @@ direct-pass-through allowlist. Container and codec are distinct: OGG/Vorbis,
 OGG/Opus, WebM/Vorbis, and WebM/Opus are different values, and generic OGG or
 WebM documentation is never promoted into an exact codec claim. Exact lookup
 rejects unknown/custom routes and inactive entries. The active `openrouter_stt`
-route selects the exact `microsoft/mai-transcribe-2` model for new work and accepts
-WAV/PCM16, MP3, or FLAC. Its direct adapter posts MP3 bytes as a multipart
-`file` to OpenRouter's `/api/v1/audio/transcriptions` endpoint and reuses
+route selects the exact `microsoft/mai-transcribe-2.5` model for new work and accepts
+WAV/PCM16, MP3, or FLAC as inputs. Its adapter posts base64-encoded MP3 in the
+JSON `input_audio` field to OpenRouter's `/api/v1/audio/transcriptions` endpoint and reuses
 the same `OPENROUTER_API_KEY` as existing OpenRouter summarization and
-post-processing. New MAI-Transcribe-2 routes request `verbose_json` with
+post-processing. New MAI-Transcribe-2.5 requests enable Azure enhanced mode
+and select the clean transcription style through OpenRouter's provider options.
+Eligible File and YouTube routes request `verbose_json` with
 `timestamp_granularities[]=word` and preserve returned word timestamps. Native
 speaker evidence is accepted only when the response actually contains it;
 custom vocabulary is not enabled on this route. Frozen text-only routes and
@@ -2001,8 +2003,9 @@ and capability path. The OpenRouter route is not marked five-hour-capable
 without exact long-input evidence.
 New OpenRouter file/YouTube and buffered live requests always upload MP3:
 in-budget MP3 originals pass through, while other inputs use mono 64-kbit/s
-MP3 at every duration. The logical source limit is 2 GiB, distinct from the
-documented 25,000,000-byte multipart file limit. `openrouter_audio` preserves
+MP3 at every duration. The logical source limit is 2 GiB. New 2.5 requests
+budget 18,746,928 MP3 bytes per part, reserving 4,096 bytes of the 25,000,000-byte
+JSON body for fields in addition to the base64 data. `openrouter_audio` preserves
 in-limit MP3 originals. Necessary parts have a versioned manifest containing
 original-time upload and ownership intervals. Adjacent uploads share a short
 context zone, normally eight seconds; a bounded local PCM scan prefers quiet
@@ -2021,23 +2024,25 @@ retain the recognized text and produce structured boundary warnings for the
 transcript detail view. A warning never becomes a spoken transcript segment.
 There is no global LLM rewrite or automatic paid boundary repair. Speaker IDs
 remain part-scoped unless matching overlap evidence supports a mapping.
-File ingest bypasses generic WebM recompression for OpenRouter MP3s. Multipart
-uploads do not base64-expand MP3.
+File ingest bypasses generic WebM recompression for OpenRouter MP3s. Frozen
+MAI 2 and 1.5 multipart jobs still send the original MP3 bytes.
 WAV/FLAC acceptance and base64 JSON transport are retained for frozen legacy
 jobs, with the conservative 25,000,000-byte serialized JSON budget. Audio limits
 remain enforced after preparation and again before HTTP; request spools are
 bounded and cleaned on success, rejection, and cancellation. Only confirmed
 429 rejection may replay the retained source within the existing retry budget.
-Exact MAI 1.5 capabilities remain available for frozen Azure/OpenRouter jobs
-and explicit Azure overrides. Recovery preserves their original capability
+Exact MAI 2 and 1.5 capabilities remain available for frozen Azure/OpenRouter
+jobs and explicit Azure overrides. Recovery preserves their original capability
 identity and request model, including locally durable provider results.
 
-Provider limits were checked against official documentation on **2026-10-02**:
+Provider limits were checked against official documentation on **2026-10-02**,
+with the MAI 2.5 limits checked on **2026-12-04**:
 
 | Route | Per-request provider boundary | Implementation distinction |
 | --- | --- | --- |
 | Microsoft Speech REST `2025-10-15`, MAI | Less than 250 MB and less than two hours; WAV, MP3, FLAC | Conservative decimal conversion: 249,999,999 bytes and 7,199,999 ms. The logical local source limit is separate. |
-| OpenRouter multipart, MAI-Transcribe-2 | 25 MB; conservatively at most two hours from the MAI2 model card | 25,000,000 audio bytes. OpenRouter publishes no separate MAI audio-duration ceiling; the two-hour bound is model-derived and applies only to MAI2. The documented 60-second upstream processing timeout is not an audio-duration limit. Large-base64 exceptions for other upstream providers do not apply to MAI. |
+| OpenRouter JSON, MAI-Transcribe-2.5 | 25 MB JSON body and at most two hours per request | Scriber budgets 18,746,928 MP3 bytes for base64 encoding and provider options. The duration comes from the Microsoft model card. |
+| OpenRouter multipart, frozen MAI-Transcribe-2 | 25 MB raw MP3 and at most two hours per request | Scriber retains the multipart upload and duration bound of the frozen request. |
 | Soniox async | At most 300 minutes | No public numerical per-file byte limit was found. The documented 10 GB is total stored-file capacity; Scriber's local 2 GiB admission bound is not a Soniox limit. |
 
 Soniox uploads remain whole-file requests up to that duration. Inputs beyond
@@ -2049,11 +2054,12 @@ Sources: [Microsoft REST](https://learn.microsoft.com/en-us/rest/api/speechtotex
 [OpenRouter STT](https://openrouter.ai/docs/guides/overview/multimodal/stt),
 [Soniox limits](https://soniox.com/docs/stt/async/limits-and-quotas), and
 [Soniox upload API](https://soniox.com/docs/api-reference/stt/files/upload_file).
-Microsoft's [MAI model card](https://microsoft.ai/pdf/MAI-Transcribe-2-Model-Card.pdf)
-lists 300 MB/two hours, while general Speech quotas describe a different
-boundary. Scriber follows the narrower reference for the endpoint and API
-version it actually calls. Neither provider processing timeouts nor undocumented
-diarization-duration reports justify fixed-minute segmentation.
+Microsoft's model cards list 300 MB and two hours. Scriber follows the
+narrower upload limit for the actual endpoint. Microsoft also describes
+diarization as supporting shorter recordings, without publishing a separate
+numeric duration in its MAI REST guide.
+[MAI 2.5 model card](https://microsoft.ai/pdf/MAI-Transcribe-2.5-Model-Card-Memo.pdf)
+and [MAI 2 model card](https://microsoft.ai/pdf/MAI-Transcribe-2-Model-Card.pdf).
 
 Durable File checkpoints are job-owned, source-hash and frozen-route bound.
 The manifest and each successful provider result are committed before advancing
@@ -2146,24 +2152,24 @@ WebM/Opus derivative and caps this route at three hours, keeping normal
 multi-hour recordings below that file boundary without claiming five-hour
 support.
 
-Azure `MAI-Transcribe-2` requests native diarization with top-level
+Azure MAI-Transcribe-2.5 and 2 request native diarization with top-level
 `diarization.enabled=true` and `enhancedMode.modelOptions.timestamps="word"`
-for File, YouTube, Podcasts, and Meeting finalization. Every MAI-2 product
-request, including Live Mic, defaults to `modelOptions.transcribeStyle="clean"`;
+for File, YouTube, Podcasts, and Meeting finalization. Direct Azure requests
+on these models, including Live Mic, enable enhanced mode and default to `modelOptions.transcribeStyle="clean"`;
 Live Mic omits diarization. Native phrase speaker IDs and complete word timing
 are preserved. Incomplete word lists retain their complete provider phrase.
 The local fallback splits phrase-only text across local turns with explicitly
 estimated alignment, rather than assigning a recording-wide phrase to one voice.
 The request contract follows the [Microsoft MAI documentation](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe),
-verified 2026-09-08. Legacy MAI-1.5 explicit verbatim callers keep their contract.
+verified 2026-12-04. Legacy MAI-1.5 explicit verbatim callers keep their contract.
 
-MAI-2 MP3 inputs carrying ID3 metadata use a frozen `audio_only_remux` preparation:
+Azure MAI 2.5 and 2 MP3 inputs carrying ID3 metadata use a frozen `audio_only_remux` preparation:
 ffmpeg copies the first audio stream without metadata or cover images, preserving
 the original file and avoiding lossy recompression. This repairs the reproduced
 Azure `invalid_audio` rejection of podcast #145 before the first provider request.
 Received HTTP errors remain bounded provider errors instead of being hidden by
 the unknown-outcome message. Only the explicit Azure HTTP 503
-`diarization_unavailable` rejection permits one additional MAI-2 file request:
+`diarization_unavailable` rejection permits one additional file request on MAI 2.5 or 2:
 the adapter reopens the same audio and requests clean text without diarization.
 Generic service errors, HTTP 408, and transport ambiguity never trigger it.
 The durable job fence remains active, including after a failed recovery request.

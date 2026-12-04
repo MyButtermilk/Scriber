@@ -234,7 +234,8 @@ def test_selection_passes_through_exact_azure_mp3() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mai_tagged_mp3_remux_preserves_audio_and_cleans_copy(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("model", ["MAI-Transcribe-2", "MAI-Transcribe-2.5"])
+async def test_mai_tagged_mp3_remux_preserves_audio_and_cleans_copy(monkeypatch, tmp_path: Path, model: str) -> None:
     source = tmp_path / "podcast.mp3"
     source.write_bytes(b"ID3metadata-audio")
     tagged = replace(_probe(AudioInputFormat.MP3, byte_length=source.stat().st_size), has_id3_metadata=True)
@@ -251,12 +252,10 @@ async def test_mai_tagged_mp3_remux_preserves_audio_and_cleans_copy(monkeypatch,
         target.write_bytes(b"audio")
 
     monkeypatch.setattr(audio_prepare, "_run_generated_preparation", remux)
-    _, selection = audio_prepare.resolve_provider_audio_selection(
-        provider="azure_mai", model="MAI-Transcribe-2", probe=tagged
-    )
+    _, selection = audio_prepare.resolve_provider_audio_selection(provider="azure_mai", model=model, probe=tagged)
     assert selection.mode == AudioSelectionMode.AUDIO_ONLY_REMUX
     async with audio_prepare.prepare_provider_audio_file(
-        source, provider="azure_mai", model="MAI-Transcribe-2", frozen_selection=selection
+        source, provider="azure_mai", model=model, frozen_selection=selection
     ) as prepared:
         output = prepared.path
         assert output.read_bytes() == b"audio"

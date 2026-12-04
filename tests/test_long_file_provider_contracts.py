@@ -16,7 +16,7 @@ from src.transcript_artifacts import freeze_provider_route, stage_units_from_pro
 
 
 @pytest.mark.parametrize("model,words", [("microsoft/mai-transcribe-2", True), ("microsoft/mai-transcribe-1.5", False)])
-def test_word_response_is_exact_model_gated_on_wire_and_in_frozen_route(model, words):
+def test_legacy_multipart_word_response_is_exact_model_gated_on_wire_and_in_frozen_route(model, words):
     with _build_openrouter_stt_mp3_body(
         b"original-mp3", model=model, language="de", boundary="safe", request_word_timestamps=True
     ) as body:
@@ -123,6 +123,8 @@ def test_missing_transcript_is_not_silently_cached_as_silence(provider):
         ("microsoft/mai-transcribe-2", 7_199_999, 1),
         ("microsoft/mai-transcribe-2", 7_200_000, 1),
         ("microsoft/mai-transcribe-2", 7_200_001, 2),
+        ("microsoft/mai-transcribe-2.5", 7_200_000, 1),
+        ("microsoft/mai-transcribe-2.5", 7_200_001, 2),
         ("microsoft/mai-transcribe-1.5", 7_200_001, 1),
     ],
 )

@@ -70,9 +70,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   provider route, exact format, capability id/revision, selection mode, and
   implementation before the provider request; recovery must not switch any of
   those fields silently.
-- Long-file limits are specific to the active endpoint: OpenRouter MAI multipart
-  is 25,000,000 bytes, with a conservative MAI2-only two-hour model-card bound;
-  Azure Speech REST `2025-10-15` is below 250 MB and two
+- Long-file limits are specific to the active endpoint. OpenRouter MAI 2.5
+  admits 18,746,928 bytes of MP3 per part within a 25,000,000-byte JSON request.
+  Frozen MAI 2 multipart requests admit 25,000,000 MP3 bytes. Both models have
+  a two-hour duration bound per part. Azure Speech REST `2025-10-15` is below 250 MB and two
   hours per request. Soniox async documents 300 minutes, but no numerical
   per-file byte ceiling; its 10-GB stored-file quota is not an upload limit.
   Keep local ingestion bounds distinct from these provider limits. See the
@@ -234,7 +235,7 @@ Validate accepted authentication with a real download before reporting sign-in r
   diarization. Keep `enable_speaker_diarization=False` for live pipelines so
   single-speaker dictation inserts plain text. File and YouTube jobs may enable
   diarization where the provider adapter has stable anonymous speaker output.
-- Azure `MAI-Transcribe-2` defaults to `enhancedMode.modelOptions.transcribeStyle=clean`
+- Azure MAI-Transcribe-2.5 and MAI-Transcribe-2 default to `enhancedMode.modelOptions.transcribeStyle=clean`
   in the shared request builder for every product workflow, including Live Mic.
   Direct File/YouTube/Podcast and Meeting finalization additionally request
   top-level `diarization.enabled=true` and `modelOptions.timestamps=word`.
@@ -344,36 +345,38 @@ Validate accepted authentication with a real download before reporting sign-in r
   without inference or prompt-cache changes; `/health` and `/props` do not
   wake sleeping models. Keep this work under the manager's runtime lock and
   scheduled at capture start so reload latency overlaps dictation.
-- Azure MAI defaults to `MAI-Transcribe-2`.
-- Migrate the exact app-persisted `mai-transcribe-1.5` default to that model;
+- Azure MAI defaults to `MAI-Transcribe-2.5`.
+- Migrate the exact app-persisted `mai-transcribe-1.5` and `MAI-Transcribe-2` defaults to that model;
   preserve explicit process overrides and unrelated custom model values.
-  Retain the exact 1.5 capability and MP3 preparation for explicit overrides
+  Retain the exact 1.5 and 2 capabilities and MP3 preparation for explicit overrides
   and already frozen jobs, including recovery of durable provider results.
 - Keep `SCRIBER_AZURE_MAI_MODEL=mai-transcribe-1` available as region/resource
   fallback.
-- For Azure MAI-Transcribe-2, `SCRIBER_CUSTOM_VOCAB` is sent as `phraseList`.
+- Azure MAI sends `SCRIBER_CUSTOM_VOCAB` as `phraseList`. Microsoft documents
+  up to 10,000 terms for 2.5 and 200 for 2.
 - Azure MAI upload preparation is latency-first: existing MP3 uploads directly,
   non-MP3 inputs are transcoded to mono 64k MP3, and live PCM buffers are encoded
   to MP3 before upload. The shipped control remains post-stop FFmpeg MP3;
   capture-time FFmpeg MP3 is production-safe but default-off after its mixed
   canonical A/B result. Do not restore WAV upload without measured provider need.
 - `openrouter_stt` is the separate active OpenRouter route for Microsoft
-  MAI-Transcribe-2. Keep its exact model fixed to
-  `microsoft/mai-transcribe-2`, reuse the existing `OPENROUTER_API_KEY` used
-  by OpenRouter summaries and post-processing, and send MP3 audio
-  to `/api/v1/audio/transcriptions` as a multipart `file` with `audio/mpeg`.
-  For eligible new File and YouTube MAI-2 jobs, request `verbose_json` with
+  MAI-Transcribe-2.5. Keep its exact model fixed to
+  `microsoft/mai-transcribe-2.5`, reuse the existing `OPENROUTER_API_KEY` used
+  by OpenRouter summaries and post-processing, and send base64-encoded MP3
+  in the `input_audio` field of a JSON request to `/api/v1/audio/transcriptions`.
+  New 2.5 requests enable `provider.options.azure.enhancedMode.enabled` and set
+  `provider.options.azure.enhancedMode.modelOptions.transcribeStyle` to `clean`.
+  For eligible File and YouTube jobs using MAI 2.5 or 2, request `verbose_json` with
   word timestamps. Preserve plain JSON for MAI-1.5, frozen `final_text`
   attempts and buffered live dictation. This route supplies no native speaker
   labels. Omit `SCRIBER_CUSTOM_VOCAB` and Azure `phraseList`. The direct
   `azure_mai` route has its own credential, endpoint and preparation path.
-  Already frozen `microsoft/mai-transcribe-1.5` work retains its exact legacy
-  capability and request model; new work continues to select version 2.
+  Frozen OpenRouter work on version 2 or 1.5 retains its exact capability and request model.
   All new file/YouTube and buffered live uploads use MP3 regardless of duration.
   Non-MP3 imports and live WAV spools use mono 64-kbit/s MP3 before upload.
-  Multipart carries the MP3 bytes unchanged and enforces OpenRouter's documented
-  25,000,000-byte file limit; do not restore the former 18,000,000-byte base64
-  allowance as an audio limit. The logical file route admits up to 2 GiB of
+  The 2.5 route reserves 4,096 bytes for JSON fields before budgeting for base64.
+  Frozen 2 and 1.5 multipart requests retain their 25,000,000-byte raw MP3 limit.
+  The logical file route admits up to 2 GiB of
   prepared audio and preserves MP3 originals even above the per-request limit.
   Apply the frozen route's byte and duration limits when deciding whether an MP3
   fits. The part manifest retains original timing for ordered transcript assembly.
@@ -396,9 +399,9 @@ Validate accepted authentication with a real download before reporting sign-in r
   retry-admission window and the original overall request deadline. Respect
   `Retry-After` seconds and HTTP dates; do not shorten a server wait to fit that
   window. Without a valid hint, use bounded exponential backoff with jitter.
-  Retain the original audio for an allowed retry. Build a fresh multipart body
-  for MP3 or a fresh JSON body for frozen legacy JSON requests because aiohttp
-  closes the uploaded stream. Non-seekable audio, explicit credit/spending failures,
+  Retain the original audio for an allowed retry. Rebuild the same JSON or
+  multipart request for the frozen model because aiohttp closes the uploaded
+  stream. Non-seekable audio, explicit credit/spending failures,
   other HTTP errors, ambiguous response timeouts, and cancellation must never
   trigger an automatic replay. HTTP 429 alone does not establish missing
   OpenRouter credit; keep its temporary rate-limit message distinct from 402.

@@ -153,8 +153,8 @@ export const settingsTranslations = {
   "Euro estimates use a fixed rate of {{rate}}. Provider prices may change.":
     "Euro-Beträge sind Schätzungen mit dem festen Kurs {{rate}}. Anbieterpreise können sich ändern.",
   "Provider rate varies": "Anbieterpreis variiert",
-  "Estimate for one hour with separate microphone and system-audio tracks. Actual invoices can vary with speech volume, token output, plan, taxes, retries, and provider changes. Azure MAI-Transcribe-2 launch pricing applies through December 31, 2026.":
-    "Schätzung für eine Stunde mit getrennten Mikrofon- und Systemaudiospuren. Tatsächliche Kosten können je nach Sprachanteil, Textausgabe, Tarif, Steuern, Wiederholungen und Anbieteränderungen abweichen. Der Einführungspreis für Azure MAI-Transcribe-2 gilt bis zum 31.12.2026.",
+  "Estimate for one hour with separate microphone and system-audio tracks. Actual invoices can vary with speech volume, token output, plan, taxes, retries, and provider changes. Azure MAI-Transcribe-2.5 launch pricing applies through December 31, 2026.":
+    "Schätzung für eine Stunde mit getrennten Mikrofon- und Systemaudiospuren. Tatsächliche Kosten können je nach Sprachanteil, Textausgabe, Tarif, Steuern, Wiederholungen und Anbieteränderungen abweichen. Der Einführungspreis für Azure MAI-Transcribe-2.5 gilt bis zum 31.12.2026.",
   "Microsoft MAI · OpenRouter": "Microsoft MAI · OpenRouter",
   "Microsoft MAI · Azure direct": "Microsoft MAI · Azure direkt",
   "One key for STT and AI · about 5% credit purchase fee":
@@ -247,10 +247,10 @@ export const settingsTranslations = {
     "Erstellt das finale Transkript schnell. Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
   "Creates the final transcript, then Scriber can add speaker names on this device.":
     "Erstellt das finale Transkript; anschließend kann Scriber auf diesem Gerät Sprechernamen ergänzen.",
-  "MAI-Transcribe-2 creates the final transcript with native speaker separation, word timestamps, and clean text. Optional live captions use Soniox. Azure launch price: $0.10/audio hour through December 31, 2026.":
-    "MAI-Transcribe-2 erstellt das fertige Transkript mit eigener Sprechertrennung, Wortzeitstempeln und bereinigtem Text. Optionale Live-Untertitel verwenden Soniox. Azure-Einführungspreis: 0,10 $/Audiostunde bis 31.12.2026.",
-  "Uses the Microsoft MAI model through OpenRouter with the same key as summaries and cloud cleanup. Scriber can add speaker names on this device.":
-    "Verwendet das Microsoft-MAI-Modell über OpenRouter mit demselben Schlüssel wie Zusammenfassungen und Cloud-Bereinigung. Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
+  "MAI-Transcribe-2.5 creates the final transcript with native speaker separation, word timestamps, and clean text. Optional live captions use Soniox. Azure launch price: $0.10/audio hour through December 31, 2026.":
+    "MAI-Transcribe-2.5 erstellt das fertige Transkript mit eigener Sprechertrennung, Wortzeitstempeln und bereinigtem Text. Optionale Live-Untertitel verwenden Soniox. Azure-Einführungspreis: 0,10 $/Audiostunde bis 31.12.2026.",
+  "MAI-Transcribe-2.5 produces clean text through OpenRouter using the same key as summaries and cloud cleanup. Scriber can add speaker names on this device.":
+    "MAI-Transcribe-2.5 liefert bereinigten Text über OpenRouter. Dafür gilt derselbe Schlüssel wie für Zusammenfassungen und Cloud-Bereinigung. Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
   "Creates one multilingual final transcript for meetings up to 3 hours without Modulate enrichment signals. Scriber can add speaker names on this device.":
     "Erstellt ein mehrsprachiges finales Transkript für Meetings bis zu 3 Stunden, ohne Anreicherungssignale von Modulate anzufordern. Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
   "Works without uploading audio. Scriber can also add speaker names on this device.":
@@ -852,7 +852,7 @@ export const settingsTranslations = {
   "Enter Modulate.AI API key": "Modulate.AI-API-Schlüssel eingeben",
   "C:\\\\path\\\\to\\\\service-account.json": "C:\\\\path\\\\to\\\\service-account.json",
   northeurope: "northeurope",
-  "MAI-Transcribe-2": "MAI-Transcribe-2",
+  "MAI-Transcribe-2.5": "MAI-Transcribe-2.5",
   "Google Cloud STT uses Cloud credentials, not the Gemini API key. Enter the service account JSON path for the speech.googleapis.com project.":
     "Google Cloud STT verwendet Cloud-Anmeldedaten, nicht den Gemini-API-Schlüssel. Gib den JSON-Pfad des Dienstkontos für das Projekt mit speech.googleapis.com ein.",
   "The key must belong to a region that supports the configured model.":

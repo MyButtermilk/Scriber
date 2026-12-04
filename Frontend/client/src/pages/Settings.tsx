@@ -312,6 +312,9 @@ const MODULATE_BATCH_USD_PER_AUDIO_HOUR = 0.03;
 const MODULATE_STREAMING_USD_PER_AUDIO_HOUR = 0.06;
 const MODULATE_BATCH_ERROR_RATE_PERCENT = 4.23;
 const MODULATE_STREAMING_ERROR_RATE_PERCENT = 4.77;
+const DEFAULT_AZURE_MAI_MODEL = "MAI-Transcribe-2.5";
+// Artificial Analysis non-streaming AA-WER for MAI-Transcribe-2.5 (2026-12-04).
+const MAI_TRANSCRIBE_ERROR_RATE_PERCENT = 1.95;
 const DEFAULT_SUMMARIZATION_MODEL = "gemini-flash-latest";
 const DEFAULT_POST_PROCESSING_MODEL = "cerebras/gemma-4-31b";
 const DEFAULT_POST_PROCESSING_FALLBACK_MODEL = "minimax/minimax-m3:nitro";
@@ -960,7 +963,7 @@ function createProviderModelOptions(
       "openrouter_stt",
       t("Microsoft MAI · OpenRouter"),
       1.67,
-      2.04,
+      MAI_TRANSCRIBE_ERROR_RATE_PERCENT,
       "cloud_async",
       "openrouter",
       t("One key for STT and AI · about 5% credit purchase fee"),
@@ -969,7 +972,7 @@ function createProviderModelOptions(
       "azure_mai",
       t("Microsoft MAI · Azure direct"),
       1.67,
-      2.04,
+      MAI_TRANSCRIBE_ERROR_RATE_PERCENT,
       "cloud_async",
       "azure",
       t("Azure direct · $0.10/audio hour through December 31, 2026 · no OpenRouter fee"),
@@ -1099,24 +1102,24 @@ const MEETING_FINAL_STT_OPTIONS = [
   {
     value: "openrouter_stt",
     label: "Microsoft MAI · OpenRouter",
-    model: "microsoft/mai-transcribe-2",
+    model: "microsoft/mai-transcribe-2.5",
     credentialModel: "openrouter_stt",
     recommended: false,
     nativeDiarization: false,
     fiveHourSupported: false,
     detail:
-      "Uses the Microsoft MAI model through OpenRouter with the same key as summaries and cloud cleanup. Scriber can add speaker names on this device.",
+      "MAI-Transcribe-2.5 produces clean text through OpenRouter using the same key as summaries and cloud cleanup. Scriber can add speaker names on this device.",
   },
   {
     value: "azure_mai",
     label: "Microsoft MAI · Azure direct",
-    model: "MAI-Transcribe-2",
+    model: DEFAULT_AZURE_MAI_MODEL,
     credentialModel: "azure_mai",
     recommended: true,
     nativeDiarization: true,
     fiveHourSupported: true,
     detail:
-      "MAI-Transcribe-2 creates the final transcript with native speaker separation, word timestamps, and clean text. Optional live captions use Soniox. Azure launch price: $0.10/audio hour through December 31, 2026.",
+      "MAI-Transcribe-2.5 creates the final transcript with native speaker separation, word timestamps, and clean text. Optional live captions use Soniox. Azure launch price: $0.10/audio hour through December 31, 2026.",
   },
   {
     value: "groq",
@@ -2019,7 +2022,7 @@ export default function Settings() {
   const [elevenLabsKey, setElevenLabsKey] = useState("");
   const [azureMaiKey, setAzureMaiKey] = useState("");
   const [azureMaiRegion, setAzureMaiRegion] = useState("northeurope");
-  const [azureMaiModel, setAzureMaiModel] = useState("MAI-Transcribe-2");
+  const [azureMaiModel, setAzureMaiModel] = useState(DEFAULT_AZURE_MAI_MODEL);
   const [gladiaKey, setGladiaKey] = useState("");
   const [groqKey, setGroqKey] = useState("");
   const [speechmaticsKey, setSpeechmaticsKey] = useState("");
@@ -3102,7 +3105,7 @@ export default function Settings() {
         setElevenLabsKey(keys.elevenlabs || "");
         setAzureMaiKey(keys.azureMaiSpeechKey || "");
         setAzureMaiRegion(keys.azureMaiRegion || "northeurope");
-        setAzureMaiModel(keys.azureMaiModel || "MAI-Transcribe-2");
+        setAzureMaiModel(keys.azureMaiModel || DEFAULT_AZURE_MAI_MODEL);
         setGladiaKey(keys.gladia || "");
         setGroqKey(keys.groq || "");
         setSpeechmaticsKey(keys.speechmatics || "");
@@ -3333,7 +3336,7 @@ export default function Settings() {
       if (provider === "Azure") {
         apiKeys.azureMaiSpeechKey = azureMaiKey;
         apiKeys.azureMaiRegion = azureMaiRegion || "northeurope";
-        apiKeys.azureMaiModel = azureMaiModel || "MAI-Transcribe-2";
+        apiKeys.azureMaiModel = azureMaiModel || DEFAULT_AZURE_MAI_MODEL;
       }
       if (provider === "Gladia") apiKeys.gladia = gladiaKey;
       if (provider === "Groq") apiKeys.groq = groqKey;
@@ -7209,7 +7212,7 @@ export default function Settings() {
                     <Input
                       value={azureMaiModel}
                       onChange={(event) => markCredentialChanged("Azure", setAzureMaiModel)(event.target.value)}
-                      placeholder="MAI-Transcribe-2"
+                      placeholder={DEFAULT_AZURE_MAI_MODEL}
                       className="font-mono text-sm"
                     />
                   </FieldShell>

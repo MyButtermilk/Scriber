@@ -150,7 +150,7 @@ async def test_direct_pipeline_emits_one_complete_transcript_after_all_parts(mon
             return object()
 
     async def transcribe(**kwargs):
-        assert kwargs["model"] == "microsoft/mai-transcribe-2"
+        assert kwargs["model"] == "microsoft/mai-transcribe-2.5"
         assert kwargs["content_type"] == "audio/mpeg"
         assert not emitted
         calls.append(kwargs["audio_source"].read())
@@ -187,7 +187,7 @@ async def test_restart_reuses_paid_parts_and_only_resumes_known_rejection(
     job = store.enqueue(transcript_id="durable-parts", job_type="file")
     assert store.mark_running(job.id)
     digest = source_sha256(mp3_recording)
-    route = {"provider": "openrouter_stt", "model": "microsoft/mai-transcribe-2", "language": "de"}
+    route = {"provider": "openrouter_stt", "model": "microsoft/mai-transcribe-2.5", "language": "de"}
     checkpoint = store.transcription_checkpoint(
         job.id, source_digest=digest, source_path=mp3_recording, execution_route=route
     )

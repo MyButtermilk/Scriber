@@ -16,6 +16,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from src import web_api
+from src.azure_mai_stt import build_azure_mai_definition
 from src.core.rest_contracts import (
     RESTContractError,
     validate_provider_replay_arm_request_payload,
@@ -53,7 +54,7 @@ AZURE_REPLAY_URL = (
     "https://northeurope.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15"
 )
 AZURE_REPLAY_DEFINITION = {
-    "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2"},
+    "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"transcribeStyle": "clean"}},
     "locales": ["en-US"],
 }
 
@@ -821,7 +822,7 @@ async def test_microsoft_replay_transport_validates_baseline_and_candidate_mp3(
         "audio_source": mp3,
         "filename": "audio.mp3",
         "content_type": "audio/mpeg",
-        "definition": AZURE_REPLAY_DEFINITION,
+        "definition": build_azure_mai_definition("en-US", model="MAI-Transcribe-2.5", custom_vocab=""),
         "speech_key": "local-replay",
         "timeout_secs": 10.0,
         "audio_preparation_implementation": preparation,

@@ -227,7 +227,7 @@ _CAPABILITIES: dict[str, ProviderCapabilities] = {
         supports_live_streaming=False,
         supports_direct_file_upload=True,
         injects_immediately_in_live_mode=False,
-        # Model-specific MAI-2 routes request verbose words. The provider-wide
+        # MAI-2 and MAI-2.5 routes request verbose words. The provider-wide
         # hint remains false because frozen MAI-1.5 supports only final text.
         supports_batch_diarization=False,
         supports_word_timestamps=False,
