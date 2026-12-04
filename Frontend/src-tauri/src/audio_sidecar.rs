@@ -1346,6 +1346,8 @@ fn start_meeting_aec_relay(
     }
     let (stop_tx, stop_rx) = mpsc::channel();
     let thread_handles: Vec<isize> = handles.iter().map(|handle| *handle as isize).collect();
+    #[cfg(test)]
+    let test_burst = tests::meeting_pipe_fixture();
     let join_handle = thread::Builder::new()
         .name("scriber-meeting-localvqe-relay".to_string())
         .spawn(move || {
@@ -1356,6 +1358,8 @@ fn start_meeting_aec_relay(
                 stop_rx,
                 delay_ms,
                 aec_enabled,
+                #[cfg(test)]
+                test_burst,
             )
         })
         .map_err(|error| {
@@ -2331,7 +2335,8 @@ fn start_synthetic_capture_impl(
     let pipe_handle = create_frame_pipe(&pipe_path)?;
     let (stop_tx, stop_rx) = mpsc::channel();
     let writer_request = request.clone();
-    let writer_pipe_path = pipe_path.clone();
+    #[cfg(test)]
+    let test_burst = tests::meeting_pipe_fixture();
     let pipe_handle_value = pipe_handle as isize;
     let adopted_blocks = adopted_prewarm
         .as_mut()
@@ -2342,7 +2347,8 @@ fn start_synthetic_capture_impl(
         .spawn(move || {
             run_synthetic_frame_pipe_writer(
                 pipe_handle_value as HANDLE,
-                writer_pipe_path,
+                #[cfg(test)]
+                test_burst,
                 writer_request,
                 stop_rx,
                 adopted_blocks,
@@ -3765,6 +3771,7 @@ fn run_meeting_aec_relay(
     stop_rx: mpsc::Receiver<()>,
     _delay_ms: i32,
     aec_enabled: bool,
+    #[cfg(test)] test_burst: Option<Arc<tests::MeetingPipeFixture>>,
 ) -> MeetingRelayStats {
     let mut stats = MeetingRelayStats::default();
     let outputs: Vec<HANDLE> = output_handles
@@ -3785,6 +3792,10 @@ fn run_meeting_aec_relay(
         };
         for handle in &outputs {
             wait_for_meeting_output_pipe_client(*handle, &stop_rx)?;
+        }
+        #[cfg(test)]
+        if let Some(fixture) = &test_burst {
+            fixture.relay_ready.store(true, Ordering::Release);
         }
         let microphone = open_frame_pipe_reader(&microphone_pipe)?;
         let system = match open_frame_pipe_reader(&system_pipe) {
@@ -4048,7 +4059,7 @@ fn run_meeting_aec_relay(
 #[cfg(windows)]
 fn run_synthetic_frame_pipe_writer(
     pipe_handle: HANDLE,
-    _pipe_path: String,
+    #[cfg(test)] test_burst: Option<Arc<tests::MeetingPipeFixture>>,
     request: CaptureRequest,
     stop_rx: mpsc::Receiver<()>,
     mut adopted_prebuffer_blocks: Vec<Vec<u8>>,
@@ -4067,6 +4078,17 @@ fn run_synthetic_frame_pipe_writer(
         return stats;
     }
     stats.connected = true;
+    #[cfg(test)]
+    if test_burst
+        .as_ref()
+        .is_some_and(|fixture| !fixture.relay_ready.load(Ordering::Acquire))
+    {
+        stats.error = Some(
+            "Meeting source connected before enhancement and output readers were ready".into(),
+        );
+        unsafe { CloseHandle(pipe_handle) };
+        return stats;
+    }
 
     let mut sequence = 0_u64;
     let adopted_prebuffer_count = adopted_prebuffer_blocks.len() as u64;
@@ -4098,6 +4120,8 @@ fn run_synthetic_frame_pipe_writer(
     };
     let mut prebuffer_frames_written = 0_u32;
     let mut exact_fixture_blocks_written = 0_u64;
+    #[cfg(test)]
+    let mut burst_ended = false;
     let mut exact_fixture_interrupted = false;
     let stream_started_micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     loop {
@@ -4136,6 +4160,11 @@ fn run_synthetic_frame_pipe_writer(
             break;
         }
         exact_fixture_blocks_written = exact_fixture_blocks_written.saturating_add(1);
+        #[cfg(test)]
+        if test_burst.is_some() && exact_fixture_blocks_written == tests::MEETING_BURST_FRAMES {
+            burst_ended = true;
+            break;
+        }
         if exact_fixture_live_blocks
             .is_some_and(|block_count| exact_fixture_blocks_written >= block_count)
         {
@@ -4168,6 +4197,12 @@ fn run_synthetic_frame_pipe_writer(
     }
     let capture_succeeded = stats.error.is_none() && stats.eos_written;
     stats.finish_audio_preparation(capture_succeeded);
+    // DisconnectNamedPipe discards unread bytes. Keep the finite test input
+    // (including EOS) readable until the real Meeting stop releases the relay.
+    #[cfg(test)]
+    if burst_ended && stats.eos_written {
+        let _ = stop_rx.recv();
+    }
     unsafe {
         DisconnectNamedPipe(pipe_handle);
         CloseHandle(pipe_handle);
@@ -5778,6 +5813,22 @@ mod tests {
 
     static AUDIO_ENV_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+    #[cfg(windows)]
+    pub(super) const MEETING_BURST_FRAMES: u64 = 16;
+    #[cfg(windows)]
+    #[derive(Default)]
+    pub(super) struct MeetingPipeFixture {
+        pub(super) relay_ready: AtomicBool,
+    }
+    #[cfg(windows)]
+    thread_local! {
+        static MEETING_PIPE_FIXTURE: std::cell::RefCell<Option<Arc<MeetingPipeFixture>>> = const { std::cell::RefCell::new(None) };
+    }
+    #[cfg(windows)]
+    pub(super) fn meeting_pipe_fixture() -> Option<Arc<MeetingPipeFixture>> {
+        MEETING_PIPE_FIXTURE.with(|slot| slot.borrow().clone())
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         old_value: Option<String>,
@@ -6717,7 +6768,11 @@ mod tests {
             "command": "meetingCaptureStart",
             "payload": {"aecEnabled": true, "aecDelayMs": 80}
         });
+        // The real relay runs LocalVQE, but this test checks the transport
+        // contract and startup order, not inference throughput under load.
+        MEETING_PIPE_FIXTURE.set(Some(Arc::new(MeetingPipeFixture::default())));
         let response = state.handle_sidecar_request(&request.to_string());
+        MEETING_PIPE_FIXTURE.set(None);
         assert_eq!(response["success"], true, "{response}");
         assert_eq!(response["payload"]["aecActive"], true);
         let sources = response["payload"]["sources"].as_array().unwrap();
@@ -6725,45 +6780,63 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::channel();
         let readers: Vec<_> = sources
             .iter()
-            .map(|source| {
+            .enumerate()
+            .map(|(index, source)| {
                 let path = source["framePipe"].as_str().unwrap().to_string();
                 let ready = ready_tx.clone();
                 thread::spawn(move || {
-                    let mut file = loop {
-                        match std::fs::File::open(&path) {
-                            Ok(file) => break file,
-                            Err(_) => thread::sleep(Duration::from_millis(5)),
+                    // Start already created every server instance. Surface an
+                    // open/read error directly instead of retrying it forever.
+                    let read = || -> io::Result<Vec<_>> {
+                        let mut file = std::fs::File::open(&path)?;
+                        let mut frames = Vec::new();
+                        loop {
+                            let mut header = [0u8; AUDIO_FRAME_HEADER_LEN];
+                            file.read_exact(&mut header)?;
+                            let decoded =
+                                AudioFrameHeader::decode(&header).map_err(io::Error::other)?;
+                            let mut payload = vec![0u8; decoded.payload_len as usize];
+                            file.read_exact(&mut payload)?;
+                            let peak = payload
+                                .chunks_exact(2)
+                                .map(|sample| {
+                                    i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs()
+                                })
+                                .max()
+                                .unwrap_or(0);
+                            frames.push((decoded, payload.len(), peak));
+                            if decoded.flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0 {
+                                if frames.len() <= 8 {
+                                    return Err(io::Error::other(
+                                        "Meeting pipe ended before eight data frames",
+                                    ));
+                                }
+                                break;
+                            }
+                            if frames.len() <= 8 {
+                                let _ = ready.send(Ok(index));
+                            }
                         }
+                        Ok(frames)
                     };
-                    let mut frames = Vec::new();
-                    loop {
-                        let mut header = [0u8; AUDIO_FRAME_HEADER_LEN];
-                        file.read_exact(&mut header).unwrap();
-                        let decoded = AudioFrameHeader::decode(&header).unwrap();
-                        let mut payload = vec![0u8; decoded.payload_len as usize];
-                        file.read_exact(&mut payload).unwrap();
-                        let peak = payload
-                            .chunks_exact(2)
-                            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
-                            .max()
-                            .unwrap_or(0);
-                        frames.push((decoded, payload.len(), peak));
-                        if frames.len() == 8 {
-                            ready.send(()).unwrap();
-                        }
-                        if decoded.flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0 {
-                            break;
-                        }
+                    let result = read();
+                    if let Err(error) = &result {
+                        let _ = ready.send(Err(format!("{path}: {error}")));
                     }
-                    frames
+                    result
                 })
             })
             .collect();
         let capture_id = response["payload"]["meetingCaptureId"].as_str().unwrap();
-        for _ in 0..3 {
-            if let Err(error) = ready_rx.recv_timeout(Duration::from_secs(10)) {
-                let stopped = state.stop_meeting_capture(capture_id, "testFailureCleanup");
-                panic!("Meeting frames not ready: {error}; stopped={stopped}");
+        drop(ready_tx);
+        let mut counts = [0; 3];
+        while counts.iter().any(|count| *count < 8) {
+            match ready_rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(Ok(index)) => counts[index] += 1,
+                result => {
+                    let stopped = state.stop_meeting_capture(capture_id, "testFailureCleanup");
+                    panic!("Meeting reader failed or stalled: {result:?}; counts={counts:?}; stopped={stopped}");
+                }
             }
         }
         let stopped = state.stop_meeting_capture(capture_id, "meetingCaptureStop");
@@ -6771,7 +6844,7 @@ mod tests {
         assert_eq!(stopped["relay"]["relayError"], Value::Null, "{stopped}");
         let mut received = Vec::new();
         for reader in readers {
-            let frames = reader.join().unwrap();
+            let frames = reader.join().unwrap().unwrap();
             assert!(frames.len() >= 9);
             let (terminal, terminal_bytes, _) = frames.last().unwrap();
             assert_eq!(*terminal_bytes, 0);
