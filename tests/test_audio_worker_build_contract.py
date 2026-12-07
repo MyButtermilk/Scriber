@@ -60,6 +60,10 @@ def test_audio_cache_only_validation_does_not_require_a_local_rust_compiler(tmp_
             f"Frontend/src-tauri/src/{name}.rs"
             for name in (
                 "audio_sidecar",
+                "audio_sidecar_session",
+                "audio_sidecar_pcm",
+                "audio_sidecar_wasapi",
+                "audio_sidecar_meeting",
                 "audio_codec",
                 "audio_frame_pipe",
                 "audio_prepare",
