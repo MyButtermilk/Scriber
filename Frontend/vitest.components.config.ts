@@ -5,6 +5,11 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   plugins: [react()],
+  css: {
+    postcss: {
+      plugins: [],
+    },
+  },
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "client", "src"),
@@ -13,6 +18,7 @@ export default defineConfig({
   test: {
     name: "components",
     environment: "jsdom",
+    css: false,
     // Workers persist and load jsdom once instead of once per test file. With at
     // least two workers, Vitest schedules every file separately, so each file
     // still gets a fresh VM context, jsdom window and Vitest-managed modules.
