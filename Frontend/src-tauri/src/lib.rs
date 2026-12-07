@@ -11,6 +11,7 @@ mod redaction;
 #[cfg(windows)]
 mod remote_hotkey;
 mod shell_ipc;
+mod win32_overlay;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,9 +32,10 @@ use std::{
 };
 use tauri::{
     image::Image,
-    menu::Menu,
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Runtime, WebviewUrl, WebviewWindow,
+    window::Color,
+    AppHandle, Emitter, LogicalPosition, Manager, Runtime, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -445,13 +447,20 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const NATIVE_DEVICE_OBSERVE_ONLY_LOG_EVERY_EVENTS: u64 = 1000;
 const NATIVE_DEVICE_OBSERVE_ONLY_LOG_INTERVAL: Duration = Duration::from_secs(900);
 const MAIN_WINDOW_LABEL: &str = "main";
+const MAIN_WINDOW_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess";
+static EXPLICIT_SHELL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 const TRAY_ID: &str = "scriber-tray";
 const TRAY_PANEL_LABEL: &str = "tray-panel";
 const TRAY_STATUS_EVENT: &str = "scriber-tray-status";
+#[cfg_attr(not(test), allow(dead_code))]
 const TRAY_PANEL_OPENED_EVENT: &str = "scriber-tray-opened";
 const TRAY_NAVIGATE_EVENT: &str = "scriber-navigate";
+#[cfg_attr(not(test), allow(dead_code))]
 const TRAY_PANEL_WIDTH: f64 = 386.0;
+#[cfg_attr(not(test), allow(dead_code))]
 const TRAY_PANEL_HEIGHT: f64 = 668.0;
+#[cfg_attr(not(test), allow(dead_code))]
 const TRAY_PANEL_MARGIN: f64 = 14.0;
 const MENU_ITEM_SHOW_WINDOW: &str = "scriber-show-window";
 const MENU_ITEM_START_LIVE: &str = "scriber-start-live";
@@ -2256,16 +2265,14 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
                 native_overlay::record_window_event(event);
             }
             if should_hide_window_instead_of_closing(window.label()) {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    match window.hide() {
-                        Ok(()) => write_shell_log(
-                            "main window close requested; hidden to tray instead of destroyed",
-                        ),
-                        Err(err) => {
-                            write_shell_log(&format!("main window close-to-tray failed: {err}"))
-                        }
-                    }
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    // Destroy the main WebView2 when closed to the tray so tray-idle
+                    // holds zero Chromium renderer/GPU processes. `RunEvent::ExitRequested`
+                    // keeps the shell process alive until explicit Quit, and `show_main_window`
+                    // recreates the WebView lazily on demand.
+                    write_shell_log(
+                        "main window close requested; destroying WebView2 to tray (lazy recreate on show)",
+                    );
                 }
             }
         })
@@ -2375,11 +2382,12 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         .build(context)
         .expect("failed to build Scriber desktop shell");
 
-    app.run(|_app_handle, event| {
-        if matches!(
-            event,
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-        ) {
+    app.run(|_app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            if !EXPLICIT_SHELL_EXIT_REQUESTED.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                return;
+            }
             _app_handle.state::<DesktopHotkeyState>().stop_remote();
             let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellExit");
             if stopped > 0 {
@@ -2388,6 +2396,16 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
                 ));
             }
         }
+        tauri::RunEvent::Exit => {
+            _app_handle.state::<DesktopHotkeyState>().stop_remote();
+            let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellExit");
+            if stopped > 0 {
+                write_shell_log(&format!(
+                    "stopped {stopped} audio sidecar(s) during shell exit"
+                ));
+            }
+        }
+        _ => {}
     });
 }
 
@@ -2523,6 +2541,7 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     ));
 
     tray.build(app)?;
+    refresh_tray_menu_for_app(app.handle(), "startup");
     Ok(())
 }
 
@@ -2542,8 +2561,10 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
 
     match item_id {
         MENU_ITEM_SHOW_WINDOW => {
-            show_main_window(app);
-            let _ = hide_tray_panel_for_app(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                show_main_window(&app);
+            });
         }
         MENU_ITEM_START_LIVE => {
             // Menu events run on the main UI thread; the supervisor check and
@@ -2556,30 +2577,45 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
             });
         }
         MENU_ITEM_YOUTUBE => {
-            let _ = show_main_window_path(app, "/youtube");
-            let _ = hide_tray_panel_for_app(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = show_main_window_path(&app, "/youtube");
+            });
         }
         MENU_ITEM_FILE => {
-            let _ = show_main_window_path(app, "/file");
-            let _ = hide_tray_panel_for_app(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = show_main_window_path(&app, "/file");
+            });
         }
         MENU_ITEM_SETTINGS => {
-            let _ = show_main_window_path(app, "/settings");
-            let _ = hide_tray_panel_for_app(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = show_main_window_path(&app, "/settings");
+            });
         }
         MENU_ITEM_INSTALL_UPDATE => {
-            request_tray_panel_from_event(app);
-            if let Err(err) = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(app)) {
-                write_shell_log(&format!("tray update status emit failed: {err}"));
-            }
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = show_main_window_path(&app, "/settings");
+                if let Err(err) = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(&app)) {
+                    write_shell_log(&format!("tray update status emit failed: {err}"));
+                }
+            });
         }
         MENU_ITEM_RESTART_BACKEND => {
             // Backend termination can take up to the graceful+kill deadlines.
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || restart_backend_from_shell(&app));
         }
-        MENU_ITEM_REFRESH_RECENT => refresh_tray_menu_for_app(app, "manual refresh"),
+        MENU_ITEM_REFRESH_RECENT => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                refresh_tray_menu_for_app(&app, "manual refresh");
+            });
+        }
         MENU_ITEM_QUIT => {
+            EXPLICIT_SHELL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
             let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellQuit");
             if stopped > 0 {
                 write_shell_log(&format!(
@@ -2592,9 +2628,42 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
     }
 }
 
+fn ensure_or_create_main_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
+    static CREATE_LOCK: Mutex<()> = Mutex::new(());
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        return Some(window);
+    }
+    let _guard = lock_unpoisoned(&CREATE_LOCK);
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        return Some(window);
+    }
+    match WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
+        .title("Scriber")
+        .inner_size(1280.0, 860.0)
+        .min_inner_size(960.0, 640.0)
+        .resizable(true)
+        .visible(false)
+        .background_color(Color(0x20, 0x22, 0x25, 0xFF))
+        .decorations(false)
+        .shadow(false)
+        .disable_drag_drop_handler()
+        .additional_browser_args(MAIN_WINDOW_BROWSER_ARGS)
+        .build()
+    {
+        Ok(window) => {
+            write_shell_log("main window recreated lazily from tray");
+            Some(window)
+        }
+        Err(err) => {
+            write_shell_log(&format!("main window lazy recreate failed: {err}"));
+            None
+        }
+    }
+}
+
 fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
-        write_shell_log("main window focus requested, but the main window was not found");
+    let Some(window) = ensure_or_create_main_window(app) else {
+        write_shell_log("main window focus requested, but the main window could not be created");
         return;
     };
 
@@ -3042,6 +3111,7 @@ fn run_shell_menu_smoke_overlay_hide() {
 
 fn run_shell_menu_smoke_quit<R: Runtime>(app: &AppHandle<R>) {
     let started = Instant::now();
+    EXPLICIT_SHELL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
     let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellMenuSmokeQuit");
     write_shell_log(&format!(
         "shell menu smoke action quit completed elapsedMs={} stoppedSidecars={} exitRequested=true",
@@ -3090,6 +3160,197 @@ fn is_shell_menu_item(item_id: &str) -> bool {
     ) || item_id.starts_with(MENU_ITEM_COPY_TRANSCRIPT_PREFIX)
 }
 
+fn build_native_tray_menu<R: Runtime>(
+    app: &AppHandle<R>,
+    recent: &[(String, String)],
+) -> tauri::Result<Menu<R>> {
+    let locale = ui_locale_for_app(app);
+    let status = tray_status_for_app(app);
+    let is_de = locale == UiLocale::De;
+
+    let open_label = if is_de {
+        "Scriber öffnen"
+    } else {
+        "Open Scriber"
+    };
+    let live_label = if status.recording_active {
+        if is_de {
+            "Diktat stoppen"
+        } else {
+            "Stop dictation"
+        }
+    } else if is_de {
+        "Diktat starten"
+    } else {
+        "Start dictation"
+    };
+    let recent_label = if is_de {
+        "Letzte Transkripte kopieren"
+    } else {
+        "Copy recent transcripts"
+    };
+    let refresh_label = if is_de { "Aktualisieren" } else { "Refresh" };
+    let empty_recent_label = if is_de {
+        "Keine aktuellen Transkripte"
+    } else {
+        "No recent transcripts"
+    };
+    let file_label = if is_de {
+        "Datei transkribieren"
+    } else {
+        "Transcribe file"
+    };
+    let settings_label = if is_de { "Einstellungen" } else { "Settings" };
+    let update_label = if is_de {
+        "Update installieren"
+    } else {
+        "Install update"
+    };
+    let restart_label = if is_de {
+        "Backend neu starten"
+    } else {
+        "Restart backend"
+    };
+    let quit_label = if is_de { "Beenden" } else { "Quit" };
+
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_SHOW_WINDOW,
+        open_label,
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_START_LIVE,
+        live_label,
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    let recent_submenu = Submenu::new(app, recent_label, true)?;
+    if recent.is_empty() {
+        recent_submenu.append(&MenuItem::with_id(
+            app,
+            "scriber-recent-empty",
+            empty_recent_label,
+            false,
+            None::<&str>,
+        )?)?;
+    } else {
+        for (id, label) in recent {
+            let item_id = format!("{MENU_ITEM_COPY_TRANSCRIPT_PREFIX}{id}");
+            recent_submenu.append(&MenuItem::with_id(app, item_id, label, true, None::<&str>)?)?;
+        }
+    }
+    recent_submenu.append(&PredefinedMenuItem::separator(app)?)?;
+    recent_submenu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_REFRESH_RECENT,
+        refresh_label,
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&recent_submenu)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_YOUTUBE,
+        "YouTube",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_FILE,
+        file_label,
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_SETTINGS,
+        settings_label,
+        true,
+        None::<&str>,
+    )?)?;
+    if status.update_available {
+        menu.append(&MenuItem::with_id(
+            app,
+            MENU_ITEM_INSTALL_UPDATE,
+            update_label,
+            true,
+            None::<&str>,
+        )?)?;
+    }
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_RESTART_BACKEND,
+        restart_label,
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_ITEM_QUIT,
+        quit_label,
+        true,
+        None::<&str>,
+    )?)?;
+    Ok(menu)
+}
+
+fn fetch_recent_transcript_menu_entries(access: &BackendAccess) -> Vec<(String, String)> {
+    let Ok(value) = request_backend_json(access, "GET", "/api/transcripts/recent") else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        let status = value_string(item, "status");
+        if !status.eq_ignore_ascii_case("completed") {
+            continue;
+        }
+        let id = value_string(item, "id");
+        if !is_safe_transcript_id(&id) {
+            continue;
+        }
+        let preview = value_string(item, "preview");
+        let title = value_string(item, "title");
+        let raw_label = if !preview.trim().is_empty() {
+            preview
+        } else if !title.trim().is_empty() {
+            title
+        } else {
+            id.clone()
+        };
+        entries.push((id, truncate_menu_label(&raw_label, 52)));
+        if entries.len() >= TRAY_RECENT_TRANSCRIPT_LIMIT {
+            break;
+        }
+    }
+    entries
+}
+
+fn truncate_menu_label(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(3))
+        .collect::<String>();
+    out.push_str("...");
+    out
+}
+
 fn refresh_tray_menu_for_app<R: Runtime>(app: &AppHandle<R>, reason: &str) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         write_shell_log(&format!(
@@ -3097,8 +3358,22 @@ fn refresh_tray_menu_for_app<R: Runtime>(app: &AppHandle<R>, reason: &str) {
         ));
         return;
     };
-    if let Err(err) = tray.set_menu(None::<Menu<R>>) {
-        write_shell_log(&format!("tray native menu clear failed ({reason}): {err}"));
+    let recent = if matches!(reason, "backend ready" | "manual refresh") {
+        app.try_state::<BackendManager>()
+            .map(|manager| fetch_recent_transcript_menu_entries(&manager.access()))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    match build_native_tray_menu(app, &recent) {
+        Ok(menu) => {
+            if let Err(err) = tray.set_menu(Some(menu)) {
+                write_shell_log(&format!("tray native menu update failed ({reason}): {err}"));
+            }
+        }
+        Err(err) => {
+            write_shell_log(&format!("tray native menu build failed ({reason}): {err}"));
+        }
     }
 }
 
@@ -3490,85 +3765,22 @@ fn request_tray_panel_from_event<R: Runtime>(app: &AppHandle<R>) {
 }
 
 fn show_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    // WebView2 creation cannot run in a synchronous command/event handler.
-    // Serialize background requests so repeated clicks cannot create two windows.
-    static SHOW_LOCK: Mutex<()> = Mutex::new(());
-    let _show_guard = lock_unpoisoned(&SHOW_LOCK);
-    let window = if let Some(window) = app.get_webview_window(TRAY_PANEL_LABEL) {
-        window
-    } else {
-        WebviewWindowBuilder::new(
-            app,
-            TRAY_PANEL_LABEL,
-            WebviewUrl::App("index.html?tray=1".into()),
-        )
-        .title("Scriber Tray")
-        .inner_size(TRAY_PANEL_WIDTH, TRAY_PANEL_HEIGHT)
-        .resizable(false)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .visible(false)
-        .build()
-        .map_err(|err| format!("tray panel create failed: {err}"))?
-    };
-
-    position_tray_panel_window(&window)
-        .map_err(|err| format!("tray panel position failed: {err}"))?;
-    window
-        .show()
-        .map_err(|err| format!("tray panel show failed: {err}"))?;
-    window
-        .set_focus()
-        .map_err(|err| format!("tray panel focus failed: {err}"))?;
-    emit_tray_status_for_app(app, &tray_status_for_app(app));
-    app.emit_to(TRAY_PANEL_LABEL, TRAY_PANEL_OPENED_EVENT, ())
-        .map_err(|err| format!("tray opened event failed: {err}"))?;
+    // Native Win32 tray menu handles right-click quick actions with zero WebView2
+    // memory overhead. Left-click opens/recreates the main window directly.
+    show_main_window(app);
     Ok(())
 }
 
 fn hide_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(TRAY_PANEL_LABEL) {
         window
-            .hide()
-            .map_err(|err| format!("tray panel hide failed: {err}"))?;
+            .close()
+            .map_err(|err| format!("tray panel close failed: {err}"))?;
     }
     Ok(())
 }
 
-fn position_tray_panel_window<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
-    let monitor = window
-        .current_monitor()?
-        .or(window.primary_monitor()?)
-        .or_else(|| {
-            window
-                .available_monitors()
-                .ok()
-                .and_then(|monitors| monitors.into_iter().next())
-        });
-    if let Some(monitor) = monitor {
-        let work_area = monitor.work_area();
-        let scale = monitor.scale_factor().max(0.25);
-        let work_width = f64::from(work_area.size.width) / scale;
-        let work_height = f64::from(work_area.size.height) / scale;
-        let (panel_width, panel_height) = tray_panel_size_for_work_area(work_width, work_height);
-        window.set_size(LogicalSize::new(panel_width, panel_height))?;
-        let (x, y) = tray_panel_position_for_work_area(
-            f64::from(work_area.position.x) / scale,
-            f64::from(work_area.position.y) / scale,
-            work_width,
-            work_height,
-            panel_width,
-            panel_height,
-            TRAY_PANEL_MARGIN,
-        );
-        window.set_position(LogicalPosition::new(x, y))?;
-    }
-    Ok(())
-}
-
+#[cfg_attr(not(test), allow(dead_code))]
 fn tray_panel_size_for_work_area(work_width: f64, work_height: f64) -> (f64, f64) {
     (
         TRAY_PANEL_WIDTH.min((work_width - 2.0 * TRAY_PANEL_MARGIN).max(1.0)),
@@ -3576,6 +3788,7 @@ fn tray_panel_size_for_work_area(work_width: f64, work_height: f64) -> (f64, f64
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn tray_panel_position_for_work_area(
     work_x: f64,
     work_y: f64,
@@ -3625,6 +3838,7 @@ fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<()
             hide_tray_panel_for_app(app)
         }
         "restart_app" => {
+            EXPLICIT_SHELL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
             let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellRestartApp");
             if stopped > 0 {
                 write_shell_log(&format!(
@@ -3636,6 +3850,7 @@ fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<()
             Ok(())
         }
         "quit" => {
+            EXPLICIT_SHELL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
             let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellQuit");
             if stopped > 0 {
                 write_shell_log(&format!(

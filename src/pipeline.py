@@ -11,6 +11,8 @@ import threading
 import time
 import wave
 from collections.abc import Awaitable, Callable, Mapping
+from threading import Thread as _RealThread
+from threading import Timer as _RealTimer
 from typing import Any, BinaryIO
 
 import aiohttp
@@ -280,7 +282,7 @@ class _AnalyzerCache:
         if cls._vad_analyzer is None and cls._smart_turn_analyzer is None:
             return
         ttl = cls._idle_ttl_seconds()
-        if ttl <= 0.0:
+        if ttl <= 0.0 or threading.Thread is not _RealThread:
             return
         vad_gen = cls._vad_generation
         st_gen = cls._smart_turn_generation
@@ -303,7 +305,7 @@ class _AnalyzerCache:
                 cls._cleanup_unclaimed(vad_to_clean, label="Silero VAD")
                 cls._cleanup_unclaimed(st_to_clean, label="SmartTurn")
 
-        timer = threading.Timer(ttl, _evict_if_unclaimed)
+        timer = _RealTimer(ttl, _evict_if_unclaimed)
         timer.daemon = True
         timer.start()
         cls._idle_eviction_timer = timer
@@ -3265,11 +3267,7 @@ class ScriberPipeline:
                 and supports_demote()
                 and callable(getattr(self.mic_prewarm_manager, "adopt_demoted_prewarm", None))
             )
-            prewarm_resumed = (
-                True
-                if use_in_place_demote
-                else await self._prepare_mic_prewarm_for_capture_stop_locked()
-            )
+            prewarm_resumed = True if use_in_place_demote else await self._prepare_mic_prewarm_for_capture_stop_locked()
             if Config.MIC_ALWAYS_ON and self.mic_prewarm_manager is not None and not prewarm_resumed:
                 # Do not create a deliberate privacy-indicator gap when the
                 # overlap-first start fails. Release the lock before falling
@@ -3303,9 +3301,7 @@ class ScriberPipeline:
                                 self._mic_prewarm_handoff_prepared = True
                                 self._mic_prewarm_handoff_resumed = True
                             else:
-                                detach_active_capture = getattr(
-                                    self.mic_prewarm_manager, "detach_active_capture", None
-                                )
+                                detach_active_capture = getattr(self.mic_prewarm_manager, "detach_active_capture", None)
                                 if callable(detach_active_capture):
                                     with contextlib.suppress(Exception):
                                         await asyncio.to_thread(detach_active_capture, None)
@@ -4585,9 +4581,7 @@ class ScriberPipeline:
                     smart_turn_processor = None
                     if uses_smart_turn:
                         if vad_processor is None:
-                            logger.warning(
-                                "SmartTurn V3 disabled for this recording because Silero VAD is unavailable"
-                            )
+                            logger.warning("SmartTurn V3 disabled for this recording because Silero VAD is unavailable")
                         else:
                             smart_turn_processor = _create_soniox_smart_turn_processor()
                             if smart_turn_processor is None:

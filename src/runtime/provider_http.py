@@ -294,7 +294,7 @@ class ProviderHttpTransport:
         self._prewarmed_origins[url] = now
         try:
             async with self.borrow() as borrow:
-                session = await borrow.session()
+                session = await self._session_for_borrow(borrow)
                 async with session.request(
                     "OPTIONS",
                     url,

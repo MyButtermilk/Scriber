@@ -1,4 +1,4 @@
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(not(test))]
 use std::{sync::mpsc, time::Duration};
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 use tauri::{Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(all(not(test), windows))]
 use tauri_winrt_notification::{Duration as ToastDuration, Toast};
@@ -19,11 +19,14 @@ use windows_core::HSTRING;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindowVisible};
 
 pub const OVERLAY_WINDOW_LABEL: &str = "recording-overlay";
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 pub const OVERLAY_EVENT: &str = "scriber-overlay-state";
 
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 const OVERLAY_WIDTH: f64 = 255.0;
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 const OVERLAY_HEIGHT: f64 = 78.0;
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 const OVERLAY_BOTTOM_MARGIN: f64 = 12.0;
 const MAX_FALLBACK_NOTIFICATION_EVENTS: usize = 100;
 #[cfg(all(not(test), windows))]
@@ -125,7 +128,7 @@ impl OverlayState {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OverlayEventPayload {
@@ -147,7 +150,34 @@ pub fn set_app_handle(app: tauri::AppHandle) {
 #[cfg(test)]
 pub fn set_app_handle(_app: tauri::AppHandle) {}
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn on_win32_overlay_click_stop() {
+    if let Ok(app) = overlay_app_handle() {
+        if let Err(err) = crate::toggle_live_recording_from_shell(&app) {
+            crate::write_shell_log(&format!("native overlay click stop failed: {err}"));
+        }
+    }
+}
+
+#[cfg(all(not(test), windows))]
+#[allow(dead_code)]
+pub fn create_overlay_window(_app: &tauri::App) -> tauri::Result<()> {
+    // Native Win32 layered overlay is lazily initialized on first prepare/show,
+    // avoiding any WebView2 process at startup or in tray-idle.
+    if let Err(err) = crate::win32_overlay::ensure_created(on_win32_overlay_click_stop) {
+        crate::write_shell_log(&format!("win32 native overlay init warning: {err}"));
+        return Ok(());
+    }
+    update_state(|state| {
+        state.window_created = true;
+        state.renderer_ready = true;
+        state.position_initialized = true;
+        state.cursor_events_ignored = true;
+    });
+    Ok(())
+}
+
+#[cfg(all(not(test), not(windows)))]
 #[allow(dead_code)]
 pub fn create_overlay_window(app: &tauri::App) -> tauri::Result<()> {
     if app.get_webview_window(OVERLAY_WINDOW_LABEL).is_some() {
@@ -158,8 +188,6 @@ pub fn create_overlay_window(app: &tauri::App) -> tauri::Result<()> {
     let window = WebviewWindowBuilder::new(
         app,
         OVERLAY_WINDOW_LABEL,
-        // If Windows defers loading a hidden WebView until its first show, render a useful first
-        // frame while the listener + native snapshot handshake completes.
         WebviewUrl::App("index.html?overlay=1&overlayMode=initializing".into()),
     )
     .title("Scriber Recording Overlay")
@@ -685,7 +713,18 @@ fn prepare_overlay(payload: &Value) -> Result<Value, String> {
     prepare_overlay_mode(mode)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
+    crate::win32_overlay::ensure_created(on_win32_overlay_click_stop)?;
+    update_state(|state| {
+        state.window_created = true;
+        state.renderer_ready = true;
+        state.position_initialized = true;
+    });
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn prepare_overlay_mode(mode: String) -> Result<Value, String> {
     let app = overlay_app_handle()?;
     let window = ensure_overlay_window(&app, &mode)?;
@@ -698,7 +737,36 @@ fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
     Ok(status_payload())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn show_overlay_mode(
+    mode: String,
+    preview_id: Option<String>,
+    owner_id: Option<String>,
+    error_category: Option<String>,
+) -> Result<Value, String> {
+    let rms = update_state(|state| {
+        state.transition(&mode, true);
+        state.preview_id = preview_id;
+        state.owner_id = owner_id;
+        state.error_category = error_category;
+        if state.mode == "recording" {
+            state.last_rms = 0.0;
+        }
+        state.window_created = true;
+        state.renderer_ready = true;
+        state.position_initialized = true;
+        state.cursor_events_ignored = false;
+        state.last_rms
+    });
+    let visible =
+        crate::win32_overlay::sync_visibility(true, &mode, rms, on_win32_overlay_click_stop)?;
+    if !visible {
+        return Err("overlay show failed: native Win32 window remained hidden".to_string());
+    }
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn show_overlay_mode(
     mode: String,
     preview_id: Option<String>,
@@ -787,12 +855,24 @@ fn show_overlay_mode(
     Ok(status_payload())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn hide_overlay() -> Result<Value, String> {
+    let visible =
+        crate::win32_overlay::sync_visibility(false, "hidden", 0.0, on_win32_overlay_click_stop)?;
+    if visible {
+        return Err("overlay hide failed: native Win32 window remained visible".to_string());
+    }
+    update_state(|state| {
+        state.transition("hidden", false);
+        state.cursor_events_ignored = true;
+    });
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn hide_overlay() -> Result<Value, String> {
     let app = overlay_app_handle()?;
     if let Some(window) = overlay_window(&app) {
-        // Make the stale window harmless before asking the OS to hide it. If this
-        // best-effort guard fails, the physical hide remains the required postcondition.
         let _ = set_overlay_cursor_events_ignored(&window, true);
         hide_overlay_window(&window)?;
     } else {
@@ -810,7 +890,6 @@ fn hide_overlay() -> Result<Value, String> {
             rms: None,
         }
     });
-    // Physical visibility is already false, so renderer delivery is best effort.
     let _ = app.emit_to(OVERLAY_WINDOW_LABEL, OVERLAY_EVENT, event_payload);
     Ok(status_payload())
 }
@@ -823,7 +902,21 @@ fn hide_overlay() -> Result<Value, String> {
     Ok(status_payload())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn record_audio_level(payload: &Value) -> Result<Value, String> {
+    let rms = payload
+        .get("rms")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    update_state(|state| {
+        state.last_rms = rms;
+    });
+    crate::win32_overlay::update_rms(rms);
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn record_audio_level(payload: &Value) -> Result<Value, String> {
     let rms = payload
         .get("rms")
@@ -843,8 +936,6 @@ fn record_audio_level(payload: &Value) -> Result<Value, String> {
         }
     });
     if let Ok(app) = overlay_app_handle() {
-        // The state snapshot remains authoritative even if a renderer is still
-        // mounting and cannot receive this best-effort event yet.
         let _ = app.emit_to(OVERLAY_WINDOW_LABEL, OVERLAY_EVENT, event_payload);
     }
     Ok(status_payload())
@@ -871,12 +962,12 @@ fn overlay_app_handle() -> Result<tauri::AppHandle, String> {
         .ok_or_else(|| "Tauri overlay app handle is not available".to_string())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn overlay_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(OVERLAY_WINDOW_LABEL)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn ensure_overlay_window(
     app: &tauri::AppHandle,
     initial_mode: &str,
@@ -913,11 +1004,8 @@ fn ensure_overlay_window(
     Ok(window)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn show_overlay_window(window: &WebviewWindow) -> Result<(), String> {
-    // Keep Tauri's window state synchronized with the HWND. Bypassing Tauri
-    // can race the WebView builder's deferred hidden state and make the overlay
-    // flash briefly before the builder hides it again.
     window
         .show()
         .map_err(|err| format!("overlay show failed: {err}"))?;
@@ -927,7 +1015,7 @@ fn show_overlay_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn hide_overlay_window(window: &WebviewWindow) -> Result<(), String> {
     window
         .hide()
@@ -938,24 +1026,14 @@ fn hide_overlay_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn overlay_window_is_visible(window: &WebviewWindow) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        let hwnd = window
-            .hwnd()
-            .map_err(|err| format!("overlay window handle lookup failed: {err}"))?;
-        Ok(unsafe { IsWindowVisible(hwnd.0) != 0 })
-    }
-    #[cfg(not(windows))]
-    {
-        window
-            .is_visible()
-            .map_err(|err| format!("overlay visibility lookup failed: {err}"))
-    }
+    window
+        .is_visible()
+        .map_err(|err| format!("overlay visibility lookup failed: {err}"))
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn set_overlay_cursor_events_ignored(window: &WebviewWindow, ignored: bool) -> Result<(), String> {
     window
         .set_ignore_cursor_events(ignored)
@@ -964,7 +1042,12 @@ fn set_overlay_cursor_events_ignored(window: &WebviewWindow, ignored: bool) -> R
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn native_overlay_visibility() -> Option<bool> {
+    crate::win32_overlay::is_visible().or(Some(false))
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn native_overlay_visibility() -> Option<bool> {
     let Some(app) = OVERLAY_APP_HANDLE.get() else {
         return Some(false);
@@ -980,14 +1063,14 @@ fn native_overlay_visibility() -> Option<bool> {
     Some(false)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_cursor_events_ignored(ignored: bool) {
     update_state(|state| {
         state.cursor_events_ignored = ignored;
     });
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn position_overlay_window(window: &WebviewWindow) -> tauri::Result<()> {
     let monitor = window
         .current_monitor()?
@@ -1015,7 +1098,7 @@ fn position_overlay_window(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn ensure_overlay_positioned(window: &WebviewWindow) -> tauri::Result<()> {
     let already_positioned = update_state(|state| state.position_initialized);
     if already_positioned {
@@ -1026,27 +1109,28 @@ fn ensure_overlay_positioned(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_position_initialized() {
     update_state(|state| {
         state.position_initialized = true;
     });
 }
 
-#[cfg_attr(test, allow(dead_code))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_window_created() {
     update_state(|state| {
         state.window_created = true;
     });
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_renderer_unready() {
     update_state(|state| {
         state.renderer_ready = false;
     });
 }
 
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 fn overlay_position_for_work_area(
     work_x: f64,
     work_y: f64,
@@ -1096,7 +1180,7 @@ fn status_payload() -> Value {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     json!({
-        "renderer": "tauri-webview",
+        "renderer": if cfg!(windows) { "win32-layered" } else { "tauri-webview" },
         "windowLabel": OVERLAY_WINDOW_LABEL,
         "revision": state.revision,
         "ownerId": state.owner_id,

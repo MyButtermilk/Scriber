@@ -162,6 +162,8 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
+        finally:
+            self.close()
 
     @staticmethod
     def _next_generation(conn: sqlite3.Connection, *, floor: int = 0) -> int:
@@ -360,6 +362,8 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
+        finally:
+            self.close()
 
     def active(self) -> AudioAdmissionClaim | None:
         now = self._now().astimezone(UTC)

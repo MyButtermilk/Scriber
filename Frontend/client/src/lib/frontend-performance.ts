@@ -1,7 +1,7 @@
 import { apiUrl } from "@/lib/backend";
 import { REST_API_VERSION, type FrontendLongTaskEntry, type FrontendPerformanceReportRequest } from "@/lib/api-types";
 
-const LONG_TASK_THRESHOLD_MS = 200;
+const LONG_TASK_THRESHOLD_MS = 50;
 const MAX_PENDING_ENTRIES = 64;
 // Long tasks are rare and the benchmark window may close shortly after a
 // native shell interaction. Dispatch on the next task instead of hiding the

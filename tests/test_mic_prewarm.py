@@ -2328,7 +2328,10 @@ def test_rust_audio_prewarm_adopts_demoted_capture_without_restarting_sidecar(mo
     assert manager.commit_active_capture("prewarm-initial") is True
 
     # In-place demotion adopts the new prewarmId without calling audioPrewarmStart again.
-    assert manager.adopt_demoted_prewarm("prewarm-demoted", payload={"handoffMode": "in-place-iaudio-client-demotion"}) is True
+    assert (
+        manager.adopt_demoted_prewarm("prewarm-demoted", payload={"handoffMode": "in-place-iaudio-client-demotion"})
+        is True
+    )
     assert manager.is_active is True
     assert [cmd for cmd, _ in commands] == ["audioPrewarmStart"]
 
@@ -2374,7 +2377,10 @@ def test_rust_audio_prewarm_rejects_demoted_capture_if_favorite_mic_changed(monk
     )
 
     assert manager.start_if_enabled() is True
-    assert manager.attach_active_capture(None, sample_rate=16000, target_channels=1, block_size=160, device="default") is not None
+    assert (
+        manager.attach_active_capture(None, sample_rate=16000, target_channels=1, block_size=160, device="default")
+        is not None
+    )
     assert manager.commit_active_capture("prewarm-initial") is True
 
     # Simulate user changing favorite mic while recording.

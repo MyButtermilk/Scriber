@@ -354,7 +354,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   width: 24px;
   cursor: grab;
   touch-action: none;
-  will-change: transform;
 }
 
 .app-overlay-scrollbar-thumb::before {
@@ -1674,9 +1673,7 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   border-color: hsl(var(--border) / 0.65);
   border-top-color: transparent;
   border-radius: 0 0 20px 20px;
-  background: hsl(var(--background) / 0.84);
-  -webkit-backdrop-filter: saturate(1.5) blur(20px);
-  backdrop-filter: saturate(1.5) blur(20px);
+  background: hsl(var(--background) / 0.96);
   box-shadow:
     0 1px 0 hsl(var(--background) / 0.65) inset,
     0 18px 32px -24px hsl(var(--foreground) / 0.26);
@@ -6496,7 +6493,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
     transform var(--text-swap-dur) var(--text-swap-ease),
     filter var(--text-swap-dur) var(--text-swap-ease),
     opacity var(--text-swap-dur) var(--text-swap-ease);
-  will-change: transform, filter, opacity;
 }
 .t-text-swap.is-exit {
   transform: translateY(calc(var(--text-swap-translate-y) * -1));
@@ -6527,7 +6523,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
     opacity var(--icon-swap-dur) var(--icon-swap-ease),
     filter var(--icon-swap-dur) var(--icon-swap-ease),
     transform var(--icon-swap-dur) var(--icon-swap-ease);
-  will-change: opacity, filter, transform;
 }
 .t-icon-swap[data-state="a"] .t-icon[data-icon="a"],
 .t-icon-swap[data-state="b"] .t-icon[data-icon="b"] {
@@ -6553,7 +6548,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   display: inline-block;
   transform-origin: center;
   opacity: 0;
-  will-change: transform, opacity, filter;
 }
 .t-success-check svg {
   display: block;
@@ -6635,7 +6629,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
 /* transitions.dev: error state shake */
 .t-input {
   transition: border-color 150ms ease-out;
-  will-change: transform;
 }
 .t-input.is-error {
   transition: border-color var(--revert-dur, 280ms) ease-out;
@@ -6790,9 +6783,51 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   transition:
     transform var(--tabs-dur) var(--tabs-ease),
     width var(--tabs-dur) var(--tabs-ease);
-  will-change: transform, width;
   z-index: 0;
   pointer-events: none;
+}
+
+@keyframes scriber-wave-bar {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(0.92);
+    opacity: 1;
+  }
+}
+
+@keyframes scriber-wave-ball {
+  0%,
+  100% {
+    transform: translateX(0) translateY(var(--wave-base-y, -15px));
+  }
+  25% {
+    transform: translateX(calc(var(--wave-travel-x, 30px) * 0.5)) translateY(var(--wave-peak-y, -26px));
+  }
+  50% {
+    transform: translateX(var(--wave-travel-x, 30px)) translateY(var(--wave-base-y, -15px));
+  }
+  75% {
+    transform: translateX(calc(var(--wave-travel-x, 30px) * 0.5)) translateY(var(--wave-peak-y, -26px));
+  }
+}
+
+.wave-physics-bar {
+  animation: scriber-wave-bar 1.35s ease-in-out infinite;
+}
+
+.wave-physics-ball {
+  animation: scriber-wave-ball 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wave-physics-bar,
+  .wave-physics-ball {
+    animation: none !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

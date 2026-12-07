@@ -272,10 +272,13 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
     };
   }, [checkHealth]);
 
-  // Periodic health checks
+  // Periodic health checks (paused while hidden to eliminate idle background wakeups)
   useEffect(() => {
     const interval = setInterval(
       () => {
+        if (typeof document !== "undefined" && document.hidden) {
+          return;
+        }
         checkHealth();
       },
       isOnline ? ONLINE_CHECK_INTERVAL_MS : CHECK_INTERVAL_MS,
@@ -283,13 +286,22 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(interval);
   }, [isOnline, checkHealth]);
 
-  // Also check when window regains focus
+  // Also check when window regains focus or becomes visible
   useEffect(() => {
     const handleFocus = () => {
       checkHealth();
     };
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        checkHealth();
+      }
+    };
     window.addEventListener("focus", handleFocus);
-    return () => window.removeEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [checkHealth]);
 
   const actions = useMemo(() => ({ checkNow: checkHealth }), [checkHealth]);

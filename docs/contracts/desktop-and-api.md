@@ -30,7 +30,7 @@
 - `POST /api/runtime/frontend-ready` is the proof that the actual WebView reached
   the runtime backend.
 - The main WebView reports Long Tasks API support and only bounded monotonic
-  timing records over 200 ms through token-protected
+  timing records over 50 ms through token-protected
   `/api/runtime/frontend-performance`. Keep this event-driven and privacy
   minimal: no polling, entry names, URLs, DOM attribution, route data, or text.
   AutoResearch must compare one source instance and sequence-bounded windows;

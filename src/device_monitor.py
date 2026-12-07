@@ -386,9 +386,8 @@ class DeviceMonitor:
         # because the shell forwards capture-device hints over /api/microphones/refresh-hint.
         _native_events_env = (os.getenv("SCRIBER_NATIVE_DEVICE_EVENTS", "auto") or "auto").strip().lower()
         _shell_owns_native_device_events = (
-            (os.getenv("SCRIBER_RUNTIME_MODE", "") or "").strip().lower() == "tauri-supervised"
-            and _native_events_env not in {"0", "false", "no", "off", "disabled"}
-        )
+            os.getenv("SCRIBER_RUNTIME_MODE", "") or ""
+        ).strip().lower() == "tauri-supervised" and _native_events_env not in {"0", "false", "no", "off", "disabled"}
         if sys.platform.startswith("win") and not _shell_owns_native_device_events:
             try:
                 from pycaw.callbacks import MMNotificationClient  # type: ignore

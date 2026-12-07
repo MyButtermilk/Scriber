@@ -1,7 +1,5 @@
-import { motion, useReducedMotion } from "motion/react";
-import { useMemo } from "react";
+import { useEffect, useState } from "react";
 
-import { useTheme } from "@/components/theme-provider";
 import { cn } from "@/lib/utils";
 
 export type WavePhysicsLoaderSize = "micro" | "inline" | "compact" | "panel";
@@ -19,29 +17,11 @@ interface LoaderMetrics {
   barGap: number;
   barWidth: number;
   baseBarHeight: number;
-  indent: number;
   maxBounce: number;
   numBars: number;
   stageHeight: number;
   wavePeakHeight: number;
 }
-
-interface LoaderFrames {
-  bars: Array<{
-    darkColors: string[];
-    lightColors: string[];
-    scales: number[];
-  }>;
-  ballScaleX: number[];
-  ballScaleY: number[];
-  ballX: number[];
-  ballY: number[];
-  times: number[];
-}
-
-const NUM_FRAMES = 201;
-const BOUNCES = 4;
-const DURATION_SECONDS = 4;
 
 const METRICS: Record<WavePhysicsLoaderSize, LoaderMetrics> = {
   micro: {
@@ -49,7 +29,6 @@ const METRICS: Record<WavePhysicsLoaderSize, LoaderMetrics> = {
     barGap: 1.1,
     barWidth: 1.5,
     baseBarHeight: 2.5,
-    indent: 2.5,
     maxBounce: 7,
     numBars: 7,
     stageHeight: 13,
@@ -60,7 +39,6 @@ const METRICS: Record<WavePhysicsLoaderSize, LoaderMetrics> = {
     barGap: 1.4,
     barWidth: 2,
     baseBarHeight: 3,
-    indent: 3,
     maxBounce: 8.5,
     numBars: 7,
     stageHeight: 16,
@@ -71,7 +49,6 @@ const METRICS: Record<WavePhysicsLoaderSize, LoaderMetrics> = {
     barGap: 1.8,
     barWidth: 2.5,
     baseBarHeight: 4,
-    indent: 4.5,
     maxBounce: 12,
     numBars: 11,
     stageHeight: 25,
@@ -82,7 +59,6 @@ const METRICS: Record<WavePhysicsLoaderSize, LoaderMetrics> = {
     barGap: 2.25,
     barWidth: 3,
     baseBarHeight: 5,
-    indent: 6,
     maxBounce: 17,
     numBars: 15,
     stageHeight: 34,
@@ -90,77 +66,30 @@ const METRICS: Record<WavePhysicsLoaderSize, LoaderMetrics> = {
   },
 };
 
-const FRAME_CACHE = new Map<WavePhysicsLoaderSize, LoaderFrames>();
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  });
 
-function interpolateChannel(start: number, end: number, amount: number): number {
-  return Math.round(start + (end - start) * amount);
-}
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setReduced(media.matches);
+    update();
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update);
+      return () => media.removeEventListener("change", update);
+    }
+    media.addListener?.(update);
+    return () => media.removeListener?.(update);
+  }, []);
 
-function colorAt(waveValue: number, dark: boolean): string {
-  const start = dark ? [63, 63, 70] : [228, 228, 231];
-  const end = dark ? [228, 228, 231] : [39, 39, 42];
-  return `rgb(${interpolateChannel(start[0], end[0], waveValue)}, ${interpolateChannel(
-    start[1],
-    end[1],
-    waveValue,
-  )}, ${interpolateChannel(start[2], end[2], waveValue)})`;
-}
-
-function createFrames(size: WavePhysicsLoaderSize): LoaderFrames {
-  const cached = FRAME_CACHE.get(size);
-  if (cached) return cached;
-
-  const metrics = METRICS[size];
-  const barTravel = metrics.barWidth + metrics.barGap;
-  const maxBarHeight = metrics.baseBarHeight + metrics.wavePeakHeight;
-  const bars = Array.from({ length: metrics.numBars }, () => ({
-    darkColors: [] as string[],
-    lightColors: [] as string[],
-    scales: [] as number[],
-  }));
-  const ballX: number[] = [];
-  const ballY: number[] = [];
-  const ballScaleX: number[] = [];
-  const ballScaleY: number[] = [];
-  const times: number[] = [];
-
-  for (let frame = 0; frame < NUM_FRAMES; frame += 1) {
-    const time = frame / (NUM_FRAMES - 1);
-    const travelFraction = time < 0.5 ? time / 0.5 : (1 - time) / 0.5;
-    const ballIndex = travelFraction * (metrics.numBars - 1);
-    let bounceFraction = (travelFraction * BOUNCES) % 1;
-    if (travelFraction === 0 || travelFraction === 1) bounceFraction = 0;
-
-    const bounceHeight = 4 * bounceFraction * (1 - bounceFraction);
-    const contactFactor = Math.max(0, 1 - bounceHeight * 2);
-    const ballIndent = contactFactor * metrics.indent;
-    const ballHeight = metrics.baseBarHeight + metrics.wavePeakHeight - ballIndent + bounceHeight * metrics.maxBounce;
-
-    times.push(time);
-    ballX.push(ballIndex * barTravel);
-    ballY.push(-ballHeight);
-    ballScaleY.push(1 - contactFactor * 0.3);
-    ballScaleX.push(1 + contactFactor * 0.25);
-
-    bars.forEach((bar, index) => {
-      const distance = Math.abs(index - ballIndex);
-      const waveValue = distance < 3 ? Math.cos((distance / 3) * (Math.PI / 2)) : 0;
-      const indentValue =
-        distance < 1.5 ? Math.cos((distance / 1.5) * (Math.PI / 2)) * contactFactor * metrics.indent : 0;
-      const barHeight = Math.max(
-        metrics.barWidth,
-        metrics.baseBarHeight + waveValue * metrics.wavePeakHeight - indentValue,
-      );
-
-      bar.scales.push(barHeight / maxBarHeight);
-      bar.lightColors.push(colorAt(waveValue, false));
-      bar.darkColors.push(colorAt(waveValue, true));
-    });
-  }
-
-  const frames = { bars, ballScaleX, ballScaleY, ballX, ballY, times };
-  FRAME_CACHE.set(size, frames);
-  return frames;
+  return reduced;
 }
 
 function paletteClasses(theme: WavePhysicsLoaderTheme): {
@@ -168,25 +97,24 @@ function paletteClasses(theme: WavePhysicsLoaderTheme): {
   bar: string;
 } {
   if (theme === "dark") {
-    return { ball: "bg-zinc-100", bar: "bg-zinc-700" };
+    return { ball: "bg-zinc-100", bar: "bg-zinc-400" };
   }
   if (theme === "light") {
-    return { ball: "bg-zinc-900", bar: "bg-zinc-200" };
+    return { ball: "bg-zinc-900", bar: "bg-zinc-600" };
   }
   return {
     ball: "bg-zinc-900 dark:bg-zinc-100",
-    bar: "bg-zinc-200 dark:bg-zinc-700",
+    bar: "bg-zinc-400 dark:bg-zinc-500",
   };
 }
 
 export function WavePhysicsLoader({ className, label, size = "compact", theme = "auto" }: WavePhysicsLoaderProps) {
-  const shouldReduceMotion = useReducedMotion();
-  const { resolvedTheme } = useTheme();
+  const shouldReduceMotion = usePrefersReducedMotion();
   const metrics = METRICS[size];
-  const frames = useMemo(() => createFrames(size), [size]);
   const palette = paletteClasses(theme);
   const stageWidth = metrics.numBars * metrics.barWidth + (metrics.numBars - 1) * metrics.barGap;
-  const darkTheme = theme === "auto" ? resolvedTheme === "dark" : theme === "dark";
+  const maxBarHeight = metrics.baseBarHeight + metrics.wavePeakHeight;
+  const ballTravelX = Math.max(0, stageWidth - metrics.ballSize);
 
   return (
     <span
@@ -205,64 +133,52 @@ export function WavePhysicsLoader({ className, label, size = "compact", theme = 
           width: stageWidth,
         }}
       >
-        {frames.bars.map((bar, index) => (
-          <motion.span
+        {Array.from({ length: metrics.numBars }, (_, index) => (
+          <span
             key={index}
-            className={cn("origin-bottom rounded-full", palette.bar)}
-            style={{
-              height: metrics.baseBarHeight + metrics.wavePeakHeight,
-              width: metrics.barWidth,
-            }}
-            animate={
+            className={cn(
+              "origin-bottom rounded-full",
+              !shouldReduceMotion && "wave-physics-bar",
+              palette.bar,
+            )}
+            style={
               shouldReduceMotion
-                ? { scaleY: 0.42 }
-                : {
-                    scaleY: bar.scales,
-                    backgroundColor: darkTheme ? bar.darkColors : bar.lightColors,
+                ? {
+                    height: maxBarHeight,
+                    width: metrics.barWidth,
+                    transform: "scaleY(0.42)",
                   }
-            }
-            transition={
-              shouldReduceMotion
-                ? { duration: 0 }
                 : {
-                    duration: DURATION_SECONDS,
-                    ease: "linear",
-                    repeat: Infinity,
-                    times: frames.times,
+                    height: maxBarHeight,
+                    width: metrics.barWidth,
+                    animationDelay: `${(index * 0.12).toFixed(2)}s`,
                   }
             }
           />
         ))}
 
-        <motion.span
-          className={cn("absolute bottom-0 left-0 rounded-full shadow-sm", palette.ball)}
-          style={{
-            height: metrics.ballSize,
-            transformOrigin: "bottom center",
-            width: metrics.ballSize,
-          }}
-          animate={
+        <span
+          className={cn(
+            "absolute bottom-0 left-0 rounded-full shadow-sm",
+            !shouldReduceMotion && "wave-physics-ball",
+            palette.ball,
+          )}
+          style={
             shouldReduceMotion
               ? {
-                  x: (stageWidth - metrics.ballSize) / 2,
-                  y: -(metrics.baseBarHeight + metrics.wavePeakHeight),
+                  height: metrics.ballSize,
+                  width: metrics.ballSize,
+                  transformOrigin: "bottom center",
+                  transform: `translateX(${ballTravelX / 2}px) translateY(-${maxBarHeight}px)`,
                 }
-              : {
-                  scaleX: frames.ballScaleX,
-                  scaleY: frames.ballScaleY,
-                  x: frames.ballX,
-                  y: frames.ballY,
-                }
-          }
-          transition={
-            shouldReduceMotion
-              ? { duration: 0 }
-              : {
-                  duration: DURATION_SECONDS,
-                  ease: "linear",
-                  repeat: Infinity,
-                  times: frames.times,
-                }
+              : ({
+                  height: metrics.ballSize,
+                  width: metrics.ballSize,
+                  transformOrigin: "bottom center",
+                  "--wave-travel-x": `${ballTravelX}px`,
+                  "--wave-base-y": `-${maxBarHeight}px`,
+                  "--wave-peak-y": `-${maxBarHeight + metrics.maxBounce}px`,
+                } as React.CSSProperties)
           }
         />
       </span>

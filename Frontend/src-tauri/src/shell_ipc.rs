@@ -1575,9 +1575,7 @@ fn parse_audio_capture_start_options(
     })
 }
 
-fn parse_audio_capture_stop_payload(
-    payload: &Value,
-) -> Result<(String, bool), ShellCommandError> {
+fn parse_audio_capture_stop_payload(payload: &Value) -> Result<(String, bool), ShellCommandError> {
     let Some(payload) = payload.as_object() else {
         return Err(ShellCommandError::new(
             "invalidPayload",

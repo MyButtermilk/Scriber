@@ -30,11 +30,16 @@
   release dependency cache hit.
 - Runtime is Windows-first. Linux/macOS support is mostly fallback/dev support.
 - Legacy Python tray/UI code was removed. The Tauri shell owns desktop UI,
-  tray/menu actions, global hotkeys, and the recording overlay.
-- The pre-created recording-overlay WebView must register its native event
-  listener before completing `native_overlay_renderer_ready`; that handshake
-  returns the authoritative current snapshot so a hotkey fired during lazy
-  renderer startup cannot leave a visible but transparent popup.
+  native Win32 tray/menu actions, global hotkeys, and the native Win32 layered
+  recording overlay (`win32_overlay.rs`).
+- On Windows, closing the `main` window to the tray destroys the `main`
+  WebView2 so tray-idle holds zero WebView2 renderer/GPU processes; `RunEvent::ExitRequested`
+  keeps the shell alive until explicit Quit, and `show_main_window` recreates
+  the `main` WebView2 lazily on demand.
+- On non-Windows fallbacks that still use a WebView recording overlay, the
+  overlay registers its native event listener before completing
+  `native_overlay_renderer_ready`; on Windows the native Win32 layered window
+  is ready immediately without a WebView.
 - Native lifecycle revisions order overlay events and renderer-ready snapshots.
   A hotkey preview has a UUID owner, is admitted only while hidden, and failure
   cleanup must compare that owner under the native mutation lane. It must never
