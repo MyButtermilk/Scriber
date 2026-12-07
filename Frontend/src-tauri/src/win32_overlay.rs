@@ -3,6 +3,11 @@
 //! Renders the floating dictation status pill directly via `UpdateLayeredWindow`
 //! and a premultiplied 32-bit BGRA DIB section, eliminating the dedicated
 //! WebView2 renderer/GPU footprint in tray-idle and during dictation.
+//!
+//! Static geometry (midnight-ocean gradient, radial sapphire glow, glass rim,
+//! and layered drop shadow) is pre-rendered once per surface; each animation
+//! frame copies that cached backdrop and rasterizes only the small left status
+//! emblem and waveform bar bounding boxes.
 
 #[cfg(all(not(test), windows))]
 mod imp {
@@ -28,11 +33,11 @@ mod imp {
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
-    const PILL_WIDTH: i32 = 256;
-    const PILL_HEIGHT: i32 = 76;
+    const PILL_WIDTH: i32 = 244;
+    const PILL_HEIGHT: i32 = 72;
     const BOTTOM_MARGIN: i32 = 12;
     const TIMER_ID: usize = 1;
-    const FRAME_INTERVAL_MS: u32 = 33;
+    const FRAME_INTERVAL_MS: u32 = 50;
     const WM_OVERLAY_SYNC: u32 = WM_APP + 1;
 
     #[derive(Clone)]
@@ -69,6 +74,9 @@ mod imp {
         bits: *mut u8,
         width: i32,
         height: i32,
+        base_bg_normal: Vec<u8>,
+        base_bg_error: Vec<u8>,
+        cached_pos: (i32, i32),
         started_at: Instant,
         smoothed_rms: f32,
         timer_active: bool,
@@ -104,6 +112,13 @@ mod imp {
                 return Err("CreateDIBSection failed".to_string());
             }
             let old_obj = SelectObject(mem_dc, bitmap);
+
+            let byte_len = (width as usize) * (height as usize) * 4;
+            let mut base_bg_normal = vec![0u8; byte_len];
+            let mut base_bg_error = vec![0u8; byte_len];
+            super::render_pill_background(&mut base_bg_normal, width, height, false);
+            super::render_pill_background(&mut base_bg_error, width, height, true);
+
             Ok(Self {
                 hdc: mem_dc,
                 bitmap,
@@ -111,6 +126,9 @@ mod imp {
                 bits: raw_bits as *mut u8,
                 width,
                 height,
+                base_bg_normal,
+                base_bg_error,
+                cached_pos: work_area_position(width, height),
                 started_at: Instant::now(),
                 smoothed_rms: 0.0,
                 timer_active: false,
@@ -118,11 +136,17 @@ mod imp {
         }
 
         unsafe fn present(&mut self, hwnd: HWND, mode: &str, target_rms: f32) {
-            self.smoothed_rms = self.smoothed_rms * 0.65 + target_rms.clamp(0.0, 1.0) * 0.35;
+            self.smoothed_rms = self.smoothed_rms * 0.62 + target_rms.clamp(0.0, 1.0) * 0.38;
             let phase = self.started_at.elapsed().as_secs_f32();
             let byte_len = (self.width as usize) * (self.height as usize) * 4;
             let slice = std::slice::from_raw_parts_mut(self.bits, byte_len);
-            super::render_pill_pixels(
+            let backdrop = if mode == "error" {
+                &self.base_bg_error
+            } else {
+                &self.base_bg_normal
+            };
+            slice.copy_from_slice(backdrop);
+            super::render_pill_dynamic(
                 slice,
                 self.width,
                 self.height,
@@ -131,7 +155,7 @@ mod imp {
                 self.smoothed_rms,
             );
 
-            let (x, y) = work_area_position(self.width, self.height);
+            let (x, y) = self.cached_pos;
             let dst_pt = POINT { x, y };
             let src_pt = POINT { x: 0, y: 0 };
             let size = SIZE {
@@ -314,6 +338,7 @@ mod imp {
                         if let Some(surface) = cell.borrow_mut().as_mut() {
                             if snap.visible {
                                 let (x, y) = work_area_position(surface.width, surface.height);
+                                surface.cached_pos = (x, y);
                                 SetWindowPos(
                                     hwnd,
                                     HWND_TOPMOST,
@@ -432,7 +457,387 @@ mod imp {
 #[cfg(all(not(test), windows))]
 pub use imp::{ensure_created, is_visible, sync_visibility, update_rms};
 
-/// Render one premultiplied BGRA frame of the floating recording pill.
+#[inline]
+fn fast_sdf_rounded_box(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+) -> f32 {
+    let dx = (px - cx).abs() - (half_w - radius);
+    let dy = (py - cy).abs() - (half_h - radius);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - radius
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline]
+fn blend_over_premul(buf: &mut [u8], offset: usize, sr: f32, sg: f32, sb: f32, sa: f32) {
+    if sa <= 0.001 {
+        return;
+    }
+    let sa = sa.clamp(0.0, 1.0);
+    let inv = 1.0 - sa;
+    let db = buf[offset] as f32;
+    let dg = buf[offset + 1] as f32;
+    let dr = buf[offset + 2] as f32;
+    let da = buf[offset + 3] as f32 / 255.0;
+    let out_a = (sa + da * inv).clamp(0.0, 1.0);
+    buf[offset] = (sb * sa + db * inv).clamp(0.0, 255.0) as u8;
+    buf[offset + 1] = (sg * sa + dg * inv).clamp(0.0, 255.0) as u8;
+    buf[offset + 2] = (sr * sa + dr * inv).clamp(0.0, 255.0) as u8;
+    buf[offset + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+}
+
+/// Pre-render the static midnight-ocean / crimson glass capsule backdrop
+/// (drop shadow, horizontal + radial sapphire glow, and 1px specular rim).
+#[allow(dead_code)]
+pub fn render_pill_background(buf: &mut [u8], width: i32, height: i32, is_error: bool) {
+    let w = width as f32;
+    let h = height as f32;
+    let pad_x = 16.0_f32;
+    let pad_y = 14.0_f32;
+    let pill_w = (w - pad_x * 2.0).max(40.0);
+    let pill_h = (h - pad_y * 2.0).max(24.0);
+    let cx = w * 0.5;
+    let cy = h * 0.5 - 1.5;
+    let half_w = pill_w * 0.5;
+    let half_h = pill_h * 0.5;
+    let radius = half_h;
+
+    for y in 0..height {
+        let py = y as f32 + 0.5;
+        let norm_y = ((py - (cy - half_h)) / pill_h).clamp(0.0, 1.0);
+        for x in 0..width {
+            let px = x as f32 + 0.5;
+            let sdf = fast_sdf_rounded_box(px, py, cx, cy, half_w, half_h, radius);
+
+            let mut out_r = 0.0_f32;
+            let mut out_g = 0.0_f32;
+            let mut out_b = 0.0_f32;
+            let mut out_a = 0.0_f32;
+
+            // Layered soft drop shadow matching NativeRecordingOverlay
+            if sdf > -1.0 && sdf < 15.0 {
+                let s1 = fast_sdf_rounded_box(
+                    px,
+                    py,
+                    cx,
+                    cy + 4.0,
+                    half_w - 1.0,
+                    half_h - 1.0,
+                    radius - 1.0,
+                );
+                if s1 < 13.0 {
+                    let t = (1.0 - (s1.max(0.0) / 13.0)).clamp(0.0, 1.0);
+                    out_a = t * t * 0.36;
+                    out_r = 7.0;
+                    out_g = 19.0;
+                    out_b = 31.0;
+                }
+            }
+
+            let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if fill_cov > 0.0 {
+                let norm_x = ((px - (cx - half_w)) / pill_w).clamp(0.0, 1.0);
+                let (mut bg_r, mut bg_g, mut bg_b) = if is_error {
+                    // linear-gradient(90deg, #2a0a0e 0%, #3b0d14 50%, #26080c 100%)
+                    let mid = 1.0 - (norm_x - 0.5).abs() * 2.0;
+                    (
+                        lerp_f32(40.0, 59.0, mid),
+                        lerp_f32(9.0, 13.0, mid),
+                        lerp_f32(13.0, 20.0, mid),
+                    )
+                } else {
+                    // linear-gradient(90deg, #07131f 0%, #0a1c2d 28%, #0d263b 62%, #071522 100%)
+                    let (r, g, b) = if norm_x < 0.62 {
+                        let t = norm_x / 0.62;
+                        (
+                            lerp_f32(7.0, 13.0, t),
+                            lerp_f32(19.0, 38.0, t),
+                            lerp_f32(31.0, 59.0, t),
+                        )
+                    } else {
+                        let t = (norm_x - 0.62) / 0.38;
+                        (
+                            lerp_f32(13.0, 7.0, t),
+                            lerp_f32(38.0, 21.0, t),
+                            lerp_f32(59.0, 34.0, t),
+                        )
+                    };
+                    // Radial sapphire glow centered at (66%, 50%)
+                    let gx = (norm_x - 0.66) / 0.42;
+                    let gy = (norm_y - 0.50) / 0.85;
+                    let glow = (1.0 - (gx * gx + gy * gy).sqrt()).clamp(0.0, 1.0);
+                    let glow_a = glow * glow * 0.46;
+                    (
+                        lerp_f32(r, 40.0, glow_a),
+                        lerp_f32(g, 91.0, glow_a),
+                        lerp_f32(b, 132.0, glow_a),
+                    )
+                };
+
+                // Subtle top specular sheen + crisp 1px inner glass rim
+                let rim = (1.0 - (sdf + 0.75).abs()).clamp(0.0, 1.0) * fill_cov;
+                let (rim_r, rim_g, rim_b, rim_a) = if is_error {
+                    (248.0_f32, 113.0_f32, 113.0_f32, 0.38 * rim)
+                } else {
+                    let top_boost = 0.09 + 0.09 * (1.0 - norm_y);
+                    (255.0_f32, 255.0_f32, 255.0_f32, top_boost * rim)
+                };
+                bg_r = lerp_f32(bg_r, rim_r, rim_a);
+                bg_g = lerp_f32(bg_g, rim_g, rim_a);
+                bg_b = lerp_f32(bg_b, rim_b, rim_a);
+
+                let body_a = 0.96 * fill_cov;
+                let inv = 1.0 - body_a;
+                let final_a = (body_a + out_a * inv).clamp(0.0, 1.0);
+                let premul_r = bg_r * body_a + out_r * out_a * inv;
+                let premul_g = bg_g * body_a + out_g * out_a * inv;
+                let premul_b = bg_b * body_a + out_b * out_a * inv;
+                let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                buf[offset] = premul_b.clamp(0.0, 255.0) as u8;
+                buf[offset + 1] = premul_g.clamp(0.0, 255.0) as u8;
+                buf[offset + 2] = premul_r.clamp(0.0, 255.0) as u8;
+                buf[offset + 3] = (final_a * 255.0).clamp(0.0, 255.0) as u8;
+            } else {
+                let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                let a = out_a.clamp(0.0, 1.0);
+                buf[offset] = (out_b * a).clamp(0.0, 255.0) as u8;
+                buf[offset + 1] = (out_g * a).clamp(0.0, 255.0) as u8;
+                buf[offset + 2] = (out_r * a).clamp(0.0, 255.0) as u8;
+                buf[offset + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Draw ONLY the animated left status/stop emblem and 21 waveform bars on top
+/// of a pre-rendered pill backdrop (touches ~15% of pixels, zero hypot calls).
+#[allow(dead_code)]
+pub fn render_pill_dynamic(
+    buf: &mut [u8],
+    width: i32,
+    height: i32,
+    mode: &str,
+    phase: f32,
+    rms: f32,
+) {
+    let w = width as f32;
+    let h = height as f32;
+    let pad_x = 16.0_f32;
+    let pad_y = 14.0_f32;
+    let pill_w = (w - pad_x * 2.0).max(40.0);
+    let pill_h = (h - pad_y * 2.0).max(24.0);
+    let cy = h * 0.5 - 1.5;
+
+    let pulse = 0.5 + 0.5 * (phase * 4.0).sin();
+
+    // 1. Left status / clickable stop emblem (30 px diameter bounding box)
+    let emblem_cx = pad_x + 21.0;
+    let emblem_cy = cy;
+    let emblem_r = 14.5_f32;
+    let bx0 = ((emblem_cx - emblem_r - 3.0).floor() as i32).max(0);
+    let bx1 = ((emblem_cx + emblem_r + 3.0).ceil() as i32).min(width - 1);
+    let by0 = ((emblem_cy - emblem_r - 3.0).floor() as i32).max(0);
+    let by1 = ((emblem_cy + emblem_r + 3.0).ceil() as i32).min(height - 1);
+
+    for y in by0..=by1 {
+        let py = y as f32 + 0.5;
+        let dy = py - emblem_cy;
+        for x in bx0..=bx1 {
+            let px = x as f32 + 0.5;
+            let dx = px - emblem_cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
+
+            match mode {
+                "recording" => {
+                    // Subtle glass button circle + crisp white/coral stop square
+                    let btn_cov = (emblem_r + 0.5 - dist).clamp(0.0, 1.0);
+                    if btn_cov > 0.0 {
+                        blend_over_premul(
+                            buf,
+                            offset,
+                            239.0,
+                            68.0,
+                            68.0,
+                            (0.16 + 0.08 * pulse) * btn_cov,
+                        );
+                        let ring = (1.0 - (dist - (emblem_r - 0.6)).abs()).clamp(0.0, 1.0);
+                        if ring > 0.0 {
+                            blend_over_premul(buf, offset, 252.0, 165.0, 165.0, 0.30 * ring);
+                        }
+                    }
+                    // Centered rounded Stop square (10x10 px, 2.2 px corner radius)
+                    let sq_sdf = fast_sdf_rounded_box(px, py, emblem_cx, emblem_cy, 5.2, 5.2, 2.0);
+                    let sq_cov = (0.5 - sq_sdf).clamp(0.0, 1.0);
+                    if sq_cov > 0.0 {
+                        blend_over_premul(buf, offset, 248.0, 113.0, 113.0, 0.98 * sq_cov);
+                    }
+                }
+                "transcribing" => {
+                    // Orbiting luminous indigo-sky spinner arc
+                    let ring_dist = (dist - 8.5).abs();
+                    let ring_cov = (1.6 - ring_dist).clamp(0.0, 1.0);
+                    if ring_cov > 0.0 {
+                        let angle = dy.atan2(dx) - phase * 5.2;
+                        let arc = (0.5 + 0.5 * angle.cos()).powf(1.6);
+                        blend_over_premul(
+                            buf,
+                            offset,
+                            147.0,
+                            197.0,
+                            253.0,
+                            (0.15 + 0.80 * arc) * ring_cov,
+                        );
+                    }
+                    let core = (3.2 - dist).clamp(0.0, 1.0);
+                    if core > 0.0 {
+                        blend_over_premul(
+                            buf,
+                            offset,
+                            99.0,
+                            102.0,
+                            241.0,
+                            (0.55 + 0.35 * pulse) * core,
+                        );
+                    }
+                }
+                "error" => {
+                    let circle_cov = (11.5 - dist).clamp(0.0, 1.0);
+                    if circle_cov > 0.0 {
+                        blend_over_premul(buf, offset, 244.0, 63.0, 94.0, 0.90 * circle_cov);
+                    }
+                    // Crisp white '!' stem + dot
+                    let stem =
+                        fast_sdf_rounded_box(px, py, emblem_cx, emblem_cy - 2.2, 1.25, 3.6, 1.1);
+                    let stem_cov = (0.5 - stem).clamp(0.0, 1.0);
+                    let dot_d = (dx * dx + (py - (emblem_cy + 4.3)).powi(2)).sqrt();
+                    let dot_cov = (1.55 - dot_d).clamp(0.0, 1.0);
+                    let glyph = stem_cov.max(dot_cov);
+                    if glyph > 0.0 {
+                        blend_over_premul(buf, offset, 255.0, 255.0, 255.0, glyph);
+                    }
+                }
+                _ => {
+                    // Initializing: calm warm glowing orb with halo
+                    if dist < 13.0 {
+                        let halo = (1.0 - dist / 13.0).clamp(0.0, 1.0);
+                        blend_over_premul(
+                            buf,
+                            offset,
+                            96.0,
+                            165.0,
+                            250.0,
+                            halo * halo * (0.28 + 0.16 * pulse),
+                        );
+                    }
+                    let core = (5.2 + pulse * 0.8 - dist).clamp(0.0, 1.0);
+                    if core > 0.0 {
+                        blend_over_premul(buf, offset, 147.0, 197.0, 253.0, 0.95 * core);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Right waveform bars (21 slender Midnight-Palette rounded bars)
+    const BAR_COUNT: usize = 21;
+    let bars_left = pad_x + 44.0;
+    let bars_span = (pill_w - 58.0).max(60.0);
+    let bar_step = bars_span / (BAR_COUNT as f32);
+    let bar_half_w = 1.25_f32;
+    let max_half_h = (pill_h * 0.34).min(13.5);
+
+    for idx in 0..BAR_COUNT {
+        let norm = idx as f32 / (BAR_COUNT - 1) as f32;
+        let center_dist = (norm - 0.5).abs() * 2.0;
+        let weight = (1.0 - center_dist * center_dist * 0.65).clamp(0.28, 1.0);
+
+        let (amp, alpha) = match mode {
+            "recording" => {
+                let h1 = (phase * 7.8 + idx as f32 * 0.62).sin();
+                let h2 = (phase * 4.3 - idx as f32 * 0.95).cos();
+                let harmonic = 0.5 + 0.5 * (h1 * 0.65 + h2 * 0.35);
+                let energy = (rms * 4.2).clamp(0.0, 1.0);
+                let a = (0.12 + energy * 0.88 * (0.38 + 0.62 * harmonic)) * weight;
+                (a, 0.72 + 0.28 * a)
+            }
+            "transcribing" => {
+                let wave = 0.5 + 0.5 * (phase * 5.6 - idx as f32 * 0.42).sin();
+                let a = (0.18 + wave * 0.68) * weight;
+                (a, 0.55 + 0.45 * wave)
+            }
+            "error" => (0.18 * weight, 0.65),
+            _ => {
+                let breath = 0.5 + 0.5 * (phase * 3.2 + idx as f32 * 0.34).sin();
+                let a = (0.14 + breath * 0.36) * weight;
+                (a, 0.48 + 0.38 * breath)
+            }
+        };
+
+        let half_h = (2.1 + amp * (max_half_h - 2.1)).max(bar_half_w);
+        let (br, bg, bb) = match mode {
+            "error" => (251.0_f32, 113.0_f32, 133.0_f32),
+            "transcribing" => {
+                // Indigo-sky gradient (#818CF8 -> #93C5FD)
+                (
+                    lerp_f32(99.0, 165.0, amp),
+                    lerp_f32(102.0, 212.0, amp),
+                    lerp_f32(241.0, 253.0, amp),
+                )
+            }
+            _ => {
+                // Midnight Palette: #1E3A8A (low) -> #3B82F6 (mid) -> #93C5FD (peak)
+                if amp < 0.5 {
+                    let t = amp * 2.0;
+                    (
+                        lerp_f32(30.0, 59.0, t),
+                        lerp_f32(58.0, 130.0, t),
+                        lerp_f32(138.0, 246.0, t),
+                    )
+                } else {
+                    let t = (amp - 0.5) * 2.0;
+                    (
+                        lerp_f32(59.0, 147.0, t),
+                        lerp_f32(130.0, 197.0, t),
+                        lerp_f32(246.0, 253.0, t),
+                    )
+                }
+            }
+        };
+
+        let bar_cx = bars_left + (idx as f32 + 0.5) * bar_step;
+        let x0 = ((bar_cx - bar_half_w - 1.5).floor() as i32).max(0);
+        let x1 = ((bar_cx + bar_half_w + 1.5).ceil() as i32).min(width - 1);
+        let y0 = ((cy - half_h - 1.5).floor() as i32).max(0);
+        let y1 = ((cy + half_h + 1.5).ceil() as i32).min(height - 1);
+
+        for y in y0..=y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..=x1 {
+                let px = x as f32 + 0.5;
+                let bsdf = fast_sdf_rounded_box(px, py, bar_cx, cy, bar_half_w, half_h, bar_half_w);
+                let cov = (0.5 - bsdf).clamp(0.0, 1.0) * alpha;
+                if cov > 0.002 {
+                    let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                    blend_over_premul(buf, offset, br, bg, bb, cov);
+                }
+            }
+        }
+    }
+}
+
+/// Render one complete premultiplied BGRA frame of the floating recording pill.
 /// Exposed unconditionally so pure-Rust unit tests verify pixel math on every platform.
 #[allow(dead_code)]
 pub fn render_pill_pixels(
@@ -443,167 +848,8 @@ pub fn render_pill_pixels(
     phase: f32,
     rms: f32,
 ) {
-    let w = width as f32;
-    let h = height as f32;
-    let pad_x = 12.0_f32;
-    let pad_y = 14.0_f32;
-    let pill_w = w - pad_x * 2.0;
-    let pill_h = h - pad_y * 2.0;
-    let cx = w * 0.5;
-    let cy = h * 0.5;
-    let half_w = pill_w * 0.5;
-    let half_h = pill_h * 0.5;
-    let radius = half_h;
-
-    // Indicator dot color & pulse
-    let pulse = 0.5 + 0.5 * (phase * 4.2).sin();
-    let (dot_r, dot_g, dot_b) = match mode {
-        "recording" => (239.0_f32, 68.0_f32, 68.0_f32),
-        "transcribing" => (99.0_f32, 102.0_f32, 241.0_f32),
-        "error" => (244.0_f32, 63.0_f32, 94.0_f32),
-        _ => (245.0_f32, 158.0_f32, 11.0_f32),
-    };
-    let dot_cx = pad_x + 24.0;
-    let dot_cy = cy;
-    let dot_r_px = 5.0
-        + if mode == "recording" {
-            rms * 1.4
-        } else {
-            pulse * 0.6
-        };
-
-    // Precompute 15 reactive bar half-heights
-    const BAR_COUNT: usize = 15;
-    let mut bar_half_h = [4.0_f32; BAR_COUNT];
-    let mut bar_alpha = [0.85_f32; BAR_COUNT];
-    for (idx, (hh, ba)) in bar_half_h.iter_mut().zip(bar_alpha.iter_mut()).enumerate() {
-        let norm = idx as f32 / (BAR_COUNT - 1) as f32;
-        let center_weight = 1.0 - (norm - 0.5).abs() * 1.55;
-        let weight = center_weight.clamp(0.28, 1.0);
-        match mode {
-            "recording" => {
-                let harmonic = (phase * 7.5 + idx as f32 * 0.72).sin().abs();
-                let energy = (rms * 3.8).clamp(0.0, 1.0);
-                let amp = (0.14 + energy * 0.86 * (0.45 + 0.55 * harmonic)) * weight;
-                *hh = 3.0 + amp * 13.5;
-                *ba = 0.65 + amp * 0.35;
-            }
-            "transcribing" => {
-                let wave = 0.5 + 0.5 * (phase * 5.2 - idx as f32 * 0.45).sin();
-                *hh = 3.5 + wave * 9.5 * weight;
-                *ba = 0.50 + wave * 0.48;
-            }
-            "error" => {
-                *hh = 3.5;
-                *ba = 0.70;
-            }
-            _ => {
-                let breath = 0.5 + 0.5 * (phase * 3.0 + idx as f32 * 0.35).sin();
-                *hh = 3.0 + breath * 5.0 * weight;
-                *ba = 0.45 + breath * 0.35;
-            }
-        }
-    }
-
-    let bars_left = pad_x + 48.0;
-    let bars_span = pill_w - 68.0;
-    let bar_step = bars_span / (BAR_COUNT as f32);
-    let bar_half_w = 1.8_f32;
-
-    for y in 0..height {
-        let py = y as f32 + 0.5;
-        for x in 0..width {
-            let px = x as f32 + 0.5;
-            let dx = (px - cx).abs() - (half_w - radius);
-            let dy = (py - cy).abs() - (half_h - radius);
-            let sdf = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
-
-            let mut out_r = 0.0_f32;
-            let mut out_g = 0.0_f32;
-            let mut out_b = 0.0_f32;
-            let mut out_a = 0.0_f32;
-
-            // Soft drop shadow outside pill
-            if sdf > -1.0 && sdf < 12.0 {
-                let shadow_sdf = {
-                    let sdy = (py - (cy + 3.0)).abs() - (half_h - radius);
-                    dx.max(0.0).hypot(sdy.max(0.0)) + dx.max(sdy).min(0.0) - radius
-                };
-                if shadow_sdf < 11.0 {
-                    let t = (1.0 - (shadow_sdf.max(0.0) / 11.0)).clamp(0.0, 1.0);
-                    out_a = t * t * 0.32;
-                }
-            }
-
-            // Pill fill + crisp 1px rim
-            let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
-            if fill_cov > 0.0 {
-                let base_a = 0.94 * fill_cov;
-                let (bg_r, bg_g, bg_b) = if mode == "error" {
-                    (36.0_f32, 16.0_f32, 22.0_f32)
-                } else {
-                    (22.0_f32, 23.0_f32, 28.0_f32)
-                };
-                let rim = (1.0 - (sdf + 0.8).abs()).clamp(0.0, 1.0) * fill_cov;
-                let (rim_r, rim_g, rim_b, rim_a) = if mode == "error" {
-                    (244.0_f32, 63.0_f32, 94.0_f32, 0.55 * rim)
-                } else {
-                    (255.0_f32, 255.0_f32, 255.0_f32, 0.16 * rim)
-                };
-                out_r = bg_r * (1.0 - rim_a) + rim_r * rim_a;
-                out_g = bg_g * (1.0 - rim_a) + rim_g * rim_a;
-                out_b = bg_b * (1.0 - rim_a) + rim_b * rim_a;
-                out_a = base_a.max(out_a);
-
-                // Status dot + halo
-                let dist_dot = (px - dot_cx).hypot(py - dot_cy);
-                if dist_dot < dot_r_px + 7.0 {
-                    let halo = (1.0 - (dist_dot / (dot_r_px + 7.0))).clamp(0.0, 1.0);
-                    let halo_a = halo * halo * (0.28 + 0.14 * pulse);
-                    out_r = out_r * (1.0 - halo_a) + dot_r * halo_a;
-                    out_g = out_g * (1.0 - halo_a) + dot_g * halo_a;
-                    out_b = out_b * (1.0 - halo_a) + dot_b * halo_a;
-                    let core_cov = (dot_r_px + 0.5 - dist_dot).clamp(0.0, 1.0);
-                    if core_cov > 0.0 {
-                        out_r = out_r * (1.0 - core_cov) + dot_r * core_cov;
-                        out_g = out_g * (1.0 - core_cov) + dot_g * core_cov;
-                        out_b = out_b * (1.0 - core_cov) + dot_b * core_cov;
-                    }
-                }
-
-                // Waveform bars
-                if px >= bars_left - 4.0 && px <= bars_left + bars_span + 4.0 {
-                    let rel = (px - bars_left) / bar_step;
-                    let idx = rel.floor() as isize;
-                    if idx >= 0 && (idx as usize) < BAR_COUNT {
-                        let bar_cx = bars_left + (idx as f32 + 0.5) * bar_step;
-                        let bx = (px - bar_cx).abs() - bar_half_w;
-                        let by = (py - cy).abs() - (bar_half_h[idx as usize] - bar_half_w).max(0.0);
-                        let bsdf =
-                            bx.max(0.0).hypot(by.max(0.0)) + bx.max(by).min(0.0) - bar_half_w;
-                        let bar_cov = (0.5 - bsdf).clamp(0.0, 1.0) * bar_alpha[idx as usize];
-                        if bar_cov > 0.0 {
-                            let (br, bg, bb) = match mode {
-                                "transcribing" => (129.0_f32, 140.0_f32, 248.0_f32),
-                                "error" => (251.0_f32, 113.0_f32, 133.0_f32),
-                                _ => (244.0_f32, 244.0_f32, 245.0_f32),
-                            };
-                            out_r = out_r * (1.0 - bar_cov) + br * bar_cov;
-                            out_g = out_g * (1.0 - bar_cov) + bg * bar_cov;
-                            out_b = out_b * (1.0 - bar_cov) + bb * bar_cov;
-                        }
-                    }
-                }
-            }
-
-            let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            let a = out_a.clamp(0.0, 1.0);
-            buf[offset] = (out_b.clamp(0.0, 255.0) * a).round() as u8;
-            buf[offset + 1] = (out_g.clamp(0.0, 255.0) * a).round() as u8;
-            buf[offset + 2] = (out_r.clamp(0.0, 255.0) * a).round() as u8;
-            buf[offset + 3] = (a * 255.0).round() as u8;
-        }
-    }
+    render_pill_background(buf, width, height, mode == "error");
+    render_pill_dynamic(buf, width, height, mode, phase, rms);
 }
 
 #[cfg(test)]
@@ -612,12 +858,22 @@ mod tests {
 
     #[test]
     fn render_pill_pixels_produces_opaque_center_and_transparent_corners() {
-        let mut buf = vec![0u8; 256 * 76 * 4];
-        render_pill_pixels(&mut buf, 256, 76, "recording", 0.5, 0.4);
+        let mut buf = vec![0u8; 244 * 72 * 4];
+        render_pill_pixels(&mut buf, 244, 72, "recording", 0.5, 0.4);
         // Corner (0,0) must be transparent
         assert_eq!(buf[3], 0);
-        // Center (128, 38) must be opaque
-        let center_alpha = buf[(38 * 256 + 128) * 4 + 3];
+        // Center (122, 34) must be opaque
+        let center_alpha = buf[(34 * 244 + 122) * 4 + 3];
         assert!(center_alpha > 200, "center alpha was {center_alpha}");
+    }
+
+    #[test]
+    fn render_pill_background_plus_dynamic_matches_full_render() {
+        let mut full = vec![0u8; 244 * 72 * 4];
+        let mut split = vec![0u8; 244 * 72 * 4];
+        render_pill_pixels(&mut full, 244, 72, "transcribing", 1.2, 0.25);
+        render_pill_background(&mut split, 244, 72, false);
+        render_pill_dynamic(&mut split, 244, 72, "transcribing", 1.2, 0.25);
+        assert_eq!(full, split);
     }
 }

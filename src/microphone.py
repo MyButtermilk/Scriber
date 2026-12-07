@@ -674,17 +674,18 @@ class MicrophoneInput(BaseInputTransport):
 
     async def _open_capture_source_async(self) -> None:
         try:
-            if self.keep_alive and self.prewarm_manager is not None:
-                adopted = None
-                self._prewarm_adoption_skipped_reason = ""
-                if (
-                    self._requested_audio_engine == "rust-wasapi"
-                    and getattr(self.prewarm_manager, "engine", "") == "rust-wasapi"
-                ):
-                    try:
-                        self._mark_start("prewarm_attach_started")
+            cancel_requested = threading.Event()
 
-                        def attach_prewarm() -> dict | None:
+            def open_capture_sequence() -> None:
+                if self.keep_alive and self.prewarm_manager is not None:
+                    adopted = None
+                    self._prewarm_adoption_skipped_reason = ""
+                    if (
+                        self._requested_audio_engine == "rust-wasapi"
+                        and getattr(self.prewarm_manager, "engine", "") == "rust-wasapi"
+                    ):
+                        try:
+                            self._mark_start("prewarm_attach_started")
                             attached = self.prewarm_manager.attach_active_capture(
                                 None,
                                 sample_rate=self._target_sample_rate,
@@ -698,55 +699,72 @@ class MicrophoneInput(BaseInputTransport):
                             if prewarm_id:
                                 self._rust_prewarm_adoption = attached
                                 self._rust_prewarm_id = prewarm_id
-                            return attached
-
-                        adopted = await _run_bounded_blocking_transition(attach_prewarm)
-                    except Exception as exc:
-                        logger.debug(f"Could not attach Rust prewarm session: {exc}")
-                        adopted = None
-                    finally:
-                        self._mark_start("prewarm_attach_done")
-                    prewarm_id = str((adopted or {}).get("prewarmId") or (adopted or {}).get("prewarm_id") or "")
-                    if prewarm_id:
-                        self._rust_prewarm_adoption = adopted
-                        self._rust_prewarm_id = prewarm_id
-                        logger.info("Rust mic prewarm session will be adopted by capture")
+                            adopted = attached
+                        except Exception as exc:
+                            logger.debug(f"Could not attach Rust prewarm session: {exc}")
+                            adopted = None
+                        finally:
+                            self._mark_start("prewarm_attach_done")
+                        prewarm_id = str((adopted or {}).get("prewarmId") or (adopted or {}).get("prewarm_id") or "")
+                        if prewarm_id:
+                            self._rust_prewarm_adoption = adopted
+                            self._rust_prewarm_id = prewarm_id
+                            logger.info("Rust mic prewarm session will be adopted by capture")
+                        else:
+                            self._prewarm_adoption_skipped_reason = "rustPrewarmUnavailable"
                     else:
-                        self._prewarm_adoption_skipped_reason = "rustPrewarmUnavailable"
-                else:
-                    self._prewarm_adoption_skipped_reason = f"engine:{self._requested_audio_engine}"
+                        self._prewarm_adoption_skipped_reason = f"engine:{self._requested_audio_engine}"
 
-                if not self._rust_prewarm_id:
-                    try:
-                        await _run_bounded_blocking_transition(self.prewarm_manager.pause_for_active_capture)
-                    except Exception as exc:
-                        logger.debug(f"Could not pause idle mic prewarm before Rust capture: {exc}")
-                    if callable(self._fresh_device_resolver):
-                        self.device = await _run_bounded_blocking_transition(self._fresh_device_resolver)
+                    if cancel_requested.is_set():
+                        return
 
-            def open_guarded() -> None:
+                    if not self._rust_prewarm_id:
+                        try:
+                            self.prewarm_manager.pause_for_active_capture()
+                        except Exception as exc:
+                            logger.debug(f"Could not pause idle mic prewarm before Rust capture: {exc}")
+                        if cancel_requested.is_set():
+                            return
+                        if callable(self._fresh_device_resolver):
+                            self.device = self._fresh_device_resolver()
+                        if cancel_requested.is_set():
+                            return
+
                 with get_device_guard_lock():
                     self._open_and_start_frame_source()
                     self._stream_started_at = time.monotonic()
                     self._claim_active_stream()
 
-            await _run_bounded_blocking_transition(open_guarded)
-            if self._rust_prewarm_id and self.prewarm_manager is not None:
-                commit_adoption = getattr(
-                    self.prewarm_manager,
-                    "commit_active_capture",
-                    None,
-                )
-                if callable(commit_adoption):
+                if cancel_requested.is_set():
+                    return
 
-                    def commit_prewarm() -> None:
+                if self._rust_prewarm_id and self.prewarm_manager is not None:
+                    commit_adoption = getattr(
+                        self.prewarm_manager,
+                        "commit_active_capture",
+                        None,
+                    )
+                    if callable(commit_adoption):
                         committed = commit_adoption(self._rust_prewarm_id)
                         if not committed:
                             raise RuntimeError(
                                 "Rust mic prewarm adoption could not be committed after native capture started"
                             )
 
-                    await _run_bounded_blocking_transition(commit_prewarm)
+            # Collapse attach + open + commit into one bounded worker-thread hop
+            # instead of three sequential asyncio.to_thread round-trips (~5 ms),
+            # while honoring cancellation between stages before rolling back.
+            transition_task = asyncio.create_task(asyncio.to_thread(open_capture_sequence))
+            pending_cancel: asyncio.CancelledError | None = None
+            while True:
+                try:
+                    await asyncio.shield(transition_task)
+                    break
+                except asyncio.CancelledError as exc:
+                    cancel_requested.set()
+                    pending_cancel = exc
+            if pending_cancel is not None:
+                raise pending_cancel
             device_index = getattr(self._frame_source, "device_index", None)
             source_diagnostics = (
                 self._frame_source.diagnostic_snapshot()

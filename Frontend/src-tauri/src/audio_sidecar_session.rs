@@ -572,6 +572,8 @@ struct PrewarmBuffer {
     handoff_tail: Option<PrewarmHandoffTail>,
     total_blocks_observed: u64,
     last_audio_frame_at: Option<Instant>,
+    idle_buffered_blocks: u64,
+    idle_buffered_payload_bytes: u64,
 }
 
 impl PrewarmBuffer {
@@ -582,12 +584,41 @@ impl PrewarmBuffer {
             handoff_tail: None,
             total_blocks_observed: 0,
             last_audio_frame_at: None,
+            idle_buffered_blocks: 0,
+            idle_buffered_payload_bytes: 0,
+        }
+    }
+
+    fn has_active_handoff(&self) -> bool {
+        self.handoff_tail.is_some()
+    }
+
+    fn note_idle_progress(
+        &mut self,
+        observed_blocks_delta: u64,
+        buffered_blocks: u64,
+        buffered_payload_bytes: u64,
+    ) {
+        self.total_blocks_observed = self
+            .total_blocks_observed
+            .saturating_add(observed_blocks_delta);
+        self.last_audio_frame_at = Some(Instant::now());
+        if self.blocks.is_empty() && self.handoff_tail.is_none() {
+            let capped = buffered_blocks.min(self.max_blocks as u64);
+            self.idle_buffered_blocks = capped;
+            self.idle_buffered_payload_bytes = if capped == 0 {
+                0
+            } else {
+                buffered_payload_bytes
+            };
         }
     }
 
     fn push(&mut self, payload: Vec<u8>) -> Result<(), &'static str> {
         // Track physical frame progress independently of retained prebuffer
         // contents, including when prebuffering is disabled.
+        self.idle_buffered_blocks = 0;
+        self.idle_buffered_payload_bytes = 0;
         self.total_blocks_observed = self.total_blocks_observed.saturating_add(1);
         self.last_audio_frame_at = Some(Instant::now());
         if let Some(handoff_tail) = self.handoff_tail.as_mut() {
@@ -675,12 +706,17 @@ impl PrewarmBuffer {
     }
 
     fn block_count(&self) -> u64 {
-        (self.blocks.len() as u64).saturating_add(
+        let live = (self.blocks.len() as u64).saturating_add(
             self.handoff_tail
                 .as_ref()
                 .map(|tail| tail.blocks.len() as u64)
                 .unwrap_or(0),
-        )
+        );
+        if live > 0 {
+            live
+        } else {
+            self.idle_buffered_blocks
+        }
     }
 
     fn audio_frame_count(&self, block_size: u32) -> u64 {
@@ -688,7 +724,7 @@ impl PrewarmBuffer {
     }
 
     fn payload_bytes(&self) -> u64 {
-        (self
+        let live = (self
             .blocks
             .iter()
             .map(|block| block.len() as u64)
@@ -698,7 +734,12 @@ impl PrewarmBuffer {
                 .as_ref()
                 .map(|tail| tail.payload_bytes.min(u64::MAX as usize) as u64)
                 .unwrap_or(0),
-        )
+        );
+        if live > 0 {
+            live
+        } else {
+            self.idle_buffered_payload_bytes
+        }
     }
 
     fn rolling_payload_bytes(&self) -> usize {

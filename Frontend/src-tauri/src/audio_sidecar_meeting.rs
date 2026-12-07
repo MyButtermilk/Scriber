@@ -160,6 +160,120 @@ fn validate_in_place_endpoint_hashes(
 }
 
 #[cfg(windows)]
+struct RawWasapiPacket {
+    bytes: Vec<u8>,
+    frames: u32,
+    silent: bool,
+}
+
+#[cfg(windows)]
+struct RawWasapiPrewarmRing {
+    packets: VecDeque<RawWasapiPacket>,
+    total_frames: u64,
+    max_frames: u64,
+    bytes_per_frame: usize,
+    recycle: Vec<Vec<u8>>,
+}
+
+#[cfg(windows)]
+impl RawWasapiPrewarmRing {
+    fn new(mix_format: &WasapiMixFormat, prebuffer_ms: u32) -> Self {
+        let bytes_per_frame = usize::from(mix_format.channels)
+            .saturating_mul(usize::from(mix_format.bits_per_sample / 8));
+        // Keep prebuffer_ms + 300 ms headroom so one-shot conversion on
+        // promotion always fills the full prebuffer window.
+        let window_ms = u64::from(prebuffer_ms).saturating_add(300);
+        let max_frames = (u64::from(mix_format.sample_rate.max(1)).saturating_mul(window_ms)) / 1000;
+        Self {
+            packets: VecDeque::with_capacity(64),
+            total_frames: 0,
+            max_frames: max_frames.max(1),
+            bytes_per_frame: bytes_per_frame.max(1),
+            recycle: Vec::with_capacity(64),
+        }
+    }
+
+    fn clear(&mut self) {
+        while let Some(pkt) = self.packets.pop_front() {
+            if self.recycle.len() < 64 {
+                self.recycle.push(pkt.bytes);
+            }
+        }
+        self.total_frames = 0;
+    }
+
+    fn push_packet(&mut self, data_ptr: *const u8, frames: u32, silent: bool) {
+        if frames == 0 {
+            return;
+        }
+        let byte_len = (frames as usize).saturating_mul(self.bytes_per_frame);
+        let mut buf = self.recycle.pop().unwrap_or_default();
+        buf.clear();
+        if !silent && !data_ptr.is_null() && byte_len > 0 {
+            let src = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+            buf.extend_from_slice(src);
+        }
+        self.total_frames = self.total_frames.saturating_add(u64::from(frames));
+        self.packets.push_back(RawWasapiPacket {
+            bytes: buf,
+            frames,
+            silent,
+        });
+        while self.packets.len() > 1
+            && self
+                .total_frames
+                .saturating_sub(u64::from(self.packets.front().map_or(0, |p| p.frames)))
+                >= self.max_frames
+        {
+            if let Some(evicted) = self.packets.pop_front() {
+                self.total_frames = self.total_frames.saturating_sub(u64::from(evicted.frames));
+                if self.recycle.len() < 64 {
+                    self.recycle.push(evicted.bytes);
+                }
+            }
+        }
+    }
+
+    fn flush_into_converter(
+        &mut self,
+        converter: &mut WasapiPcmConverter,
+        buffer: &Arc<Mutex<PrewarmBuffer>>,
+        request: &CaptureRequest,
+        stats: &mut PrewarmStats,
+    ) -> Result<(), String> {
+        if self.packets.is_empty() {
+            return Ok(());
+        }
+        let mut converted_blocks: Vec<Vec<u8>> = Vec::new();
+        while let Some(pkt) = self.packets.pop_front() {
+            self.total_frames = self.total_frames.saturating_sub(u64::from(pkt.frames));
+            let ptr = if pkt.silent || pkt.bytes.is_empty() {
+                null()
+            } else {
+                pkt.bytes.as_ptr()
+            };
+            let blocks = converter.push_packet(ptr, pkt.frames, pkt.silent)?;
+            converted_blocks.extend(blocks);
+            if self.recycle.len() < 64 {
+                self.recycle.push(pkt.bytes);
+            }
+        }
+        if !converted_blocks.is_empty() {
+            let mut guard = buffer
+                .lock()
+                .map_err(|_| "prewarmBufferLockPoisoned".to_string())?;
+            for payload in converted_blocks {
+                guard.push(payload).map_err(str::to_string)?;
+            }
+            stats.buffered_blocks = guard.block_count();
+            stats.buffered_audio_frames = guard.audio_frame_count(request.block_size);
+            stats.buffered_payload_bytes = guard.payload_bytes();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 struct WasapiPrewarmPumpContext<'a> {
     request: &'a CaptureRequest,
     control_rx: &'a mpsc::Receiver<PrewarmWorkerCommand>,
@@ -169,6 +283,7 @@ struct WasapiPrewarmPumpContext<'a> {
     audio_client: &'a IAudioClient,
     capture_client: &'a IAudioCaptureClient,
     mix_format: WasapiMixFormat,
+    actual_buffer_frames: u32,
     stats: &'a mut PrewarmStats,
     buffer: Arc<Mutex<PrewarmBuffer>>,
     microphone_channel_selection: Arc<Mutex<MicrophoneChannelSelectionState>>,
@@ -186,11 +301,25 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
         audio_client,
         capture_client,
         mix_format,
+        actual_buffer_frames,
         stats,
         buffer,
         microphone_channel_selection,
         native_stopped,
     } = context;
+    let idle_poll_ms: u32 = if actual_buffer_frames > 0 && mix_format.sample_rate > 0 {
+        let buf_ms = (u64::from(actual_buffer_frames) * 1000) / u64::from(mix_format.sample_rate);
+        (buf_ms / 3).clamp(40, 250) as u32
+    } else {
+        40
+    };
+    let mut raw_ring = RawWasapiPrewarmRing::new(&mix_format, request.prebuffer_ms);
+    let mix_sample_rate = u64::from(mix_format.sample_rate.max(1));
+    let output_sample_rate = u64::from(request.sample_rate.max(1));
+    let block_size_u64 = u64::from(request.block_size.max(1));
+    let bytes_per_out_block =
+        block_size_u64.saturating_mul(u64::from(request.channels.max(1)) * 2);
+    let mut idle_mix_frame_remainder: u64 = 0;
     let mut converter = WasapiPcmConverter::with_channel_selection(
         mix_format,
         request,
@@ -207,6 +336,20 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                             .map_err(|error| format!("WASAPI Stop failed: {error}"))?;
                         *native_stopped = true;
                         stop_requested = true;
+                        let needs_flush = buffer
+                            .lock()
+                            .map(|guard| guard.has_active_handoff())
+                            .unwrap_or(false);
+                        if needs_flush {
+                            raw_ring.flush_into_converter(
+                                &mut converter,
+                                &buffer,
+                                request,
+                                stats,
+                            )?;
+                        } else {
+                            raw_ring.clear();
+                        }
                         break;
                     }
                     Ok(PrewarmWorkerCommand::Promote(promotion)) => {
@@ -261,6 +404,46 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                             let _ = accepted_tx.send(Err(PrewarmPromotionFailure::new(
                                 "prewarmPromotionCancelledBeforeHandoff",
                                 PrewarmPromotionFallback::AdoptWithOverlap,
+                            )));
+                            continue;
+                        }
+
+                        // Drain any WASAPI packets currently waiting in the
+                        // kernel buffer into raw_ring, then convert the rolling
+                        // prebuffer window once (~0.15 ms) before handoff.
+                        while let Ok(frames) = unsafe { capture_client.GetNextPacketSize() } {
+                            if frames == 0 {
+                                break;
+                            }
+                            let mut data_ptr: *mut u8 = null_mut();
+                            let mut frames_to_read = 0_u32;
+                            let mut flags = 0_u32;
+                            if unsafe {
+                                capture_client.GetBuffer(
+                                    &mut data_ptr,
+                                    &mut frames_to_read,
+                                    &mut flags,
+                                    None,
+                                    None,
+                                )
+                            }
+                            .is_err()
+                            {
+                                break;
+                            }
+                            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                            raw_ring.push_packet(data_ptr.cast_const(), frames_to_read, silent);
+                            let _ = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
+                        }
+                        if let Err(reason) = raw_ring.flush_into_converter(
+                            &mut converter,
+                            &buffer,
+                            request,
+                            stats,
+                        ) {
+                            let _ = accepted_tx.send(Err(PrewarmPromotionFailure::new(
+                                reason,
+                                PrewarmPromotionFallback::Abort,
                             )));
                             continue;
                         }
@@ -413,6 +596,8 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                             if let Ok(mut buf) = buffer.lock() {
                                 let _ = buf.abort_handoff();
                             }
+                            raw_ring.clear();
+                            idle_mix_frame_remainder = 0;
                             drop(state);
                             let _ = reply_tx.send(capture_stats);
                         } else {
@@ -493,11 +678,22 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                 let awaiting_pipe = promotion_state
                     .as_ref()
                     .is_some_and(|state| !state.connected);
+                let idle_unpromoted = promotion_state.is_none()
+                    && !buffer
+                        .lock()
+                        .map(|guard| guard.has_active_handoff())
+                        .unwrap_or(false);
                 let mut wait_handles: [HANDLE; 2] = [null_mut(), null_mut()];
                 let mut handle_count: u32 = 0;
-                if let Some(ev) = audio_event {
-                    wait_handles[handle_count as usize] = ev.raw();
-                    handle_count += 1;
+                // While idle and unpromoted, wait ONLY on wake_event with a
+                // ~250 ms timeout (~4 wakes/sec instead of 100 Hz WASAPI
+                // audio_event wakes). WASAPI's 1 s shared buffer absorbs audio
+                // cleanly, and wake_event wakes Promote/Stop in < 0.1 ms.
+                if !idle_unpromoted {
+                    if let Some(ev) = audio_event {
+                        wait_handles[handle_count as usize] = ev.raw();
+                        handle_count += 1;
+                    }
                 }
                 if let Some(ev) = wake_event {
                     wait_handles[handle_count as usize] = ev.raw();
@@ -505,7 +701,9 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                 }
                 if handle_count > 0 {
                     let wait_ms: u32 = if awaiting_pipe {
-                        2
+                        1
+                    } else if idle_unpromoted {
+                        idle_poll_ms
                     } else if audio_event.is_some() {
                         50
                     } else {
@@ -515,10 +713,27 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                         WaitForMultipleObjects(handle_count, wait_handles.as_ptr(), 0, wait_ms);
                     }
                 } else {
-                    thread::sleep(Duration::from_millis(if awaiting_pipe { 2 } else { 10 }));
+                    thread::sleep(Duration::from_millis(if awaiting_pipe {
+                        1
+                    } else if idle_unpromoted {
+                        u64::from(idle_poll_ms)
+                    } else {
+                        10
+                    }));
                 }
                 continue;
             }
+
+            let idle_raw_mode = !stop_requested
+                && promotion_state.is_none()
+                && !buffer
+                    .lock()
+                    .map(|guard| guard.has_active_handoff())
+                    .unwrap_or(false);
+            if !idle_raw_mode && !raw_ring.packets.is_empty() {
+                raw_ring.flush_into_converter(&mut converter, &buffer, request, stats)?;
+            }
+            let mut batch_idle_mix_frames: u64 = 0;
 
             while packet_frames > 0 {
                 let mut data_ptr: *mut u8 = null_mut();
@@ -530,45 +745,76 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                         .map_err(|err| format!("WASAPI GetBuffer failed: {err}"))?;
                 }
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                let blocks = converter.push_packet(data_ptr.cast_const(), frames_to_read, silent);
-                let release_result = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
-                release_result.map_err(|err| format!("WASAPI ReleaseBuffer failed: {err}"))?;
-                for payload in blocks? {
-                    stats.total_blocks_observed = stats.total_blocks_observed.saturating_add(1);
-                    stats.total_audio_frames_observed = stats
-                        .total_audio_frames_observed
-                        .saturating_add(u64::from(request.block_size));
-                    if let Some(state) = promotion_state.as_mut().filter(|state| state.connected) {
-                        let capture_stats = stats
-                            .promoted_capture
-                            .as_mut()
-                            .ok_or_else(|| "promotedCaptureStatsMissing".to_string())?;
-                        write_wasapi_capture_frame(
-                            state.pipe.raw(),
-                            &state.request,
-                            payload,
-                            0,
-                            state.stream_started_micros,
-                            &mut state.sequence,
-                            capture_stats,
-                        )?;
-                    } else {
-                        match buffer.lock() {
-                            Ok(mut buffer) => {
-                                buffer.push(payload).map_err(str::to_string)?;
-                                stats.buffered_blocks = buffer.block_count();
-                                stats.buffered_audio_frames =
-                                    buffer.audio_frame_count(request.block_size);
-                                stats.buffered_payload_bytes = buffer.payload_bytes();
-                            }
-                            Err(_) => {
-                                return Err("prewarmBufferLockPoisoned".to_string());
+                if idle_raw_mode {
+                    raw_ring.push_packet(data_ptr.cast_const(), frames_to_read, silent);
+                    batch_idle_mix_frames =
+                        batch_idle_mix_frames.saturating_add(u64::from(frames_to_read));
+                    let release_result = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
+                    release_result.map_err(|err| format!("WASAPI ReleaseBuffer failed: {err}"))?;
+                } else {
+                    let blocks = converter.push_packet(data_ptr.cast_const(), frames_to_read, silent);
+                    let release_result = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
+                    release_result.map_err(|err| format!("WASAPI ReleaseBuffer failed: {err}"))?;
+                    for payload in blocks? {
+                        stats.total_blocks_observed = stats.total_blocks_observed.saturating_add(1);
+                        stats.total_audio_frames_observed = stats
+                            .total_audio_frames_observed
+                            .saturating_add(u64::from(request.block_size));
+                        if let Some(state) = promotion_state.as_mut().filter(|state| state.connected) {
+                            let capture_stats = stats
+                                .promoted_capture
+                                .as_mut()
+                                .ok_or_else(|| "promotedCaptureStatsMissing".to_string())?;
+                            write_wasapi_capture_frame(
+                                state.pipe.raw(),
+                                &state.request,
+                                payload,
+                                0,
+                                state.stream_started_micros,
+                                &mut state.sequence,
+                                capture_stats,
+                            )?;
+                        } else {
+                            match buffer.lock() {
+                                Ok(mut buffer) => {
+                                    buffer.push(payload).map_err(str::to_string)?;
+                                    stats.buffered_blocks = buffer.block_count();
+                                    stats.buffered_audio_frames =
+                                        buffer.audio_frame_count(request.block_size);
+                                    stats.buffered_payload_bytes = buffer.payload_bytes();
+                                }
+                                Err(_) => {
+                                    return Err("prewarmBufferLockPoisoned".to_string());
+                                }
                             }
                         }
                     }
                 }
                 packet_frames = unsafe { capture_client.GetNextPacketSize() }
                     .map_err(|err| format!("WASAPI GetNextPacketSize failed: {err}"))?;
+            }
+
+            if idle_raw_mode && batch_idle_mix_frames > 0 {
+                let total_scaled = idle_mix_frame_remainder
+                    .saturating_add(batch_idle_mix_frames.saturating_mul(output_sample_rate));
+                let out_frames = total_scaled / mix_sample_rate;
+                idle_mix_frame_remainder = total_scaled % mix_sample_rate;
+                let observed_blocks = out_frames / block_size_u64;
+                let buffered_out_frames =
+                    raw_ring.total_frames.saturating_mul(output_sample_rate) / mix_sample_rate;
+                let buffered_blocks = buffered_out_frames / block_size_u64;
+                let buffered_bytes = buffered_blocks.saturating_mul(bytes_per_out_block);
+                stats.total_blocks_observed =
+                    stats.total_blocks_observed.saturating_add(observed_blocks);
+                stats.total_audio_frames_observed = stats
+                    .total_audio_frames_observed
+                    .saturating_add(observed_blocks.saturating_mul(block_size_u64));
+                if let Ok(mut guard) = buffer.lock() {
+                    guard.note_idle_progress(observed_blocks, buffered_blocks, buffered_bytes);
+                    stats.buffered_blocks = guard.block_count();
+                    stats.buffered_audio_frames = guard.audio_frame_count(request.block_size);
+                    stats.buffered_payload_bytes = guard.payload_bytes();
+                }
             }
         }
     })();

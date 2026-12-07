@@ -522,30 +522,56 @@ def _response_ack_line(
     )
 
 
+_WIN_IPC_CACHE: tuple[Any, Any, Any, Any, int] | None = None
+_WIN_IPC_CACHE_LOCK = threading.Lock()
+
+
+def _get_win_ipc_bindings() -> tuple[Any, Any, Any, Any, int]:
+    global _WIN_IPC_CACHE
+    cached = _WIN_IPC_CACHE
+    if cached is not None:
+        return cached
+    with _WIN_IPC_CACHE_LOCK:
+        if _WIN_IPC_CACHE is not None:
+            return _WIN_IPC_CACHE
+        import ctypes
+        from ctypes import wintypes
+
+        class _WinOverlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_size_t),
+                ("InternalHigh", ctypes.c_size_t),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateEventW.restype = wintypes.HANDLE
+        kernel32.WriteFile.restype = wintypes.BOOL
+        kernel32.ReadFile.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.GetOverlappedResult.restype = wintypes.BOOL
+        kernel32.CancelIoEx.restype = wintypes.BOOL
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        invalid_handle_value = int(ctypes.c_void_p(-1).value or -1)
+        _WIN_IPC_CACHE = (ctypes, wintypes, _WinOverlapped, kernel32, invalid_handle_value)
+        return _WIN_IPC_CACHE
+
+
 def _send_request_over_pipe_windows(
     pipe_name: str,
     request_line: str,
     timeout_seconds: float,
 ) -> str:
-    import ctypes
-    from ctypes import wintypes
-
-    class OVERLAPPED(ctypes.Structure):
-        _fields_ = [
-            ("Internal", ctypes.c_size_t),
-            ("InternalHigh", ctypes.c_size_t),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ctypes, wintypes, OVERLAPPED, kernel32, invalid_handle_value = _get_win_ipc_bindings()
     generic_read = 0x80000000
     generic_write = 0x40000000
     open_existing = 3
     file_attribute_normal = 0x80
     file_flag_overlapped = 0x40000000
-    invalid_handle_value = ctypes.c_void_p(-1).value
     error_pipe_busy = 231
     error_io_pending = 997
     error_more_data = 234
@@ -562,7 +588,7 @@ def _send_request_over_pipe_windows(
 
     def wait_for_io(
         handle: int,
-        overlapped: OVERLAPPED,
+        overlapped: Any,
         operation: str,
     ) -> int:
         wait_ms = remaining_ms()
@@ -590,7 +616,7 @@ def _send_request_over_pipe_windows(
             raise OSError(error, f"GetOverlappedResult failed during {operation}")
         return int(transferred.value)
 
-    def cancel_and_drain_io(handle: int, overlapped: OVERLAPPED) -> None:
+    def cancel_and_drain_io(handle: int, overlapped: Any) -> None:
         """Cancel one pending operation and retain its storage until completion.
 
         CancelIoEx only marks an operation for cancellation.  The OVERLAPPED
@@ -612,16 +638,6 @@ def _send_request_over_pipe_windows(
                 ctypes.byref(transferred),
                 wintypes.BOOL(True),
             )
-
-    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.CreateEventW.restype = wintypes.HANDLE
-    kernel32.WriteFile.restype = wintypes.BOOL
-    kernel32.ReadFile.restype = wintypes.BOOL
-    kernel32.WaitForSingleObject.restype = wintypes.DWORD
-    kernel32.GetOverlappedResult.restype = wintypes.BOOL
-    kernel32.CancelIoEx.restype = wintypes.BOOL
-    kernel32.CloseHandle.restype = wintypes.BOOL
 
     handle = invalid_handle_value
     while handle == invalid_handle_value:
@@ -657,7 +673,7 @@ def _send_request_over_pipe_windows(
         kernel32.CloseHandle(wintypes.HANDLE(handle))
         raise OSError(ctypes.get_last_error(), "CreateEventW failed")
 
-    pending_overlapped: OVERLAPPED | None = None
+    pending_overlapped: Any = None
     try:
         request_bytes = request_line.encode("utf-8")
         request_buffer = ctypes.create_string_buffer(request_bytes)

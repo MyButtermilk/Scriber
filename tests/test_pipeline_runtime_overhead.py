@@ -92,3 +92,19 @@ def test_pipeline_does_not_eagerly_import_provider_wrappers() -> None:
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.splitlines()[-1])
     assert payload == {name: False for name in PROVIDER_WRAPPER_MODULES}
+
+
+def test_silero_vad_shares_immutable_ort_session_with_isolated_state() -> None:
+    import src.pipeline as pipeline_module
+    from src.pipeline_analyzers import _create_vad_analyzer
+
+    if not pipeline_module.HAS_SILERO_VAD or pipeline_module.SileroVADAnalyzer is None:
+        return
+
+    first = _create_vad_analyzer(quiet_mic=True)
+    second = _create_vad_analyzer(quiet_mic=True)
+    assert first is not None and second is not None
+    assert first is not second
+    assert first._model is not second._model
+    assert first._model.session is second._model.session
+    assert first._model._state is not second._model._state

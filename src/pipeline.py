@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import gc
 import hashlib
 import math
 import os
@@ -852,6 +853,10 @@ class ScriberPipeline(
                         audio_input.pre_start_capture(),
                         name="mic_pre_start_capture",
                     )
+                    # Yield immediately so pre_start_capture() submits the Rust
+                    # prewarm promotion IPC on a worker thread BEFORE synchronous
+                    # STT/VAD/Pipecat construction runs on the event loop.
+                    await asyncio.sleep(0)
 
                 try:
                     stt_service = self._create_stt_service(session)
@@ -1080,6 +1085,9 @@ class ScriberPipeline(
             # Ensure stop() can always unblock, even if start() exits due to an error or cancellation.
             self.is_active = False
             await self._cleanup_audio_input()
+            # Break Pipecat processor/worker reference cycles immediately so
+            # session objects never accumulate across repeated dictations.
+            self._break_pipeline_cycles()
             # Refill only after the Pipecat runner and physical capture have
             # completed teardown. The cleaned session analyzers stay owned by
             # the old pipeline and are never returned to this warmup pool.
@@ -1365,8 +1373,26 @@ class ScriberPipeline(
                 logger.debug(f"Soniox cleanup warning: {e}")
 
         await self._cleanup_audio_input()
+        self._break_pipeline_cycles(collect=True)
         self.is_active = False
         if self.on_status_change:
             self.on_status_change("Error" if self._terminal_error else "Stopped")
         if self._terminal_error:
             raise RuntimeError(self._terminal_error)
+
+    def _break_pipeline_cycles(self, *, collect: bool = False) -> None:
+        """Unlink Pipecat processor reference cycles and reap session objects."""
+        pipeline = self.pipeline
+        if pipeline is not None:
+            steps = getattr(pipeline, "steps", None) or getattr(pipeline, "_processors", None) or ()
+            for step in steps:
+                with contextlib.suppress(Exception):
+                    vad_analyzer = getattr(step, "_vad_analyzer", None)
+                    executor = getattr(vad_analyzer, "_executor", None)
+                    if executor is not None and callable(getattr(executor, "shutdown", None)):
+                        executor.shutdown(wait=False)
+                with contextlib.suppress(Exception):
+                    step._prev = None
+                    step._next = None
+        if collect:
+            gc.collect()

@@ -20,7 +20,8 @@ from src.runtime.shell_ipc import available as shell_ipc_available
 from src.runtime.shell_ipc import call_shell_ipc
 
 _DISABLE_TAURI_OVERLAY_ENV = "SCRIBER_DISABLE_TAURI_OVERLAY"
-_OVERLAY_AUDIO_INTERVAL_SECONDS = 1.0 / 20.0
+_OVERLAY_AUDIO_INTERVAL_SECONDS = 1.0 / 12.0
+_OVERLAY_AUDIO_DELTA_EPSILON = 0.015
 # Rust bounds UI-thread overlay mutations at two seconds. Leave enough client-side
 # headroom for scheduling, response serialization, and the request-bound ACK so a
 # successful transition is not cancelled while Tauri is still completing it.
@@ -167,6 +168,7 @@ class _OverlayAudioLevelPump:
 
     def _run(self) -> None:
         last_sent_at = 0.0
+        last_sent_level: float | None = None
         while True:
             self._wake.wait()
             delay = _OVERLAY_AUDIO_INTERVAL_SECONDS - (time.monotonic() - last_sent_at)
@@ -178,11 +180,18 @@ class _OverlayAudioLevelPump:
                 self._wake.clear()
             if level is None:
                 continue
+            if (
+                last_sent_level is not None
+                and abs(level - last_sent_level) < _OVERLAY_AUDIO_DELTA_EPSILON
+                and not (level == 0.0 and last_sent_level > 0.0)
+            ):
+                continue
             _call_overlay_response(
                 "overlayAudioLevel",
                 {"rms": level},
                 log_failure=False,
             )
+            last_sent_level = level
             last_sent_at = time.monotonic()
 
 

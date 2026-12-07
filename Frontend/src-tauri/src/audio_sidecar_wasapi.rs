@@ -1255,17 +1255,33 @@ fn run_wasapi_prewarm_worker_inner(
             .map_err(|err| format!("GetMixFormat failed: {err}"))?;
         let mix_format = unsafe { wasapi_mix_format_from_ptr(mix_format_ptr) };
         let initialize_args = wasapi_shared_initialize_args("microphone");
+        // Request a 1.0 s shared-mode WASAPI kernel buffer for prewarm so idle
+        // capture can wake at ~4 Hz without ever overflowing the hardware ring.
+        // Drivers that reject 1.0 s transparently fall back to the standard 100 ms buffer.
+        const PREWARM_IDLE_BUFFER_DURATION_100NS: i64 = 10_000_000;
         let audio_event = Win32WakeEvent::new();
         let (init_result, event_driven_audio) = if let Some(ref ev) = audio_event {
             let res = unsafe {
-                client.Initialize(
+                let large = client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     initialize_args.stream_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    initialize_args.buffer_duration_100ns,
+                    PREWARM_IDLE_BUFFER_DURATION_100NS,
                     initialize_args.periodicity_100ns,
                     mix_format_ptr,
                     None,
-                )
+                );
+                if large.is_ok() {
+                    large
+                } else {
+                    client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        initialize_args.stream_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        initialize_args.buffer_duration_100ns,
+                        initialize_args.periodicity_100ns,
+                        mix_format_ptr,
+                        None,
+                    )
+                }
             };
             if res.is_ok() {
                 if unsafe { client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.raw())) }
@@ -1278,6 +1294,42 @@ fn run_wasapi_prewarm_worker_inner(
             } else {
                 // Fallback for drivers rejecting AUDCLNT_STREAMFLAGS_EVENTCALLBACK.
                 let fallback = unsafe {
+                    let large = client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        initialize_args.stream_flags,
+                        PREWARM_IDLE_BUFFER_DURATION_100NS,
+                        initialize_args.periodicity_100ns,
+                        mix_format_ptr,
+                        None,
+                    );
+                    if large.is_ok() {
+                        large
+                    } else {
+                        client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            initialize_args.stream_flags,
+                            initialize_args.buffer_duration_100ns,
+                            initialize_args.periodicity_100ns,
+                            mix_format_ptr,
+                            None,
+                        )
+                    }
+                };
+                (fallback, false)
+            }
+        } else {
+            let res = unsafe {
+                let large = client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    initialize_args.stream_flags,
+                    PREWARM_IDLE_BUFFER_DURATION_100NS,
+                    initialize_args.periodicity_100ns,
+                    mix_format_ptr,
+                    None,
+                );
+                if large.is_ok() {
+                    large
+                } else {
                     client.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         initialize_args.stream_flags,
@@ -1286,19 +1338,7 @@ fn run_wasapi_prewarm_worker_inner(
                         mix_format_ptr,
                         None,
                     )
-                };
-                (fallback, false)
-            }
-        } else {
-            let res = unsafe {
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    initialize_args.stream_flags,
-                    initialize_args.buffer_duration_100ns,
-                    initialize_args.periodicity_100ns,
-                    mix_format_ptr,
-                    None,
-                )
+                }
             };
             (res, false)
         };
@@ -1307,6 +1347,7 @@ fn run_wasapi_prewarm_worker_inner(
         }
         let mix_format = mix_format?;
         init_result.map_err(|err| format!("WASAPI shared-mode Initialize failed: {err}"))?;
+        let actual_buffer_frames = unsafe { client.GetBufferSize() }.unwrap_or(0);
         let capture_client: IAudioCaptureClient = unsafe { client.GetService() }
             .map_err(|err| format!("IAudioCaptureClient service unavailable: {err}"))?;
 
@@ -1339,6 +1380,7 @@ fn run_wasapi_prewarm_worker_inner(
                 audio_client: &client,
                 capture_client: &capture_client,
                 mix_format,
+                actual_buffer_frames,
                 stats,
                 buffer,
                 microphone_channel_selection,
