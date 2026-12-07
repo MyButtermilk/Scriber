@@ -453,8 +453,6 @@ static EXPLICIT_SHELL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 const TRAY_ID: &str = "scriber-tray";
 const TRAY_PANEL_LABEL: &str = "tray-panel";
 const TRAY_STATUS_EVENT: &str = "scriber-tray-status";
-#[cfg_attr(not(test), allow(dead_code))]
-const TRAY_PANEL_OPENED_EVENT: &str = "scriber-tray-opened";
 const TRAY_NAVIGATE_EVENT: &str = "scriber-navigate";
 #[cfg_attr(not(test), allow(dead_code))]
 const TRAY_PANEL_WIDTH: f64 = 386.0;

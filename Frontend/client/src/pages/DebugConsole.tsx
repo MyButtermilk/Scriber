@@ -1,4 +1,6 @@
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import "@/styles/debug-console.css";
+import "@/components/debug/diagnostics.css";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertDialog,

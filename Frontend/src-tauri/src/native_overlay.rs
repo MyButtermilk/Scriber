@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(not(test))]
 use std::{sync::mpsc, time::Duration};
+#[cfg(not(test))]
+use tauri::Manager;
 #[cfg(all(not(test), not(windows)))]
-use tauri::{Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Emitter, LogicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(all(not(test), windows))]
 use tauri_winrt_notification::{Duration as ToastDuration, Toast};
 #[cfg(all(not(test), windows))]
