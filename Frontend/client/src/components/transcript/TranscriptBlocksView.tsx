@@ -345,19 +345,6 @@ export const TranscriptBlocksView = memo(function TranscriptBlocksView({
   );
 });
 
-export function prefersReducedMotion(): boolean {
-  try {
-    return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
-  } catch {
-    return false;
-  }
-}
-
-export function findShortcutLabel(t: ReturnType<typeof useI18n>["t"]): string {
-  const platform = typeof navigator === "undefined" ? "" : String(navigator.platform || navigator.userAgent || "");
-  return /Mac|iPhone|iPad/i.test(platform) ? "⌘F" : t("Ctrl+F");
-}
-
 export function TranscriptFindBar({
   inputRef,
   query,

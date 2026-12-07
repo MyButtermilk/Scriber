@@ -122,12 +122,9 @@ from src.api.youtube_routes import register_youtube_routes
 from src.audio_devices import (
     build_input_endpoint_mappings,
     collect_native_capture_endpoint_inventory,
-    get_input_hostapi_priorities,
     input_endpoint_mapping_diagnostics,
-    is_input_device_compatible,
     list_unique_input_microphones,
     normalize_device_name,
-    rank_hostapi,
 )
 from src.audio_prepare import (
     PreparedProviderAudio,
@@ -19733,97 +19730,6 @@ class ScriberWebController:
             self._device_monitor.request_refresh()
             return {"scheduled": True, "deviceMonitor": "running"}
         return {"scheduled": False, "deviceMonitor": "disabled"}
-
-    def resolve_microphone_device(self, device_name: str) -> str:
-        """Resolve a device name to the current device index.
-
-        Args:
-            device_name: The saved device name (or "default")
-
-        Returns:
-            The device index as a string, or "default" if not found.
-            Falls back to Windows default if the saved device is unavailable.
-        """
-        sample_rate = int(getattr(Config, "SAMPLE_RATE", 16000) or 16000)
-        channels = max(1, int(getattr(Config, "CHANNELS", 1) or 1))
-        if device_name == "default" or not device_name:
-            device_name = "default"
-
-        try:
-            self._device_monitor.refresh_now()
-        except Exception as exc:
-            logger.debug(f"[DeviceMonitor] manual refresh failed before resolve: {exc}")
-
-        try:
-            import sounddevice as sd
-        except Exception:
-            return "default"
-
-        try:
-            target = device_name.strip()
-            target_norm = normalize_device_name(target)
-
-            def _matches(dev_name: str) -> bool:
-                if dev_name == target:
-                    return True
-                if target_norm:
-                    return normalize_device_name(dev_name) == target_norm
-                return False
-
-            with get_device_guard_lock():
-                devices = list(sd.query_devices())
-                host_priorities = get_input_hostapi_priorities(
-                    sd,
-                    devices,
-                    sample_rate=sample_rate,
-                    channels=channels,
-                )
-                matches: list[tuple[int, int, str]] = []
-                for idx, dev in enumerate(devices):
-                    if int(dev.get("max_input_channels", 0) or 0) <= 0:
-                        continue
-                    name = str(dev.get("name", ""))
-                    if not _matches(name):
-                        continue
-                    try:
-                        hostapi_idx = int(dev.get("hostapi", -1))
-                    except TypeError, ValueError:
-                        hostapi_idx = None
-                    matches.append((rank_hostapi(hostapi_idx, host_priorities), idx, name))
-
-                if matches:
-                    matches.sort(key=lambda item: (item[0], item[1]))
-                    for _, idx, _name in matches:
-                        if is_input_device_compatible(
-                            sd,
-                            device_index=idx,
-                            device_info=devices[idx],
-                            sample_rate=sample_rate,
-                            channels=channels,
-                        ):
-                            logger.info(f"Resolved microphone '{device_name}' to device index {idx}")
-                            return str(idx)
-
-                # Selected device not usable: choose curated compatible fallback.
-                curated = list_unique_input_microphones(
-                    sd,
-                    sample_rate=sample_rate,
-                    channels=channels,
-                )
-            if curated:
-                preferred = next((entry for entry in curated if entry.is_default), None)
-                chosen = preferred or curated[0]
-                logger.warning(
-                    f"Microphone '{device_name}' unavailable; falling back to '{chosen.name}' (index {chosen.index})"
-                )
-                return str(chosen.index)
-
-            logger.warning(f"Microphone '{device_name}' not found, falling back to default")
-            return "default"
-
-        except Exception as e:
-            logger.error(f"Error resolving microphone '{device_name}': {e}")
-            return "default"
 
     async def recent_transcripts_for_tray(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._transcript_artifacts.list_recent_for_tray)

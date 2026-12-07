@@ -431,7 +431,7 @@ fn prewarm_promotion_fallback_is_explicit_and_bounded() {
 #[test]
 fn capture_stop_demotes_promoted_prewarm_in_place() {
     let prewarm = test_prewarm_session_with_stats(PrewarmStats::default());
-    let mut state = SidecarState::default();
+    let mut state = AudioSidecarState::new();
     state.capture_sessions.insert(
         "stream-demote".to_string(),
         CaptureSession {

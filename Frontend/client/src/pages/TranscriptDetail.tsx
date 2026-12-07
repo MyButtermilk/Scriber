@@ -148,10 +148,21 @@ function localizedProcessingStep(
 import {
   TranscriptBlocksView,
   TranscriptFindBar,
-  findShortcutLabel,
-  prefersReducedMotion,
   type BlockMatches,
 } from "@/components/transcript/TranscriptBlocksView";
+
+function prefersReducedMotion(): boolean {
+  try {
+    return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+  } catch {
+    return false;
+  }
+}
+
+function findShortcutLabel(t: ReturnType<typeof useI18n>["t"]): string {
+  const platform = typeof navigator === "undefined" ? "" : String(navigator.platform || navigator.userAgent || "");
+  return /Mac|iPhone|iPad/i.test(platform) ? "⌘F" : t("Ctrl+F");
+}
 
 function formatElapsedDuration(seconds: number): string {
   const hours = Math.floor(seconds / 3600);

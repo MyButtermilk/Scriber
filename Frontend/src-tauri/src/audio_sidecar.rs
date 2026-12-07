@@ -4850,6 +4850,7 @@ fn run_wasapi_capture_writer_inner(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_wasapi_prewarm_worker_inner(
     request: &CaptureRequest,
     control_rx: &mpsc::Receiver<PrewarmWorkerCommand>,
