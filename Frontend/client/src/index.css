@@ -295,6 +295,12 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   width: 8px;
 }
 
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 ::-webkit-scrollbar-track {
   background: transparent;
 }
@@ -4740,29 +4746,54 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   }
 
   .has-summary-reader .transcript-detail-accordion > .neu-recording-row {
+    display: flex;
     min-height: 0;
-    flex-shrink: 0;
+    flex: 0 0 auto;
+    flex-direction: column;
     overflow: hidden;
     transform: none;
   }
 
   .has-summary-reader .transcript-detail-accordion > .neu-recording-row[data-state="open"] {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
+    flex: 1 1 0%;
   }
 
-  .has-summary-reader .transcript-detail-accordion > .neu-recording-row > h3 {
+  .has-summary-reader .transcript-detail-accordion > .neu-recording-row > h3,
+  .has-summary-reader .transcript-detail-accordion > .neu-recording-row > [data-transcript-section-header] {
     flex-shrink: 0;
   }
 
-  .has-summary-reader .transcript-detail-accordion > .neu-recording-row[data-state="open"] > .t-acc-presence {
+  .has-summary-reader .transcript-detail-accordion > .neu-recording-row > .t-acc-presence {
     min-height: 0;
-    flex: 1;
+    flex: 0 0 0px;
+    height: 0;
+    overflow: hidden;
+  }
+
+  .has-summary-reader .transcript-detail-accordion > .neu-recording-row[data-state="open"] > .t-acc-presence {
+    flex: 1 1 0%;
+    height: auto;
     overflow-y: auto;
     overscroll-behavior: contain;
-    scrollbar-color: hsl(var(--muted-foreground) / 0.32) transparent;
-    scrollbar-width: thin;
+  }
+
+  .has-summary-reader .transcript-detail-accordion > .neu-recording-row > .t-acc-presence::-webkit-scrollbar-track {
+    margin-block: 6px;
+  }
+
+  /* Inside the viewport-bound split reader, prevent the collapsing accordion's
+     grid-template-rows animation from measuring unconstrained multi-page text
+     and momentarily crushing/flickering the sibling Summary card. */
+  .has-summary-reader .transcript-detail-accordion .t-acc-panel,
+  .has-summary-reader .transcript-detail-accordion .t-acc-panel-inner {
+    transition: none;
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    .has-summary-reader .transcript-detail-accordion > .neu-recording-row[data-state="open"] > .t-acc-presence {
+      scrollbar-color: hsl(var(--muted-foreground) / 0.32) transparent;
+      scrollbar-width: thin;
+    }
   }
 
   .has-summary-reader .t-acc-presence:focus-visible {
@@ -4801,8 +4832,13 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: 0.25rem 0.55rem 0.5rem 0;
-    scrollbar-color: hsl(var(--muted-foreground) / 0.32) transparent;
-    scrollbar-width: thin;
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    .transcript-detail-shell.has-summary-toc .summary-toc {
+      scrollbar-color: hsl(var(--muted-foreground) / 0.32) transparent;
+      scrollbar-width: thin;
+    }
   }
 
   .transcript-detail-shell.has-summary-toc .transcript-detail-accordion {

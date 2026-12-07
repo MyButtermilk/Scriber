@@ -152,7 +152,7 @@ describe("completed transcript", () => {
     expect(paragraphs[0].className).toContain("whitespace-pre-wrap");
   });
 
-  it("opens an existing summary first and adds a summary that arrives without collapsing the transcript", async () => {
+  it("opens an existing summary first and collapses the transcript when a summary arrives later", async () => {
     const records = {
       a: completed("a", "Reading this transcript.", { summaryStatus: "pending" }),
       b: completed("b", "Other transcript.", { summary: "## Saved summary" }),
@@ -166,7 +166,7 @@ describe("completed transcript", () => {
     first.client.setQueryData(["/api/transcripts", "a"], records.a);
     expect(await screen.findByRole("heading", { name: "Arrived summary" })).toBeInTheDocument();
     await waitFor(() => expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true"));
-    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
     first.unmount();
 
     mountRoute(records, "/transcript/b");

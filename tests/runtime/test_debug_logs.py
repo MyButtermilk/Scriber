@@ -546,3 +546,39 @@ def test_clear_boundary_follows_numbered_archive_between_slots(monkeypatch, tmp_
     unrelated = tmp_path / "tauri-shell.2.log"
     unrelated.write_bytes(second_archive.read_bytes())
     assert log_clear_state.clear_offset_for_path(unrelated, offsets) == 0
+
+
+def test_collect_debug_logs_resolves_multiday_time_only_rollover(monkeypatch, tmp_path):
+    from datetime import datetime
+
+    logs_root = tmp_path / "logs"
+    logs_root.mkdir()
+    monkeypatch.setattr(debug_logs, "logs_dir", lambda: logs_root)
+    monkeypatch.setattr(debug_logs, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(debug_logs, "repo_root", lambda: tmp_path / "repo-empty")
+    monkeypatch.setattr(debug_logs, "load_clear_offsets", lambda: {})
+    monkeypatch.setattr(debug_logs, "diagnostic_logging_enabled", lambda: True)
+
+    log_file = logs_root / "tauri-backend.log"
+    log_file.write_text(
+        "\n".join(
+            [
+                "... 15:49:22.948 WARNING [podcasts   ] [232187] [feed_refreshed ] Yesterday afternoon warning",
+                "... 15:49:23.182 WARNING [podcasts   ] [d14a26] [feed_refreshed ] Yesterday later warning",
+                "... 09:05:56.376 ERROR [pipeline   ] [d10cdd] [pipeline_error ] Today morning failure",
+                "... 09:06:20.987 ERROR [web_api    ] [9175a9] [session_stop   ] Today second failure",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    morning_mtime = datetime(2026, 12, 7, 9, 9, 55).timestamp()
+    os.utime(log_file, (morning_mtime, morning_mtime))
+
+    payload = debug_logs.collect_debug_logs(limit=2)
+    messages = [item["message"] for item in payload["items"]]
+    assert len(messages) == 2
+    assert "Today morning failure" in messages[0]
+    assert "Today second failure" in messages[1]
+    assert all(isinstance(item.get("timestampMs"), int) for item in payload["items"])
+    assert payload["items"][0]["timestampMs"] < payload["items"][1]["timestampMs"]

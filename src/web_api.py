@@ -227,7 +227,10 @@ from src.data.transcript_artifact_store import (
     SourceAssetState,
     TranscriptArtifactStore,
 )
-from src.desktop_notification import request_post_processing_fallback_notification
+from src.desktop_notification import (
+    request_live_mic_error_notification,
+    request_post_processing_fallback_notification,
+)
 from src.device_monitor import DeviceMonitor, devices_contain_name, get_device_guard_lock
 from src.local_polishing import LocalPolishing, LocalPolishingError
 from src.meeting_audio_retention import (
@@ -247,6 +250,7 @@ from src.mic_prewarm import RustAudioPrewarmManager
 from src.native_overlay import (
     get_overlay,
     hide_recording_overlay,
+    show_error_overlay,
     show_initializing_overlay,
     show_recording_overlay,
     show_transcribing_overlay,
@@ -8265,6 +8269,91 @@ class ScriberWebController:
             session_id=session_id,
         )
 
+    def _show_error_overlay_async(
+        self,
+        *,
+        session_id: str | None = None,
+        error_category: str | None = None,
+        auto_hide_seconds: float = 4.0,
+    ) -> None:
+        self._schedule_overlay_command(
+            "error",
+            lambda: show_error_overlay(owner_id=session_id, error_category=error_category),
+            session_id=session_id,
+        )
+        if auto_hide_seconds > 0:
+
+            async def _auto_hide() -> None:
+                await asyncio.sleep(auto_hide_seconds)
+                self._hide_recording_overlay_async(session_id=session_id)
+
+            def _schedule_auto_hide() -> None:
+                task = self._loop.create_task(_auto_hide(), name="overlay_error_auto_hide")
+                self._overlay_tasks.add(task)
+                task.add_done_callback(self._overlay_tasks.discard)
+
+            try:
+                running_loop = asyncio.get_running_loop()
+                if running_loop is self._loop:
+                    _schedule_auto_hide()
+                elif self._loop.is_running():
+                    self._loop.call_soon_threadsafe(_schedule_auto_hide)
+            except RuntimeError:
+                if self._loop.is_running():
+                    self._loop.call_soon_threadsafe(_schedule_auto_hide)
+
+    def _has_notified_live_mic_failure(self, session_id: str | None) -> bool:
+        if not session_id:
+            return False
+        notified = getattr(self, "_live_mic_error_notified_sessions", None)
+        return isinstance(notified, set) and session_id in notified
+
+    def _notify_live_mic_failure_async(
+        self,
+        *,
+        session_id: str | None,
+        error_category: str,
+    ) -> None:
+        """Surface a Live Mic failure via the native overlay and Windows desktop toast."""
+        notified = getattr(self, "_live_mic_error_notified_sessions", None)
+        if not isinstance(notified, set):
+            notified = set()
+            self._live_mic_error_notified_sessions = notified
+        if session_id:
+            if session_id in notified:
+                return
+            if len(notified) >= 64:
+                notified.clear()
+            notified.add(session_id)
+
+        try:
+            self._show_error_overlay_async(
+                session_id=session_id,
+                error_category=error_category,
+            )
+        except Exception as exc:
+            logger.debug("Live mic error overlay dispatch skipped: {}", type(exc).__name__)
+        event_id = f"live-mic-error:{session_id}" if session_id else f"live-mic-error:{uuid4().hex}"
+
+        def _spawn_toast() -> None:
+            self._spawn_detached(
+                request_live_mic_error_notification(event_id, error_category),
+                name="live_mic_error_notification",
+            )
+
+        loop = getattr(self, "_loop", None)
+        if loop is None:
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+            if running_loop is loop:
+                _spawn_toast()
+            elif loop.is_running():
+                loop.call_soon_threadsafe(_spawn_toast)
+        except RuntimeError:
+            if loop.is_running():
+                loop.call_soon_threadsafe(_spawn_toast)
+
     def _hide_recording_overlay_async(self, *, session_id: str | None = None) -> None:
         # A successor's initializing overlay is shown before _session_id changes.
         # The native owner fence must therefore accompany the queued hide even
@@ -9633,7 +9722,8 @@ class ScriberWebController:
                 replay_execution.fail("pipeline_failed")
                 await replay_execution.close()
             self._overlay_audio_enabled = False
-            self._hide_recording_overlay_async(session_id=session_id)
+            if not failure_reported and not self._has_notified_live_mic_failure(session_id):
+                self._hide_recording_overlay_async(session_id=session_id)
             if _audio_admission_owner(self).current is None:
                 self._resume_idle_mic_prewarm_after_capture()
             if ended_record is not None:
@@ -9642,6 +9732,10 @@ class ScriberWebController:
                     provider=provider_used,
                 )
                 if not failure_reported:
+                    self._notify_live_mic_failure_async(
+                        session_id=session_id,
+                        error_category=info.category.value,
+                    )
                     await self.broadcast(self._provider_error_event_from_info(info, session_id=session_id))
                 await self._persist_failed_live_mic_record(ended_record, step=info.message, reason="pipeline_ended")
 
@@ -9674,13 +9768,15 @@ class ScriberWebController:
             self._live_transcribing_visible = False
             self._set_recording_state(RecordingState.FAILED, context="_on_pipeline_done_error")
             self._set_status("Error", session_id=session_id)
-            # Hide overlay when pipeline fails to prevent it staying stuck at "Preparing..."
             self._overlay_audio_enabled = False
-            self._hide_recording_overlay_async(session_id=session_id)
 
             info = self._provider_user_error(exc, provider=provider_used)
             category = info.category
             user_msg = info.message
+            self._notify_live_mic_failure_async(
+                session_id=session_id,
+                error_category=category.value,
+            )
             error_payload = self._provider_error_event(exc, provider=provider_used, session_id=session_id)
             logger.warning(
                 "Pipeline task failure (category={}, error_type={}, code={})",
@@ -12805,11 +12901,14 @@ class ScriberWebController:
                 self._set_recording_state(RecordingState.FAILED, context="pipeline_error")
                 self._set_status("Error")
                 self._overlay_audio_enabled = False
-                self._hide_recording_overlay_async(session_id=session_id)
 
                 info = self._provider_user_error(error_msg, provider=provider_used)
                 category = info.category
                 user_msg = info.message
+                self._notify_live_mic_failure_async(
+                    session_id=session_id,
+                    error_category=category.value,
+                )
                 error_payload = self._provider_error_event(error_msg, provider=provider_used, session_id=session_id)
                 logger.warning(
                     "Pipeline error callback classified (category={}, code={})",
@@ -14412,7 +14511,10 @@ class ScriberWebController:
             )
             if self._session_id == session_id:
                 self._overlay_audio_enabled = False
-                self._hide_recording_overlay_async(session_id=session_id)
+                self._notify_live_mic_failure_async(
+                    session_id=session_id,
+                    error_category=category.value,
+                )
             error_payload = self._provider_error_event(exc, provider=provider_used, session_id=session_id)
             await self.broadcast(error_payload)
         finally:

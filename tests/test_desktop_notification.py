@@ -82,3 +82,34 @@ async def test_async_desktop_request_sets_deadline_before_executor_submission(mo
     )
     assert len(captured_deadlines) == 1
     assert started < captured_deadlines[0] <= started + 1.0
+
+
+def test_live_mic_error_notification_uses_bounded_shell_command(monkeypatch):
+    call_shell = Mock(return_value={"success": True, "payload": {"accepted": True}})
+    monkeypatch.setattr(desktop_notification, "shell_ipc_available", lambda: True)
+    monkeypatch.setattr(desktop_notification, "call_shell_ipc", call_shell)
+
+    assert desktop_notification.show_live_mic_error_notification(
+        "live-mic-error:session-1",
+        "transient_network",
+    )
+    call_shell.assert_called_once_with(
+        "liveMicErrorNotify",
+        {
+            "eventId": "live-mic-error:session-1",
+            "category": "transient_network",
+        },
+        timeout_seconds=0.6,
+    )
+
+
+def test_live_mic_error_notification_fails_closed_without_shell(monkeypatch):
+    call_shell = Mock()
+    monkeypatch.setattr(desktop_notification, "call_shell_ipc", call_shell)
+    monkeypatch.setattr(desktop_notification, "shell_ipc_available", lambda: False)
+
+    assert not desktop_notification.show_live_mic_error_notification(
+        "live-mic-error:session-2",
+        "transient_network",
+    )
+    call_shell.assert_not_called()

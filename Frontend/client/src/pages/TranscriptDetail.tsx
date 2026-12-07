@@ -287,10 +287,7 @@ const TranscriptBlockView = memo(function TranscriptBlockView({
         data-transcript-section-break={block.sectionBreak ? "true" : undefined}
       >
         {hasHeader ? (
-          <div
-            className="flex items-center gap-2 text-xs sm:justify-end"
-            data-transcript-block-header=""
-          >
+          <div className="flex items-center gap-2 text-xs sm:justify-end" data-transcript-block-header="">
             {block.startLabel && (
               <span
                 className={`font-mono tabular-nums select-none ${
@@ -448,9 +445,7 @@ const TranscriptBlocksView = memo(function TranscriptBlocksView({
                 <span className={`h-2 w-2 rounded-full ${colors.dot}`} aria-hidden="true" />
                 <span>{displayName}</span>
                 {sharePercent > 0 && (
-                  <span className="font-mono text-[11px] opacity-75">
-                    {formatNumber(sharePercent)}%
-                  </span>
+                  <span className="font-mono text-[11px] opacity-75">{formatNumber(sharePercent)}%</span>
                 )}
               </button>
             );
@@ -1108,8 +1103,8 @@ export default function TranscriptDetail() {
   };
 
   // Controlled accordion state. A transcript that already has a summary opens
-  // on it; a summary arriving later is added without collapsing what the user
-  // is reading.
+  // on it; when a summary arrives later, switch focus to the summary and
+  // collapse the raw transcript.
   const [accordionValue, setAccordionValue] = useState<string[]>(
     String(transcriptQuery.data?.summary || "").trim() ? ["summary"] : ["transcript"],
   );
@@ -1125,7 +1120,7 @@ export default function TranscriptDetail() {
       return;
     }
     if (hasSummary && !previous) {
-      setAccordionValue((current) => (current.includes("summary") ? current : ["summary", ...current]));
+      setAccordionValue((current) => (current.length === 1 && current[0] === "summary" ? current : ["summary"]));
     }
   }, [hasLoadedTranscript, hasSummary]);
 

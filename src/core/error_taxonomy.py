@@ -92,6 +92,7 @@ def classify_error_message(message: str) -> ErrorCategory:
         for token in (
             "timeout",
             "timed out",
+            "did not finish within",
             "connection",
             "cannot connect",
             "could not connect",

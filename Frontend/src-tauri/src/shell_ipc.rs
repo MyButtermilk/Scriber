@@ -340,6 +340,7 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                     "overlayAudioLevel",
                     "overlayStatus",
                     "postProcessingFallbackNotify",
+                    "liveMicErrorNotify",
                 ],
                 "textInjection": true,
                 "nativeDeviceEventsStatus": true,
@@ -473,6 +474,19 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         }
         "postProcessingFallbackNotify" => {
             match crate::native_overlay::show_post_processing_fallback_notification(payload) {
+                Ok(payload) => response_line(request_id, true, "", "", started, payload),
+                Err(err) => response_line(
+                    request_id,
+                    false,
+                    "desktopNotificationUnavailable",
+                    &err,
+                    started,
+                    json!({ "accepted": false }),
+                ),
+            }
+        }
+        "liveMicErrorNotify" => {
+            match crate::native_overlay::show_live_mic_error_notification(payload) {
                 Ok(payload) => response_line(request_id, true, "", "", started, payload),
                 Err(err) => response_line(
                     request_id,

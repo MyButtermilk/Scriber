@@ -80,6 +80,7 @@ struct OverlayState {
     preview_id: Option<String>,
     owner_id: Option<String>,
     mode: String,
+    error_category: Option<String>,
     visible: bool,
     cursor_events_ignored: bool,
     last_rms: f64,
@@ -96,6 +97,7 @@ impl Default for OverlayState {
             preview_id: None,
             owner_id: None,
             mode: "hidden".to_string(),
+            error_category: None,
             visible: false,
             cursor_events_ignored: true,
             last_rms: 0.0,
@@ -112,6 +114,7 @@ impl OverlayState {
         self.preview_id = None;
         self.owner_id = None;
         self.mode = mode.to_string();
+        self.error_category = None;
         self.visible = visible;
     }
 
@@ -130,6 +133,8 @@ struct OverlayEventPayload {
     renderer: &'static str,
     revision: u64,
     mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_category: Option<String>,
     visible: bool,
     rms: Option<f64>,
 }
@@ -302,23 +307,112 @@ fn submit_windows_fallback_notification(
         .map_err(|err| format!("desktop notification failed: {err}"))
 }
 
+fn live_mic_error_category(payload: &Value) -> Result<String, String> {
+    let raw = payload
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    normalize_error_category(raw).ok_or_else(|| "invalid live mic error category".to_string())
+}
+
+fn live_mic_error_notification_copy(category: &str, locale: crate::UiLocale) -> (String, String) {
+    match (category, locale) {
+        ("transient_network", crate::UiLocale::De) => (
+            "Diktat fehlgeschlagen".to_string(),
+            "Keine Verbindung zum Transkriptionsdienst. Bitte prüfe deine Internetverbindung und versuche es erneut.".to_string(),
+        ),
+        ("transient_network", crate::UiLocale::En) => (
+            "Dictation failed".to_string(),
+            "Could not connect to the transcription service. Please check your internet connection and try again.".to_string(),
+        ),
+        ("transient_provider", crate::UiLocale::De) => (
+            "Diktat fehlgeschlagen".to_string(),
+            "Der Transkriptionsdienst ist vorübergehend nicht erreichbar. Bitte versuche es gleich erneut.".to_string(),
+        ),
+        ("transient_provider", crate::UiLocale::En) => (
+            "Dictation failed".to_string(),
+            "The transcription service is temporarily unavailable. Please try again shortly.".to_string(),
+        ),
+        ("auth_invalid", crate::UiLocale::De) => (
+            "API-Schlüssel ungültig".to_string(),
+            "Der API-Schlüssel wurde abgelehnt. Bitte prüfe deine Zugangsdaten in den Einstellungen.".to_string(),
+        ),
+        ("auth_invalid", crate::UiLocale::En) => (
+            "Invalid API key".to_string(),
+            "Your API key was rejected. Please check your credentials in Settings.".to_string(),
+        ),
+        ("auth_expired", crate::UiLocale::De) => (
+            "Abo oder Guthaben prüfen".to_string(),
+            "Der Transkriptionsdienst erfordert ein aktives Abo oder Guthaben.".to_string(),
+        ),
+        ("auth_expired", crate::UiLocale::En) => (
+            "Plan or billing required".to_string(),
+            "The transcription service requires payment or an active plan.".to_string(),
+        ),
+        ("provider_limit", crate::UiLocale::De) => (
+            "Anfragelimit erreicht".to_string(),
+            "Limit oder Kontingent des Transkriptionsdienstes erreicht. Bitte kurz warten oder Anbieter wechseln.".to_string(),
+        ),
+        ("provider_limit", crate::UiLocale::En) => (
+            "Provider limit reached".to_string(),
+            "Transcription provider rate limit or quota reached. Please wait or switch provider.".to_string(),
+        ),
+        ("device_unavailable", crate::UiLocale::De) => (
+            "Mikrofon nicht verfügbar".to_string(),
+            "Das ausgewählte Mikrofon ist nicht verfügbar. Bitte neu verbinden oder in den Einstellungen prüfen.".to_string(),
+        ),
+        ("device_unavailable", crate::UiLocale::En) => (
+            "Microphone unavailable".to_string(),
+            "The selected microphone is unavailable. Please reconnect it or check Settings.".to_string(),
+        ),
+        ("device_permission", crate::UiLocale::De) => (
+            "Mikrofonzugriff blockiert".to_string(),
+            "Bitte erlaube den Mikrofonzugriff in den Windows-Einstellungen und versuche es erneut.".to_string(),
+        ),
+        ("device_permission", crate::UiLocale::En) => (
+            "Microphone access blocked".to_string(),
+            "Please allow microphone access in Windows Settings and try again.".to_string(),
+        ),
+        ("config_invalid", crate::UiLocale::De) => (
+            "Konfiguration prüfen".to_string(),
+            "Die Einstellungen für die Transkription sind unvollständig oder ungültig.".to_string(),
+        ),
+        ("config_invalid", crate::UiLocale::En) => (
+            "Check configuration".to_string(),
+            "Your transcription settings are incomplete or invalid.".to_string(),
+        ),
+        ("audio_invalid", crate::UiLocale::De) => (
+            "Audio konnte nicht verarbeitet werden".to_string(),
+            "Die Aufnahme konnte nicht verarbeitet werden. Bitte versuche es erneut.".to_string(),
+        ),
+        ("audio_invalid", crate::UiLocale::En) => (
+            "Audio could not be processed".to_string(),
+            "The recording could not be processed. Please try again.".to_string(),
+        ),
+        (_, crate::UiLocale::De) => (
+            "Diktat fehlgeschlagen".to_string(),
+            "Die Transkription ist fehlgeschlagen und es wurde kein Text eingefügt. Bitte versuche es erneut.".to_string(),
+        ),
+        (_, crate::UiLocale::En) => (
+            "Dictation failed".to_string(),
+            "Transcription failed and no text was inserted. Please try again.".to_string(),
+        ),
+    }
+}
+
 #[cfg(not(test))]
-pub fn show_post_processing_fallback_notification(payload: &Value) -> Result<Value, String> {
-    let event_id = fallback_notification_event_id(payload)?;
-    let primary_model = fallback_notification_model(payload, "primaryModel")?;
-    let fallback_model = fallback_notification_model(payload, "fallbackModel")?;
-    let app = overlay_app_handle()?;
-    let (title, body) = fallback_notification_copy(
-        &primary_model,
-        &fallback_model,
-        crate::ui_locale_for_app(&app),
-    );
+fn show_windows_desktop_notification(
+    app: &tauri::AppHandle,
+    event_id: String,
+    title: String,
+    body: String,
+) -> Result<Value, String> {
     #[cfg(windows)]
     {
         // When the main window is foreground, the app-global Radix toast is the visible owner.
         // Background dictation uses a native Windows toast so the notice remains visible over the
         // target application without forcing Scriber to the foreground.
-        if main_window_can_show_in_app_toast(&app) {
+        if main_window_can_show_in_app_toast(app) {
             return Ok(json!({
                 "accepted": false,
                 "delivery": "inApp",
@@ -362,7 +456,7 @@ pub fn show_post_processing_fallback_notification(payload: &Value) -> Result<Val
         let worker_event_id = event_id.clone();
         let (result_tx, result_rx) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
-            .name("scriber-fallback-notification".to_string())
+            .name("scriber-desktop-notification".to_string())
             .spawn(move || {
                 let _reservation = FallbackNotificationWorkerReservation;
                 let result = submit_windows_fallback_notification(&app_id, &title, &body);
@@ -399,11 +493,41 @@ pub fn show_post_processing_fallback_notification(payload: &Value) -> Result<Val
     }
 }
 
+#[cfg(not(test))]
+pub fn show_post_processing_fallback_notification(payload: &Value) -> Result<Value, String> {
+    let event_id = fallback_notification_event_id(payload)?;
+    let primary_model = fallback_notification_model(payload, "primaryModel")?;
+    let fallback_model = fallback_notification_model(payload, "fallbackModel")?;
+    let app = overlay_app_handle()?;
+    let (title, body) = fallback_notification_copy(
+        &primary_model,
+        &fallback_model,
+        crate::ui_locale_for_app(&app),
+    );
+    show_windows_desktop_notification(&app, event_id, title, body)
+}
+
 #[cfg(test)]
 pub fn show_post_processing_fallback_notification(payload: &Value) -> Result<Value, String> {
     fallback_notification_event_id(payload)?;
     fallback_notification_model(payload, "primaryModel")?;
     fallback_notification_model(payload, "fallbackModel")?;
+    Err("desktop notification runtime is unavailable in tests".to_string())
+}
+
+#[cfg(not(test))]
+pub fn show_live_mic_error_notification(payload: &Value) -> Result<Value, String> {
+    let event_id = fallback_notification_event_id(payload)?;
+    let category = live_mic_error_category(payload)?;
+    let app = overlay_app_handle()?;
+    let (title, body) = live_mic_error_notification_copy(&category, crate::ui_locale_for_app(&app));
+    show_windows_desktop_notification(&app, event_id, title, body)
+}
+
+#[cfg(test)]
+pub fn show_live_mic_error_notification(payload: &Value) -> Result<Value, String> {
+    fallback_notification_event_id(payload)?;
+    live_mic_error_category(payload)?;
     Err("desktop notification runtime is unavailable in tests".to_string())
 }
 
@@ -494,15 +618,24 @@ fn show_overlay(payload: &Value) -> Result<Value, String> {
     if preview_id.is_some() && owner_id.is_some() {
         return Err("overlay cannot have both preview and backend owners".to_string());
     }
+    let error_category = if mode == "error" {
+        payload
+            .get("errorCategory")
+            .and_then(Value::as_str)
+            .and_then(normalize_error_category)
+    } else {
+        None
+    };
     let preview = preview_id.is_some();
     // Tray state is asynchronous. A hotkey worker must not replace a backend-owned
     // recording/transcribing window merely because its tray snapshot was stale.
-    if preview && update_state(|state| state.visible) {
+    // A transient error pill is terminal and may be replaced immediately by a new hotkey.
+    if preview && update_state(|state| state.visible && state.mode != "error") {
         let mut snapshot = status_payload();
         snapshot["previewApplied"] = json!(false);
         return Ok(snapshot);
     }
-    let mut snapshot = show_overlay_mode(mode, preview_id, owner_id)?;
+    let mut snapshot = show_overlay_mode(mode, preview_id, owner_id, error_category)?;
     if preview {
         snapshot["previewApplied"] = json!(true);
     }
@@ -570,6 +703,7 @@ fn show_overlay_mode(
     mode: String,
     preview_id: Option<String>,
     owner_id: Option<String>,
+    error_category: Option<String>,
 ) -> Result<Value, String> {
     let app = overlay_app_handle()?;
     let window = ensure_overlay_window(&app, &mode)?;
@@ -580,6 +714,7 @@ fn show_overlay_mode(
         state.transition(&mode, true);
         state.preview_id = preview_id;
         state.owner_id = owner_id;
+        state.error_category = error_category;
         if state.mode == "recording" {
             state.last_rms = 0.0;
         }
@@ -588,6 +723,7 @@ fn show_overlay_mode(
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            error_category: state.error_category.clone(),
             visible: state.visible,
             rms: None,
         }
@@ -640,11 +776,13 @@ fn show_overlay_mode(
     mode: String,
     preview_id: Option<String>,
     owner_id: Option<String>,
+    error_category: Option<String>,
 ) -> Result<Value, String> {
     update_state(|state| {
         state.transition(&mode, true);
         state.preview_id = preview_id;
         state.owner_id = owner_id;
+        state.error_category = error_category;
     });
     Ok(status_payload())
 }
@@ -667,6 +805,7 @@ fn hide_overlay() -> Result<Value, String> {
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            error_category: None,
             visible: state.visible,
             rms: None,
         }
@@ -698,6 +837,7 @@ fn record_audio_level(payload: &Value) -> Result<Value, String> {
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            error_category: state.error_category.clone(),
             visible: state.visible,
             rms: Some(rms),
         }
@@ -923,8 +1063,19 @@ fn overlay_position_for_work_area(
 
 fn normalize_overlay_mode(raw: &str) -> Result<String, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "initializing" | "recording" | "transcribing" => Ok(raw.trim().to_ascii_lowercase()),
+        "initializing" | "recording" | "transcribing" | "error" => {
+            Ok(raw.trim().to_ascii_lowercase())
+        }
         other => Err(format!("unsupported overlay mode: {other}")),
+    }
+}
+
+fn normalize_error_category(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "transient_network" | "transient_provider" | "auth_invalid" | "auth_expired"
+        | "device_unavailable" | "device_permission" | "config_invalid" | "audio_invalid"
+        | "provider_limit" | "internal_bug" => Some(raw.trim().to_ascii_lowercase()),
+        _ => None,
     }
 }
 
@@ -951,6 +1102,7 @@ fn status_payload() -> Value {
         "ownerId": state.owner_id,
         "available": overlay_runtime_available(),
         "mode": state.mode,
+        "errorCategory": state.error_category,
         "requestedVisible": state.visible,
         "visible": state.visible,
         "nativeVisible": native_overlay_visibility(),
@@ -1210,5 +1362,57 @@ mod tests {
             .recv_timeout(Duration::from_millis(250))
             .expect("second overlay mutation should proceed after the owner lane is released");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn error_overlay_retains_category_and_yields_to_a_new_hotkey_preview() {
+        let _lane = overlay_mutation_lock();
+        hide_overlay().unwrap();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let shown = show_overlay(&json!({
+            "mode": "error",
+            "ownerId": owner,
+            "errorCategory": "transient_network",
+        }))
+        .unwrap();
+        assert_eq!(shown["mode"], "error");
+        assert_eq!(shown["visible"], true);
+        assert_eq!(shown["errorCategory"], "transient_network");
+
+        // A new hotkey preview must replace a terminal error pill immediately.
+        let preview_id = uuid::Uuid::new_v4().to_string();
+        let preview = show_overlay(&json!({
+            "mode": "initializing",
+            "previewId": preview_id,
+        }))
+        .unwrap();
+        assert_eq!(preview["previewApplied"], true);
+        assert_eq!(preview["mode"], "initializing");
+        assert!(preview["errorCategory"].is_null());
+
+        // The previous error's delayed auto-hide must not hide the new preview.
+        let retained = hide_overlay_if_current(&json!({"expectedOwnerId": owner})).unwrap();
+        assert_eq!(retained["visible"], true);
+        assert_eq!(retained["mode"], "initializing");
+        hide_overlay().unwrap();
+    }
+
+    #[test]
+    fn live_mic_error_notification_validates_payload_and_localizes_copy() {
+        assert!(show_live_mic_error_notification(&json!({
+            "eventId": "live-mic-error:session-1",
+            "category": "not_a_real_category",
+        }))
+        .is_err());
+
+        let (de_title, de_body) =
+            live_mic_error_notification_copy("transient_network", crate::UiLocale::De);
+        assert_eq!(de_title, "Diktat fehlgeschlagen");
+        assert!(de_body.contains("Internetverbindung"));
+
+        let (en_title, en_body) =
+            live_mic_error_notification_copy("transient_network", crate::UiLocale::En);
+        assert_eq!(en_title, "Dictation failed");
+        assert!(en_body.contains("internet connection"));
     }
 }

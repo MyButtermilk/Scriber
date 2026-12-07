@@ -7,8 +7,8 @@ import re
 import threading
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -26,6 +26,7 @@ _MAX_LIMIT = 2_000
 _DEFAULT_LIMIT = 500
 _LEVEL_RE = re.compile(r"\b(CRITICAL|FATAL|ERROR|ERR|WARNING|WARN|SUCCESS|INFO|DEBUG|TRACE)\b", re.IGNORECASE)
 _PRETTY_LOG_RE = re.compile(r"^\.\.\.\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3})\s+(?P<level>[A-Z]+)\s+(?P<message>.*)$")
+_TIME_ONLY_RE = re.compile(r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2})(?:\.(?P<fraction>\d+))?)?")
 _SHELL_LOG_RE = re.compile(r"^(?P<timestamp_ms>\d{12,})\s+(?P<message>.*)$")
 _PUBLIC_META_KEYS = {
     "active",
@@ -191,10 +192,13 @@ def _read_entries(path: Path, *, stat: Any, start_offset: int, limit: int) -> tu
     lines = text.splitlines()
     truncated = truncated or len(lines) > limit
     start_line = max(1, len(lines) - limit + 1)
-    entries = tuple(
-        entry
-        for offset, line in enumerate(lines[-limit:])
-        if (entry := _parse_log_line(line, source=path.name, line_number=start_line + offset)) is not None
+    entries = _resolve_time_only_timestamps(
+        tuple(
+            entry
+            for offset, line in enumerate(lines[-limit:])
+            if (entry := _parse_log_line(line, source=path.name, line_number=start_line + offset)) is not None
+        ),
+        fallback_timestamp_ms=stat.st_mtime * 1000.0,
     )
     # If a writer changed the file while it was read, return this bounded view
     # but do not label it a reusable snapshot of either generation.
@@ -533,6 +537,73 @@ def _safe_int(value: Any) -> int | None:
         return None
 
 
+def _resolve_time_only_timestamps(
+    entries: tuple[DebugLogEntry, ...],
+    *,
+    fallback_timestamp_ms: float,
+) -> tuple[DebugLogEntry, ...]:
+    """Resolve HH:MM:SS.mmm log timestamps backwards across midnight rollovers.
+
+    Pretty text logs (`latest.log`, `tauri-backend.log`) rotate by size and can
+    span multiple days while omitting the calendar date. Naively applying the
+    file's mtime date puts yesterday's afternoon lines in the future relative
+    to this morning's entries, evicting recent events from the bounded window.
+    """
+    if not entries:
+        return entries
+    try:
+        anchor = datetime.fromtimestamp(fallback_timestamp_ms / 1000.0)
+    except ValueError, OSError, OverflowError:
+        return entries
+
+    resolved = list(entries)
+    slack = timedelta(seconds=60)
+    for index in range(len(resolved) - 1, -1, -1):
+        entry = resolved[index]
+        if entry.timestamp_ms is not None:
+            try:
+                entry_dt = datetime.fromtimestamp(entry.timestamp_ms / 1000.0)
+                if entry_dt < anchor:
+                    anchor = entry_dt
+            except ValueError, OSError, OverflowError:
+                pass
+            continue
+
+        timestamp = str(entry.timestamp or "").strip()
+        if not timestamp:
+            continue
+
+        normalized = timestamp.replace("Z", "+00:00")
+        try:
+            iso_dt = datetime.fromisoformat(normalized)
+            entry_dt = datetime.fromtimestamp(iso_dt.timestamp())
+            if entry_dt < anchor:
+                anchor = entry_dt
+            continue
+        except ValueError, OSError, OverflowError:
+            pass
+
+        time_match = _TIME_ONLY_RE.match(timestamp)
+        if not time_match:
+            continue
+        fraction = (time_match.group("fraction") or "")[:6].ljust(6, "0")
+        try:
+            candidate = anchor.replace(
+                hour=int(time_match.group("hour")),
+                minute=int(time_match.group("minute")),
+                second=int(time_match.group("second") or 0),
+                microsecond=int(fraction or 0),
+            )
+            if candidate > anchor + slack:
+                candidate -= timedelta(days=1)
+            anchor = candidate
+            resolved[index] = replace(entry, timestamp_ms=round(candidate.timestamp() * 1000.0))
+        except ValueError, OSError, OverflowError:
+            continue
+
+    return tuple(resolved)
+
+
 def _entry_sort_value(entry: DebugLogEntry, fallback_timestamp_ms: float) -> float:
     """Return a comparable timestamp without trusting source filename order."""
     if entry.timestamp_ms is not None:
@@ -546,10 +617,7 @@ def _entry_sort_value(entry: DebugLogEntry, fallback_timestamp_ms: float) -> flo
         except ValueError:
             pass
 
-        time_match = re.match(
-            r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2})(?:\.(?P<fraction>\d+))?)?",
-            timestamp,
-        )
+        time_match = _TIME_ONLY_RE.match(timestamp)
         if time_match:
             fallback = datetime.fromtimestamp(fallback_timestamp_ms / 1000.0)
             fraction = (time_match.group("fraction") or "")[:6].ljust(6, "0")
@@ -560,6 +628,8 @@ def _entry_sort_value(entry: DebugLogEntry, fallback_timestamp_ms: float) -> flo
                     second=int(time_match.group("second") or 0),
                     microsecond=int(fraction or 0),
                 )
+                if parsed > fallback + timedelta(seconds=60):
+                    parsed -= timedelta(days=1)
                 return parsed.timestamp() * 1000.0
             except ValueError, OSError, OverflowError:
                 pass

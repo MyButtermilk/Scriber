@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Square } from "lucide-react";
+import { AlertCircle, Square } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { isTauriRuntime, loadBackendBaseUrlFromTauri, setTrayRecordingState, wsUrl } from "@/lib/backend";
 import { requestLiveMicStop } from "@/lib/live-mic-control";
@@ -23,13 +23,14 @@ import { useI18n } from "@/i18n";
 import { TranscriptionShimmerText } from "@/components/ui/transcription-shimmer-text";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 
-type OverlayMode = "hidden" | "initializing" | "recording" | "transcribing";
+type OverlayMode = "hidden" | "initializing" | "recording" | "transcribing" | "error";
 
 type OverlayEventPayload = {
   revision?: number;
   apiVersion?: string;
   renderer?: string;
   mode?: string;
+  errorCategory?: string | null;
   visible?: boolean;
   rms?: number;
   lastRms?: number;
@@ -61,14 +62,43 @@ const BAR_COLOR_STEPS = 128;
 const BAR_IDLE_LEVEL = 0.06;
 const NATIVE_RMS_FALLBACK_AFTER_MS = 250;
 
+const ERROR_PILL_BACKGROUND = "linear-gradient(90deg, #2a0a0e 0%, #3b0d14 50%, #26080c 100%)";
+const ERROR_INSET_SHADOW = "inset 0 0 0 1px rgba(248, 113, 113, 0.35)";
+
 function normalizeMode(value: unknown): OverlayMode {
   const mode = String(value || "")
     .trim()
     .toLowerCase();
-  if (mode === "initializing" || mode === "recording" || mode === "transcribing") {
+  if (mode === "initializing" || mode === "recording" || mode === "transcribing" || mode === "error") {
     return mode;
   }
   return "hidden";
+}
+
+function overlayErrorLabel(category: string | null | undefined, t: ReturnType<typeof useI18n>["t"]): string {
+  switch (
+    String(category || "")
+      .trim()
+      .toLowerCase()
+  ) {
+    case "transient_network":
+      return t("No connection");
+    case "transient_provider":
+      return t("Service unavailable");
+    case "auth_invalid":
+      return t("Invalid API key");
+    case "auth_expired":
+      return t("Check plan");
+    case "provider_limit":
+      return t("Limit reached");
+    case "device_unavailable":
+    case "device_permission":
+      return t("Mic error");
+    case "config_invalid":
+      return t("Check settings");
+    default:
+      return t("Dictation failed");
+  }
 }
 
 function modeFromNativeOverlayState(payload: OverlayEventPayload | null | undefined): OverlayMode {
@@ -298,6 +328,7 @@ export default function NativeRecordingOverlay() {
   const { t } = useI18n();
   const [backendReady, setBackendReady] = useState(!isTauriRuntime());
   const [mode, setMode] = useState<OverlayMode>(() => devOverlayModeFromLocation());
+  const [errorCategory, setErrorCategory] = useState<string | null>(null);
   const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
   const [overlayVisualizerStyle, setOverlayVisualizerStyle] = useState<OverlayVisualizerStyle>(() =>
     devOverlayStyleFromLocation(),
@@ -418,6 +449,7 @@ export default function NativeRecordingOverlay() {
       }
       const nextMode = modeFromNativeOverlayState(event.payload);
       setMode((currentMode) => (currentMode === nextMode ? currentMode : nextMode));
+      setErrorCategory(nextMode === "error" ? (event.payload.errorCategory ?? null) : null);
     })
       .then(async (cleanup) => {
         if (disposed) {
@@ -436,7 +468,9 @@ export default function NativeRecordingOverlay() {
           if (Number.isFinite(snapshot.lastRms)) {
             rmsRef.current = Math.min(1, Math.max(0, Number(snapshot.lastRms)));
           }
-          setMode(modeFromNativeOverlayState(snapshot));
+          const nextSnapshotMode = modeFromNativeOverlayState(snapshot);
+          setMode(nextSnapshotMode);
+          setErrorCategory(nextSnapshotMode === "error" ? (snapshot.errorCategory ?? null) : null);
         } catch (error) {
           console.debug("Native overlay renderer handshake failed.", error);
         }
@@ -451,7 +485,7 @@ export default function NativeRecordingOverlay() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const active = mode === "initializing" || mode === "recording";
-    const trayMode = visible ? mode : "idle";
+    const trayMode = visible && mode !== "error" ? mode : "idle";
     void setTrayRecordingState(active, trayMode).catch((error) => {
       console.debug("Native overlay tray state sync failed.", error);
     });
@@ -531,14 +565,17 @@ export default function NativeRecordingOverlay() {
               borderRadius: PILL_RADIUS,
               padding: PILL_PADDING,
               overflow: "hidden",
-              boxShadow: OVERLAY_INSET_SHADOW,
+              boxShadow: mode === "error" ? ERROR_INSET_SHADOW : OVERLAY_INSET_SHADOW,
               width: PILL_WIDTH,
               height: PILL_HEIGHT,
-              background: energyWaveSelected
-                ? ENERGY_PILL_BACKGROUND
-                : overlayVisualizerStyle === "blue_flame"
-                  ? BLUE_FLAME_PILL_BACKGROUND
-                  : "#000",
+              background:
+                mode === "error"
+                  ? ERROR_PILL_BACKGROUND
+                  : energyWaveSelected
+                    ? ENERGY_PILL_BACKGROUND
+                    : overlayVisualizerStyle === "blue_flame"
+                      ? BLUE_FLAME_PILL_BACKGROUND
+                      : "#000",
             }}
           >
             {energyWaveActive && (
@@ -601,6 +638,17 @@ export default function NativeRecordingOverlay() {
               </div>
               <div className={overlayLayerClass(mode === "transcribing")} aria-hidden={mode !== "transcribing"}>
                 <StatusContent mode="transcribing" visualizerStyle={overlayVisualizerStyle} />
+              </div>
+              <div
+                data-testid="native-recording-error"
+                role={mode === "error" ? "status" : undefined}
+                className={`${overlayLayerClass(mode === "error")} justify-center gap-1.5 px-2.5 text-red-100`}
+                aria-hidden={mode !== "error"}
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-400" aria-hidden="true" />
+                <span className="truncate text-[12px] font-medium leading-none">
+                  {overlayErrorLabel(errorCategory, t)}
+                </span>
               </div>
             </div>
           </div>

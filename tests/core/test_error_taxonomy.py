@@ -13,6 +13,13 @@ def test_classify_network_timeout():
     assert classify_error_message("websocket timeout while connecting") is ErrorCategory.TRANSIENT_NETWORK
 
 
+def test_classify_pipeline_stop_timeout_as_retryable_network_failure():
+    category = classify_error_message("Transcription did not finish within 12 seconds.")
+
+    assert category is ErrorCategory.TRANSIENT_NETWORK
+    assert is_retryable(category) is True
+
+
 def test_classify_aiohttp_cannot_connect_as_retryable_network_failure():
     category = classify_error_message("Cannot connect to host modulate-developer-apis.com:443 ssl:default")
 

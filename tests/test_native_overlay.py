@@ -328,3 +328,31 @@ def test_overlay_ipc_deadlines_cover_bounded_ui_dispatch(monkeypatch):
     assert deadlines["overlayHide"] == deadlines["overlayPrepare"]
     assert deadlines["overlayStatus"] < deadlines["overlayPrepare"]
     assert deadlines["overlayAudioLevel"] < deadlines["overlayStatus"]
+
+
+def test_show_error_overlay_passes_owner_and_category(monkeypatch):
+    calls = []
+
+    def fake_call(command, payload=None, **_kwargs):
+        calls.append((command, payload))
+        return _response(success=True, mode="error", visible=True)
+
+    monkeypatch.setattr(native_overlay, "_tauri_overlay_enabled", lambda: True)
+    monkeypatch.setattr(native_overlay, "_call_overlay_response", fake_call)
+
+    response = native_overlay.RecordingOverlay().show_error(
+        owner_id="2b0a50af-e600-4eb9-bff0-b62e3794b721",
+        error_category="transient_network",
+    )
+
+    assert response["success"] is True
+    assert calls == [
+        (
+            "overlayShow",
+            {
+                "mode": "error",
+                "ownerId": "2b0a50af-e600-4eb9-bff0-b62e3794b721",
+                "errorCategory": "transient_network",
+            },
+        )
+    ]

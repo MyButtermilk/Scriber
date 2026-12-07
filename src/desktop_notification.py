@@ -92,3 +92,72 @@ async def request_post_processing_fallback_notification(
             type(exc).__name__,
         )
         return False
+
+
+def show_live_mic_error_notification(
+    event_id: str,
+    category: str,
+    *,
+    deadline_monotonic: float | None = None,
+) -> bool:
+    """Ask Windows to show a background live-mic error toast without transcript text."""
+
+    normalized_event_id = str(event_id or "").strip()
+    normalized_category = str(category or "").strip().lower()
+    if not normalized_event_id or not normalized_category or not shell_ipc_available():
+        return False
+    request_payload = {
+        "eventId": normalized_event_id,
+        "category": normalized_category,
+    }
+    deadline = (
+        float(deadline_monotonic)
+        if deadline_monotonic is not None
+        else time.monotonic() + _FALLBACK_NOTIFICATION_TIMEOUT_SECONDS
+    )
+    remaining = deadline - time.monotonic()
+    if remaining < 0.05:
+        return False
+    try:
+        response = call_shell_ipc(
+            "liveMicErrorNotify",
+            request_payload,
+            timeout_seconds=min(_FALLBACK_NOTIFICATION_SHELL_TIMEOUT_SECONDS, remaining),
+        )
+    except Exception as exc:
+        logger.debug(
+            "Desktop live-mic error notification request failed: error_type={}",
+            type(exc).__name__,
+        )
+        return False
+    payload = response.get("payload") if isinstance(response, dict) else None
+    return bool(
+        isinstance(response, dict)
+        and response.get("success") is True
+        and isinstance(payload, dict)
+        and payload.get("accepted") is True
+    )
+
+
+async def request_live_mic_error_notification(
+    event_id: str,
+    category: str,
+) -> bool:
+    """Run the bounded native live-mic error notification off the event loop."""
+
+    deadline = time.monotonic() + _FALLBACK_NOTIFICATION_TIMEOUT_SECONDS
+    loop = asyncio.get_running_loop()
+    call = functools.partial(
+        show_live_mic_error_notification,
+        event_id,
+        category,
+        deadline_monotonic=deadline,
+    )
+    try:
+        return bool(await loop.run_in_executor(_FALLBACK_NOTIFICATION_EXECUTOR, call))
+    except Exception as exc:
+        logger.debug(
+            "Desktop live-mic error notification executor failed: error_type={}",
+            type(exc).__name__,
+        )
+        return False

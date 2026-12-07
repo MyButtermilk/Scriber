@@ -95,14 +95,23 @@ def _overlay_state_matches(
     return native_visible is False
 
 
-def _show_overlay_mode(mode: str, *, owner_id: str | None = None) -> dict[str, Any]:
+def _show_overlay_mode(
+    mode: str,
+    *,
+    owner_id: str | None = None,
+    error_category: str | None = None,
+) -> dict[str, Any]:
     """Make a show transition durable across a transient pipe response loss.
 
     Windows error 233 can occur after Rust has already applied the command but
     before Python receives its response. Reconcile the authoritative native
     state first, then retry only when the transition did not take effect.
     """
-    payload = {"mode": mode, **({"ownerId": owner_id} if owner_id is not None else {})}
+    payload: dict[str, Any] = {"mode": mode}
+    if owner_id is not None:
+        payload["ownerId"] = owner_id
+    if error_category:
+        payload["errorCategory"] = error_category
     response = _call_overlay_response("overlayShow", payload)
     if response.get("success") is True:
         return response
@@ -217,6 +226,16 @@ class RecordingOverlay:
             return _show_overlay_mode("transcribing", owner_id=owner_id)
         return None
 
+    def show_error(
+        self,
+        *,
+        owner_id: str | None = None,
+        error_category: str | None = None,
+    ) -> dict[str, Any] | None:
+        if _tauri_overlay_enabled():
+            return _show_overlay_mode("error", owner_id=owner_id, error_category=error_category)
+        return None
+
     def hide(self, *, expected_owner_id: str | None = None) -> dict[str, Any] | None:
         if _tauri_overlay_enabled():
             return _hide_overlay(expected_owner_id=expected_owner_id)
@@ -255,6 +274,14 @@ def show_transcribing_overlay(*, owner_id: str | None = None) -> dict[str, Any] 
     if _overlay:
         return _overlay.show_transcribing(owner_id=owner_id)
     return None
+
+
+def show_error_overlay(
+    *,
+    owner_id: str | None = None,
+    error_category: str | None = None,
+) -> dict[str, Any] | None:
+    return get_overlay().show_error(owner_id=owner_id, error_category=error_category)
 
 
 def hide_recording_overlay(*, expected_owner_id: str | None = None) -> dict[str, Any] | None:
