@@ -132,7 +132,7 @@ fn blocking_backend_and_hotkey_commands_never_run_on_the_main_ui_thread() {
     // thread. These commands probe health, stop/wait for processes, drain
     // audio sidecars, call backend HTTP, or re-register shortcuts.
     // Normalize a CRLF Windows checkout before matching declarations.
-    let source = include_str!("lib.rs").replace("\r\n", "\n");
+    let source = include_str!("../lib.rs").replace("\r\n", "\n");
     for name in [
         "ensure_backend_running",
         "backend_status",
@@ -2272,7 +2272,7 @@ fn tray_icon_uses_a_native_raster_for_common_windows_scale_factors() {
 #[cfg(windows)]
 #[test]
 fn bundled_ico_builds_process_lifetime_big_and_small_win32_icons() {
-    let ico = include_bytes!("../icons/icon.ico");
+    let ico = include_bytes!("../../icons/icon.ico");
     let big_bits =
         ico_resource_bits_for_size(ico, WINDOWS_TASKBAR_ICON_SIZE).expect("256px frame");
     let small_bits =
