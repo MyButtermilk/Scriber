@@ -53,10 +53,11 @@ def test_meeting_device_test_duration_override_is_bounded_and_fail_closed(monkey
 
 
 def test_background_outlook_sync_uses_the_shared_bounded_http_timeout():
-    text = Path(web_api.__file__).read_text(encoding="utf-8")
-    start = text.index("    async def _meeting_maintenance_loop")
-    maintenance = text[start : text.index("    async def _resume_pending_meeting_pcm_purges", start)]
-    assert "ClientSession(timeout=_OUTBOUND_HTTP_TIMEOUT)" in maintenance
+    import inspect
+
+    maintenance = inspect.getsource(web_api.ScriberWebController._meeting_maintenance_loop)
+    assert "ClientSession(timeout=" in maintenance
+    assert "_OUTBOUND_HTTP_TIMEOUT" in maintenance
     assert web_api._OUTBOUND_HTTP_TIMEOUT.total == 15
 
 

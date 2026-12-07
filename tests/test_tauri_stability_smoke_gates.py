@@ -1772,7 +1772,10 @@ def test_installed_smoke_can_gate_exact_one_minute_wasapi_meeting_soak() -> None
     desktop = read_script("scripts/smoke_tauri_desktop.ps1")
     installer = read_script("scripts/smoke_windows_installer.ps1")
     build = read_script("scripts/build_windows.ps1")
-    backend = (REPO_ROOT / "src" / "web_api.py").read_text(encoding="utf-8")
+    backend = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in [REPO_ROOT / "src" / "web_api.py", *sorted((REPO_ROOT / "src").glob("web_api_*.py"))]
+    )
 
     assert "[int]$MeetingAudioSoakDurationSec = 0" in desktop
     assert "function Test-MeetingAudioSoak" in desktop
