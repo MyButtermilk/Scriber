@@ -19,12 +19,18 @@ PROVIDER_WRAPPER_MODULES = (
 
 
 def test_pipeline_workers_disable_unused_rtvi_turn_tracking_and_idle_cancellation() -> None:
-    source = (REPO_ROOT / "src" / "pipeline.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    pipeline_files = [REPO_ROOT / "src" / "pipeline.py", *sorted((REPO_ROOT / "src").glob("pipeline_*.py"))]
+    sources = [path.read_text(encoding="utf-8") for path in pipeline_files]
+    source = "\n".join(sources)
     calls = [
         node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "PipelineWorker"
+        for path, text in zip(pipeline_files, sources, strict=True)
+        for node in ast.walk(ast.parse(text, filename=str(path)))
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "PipelineWorker")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "PipelineWorker")
+        )
     ]
 
     assert len(calls) == 2

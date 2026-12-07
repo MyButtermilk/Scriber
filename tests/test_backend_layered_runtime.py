@@ -236,13 +236,19 @@ def test_pipeline_provider_wrappers_are_static_lazy_imports_for_packaging() -> N
         "src.modulate_stt",
         "src.smallest_stt",
     }
-    source = REPO_ROOT / "src" / "pipeline.py"
-    tree = ast.parse(source.read_text(encoding="utf-8-sig"), filename=str(source))
+    pipeline_files = [REPO_ROOT / "src" / "pipeline.py", *sorted((REPO_ROOT / "src").glob("pipeline_*.py"))]
+    trees = [ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path)) for path in pipeline_files]
     static_imports = {
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+        node.module
+        for tree in trees
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
     }
     module_level_imports = {
-        node.module for node in tree.body if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+        node.module
+        for tree in trees
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
     }
 
     assert expected_modules <= static_imports
