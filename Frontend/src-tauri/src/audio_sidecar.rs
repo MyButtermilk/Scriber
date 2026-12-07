@@ -61,8 +61,8 @@ use windows::{
             eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
             IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
-            WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+            WAVE_FORMAT_PCM,
         },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -422,7 +422,8 @@ impl AudioSidecarState {
                         for mut old in replaced {
                             let _ = old.stop("replacedByDemotedCapture");
                         }
-                        self.prewarm_sessions.insert(new_prewarm_id, prewarm_session);
+                        self.prewarm_sessions
+                            .insert(new_prewarm_id, prewarm_session);
                         demote_payload
                     }
                     Err(mut fallback_session) => fallback_session.stop("captureStop"),
@@ -4889,10 +4890,8 @@ fn run_wasapi_prewarm_worker_inner(
                 )
             };
             if res.is_ok() {
-                if unsafe {
-                    client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.raw()))
-                }
-                .is_ok()
+                if unsafe { client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.raw())) }
+                    .is_ok()
                 {
                     (Ok(()), true)
                 } else {
@@ -5522,10 +5521,8 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                                     DisconnectNamedPipe(state.pipe.raw());
                                 }
                             }
-                            let mut capture_stats = stats
-                                .promoted_capture
-                                .take()
-                                .unwrap_or_default();
+                            let mut capture_stats =
+                                stats.promoted_capture.take().unwrap_or_default();
                             let capture_succeeded =
                                 capture_stats.error.is_none() && capture_stats.eos_written;
                             capture_stats.finish_audio_preparation(capture_succeeded);
