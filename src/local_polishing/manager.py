@@ -255,6 +255,20 @@ class LocalPolishing:
         }
         self._inference_count = 0
         self._closed = False
+        self._verified_policy_cache: dict[Path, tuple[int, int, str]] = {}
+
+    async def _verify_policy_cached(self, policy_path: Path, artifact: ArtifactSpec) -> None:
+        try:
+            st = policy_path.stat()
+        except OSError:
+            self._verified_policy_cache.pop(policy_path, None)
+            await asyncio.to_thread(_verify_file, policy_path, artifact)
+            return
+        stamp = (int(st.st_mtime_ns), int(st.st_size), artifact.sha256)
+        if self._verified_policy_cache.get(policy_path) == stamp:
+            return
+        await asyncio.to_thread(_verify_file, policy_path, artifact)
+        self._verified_policy_cache[policy_path] = stamp
 
     def _require_variant(self, variant: str) -> CatalogVariant:
         if variant not in self._variants:
@@ -683,15 +697,16 @@ class LocalPolishing:
             assert descriptor.protection_policy_relative_path is not None
             policy_artifact = descriptor.artifact(descriptor.protection_policy_relative_path)
             policy_path = _safe_artifact_path(installation, descriptor.protection_policy_relative_path)
-            await asyncio.to_thread(_verify_file, policy_path, policy_artifact)
-            markers = await asyncio.to_thread(load_policy_markers, policy_path)
+            await self._verify_policy_cached(policy_path, policy_artifact)
             # The production LFM was trained and evaluated on the raw source
             # transcript.  KEEP markers belong only to the retired SST/chat
             # contract; injecting them into plain_completion_v1 would create
             # an untrained prompt distribution and change the exact task input.
-            protected = (
-                protect_transcript(transcript, markers) if descriptor.prompt_contract == "chat_template_v1" else None
-            )
+            if descriptor.prompt_contract == "chat_template_v1":
+                markers = await asyncio.to_thread(load_policy_markers, policy_path)
+                protected = protect_transcript(transcript, markers)
+            else:
+                protected = None
         except SafetyError as error:
             return _fallback(error.code)
         except LocalPolishingError as error:

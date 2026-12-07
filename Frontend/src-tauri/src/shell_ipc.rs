@@ -525,12 +525,13 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
             ),
         },
         "audioCaptureStop" => match parse_audio_capture_stop_payload(payload) {
-            Ok(stream_id) => {
+            Ok((stream_id, demote_to_prewarm)) => {
                 let result = call_audio_sidecar_command(
                     "captureStop",
                     json!({
                         "streamId": stream_id,
                         "artifactHandoff": true,
+                        "demoteToPrewarm": demote_to_prewarm,
                     }),
                 );
                 let payload = audio_capture_stop_shell_payload(result.payload.clone(), &result);
@@ -1574,14 +1575,21 @@ fn parse_audio_capture_start_options(
     })
 }
 
-fn parse_audio_capture_stop_payload(payload: &Value) -> Result<String, ShellCommandError> {
+fn parse_audio_capture_stop_payload(
+    payload: &Value,
+) -> Result<(String, bool), ShellCommandError> {
     let Some(payload) = payload.as_object() else {
         return Err(ShellCommandError::new(
             "invalidPayload",
             "audioCaptureStop payload must be an object",
         ));
     };
-    Ok(bounded_string(payload, "streamId", "", 96))
+    let stream_id = bounded_string(payload, "streamId", "", 96);
+    let demote_to_prewarm = payload
+        .get("demoteToPrewarm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((stream_id, demote_to_prewarm))
 }
 
 fn parse_audio_capture_artifact_release_payload(
@@ -3048,6 +3056,14 @@ fn lifecycle_start_resource(
     };
     match command {
         "audioCaptureStart" => bounded_id("streamId").map(LifecycleStartResource::Capture),
+        "audioCaptureStop"
+            if payload
+                .get("demotedToPrewarm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false) =>
+        {
+            bounded_id("prewarmId").map(LifecycleStartResource::Prewarm)
+        }
         "audioPrewarmStart" => bounded_id("prewarmId").map(LifecycleStartResource::Prewarm),
         "audioMeetingStart" | "audioMeetingResume" => {
             bounded_id("captureId").map(LifecycleStartResource::Meeting)

@@ -162,6 +162,7 @@ class ProviderHttpTransport:
         self._diagnostics_lock = threading.Lock()
         self._borrow_count = 0
         self._close_requested = False
+        self._prewarmed_origins: dict[str, float] = {}
 
     @property
     def is_open(self) -> bool:
@@ -217,7 +218,7 @@ class ProviderHttpTransport:
             family=socket.AF_UNSPEC,
             happy_eyeballs_delay=env_float(
                 "SCRIBER_PROVIDER_HTTP_HAPPY_EYEBALLS_DELAY_SECONDS",
-                0.25,
+                0.05,
                 minimum=0.0,
                 maximum=2.0,
             ),
@@ -270,6 +271,45 @@ class ProviderHttpTransport:
             trace_configs=[self._build_trace_config()],
         )
         return self._session
+
+    async def prewarm_origin(
+        self,
+        url: str,
+        *,
+        provider: str,
+        timeout_seconds: float = 2.0,
+        min_interval_seconds: float = 30.0,
+    ) -> bool:
+        """Open a keep-alive TCP+TLS connection in the pool during recording.
+
+        Sends an unauthenticated zero-body OPTIONS request so no credentials,
+        audio, or billable API work cross the wire before user stop.
+        """
+        if self._close_requested or not url.startswith("https://"):
+            return False
+        now = time.monotonic()
+        last = self._prewarmed_origins.get(url)
+        if last is not None and (now - last) < min_interval_seconds:
+            return False
+        self._prewarmed_origins[url] = now
+        try:
+            async with self.borrow() as borrow:
+                session = await borrow.session()
+                async with session.request(
+                    "OPTIONS",
+                    url,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=max(0.25, float(timeout_seconds))),
+                    trace_request_ctx=self.trace_request_context(provider=f"{provider}_prewarm"),
+                ) as resp:
+                    await resp.read()
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Allow retry on next dictation if prewarm failed transiently.
+            self._prewarmed_origins.pop(url, None)
+            return False
 
     async def session_view(
         self,

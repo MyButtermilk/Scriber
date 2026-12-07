@@ -9173,6 +9173,52 @@ class ScriberWebController:
         await self.broadcast(local_polishing_model_progress_event(model))
         return model
 
+    def _schedule_live_provider_tls_prewarm(self, provider: str | None, *, post_process: bool) -> None:
+        """Warm keep-alive TCP+TLS sockets in the background while the user speaks."""
+        if self._shutting_down or self._loop.is_closed():
+            return
+        transport = getattr(self, "_provider_http_transport", None)
+        prewarm_origin = getattr(transport, "prewarm_origin", None)
+        if not callable(prewarm_origin):
+            return
+        targets: list[tuple[str, str]] = []
+        prov = str(provider or "").strip().lower()
+        if prov == "azure_mai":
+            region = str(getattr(Config, "AZURE_MAI_REGION", "northeurope") or "northeurope").strip().lower()
+            targets.append(
+                (
+                    f"https://{region}.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15",
+                    "azure_mai",
+                )
+            )
+        elif prov == "openrouter_stt":
+            targets.append(("https://openrouter.ai/api/v1/audio/transcriptions", "openrouter_stt"))
+        elif prov == "openai_async":
+            targets.append(("https://api.openai.com/v1/audio/transcriptions", "openai_async"))
+        elif prov == "deepgram_async":
+            targets.append(("https://api.deepgram.com/v1/listen", "deepgram_async"))
+        elif prov == "speechmatics_async":
+            targets.append(("https://asr.api.speechmatics.com/v2/jobs", "speechmatics_async"))
+
+        if post_process and str(Config.POST_PROCESSING_ENGINE or "cloud").strip().lower() == "cloud":
+            pp_model = str(Config.POST_PROCESSING_MODEL or Config.DEFAULT_POST_PROCESSING_MODEL or "").strip().lower()
+            if pp_model.startswith("cerebras/"):
+                targets.append(("https://api.cerebras.ai/v1/chat/completions", "cerebras"))
+            elif "/" in pp_model:
+                targets.append(("https://openrouter.ai/api/v1/chat/completions", "openrouter"))
+            elif pp_model.startswith("gemini"):
+                targets.append(("https://generativelanguage.googleapis.com/", "gemini"))
+
+        seen: set[str] = set()
+        for url, label in targets:
+            if url in seen:
+                continue
+            seen.add(url)
+            self._spawn_detached(
+                prewarm_origin(url, provider=label),
+                name=f"live-tls-prewarm-{label}",
+            )
+
     def _schedule_local_polishing_prewarm(self, variant: str) -> None:
         normalized = str(variant or "").strip().lower()
         if normalized != "qad_q4_0" or self._shutting_down or self._loop.is_closed():
@@ -9902,7 +9948,11 @@ class ScriberWebController:
         if not raw_text:
             return
 
-        await self.broadcast(status_event("Post-processing...", False, session_id=session_id))
+        # Broadcast UI status without blocking the critical-path LLM HTTP request.
+        self._spawn_detached(
+            self.broadcast(status_event("Post-processing...", False, session_id=session_id)),
+            name="live-mic-post-processing-status",
+        )
         selected_engine = str(Config.POST_PROCESSING_ENGINE or "cloud").strip().lower()
         selected_variant = str(Config.LOCAL_POLISHING_VARIANT or Config.DEFAULT_LOCAL_POLISHING_VARIANT).strip().lower()
         selected_model = (
@@ -13285,7 +13335,10 @@ class ScriberWebController:
                         provider_replay_execution.expected_audio_preparation_implementation
                         == "capture_time_ffmpeg_mp3_v1"
                         if provider_replay_execution is not None and provider_replay_execution.provider == "microsoft"
-                        else None
+                        else (
+                            os.getenv("SCRIBER_AZURE_MAI_CAPTURE_TIME_MP3", "1").strip().lower()
+                            not in {"0", "false", "no", "off"}
+                        )
                     ),
                     speechmatics_capture_time_wav_enabled=(speechmatics_capture_time_wav_enabled),
                     on_provider_response_complete=(
@@ -13386,6 +13439,11 @@ class ScriberWebController:
             self._mark_hot_path(session_id, "pipeline_task_scheduled")
             self._pipeline_task = asyncio.create_task(self._pipeline.start(), name="scriber_pipeline")
             self._pipeline_task.add_done_callback(lambda task: self._on_pipeline_done(task, session_id=session_id))
+            if provider_replay_execution is None:
+                self._schedule_live_provider_tls_prewarm(
+                    live_provider,
+                    post_process=bool(post_process and Config.POST_PROCESSING_ENABLED),
+                )
             self._is_listening = True
             self._arm_duplicate_start_toggle_guard()
             self._start_mic_watchdog()
@@ -14454,21 +14512,27 @@ class ScriberWebController:
                 self._overlay_audio_enabled = False
                 self._hide_recording_overlay_async(session_id=session_id)
 
-            if pipeline_task:
+            if pipeline_task and not (post_processing_requested and current and not silent_early_exit):
                 pipeline_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pipeline_task
+                pipeline_task = None
 
             predecessor = self._live_mic_injection_predecessors.get(session_id or "")
             if predecessor is not None:
                 await asyncio.shield(predecessor)
             if post_processing_requested and current and not silent_early_exit:
+                if pipeline_task:
+                    pipeline_task.cancel()
                 await self._post_process_and_inject_live_transcript(
                     current,
                     session_id=session_id,
                     provider=provider_used,
                     provider_replay_execution=provider_replay_execution,
                 )
+                if pipeline_task:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await pipeline_task
                 if self._session_id == session_id:
                     self._overlay_audio_enabled = False
                     self._hide_recording_overlay_async(session_id=session_id)

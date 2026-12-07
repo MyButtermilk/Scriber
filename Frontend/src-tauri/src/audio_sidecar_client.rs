@@ -39,7 +39,7 @@ const AUDIO_SIDECAR_NAME: &str = "scriber-audio-sidecar";
 const SIDECAR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const SIDECAR_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const SIDECAR_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
-const SIDECAR_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SIDECAR_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const SIDECAR_JSON_LINE_MAX_BYTES: usize = 1024 * 1024;
 const CAPTURE_STOP_RESULT_CACHE_TTL: Duration = Duration::from_secs(30);
 const CAPTURE_STOP_RESULT_CACHE_MAX_ENTRIES: usize = 8;
@@ -1006,6 +1006,10 @@ fn stop_audio_sidecar_capture(payload: Value) -> AudioSidecarCallResult {
         .get("artifactHandoff")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let demote_to_prewarm = payload
+        .get("demoteToPrewarm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let stream_id = payload
         .get("streamId")
         .and_then(Value::as_str)
@@ -1065,6 +1069,7 @@ fn stop_audio_sidecar_capture(payload: Value) -> AudioSidecarCallResult {
         "captureStop",
         json!({
             "streamId": stream_id,
+            "demoteToPrewarm": demote_to_prewarm,
         }),
     );
     let path_hash = sidecar.path_hash.clone();
@@ -1096,6 +1101,54 @@ fn stop_audio_sidecar_capture(payload: Value) -> AudioSidecarCallResult {
         Ok(line) => parse_sidecar_response(&line, &request_id, path_hash.clone(), pid),
         Err(result) => with_process_identity(result, path_hash.clone(), pid),
     };
+    let demoted_prewarm_id = if demote_to_prewarm
+        && result.success
+        && result
+            .payload
+            .get("demotedToPrewarm")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        result
+            .payload
+            .get("prewarmId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= 96)
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if let Some(new_prewarm_id) = demoted_prewarm_id {
+        if let Some(object) = result.payload.as_object_mut() {
+            object.insert(
+                "sidecarUptimeMs".to_string(),
+                json!(sidecar
+                    .started_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64),
+            );
+            object.insert("sidecarPid".to_string(), json!(sidecar.pid));
+            object.insert("sidecarPathHash".to_string(), json!(path_hash));
+        }
+        let replaced = {
+            let mut prewarms = lock_active_audio_prewarm_sidecars();
+            let replaced: Vec<(String, ActiveAudioSidecar)> = prewarms.drain().collect();
+            prewarms.insert(new_prewarm_id.clone(), sidecar);
+            replaced
+        };
+        for (old_prewarm_id, mut old_sidecar) in replaced {
+            stop_prewarm_sidecar_process(
+                &old_prewarm_id,
+                &mut old_sidecar,
+                "demotedCaptureReplacedActivePrewarm",
+            );
+        }
+        finalize_capture_artifact_handoff(&mut result, artifact_lease, artifact_handoff_requested);
+        cache_capture_stop_result(&stream_id, &result);
+        return result;
+    }
     let _ = write_sidecar_json_line(&mut sidecar.stdin, &shutdown_request());
     let exit = wait_for_sidecar_exit_or_kill(&mut sidecar.child, SIDECAR_SHUTDOWN_TIMEOUT);
     if let Some(object) = result.payload.as_object_mut() {

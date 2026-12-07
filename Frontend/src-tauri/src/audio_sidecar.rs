@@ -50,6 +50,7 @@ use windows_sys::Win32::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, SetNamedPipeHandleState,
         PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     },
+    System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
 };
 
 #[cfg(windows)]
@@ -59,7 +60,8 @@ use windows::{
         Media::Audio::{
             eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
             IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
             WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
         },
         System::Com::{
@@ -406,8 +408,28 @@ impl AudioSidecarState {
         started: Instant,
     ) -> Value {
         let stream_id = bounded_string(payload, "streamId", "", 96);
+        let demote_to_prewarm = payload
+            .get("demoteToPrewarm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let stop_payload = if let Some(mut session) = self.capture_sessions.remove(&stream_id) {
-            session.stop("captureStop")
+            if demote_to_prewarm {
+                match session.try_demote_to_prewarm("captureStopDemoteToPrewarm") {
+                    Ok((prewarm_session, demote_payload)) => {
+                        let new_prewarm_id = prewarm_session.prewarm_id.clone();
+                        let replaced: Vec<PrewarmSession> =
+                            self.prewarm_sessions.drain().map(|(_, old)| old).collect();
+                        for mut old in replaced {
+                            let _ = old.stop("replacedByDemotedCapture");
+                        }
+                        self.prewarm_sessions.insert(new_prewarm_id, prewarm_session);
+                        demote_payload
+                    }
+                    Err(mut fallback_session) => fallback_session.stop("captureStop"),
+                }
+            } else {
+                session.stop("captureStop")
+            }
         } else {
             json!({
                 "sidecar": SIDECAR_NAME,
@@ -1166,6 +1188,37 @@ impl CaptureSession {
         })
     }
 
+    fn try_demote_to_prewarm(
+        self,
+        reason: &str,
+    ) -> Result<(PrewarmSession, Value), CaptureSession> {
+        let CaptureSession {
+            stream_id,
+            source,
+            worker,
+            started_at,
+        } = self;
+        match worker {
+            CaptureSessionWorker::PromotedPrewarm(mut session) if !session.worker_finished() => {
+                match session.demote_promoted_capture(&stream_id, reason, started_at) {
+                    Ok(payload) => Ok((*session, payload)),
+                    Err(_) => Err(CaptureSession {
+                        stream_id,
+                        source,
+                        worker: CaptureSessionWorker::PromotedPrewarm(session),
+                        started_at,
+                    }),
+                }
+            }
+            other => Err(CaptureSession {
+                stream_id,
+                source,
+                worker: other,
+                started_at,
+            }),
+        }
+    }
+
     fn stop(&mut self, reason: &str) -> Value {
         if let CaptureSessionWorker::PromotedPrewarm(session) = &mut self.worker {
             return session.stop_promoted_capture(&self.stream_id, reason, self.started_at);
@@ -1424,6 +1477,59 @@ struct PrewarmPromotionRequest {
 enum PrewarmWorkerCommand {
     Stop,
     Promote(Box<PrewarmPromotionRequest>),
+    DemoteToPrewarm(Sender<CaptureWriterStats>),
+}
+
+#[derive(Debug)]
+struct Win32WakeEvent {
+    #[cfg(windows)]
+    raw: isize,
+}
+
+impl Win32WakeEvent {
+    fn new() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
+            if handle.is_null() {
+                None
+            } else {
+                Some(Self {
+                    raw: handle as isize,
+                })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn signal(&self) {
+        #[cfg(windows)]
+        if self.raw != 0 {
+            unsafe {
+                SetEvent(self.raw as HANDLE);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn raw(&self) -> HANDLE {
+        self.raw as HANDLE
+    }
+}
+
+impl Drop for Win32WakeEvent {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.raw != 0 {
+            unsafe {
+                CloseHandle(self.raw as HANDLE);
+            }
+            self.raw = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1706,6 +1812,7 @@ struct PrewarmSession {
     source: &'static str,
     request: CaptureRequest,
     control_tx: Sender<PrewarmWorkerCommand>,
+    wake_event: Option<Arc<Win32WakeEvent>>,
     join_handle: Option<JoinHandle<PrewarmStats>>,
     started_at: Instant,
     buffer: Arc<Mutex<PrewarmBuffer>>,
@@ -1750,8 +1857,15 @@ impl PrewarmSession {
         })
     }
 
+    fn signal_worker(&self) {
+        if let Some(wake) = self.wake_event.as_ref() {
+            wake.signal();
+        }
+    }
+
     fn join_worker(&mut self) -> PrewarmStats {
         let _ = self.control_tx.send(PrewarmWorkerCommand::Stop);
+        self.signal_worker();
         self.join_handle
             .take()
             .map(|handle| {
@@ -1765,6 +1879,7 @@ impl PrewarmSession {
 
     fn request_stop(&self) {
         let _ = self.control_tx.send(PrewarmWorkerCommand::Stop);
+        self.signal_worker();
     }
 
     fn join_worker_bounded(&mut self, timeout: Duration) -> BoundedPrewarmJoin {
@@ -1815,6 +1930,55 @@ impl PrewarmSession {
             "prewarmError": stats.error,
             "sidecarUptimeMs": self.started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         })
+    }
+
+    fn demote_promoted_capture(
+        &mut self,
+        stream_id: &str,
+        reason: &str,
+        capture_started_at: Instant,
+    ) -> Result<Value, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.control_tx
+            .send(PrewarmWorkerCommand::DemoteToPrewarm(reply_tx))
+            .map_err(|_| "prewarmDemoteWorkerDisconnected".to_string())?;
+        self.signal_worker();
+        let capture_stats = reply_rx
+            .recv_timeout(PROMOTED_CAPTURE_STOP_JOIN_TIMEOUT)
+            .map_err(|_| "prewarmDemoteTimeout".to_string())?;
+        if self.worker_finished() {
+            return Err("prewarmDemoteWorkerExited".to_string());
+        }
+        let new_prewarm_id = Uuid::new_v4().simple().to_string();
+        self.prewarm_id = new_prewarm_id.clone();
+        let timing_markers = capture_stats.timing_markers_payload();
+        let writer_error = capture_stats.error;
+        Ok(json!({
+            "sidecar": SIDECAR_NAME,
+            "stopped": true,
+            "demotedToPrewarm": true,
+            "prewarmActive": true,
+            "prewarmId": new_prewarm_id,
+            "nativeEndpointIdHash": self.native_endpoint_id_hash.clone(),
+            "endpointSelection": self.endpoint_selection.clone(),
+            "streamId": stream_id,
+            "reason": reason,
+            "source": "wasapi-capture",
+            "connected": capture_stats.connected,
+            "framesWritten": capture_stats.frames_written,
+            "prebufferFramesWritten": capture_stats.prebuffer_frames_written,
+            "liveFramesWritten": capture_stats.live_frames_written,
+            "bytesWritten": capture_stats.bytes_written,
+            "eosWritten": capture_stats.eos_written,
+            "audioPreparation": capture_stats.audio_preparation_result,
+            "timingMarkers": timing_markers,
+            "deferredPrewarmStop": capture_stats.deferred_prewarm_stop,
+            "writerError": writer_error,
+            "workerStopTimedOut": false,
+            "wasapiClientReused": true,
+            "handoffMode": "in-place-iaudio-client-demotion",
+            "sidecarUptimeMs": capture_started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        }))
     }
 
     fn stop_promoted_capture(
@@ -2596,6 +2760,7 @@ fn start_wasapi_promoted_capture(
             prewarm_session,
         ));
     }
+    prewarm_session.signal_worker();
 
     let accepted = match accepted_rx.recv_timeout(PREWARM_PROMOTION_ACCEPT_TIMEOUT) {
         Ok(Ok(accepted)) => accepted,
@@ -3325,6 +3490,7 @@ fn start_synthetic_prewarm_impl(
         source: "synthetic-prewarm",
         request: request.clone(),
         control_tx: stop_tx,
+        wake_event: None,
         join_handle: Some(join_handle),
         started_at: Instant::now(),
         buffer,
@@ -3370,12 +3536,15 @@ fn start_wasapi_prewarm_impl(request: CaptureRequest) -> Result<(PrewarmSession,
     let microphone_channel_selection =
         Arc::new(Mutex::new(MicrophoneChannelSelectionState::default()));
     let worker_channel_selection = Arc::clone(&microphone_channel_selection);
+    let wake_event = Win32WakeEvent::new().map(Arc::new);
+    let worker_wake_event = wake_event.clone();
     let join_handle = thread::Builder::new()
         .name("scriber-audio-wasapi-prewarm".to_string())
         .spawn(move || {
             run_wasapi_prewarm_worker(
                 worker_request,
                 stop_rx,
+                worker_wake_event,
                 ready_tx,
                 worker_buffer,
                 worker_channel_selection,
@@ -3387,11 +3556,17 @@ fn start_wasapi_prewarm_impl(request: CaptureRequest) -> Result<(PrewarmSession,
         Ok(Ok(ready)) => ready,
         Ok(Err(err)) => {
             let _ = stop_tx.send(PrewarmWorkerCommand::Stop);
+            if let Some(wake) = wake_event.as_ref() {
+                wake.signal();
+            }
             let _ = join_handle.join();
             return Err(err);
         }
         Err(err) => {
             let _ = stop_tx.send(PrewarmWorkerCommand::Stop);
+            if let Some(wake) = wake_event.as_ref() {
+                wake.signal();
+            }
             let _ = join_handle.join();
             return Err(format!("WASAPI prewarm did not become ready: {err}"));
         }
@@ -3412,6 +3587,7 @@ fn start_wasapi_prewarm_impl(request: CaptureRequest) -> Result<(PrewarmSession,
         source: "wasapi-prewarm",
         request: request.clone(),
         control_tx: stop_tx,
+        wake_event,
         join_handle: Some(join_handle),
         started_at: Instant::now(),
         buffer,
@@ -3469,6 +3645,13 @@ fn run_synthetic_prewarm_worker(
                     "prewarmPromotionRequiresWasapiWorker",
                     PrewarmPromotionFallback::AdoptWithOverlap,
                 )));
+                continue;
+            }
+            Ok(PrewarmWorkerCommand::DemoteToPrewarm(reply_tx)) => {
+                let _ = reply_tx.send(CaptureWriterStats {
+                    error: Some("prewarmDemoteRequiresWasapiWorker".to_string()),
+                    ..CaptureWriterStats::default()
+                });
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -4348,6 +4531,7 @@ fn run_wasapi_capture_writer(
 fn run_wasapi_prewarm_worker(
     request: CaptureRequest,
     control_rx: mpsc::Receiver<PrewarmWorkerCommand>,
+    wake_event: Option<Arc<Win32WakeEvent>>,
     ready_tx: Sender<Result<WasapiReady, String>>,
     buffer: Arc<Mutex<PrewarmBuffer>>,
     microphone_channel_selection: Arc<Mutex<MicrophoneChannelSelectionState>>,
@@ -4357,6 +4541,7 @@ fn run_wasapi_prewarm_worker(
     let result = run_wasapi_prewarm_worker_inner(
         &request,
         &control_rx,
+        wake_event.as_deref(),
         &ready_tx,
         &mut ready_sent,
         &mut stats,
@@ -4667,6 +4852,7 @@ fn run_wasapi_capture_writer_inner(
 fn run_wasapi_prewarm_worker_inner(
     request: &CaptureRequest,
     control_rx: &mpsc::Receiver<PrewarmWorkerCommand>,
+    wake_event: Option<&Win32WakeEvent>,
     ready_tx: &Sender<Result<WasapiReady, String>>,
     ready_sent: &mut bool,
     stats: &mut PrewarmStats,
@@ -4690,15 +4876,54 @@ fn run_wasapi_prewarm_worker_inner(
             .map_err(|err| format!("GetMixFormat failed: {err}"))?;
         let mix_format = unsafe { wasapi_mix_format_from_ptr(mix_format_ptr) };
         let initialize_args = wasapi_shared_initialize_args("microphone");
-        let init_result = unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                initialize_args.stream_flags,
-                initialize_args.buffer_duration_100ns,
-                initialize_args.periodicity_100ns,
-                mix_format_ptr,
-                None,
-            )
+        let audio_event = Win32WakeEvent::new();
+        let (init_result, event_driven_audio) = if let Some(ref ev) = audio_event {
+            let res = unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    initialize_args.stream_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    initialize_args.buffer_duration_100ns,
+                    initialize_args.periodicity_100ns,
+                    mix_format_ptr,
+                    None,
+                )
+            };
+            if res.is_ok() {
+                if unsafe {
+                    client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.raw()))
+                }
+                .is_ok()
+                {
+                    (Ok(()), true)
+                } else {
+                    (Ok(()), false)
+                }
+            } else {
+                // Fallback for drivers rejecting AUDCLNT_STREAMFLAGS_EVENTCALLBACK.
+                let fallback = unsafe {
+                    client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        initialize_args.stream_flags,
+                        initialize_args.buffer_duration_100ns,
+                        initialize_args.periodicity_100ns,
+                        mix_format_ptr,
+                        None,
+                    )
+                };
+                (fallback, false)
+            }
+        } else {
+            let res = unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    initialize_args.stream_flags,
+                    initialize_args.buffer_duration_100ns,
+                    initialize_args.periodicity_100ns,
+                    mix_format_ptr,
+                    None,
+                )
+            };
+            (res, false)
         };
         unsafe {
             CoTaskMemFree(Some(mix_format_ptr.cast::<c_void>()));
@@ -4727,6 +4952,12 @@ fn run_wasapi_prewarm_worker_inner(
             pump_wasapi_prewarm(WasapiPrewarmPumpContext {
                 request,
                 control_rx,
+                audio_event: if event_driven_audio {
+                    audio_event.as_ref()
+                } else {
+                    None
+                },
+                wake_event,
                 prewarm_endpoint_id_hash: &endpoint_id_hash,
                 audio_client: &client,
                 capture_client: &capture_client,
@@ -5049,6 +5280,8 @@ fn validate_in_place_endpoint_hashes(
 struct WasapiPrewarmPumpContext<'a> {
     request: &'a CaptureRequest,
     control_rx: &'a mpsc::Receiver<PrewarmWorkerCommand>,
+    audio_event: Option<&'a Win32WakeEvent>,
+    wake_event: Option<&'a Win32WakeEvent>,
     prewarm_endpoint_id_hash: &'a Value,
     audio_client: &'a IAudioClient,
     capture_client: &'a IAudioCaptureClient,
@@ -5064,6 +5297,8 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
     let WasapiPrewarmPumpContext {
         request,
         control_rx,
+        audio_event,
+        wake_event,
         prewarm_endpoint_id_hash,
         audio_client,
         capture_client,
@@ -5199,6 +5434,113 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                         stats.promoted_capture = Some(promoted_capture_stats);
                         promotion_state = Some(promoted_state);
                     }
+                    Ok(PrewarmWorkerCommand::DemoteToPrewarm(reply_tx)) => {
+                        if let Some(mut state) = promotion_state.take() {
+                            // Drain any buffered WASAPI packets already captured before stop.
+                            while let Ok(frames) = unsafe { capture_client.GetNextPacketSize() } {
+                                if frames == 0 {
+                                    break;
+                                }
+                                let mut data_ptr: *mut u8 = null_mut();
+                                let mut frames_to_read = 0_u32;
+                                let mut flags = 0_u32;
+                                if unsafe {
+                                    capture_client.GetBuffer(
+                                        &mut data_ptr,
+                                        &mut frames_to_read,
+                                        &mut flags,
+                                        None,
+                                        None,
+                                    )
+                                }
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                                let blocks = converter.push_packet(
+                                    data_ptr.cast_const(),
+                                    frames_to_read,
+                                    silent,
+                                );
+                                let _ = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
+                                if let Ok(blocks) = blocks {
+                                    if state.connected {
+                                        if let Some(capture_stats) = stats.promoted_capture.as_mut()
+                                        {
+                                            for payload in blocks {
+                                                let _ = write_wasapi_capture_frame(
+                                                    state.pipe.raw(),
+                                                    &state.request,
+                                                    payload,
+                                                    0,
+                                                    state.stream_started_micros,
+                                                    &mut state.sequence,
+                                                    capture_stats,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if state.connected {
+                                if let Some(payload) = converter.drain_partial_block() {
+                                    if let Some(capture_stats) = stats.promoted_capture.as_mut() {
+                                        if let Err(err) = write_wasapi_capture_frame(
+                                            state.pipe.raw(),
+                                            &state.request,
+                                            payload,
+                                            0,
+                                            state.stream_started_micros,
+                                            &mut state.sequence,
+                                            capture_stats,
+                                        ) {
+                                            capture_stats.error = Some(err);
+                                        }
+                                    }
+                                }
+                                if let Some(capture_stats) = stats.promoted_capture.as_mut() {
+                                    capture_stats.capture_stopped_timestamp_ns =
+                                        query_performance_timestamp_ns();
+                                    let timestamp_micros = state
+                                        .started
+                                        .elapsed()
+                                        .as_micros()
+                                        .min(u128::from(u64::MAX))
+                                        as u64;
+                                    if let Err(err) = write_capture_end_of_stream(
+                                        state.pipe.raw(),
+                                        &state.request,
+                                        timestamp_micros,
+                                        &mut state.sequence,
+                                        capture_stats,
+                                    ) {
+                                        capture_stats.error = Some(err);
+                                    }
+                                }
+                                unsafe {
+                                    DisconnectNamedPipe(state.pipe.raw());
+                                }
+                            }
+                            let mut capture_stats = stats
+                                .promoted_capture
+                                .take()
+                                .unwrap_or_default();
+                            let capture_succeeded =
+                                capture_stats.error.is_none() && capture_stats.eos_written;
+                            capture_stats.finish_audio_preparation(capture_succeeded);
+                            if let Ok(mut buf) = buffer.lock() {
+                                let _ = buf.abort_handoff();
+                            }
+                            drop(state);
+                            let _ = reply_tx.send(capture_stats);
+                        } else {
+                            let _ = reply_tx.send(CaptureWriterStats {
+                                error: Some("noActivePromotedCapture".to_string()),
+                                ..CaptureWriterStats::default()
+                            });
+                        }
+                    }
                     Err(TryRecvError::Empty) => break,
                 }
             }
@@ -5267,7 +5609,33 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                     }
                     return Ok(());
                 }
-                thread::sleep(Duration::from_millis(5));
+                let awaiting_pipe = promotion_state
+                    .as_ref()
+                    .is_some_and(|state| !state.connected);
+                let mut wait_handles: [HANDLE; 2] = [null_mut(), null_mut()];
+                let mut handle_count: u32 = 0;
+                if let Some(ev) = audio_event {
+                    wait_handles[handle_count as usize] = ev.raw();
+                    handle_count += 1;
+                }
+                if let Some(ev) = wake_event {
+                    wait_handles[handle_count as usize] = ev.raw();
+                    handle_count += 1;
+                }
+                if handle_count > 0 {
+                    let wait_ms: u32 = if awaiting_pipe {
+                        2
+                    } else if audio_event.is_some() {
+                        50
+                    } else {
+                        10
+                    };
+                    unsafe {
+                        WaitForMultipleObjects(handle_count, wait_handles.as_ptr(), 0, wait_ms);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(if awaiting_pipe { 2 } else { 10 }));
+                }
                 continue;
             }
 
@@ -5893,6 +6261,15 @@ mod tests {
                         PrewarmPromotionFallback::Abort,
                     )));
                 }
+                Ok(PrewarmWorkerCommand::DemoteToPrewarm(reply_tx)) => {
+                    let _ = reply_tx.send(CaptureWriterStats {
+                        connected: true,
+                        eos_written: true,
+                        frames_written: 4,
+                        bytes_written: 4096,
+                        ..CaptureWriterStats::default()
+                    });
+                }
             }
         });
         PrewarmSession {
@@ -5900,6 +6277,7 @@ mod tests {
             source: "wasapi-prewarm",
             request: test_microphone_capture_request(),
             control_tx,
+            wake_event: None,
             join_handle: Some(join_handle),
             started_at: Instant::now(),
             buffer: Arc::new(Mutex::new(PrewarmBuffer::new(8))),
@@ -5934,6 +6312,7 @@ mod tests {
             source: "wasapi-prewarm",
             request: test_microphone_capture_request(),
             control_tx,
+            wake_event: None,
             join_handle: Some(join_handle),
             started_at: Instant::now(),
             buffer,
@@ -6228,6 +6607,39 @@ mod tests {
     }
 
     #[test]
+    fn capture_stop_demotes_promoted_prewarm_in_place() {
+        let prewarm = test_prewarm_session_with_stats(PrewarmStats::default());
+        let mut state = SidecarState::default();
+        state.capture_sessions.insert(
+            "stream-demote".to_string(),
+            CaptureSession {
+                stream_id: "stream-demote".to_string(),
+                source: "wasapi-capture",
+                worker: CaptureSessionWorker::PromotedPrewarm(Box::new(prewarm)),
+                started_at: Instant::now(),
+            },
+        );
+
+        let response = state.handle_capture_stop(
+            "req-demote",
+            &json!({"streamId": "stream-demote", "demoteToPrewarm": true}),
+            Instant::now(),
+        );
+
+        assert_eq!(response["success"], true);
+        let payload = &response["payload"];
+        assert_eq!(payload["stopped"], true);
+        assert_eq!(payload["demotedToPrewarm"], true);
+        assert_eq!(payload["prewarmActive"], true);
+        assert_eq!(payload["eosWritten"], true);
+        let new_prewarm_id = payload["prewarmId"].as_str().unwrap_or_default();
+        assert!(!new_prewarm_id.is_empty());
+        assert!(state.capture_sessions.is_empty());
+        assert!(state.prewarm_sessions.contains_key(new_prewarm_id));
+        state.stop_all_sessions("testCleanup");
+    }
+
+    #[test]
     fn capture_stop_owns_and_cleans_promoted_prewarm_worker() {
         let promoted_capture = CaptureWriterStats {
             connected: true,
@@ -6275,6 +6687,7 @@ mod tests {
             source: "wasapi-prewarm",
             request: test_microphone_capture_request(),
             control_tx,
+            wake_event: None,
             join_handle: Some(join_handle),
             started_at: Instant::now(),
             buffer: Arc::new(Mutex::new(PrewarmBuffer::new(8))),
@@ -6420,6 +6833,7 @@ mod tests {
                 ..test_microphone_capture_request()
             },
             control_tx: stop_tx,
+            wake_event: None,
             join_handle: Some(join_handle),
             started_at: Instant::now(),
             buffer: Arc::clone(&buffer),

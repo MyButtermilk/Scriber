@@ -865,7 +865,7 @@ class LlamaServerRuntime:
                 "temperature": 0,
                 "seed": 0,
                 "stream": False,
-                "cache_prompt": False,
+                "cache_prompt": True,
             },
             limit=16 * 1024 * 1024,
         )

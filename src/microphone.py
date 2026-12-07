@@ -831,6 +831,9 @@ class RustPrototypeFrameSource(AudioFrameSource):
         # left registered by an earlier timed-out stop.
         self._pending_stop_stream_id = ""
         self.sidecar_stop_confirmed = None
+        self.wasapi_client_reused = bool(response_payload.get("wasapiClientReused"))
+        self.demoted_prewarm_id = ""
+        self.demoted_prewarm_payload: dict | None = None
         self.stream_id = str(response_payload.get("streamId") or "")
         self._frame_pipe = str(response_payload.get("framePipe") or "")
         self._frame_pipe_hash = _hash_private_hint(self._frame_pipe)
@@ -947,7 +950,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
             raise RuntimeError(f"Rust audio capture failed before first frame became live-ready: {error}")
         self._mark_start("first_live_frame_ready")
 
-    def stop(self, *, close: bool) -> None:
+    def stop(self, *, close: bool, demote_to_prewarm: bool = False) -> None:
         stop_stream_id = self.stream_id or self._pending_stop_stream_id
         stop_confirmed = not bool(stop_stream_id)
         terminal_integrity_error = ""
@@ -955,6 +958,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
             stop_confirmed = self._request_sidecar_stop(
                 stop_stream_id,
                 timeout_seconds=0.75,
+                demote_to_prewarm=demote_to_prewarm,
             )
         if stop_stream_id and not stop_confirmed:
             # A short response timeout can occur while another command owns the
@@ -964,6 +968,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
             stop_confirmed = self._request_sidecar_stop(
                 stop_stream_id,
                 timeout_seconds=2.0,
+                demote_to_prewarm=False,
             )
         if stop_stream_id and not stop_confirmed and self._requires_terminal_eos:
             terminal_integrity_error = "rustAudioCaptureStopUnconfirmed"
@@ -1002,11 +1007,20 @@ class RustPrototypeFrameSource(AudioFrameSource):
         if terminal_integrity_error:
             raise RuntimeError(terminal_integrity_error)
 
-    def _request_sidecar_stop(self, stream_id: str, *, timeout_seconds: float) -> bool:
+    def _request_sidecar_stop(
+        self,
+        stream_id: str,
+        *,
+        timeout_seconds: float,
+        demote_to_prewarm: bool = False,
+    ) -> bool:
+        stop_payload: dict[str, object] = {"streamId": stream_id}
+        if demote_to_prewarm:
+            stop_payload["demoteToPrewarm"] = True
         try:
             response = self._shell_call(
                 "audioCaptureStop",
-                {"streamId": stream_id},
+                stop_payload,
                 timeout_seconds=timeout_seconds,
             )
         except Exception as exc:
@@ -1056,6 +1070,11 @@ class RustPrototypeFrameSource(AudioFrameSource):
         if isinstance(eos_written, bool):
             self.sidecar_eos_written = eos_written
         self.sidecar_stop_reason = str(payload.get("reason") or "")
+        if payload.get("demotedToPrewarm") is True:
+            demoted_id = str(payload.get("prewarmId") or "").strip()
+            if demoted_id:
+                self.demoted_prewarm_id = demoted_id
+                self.demoted_prewarm_payload = dict(payload)
         artifact_payload = payload.get("captureArtifact")
         if isinstance(artifact_payload, dict):
             try:
@@ -2606,8 +2625,30 @@ class MicrophoneInput(BaseInputTransport):
         except Exception as exc:
             logger.debug(f"Microphone last-chunk callback failed: {exc}")
 
-    async def stop(self, frame: EndFrame, *, close_stream: bool | None = None):
-        await self.stop_capture_for_finalization(close_stream=close_stream)
+    def supports_in_place_prewarm_demotion(self) -> bool:
+        source = self._frame_source
+        return bool(source is not None and getattr(source, "wasapi_client_reused", False))
+
+    def demoted_prewarm_handoff(self) -> tuple[str, dict | None]:
+        source = self._frame_source
+        if source is None:
+            return "", None
+        return (
+            str(getattr(source, "demoted_prewarm_id", "") or ""),
+            getattr(source, "demoted_prewarm_payload", None),
+        )
+
+    async def stop(
+        self,
+        frame: EndFrame,
+        *,
+        close_stream: bool | None = None,
+        demote_to_prewarm: bool = False,
+    ):
+        await self.stop_capture_for_finalization(
+            close_stream=close_stream,
+            demote_to_prewarm=demote_to_prewarm,
+        )
         audio_queue = getattr(self, "_audio_in_queue", None)
         if audio_queue is not None and callable(getattr(audio_queue, "join", None)):
             try:
@@ -2619,7 +2660,12 @@ class MicrophoneInput(BaseInputTransport):
         if self._capture_integrity_error:
             raise RuntimeError(self._capture_integrity_error)
 
-    def _stop_capture_source_blocking(self, *, close_stream: bool) -> None:
+    def _stop_capture_source_blocking(
+        self,
+        *,
+        close_stream: bool,
+        demote_to_prewarm: bool = False,
+    ) -> None:
         """Synchronously release native capture while holding the device guard.
 
         Callers from async code must run this through
@@ -2639,7 +2685,10 @@ class MicrophoneInput(BaseInputTransport):
             if source_owns_partial_open:
                 stop_error: Exception | None = None
                 try:
-                    source.stop(close=close_stream)
+                    if demote_to_prewarm:
+                        source.stop(close=close_stream, demote_to_prewarm=True)
+                    else:
+                        source.stop(close=close_stream)
                 except Exception as exc:
                     stop_error = exc
                 finally:
@@ -2659,7 +2708,12 @@ class MicrophoneInput(BaseInputTransport):
                     raise RuntimeError("microphoneCaptureStopFailed") from exc
             self._release_active_stream()
 
-    async def stop_capture_for_finalization(self, *, close_stream: bool | None = None):
+    async def stop_capture_for_finalization(
+        self,
+        *,
+        close_stream: bool | None = None,
+        demote_to_prewarm: bool = False,
+    ):
         """Stop the physical capture source while leaving downstream frames alive.
 
         Segmented STT providers need a clean "no more microphone frames" point
@@ -2682,6 +2736,7 @@ class MicrophoneInput(BaseInputTransport):
             await _run_bounded_blocking_transition(
                 self._stop_capture_source_blocking,
                 close_stream=should_close_stream,
+                demote_to_prewarm=demote_to_prewarm,
             )
         except Exception as exc:
             if not self._capture_integrity_error:

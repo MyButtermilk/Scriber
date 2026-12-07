@@ -3116,20 +3116,46 @@ class ScriberPipeline:
             audio_input = self.audio_input
             if not audio_input:
                 return
-            if has_prewarm_manager:
+            supports_demote = getattr(audio_input, "supports_in_place_prewarm_demotion", None)
+            use_in_place_demote = bool(
+                resume_prewarm
+                and not prewarm_resumed_before_stop
+                and callable(supports_demote)
+                and supports_demote()
+                and callable(getattr(self.mic_prewarm_manager, "adopt_demoted_prewarm", None))
+            )
+            if has_prewarm_manager and not use_in_place_demote:
                 prewarm_resumed_before_stop = bool(await self._prepare_mic_prewarm_for_capture_stop_locked())
             stop_call_completed = False
             try:
                 # Pipeline instances are per-session, so keep_alive streams cannot
                 # be safely reused here. Always close to avoid orphaned PortAudio
                 # resources; a real always-on mic needs an app-level manager.
-                await audio_input.stop(EndFrame(), close_stream=True)
+                if use_in_place_demote:
+                    await audio_input.stop(EndFrame(), close_stream=True, demote_to_prewarm=True)
+                else:
+                    await audio_input.stop(EndFrame(), close_stream=True)
                 stop_call_completed = True
                 self._capture_stop_drained = True
             except Exception as exc:
                 self._record_capture_stop_failure(exc)
                 logger.debug(f"Audio input cleanup warning: {exc}")
             finally:
+                if use_in_place_demote and self.mic_prewarm_manager is not None:
+                    handoff_getter = getattr(audio_input, "demoted_prewarm_handoff", None)
+                    demoted_id, demoted_payload = handoff_getter() if callable(handoff_getter) else ("", None)
+                    if demoted_id:
+                        prewarm_resumed_before_stop = bool(
+                            self.mic_prewarm_manager.adopt_demoted_prewarm(
+                                demoted_id,
+                                payload=demoted_payload,
+                            )
+                        )
+                    if not prewarm_resumed_before_stop:
+                        detach_active_capture = getattr(self.mic_prewarm_manager, "detach_active_capture", None)
+                        if callable(detach_active_capture):
+                            with contextlib.suppress(Exception):
+                                await asyncio.to_thread(detach_active_capture, None)
                 self._native_audio_stop_confirmation = self._read_native_audio_stop_confirmation(
                     audio_input,
                     stop_call_completed=stop_call_completed,
@@ -3172,7 +3198,20 @@ class ScriberPipeline:
             audio_input = self.audio_input
             if not audio_input:
                 return
-            prewarm_resumed = await self._prepare_mic_prewarm_for_capture_stop_locked()
+            supports_demote = getattr(audio_input, "supports_in_place_prewarm_demotion", None)
+            use_in_place_demote = bool(
+                Config.MIC_ALWAYS_ON
+                and self.mic_prewarm_manager is not None
+                and not self._mic_prewarm_handoff_resumed
+                and callable(supports_demote)
+                and supports_demote()
+                and callable(getattr(self.mic_prewarm_manager, "adopt_demoted_prewarm", None))
+            )
+            prewarm_resumed = (
+                True
+                if use_in_place_demote
+                else await self._prepare_mic_prewarm_for_capture_stop_locked()
+            )
             if Config.MIC_ALWAYS_ON and self.mic_prewarm_manager is not None and not prewarm_resumed:
                 # Do not create a deliberate privacy-indicator gap when the
                 # overlap-first start fails. Release the lock before falling
@@ -3187,12 +3226,33 @@ class ScriberPipeline:
                 )
                 if callable(stop_capture):
                     try:
-                        await stop_capture(close_stream=True)
+                        if use_in_place_demote:
+                            await stop_capture(close_stream=True, demote_to_prewarm=True)
+                        else:
+                            await stop_capture(close_stream=True)
                         stop_call_completed = True
                     except Exception as exc:
                         self._record_capture_stop_failure(exc)
                         logger.debug(f"Segmented STT capture-stop warning: {exc}")
                     finally:
+                        if use_in_place_demote and self.mic_prewarm_manager is not None:
+                            handoff_getter = getattr(audio_input, "demoted_prewarm_handoff", None)
+                            demoted_id, demoted_payload = handoff_getter() if callable(handoff_getter) else ("", None)
+                            if demoted_id and self.mic_prewarm_manager.adopt_demoted_prewarm(
+                                demoted_id,
+                                payload=demoted_payload,
+                            ):
+                                self._mic_prewarm_handoff_prepared = True
+                                self._mic_prewarm_handoff_resumed = True
+                            else:
+                                detach_active_capture = getattr(
+                                    self.mic_prewarm_manager, "detach_active_capture", None
+                                )
+                                if callable(detach_active_capture):
+                                    with contextlib.suppress(Exception):
+                                        await asyncio.to_thread(detach_active_capture, None)
+                                self._mic_prewarm_handoff_prepared = True
+                                self._mic_prewarm_handoff_resumed = False
                         self._native_audio_stop_confirmation = self._read_native_audio_stop_confirmation(
                             audio_input,
                             stop_call_completed=stop_call_completed,
