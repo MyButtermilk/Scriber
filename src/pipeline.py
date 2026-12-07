@@ -335,7 +335,7 @@ class _AnalyzerCache:
                 vad_analyzer is not None
                 and cls._vad_analyzer is None
                 and cls._vad_generation == vad_generation
-                and bool(Config.SEGMENT_SPEECH_WITH_VAD)
+                and bool(Config.SEGMENT_SPEECH_WITH_VAD or Config.MIC_AUTO_STOP_ENABLED)
             ):
                 cls._vad_analyzer = vad_analyzer
             else:
@@ -4446,50 +4446,14 @@ class ScriberPipeline:
         self._start_done.clear()
         try:
             async with self._provider_session() as session:
-                stt_service = self._create_stt_service(session)
-                if self._requires_provider_ingress_audio_drain():
-                    self._provider_ingress_drain_processor = _ProviderIngressDrainProcessor()
-                self._log_stt_runtime_configuration(workload="live_mic")
-
-                vad_analyzer = None
-                # The Settings switch is the master opt-in for local Silero VAD
-                # on segmented/async routes. Provider-native streams always keep
-                # it detached so local pauses cannot force provider commits.
-                needs_vad, uses_smart_turn = _live_analyzer_requirements(
-                    self.service_name,
-                    segmented_service=isinstance(stt_service, SegmentedSTTService),
-                    provider_replay=self.soniox_replay_url is not None,
-                )
-
-                if needs_vad:
-                    vad_analyzer = _create_vad_analyzer(
-                        quiet_mic=(
-                            self.service_name == "onnx_local"
-                            or _live_service_uses_async_finalization(self.service_name)
-                        )
-                    )
-                    if not vad_analyzer:
-                        logger.warning(
-                            "VAD analyzer required but not available; transcripts may not finalize properly."
-                        )
-
-                vad_processor = VADProcessor(vad_analyzer=vad_analyzer) if vad_analyzer is not None else None
-                self._silence_stop_observer = self._create_silence_stop_observer()
-                smart_turn_processor = None
-                if uses_smart_turn:
-                    if vad_processor is None:
-                        logger.warning("SmartTurn V3 disabled for this recording because Silero VAD is unavailable")
-                    else:
-                        smart_turn_processor = _create_soniox_smart_turn_processor()
-                        if smart_turn_processor is None:
-                            logger.warning("SmartTurn V3 is unavailable for this recording")
-
                 prewarm_active = bool(
                     self.mic_prewarm_manager is not None and getattr(self.mic_prewarm_manager, "is_active", False)
                 )
                 use_prewarm_for_capture = bool(Config.MIC_ALWAYS_ON or prewarm_active)
 
-                # Always use our custom MicrophoneInput to support on_audio_level callback
+                # Construct audio_input FIRST and kick off prewarm capture
+                # promotion concurrently with Pipecat/VAD setup so the first
+                # audio frame lands within ~5-10 ms of activation.
                 capture_device, capture_device_from_warm_lease = _resolve_live_mic_capture_device(
                     self.mic_prewarm_manager
                 )
@@ -4519,6 +4483,63 @@ class ScriberPipeline:
                 )
                 self._native_audio_stop_confirmation = None
                 self.audio_input = audio_input
+                pre_start_task: asyncio.Task[None] | None = None
+                if (
+                    prewarm_active
+                    and not self._provider_replay_capture_enabled
+                    and callable(getattr(audio_input, "pre_start_capture", None))
+                ):
+                    pre_start_task = asyncio.create_task(
+                        audio_input.pre_start_capture(),
+                        name="mic_pre_start_capture",
+                    )
+
+                try:
+                    stt_service = self._create_stt_service(session)
+                    if self._requires_provider_ingress_audio_drain():
+                        self._provider_ingress_drain_processor = _ProviderIngressDrainProcessor()
+                    self._log_stt_runtime_configuration(workload="live_mic")
+
+                    vad_analyzer = None
+                    # The Settings switch is the master opt-in for local Silero VAD
+                    # on segmented/async routes. Provider-native streams always keep
+                    # it detached so local pauses cannot force provider commits.
+                    needs_vad, uses_smart_turn = _live_analyzer_requirements(
+                        self.service_name,
+                        segmented_service=isinstance(stt_service, SegmentedSTTService),
+                        provider_replay=self.soniox_replay_url is not None,
+                    )
+
+                    if needs_vad:
+                        vad_analyzer = _create_vad_analyzer(
+                            quiet_mic=(
+                                self.service_name == "onnx_local"
+                                or _live_service_uses_async_finalization(self.service_name)
+                            )
+                        )
+                        if not vad_analyzer:
+                            logger.warning(
+                                "VAD analyzer required but not available; transcripts may not finalize properly."
+                            )
+
+                    vad_processor = VADProcessor(vad_analyzer=vad_analyzer) if vad_analyzer is not None else None
+                    self._silence_stop_observer = self._create_silence_stop_observer()
+                    smart_turn_processor = None
+                    if uses_smart_turn:
+                        if vad_processor is None:
+                            logger.warning(
+                                "SmartTurn V3 disabled for this recording because Silero VAD is unavailable"
+                            )
+                        else:
+                            smart_turn_processor = _create_soniox_smart_turn_processor()
+                            if smart_turn_processor is None:
+                                logger.warning("SmartTurn V3 is unavailable for this recording")
+                except BaseException:
+                    if pre_start_task is not None:
+                        pre_start_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await pre_start_task
+                    raise
 
                 inject_immediately = (
                     True
@@ -4675,6 +4696,8 @@ class ScriberPipeline:
                 # Disable signal handling because runner executes in background thread
                 self.runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
                 await self.runner.add_workers(self.task)
+                if pre_start_task is not None:
+                    await pre_start_task
                 self.is_active = True
 
                 if self.on_status_change:
@@ -4709,7 +4732,7 @@ class ScriberPipeline:
                     provider_replay=self.soniox_replay_url is not None,
                 )
                 _AnalyzerCache.request_background_replenish(
-                    include_vad=needs_vad,
+                    include_vad=bool(needs_vad or Config.MIC_AUTO_STOP_ENABLED),
                     include_smart_turn=uses_smart_turn,
                 )
             self._start_done.set()

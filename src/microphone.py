@@ -1728,6 +1728,7 @@ class MicrophoneInput(BaseInputTransport):
         self._last_health_restart_throttled_reason = ""
         self._last_health_restart_throttle_remaining_seconds = None
         self._last_rust_audio_mid_session_failure_reason = ""
+        self._pre_started = False
 
     def _claim_active_stream(self) -> None:
         if self._stream_claimed:
@@ -1830,10 +1831,19 @@ class MicrophoneInput(BaseInputTransport):
             self._frame_source is not None and self.stream is not None and self._frame_source.stream is self.stream
         )
 
-    async def start(self, frame: StartFrame):
-        """Start audio capture and feed frames into the transport queue."""
-        logger.debug(f"MicrophoneInput.start() called, device={self.device}")
-        await super().start(frame)
+    async def pre_start_capture(self) -> None:
+        """Promote and start native WASAPI capture before Pipecat StartFrame.
+
+        Allows Rust prewarm promotion (~5-10 ms) to overlap Pipecat pipeline
+        wiring while buffering early frames in ``self._queue``.
+        """
+        if self._pre_started:
+            return
+        self._init_capture_runtime_state()
+        await self._open_capture_source_async()
+        self._pre_started = True
+
+    def _init_capture_runtime_state(self) -> None:
         self._consumer_loop = asyncio.get_running_loop()
         self._queue_wakeup = asyncio.Event()
         self._queue = _queue.Queue(maxsize=512)
@@ -1878,11 +1888,27 @@ class MicrophoneInput(BaseInputTransport):
         self._rust_prewarm_adoption = None
         self._rust_prewarm_id = ""
         self._requested_audio_engine = _requested_audio_engine()
+
+    async def start(self, frame: StartFrame):
+        """Start audio capture and feed frames into the transport queue."""
+        logger.debug(f"MicrophoneInput.start() called, device={self.device}")
+        await super().start(frame)
+        if self._pre_started:
+            self._pre_started = False
+            self._create_audio_task()
+            self._consumer_task = asyncio.create_task(self._drain_queue(), name="microphone_drain")
+            self._consumer_last_state = "running"
+            self._consumer_task.add_done_callback(self._on_consumer_task_done)
+            self._signal_queue_wakeup()
+            return
+        self._init_capture_runtime_state()
         self._create_audio_task()
         self._consumer_task = asyncio.create_task(self._drain_queue(), name="microphone_drain")
         self._consumer_last_state = "running"
         self._consumer_task.add_done_callback(self._on_consumer_task_done)
+        await self._open_capture_source_async()
 
+    async def _open_capture_source_async(self) -> None:
         try:
             if self.keep_alive and self.prewarm_manager is not None:
                 adopted = None
@@ -1905,18 +1931,12 @@ class MicrophoneInput(BaseInputTransport):
                             prewarm_id = str(
                                 (attached or {}).get("prewarmId") or (attached or {}).get("prewarm_id") or ""
                             )
-                            # Record ownership in the same blocking transition.
-                            # If async cancellation arrives while attach is in
-                            # flight, the cleanup path therefore knows exactly
-                            # which adoption must be rolled back.
                             if prewarm_id:
                                 self._rust_prewarm_adoption = attached
                                 self._rust_prewarm_id = prewarm_id
                             return attached
 
-                        adopted = await _run_bounded_blocking_transition(
-                            attach_prewarm,
-                        )
+                        adopted = await _run_bounded_blocking_transition(attach_prewarm)
                     except Exception as exc:
                         logger.debug(f"Could not attach Rust prewarm session: {exc}")
                         adopted = None
@@ -1938,18 +1958,8 @@ class MicrophoneInput(BaseInputTransport):
                     except Exception as exc:
                         logger.debug(f"Could not pause idle mic prewarm before Rust capture: {exc}")
                     if callable(self._fresh_device_resolver):
-                        # A route can be replaced after the read-only warm hint
-                        # was used to construct this input but before attach.
-                        # Never reinterpret that stale numeric PortAudio index
-                        # as a fresh request: resolve the current Settings route
-                        # only on this rare rejection path.
                         self.device = await _run_bounded_blocking_transition(self._fresh_device_resolver)
 
-            # Native endpoint resolution and shell/audio-sidecar startup are
-            # bounded blocking operations. Keep them off aiohttp/Pipecat's event
-            # loop so a slow Windows device or IPC response cannot make /health
-            # fail and cause the desktop hotkey to misreport a live backend as
-            # unavailable.
             def open_guarded() -> None:
                 with get_device_guard_lock():
                     self._open_and_start_frame_source()

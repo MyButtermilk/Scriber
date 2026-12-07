@@ -720,6 +720,7 @@ struct BackendState {
     job: Option<BackendJob>,
     started_at: Option<Instant>,
     unhealthy_since: Option<Instant>,
+    last_ready_at: Option<Instant>,
     message: String,
     launch_kind: String,
     launch_config: Option<BackendLaunchConfig>,
@@ -1296,6 +1297,7 @@ impl BackendManager {
                 job: None,
                 started_at: None,
                 unhealthy_since: None,
+                last_ready_at: None,
                 message: "Backend is waiting for desktop setup".to_string(),
                 launch_kind: "none".to_string(),
                 launch_config: None,
@@ -1354,6 +1356,27 @@ impl BackendManager {
 
     fn base_url(&self) -> String {
         lock_unpoisoned(&self.state).base_url.clone()
+    }
+
+    fn fast_ready_access(&self) -> Option<BackendAccess> {
+        let mut state = lock_unpoisoned(&self.state);
+        if state.launch_config.is_none()
+            || state.terminating.is_some()
+            || state.unhealthy_since.is_some()
+            || state.last_ready_at.is_none()
+        {
+            return None;
+        }
+        refresh_child_state(&mut state);
+        if state.child.is_none() && force_managed_backend() {
+            state.last_ready_at = None;
+            return None;
+        }
+        Some(BackendAccess {
+            base_url: state.base_url.clone(),
+            session_token: state.session_token.clone(),
+            benchmark_activation_enabled: benchmark_activation_enabled(),
+        })
     }
 
     fn access(&self) -> BackendAccess {
@@ -1415,6 +1438,7 @@ impl BackendManager {
             {
                 state.started_at = None;
                 state.unhealthy_since = None;
+                state.last_ready_at = Some(Instant::now());
                 state.message = if state.child.is_some() {
                     "Managed backend is ready".to_string()
                 } else {
@@ -1436,6 +1460,7 @@ impl BackendManager {
                     }
                 } else {
                     let unhealthy_since = *state.unhealthy_since.get_or_insert(now);
+                    state.last_ready_at = None;
                     if managed_backend_unhealthy_timed_out(Some(unhealthy_since), now) {
                         write_shell_log("managed backend remained unhealthy; restarting");
                         state = self.stop_managed_child_outside_lock(
@@ -4758,45 +4783,88 @@ fn handle_shortcut_id_event<R: Runtime>(
             "hotkey_dispatch action_id={action_id} edge={event_state:?} path={path} recording_active={recording_active} queue_ms={} outcome=started",
             received_at.elapsed().as_millis(),
         ));
-        let preview_revision = if show_initializing_overlay {
-            match native_overlay::handle_shell_command_on_ui_thread(
-                "overlayShow",
-                &json!({ "mode": "initializing", "previewId": action_id.to_string() }),
-            ) {
-                Ok(snapshot) if snapshot["previewApplied"] == true => snapshot["revision"].as_u64(),
-                Ok(_) => None,
-                Err(err) => {
-                    write_shell_log(&format!(
-                        "global hotkey native overlay preview failed action_id={action_id}: {err}"
-                    ));
-                    None
-                }
-            }
+        if show_initializing_overlay {
+            // Fire overlay preview concurrently so WebView2 UI-thread scheduling
+            // never blocks hotkey HTTP dispatch to the backend.
+            std::thread::spawn(move || {
+                let preview_revision = match native_overlay::handle_shell_command_on_ui_thread(
+                    "overlayShow",
+                    &json!({ "mode": "initializing", "previewId": action_id.to_string() }),
+                ) {
+                    Ok(snapshot) if snapshot["previewApplied"] == true => {
+                        snapshot["revision"].as_u64()
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        write_shell_log(&format!(
+                            "global hotkey native overlay preview failed action_id={action_id}: {err}"
+                        ));
+                        None
+                    }
+                };
+                write_shell_log(&format!(
+                    "hotkey_preview action_id={action_id} revision={} outcome={}",
+                    preview_revision.unwrap_or(0),
+                    if preview_revision.is_some() {
+                        "shown"
+                    } else {
+                        "skipped"
+                    },
+                ));
+            });
         } else {
-            None
-        };
-        write_shell_log(&format!(
-            "hotkey_preview action_id={action_id} revision={} outcome={}",
-            preview_revision.unwrap_or(0),
-            if preview_revision.is_some() {
-                "shown"
-            } else {
-                "skipped"
-            },
-        ));
+            write_shell_log(&format!(
+                "hotkey_preview action_id={action_id} revision=0 outcome=skipped",
+            ));
+        }
 
         let Some(manager) = app_handle.try_state::<BackendManager>() else {
             write_shell_log(&format!("global hotkey ignored because backend manager is unavailable action_id={action_id}"));
             hide_hotkey_overlay_preview(show_initializing_overlay.then_some(action_id));
             return;
         };
+        let benchmark_body = if benchmark_marker
+            .as_ref()
+            .map(|marker| marker.provider_replay)
+            .unwrap_or(false)
+            || should_attach_benchmark_hotkey_marker(path, recording_active)
+        {
+            benchmark_marker.as_ref().map(|marker| {
+                if marker.provider_replay {
+                    json!({ "benchmarkActivationMarker": marker })
+                } else {
+                    json!({ "benchmarkHotkeyMarker": marker })
+                }
+            })
+        } else {
+            None
+        };
+        let request_body = action.request_body(benchmark_body);
+
+        // Fast path: when the managed backend is already healthy and alive,
+        // skip the synchronous GET /api/health roundtrip and post directly.
+        if let Some(fast_access) = manager.fast_ready_access() {
+            if let Ok(response) =
+                post_backend_path_with_body(&fast_access, path, request_body.as_ref())
+            {
+                if response.get("pushToTalkIgnored").and_then(Value::as_bool) == Some(true) {
+                    hide_hotkey_overlay_preview(show_initializing_overlay.then_some(action_id));
+                }
+                write_shell_log(&format!(
+                    "hotkey_dispatch action_id={action_id} path={path} elapsed_ms={} outcome=completed",
+                    received_at.elapsed().as_millis()
+                ));
+                return;
+            }
+        }
+
         let mut status = manager.ensure_started();
         if should_wait_for_hotkey_backend(status.ready, status.starting) {
             let deadline = Instant::now() + Duration::from_secs(10);
             while should_wait_for_hotkey_backend(status.ready, status.starting)
                 && Instant::now() < deadline
             {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
                 status = manager.ensure_started();
             }
         }
@@ -4815,23 +4883,6 @@ fn handle_shortcut_id_event<R: Runtime>(
             ));
         }
         let access = manager.access();
-        let benchmark_body = if benchmark_marker
-            .as_ref()
-            .map(|marker| marker.provider_replay)
-            .unwrap_or(false)
-            || should_attach_benchmark_hotkey_marker(path, recording_active)
-        {
-            benchmark_marker.as_ref().map(|marker| {
-                if marker.provider_replay {
-                    json!({ "benchmarkActivationMarker": marker })
-                } else {
-                    json!({ "benchmarkHotkeyMarker": marker })
-                }
-            })
-        } else {
-            None
-        };
-        let request_body = action.request_body(benchmark_body);
         match post_backend_path_with_body(&access, path, request_body.as_ref()) {
             Err(err) => {
                 write_shell_log(&format!("global hotkey action failed action_id={action_id} path={path} elapsed_ms={}: {err}", received_at.elapsed().as_millis()));

@@ -8,14 +8,17 @@ endpoint IDs and audio metadata never cross this boundary.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import sqlite3
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from src import database
+from src.runtime.sqlite_guard import GuardedConnection
 
 _SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
 _RESOURCE = "native_audio"
@@ -76,14 +79,45 @@ class AudioAdmissionStore:
     ) -> None:
         self.db_path = Path(db_path or database._DB_PATH)
         self._now = now
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns: list[GuardedConnection] = []
+        self._dir_ensured = False
 
-    def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+    def _connect(self) -> GuardedConnection:
+        cached = getattr(self._local, "conn", None)
+        cached_path = getattr(self._local, "db_path", None)
+        if cached is not None and cached_path == self.db_path:
+            try:
+                # Verify connection is still open without roundtripping disk.
+                _ = cached.in_transaction
+                return cached
+            except sqlite3.ProgrammingError:
+                self._local.conn = None
+        if not self._dir_ensured:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._dir_ensured = True
+        conn = sqlite3.connect(self.db_path, timeout=10.0, factory=GuardedConnection)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA cache_size=-512")
+        self._local.conn = conn
+        self._local.db_path = self.db_path
+        with self._conns_lock:
+            self._conns.append(conn)
         return conn
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            with contextlib.suppress(Exception):
+                conn.close()
+        self._local.conn = None
 
     def initialize(self) -> None:
         conn = self._connect()
@@ -128,8 +162,6 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()
 
     @staticmethod
     def _next_generation(conn: sqlite3.Connection, *, floor: int = 0) -> int:
@@ -220,8 +252,6 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()
 
     def renew(
         self,
@@ -265,8 +295,6 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()
 
     def transfer(
         self,
@@ -309,8 +337,6 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()
 
     def release(self, claim: AudioAdmissionClaim) -> bool:
         conn = self._connect()
@@ -334,12 +360,19 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()
 
     def active(self) -> AudioAdmissionClaim | None:
         now = self._now().astimezone(UTC)
         conn = self._connect()
+        # Fast read-only path: avoid taking a write lock when no expired claim
+        # needs deletion (99.9% of Live Mic starts).
+        row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
+        if row is None:
+            return None
+        current = self._from_row(row)
+        expiry = _parse_iso(current.lease_expires_at)
+        if expiry is not None and expiry > now:
+            return current
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
@@ -360,5 +393,3 @@ class AudioAdmissionStore:
         except Exception:
             conn.rollback()
             raise
-        finally:
-            conn.close()

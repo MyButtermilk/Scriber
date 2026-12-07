@@ -13488,7 +13488,12 @@ class ScriberWebController:
                 session_id=session_id,
             )
 
-        await self.broadcast(session_payload)
+        self._spawn_detached(
+            self.broadcast(session_payload),
+            name="live-mic-session-started-broadcast",
+        )
+        # Yield one tick so pipeline.start() launches native capture immediately.
+        await asyncio.sleep(0)
 
     async def _retry_live_mic_native_cleanup(
         self, *, session_id: str | None = None, release_audio_claim: bool = True
@@ -18760,6 +18765,9 @@ class ScriberWebController:
             ("latency metrics store", self._latency_metrics_store.close),
             ("transcript database", db._close_all_connections),
         ]
+        admission_store = getattr(self, "_audio_admission_store", None)
+        if admission_store is not None and callable(getattr(admission_store, "close", None)):
+            stores.insert(0, ("audio admission store", admission_store.close))
         artifact_store = getattr(self, "_transcript_artifacts", None)
         if artifact_store is not None:
             stores.insert(2, ("transcript artifact store", artifact_store.close))
