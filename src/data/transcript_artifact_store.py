@@ -641,6 +641,7 @@ class TranscriptArtifactStore:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA cache_size=-512")
             self._thread_local.conn = conn
             with self._connections_lock:
                 self._connections.append(conn)

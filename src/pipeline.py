@@ -260,7 +260,59 @@ class _AnalyzerCache:
     _refill_in_progress = False
     _vad_generation = 0
     _smart_turn_generation = 0
+    _idle_eviction_timer: threading.Timer | None = None
     _cleanup_task_supervisor = AsyncTaskSupervisor(owner="analyzer cache")
+
+    @classmethod
+    def _idle_ttl_seconds(cls) -> float:
+        raw = str(os.getenv("SCRIBER_ANALYZER_CACHE_TTL_SECONDS", "90")).strip()
+        try:
+            value = float(raw)
+        except ValueError:
+            return 90.0
+        return max(0.0, value)
+
+    @classmethod
+    def _arm_idle_eviction_locked(cls) -> None:
+        if cls._idle_eviction_timer is not None:
+            cls._idle_eviction_timer.cancel()
+            cls._idle_eviction_timer = None
+        if cls._vad_analyzer is None and cls._smart_turn_analyzer is None:
+            return
+        ttl = cls._idle_ttl_seconds()
+        if ttl <= 0.0:
+            return
+        vad_gen = cls._vad_generation
+        st_gen = cls._smart_turn_generation
+
+        def _evict_if_unclaimed() -> None:
+            with cls._lock:
+                cls._idle_eviction_timer = None
+                vad_to_clean = None
+                st_to_clean = None
+                if cls._vad_analyzer is not None and cls._vad_generation == vad_gen:
+                    vad_to_clean = cls._vad_analyzer
+                    cls._vad_analyzer = None
+                    cls._vad_generation += 1
+                if cls._smart_turn_analyzer is not None and cls._smart_turn_generation == st_gen:
+                    st_to_clean = cls._smart_turn_analyzer
+                    cls._smart_turn_analyzer = None
+                    cls._smart_turn_generation += 1
+            if vad_to_clean is not None or st_to_clean is not None:
+                logger.debug("Evicting unclaimed analyzer cache after idle TTL")
+                cls._cleanup_unclaimed(vad_to_clean, label="Silero VAD")
+                cls._cleanup_unclaimed(st_to_clean, label="SmartTurn")
+
+        timer = threading.Timer(ttl, _evict_if_unclaimed)
+        timer.daemon = True
+        timer.start()
+        cls._idle_eviction_timer = timer
+
+    @classmethod
+    def _cancel_idle_eviction_locked(cls) -> None:
+        if cls._idle_eviction_timer is not None:
+            cls._idle_eviction_timer.cancel()
+            cls._idle_eviction_timer = None
 
     @staticmethod
     def _cleanup_unclaimed(analyzer: Any, *, label: str) -> None:
@@ -349,6 +401,7 @@ class _AnalyzerCache:
                 cls._smart_turn_analyzer = smart_turn_analyzer
             else:
                 unused_smart_turn = smart_turn_analyzer
+            cls._arm_idle_eviction_locked()
         cls._cleanup_unclaimed(unused_vad, label="Silero VAD")
         cls._cleanup_unclaimed(unused_smart_turn, label="SmartTurn")
 
@@ -402,6 +455,8 @@ class _AnalyzerCache:
         with cls._lock:
             analyzer = cls._vad_analyzer
             cls._vad_analyzer = None
+            if cls._smart_turn_analyzer is None:
+                cls._cancel_idle_eviction_locked()
         if analyzer is not None:
             logger.debug("Claimed prewarmed Silero VAD analyzer for one recording")
             return analyzer
@@ -416,6 +471,8 @@ class _AnalyzerCache:
         with cls._lock:
             analyzer = cls._smart_turn_analyzer
             cls._smart_turn_analyzer = None
+            if cls._vad_analyzer is None:
+                cls._cancel_idle_eviction_locked()
         if analyzer is not None:
             logger.debug("Claimed prewarmed SmartTurn V3 analyzer for one recording")
             return analyzer
@@ -432,6 +489,7 @@ class _AnalyzerCache:
             cls._smart_turn_analyzer = None
             cls._vad_generation += 1
             cls._smart_turn_generation += 1
+            cls._cancel_idle_eviction_locked()
             logger.debug("Unclaimed analyzer warmup cache cleared")
         cls._cleanup_unclaimed(vad_analyzer, label="Silero VAD")
         cls._cleanup_unclaimed(smart_turn_analyzer, label="SmartTurn")

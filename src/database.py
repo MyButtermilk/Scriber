@@ -107,6 +107,7 @@ def _get_connection() -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA cache_size=-1024")
         conn.create_function(
             "scriber_summary_text",
             2,

@@ -267,6 +267,7 @@ class JobStore:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA cache_size=-512")
             self._thread_local.conn = conn
             with self._connections_lock:
                 self._connections.append(conn)

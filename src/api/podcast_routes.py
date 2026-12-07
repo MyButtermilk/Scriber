@@ -351,21 +351,37 @@ def _failure_response(request: web.Request, exc: Exception, *, message: str, sta
     return web.json_response({"message": message, "reference": reference}, status=status)
 
 
-def register_podcast_routes(app: web.Application, *, factory: Callable[[], PodcastServicePort]) -> None:
-    # Construction is deferred until the aiohttp lifecycle starts; create_app
-    # remains safe with narrow route fakes and does no disk or network work.
+def register_podcast_routes(
+    app: web.Application,
+    *,
+    factory: Callable[[], PodcastServicePort],
+    should_start_immediately: Callable[[], bool] | None = None,
+) -> None:
+    # Construction is deferred until the aiohttp lifecycle starts (or until the
+    # first podcast request when should_start_immediately() returns False);
+    # create_app remains safe with narrow route fakes and does no disk or network work.
+    def ensure_service(application: web.Application) -> PodcastServicePort:
+        service = application.get(APP_PODCASTS)
+        if service is None:
+            service = factory()
+            application[APP_PODCASTS] = service
+            service.start()
+        return service
+
     async def lifecycle(application: web.Application):
-        service = factory()
-        application[APP_PODCASTS] = service
-        service.start()
+        if should_start_immediately is None or should_start_immediately():
+            ensure_service(application)
         try:
             yield
         finally:
-            await service.close()
+            service = application.get(APP_PODCASTS)
+            if service is not None:
+                await service.close()
 
     def guarded(handler):
         async def call(request: web.Request):
             try:
+                ensure_service(request.app)
                 return await handler(request)
             except PodcastError as exc:
                 return _failure_response(request, exc, message=str(exc), status=400)

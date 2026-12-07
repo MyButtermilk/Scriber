@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import sys
 import threading
 import time
 import weakref
@@ -240,12 +241,6 @@ from src.meeting_audio_retention import (
     retained_mix_source,
 )
 from src.meeting_capture import MeetingAudioRecorder, MeetingDeviceLevelProbe
-from src.meeting_finalizer import MeetingFinalizer
-from src.meeting_live_stt import (
-    LiveMeetingSegment,
-    MeetingLiveTranscriber,
-    create_meeting_smart_turn_analyzer,
-)
 from src.mic_prewarm import RustAudioPrewarmManager
 from src.native_overlay import (
     get_overlay,
@@ -257,8 +252,6 @@ from src.native_overlay import (
     update_overlay_audio,
 )
 from src.outlook_calendar import OutlookCalendarService
-from src.podcasts.processor import PodcastProcessor
-from src.podcasts.service import PodcastService
 from src.provider_transcript import azure_mai_used_text_fallback, has_speaker_evidence, normalize_provider_segments
 from src.runtime.audio_admission import AudioAdmissionLossHandler, AudioAdmissionOwner
 from src.runtime.cancellation import (
@@ -917,16 +910,56 @@ def _audio_engine_feature_flags() -> dict[str, Any]:
     }
 
 
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "PodcastService": ("src.podcasts.service", "PodcastService"),
+    "PodcastProcessor": ("src.podcasts.processor", "PodcastProcessor"),
+    "MeetingFinalizer": ("src.meeting_finalizer", "MeetingFinalizer"),
+    "LiveMeetingSegment": ("src.meeting_live_stt", "LiveMeetingSegment"),
+    "MeetingLiveTranscriber": ("src.meeting_live_stt", "MeetingLiveTranscriber"),
+    "create_meeting_smart_turn_analyzer": ("src.meeting_live_stt", "create_meeting_smart_turn_analyzer"),
+}
+
+
+def _lazy_export(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    mod_name, attr_name = _LAZY_EXPORTS[name]
+    value = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _env_flag_enabled(name: str) -> bool:
     return (os.getenv(name, "") or "").strip().lower() in {"1", "true", "yes", "on", "enabled"}
 
 
+def _env_flag_override(name: str) -> bool | None:
+    raw = (os.getenv(name, "") or "").strip().lower()
+    if raw in {"0", "false", "no", "off", "disabled"}:
+        return False
+    if raw in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    return None
+
+
 def _prewarm_models_on_startup() -> bool:
-    return bool(Config.MIC_ALWAYS_ON) or _env_flag_enabled("SCRIBER_PREWARM_MODELS_ON_STARTUP")
+    override = _env_flag_override("SCRIBER_PREWARM_MODELS_ON_STARTUP")
+    if override is not None:
+        return override
+    return bool(Config.MIC_ALWAYS_ON)
 
 
 def _prewarm_stt_on_startup() -> bool:
-    return bool(Config.MIC_ALWAYS_ON) or _env_flag_enabled("SCRIBER_PREWARM_STT_ON_STARTUP")
+    override = _env_flag_override("SCRIBER_PREWARM_STT_ON_STARTUP")
+    if override is not None:
+        return override
+    return bool(Config.MIC_ALWAYS_ON)
 
 
 def _should_force_process_exit_after_shutdown() -> bool:
@@ -1029,6 +1062,14 @@ def _runtime_feature_flags() -> dict[str, Any]:
 
 
 def _rust_audio_fallback_circuit_diagnostics() -> dict[str, Any]:
+    if "src.microphone" not in sys.modules:
+        return {
+            "available": True,
+            "open": False,
+            "reason": "unloaded",
+            "remainingSeconds": None,
+            "cooldownSeconds": None,
+        }
     try:
         from src.microphone import rust_audio_fallback_circuit_diagnostics
 
@@ -3753,7 +3794,12 @@ class ScriberWebController:
         self._outlook_calendar = OutlookCalendarService(call_shell_ipc, Config.OUTLOOK_CLIENT_ID)
         self._speaker_model = WeSpeakerModel()
         self._speaker_diarizer = SherpaOnnxDiarizer()
-        stale_voice_temp = MeetingFinalizer.cleanup_stale_voice_reprocess_temp(data_dir() / "meetings")
+        meetings_dir = data_dir() / "meetings"
+        stale_voice_temp = (
+            _lazy_export("MeetingFinalizer").cleanup_stale_voice_reprocess_temp(meetings_dir)
+            if meetings_dir.is_dir()
+            else 0
+        )
         if stale_voice_temp:
             logger.info(
                 "Removed {} stale local Meeting voice-processing temp directorie(s)",
@@ -3771,10 +3817,11 @@ class ScriberWebController:
         self._meeting_tasks: dict[str, asyncio.Task] = {}
         self._meeting_import_tasks: dict[str, asyncio.Task] = {}
         self._meeting_import_upload_tasks: dict[str, asyncio.Task] = {}
-        self._meeting_live_transcribers: dict[str, MeetingLiveTranscriber] = {}
+        self._meeting_live_transcribers: dict[str, Any] = {}
         self._meeting_capture_watchdogs: dict[str, asyncio.Task] = {}
         self._meeting_last_level_broadcast: dict[tuple[str, str], float] = {}
         self._meeting_detection_task: asyncio.Task | None = None
+        self._meeting_detection_wake = asyncio.Event()
         self._meeting_retention_task: asyncio.Task | None = None
         self._meeting_detection: dict[str, Any] | None = None
         self._dismissed_meeting_detections: set[str] = set()
@@ -3991,6 +4038,12 @@ class ScriberWebController:
     async def _meeting_detection_loop(self) -> None:
         last_signature = ""
         while not self._shutting_down:
+            if not self._clients:
+                self._meeting_detection = None
+                self._meeting_detection_wake.clear()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._meeting_detection_wake.wait(), timeout=60.0)
+                continue
             try:
                 if self._is_listening or self._is_stopping or self._meeting_store.active() is not None:
                     self._meeting_detection = None
@@ -4032,7 +4085,7 @@ class ScriberWebController:
                 raise
             except Exception as exc:
                 logger.debug("Meeting detection polling warning: {}", type(exc).__name__)
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(10.0)
 
     def get_meeting_detection(self) -> dict[str, Any]:
         detection = copy.deepcopy(self._meeting_detection)
@@ -4276,7 +4329,10 @@ class ScriberWebController:
     async def _mic_watchdog_loop(self) -> None:
         try:
             while True:
-                await asyncio.sleep(self._mic_watchdog_interval_seconds)
+                interval = self._mic_watchdog_interval_seconds
+                if not self._is_listening and not self._is_stopping and interval >= 1.0:
+                    interval = max(30.0, interval)
+                await asyncio.sleep(interval)
                 try:
                     await self._run_mic_watchdog_check()
                 except asyncio.CancelledError:
@@ -5073,7 +5129,7 @@ class ScriberWebController:
             return
 
         selection = metadata.get("deviceSelection", {})
-        live_preview_ref: dict[str, MeetingLiveTranscriber | None] = {"transcriber": None}
+        live_preview_ref: dict[str, Any] = {"transcriber": None}
         try:
             async with ownership.setup_lock:
                 if ownership.loss_requested:
@@ -9287,6 +9343,9 @@ class ScriberWebController:
             self._client_send_locks.setdefault(ws, asyncio.Lock())
             self._client_count = len(self._clients)
             self._clients_dirty = True
+        wake = getattr(self, "_meeting_detection_wake", None)
+        if wake is not None:
+            wake.set()
 
     async def remove_client(self, ws: web.WebSocketResponse) -> None:
         async with self._clients_lock:
@@ -14915,6 +14974,9 @@ class ScriberWebController:
     def begin_shutdown(self) -> None:
         """Close admission to new work before the asynchronous drain."""
         self._shutting_down = True
+        wake = getattr(self, "_meeting_detection_wake", None)
+        if wake is not None:
+            wake.set()
         self._cancel_pending_live_mic_start()
         self._cancel_live_mic_start_transition()
         self._retry_scheduler.cancel(cancel_running=True)
@@ -15022,7 +15084,7 @@ class ScriberWebController:
             byte_size = int((await asyncio.to_thread(path.stat)).st_size)
             if expected_bytes is None or byte_size != int(expected_bytes):
                 raise ValueError("Meeting import artifact size changed before workspace commit.")
-            digest = await asyncio.to_thread(MeetingFinalizer._sha256_file, path)
+            digest = await asyncio.to_thread(_lazy_export("MeetingFinalizer")._sha256_file, path)
             if not expected_sha256 or not hmac.compare_digest(digest, expected_sha256):
                 raise ValueError("Meeting import artifact checksum changed before workspace commit.")
 
@@ -15149,7 +15211,9 @@ class ScriberWebController:
                     reason = classify_ffmpeg_stderr(stderr.decode("utf-8", errors="replace"))
                     raise ValueError(f"Meeting audio could not be prepared ({reason}).")
                 await to_thread_cancellation_barrier(os.replace, normalized_part, normalized_path)
-                normalized_hash = await to_thread_cancellation_barrier(MeetingFinalizer._sha256_file, normalized_path)
+                normalized_hash = await to_thread_cancellation_barrier(
+                    _lazy_export("MeetingFinalizer")._sha256_file, normalized_path
+                )
                 record = await to_thread_cancellation_barrier(
                     store.mark_prepared,
                     import_id,
@@ -15490,7 +15554,7 @@ class ScriberWebController:
                 "Reading retained speaker samples locally",
             )
         )
-        finalizer = MeetingFinalizer(
+        finalizer = _lazy_export("MeetingFinalizer")(
             self._meeting_store,
             data_dir() / "meetings",
             _create_scriber_pipeline,
@@ -16964,7 +17028,7 @@ class ScriberWebController:
                     )
 
                 ownership.capture_id, native_sources = _validated_meeting_native_capture_payload(native_payload)
-                live_preview_ref: dict[str, MeetingLiveTranscriber | None] = {"transcriber": None}
+                live_preview_ref: dict[str, Any] = {"transcriber": None}
                 async with ownership.setup_lock:
                     if ownership.loss_requested:
                         raise _MeetingCaptureSetupError(
@@ -17439,7 +17503,7 @@ class ScriberWebController:
                 if isinstance(source, dict):
                     source["timelineOffsetMs"] = max(int(source.get("timelineOffsetMs", 0) or 0), gap_end_ms)
 
-            live_preview_ref: dict[str, MeetingLiveTranscriber | None] = {"transcriber": None}
+            live_preview_ref: dict[str, Any] = {"transcriber": None}
 
             def recorder_callback(source, pcm, _header):
                 return self.on_meeting_pcm(meeting_id, live_preview_ref["transcriber"], source, pcm)
@@ -17658,7 +17722,7 @@ class ScriberWebController:
             for source in sources:
                 if isinstance(source, dict):
                     source["timelineOffsetMs"] = gap_end_ms
-            live_preview_ref: dict[str, MeetingLiveTranscriber | None] = {"transcriber": None}
+            live_preview_ref: dict[str, Any] = {"transcriber": None}
             async with ownership.setup_lock:
                 if ownership.loss_requested:
                     raise _MeetingCaptureSetupError(
@@ -18090,14 +18154,14 @@ class ScriberWebController:
         meeting: dict[str, Any],
         *,
         timeline_offsets: dict[str, int] | None = None,
-    ) -> MeetingLiveTranscriber:
+    ) -> Any:
         if meeting["liveProvider"] != "soniox":
             raise ValueError(f"Meeting live provider is not supported: {meeting['liveProvider']}")
         api_key = Config.get_api_key("soniox")
         if not api_key:
             raise ValueError("Soniox API key is missing. Add it in Settings before starting a meeting.")
 
-        async def on_segment(segment: LiveMeetingSegment) -> None:
+        async def on_segment(segment: Any) -> None:
             item = {
                 "id": segment.id,
                 "meetingId": meeting["id"],
@@ -18129,11 +18193,11 @@ class ScriberWebController:
         smart_turn_analyzer = None
         if meeting.get("smartTurnEnabled"):
             try:
-                smart_turn_analyzer = await asyncio.to_thread(create_meeting_smart_turn_analyzer)
+                smart_turn_analyzer = await asyncio.to_thread(_lazy_export("create_meeting_smart_turn_analyzer"))
             except Exception as exc:
                 logger.warning("Meeting Smart Turn V3 unavailable; using provider endpoints: {}", type(exc).__name__)
 
-        transcriber = MeetingLiveTranscriber(
+        transcriber = _lazy_export("MeetingLiveTranscriber")(
             meeting_id=meeting["id"],
             api_key=api_key,
             model=Config.SONIOX_RT_MODEL,
@@ -18162,7 +18226,7 @@ class ScriberWebController:
     def on_meeting_pcm(
         self,
         meeting_id: str,
-        transcriber: MeetingLiveTranscriber | None,
+        transcriber: Any | None,
         source: str,
         pcm: bytes,
     ) -> None:
@@ -18266,7 +18330,7 @@ class ScriberWebController:
                 on_fallback=fallback_notice,
             )
 
-        finalizer = MeetingFinalizer(
+        finalizer = _lazy_export("MeetingFinalizer")(
             self._meeting_store,
             data_dir() / "meetings",
             _create_scriber_pipeline,
@@ -21473,11 +21537,12 @@ def create_app(controller: ScriberWebController) -> web.Application:
     register_file_transcription_routes(app, controller=controller)
     register_podcast_routes(
         app,
-        factory=lambda: PodcastService(
+        factory=lambda: _lazy_export("PodcastService")(
             data_dir() / "podcasts",
-            PodcastProcessor(controller),
+            _lazy_export("PodcastProcessor")(controller),
             notify=getattr(controller, "broadcast", None),
         ),
+        should_start_immediately=lambda: (data_dir() / "podcasts" / "subscriptions.db").is_file(),
     )
 
     register_onnx_routes(app, controller=controller)

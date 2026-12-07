@@ -12,7 +12,7 @@ use crate::redaction::hash_sensitive_identifier;
 #[cfg(windows)]
 use std::{
     ffi::c_void,
-    sync::mpsc::{self, RecvTimeoutError, Sender},
+    sync::mpsc::{self, Sender},
     thread::{self, JoinHandle},
 };
 
@@ -160,9 +160,15 @@ pub struct NativeDeviceEventDebouncer {
     last_emit_at: Option<Instant>,
 }
 
+#[cfg(windows)]
+enum NativeMonitorSignal {
+    Event(NativeDeviceEvent),
+    Stop,
+}
+
 pub struct NativeDeviceEventMonitorHandle {
     #[cfg(windows)]
-    stop_tx: Option<Sender<()>>,
+    stop_tx: Option<Sender<NativeMonitorSignal>>,
     #[cfg(windows)]
     join_handle: Option<JoinHandle<()>>,
 }
@@ -242,7 +248,7 @@ impl Default for NativeDeviceEventStatus {
 impl Drop for NativeDeviceEventMonitorHandle {
     fn drop(&mut self) {
         if let Some(stop_tx) = self.stop_tx.take() {
-            let _ = stop_tx.send(());
+            let _ = stop_tx.send(NativeMonitorSignal::Stop);
         }
         if let Some(join_handle) = self.join_handle.take() {
             let _ = join_handle.join();
@@ -946,13 +952,13 @@ where
         return Ok(None);
     }
 
-    let (event_tx, event_rx) = mpsc::channel::<NativeDeviceEvent>();
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (signal_tx, signal_rx) = mpsc::channel::<NativeMonitorSignal>();
+    let stop_tx = signal_tx.clone();
     let join_handle = thread::Builder::new()
         .name("native-device-events".to_string())
         .spawn(move || {
             if let Err(err) =
-                run_native_device_event_thread(event_tx, event_rx, stop_rx, &mut on_event, &mut log)
+                run_native_device_event_thread(signal_tx, signal_rx, &mut on_event, &mut log)
             {
                 record_native_device_monitor_error(&err);
                 log(format!("native device event monitor stopped: {err}"));
@@ -987,9 +993,8 @@ where
 
 #[cfg(windows)]
 fn run_native_device_event_thread<F, L>(
-    event_tx: Sender<NativeDeviceEvent>,
-    event_rx: mpsc::Receiver<NativeDeviceEvent>,
-    stop_rx: mpsc::Receiver<()>,
+    signal_tx: Sender<NativeMonitorSignal>,
+    signal_rx: mpsc::Receiver<NativeMonitorSignal>,
     on_event: &mut F,
     log: &mut L,
 ) -> Result<(), String>
@@ -1006,7 +1011,7 @@ where
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .map_err(|err| format!("MMDeviceEnumerator creation failed: {err}"))?;
-        let client: IMMNotificationClient = AudioEndpointNotificationClient { event_tx }.into();
+        let client: IMMNotificationClient = AudioEndpointNotificationClient { signal_tx }.into();
         unsafe {
             enumerator
                 .RegisterEndpointNotificationCallback(&client)
@@ -1016,12 +1021,10 @@ where
         log("native device event monitor registered".to_string());
         record_native_device_monitor_registered();
         let mut debouncer = NativeDeviceEventDebouncer::new();
-        loop {
-            if stop_rx.try_recv().is_ok() {
-                break;
-            }
-            match event_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(event) => {
+        while let Ok(signal) = signal_rx.recv() {
+            match signal {
+                NativeMonitorSignal::Stop => break,
+                NativeMonitorSignal::Event(event) => {
                     if !event.should_forward() {
                         record_native_device_monitor_event(&event, "ignoredRender");
                     } else if debouncer.should_emit(&event, Instant::now()) {
@@ -1031,8 +1034,6 @@ where
                         record_native_device_monitor_event(&event, "debounced");
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
 
@@ -1053,7 +1054,7 @@ where
 #[cfg(windows)]
 #[windows::core::implement(IMMNotificationClient)]
 struct AudioEndpointNotificationClient {
-    event_tx: Sender<NativeDeviceEvent>,
+    signal_tx: Sender<NativeMonitorSignal>,
 }
 
 #[cfg(windows)]
@@ -1119,7 +1120,7 @@ impl AudioEndpointNotificationClient_Impl {
             role,
             hash_endpoint_id(&endpoint),
         );
-        let _ = self.event_tx.send(event);
+        let _ = self.signal_tx.send(NativeMonitorSignal::Event(event));
     }
 }
 

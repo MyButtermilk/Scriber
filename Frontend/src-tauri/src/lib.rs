@@ -85,7 +85,7 @@ const BACKEND_START_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKEND_START_TIMEOUT_ENV: &str = "SCRIBER_BACKEND_START_TIMEOUT_MS";
 const BACKEND_UNHEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKEND_UNHEALTHY_TIMEOUT_ENV: &str = "SCRIBER_BACKEND_UNHEALTHY_TIMEOUT_MS";
-const BACKEND_SUPERVISOR_INTERVAL: Duration = Duration::from_secs(2);
+const BACKEND_SUPERVISOR_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 const BACKEND_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 const BACKEND_TERMINATE_TIMEOUT: Duration = Duration::from_secs(2);
 const BACKEND_TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -1416,7 +1416,13 @@ impl BackendManager {
         // Phase 2: blocking probes outside the lock. A public health response alone
         // cannot prove that an existing process belongs to this shell instance: a
         // stale Scriber backend can occupy the default port with a different token.
-        let health = health_ready(port);
+        // Skip the blocking TCP probe on cold start when we are forced to spawn our
+        // own managed child and none exists yet.
+        let health = if child_pid.is_none() && force_managed {
+            false
+        } else {
+            health_ready(port)
+        };
         let authenticated = if health && child_pid.is_none() && !force_managed {
             authenticated_backend_ready(&access)
         } else {
@@ -4949,6 +4955,7 @@ fn start_backend_supervisor(app: AppHandle) {
         let mut hotkey_refreshed_after_ready = false;
         let mut last_hotkey_refresh_error: Option<String> = None;
         let mut tray_refreshed_after_ready = false;
+        let mut not_ready_ticks: u32 = 0;
         while let Some(manager) = app.try_state::<BackendManager>() {
             let status = manager.ensure_started();
             if backend_status_changes.observe(&status) {
@@ -4988,7 +4995,23 @@ fn start_backend_supervisor(app: AppHandle) {
                 last_hotkey_refresh_error = None;
                 tray_refreshed_after_ready = false;
             }
-            std::thread::sleep(BACKEND_SUPERVISOR_INTERVAL);
+            let sleep_interval = if !status.ready {
+                not_ready_ticks = not_ready_ticks.saturating_add(1);
+                if not_ready_ticks <= 20 {
+                    Duration::from_millis(50)
+                } else if not_ready_ticks <= 40 {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_millis(250)
+                }
+            } else if !hotkey_refreshed_after_ready || !tray_refreshed_after_ready {
+                not_ready_ticks = 0;
+                Duration::from_millis(500)
+            } else {
+                not_ready_ticks = 0;
+                BACKEND_SUPERVISOR_IDLE_INTERVAL
+            };
+            std::thread::sleep(sleep_interval);
         }
     });
 }
@@ -5545,6 +5568,14 @@ fn spawn_backend(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Keep managed desktop backend idle memory lean by opting out of eager
+    // startup ML/STT imports unless the user or harness explicitly set them.
+    if env::var_os("SCRIBER_PREWARM_MODELS_ON_STARTUP").is_none() {
+        command.env("SCRIBER_PREWARM_MODELS_ON_STARTUP", "0");
+    }
+    if env::var_os("SCRIBER_PREWARM_STT_ON_STARTUP").is_none() {
+        command.env("SCRIBER_PREWARM_STT_ON_STARTUP", "0");
+    }
     for name in [
         PYTHON_JIT_ENV,
         PYTHON_GIL_ENV,

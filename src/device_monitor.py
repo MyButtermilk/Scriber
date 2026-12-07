@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 import re
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from importlib import import_module
 from importlib.util import find_spec
@@ -65,6 +67,7 @@ def _load_sounddevice_once() -> Any | None:
 
 _DEVICE_GUARD_LOCK = threading.RLock()
 _ACTIVE_STREAMS = 0
+_STREAM_IDLE_WAKE_EVENTS: weakref.WeakSet[threading.Event] = weakref.WeakSet()
 
 _EXCLUDE_PATTERNS = (
     "soundmapper",
@@ -101,8 +104,13 @@ def mark_stream_started() -> None:
 
 def mark_stream_stopped() -> None:
     global _ACTIVE_STREAMS
+    wake_events: list[threading.Event] = []
     with _DEVICE_GUARD_LOCK:
         _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
+        if _ACTIVE_STREAMS == 0:
+            wake_events = list(_STREAM_IDLE_WAKE_EVENTS)
+    for event in wake_events:
+        event.set()
 
 
 def get_active_stream_count() -> int:
@@ -341,6 +349,9 @@ class DeviceMonitor:
         self._signature: tuple[tuple[str, str], ...] = tuple()
 
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        with _DEVICE_GUARD_LOCK:
+            _STREAM_IDLE_WAKE_EVENTS.add(self._wake_event)
         self._thread: threading.Thread | None = None
         self._pending_refresh_at = 0.0
         self._pending_refresh_reason = ""
@@ -370,7 +381,15 @@ class DeviceMonitor:
         self._pycaw_notification_base = _NoopNotificationClient
         self._comtypes_module = None
 
-        if sys.platform.startswith("win"):
+        # When supervised by the Tauri shell with native Rust IMMNotificationClient
+        # events enabled, skip loading pycaw/comtypes (+10 MB RAM, +400 ms startup)
+        # because the shell forwards capture-device hints over /api/microphones/refresh-hint.
+        _native_events_env = (os.getenv("SCRIBER_NATIVE_DEVICE_EVENTS", "auto") or "auto").strip().lower()
+        _shell_owns_native_device_events = (
+            (os.getenv("SCRIBER_RUNTIME_MODE", "") or "").strip().lower() == "tauri-supervised"
+            and _native_events_env not in {"0", "false", "no", "off", "disabled"}
+        )
+        if sys.platform.startswith("win") and not _shell_owns_native_device_events:
             try:
                 from pycaw.callbacks import MMNotificationClient  # type: ignore
                 from pycaw.pycaw import AudioUtilities  # type: ignore
@@ -412,6 +431,7 @@ class DeviceMonitor:
             if self._thread and self._thread.is_alive():
                 return
             self._stop_event.clear()
+            self._wake_event.clear()
             self._thread = threading.Thread(
                 target=self._run,
                 name="device-monitor",
@@ -423,6 +443,7 @@ class DeviceMonitor:
     def stop(self) -> None:
         with self._lifecycle_lock:
             self._stop_event.set()
+            self._wake_event.set()
             thread = self._thread
             if thread and thread.is_alive():
                 thread.join(timeout=2.0)
@@ -592,6 +613,7 @@ class DeviceMonitor:
         if scheduled:
             mode = "portaudio" if force_portaudio_refresh else "non-invasive"
             logger.debug(f"[DeviceMonitor] refresh scheduled ({reason}, {mode})")
+        self._wake_event.set()
 
     def _defer_refresh_until_idle(self, *, trigger: str) -> None:
         should_log = False
@@ -604,6 +626,7 @@ class DeviceMonitor:
                 self._deferred_refresh_trigger = trigger
         if should_log:
             logger.debug(f"[DeviceMonitor] refresh deferred until active stream stops ({trigger})")
+        self._wake_event.set()
 
     def _take_deferred_refresh_trigger_if_idle(self) -> str | None:
         if get_active_stream_count() > 0:
@@ -748,7 +771,7 @@ class DeviceMonitor:
             self._poll_seconds = self._current_poll_seconds()
             next_poll_at = time.monotonic() + self._poll_seconds
 
-            while not self._stop_event.wait(0.1):
+            while not self._stop_event.is_set():
                 now = time.monotonic()
                 pending_refresh = self._take_due_refresh(now)
                 if pending_refresh is not None:
@@ -763,10 +786,27 @@ class DeviceMonitor:
                 if deferred_trigger:
                     self._refresh_devices(trigger=deferred_trigger, force=False)
 
+                now = time.monotonic()
                 if now >= next_poll_at:
                     self._poll_seconds = self._current_poll_seconds()
                     next_poll_at = now + self._poll_seconds
                     self._refresh_devices(trigger="poll", force=False, refresh_portaudio=False)
+                    now = time.monotonic()
+
+                with self._state_lock:
+                    next_due = self._pending_refresh_at
+                    deferred_waiting = self._refresh_deferred_until_idle
+                next_wake = next_poll_at
+                if next_due > 0.0 and next_due < next_wake:
+                    next_wake = next_due
+                wait_seconds = max(0.0, next_wake - now)
+                if deferred_waiting and wait_seconds > 0.25:
+                    wait_seconds = 0.25
+                if self._stop_event.is_set():
+                    break
+                if wait_seconds > 0.0:
+                    self._wake_event.wait(timeout=wait_seconds)
+                    self._wake_event.clear()
         finally:
             self._teardown_native_notifications()
 
