@@ -47,7 +47,15 @@ def test_meeting_speech_smoke_uses_puppeteer_against_real_webview2() -> None:
     assert "requestFailureKinds" in driver
     assert "let browserDiagnosticsArmed = false;" in driver
     assert 'data-websocket-connected="true"' in driver
-    meetings_page = _read("Frontend/client/src/pages/Meetings.tsx")
+    meetings_page = "\n".join(
+        [
+            _read("Frontend/client/src/pages/Meetings.tsx"),
+            *(
+                p.read_text(encoding="utf-8")
+                for p in sorted((REPO_ROOT / "Frontend/client/src/components/meeting").glob("*.ts*"))
+            ),
+        ]
+    )
     websocket_context = _read("Frontend/client/src/contexts/WebSocketContext.tsx")
     assert 'console.error("WebSocket error:"' not in websocket_context
     assert 'console.debug("WebSocket transport error; automatic reconnect is pending.")' in websocket_context
@@ -278,7 +286,15 @@ def test_every_driver_phase_is_mapped_and_preserved_by_the_orchestrator() -> Non
 def test_meeting_speech_smoke_keeps_pcm_in_explicit_synthetic_path() -> None:
     powershell = _read("scripts/smoke_meeting_tts_puppeteer.ps1")
     generator = _read("scripts/generate_meeting_tts_fixture.py")
-    sidecar = _read("Frontend/src-tauri/src/audio_sidecar.rs")
+    sidecar = "\n".join(
+        [
+            _read("Frontend/src-tauri/src/audio_sidecar.rs"),
+            *(
+                p.read_text(encoding="utf-8")
+                for p in sorted((REPO_ROOT / "Frontend/src-tauri/src").glob("audio_sidecar_*.rs"))
+            ),
+        ]
+    )
     fixture_env = "SCRIBER_RUST_AUDIO_SYNTHETIC_MIC_PCM_S16LE_48000_MONO_PATH"
     live_mic_fixture_env = "SCRIBER_RUST_AUDIO_SYNTHETIC_LIVE_MIC_PCM_S16LE_16000_MONO_PATH"
 

@@ -347,7 +347,13 @@ def test_explicit_azure_mai_process_override_survives_retired_default_migration(
 
 def test_frontend_and_backend_post_processing_fallback_model_lists_match():
     settings_source = (
-        Path(__file__).resolve().parents[1] / "Frontend" / "client" / "src" / "pages" / "Settings.tsx"
+        Path(__file__).resolve().parents[1]
+        / "Frontend"
+        / "client"
+        / "src"
+        / "components"
+        / "settings"
+        / "settings-catalog.ts"
     ).read_text(encoding="utf-8")
     values_block = re.search(
         r"const POST_PROCESSING_FALLBACK_MODEL_VALUES = new Set<string>\(\[(.*?)\]\);",

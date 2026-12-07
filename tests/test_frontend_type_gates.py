@@ -48,6 +48,18 @@ def assert_source_contains_tokens(source: str, expected: str) -> None:
     source_token_sequence_position(source, expected)
 
 
+def _settings_sources() -> str:
+    client = REPO_ROOT / "Frontend" / "client" / "src"
+    files = [client / "pages" / "Settings.tsx", *sorted((client / "components" / "settings").glob("*.ts*"))]
+    return "\n".join(path.read_text(encoding="utf-8") for path in files)
+
+
+def _meetings_sources() -> str:
+    client = REPO_ROOT / "Frontend" / "client" / "src"
+    files = [client / "pages" / "Meetings.tsx", *sorted((client / "components" / "meeting").glob("*.ts*"))]
+    return "\n".join(path.read_text(encoding="utf-8") for path in files)
+
+
 def test_desktop_window_manifest_supports_custom_titlebar() -> None:
     config = json.loads((REPO_ROOT / "Frontend" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
     window = config["app"]["windows"][0]
@@ -79,7 +91,7 @@ def test_main_webview_reports_only_bounded_long_task_timings() -> None:
 
 
 def test_settings_put_commits_the_server_response_to_the_global_query_cache() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+    source = _settings_sources()
     update_section = source[source.index("const updateSettings =") : source.index("const saveCustomVocabulary =")]
 
     parsed_response = "const updatedSettings = (await res.json()) as SettingsResponse;"
@@ -250,7 +262,7 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 
 
 def test_settings_microphones_use_shared_api_types() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+    source = _settings_sources()
     websocket_source = (REPO_ROOT / "Frontend" / "client" / "src" / "contexts" / "WebSocketContext.tsx").read_text(
         encoding="utf-8"
     )
@@ -291,7 +303,7 @@ def test_settings_microphones_use_shared_api_types() -> None:
 
 
 def test_settings_provider_help_links_are_safe_external_links() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+    source = _settings_sources()
 
     expected_links = [
         'openai: { href: "https://platform.openai.com/api-keys"',
@@ -327,8 +339,9 @@ def test_settings_provider_help_links_are_safe_external_links() -> None:
     assert 'value: "z-ai/glm-5.3-flash:nitro"' in source
     assert 'label: "GLM 5.3 Flash Nitro"' in source
     assert "aaLanguageBenchmarkDetail(0.1, 57, localeTag, t)" in source
-    assert 'provider="OpenRouter"' in source
-    assert 'if (provider === "OpenRouter") apiKeys.openrouter = openRouterKey;' in source
+    assert 'provider: "OpenRouter"' in source
+    assert 'apiKeyField: "openrouter"' in source
+    assert 'apiKeys[spec.apiKeyField] = apiKeyValues[provider] || "";' in source
 
 
 def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
@@ -373,7 +386,7 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert "border-red-200 bg-red-50/95" in source
     assert "const isProcessing = isVisiblyProcessing(item);" not in source
     assert "youtubePreferCaptions" in api_types
-    settings_source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+    settings_source = _settings_sources()
     assert 'label={t("YouTube captions first")}' in settings_source
     assert "youtubePreferCaptions" in settings_source
     assert settings_source.index('id="settings-summaries"') < settings_source.index(
@@ -431,7 +444,7 @@ def test_youtube_async_start_only_navigates_while_the_user_is_still_on_youtube()
 
 def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> None:
     backend_source = (REPO_ROOT / "Frontend" / "client" / "src" / "lib" / "backend.ts").read_text(encoding="utf-8")
-    settings_source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+    settings_source = _settings_sources()
     visualizer_helper_source = (REPO_ROOT / "Frontend" / "client" / "src" / "lib" / "visualizer-settings.ts").read_text(
         encoding="utf-8"
     )
@@ -445,7 +458,8 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert 'parsed.pathname === "/ws" || parsed.pathname.startsWith("/api/")' in backend_source
 
     assert "await updateSettings({ favoriteMic: newFavorite });" in settings_source
-    assert "await updateSettings({ hotkey });" in settings_source
+    assert "await updateSettings({ [field]: value });" in settings_source
+    assert 'saveHotkeySetting("hotkey", hotkey,' in settings_source
     assert 'await updateSettings({ mode: mode === "press_hold" ? "push_to_talk" : "toggle" });' in settings_source
     assert "onSave={(count) => updateSettings({ visualizerBarCount: count })}" in settings_source
     assert "await onSave(count);" in settings_source
@@ -460,7 +474,7 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
 
 
 def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+    source = _settings_sources()
 
     assert "function hotkeyDisplayFromKeyboardEvent" in source
     assert "const hotkeyCaptureRef = useRef<HTMLDivElement | null>(null);" in source
@@ -469,11 +483,13 @@ def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:
     assert "void setGlobalHotkeyCaptureActive(false).catch" in source
     assert "await setGlobalHotkeyCaptureActive(false);" in source
     assert "await refreshGlobalHotkey();" in source
-    assert "hotkeyCaptureRef.current?.focus()" in source
+    assert "captureRef.current?.focus()" in source
+    assert "hotkeyCaptureRef," in source
     assert 'window.addEventListener("keydown", handleWindowKeyDown, true)' in source
     assert 'window.removeEventListener("keydown", handleWindowKeyDown, true)' in source
     assert 'event.key === "Escape"' in source
-    assert 'aria-label={t("Hotkey capture area")}' in source
+    assert "aria-label={captureAriaLabel}" in source
+    assert 'captureAriaLabel={t("Hotkey capture area")}' in source
     assert 'useState("Ctrl + Shift + D")' in source
     assert 'useState("Ctrl + Shift + F")' in source
     assert 'useState("Ctrl + Shift + M")' in source
@@ -484,14 +500,14 @@ def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:
 
 
 def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state() -> None:
-    meetings = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Meetings.tsx").read_text(encoding="utf-8")
+    meetings = _meetings_sources()
     note_autosave = (
         REPO_ROOT / "Frontend" / "client" / "src" / "components" / "meeting" / "useMeetingNotesAutosave.ts"
     ).read_text(encoding="utf-8")
     note_editor = (
         REPO_ROOT / "Frontend" / "client" / "src" / "components" / "meeting" / "MeetingNotesEditor.tsx"
     ).read_text(encoding="utf-8")
-    settings = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Settings.tsx").read_text(encoding="utf-8")
+    settings = _settings_sources()
 
     assert "const chatQuestionStore = useTextDraftStore();" in meetings
     assert meetings.count('chatQuestionStore.set("");') == 2
@@ -544,8 +560,8 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
 
 def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmation() -> None:
     client = REPO_ROOT / "Frontend" / "client" / "src"
-    settings = (client / "pages" / "Settings.tsx").read_text(encoding="utf-8")
-    meetings = (client / "pages" / "Meetings.tsx").read_text(encoding="utf-8")
+    settings = _settings_sources()
+    meetings = _meetings_sources()
     assignments = (client / "components" / "meeting" / "SpeakerAttendeeAssignments.tsx").read_text(encoding="utf-8")
 
     assert "outlookDisconnectOpen" in settings
@@ -571,7 +587,7 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
 
 
 def test_meeting_workspace_guards_async_state_and_touch_delete_controls() -> None:
-    meetings = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Meetings.tsx").read_text(encoding="utf-8")
+    meetings = _meetings_sources()
 
     assert "min-[1100px]:pointer-events-none" in meetings
     assert "min-[1100px]:group-hover:pointer-events-auto" in meetings

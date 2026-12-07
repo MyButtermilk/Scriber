@@ -36,6 +36,12 @@ from src.core.provider_errors import (
     parse_provider_json_response,
     provider_transport_error,
 )
+from src.gladia_stt import (
+    transcribe_with_gladia_pre_recorded as transcribe_with_gladia_pre_recorded,
+)
+from src.runtime.audio_spool import (
+    pcm_stream_to_wav as _pcm_stream_to_wav,  # noqa: F401
+)
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited

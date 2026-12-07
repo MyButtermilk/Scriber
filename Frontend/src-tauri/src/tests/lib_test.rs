@@ -132,7 +132,12 @@ fn blocking_backend_and_hotkey_commands_never_run_on_the_main_ui_thread() {
     // thread. These commands probe health, stop/wait for processes, drain
     // audio sidecars, call backend HTTP, or re-register shortcuts.
     // Normalize a CRLF Windows checkout before matching declarations.
-    let source = include_str!("../lib.rs").replace("\r\n", "\n");
+    let source = format!(
+        "{}\n{}",
+        include_str!("../lib.rs"),
+        include_str!("../lib_commands.rs")
+    )
+    .replace("\r\n", "\n");
     for name in [
         "ensure_backend_running",
         "backend_status",
