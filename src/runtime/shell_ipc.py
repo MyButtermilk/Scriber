@@ -522,19 +522,22 @@ def _response_ack_line(
     )
 
 
-_WIN_IPC_CACHE: tuple[Any, Any, Any, Any, int] | None = None
+_WIN_IPC_CACHE: tuple[Any, Any, Any, Any, Any, int] | None = None
 _WIN_IPC_CACHE_LOCK = threading.Lock()
 
 
 def _get_win_ipc_bindings() -> tuple[Any, Any, Any, Any, int]:
+    import ctypes
+
     global _WIN_IPC_CACHE
+    windll_ctor = ctypes.WinDLL
     cached = _WIN_IPC_CACHE
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is windll_ctor:
+        return cached[1], cached[2], cached[3], cached[4], cached[5]
     with _WIN_IPC_CACHE_LOCK:
-        if _WIN_IPC_CACHE is not None:
-            return _WIN_IPC_CACHE
-        import ctypes
+        cached = _WIN_IPC_CACHE
+        if cached is not None and cached[0] is windll_ctor:
+            return cached[1], cached[2], cached[3], cached[4], cached[5]
         from ctypes import wintypes
 
         class _WinOverlapped(ctypes.Structure):
@@ -546,7 +549,7 @@ def _get_win_ipc_bindings() -> tuple[Any, Any, Any, Any, int]:
                 ("hEvent", wintypes.HANDLE),
             ]
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = windll_ctor("kernel32", use_last_error=True)
         kernel32.WaitNamedPipeW.restype = wintypes.BOOL
         kernel32.CreateFileW.restype = wintypes.HANDLE
         kernel32.CreateEventW.restype = wintypes.HANDLE
@@ -557,8 +560,11 @@ def _get_win_ipc_bindings() -> tuple[Any, Any, Any, Any, int]:
         kernel32.CancelIoEx.restype = wintypes.BOOL
         kernel32.CloseHandle.restype = wintypes.BOOL
         invalid_handle_value = int(ctypes.c_void_p(-1).value or -1)
-        _WIN_IPC_CACHE = (ctypes, wintypes, _WinOverlapped, kernel32, invalid_handle_value)
-        return _WIN_IPC_CACHE
+        # Only cache when using the real ctypes.WinDLL; tests monkeypatch
+        # ctypes.WinDLL with a fresh fake per test case.
+        if windll_ctor is getattr(ctypes, "WinDLL", None) and isinstance(windll_ctor, type):
+            _WIN_IPC_CACHE = (windll_ctor, ctypes, wintypes, _WinOverlapped, kernel32, invalid_handle_value)
+        return ctypes, wintypes, _WinOverlapped, kernel32, invalid_handle_value
 
 
 def _send_request_over_pipe_windows(
