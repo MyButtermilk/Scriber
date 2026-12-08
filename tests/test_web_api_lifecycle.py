@@ -119,6 +119,15 @@ def test_startup_prewarm_flags_still_opt_in_without_mic_always_on(monkeypatch):
     assert web_api._prewarm_stt_on_startup() is True
 
 
+def test_startup_prewarm_explicit_zero_overrides_mic_always_on(monkeypatch):
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", True, raising=False)
+    monkeypatch.setenv("SCRIBER_PREWARM_MODELS_ON_STARTUP", "0")
+    monkeypatch.setenv("SCRIBER_PREWARM_STT_ON_STARTUP", "off")
+
+    assert web_api._prewarm_models_on_startup() is False
+    assert web_api._prewarm_stt_on_startup() is False
+
+
 def test_soniox_stt_prewarm_uses_lazy_pipecat_runtime_import(monkeypatch):
     import_runtime = MagicMock()
     monkeypatch.setattr(web_api, "import_provider_runtime_module", import_runtime)

@@ -185,6 +185,8 @@ class RustAudioPrewarmManager:
         self._pending_stop_prewarm_id = ""
         self._prewarm_payload: dict[str, Any] = {}
         self._stream_signature: dict[str, Any] = {}
+        self._last_committed_prewarm_payload: dict[str, Any] = {}
+        self._last_committed_stream_signature: dict[str, Any] = {}
         self._route_generation = 0
         self._temporary_idle_prewarm = False
         self._paused_for_active_capture = False
@@ -927,6 +929,8 @@ class RustAudioPrewarmManager:
             if not prewarm_id or self._pending_adoption_prewarm_id != prewarm_id:
                 return False
             if self._prewarm_id == prewarm_id:
+                self._last_committed_prewarm_payload = dict(self._prewarm_payload)
+                self._last_committed_stream_signature = dict(self._stream_signature)
                 self._prewarm_id = ""
                 self._prewarm_payload = {}
                 self._stream_signature = {}
@@ -939,6 +943,81 @@ class RustAudioPrewarmManager:
                 prewarmIdHash=_hash_diagnostic_hint(prewarm_id),
             )
             return True
+
+    def adopt_demoted_prewarm(
+        self,
+        prewarm_id: str,
+        *,
+        payload: dict[str, Any] | None = None,
+    ) -> bool:
+        """Adopt an idle prewarm demoted in place from the active WASAPI capture.
+
+        Preserves the exact route lease and endpoint identity without repeating
+        PortAudio enumeration, ``audioEndpointInventory``, or spawning a second
+        sidecar process. Fails closed if device settings changed mid-capture.
+        """
+        normalized_id = str(prewarm_id or "").strip()
+        if not normalized_id:
+            return False
+        should_stop_orphan = False
+        with self._lock:
+            signature = dict(self._last_committed_stream_signature)
+            configured_device = str(getattr(Config, "MIC_DEVICE", "default") or "default")
+            favorite_mic = str(getattr(Config, "FAVORITE_MIC", "") or "")
+            config_matches = (
+                bool(signature)
+                and configured_device == str(signature.get("configured_device") or "default")
+                and favorite_mic == str(signature.get("favorite_mic") or "")
+                and int(signature.get("route_generation") or 0) == int(self._route_generation)
+            )
+            can_adopt = (
+                bool(Config.MIC_ALWAYS_ON)
+                and config_matches
+                and not self._paused_for_device_refresh
+                and not self._route_restart_in_progress
+                and not self._pending_stop_prewarm_id
+                and not self._prewarm_id
+            )
+            if not can_adopt:
+                should_stop_orphan = True
+            else:
+                self._active_capture_attached = False
+                self._paused_for_active_capture = False
+                self._pending_adoption_prewarm_id = ""
+                self._temporary_idle_prewarm = False
+                self._prewarm_id = normalized_id
+                self._stream_signature = signature
+                merged_payload = dict(self._last_committed_prewarm_payload)
+                if isinstance(payload, dict):
+                    merged_payload.update(
+                        {
+                            k: v
+                            for k, v in payload.items()
+                            if k
+                            in (
+                                "prewarmId",
+                                "nativeEndpointIdHash",
+                                "endpointSelection",
+                                "sidecarPid",
+                                "sidecarPathHash",
+                                "handoffMode",
+                            )
+                        }
+                    )
+                merged_payload["prewarmId"] = normalized_id
+                self._prewarm_payload = merged_payload
+                self._last_start_success = True
+                self._last_error = ""
+                self._record_transition_locked("demoted_from_capture", "in_place_demotion")
+                self._record_event_locked(
+                    "demoted_from_capture",
+                    "in_place_demotion",
+                    prewarmIdHash=_hash_diagnostic_hint(normalized_id),
+                )
+                return True
+        if should_stop_orphan:
+            self._stop_owned_prewarm(normalized_id, reason="demoted_prewarm_rejected")
+        return False
 
     def rollback_active_capture(self, prewarm_id: str) -> bool:
         """Release a failed adoption while retaining the session for validation."""

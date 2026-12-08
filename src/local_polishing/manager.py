@@ -30,7 +30,7 @@ from .hub import ArtifactDownloader, HuggingFaceArtifactDownloader
 from .runtime import CompletionResult, GenerationRuntime, GenerationRuntimeFactory, packaged_runtime_factories
 from .safety import (
     SafetyError,
-    load_policy_markers,
+    parse_policy_markers_bytes,
     protect_transcript,
     render_plain_sst,
     render_plain_text,
@@ -255,6 +255,41 @@ class LocalPolishing:
         }
         self._inference_count = 0
         self._closed = False
+        self._verified_policy_markers_cache: dict[tuple[Path, str], tuple[str, ...]] = {}
+
+    def _verify_and_read_policy_markers_sync(
+        self, policy_path: Path, artifact: ArtifactSpec, *, parse_markers: bool
+    ) -> tuple[str, ...] | None:
+        if policy_path.is_symlink() or not policy_path.is_file():
+            raise LocalPolishingError("artifact_not_regular", "downloaded artifact is not a regular file")
+        try:
+            raw = policy_path.read_bytes()
+        except OSError as error:
+            raise LocalPolishingError("artifact_not_regular", "downloaded artifact is not a regular file") from error
+        if len(raw) != artifact.byte_size:
+            raise LocalPolishingError("artifact_size_mismatch", "downloaded artifact size differs from the catalog")
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != artifact.sha256:
+            raise LocalPolishingError("artifact_hash_mismatch", "downloaded artifact hash differs from the catalog")
+        if not parse_markers:
+            return None
+        cache_key = (policy_path, digest)
+        cached = self._verified_policy_markers_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        markers = parse_policy_markers_bytes(raw)
+        self._verified_policy_markers_cache[cache_key] = markers
+        return markers
+
+    async def _verify_policy_cached(
+        self, policy_path: Path, artifact: ArtifactSpec, *, parse_markers: bool = False
+    ) -> tuple[str, ...] | None:
+        return await asyncio.to_thread(
+            self._verify_and_read_policy_markers_sync,
+            policy_path,
+            artifact,
+            parse_markers=parse_markers,
+        )
 
     def _require_variant(self, variant: str) -> CatalogVariant:
         if variant not in self._variants:
@@ -683,15 +718,17 @@ class LocalPolishing:
             assert descriptor.protection_policy_relative_path is not None
             policy_artifact = descriptor.artifact(descriptor.protection_policy_relative_path)
             policy_path = _safe_artifact_path(installation, descriptor.protection_policy_relative_path)
-            await asyncio.to_thread(_verify_file, policy_path, policy_artifact)
-            markers = await asyncio.to_thread(load_policy_markers, policy_path)
+            need_markers = descriptor.prompt_contract == "chat_template_v1"
+            markers = await self._verify_policy_cached(policy_path, policy_artifact, parse_markers=need_markers)
             # The production LFM was trained and evaluated on the raw source
             # transcript.  KEEP markers belong only to the retired SST/chat
             # contract; injecting them into plain_completion_v1 would create
             # an untrained prompt distribution and change the exact task input.
-            protected = (
-                protect_transcript(transcript, markers) if descriptor.prompt_contract == "chat_template_v1" else None
-            )
+            if need_markers:
+                assert markers is not None
+                protected = protect_transcript(transcript, markers)
+            else:
+                protected = None
         except SafetyError as error:
             return _fallback(error.code)
         except LocalPolishingError as error:

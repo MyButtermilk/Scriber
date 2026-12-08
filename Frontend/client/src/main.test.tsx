@@ -15,7 +15,7 @@ const boot = vi.hoisted(() => ({
 vi.mock("./lib/initial-backend-access", () => ({ loadInitialBackendAccess: boot.access }));
 
 vi.mock("react-dom/client", () => ({ createRoot: boot.createRoot }));
-vi.mock("@fontsource/inter/400.css", () => ({}));
+vi.mock("@fontsource/inter/latin-400.css", () => ({}));
 vi.mock("@carrot-kpi/switzer-font/latin-400.css", () => ({}));
 vi.mock("./index.css", () => ({}));
 vi.mock("./interface-polish.css", () => ({}));

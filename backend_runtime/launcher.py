@@ -25,11 +25,30 @@ from backend_runtime.contract import (
     RUNTIME_MANIFEST_NAME,
     RUNTIME_REQUIRED_IMPORTS,
 )
-from backend_runtime.installer_youtube_holdout_probe import run_frozen_probe
 from backend_runtime.runtime_policy import (
     RuntimePolicyError,
     validate_packaged_runtime_policy,
 )
+
+
+def run_frozen_probe(root: Path) -> int:
+    """Lazy wrapper so normal backend startup never imports YouTube probe/yt_dlp."""
+    try:
+        client_compat = importlib.import_module("src.yt_dlp_client_compat")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"src.yt_dlp_client_compat"}:
+            raise
+    else:
+        apply_overrides = getattr(client_compat, "apply_youtube_client_compat_overrides", None)
+        if callable(apply_overrides):
+            try:
+                apply_overrides()
+            except ModuleNotFoundError as exc:
+                if exc.name != "yt_dlp" and not str(exc.name or "").startswith("yt_dlp."):
+                    raise
+    from backend_runtime.installer_youtube_holdout_probe import run_frozen_probe as _run_frozen_probe
+
+    return int(_run_frozen_probe(root))
 
 
 class LayerValidationError(RuntimeError):
@@ -306,21 +325,6 @@ def _activate_application_layer(
     version_module = importlib.import_module("src.version")
     if getattr(version_module, "__version__", None) != app_manifest["applicationVersion"]:
         raise LayerValidationError("Application code version does not match its manifest.")
-    # Apply validated application-layer YouTube player/client overrides right
-    # after mounting the checksummed app layer, before any worker or probe use.
-    try:
-        client_compat = importlib.import_module("src.yt_dlp_client_compat")
-    except ModuleNotFoundError as exc:
-        if exc.name not in {"src.yt_dlp_client_compat"}:
-            raise
-    else:
-        apply_overrides = getattr(client_compat, "apply_youtube_client_compat_overrides", None)
-        if callable(apply_overrides):
-            try:
-                apply_overrides()
-            except ModuleNotFoundError as exc:
-                if exc.name != "yt_dlp" and not str(exc.name or "").startswith("yt_dlp."):
-                    raise
     return app_manifest
 
 

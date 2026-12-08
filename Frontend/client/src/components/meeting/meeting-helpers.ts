@@ -1,0 +1,184 @@
+import type { QueryClient } from "@tanstack/react-query";
+import { apiUrl } from "@/lib/backend";
+import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { isAutoMeetingTitle } from "@/lib/meeting-display";
+import { formatMeetingOffset } from "@/lib/meeting-playback";
+import type { TranslationValues } from "@/i18n";
+import type { MeetingImportJob, MeetingProcessingComponent, MeetingState } from "@/lib/api-types";
+
+export const GEMINI_KEY_FALLBACK_STATUS = "Gemini API key was rejected; continuing with OpenRouter fallback";
+export const OPEN_STATES = new Set<MeetingState>(["starting", "recording", "paused", "stopping", "finalizing", "analyzing"]);
+export const TERMINAL_MEETING_STATES = new Set<MeetingState>([
+  "ready",
+  "capture_failed",
+  "finalization_failed",
+  "analysis_failed",
+  "interrupted",
+  "discarded",
+]);
+export type MeetingWorkspaceView = "overview" | "transcript" | "decisions" | "actions" | "questions" | "notes" | "chat";
+export type MeetingReprocessMode = "speaker_identity" | "full_transcript";
+export type Translate = (source: string, values?: TranslationValues) => string;
+export type FormatDate = (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => string;
+export type FormatNumber = (value: number, options?: Intl.NumberFormatOptions) => string;
+export const MEETING_WORKSPACE_VIEWS: ReadonlyArray<readonly [MeetingWorkspaceView, string]> = [
+  ["overview", "Overview"],
+  ["transcript", "Transcript"],
+  ["decisions", "Decisions"],
+  ["actions", "Action items"],
+  ["questions", "Open questions"],
+  ["notes", "Notes"],
+  ["chat", "Ask meeting"],
+];
+
+export function processingComponentLabel(component: MeetingProcessingComponent | undefined, t: Translate): string {
+  if (!component) return t("Not recorded for this meeting");
+  if (!component.used) return t("Not used");
+  return [component.engine, component.model].filter(Boolean).join(" · ") || t("Used");
+}
+
+export function processingComponentModeLabel(
+  component: MeetingProcessingComponent | undefined,
+  t: Translate,
+  formatNumber: FormatNumber,
+): string {
+  if (!component) return "";
+  const labels: Record<string, string> = {
+    local_fallback: "Local fallback after transcription",
+    provider_native: "Included by the transcription provider",
+    audio_segmentation: "Used to find speech in the recording",
+    live_preview_boundaries: "Used for live-preview turn boundaries",
+    not_requested: "Not requested for this meeting",
+    failed_or_unavailable: "Requested, but failed or was unavailable",
+    ready_no_completed_turns: "Ready, but no complete turn required analysis",
+    no_live_session_evidence: "No completed live-session evidence was recorded",
+  };
+  const label = t(labels[component.mode] || component.mode.replaceAll("_", " "));
+  if (component.analysisCount)
+    return `${label} · ${t(component.analysisCount === 1 ? "{{count}} analysis" : "{{count}} analyses", { count: formatNumber(component.analysisCount) })}`;
+  if (component.failureCount)
+    return `${label} · ${t(component.failureCount === 1 ? "{{count}} failure" : "{{count}} failures", { count: formatNumber(component.failureCount) })}`;
+  return component.mode === "not_used" ? "" : label;
+}
+
+export function stateLabel(state: MeetingState, t: Translate): string {
+  const labels: Record<MeetingState, string> = {
+    starting: "Starting",
+    recording: "Recording",
+    paused: "Paused",
+    stopping: "Saving",
+    finalizing: "Creating transcript",
+    analyzing: "Creating meeting brief",
+    ready: "Ready",
+    capture_failed: "Recording stopped",
+    finalization_failed: "Transcript needs attention",
+    analysis_failed: "Meeting brief is not ready yet",
+    interrupted: "Recording interrupted",
+    discarded: "Discarded",
+  };
+  return t(labels[state]);
+}
+
+export function stateTone(state: MeetingState): string {
+  if (state === "recording") return "border-red-300/60 bg-red-500/10 text-red-700 dark:text-red-300";
+  if (["capture_failed", "finalization_failed", "analysis_failed", "interrupted"].includes(state)) {
+    return "border-amber-300/60 bg-amber-500/10 text-amber-800 dark:text-amber-200";
+  }
+  if (state === "ready") return "border-emerald-300/60 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200";
+  return "border-blue-300/60 bg-blue-500/10 text-blue-800 dark:text-blue-200";
+}
+
+export function formatMoment(value: string | null, formatDate: FormatDate): string {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "-";
+  return formatDate(date, { dateStyle: "medium", timeStyle: "short" });
+}
+
+/** Display-only title: the store's generated `Meeting YYYY-MM-DD` repeats the date shown beside it. */
+export function meetingDisplayTitle(title: string, t: Translate): string {
+  return isAutoMeetingTitle(title) ? t("Untitled meeting") : title;
+}
+
+/** Rows stay quiet when a meeting is ready; only deviating states are shown. */
+export function meetingRowStateTone(state: MeetingState): string {
+  if (state === "recording") return "text-red-700 dark:text-red-300";
+  if (["capture_failed", "finalization_failed", "analysis_failed", "interrupted"].includes(state)) {
+    return "text-amber-700 dark:text-amber-300";
+  }
+  return "text-foreground/70";
+}
+
+export function localCalendarDate(value = new Date()): string {
+  const year = value.getFullYear();
+  const month = String(value.getMonth() + 1).padStart(2, "0");
+  const day = String(value.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function localCalendarDayWindow(value = new Date()): { start: string; end: string } {
+  const start = new Date(value.getFullYear(), value.getMonth(), value.getDate());
+  const end = new Date(value.getFullYear(), value.getMonth(), value.getDate() + 1);
+  return { start: start.toISOString(), end: end.toISOString() };
+}
+
+export const formatOffset = formatMeetingOffset;
+
+export function formatImportDuration(seconds: number | null, t: Translate): string {
+  if (seconds == null || !Number.isFinite(seconds)) return t("Duration checked during import");
+  const rounded = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(rounded / 3600);
+  const minutes = Math.floor((rounded % 3600) / 60);
+  const remainder = rounded % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
+    : `${minutes}:${String(remainder).padStart(2, "0")}`;
+}
+
+export function formatImportBytes(bytes: number, formatNumber: FormatNumber): string {
+  if (bytes < 1024 * 1024) return `${formatNumber(Math.max(1, Math.round(bytes / 1024)))} KB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${formatNumber(bytes / (1024 * 1024), { minimumFractionDigits: 1, maximumFractionDigits: 1 })} MB`;
+  return `${formatNumber(bytes / (1024 * 1024 * 1024), { minimumFractionDigits: 2, maximumFractionDigits: 2 })} GB`;
+}
+
+export function formatCapacity(seconds: number | null | undefined, t: Translate, formatNumber: FormatNumber): string {
+  if (seconds == null || !Number.isFinite(seconds)) return t("Not verified");
+  const hours = Math.max(0, seconds) / 3_600;
+  if (hours >= 10) return `${formatNumber(Math.floor(hours))} h`;
+  if (hours >= 1) return `${formatNumber(hours, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} h`;
+  return `${formatNumber(Math.max(1, Math.floor(seconds / 60)))} min`;
+}
+
+export const TERMINAL_IMPORT_STATES = new Set(["failed", "canceled", "completed"]);
+
+export function importStateTone(state: MeetingImportJob["state"]): string {
+  if (state === "failed") return "text-amber-800 dark:text-amber-200";
+  if (state === "canceled") return "text-muted-foreground";
+  if (state === "finalizing" || state === "committing") return "text-blue-700 dark:text-blue-300";
+  return "text-primary";
+}
+
+
+export const MEETING_DETAIL_STALE_TIME_MS = 30_000;
+
+export async function fetchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetchWithTimeout(apiUrl(path), { credentials: "include", signal }, 15_000);
+  if (!response.ok) throw new Error(`Request failed (${response.status})`);
+  return response.json() as Promise<T>;
+}
+
+
+export function waitForRouteCommit(): Promise<void> {
+  return new Promise((resolve) => {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => resolve());
+    });
+  });
+}
+
+export function removeMeetingQueriesAfterRouteCommit(queryClient: QueryClient, meetingId: string): void {
+  void waitForRouteCommit().then(() => {
+    queryClient.removeQueries({ queryKey: ["/api/meetings", meetingId] });
+  });
+}

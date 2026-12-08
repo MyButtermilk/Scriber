@@ -1,0 +1,1425 @@
+"""Canonical transcript artifact leases/commits and file upload/transcription runners."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import sys
+from collections.abc import Awaitable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from src.api.file_transcription_routes import FileUploadPlan
+from src.api.upload_policy import file_upload_limits
+from src.audio_prepare import PreparedProviderAudio
+from src.core.error_taxonomy import ErrorCategory, classify_error_message
+from src.core.provider_errors import ProviderTransportError
+from src.data.job_store import JobType
+from src.data.transcript_artifact_store import (
+    ArtifactConflict,
+    ArtifactInputDraft,
+    AttemptRecord,
+    AttemptState,
+    RecoveryBundle,
+    SourceAssetState,
+)
+from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.runtime.provider_http import ProviderRequestAcceptanceUnknown
+from src.transcript_artifacts import (
+    FrozenTranscriptionRoute,
+    canonical_drafts,
+    duration_label_to_ms,
+    stage_units_from_local_segments,
+    stage_units_from_provider,
+)
+from src.web_api_helpers import _TranscriptionValidationError
+from src.web_api_models import TranscriptPersistenceError, TranscriptRecord
+
+
+def _wa() -> Any:
+    return sys.modules["src.web_api"]
+
+
+class _WebApiFileMediaMixin:
+    """Canonical transcript artifact leases/commits and file upload/transcription runners."""
+
+    def _begin_transcript_artifact(
+        self,
+        rec: TranscriptRecord,
+        route: FrozenTranscriptionRoute,
+        *,
+        recovery_attempt_id: str | None = None,
+        allow_unbound_recovery: bool | None = None,
+    ) -> tuple[AttemptRecord, str, RecoveryBundle | None]:
+        """Claim persisted evidence or create one fully frozen provider attempt."""
+        owner = f"web-{_wa().os.getpid()}-{uuid4().hex}"
+        if allow_unbound_recovery is None:
+            allow_unbound_recovery = rec.id not in self._job_ids_by_transcript
+        recovered = (
+            self._transcript_artifacts.get_recovery_bundle(recovery_attempt_id)
+            if recovery_attempt_id
+            else (
+                self._transcript_artifacts.latest_recoverable_for_transcript(rec.id) if allow_unbound_recovery else None
+            )
+        )
+        if recovered is not None:
+            if recovered.attempt.transcript_id != rec.id:
+                raise TranscriptPersistenceError("Provider-result attempt is bound to a different transcript")
+            claimed = self._transcript_artifacts.claim_recovery_bundle(
+                recovered.attempt.id,
+                owner=owner,
+                expected_version=recovered.attempt.state_version,
+                ttl_seconds=_wa()._TRANSCRIPT_ARTIFACT_LEASE_TTL_SECONDS,
+            )
+            if claimed.stage_result.units and claimed.stage_result.transcript_text.strip():
+                return claimed.attempt, owner, claimed
+            # Older/ambiguous failures may have persisted an empty normalized
+            # response. It is not useful paid evidence and must never poison all
+            # future attempts for this transcript.
+            self._transcript_artifacts.transition_attempt(
+                claimed.attempt.id,
+                expected_state=claimed.attempt.state,
+                expected_version=claimed.attempt.state_version,
+                new_state=AttemptState.FAILED,
+                lease_owner=owner,
+                error_code="empty_provider_result",
+                error_message="Provider returned no transcript text.",
+            )
+            owner = f"web-{_wa().os.getpid()}-{uuid4().hex}"
+
+        attempt = self._transcript_artifacts.create_attempt(
+            transcript_id=rec.id,
+            workload=route.workload,
+        )
+        self._transcript_artifacts.persist_route_snapshot(attempt.id, route.snapshot_draft())
+        attempt = self._transcript_artifacts.acquire_attempt_lease(
+            attempt.id,
+            owner=owner,
+            expected_version=attempt.state_version,
+            ttl_seconds=_wa()._TRANSCRIPT_ARTIFACT_LEASE_TTL_SECONDS,
+        )
+        for expected, target in (
+            (AttemptState.QUEUED, AttemptState.RESOLVING_SOURCE),
+            (AttemptState.RESOLVING_SOURCE, AttemptState.SOURCE_READY),
+            (AttemptState.SOURCE_READY, AttemptState.TRANSCRIBING),
+        ):
+            attempt = self._transcript_artifacts.transition_attempt(
+                attempt.id,
+                expected_state=expected,
+                expected_version=attempt.state_version,
+                new_state=target,
+                lease_owner=owner,
+            )
+        return attempt, owner, None
+
+    async def _begin_transcript_artifact_async(
+        self,
+        rec: TranscriptRecord,
+        route: FrozenTranscriptionRoute,
+        *,
+        recovery_attempt_id: str | None = None,
+    ) -> tuple[AttemptRecord, str, RecoveryBundle | None]:
+        """Run the complete attempt-claim transaction outside the aiohttp loop."""
+        begin_worker = (
+            asyncio.to_thread(
+                self._begin_transcript_artifact,
+                rec,
+                route,
+                recovery_attempt_id=recovery_attempt_id,
+            )
+            if recovery_attempt_id
+            else asyncio.to_thread(self._begin_transcript_artifact, rec, route)
+        )
+        result, pending_cancel = await await_with_delayed_cancellation(begin_worker)
+        if pending_cancel is not None:
+            attempt, owner, _recovery = result
+            await to_thread_cancellation_barrier(
+                self._terminate_artifact_attempt_before_result,
+                attempt,
+                owner=owner,
+                canceled=True,
+            )
+            raise pending_cancel
+        return result
+
+    async def _ensure_artifact_transcript_row(self, rec: TranscriptRecord) -> None:
+        """Persist the FK parent before an artifact attempt can be scheduled."""
+        last_error: Exception | None = None
+        for delay in _wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                await asyncio.to_thread(_wa().db.save_transcript, rec.to_public(include_content=True))
+                rec._persistence_failed = False
+                return
+            except Exception as exc:
+                last_error = exc
+        rec._persistence_failed = True
+        raise TranscriptPersistenceError(
+            f"Failed to create transcript artifact parent row: {last_error}"
+        ) from last_error
+
+    async def _await_with_artifact_lease(
+        self,
+        awaitable: Awaitable[Any],
+        *,
+        attempt: AttemptRecord,
+        owner: str,
+    ) -> Any:
+        """Keep a provider attempt owned while its immutable route is executing."""
+        stop = asyncio.Event()
+
+        async def heartbeat() -> None:
+            while True:
+                try:
+                    await asyncio.wait_for(
+                        stop.wait(),
+                        timeout=_wa()._TRANSCRIPT_ARTIFACT_LEASE_HEARTBEAT_SECONDS,
+                    )
+                    return
+                except TimeoutError:
+                    pass
+                renewed = False
+                for retry_index, delay_seconds in enumerate(_wa()._TRANSCRIPT_ARTIFACT_LEASE_RETRY_DELAYS_SECONDS):
+                    if delay_seconds:
+                        await asyncio.sleep(delay_seconds)
+                    try:
+                        # Provider completion changes ``state_version`` when its
+                        # durable result enters ``provider_result_ready``. Fetch
+                        # the live record on every renewal so one heartbeat can
+                        # protect source preparation, provider work, and local
+                        # post-processing across that transition.
+                        current = await asyncio.to_thread(
+                            self._transcript_artifacts.require_attempt,
+                            attempt.id,
+                        )
+                        if current.lease_owner != owner or current.state in {
+                            AttemptState.COMPLETED,
+                            AttemptState.SUPERSEDED,
+                            AttemptState.FAILED,
+                            AttemptState.CANCELED,
+                        }:
+                            return
+                        await asyncio.to_thread(
+                            self._transcript_artifacts.renew_attempt_lease,
+                            attempt.id,
+                            owner=owner,
+                            expected_version=current.state_version,
+                            ttl_seconds=_wa()._TRANSCRIPT_ARTIFACT_LEASE_TTL_SECONDS,
+                        )
+                        renewed = True
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        remaining = len(_wa()._TRANSCRIPT_ARTIFACT_LEASE_RETRY_DELAYS_SECONDS) - retry_index - 1
+                        log = _wa().logger.warning if remaining else _wa().logger.error
+                        log(
+                            "Transcript attempt lease heartbeat failed ({} retries remain): {}: {}",
+                            remaining,
+                            type(exc).__name__,
+                            exc,
+                        )
+                if not renewed:
+                    # A transient SQLite/CAS race should not permanently turn
+                    # off protection. The next interval remains inside the
+                    # normal lease window and retries from fresh state.
+                    continue
+
+        heartbeat_task = asyncio.create_task(heartbeat(), name=f"artifact_lease_{attempt.id}")
+        try:
+            return await awaitable
+        finally:
+            stop.set()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    def _start_transcript_artifact_lease_guard(
+        self,
+        *,
+        attempt: AttemptRecord,
+        owner: str,
+    ) -> tuple[asyncio.Event, asyncio.Task[Any]]:
+        """Protect one attempt continuously across all long workflow phases."""
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            self._await_with_artifact_lease(
+                stop.wait(),
+                attempt=attempt,
+                owner=owner,
+            ),
+            name=f"artifact_lease_guard_{attempt.id}",
+        )
+        return stop, task
+
+    @staticmethod
+    async def _stop_transcript_artifact_lease_guard(
+        stop: asyncio.Event,
+        task: asyncio.Task[Any],
+    ) -> None:
+        stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    def _terminate_artifact_attempt_before_result(
+        self,
+        attempt: AttemptRecord,
+        *,
+        owner: str,
+        canceled: bool,
+    ) -> None:
+        """Best-effort terminal CAS for work that produced no durable stage result."""
+        try:
+            current = self._transcript_artifacts.require_attempt(attempt.id)
+            if current.state not in {
+                AttemptState.QUEUED,
+                AttemptState.RESOLVING_SOURCE,
+                AttemptState.SOURCE_READY,
+                AttemptState.TRANSCRIBING,
+            }:
+                if (
+                    current.state
+                    not in {
+                        AttemptState.COMPLETED,
+                        AttemptState.SUPERSEDED,
+                        AttemptState.FAILED,
+                        AttemptState.CANCELED,
+                    }
+                    and current.lease_owner == owner
+                ):
+                    # Provider evidence is durable and recoverable. Do not mark
+                    # it canceled, but do release ownership immediately instead
+                    # of forcing recovery to wait for lease expiry.
+                    self._transcript_artifacts.release_attempt_lease(
+                        current.id,
+                        owner=owner,
+                        expected_version=current.state_version,
+                    )
+                return
+            self._transcript_artifacts.transition_attempt(
+                current.id,
+                expected_state=current.state,
+                expected_version=current.state_version,
+                new_state=AttemptState.CANCELED if canceled else AttemptState.FAILED,
+                lease_owner=owner,
+                error_code="canceled" if canceled else "provider_work_failed",
+                error_message=(
+                    "Transcription was canceled before a provider result was durable."
+                    if canceled
+                    else "Provider work ended before a normalized result was durable."
+                ),
+            )
+        except Exception as exc:
+            _wa().logger.debug("Could not finalize pre-result transcript attempt: {}", exc)
+
+    async def _terminate_artifact_attempt_before_result_async(
+        self,
+        attempt: AttemptRecord,
+        *,
+        owner: str,
+        canceled: bool,
+    ) -> None:
+        await to_thread_cancellation_barrier(
+            self._terminate_artifact_attempt_before_result,
+            attempt,
+            owner=owner,
+            canceled=canceled,
+        )
+
+    def _commit_transcript_artifact(
+        self,
+        rec: TranscriptRecord,
+        *,
+        attempt: AttemptRecord,
+        owner: str,
+        transcript_text: str,
+        units: Sequence[Any],
+        evidence: Mapping[str, Any],
+        source_asset_id: str = "",
+        compatibility_duration: str | None = None,
+    ) -> str:
+        """Persist provider evidence and atomically advance the canonical head."""
+        if attempt.state == AttemptState.TRANSCRIBING and (not str(transcript_text or "").strip() or not units):
+            snapshot = self._transcript_artifacts.get_route_snapshot(attempt.id)
+            _wa()._raise_empty_transcript(
+                snapshot.provider if snapshot is not None else "provider",
+                f"{attempt.workload} transcription",
+            )
+        if attempt.state == AttemptState.TRANSCRIBING:
+            stage, attempt = self._transcript_artifacts.persist_stage_result(
+                attempt.id,
+                expected_version=attempt.state_version,
+                transcript_text=transcript_text,
+                units=units,
+                evidence=evidence,
+                lease_owner=owner,
+            )
+        else:
+            stage = self._transcript_artifacts.get_stage_result(attempt.id)
+            if stage is None:
+                raise ArtifactConflict("Recoverable attempt is missing provider evidence.")
+            if not units:
+                units = stage.units
+
+        if not str(stage.transcript_text or transcript_text or "").strip() or not units:
+            snapshot = self._transcript_artifacts.get_route_snapshot(attempt.id)
+            _wa()._raise_empty_transcript(
+                snapshot.provider if snapshot is not None else "provider",
+                f"{attempt.workload} transcription",
+            )
+
+        if attempt.state == AttemptState.PROVIDER_RESULT_READY:
+            attempt = self._transcript_artifacts.transition_attempt(
+                attempt.id,
+                expected_state=AttemptState.PROVIDER_RESULT_READY,
+                expected_version=attempt.state_version,
+                new_state=AttemptState.CANONICALIZING,
+                lease_owner=owner,
+            )
+        elif attempt.state == AttemptState.DIARIZING:
+            attempt = self._transcript_artifacts.transition_attempt(
+                attempt.id,
+                expected_state=AttemptState.DIARIZING,
+                expected_version=attempt.state_version,
+                new_state=AttemptState.CANONICALIZING,
+                lease_owner=owner,
+            )
+        if attempt.state == AttemptState.CANONICALIZING:
+            attempt = self._transcript_artifacts.transition_attempt(
+                attempt.id,
+                expected_state=AttemptState.CANONICALIZING,
+                expected_version=attempt.state_version,
+                new_state=AttemptState.COMMITTING,
+                lease_owner=owner,
+            )
+        if attempt.state != AttemptState.COMMITTING:
+            raise ArtifactConflict(f"Attempt cannot commit from state {attempt.state.value}.")
+
+        inputs: list[ArtifactInputDraft] = []
+        if source_asset_id:
+            source_asset = self._transcript_artifacts.get_source_asset(source_asset_id)
+            if source_asset is not None:
+                inputs.append(
+                    ArtifactInputDraft(
+                        "source_asset",
+                        source_asset.id,
+                        source_asset.sha256,
+                        {"assetKind": source_asset.asset_kind},
+                    )
+                )
+        result = self._transcript_artifacts.commit_canonical_artifact(
+            attempt.id,
+            expected_attempt_version=attempt.state_version,
+            expected_head_generation=attempt.expected_head_generation,
+            segments=canonical_drafts(units),
+            duration=(
+                compatibility_duration
+                or _wa()._resolved_artifact_duration_label(
+                    rec.duration,
+                    units,
+                    evidence,
+                )
+            ),
+            inputs=inputs,
+            lease_owner=owner,
+        )
+        artifact = result.artifact
+        if artifact is None and result.head is not None:
+            artifact = self._transcript_artifacts.get_artifact(result.head.artifact_id)
+        if artifact is None:
+            raise ArtifactConflict("Canonical commit produced no readable artifact.")
+        return self._transcript_artifacts.render_legacy_content(artifact.segments)
+
+    async def _commit_transcript_artifact_async(
+        self,
+        rec: TranscriptRecord,
+        **kwargs: Any,
+    ) -> str:
+        """Observe a started canonical commit through its durable transaction boundary."""
+        resolved_duration = _wa()._resolved_artifact_duration_label(
+            rec.duration,
+            kwargs.get("units", ()),
+            kwargs.get("evidence", {}),
+        )
+        rendered, pending_cancel = await await_with_delayed_cancellation(
+            asyncio.to_thread(
+                self._commit_transcript_artifact,
+                rec,
+                compatibility_duration=resolved_duration,
+                **kwargs,
+            )
+        )
+        # Keep mutable TranscriptRecord ownership on the event-loop thread.
+        rec.duration = resolved_duration
+        rec.replace_content(rendered)
+        if pending_cancel is not None:
+            # The canonical head is already committed. Completing projection is
+            # safer than reporting a canceled job whose transcript is durable.
+            _wa().logger.debug("Cancellation arrived after canonical transcript commit; completing job")
+        return rendered
+
+    def _persist_provider_stage_before_local_diarization(
+        self,
+        *,
+        attempt: AttemptRecord,
+        owner: str,
+        transcript_text: str,
+        units: Sequence[Any],
+        evidence: Mapping[str, Any],
+    ) -> AttemptRecord:
+        if not str(transcript_text or "").strip() or not units:
+            snapshot = self._transcript_artifacts.get_route_snapshot(attempt.id)
+            _wa()._raise_empty_transcript(
+                snapshot.provider if snapshot is not None else "provider",
+                f"{attempt.workload} transcription",
+            )
+        _stage, persisted = self._transcript_artifacts.persist_stage_result(
+            attempt.id,
+            expected_version=attempt.state_version,
+            transcript_text=transcript_text,
+            units=units,
+            evidence=evidence,
+            lease_owner=owner,
+        )
+        return persisted
+
+    async def _persist_provider_stage_before_local_diarization_async(
+        self,
+        **kwargs: Any,
+    ) -> AttemptRecord:
+        return await to_thread_cancellation_barrier(
+            self._persist_provider_stage_before_local_diarization,
+            **kwargs,
+        )
+
+    async def _register_transcript_source_asset(
+        self,
+        rec: TranscriptRecord,
+        path: Path,
+        *,
+        asset_kind: str,
+    ) -> str:
+        resolved = path.resolve()
+        try:
+            relative = resolved.relative_to(_wa().data_dir().resolve()).as_posix()
+        except ValueError:
+            return ""
+        existing = self._transcript_artifacts.list_source_assets(rec.id)
+        for asset in existing:
+            if asset.state != SourceAssetState.PURGED and asset.relative_path == relative:
+                return asset.id
+
+        def digest_file() -> tuple[str, int]:
+            digest = hashlib.sha256()
+            byte_count = 0
+            with resolved.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    byte_count += len(chunk)
+            return digest.hexdigest(), byte_count
+
+        digest, byte_count = await asyncio.to_thread(digest_file)
+        asset = self._transcript_artifacts.add_source_asset(
+            transcript_id=rec.id,
+            source_track="mix",
+            asset_kind=asset_kind,
+            purpose="processing_only",
+            relative_path=relative,
+            sha256=digest,
+            byte_count=byte_count,
+        )
+        return asset.id
+
+    def _mark_source_assets_purge_pending(self, transcript_id: str) -> None:
+        for asset in self._transcript_artifacts.list_source_assets(transcript_id):
+            if asset.state == SourceAssetState.AVAILABLE:
+                self._transcript_artifacts.mark_source_asset_purge_pending(
+                    asset.id, expected_version=asset.state_version
+                )
+
+    def _mark_source_assets_purged(self, transcript_id: str, *, reason: str) -> None:
+        for asset in self._transcript_artifacts.list_source_assets(transcript_id):
+            if asset.state == SourceAssetState.PURGE_PENDING:
+                self._transcript_artifacts.mark_source_asset_purged(
+                    asset.id,
+                    expected_version=asset.state_version,
+                    tombstone_reason=reason,
+                )
+
+    @property
+    def file_upload_root(self) -> Path:
+        """Root owned by the File ingest domain before durable job hand-off."""
+
+        return self._downloads_dir / "files"
+
+    def plan_file_upload(self, *, source_is_video: bool) -> FileUploadPlan:
+        """Select one provider route and every byte limit used by this upload."""
+
+        provider = self._select_available_provider()
+        _wa()._validate_provider_ready(provider)
+        route = self._freeze_background_provider_route(
+            workload="file",
+            provider=provider,
+            language=_wa().Config.LANGUAGE or "auto",
+        )
+        return FileUploadPlan(
+            route=route,
+            limits=file_upload_limits(provider, source_is_video=source_is_video),
+        )
+
+    async def _persisted_file_upload_plan(
+        self,
+        rec: TranscriptRecord,
+        route: FrozenTranscriptionRoute,
+    ) -> FileUploadPlan | None:
+        """Load exact admission evidence; return ``None`` only for legacy jobs."""
+
+        job_id = self._job_ids_by_transcript.get(rec.id)
+        if not job_id:
+            # Focused internal callers that are not scheduled jobs retain the
+            # legacy live-config path below.
+            return None
+        job = await asyncio.to_thread(self._job_store.get, job_id)
+        if job is None:
+            raise TranscriptPersistenceError("File job is missing its durable upload plan")
+        evidence = job.payload.get("fileUploadPlan")
+        if evidence is None:
+            # Jobs persisted before schema v1 remain resumable.
+            return None
+        try:
+            return FileUploadPlan.from_durable_evidence(
+                route=route,
+                evidence=evidence,
+            )
+        except ValueError as exc:
+            raise TranscriptPersistenceError("File job has invalid durable upload plan evidence") from exc
+
+    async def start_file_transcription(
+        self,
+        file_path: Path,
+        original_filename: str,
+        *,
+        plan: FileUploadPlan,
+        transcript_id: str | None = None,
+    ) -> TranscriptRecord:
+        """Adopt an upload and bind it atomically to one durable queued job.
+
+        Ownership transfers at method entry. Before enqueue, every failure or
+        cancellation removes a Scriber-owned upload. Once enqueue commits, the
+        queued job keeps the source and is published/scheduled before this
+        method can deliver cancellation back to its caller.
+        """
+        rec: TranscriptRecord | None = None
+        history_published = False
+        job_scheduled = False
+        failure_reconciled = False
+
+        def adopt_durable_job() -> None:
+            """Make the in-process projection match an already committed job."""
+
+            nonlocal history_published, job_scheduled
+            if rec is None:
+                return
+            if not history_published:
+                self._add_to_history(rec)
+                history_published = True
+            if job_scheduled:
+                return
+            try:
+                self._schedule_file_job(rec, file_path)
+                job_scheduled = True
+            except Exception:
+                # The durable queue and source remain authoritative. A normal
+                # retry scan or the next process startup can reconcile them.
+                if rec.id in self._running_tasks:
+                    job_scheduled = True
+                    return
+                _wa().logger.exception(
+                    "Failed to schedule durable file job {}; queued source retained",
+                    rec.id,
+                )
+                try:
+                    self._schedule_retry_scan(0.0)
+                except Exception:
+                    _wa().logger.exception(
+                        "Failed to request reconciliation for durable file job {}",
+                        rec.id,
+                    )
+
+        async def release_unenqueued_source() -> None:
+            await self._cleanup_owned_file_source(file_path, reason="enqueue_failed")
+            if rec is None:
+                return
+            try:
+                await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
+            except Exception:
+                _wa().logger.exception(
+                    "Failed to remove transcript parent for unqueued file job {}",
+                    rec.id,
+                )
+
+        try:
+            if not file_path.exists():
+                raise ValueError("Uploaded file not found")
+
+            title = original_filename or file_path.name
+            duration_seconds, pending_cancel = await await_with_delayed_cancellation(
+                asyncio.to_thread(_wa()._probe_media_duration_seconds, file_path)
+            )
+            if pending_cancel is not None:
+                raise pending_cancel
+            duration_label = _wa()._format_duration(duration_seconds) if duration_seconds is not None else "--:--"
+            # Get file size for display
+            try:
+                file_size_bytes = file_path.stat().st_size
+                if file_size_bytes >= 1_000_000_000:
+                    file_size = f"{file_size_bytes / 1_000_000_000:.1f}GB"
+                elif file_size_bytes >= 1_000_000:
+                    file_size = f"{file_size_bytes / 1_000_000:.1f}MB"
+                elif file_size_bytes >= 1_000:
+                    file_size = f"{file_size_bytes / 1_000:.1f}KB"
+                else:
+                    file_size = f"{file_size_bytes}B"
+            except Exception:
+                file_size = ""
+
+            started_at = _wa().datetime.now()
+            rec = TranscriptRecord(
+                id=transcript_id or uuid4().hex,
+                title=title,
+                date=_wa()._format_date_label(started_at),
+                duration=duration_label,
+                status="processing",
+                type="file",
+                language=plan.route.language,
+                step="Queued",
+                source_url=str(file_path),
+                processing_started_at=started_at.isoformat(),
+            )
+            # Store file size in content temporarily for display
+            if file_size:
+                rec.channel = file_size  # Reuse channel field for file size display
+
+            async with self._resume_jobs_lock:
+                try:
+                    _, pending_cancel = await await_with_delayed_cancellation(self._ensure_artifact_transcript_row(rec))
+                    if pending_cancel is not None:
+                        raise pending_cancel
+
+                    await self._enqueue_background_job_async(
+                        rec,
+                        job_type=JobType.FILE,
+                        payload={
+                            "path": str(file_path),
+                            "title": rec.title,
+                            "language": rec.language,
+                            "originalFilename": original_filename,
+                            "executionRoute": self._job_execution_route(plan.route),
+                            "fileUploadPlan": plan.durable_evidence(),
+                        },
+                    )
+                    uncertain_job_id = self._uncertain_job_commits.get(rec.id)
+                    if uncertain_job_id == self._job_ids_by_transcript.get(rec.id):
+                        self._add_to_history(rec)
+                        history_published = True
+                        try:
+                            self._schedule_retry_scan(0.0)
+                        except Exception:
+                            _wa().logger.exception(
+                                "Failed to request reconciliation for uncertain file job {}",
+                                rec.id,
+                            )
+                        try:
+                            await self._broadcast_history_updated(
+                                record=rec,
+                                reason="job_admission_pending",
+                            )
+                        except Exception:
+                            _wa().logger.exception(
+                                "Failed to broadcast pending file job admission {}",
+                                rec.id,
+                            )
+                        return rec
+
+                    adopt_durable_job()
+                    self._emit_workflow_event(
+                        message="File job queued",
+                        event="api.job.created",
+                        workflow="file",
+                        stage="job_created",
+                        record=rec,
+                        milestone=True,
+                        outcome="queued",
+                    )
+                    await self._broadcast_history_updated(record=rec, reason="job_created")
+                    return rec
+                except BaseException:
+                    uncertain_job_id = self._uncertain_job_commits.get(rec.id)
+                    commit_uncertain = bool(
+                        uncertain_job_id and uncertain_job_id == self._job_ids_by_transcript.get(rec.id)
+                    )
+                    if commit_uncertain:
+                        if not history_published:
+                            self._add_to_history(rec)
+                            history_published = True
+                        try:
+                            self._schedule_retry_scan(0.0)
+                        except Exception:
+                            _wa().logger.exception(
+                                "Failed to request reconciliation for uncertain file job {}",
+                                rec.id,
+                            )
+                    elif rec.id in self._job_ids_by_transcript:
+                        adopt_durable_job()
+                    else:
+                        await _wa()._await_cleanup_barrier(release_unenqueued_source())
+                    failure_reconciled = True
+                    raise
+        except BaseException:
+            if not failure_reconciled:
+                await _wa()._await_cleanup_barrier(release_unenqueued_source())
+            raise
+
+    async def _transcribe_file_to_canonical_artifact(
+        self,
+        rec: TranscriptRecord,
+        file_path: Path,
+        *,
+        provider: str,
+        frozen_route: FrozenTranscriptionRoute | None = None,
+    ) -> str:
+        route = frozen_route or self._freeze_background_provider_route(
+            workload="file",
+            provider=provider,
+            language=rec.language,
+        )
+        recovered_content = await self._recover_bound_provider_result(rec, route)
+        if recovered_content is not None:
+            return recovered_content
+        if frozen_route is not None and _wa().supports_direct_file_upload(provider):
+            if not route.provider_audio_capability_id:
+                raise ValueError("The frozen provider/model route has no verified batch audio capability.")
+            upload_plan = await self._persisted_file_upload_plan(rec, route)
+            final_audio_max_bytes = (
+                upload_plan.final_audio_max_bytes
+                if upload_plan is not None
+                else file_upload_limits(provider, source_is_video=False).final_audio.max_bytes
+            )
+            async with _wa().prepare_provider_audio_file(
+                file_path,
+                provider=route.provider,
+                model=route.model,
+                max_bytes=final_audio_max_bytes,
+            ) as prepared:
+                exact_route = self._freeze_background_provider_route(
+                    workload="file",
+                    provider=route.provider,
+                    language=route.language,
+                    model=route.model,
+                    provider_route=route.provider_route,
+                    audio_input_format=prepared.selected_format.value,
+                    audio_selection_mode=prepared.selection_mode.value,
+                    audio_preparation_implementation=prepared.implementation,
+                    provider_region=route.provider_region,
+                    provider_endpoint_sha256=route.provider_endpoint_sha256,
+                )
+                exact_route = self._restore_response_contract(exact_route, self._job_execution_route(route))
+                await self._finalize_job_execution_route(rec, exact_route, prepared)
+                return await self._transcribe_file_route_to_canonical_artifact(
+                    rec,
+                    file_path,
+                    provider=provider,
+                    provider_file_path=prepared.path,
+                    route=exact_route,
+                    prepared_audio=prepared,
+                )
+
+        return await self._transcribe_file_route_to_canonical_artifact(
+            rec,
+            file_path,
+            provider=provider,
+            provider_file_path=file_path,
+            route=route,
+            prepared_audio=None,
+        )
+
+    async def _transcribe_file_route_to_canonical_artifact(
+        self,
+        rec: TranscriptRecord,
+        file_path: Path,
+        *,
+        provider: str,
+        provider_file_path: Path,
+        route: FrozenTranscriptionRoute,
+        prepared_audio: PreparedProviderAudio | None,
+    ) -> str:
+        await self._ensure_artifact_transcript_row(rec)
+        probed_duration_seconds = await asyncio.to_thread(_wa()._probe_media_duration_seconds, file_path)
+        duration_seconds = _wa()._resolved_media_duration_seconds(probed_duration_seconds, rec.duration)
+        if duration_seconds > 0.0:
+            rec.duration = _wa()._format_duration(duration_seconds)
+        _wa()._validate_provider_media_duration(
+            provider=provider,
+            model=route.model,
+            duration_seconds=duration_seconds,
+            workflow_label="file",
+        )
+        source_asset_id = await self._register_transcript_source_asset(rec, file_path, asset_kind="uploaded_audio")
+        attempt, owner, recovery = await self._begin_transcript_artifact_async(rec, route)
+        if recovery is not None:
+            content = await self._commit_transcript_artifact_async(
+                rec,
+                attempt=attempt,
+                owner=owner,
+                transcript_text=recovery.stage_result.transcript_text,
+                units=recovery.stage_result.units,
+                evidence=recovery.stage_result.evidence,
+                source_asset_id=source_asset_id,
+            )
+            if rec.id in self._job_ids_by_transcript:
+                await self._record_job_executed_route(rec, route)
+            return content
+        lease_guard_stop, lease_guard_task = self._start_transcript_artifact_lease_guard(
+            attempt=attempt,
+            owner=owner,
+        )
+
+        def on_transcription(text: str, is_final: bool) -> None:
+            if not is_final:
+                return
+            rec.append_final_text(text)
+
+        progress_stages: set[str] = set()
+
+        def on_progress(step: str) -> None:
+            rec.step = step
+            rec.updated_at = _wa().datetime.now().isoformat()
+            # Provider callbacks may contain dynamic text. Emit only bounded,
+            # recognized stage names once per attempt; never each poll/frame.
+            stage = next(
+                (
+                    value
+                    for prefix, value in (
+                        ("Preparing", "preparing"),
+                        ("Uploading", "uploading"),
+                        ("Processing", "provider_processing"),
+                        ("Retrieving", "retrieving"),
+                        ("Transcribing", "transcribing"),
+                        ("Completed", "provider_completed"),
+                    )
+                    if step.startswith(prefix)
+                ),
+                None,
+            )
+            if stage is not None and stage not in progress_stages:
+                progress_stages.add(stage)
+                self._emit_workflow_event(
+                    message="File transcription progress",
+                    event="file.progress",
+                    workflow="file",
+                    stage=stage,
+                    record=rec,
+                    provider=provider,
+                    outcome="progress",
+                )
+            self._spawn_detached_threadsafe(
+                lambda: self._broadcast_history_updated(record=rec, reason="progress"),
+                name="file_transcription_progress_broadcast",
+            )
+
+        pipeline: Any | None = None
+        provider_request_fence_persisted = False
+        provider_started = _wa().time.monotonic()
+        try:
+            pipeline = await _wa()._create_scriber_pipeline_off_loop(
+                service_name=provider,
+                on_status_change=None,
+                on_audio_level=None,
+                on_transcription=on_transcription,
+                on_progress=on_progress,
+                enable_speaker_diarization=True,
+                execution_route=route.execution_route(),
+                direct_file_expected_duration_seconds=duration_seconds,
+                provider_http_transport=getattr(self, "_provider_http_transport", None),
+            )
+            transcribe_timeout = self._pipeline_transcription_timeout_seconds(
+                pipeline,
+                env_key="SCRIBER_TIMEOUT_FILE_TRANSCRIBE_SEC",
+            )
+            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(rec, file_path, route)
+            provider_request_fence_persisted = await self._mark_job_provider_request_may_be_committed(
+                rec,
+                provider=provider,
+            )
+            if _wa().supports_direct_file_upload(provider):
+                if prepared_audio is None:
+                    provider_call = pipeline.transcribe_file_direct(str(provider_file_path))
+                else:
+                    provider_call = pipeline.transcribe_file_direct(
+                        str(provider_file_path),
+                        prepared_audio=prepared_audio,
+                    )
+            else:
+                provider_call = pipeline.transcribe_file(str(provider_file_path))
+            provider_started = _wa().time.monotonic()
+            self._emit_workflow_event(
+                message="File provider request started",
+                event="file.provider.started",
+                workflow="file",
+                stage="provider",
+                record=rec,
+                provider=provider,
+                outcome="started",
+            )
+            with _wa().logger.contextualize(
+                trace_id=self._trace_id_for(rec.id),
+                transcript_id=rec.id,
+                job_id=self._job_ids_by_transcript.get(rec.id),
+                workflow="file",
+                provider=provider,
+            ):
+                await self._await_with_timeout(
+                    provider_call,
+                    timeout_seconds=transcribe_timeout,
+                    timeout_label="File transcription",
+                )
+            self._emit_workflow_event(
+                message="File provider response received",
+                event="file.provider.completed",
+                workflow="file",
+                stage="provider",
+                record=rec,
+                provider=provider,
+                outcome="success",
+                duration_ms=(_wa().time.monotonic() - provider_started) * 1000,
+            )
+        except asyncio.CancelledError:
+            self._emit_workflow_event(
+                message="File provider stage canceled",
+                event="file.provider.canceled",
+                workflow="file",
+                stage="provider",
+                record=rec,
+                provider=provider,
+                outcome="cancelled",
+                duration_ms=(_wa().time.monotonic() - provider_started) * 1000,
+            )
+            await self._stop_transcript_artifact_lease_guard(
+                lease_guard_stop,
+                lease_guard_task,
+            )
+            await self._terminate_artifact_attempt_before_result_async(attempt, owner=owner, canceled=True)
+            raise
+        except Exception as exc:
+            self._emit_workflow_event(
+                message="File provider stage failed",
+                event="file.provider.failed",
+                workflow="file",
+                stage="provider",
+                record=rec,
+                provider=provider,
+                outcome="failure",
+                level="WARNING",
+                duration_ms=(_wa().time.monotonic() - provider_started) * 1000,
+                meta={
+                    "error_type": type(exc).__name__,
+                    **(exc.diagnostic_metadata() if isinstance(exc, ProviderTransportError) else {}),
+                },
+            )
+            await self._stop_transcript_artifact_lease_guard(
+                lease_guard_stop,
+                lease_guard_task,
+            )
+            await self._terminate_artifact_attempt_before_result_async(attempt, owner=owner, canceled=False)
+            request_may_be_committed = bool(getattr(pipeline, "_provider_request_started", False))
+            if provider_request_fence_persisted and not request_may_be_committed:
+                await self._mark_job_provider_request_safe_to_retry(
+                    rec,
+                    provider=provider,
+                )
+            # A complete HTTP rejection is known, even if billing remains
+            # uncertain. Keep the durable no-replay fence but retain the cause.
+            if request_may_be_committed and not (
+                isinstance(exc, ProviderTransportError) and exc.status is not None and exc.status >= 400
+            ):
+                raise ProviderRequestAcceptanceUnknown(provider) from exc
+            raise
+
+        try:
+            provider_text = rec.content_text()
+            provider_units, evidence = stage_units_from_provider(
+                provider=provider,
+                payload=getattr(pipeline, "last_structured_transcript_payload", None),
+                text=provider_text,
+                duration_ms=(
+                    max(1, round(duration_seconds * 1_000))
+                    if duration_seconds > 0.0
+                    else duration_label_to_ms(rec.duration, fallback_ms=0)
+                ),
+            )
+            attempt = await self._persist_provider_stage_before_local_diarization_async(
+                attempt=attempt,
+                owner=owner,
+                transcript_text=provider_text,
+                units=provider_units,
+                evidence=evidence,
+            )
+            await self._mark_job_provider_result_durable(
+                rec,
+                provider=provider,
+                attempt_id=attempt.id,
+            )
+            mark_result_durable = getattr(
+                pipeline,
+                "mark_provider_result_durable",
+                None,
+            )
+            if callable(mark_result_durable):
+                mark_result_durable()
+            local_segments = await self._apply_speaker_diarization_fallback(
+                rec,
+                provider=provider,
+                pipeline=pipeline,
+                audio_path=file_path,
+            )
+            units = stage_units_from_local_segments(local_segments) if local_segments else provider_units
+            if local_segments:
+                evidence = {
+                    **evidence,
+                    "localDiarizationApplied": True,
+                    "localSpeakerIntervals": len(units),
+                }
+            content = await self._commit_transcript_artifact_async(
+                rec,
+                attempt=attempt,
+                owner=owner,
+                transcript_text=provider_text,
+                units=units,
+                evidence=evidence,
+                source_asset_id=source_asset_id,
+            )
+            if rec.id in self._job_ids_by_transcript:
+                await self._record_job_executed_route(
+                    rec,
+                    route,
+                    prepared=prepared_audio,
+                )
+            return content
+        except asyncio.CancelledError:
+            await self._stop_transcript_artifact_lease_guard(
+                lease_guard_stop,
+                lease_guard_task,
+            )
+            await self._terminate_artifact_attempt_before_result_async(
+                attempt,
+                owner=owner,
+                canceled=True,
+            )
+            raise
+        except Exception as exc:
+            await self._stop_transcript_artifact_lease_guard(
+                lease_guard_stop,
+                lease_guard_task,
+            )
+            await self._terminate_artifact_attempt_before_result_async(
+                attempt,
+                owner=owner,
+                canceled=False,
+            )
+            retry_error = _wa()._retry_error_after_provider_result(
+                provider,
+                exc,
+                provider_result_received=True,
+                provider_result_attempt_id=attempt.id,
+            )
+            raise retry_error from exc
+        finally:
+            await self._stop_transcript_artifact_lease_guard(
+                lease_guard_stop,
+                lease_guard_task,
+            )
+
+    async def _run_file_transcription(
+        self,
+        rec: TranscriptRecord,
+        file_path: Path,
+        *,
+        provider: str,
+        frozen_route: FrozenTranscriptionRoute | None = None,
+    ) -> None:
+        """Run transcription on an uploaded file."""
+        if frozen_route is None:
+            frozen_route = self._scheduled_frozen_routes.get(rec.id)
+        workflow_started = _wa().time.monotonic()
+        provider_result_durable = False
+        rec.step = "Preparing audio..."
+        rec.updated_at = _wa().datetime.now().isoformat()
+        await self._broadcast_history_updated(record=rec, reason="progress")
+        self._emit_workflow_event(
+            message="File transcription started",
+            event="pipeline.transcription.started",
+            workflow="file",
+            stage="transcribing",
+            component="pipeline",
+            record=rec,
+            provider=provider,
+            milestone=True,
+            outcome="started",
+        )
+        try:
+            rec.step = "Transcribing..."
+            rec.updated_at = _wa().datetime.now().isoformat()
+            await self._broadcast_history_updated(record=rec, reason="progress")
+            transcribe_started = _wa().time.monotonic()
+            if frozen_route is None:
+                content = await self._transcribe_file_to_canonical_artifact(rec, file_path, provider=provider)
+            else:
+                content = await self._transcribe_file_to_canonical_artifact(
+                    rec,
+                    file_path,
+                    provider=provider,
+                    frozen_route=frozen_route,
+                )
+            provider_result_durable = True
+            if not content.strip():
+                _wa()._raise_empty_transcript(provider, "file transcription")
+            _wa().logger.info(f"File transcription completed: {len(content)} chars")
+            rec.status = "completed"
+            rec.step = "Completed"
+            rec.updated_at = _wa().datetime.now().isoformat()
+            auto_summary_task = self._claim_auto_summary_task(rec, content)
+            # Persist transcript immediately so a stuck/slow summarization
+            # cannot keep the transcript in memory-only state.
+            await self._save_transcript_to_db_async(
+                rec,
+                require_success=True,
+                terminal_parent_transition=True,
+            )
+            await self._broadcast_history_updated(record=rec, reason="transcript_completed")
+            self._emit_workflow_event(
+                message="File transcription completed",
+                event="pipeline.transcription.completed",
+                workflow="file",
+                stage="transcript_done",
+                component="pipeline",
+                record=rec,
+                provider=provider,
+                milestone=True,
+                duration_ms=(_wa().time.monotonic() - transcribe_started) * 1000,
+                outcome="success",
+                meta={"chars": len(content)},
+            )
+
+            # Auto-summarize if enabled
+            if auto_summary_task is not None:
+                try:
+                    from src.summarization import summarize_text
+
+                    rec.mark_summary_pending()
+                    await self._save_transcript_summary_state_async(rec, require_success=True)
+                    await self._broadcast_history_updated(record=rec, reason="summary_pending")
+                    summarize_started = _wa().time.monotonic()
+                    self._emit_workflow_event(
+                        message=f"Summary generation started ({_wa().Config.SUMMARIZATION_MODEL})",
+                        event="summary.generation.started",
+                        workflow="file",
+                        stage="summarizing",
+                        component="summarization",
+                        record=rec,
+                        provider=provider,
+                        milestone=True,
+                        outcome="started",
+                    )
+                    summary = await summarize_text(
+                        content,
+                        _wa().Config.SUMMARIZATION_MODEL,
+                        duration=rec.duration,
+                    )
+                    rec.mark_summary_completed(summary)
+                    await self._save_transcript_summary_state_async(
+                        rec,
+                        include_summary=True,
+                        require_success=True,
+                    )
+                    await self._broadcast_history_updated(record=rec, reason="summary_completed")
+                    _wa().logger.info(f"File auto-summarization completed: {len(rec.summary)} chars")
+                    self._emit_workflow_event(
+                        message="Summary generation completed",
+                        event="summary.generation.completed",
+                        workflow="file",
+                        stage="summary_done",
+                        component="summarization",
+                        record=rec,
+                        provider=provider,
+                        milestone=True,
+                        duration_ms=(_wa().time.monotonic() - summarize_started) * 1000,
+                        outcome="success",
+                        meta={"chars": len(rec.summary)},
+                    )
+                except asyncio.CancelledError:
+                    _wa().logger.info("File auto-summarization canceled after transcription completed")
+                    if rec.summary_status == "completed":
+                        await self._save_transcript_summary_state_async(rec, include_summary=True)
+                        await self._broadcast_history_updated(record=rec, reason="summary_completed")
+                    else:
+                        rec.mark_summary_failed("Summary canceled")
+                        await self._save_transcript_summary_state_async(rec)
+                        await self._broadcast_history_updated(record=rec, reason="summary_canceled")
+                except Exception as sum_err:
+                    _wa().logger.warning(
+                        "Auto-summarization failed (error_type={})",
+                        type(sum_err).__name__,
+                    )
+                    rec.mark_summary_failed(sum_err)
+                    await self._save_transcript_summary_state_async(rec)
+                    await self._broadcast_history_updated(record=rec, reason="summary_failed")
+                    self._emit_workflow_event(
+                        message="Summary generation failed",
+                        event="summary.generation.failed",
+                        workflow="file",
+                        stage="summarizing",
+                        level="WARNING",
+                        component="summarization",
+                        record=rec,
+                        provider=provider,
+                        outcome="failure",
+                        error_category=classify_error_message(str(sum_err)).value,
+                        meta={"error_type": type(sum_err).__name__},
+                    )
+                finally:
+                    self._unregister_summary_task(rec.id, auto_summary_task)
+        except (ValueError, ImportError) as exc:
+            _wa().logger.warning("File transcription rejected (error_type={})", type(exc).__name__)
+            self._record_provider_failure(provider, exc)
+            retry_error = _wa()._retry_error_after_provider_result(
+                provider,
+                exc,
+                provider_result_received=provider_result_durable,
+            )
+            if await self._schedule_retry_if_allowed(rec, retry_error):
+                return
+            rec.status = "failed"
+            rec.step = "Failed"
+            message = (
+                str(exc)
+                if isinstance(exc, _TranscriptionValidationError)
+                else self._provider_user_error(exc, provider=provider).message
+            )
+            rec.append_final_text(f"[Error] {message}")
+            self._emit_workflow_event(
+                message="File transcription failed",
+                event="api.job.failed",
+                workflow="file",
+                stage="job_failed",
+                level="ERROR",
+                record=rec,
+                provider=provider,
+                milestone=True,
+                outcome="failure",
+                error_category=(
+                    ErrorCategory.AUDIO_INVALID
+                    if isinstance(exc, _TranscriptionValidationError)
+                    else classify_error_message(str(exc))
+                ).value,
+                meta={"error_type": type(exc).__name__},
+            )
+        except TimeoutError as exc:
+            self._record_provider_failure(provider, exc)
+            retry_error = _wa()._retry_error_after_provider_result(
+                provider,
+                exc,
+                provider_result_received=provider_result_durable,
+            )
+            if await self._schedule_retry_if_allowed(rec, retry_error):
+                return
+            rec.status = "failed"
+            rec.step = "Failed"
+            rec.append_final_text("[Timeout] File transcription timed out. Please try again.")
+            self._emit_workflow_event(
+                message="File transcription timed out",
+                event="api.job.failed",
+                workflow="file",
+                stage="job_failed",
+                level="ERROR",
+                record=rec,
+                provider=provider,
+                milestone=True,
+                outcome="timeout",
+                error_category=classify_error_message(str(exc)).value,
+                meta={"error_type": type(exc).__name__},
+            )
+        except TranscriptPersistenceError as exc:
+            retry_error = _wa()._retry_error_after_provider_result(
+                provider,
+                exc,
+                provider_result_received=provider_result_durable,
+            )
+            if await self._schedule_retry_if_allowed(rec, retry_error):
+                return
+            rec.status = "failed"
+            rec.step = "Failed to save transcript"
+            rec.append_final_text("[Storage error] Failed to save transcript. Retry local completion.")
+            self._emit_workflow_event(
+                message="File transcript persistence failed",
+                event="api.job.failed",
+                workflow="file",
+                stage="job_failed",
+                level="ERROR",
+                record=rec,
+                provider=provider,
+                milestone=True,
+                outcome="failure",
+                error_category=ErrorCategory.INTERNAL_BUG.value,
+            )
+        except Exception as exc:
+            _wa().logger.error("File transcription failed (error_type={})", type(exc).__name__)
+            self._record_provider_failure(provider, exc)
+            retry_error = _wa()._retry_error_after_provider_result(
+                provider,
+                exc,
+                provider_result_received=provider_result_durable,
+            )
+            if await self._schedule_retry_if_allowed(rec, retry_error):
+                return
+            rec.status = "failed"
+            rec.step = "Failed"
+            provider_error = self._provider_user_error(exc, provider=provider)
+            message = provider_error.message
+            rec.append_final_text(f"[Error] {message}")
+            self._emit_workflow_event(
+                message=f"File job failed: {message}" if provider_error else "File job failed",
+                event="api.job.failed",
+                workflow="file",
+                stage="job_failed",
+                level="ERROR",
+                record=rec,
+                provider=provider,
+                milestone=True,
+                outcome="failure",
+                error_category=(provider_error.category if provider_error else classify_error_message(str(exc))).value,
+                meta={
+                    "error_type": type(exc).__name__,
+                    **(exc.diagnostic_metadata() if isinstance(exc, ProviderTransportError) else {}),
+                },
+            )
+        finally:
+            if rec.status != "processing" and rec.duration.strip() in {"", "--", "--:--", "-:--"}:
+                rec.duration = _wa()._format_duration(_wa().time.monotonic() - workflow_started)
+            if rec.status == "completed":
+                self._emit_workflow_event(
+                    message="File job completed",
+                    event="api.job.completed",
+                    workflow="file",
+                    stage="job_done",
+                    record=rec,
+                    provider=provider,
+                    milestone=True,
+                    duration_ms=(_wa().time.monotonic() - workflow_started) * 1000,
+                    outcome="success",
+                )
+            rec.updated_at = _wa().datetime.now().isoformat()
+            if rec.status != "completed" and not rec._persistence_failed:
+                await self._save_transcript_to_db_async(
+                    rec,
+                    terminal_parent_transition=rec.status in {"failed", "stopped"},
+                )
+            await self._broadcast_history_updated(record=rec, reason="job_done")

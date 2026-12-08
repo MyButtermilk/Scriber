@@ -356,3 +356,49 @@ def test_show_error_overlay_passes_owner_and_category(monkeypatch):
             },
         )
     ]
+
+
+def test_overlay_start_and_settings_sync_forward_visualizer_style_and_bar_count(monkeypatch):
+    from src.config import Config
+
+    calls = []
+
+    def fake_call(command, payload=None, **_kwargs):
+        calls.append((command, payload))
+        return _response(success=True, mode="recording", visible=True)
+
+    monkeypatch.setattr(native_overlay, "_tauri_overlay_enabled", lambda: True)
+    monkeypatch.setattr(native_overlay, "_call_overlay_response", fake_call)
+    monkeypatch.setattr(native_overlay, "_last_synced_visualizer_settings", None)
+    monkeypatch.setattr(Config, "OVERLAY_VISUALIZER_STYLE", "blue_flame")
+    monkeypatch.setattr(Config, "VISUALIZER_BAR_COUNT", 72)
+
+    overlay = native_overlay.RecordingOverlay()
+    overlay.start()
+    overlay.show()
+
+    monkeypatch.setattr(Config, "OVERLAY_VISUALIZER_STYLE", "energy_wave")
+    monkeypatch.setattr(Config, "VISUALIZER_BAR_COUNT", 48)
+    native_overlay.sync_overlay_visualizer_settings()
+    overlay.show_initializing()
+
+    assert calls == [
+        (
+            "overlayPrepare",
+            {
+                "mode": "initializing",
+                "visualizerStyle": "blue_flame",
+                "visualizerBarCount": 72,
+            },
+        ),
+        ("overlayShow", {"mode": "recording"}),
+        (
+            "overlayPrepare",
+            {
+                "mode": "initializing",
+                "visualizerStyle": "energy_wave",
+                "visualizerBarCount": 48,
+            },
+        ),
+        ("overlayShow", {"mode": "initializing"}),
+    ]

@@ -30,11 +30,16 @@
   release dependency cache hit.
 - Runtime is Windows-first. Linux/macOS support is mostly fallback/dev support.
 - Legacy Python tray/UI code was removed. The Tauri shell owns desktop UI,
-  tray/menu actions, global hotkeys, and the recording overlay.
-- The pre-created recording-overlay WebView must register its native event
-  listener before completing `native_overlay_renderer_ready`; that handshake
-  returns the authoritative current snapshot so a hotkey fired during lazy
-  renderer startup cannot leave a visible but transparent popup.
+  native Win32 tray/menu actions, global hotkeys, and the native Win32 layered
+  recording overlay (`win32_overlay.rs`).
+- On Windows, closing the `main` window to the tray destroys the `main`
+  WebView2 so tray-idle holds zero WebView2 renderer/GPU processes; `RunEvent::ExitRequested`
+  keeps the shell alive until explicit Quit, and `show_main_window` recreates
+  the `main` WebView2 lazily on demand.
+- On non-Windows fallbacks that still use a WebView recording overlay, the
+  overlay registers its native event listener before completing
+  `native_overlay_renderer_ready`; on Windows the native Win32 layered window
+  is ready immediately without a WebView.
 - Native lifecycle revisions order overlay events and renderer-ready snapshots.
   A hotkey preview has a UUID owner, is admitted only while hidden, and failure
   cleanup must compare that owner under the native mutation lane. It must never
@@ -49,9 +54,18 @@
 
 ### Backend and runtime
 
-- `src/web_api.py`: main aiohttp application composition and controller,
-  settings, jobs, transcript history, mic control, and the routes not yet split
-  into domain modules.
+- `src/web_api.py`: main aiohttp application facade and `ScriberWebController`
+  entry point, composed from cohesive domain modules (`src/web_api_helpers.py`,
+  `src/web_api_models.py`, `src/web_api_meeting_helpers.py`,
+  `src/web_api_device_prewarm.py`, `src/web_api_jobs_routes.py`,
+  `src/web_api_jobs_recovery.py`, `src/web_api_runtime_diagnostics.py`,
+  `src/web_api_ws_polishing.py`, `src/web_api_file_media.py`,
+  `src/web_api_youtube.py`, `src/web_api_live_mic_start.py`,
+  `src/web_api_live_mic_control.py`, `src/web_api_meeting_ops.py`,
+  `src/web_api_meeting_capture.py`, `src/web_api_meeting_session.py`,
+  `src/web_api_settings_transcripts.py`, `src/web_api_shutdown.py`,
+  `src/web_api_app.py`, and `src/web_api_server.py`) while preserving every
+  public/test export and lazy startup import boundary on `src.web_api`.
 - `src/api/` owns the HTTP route modules, WebSocket handling, shared app keys
   and authentication checks. File and Meeting imports share the upload policy.
   [YouTube browser sessions](../../src/api/youtube_browser_session.py) and
@@ -140,8 +154,12 @@
   must not materialize global audio state or a diarizer. The admission adapter
   is the only place this domain may coordinate Live Mic/Meeting/device-test
   conflicts, the shared native-audio lease, prewarm, or the global active flag.
-- `src/pipeline.py`: STT pipeline orchestration, provider factory, analyzer
-  cache, mic resolution, async/direct transcription.
+- `src/pipeline.py`: STT pipeline orchestration facade composed with
+  `src/pipeline_analyzers.py`, `src/pipeline_processors.py`,
+  `src/pipeline_stt_factory.py`, `src/pipeline_file_runner.py`, and
+  `src/pipeline_live_audio.py`.
+- `src/data/meeting_store.py`: durable Meeting SQLite store composed with
+  `src/data/meeting_store_{models,schema,audio,speakers,segments}.py`.
 - `src/mic_silence_stop.py`: optional session-local Silero silence observer for
   Live Mic (`micAutoStopEnabled`, default off; `micAutoStopSilenceSeconds`, 1–10,
   default 5). It passes PCM through without provider VAD/turn frames and requests
@@ -345,8 +363,10 @@
   when readiness, running/starting state, or backend URL changes. `RuntimeShell`
   consumes only the separate boolean `useBackendOnline` value so its parent
   render cannot reintroduce timestamp-driven renders of the routed pages.
-- `Frontend/client/src/pages/`: Live Mic, Meetings, YouTube, File, Podcasts, Settings,
-  Debug Console, Transcript Detail.
+- `Frontend/client/src/pages/`: Live Mic, Meetings (backed by
+  `components/meeting/`), YouTube, File, Podcasts, Settings (backed by
+  `components/settings/`), Debug Console, Transcript Detail (backed by
+  `components/transcript/`).
 - `Frontend/client/src/hooks/use-browser-youtube-import.ts` owns one-shot
   browser handoff consumption. It must subscribe to search-string changes so a
   second `scriber://` request is consumed even when the running app is already
@@ -401,7 +421,9 @@
   Tauri `set_ui_locale` bridge must keep native tray tooltips synchronized.
 - `Frontend/client/src/components/transcription-history-toolbar.tsx`: shared
   count/search/list-grid toolbar for Live Mic, YouTube, and File history.
-- `Frontend/client/src/index.css`: Tailwind v4 CSS-first design system. The six primary tabs
+- `Frontend/client/src/index.css`: Tailwind v4 CSS-first design system entry
+  point importing modular domain stylesheets under `Frontend/client/src/styles/`
+  (with Debug Console styles lazy-loaded in `DebugConsole.tsx`). The six primary tabs
   and the lazy Debug Console share the `app-page-shell` 1320 px desktop frame and expose a
   stable `data-page-shell` hook; do not introduce per-tab maximum widths.
   The main app viewport uses a document-owned, auto-hiding overlay scrollbar

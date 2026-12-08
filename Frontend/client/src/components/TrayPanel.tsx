@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { motion } from "motion/react";
 import { listen } from "@tauri-apps/api/event";
 import {
   CalendarClock,
@@ -160,9 +159,8 @@ function TrayRow({
 }) {
   const { resolvedTheme } = useTheme();
   return (
-    <motion.button
+    <button
       type="button"
-      whileTap={disabled ? undefined : { scale: 0.985 }}
       onClick={disabled ? undefined : onClick}
       disabled={disabled}
       className={cn(
@@ -223,7 +221,7 @@ function TrayRow({
         </span>
       ) : null}
       {trailing ? <span className="ml-2 shrink-0 text-slate-400 dark:text-slate-500">{trailing}</span> : null}
-    </motion.button>
+    </button>
   );
 }
 
@@ -240,9 +238,8 @@ function RecentTranscriptRow({
 }) {
   const { formatDate, formatLegacyDate, t } = useI18n();
   return (
-    <motion.button
+    <button
       type="button"
-      whileTap={disabled ? undefined : { scale: 0.985 }}
       onClick={onCopy}
       disabled={disabled}
       className={cn(
@@ -277,7 +274,7 @@ function RecentTranscriptRow({
           {copied ? t("Copied to clipboard") : compactTranscriptDetail(item, t, formatDate, formatLegacyDate)}
         </span>
       </span>
-    </motion.button>
+    </button>
   );
 }
 
@@ -698,12 +695,9 @@ export default function TrayPanel() {
 
   return (
     <main className="tray-panel flex h-screen w-screen items-center justify-center bg-transparent p-2 text-slate-950 antialiased dark:text-slate-100">
-      <motion.section
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+      <section
         className={cn(
-          "tray-panel-surface flex h-full w-full flex-col overflow-hidden rounded-[24px] border border-white/70 bg-[rgba(248,250,252,0.96)] p-4 shadow-[0_26px_70px_-34px_rgba(15,23,42,0.78),0_8px_24px_-20px_rgba(15,23,42,0.45)] backdrop-blur-2xl",
+          "tray-panel-surface flex h-full w-full flex-col overflow-hidden rounded-[24px] border border-white/70 bg-[rgba(248,250,252,0.96)] p-4 shadow-[0_26px_70px_-34px_rgba(15,23,42,0.78),0_8px_24px_-20px_rgba(15,23,42,0.45)]",
           "dark:border-white/[0.09] dark:bg-[rgba(26,29,35,0.97)] dark:shadow-[0_26px_70px_-34px_rgba(0,0,0,0.92),0_8px_24px_-20px_rgba(0,0,0,0.7),inset_0_1px_0_rgba(255,255,255,0.04)]",
         )}
       >
@@ -740,9 +734,8 @@ export default function TrayPanel() {
 
         {view === "main" && showUpdateInstallBanner ? (
           <div className="tray-panel-update shrink-0 pt-2.5">
-            <motion.button
+            <button
               type="button"
-              whileTap={installing || status.updateInstalling ? undefined : { scale: 0.985 }}
               onClick={installUpdate}
               disabled={installing || status.updateInstalling || !status.updateAvailable}
               className={cn(
@@ -766,7 +759,7 @@ export default function TrayPanel() {
                   {updateInstallDetail}
                 </span>
               </span>
-            </motion.button>
+            </button>
           </div>
         ) : null}
 
@@ -907,7 +900,7 @@ export default function TrayPanel() {
             {t(error || recentError)}
           </div>
         ) : null}
-      </motion.section>
+      </section>
     </main>
   );
 }

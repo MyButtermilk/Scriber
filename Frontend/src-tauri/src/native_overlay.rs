@@ -1,14 +1,18 @@
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 #[cfg(all(not(test), windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(test))]
+use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 #[cfg(not(test))]
-use std::{sync::mpsc, time::Duration};
+use std::time::Duration;
 #[cfg(not(test))]
-use tauri::{Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::Manager;
+#[cfg(all(not(test), not(windows)))]
+use tauri::{Emitter, LogicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(all(not(test), windows))]
 use tauri_winrt_notification::{Duration as ToastDuration, Toast};
 #[cfg(all(not(test), windows))]
@@ -19,16 +23,19 @@ use windows_core::HSTRING;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindowVisible};
 
 pub const OVERLAY_WINDOW_LABEL: &str = "recording-overlay";
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 pub const OVERLAY_EVENT: &str = "scriber-overlay-state";
 
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 const OVERLAY_WIDTH: f64 = 255.0;
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 const OVERLAY_HEIGHT: f64 = 78.0;
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 const OVERLAY_BOTTOM_MARGIN: f64 = 12.0;
 const MAX_FALLBACK_NOTIFICATION_EVENTS: usize = 100;
 #[cfg(all(not(test), windows))]
 const FALLBACK_NOTIFICATION_RESULT_TIMEOUT: Duration = Duration::from_millis(350);
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 const OVERLAY_UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(not(test))]
@@ -40,6 +47,8 @@ static FALLBACK_NOTIFICATION_HISTORY: OnceLock<Mutex<FallbackNotificationHistory
     OnceLock::new();
 #[cfg(all(not(test), windows))]
 static FALLBACK_NOTIFICATION_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(all(not(test), windows))]
+static PILL_STOP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Default)]
 struct FallbackNotificationHistory {
@@ -79,11 +88,14 @@ struct OverlayState {
     revision: u64,
     preview_id: Option<String>,
     owner_id: Option<String>,
+    retired_preview_ids: VecDeque<String>,
     mode: String,
     error_category: Option<String>,
     visible: bool,
     cursor_events_ignored: bool,
     last_rms: f64,
+    visualizer_style: String,
+    visualizer_bar_count: u32,
     window_created: bool,
     renderer_ready: bool,
     #[cfg_attr(test, allow(dead_code))]
@@ -96,11 +108,14 @@ impl Default for OverlayState {
             revision: 0,
             preview_id: None,
             owner_id: None,
+            retired_preview_ids: VecDeque::new(),
             mode: "hidden".to_string(),
             error_category: None,
             visible: false,
             cursor_events_ignored: true,
             last_rms: 0.0,
+            visualizer_style: "bars".to_string(),
+            visualizer_bar_count: 60,
             window_created: false,
             renderer_ready: false,
             position_initialized: false,
@@ -125,7 +140,7 @@ impl OverlayState {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OverlayEventPayload {
@@ -147,7 +162,47 @@ pub fn set_app_handle(app: tauri::AppHandle) {
 #[cfg(test)]
 pub fn set_app_handle(_app: tauri::AppHandle) {}
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn on_win32_overlay_click_stop() {
+    if PILL_STOP_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    struct StopLatchGuard;
+    impl Drop for StopLatchGuard {
+        fn drop(&mut self) {
+            PILL_STOP_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+    let _guard = StopLatchGuard;
+    if let Ok(app) = overlay_app_handle() {
+        if let Err(err) = crate::stop_live_recording_from_shell(&app) {
+            crate::write_shell_log(&format!("native overlay click stop failed: {err}"));
+        }
+    }
+}
+
+#[cfg(all(not(test), windows))]
+#[allow(dead_code)]
+pub fn create_overlay_window(_app: &tauri::App) -> tauri::Result<()> {
+    // Native Win32 layered overlay is lazily initialized on first prepare/show,
+    // avoiding any WebView2 process at startup or in tray-idle.
+    if let Err(err) = crate::win32_overlay::ensure_created(on_win32_overlay_click_stop) {
+        crate::write_shell_log(&format!("win32 native overlay init warning: {err}"));
+        return Ok(());
+    }
+    update_state(|state| {
+        state.window_created = true;
+        state.renderer_ready = true;
+        state.position_initialized = true;
+        state.cursor_events_ignored = true;
+    });
+    Ok(())
+}
+
+#[cfg(all(not(test), not(windows)))]
 #[allow(dead_code)]
 pub fn create_overlay_window(app: &tauri::App) -> tauri::Result<()> {
     if app.get_webview_window(OVERLAY_WINDOW_LABEL).is_some() {
@@ -158,8 +213,6 @@ pub fn create_overlay_window(app: &tauri::App) -> tauri::Result<()> {
     let window = WebviewWindowBuilder::new(
         app,
         OVERLAY_WINDOW_LABEL,
-        // If Windows defers loading a hidden WebView until its first show, render a useful first
-        // frame while the listener + native snapshot handshake completes.
         WebviewUrl::App("index.html?overlay=1&overlayMode=initializing".into()),
     )
     .title("Scriber Recording Overlay")
@@ -540,11 +593,20 @@ pub fn handle_shell_command(command: &str, payload: &Value) -> Result<Value, Str
     handle_shell_command_now(command, payload)
 }
 
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 fn overlay_command_requires_ui_thread(command: &str) -> bool {
     matches!(command, "overlayPrepare" | "overlayShow" | "overlayHide")
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Result<Value, String> {
+    // On Windows, the native Win32 overlay runs on its own dedicated Win32
+    // thread, so routing through Tauri's main UI thread is unnecessary and
+    // would couple dictation latency to WebView2 lifecycle work.
+    handle_shell_command_now(command, payload)
+}
+
+#[cfg(all(not(test), not(windows)))]
 pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Result<Value, String> {
     if !overlay_command_requires_ui_thread(command) {
         return handle_shell_command_now(command, payload);
@@ -593,15 +655,22 @@ fn handle_shell_command_now(command: &str, payload: &Value) -> Result<Value, Str
     #[cfg(not(test))]
     if let Some((previous_revision, previous_mode)) = before {
         let snapshot = status_payload();
+        let next_mode = snapshot["mode"].as_str().unwrap_or("unknown");
+        let applied = result.is_ok() && snapshot["revision"].as_u64() != Some(previous_revision);
         crate::write_shell_log(&format!(
-            "overlay_transition command={command} from={previous_mode} to={} revision={} previous_revision={previous_revision} native_visible={} renderer_ready={} elapsed_ms={} outcome={}",
-            snapshot["mode"].as_str().unwrap_or("unknown"),
+            "overlay_transition command={command} from={previous_mode} to={next_mode} revision={} previous_revision={previous_revision} native_visible={} renderer_ready={} elapsed_ms={} outcome={}",
             snapshot["revision"],
             snapshot["nativeVisible"],
             snapshot["rendererReady"],
             started.elapsed().as_millis(),
-            if result.is_err() { "failed" } else if snapshot["revision"].as_u64() == Some(previous_revision) { "skipped" } else { "applied" },
+            if result.is_err() { "failed" } else if !applied { "skipped" } else { "applied" },
         ));
+        if applied {
+            let next_revision = snapshot["revision"].as_u64().unwrap_or(0);
+            if let Ok(app) = overlay_app_handle() {
+                crate::sync_tray_recording_from_overlay(&app, next_mode, next_revision);
+            }
+        }
     }
     result
 }
@@ -627,10 +696,18 @@ fn show_overlay(payload: &Value) -> Result<Value, String> {
         None
     };
     let preview = preview_id.is_some();
+    apply_visualizer_settings_from_payload(payload)?;
     // Tray state is asynchronous. A hotkey worker must not replace a backend-owned
     // recording/transcribing window merely because its tray snapshot was stale.
     // A transient error pill is terminal and may be replaced immediately by a new hotkey.
-    if preview && update_state(|state| state.visible && state.mode != "error") {
+    if preview
+        && update_state(|state| {
+            (state.visible && state.mode != "error")
+                || preview_id
+                    .as_deref()
+                    .is_some_and(|id| state.retired_preview_ids.iter().any(|r| r == id))
+        })
+    {
         let mut snapshot = status_payload();
         snapshot["previewApplied"] = json!(false);
         return Ok(snapshot);
@@ -666,9 +743,18 @@ fn hide_overlay_if_current(payload: &Value) -> Result<Value, String> {
         }
     }
     if let Some(expected) = overlay_preview_id(payload, "expectedPreviewId")? {
-        // This comparison and the hide share the mutation lane. In particular,
-        // a lost HTTP response cannot hide a recording that Python already owns.
-        if !update_state(|state| state.preview_cleanup_is_current(&expected)) {
+        // Record this preview ID as retired under the mutation lane so a late
+        // preview thread cannot show a stale `initializing` pill after cleanup.
+        let current = update_state(|state| {
+            if !state.retired_preview_ids.iter().any(|r| r == &expected) {
+                state.retired_preview_ids.push_back(expected.clone());
+                while state.retired_preview_ids.len() > 16 {
+                    state.retired_preview_ids.pop_front();
+                }
+            }
+            state.preview_cleanup_is_current(&expected)
+        });
+        if !current {
             return Ok(status_payload());
         }
     }
@@ -682,10 +768,24 @@ fn prepare_overlay(payload: &Value) -> Result<Value, String> {
             .and_then(Value::as_str)
             .unwrap_or("initializing"),
     )?;
+    apply_visualizer_settings_from_payload(payload)?;
     prepare_overlay_mode(mode)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
+    crate::win32_overlay::ensure_created(on_win32_overlay_click_stop)?;
+    let (style, bar_count) = update_state(|state| {
+        state.window_created = true;
+        state.renderer_ready = true;
+        state.position_initialized = true;
+        (state.visualizer_style.clone(), state.visualizer_bar_count)
+    });
+    crate::win32_overlay::set_visualizer_settings(&style, bar_count);
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn prepare_overlay_mode(mode: String) -> Result<Value, String> {
     let app = overlay_app_handle()?;
     let window = ensure_overlay_window(&app, &mode)?;
@@ -698,7 +798,53 @@ fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
     Ok(status_payload())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn show_overlay_mode(
+    mode: String,
+    preview_id: Option<String>,
+    owner_id: Option<String>,
+    error_category: Option<String>,
+) -> Result<Value, String> {
+    let (rms, visualizer_style, visualizer_bar_count) = update_state(|state| {
+        let rms = if mode == "recording" {
+            0.0
+        } else {
+            state.last_rms
+        };
+        (
+            rms,
+            state.visualizer_style.clone(),
+            state.visualizer_bar_count,
+        )
+    });
+    let visible = crate::win32_overlay::sync_visibility(
+        true,
+        &mode,
+        rms,
+        &visualizer_style,
+        visualizer_bar_count,
+        on_win32_overlay_click_stop,
+    )?;
+    if !visible {
+        return Err("overlay show failed: native Win32 window remained hidden".to_string());
+    }
+    update_state(|state| {
+        state.transition(&mode, true);
+        state.preview_id = preview_id;
+        state.owner_id = owner_id;
+        state.error_category = error_category;
+        if state.mode == "recording" {
+            state.last_rms = 0.0;
+        }
+        state.window_created = true;
+        state.renderer_ready = true;
+        state.position_initialized = true;
+        state.cursor_events_ignored = false;
+    });
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn show_overlay_mode(
     mode: String,
     preview_id: Option<String>,
@@ -787,12 +933,32 @@ fn show_overlay_mode(
     Ok(status_payload())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn hide_overlay() -> Result<Value, String> {
+    let (visualizer_style, visualizer_bar_count) =
+        update_state(|state| (state.visualizer_style.clone(), state.visualizer_bar_count));
+    let visible = crate::win32_overlay::sync_visibility(
+        false,
+        "hidden",
+        0.0,
+        &visualizer_style,
+        visualizer_bar_count,
+        on_win32_overlay_click_stop,
+    )?;
+    if visible {
+        return Err("overlay hide failed: native Win32 window remained visible".to_string());
+    }
+    update_state(|state| {
+        state.transition("hidden", false);
+        state.cursor_events_ignored = true;
+    });
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn hide_overlay() -> Result<Value, String> {
     let app = overlay_app_handle()?;
     if let Some(window) = overlay_window(&app) {
-        // Make the stale window harmless before asking the OS to hide it. If this
-        // best-effort guard fails, the physical hide remains the required postcondition.
         let _ = set_overlay_cursor_events_ignored(&window, true);
         hide_overlay_window(&window)?;
     } else {
@@ -810,7 +976,6 @@ fn hide_overlay() -> Result<Value, String> {
             rms: None,
         }
     });
-    // Physical visibility is already false, so renderer delivery is best effort.
     let _ = app.emit_to(OVERLAY_WINDOW_LABEL, OVERLAY_EVENT, event_payload);
     Ok(status_payload())
 }
@@ -823,7 +988,21 @@ fn hide_overlay() -> Result<Value, String> {
     Ok(status_payload())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn record_audio_level(payload: &Value) -> Result<Value, String> {
+    let rms = payload
+        .get("rms")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    update_state(|state| {
+        state.last_rms = rms;
+    });
+    crate::win32_overlay::update_rms(rms);
+    Ok(status_payload())
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn record_audio_level(payload: &Value) -> Result<Value, String> {
     let rms = payload
         .get("rms")
@@ -843,8 +1022,6 @@ fn record_audio_level(payload: &Value) -> Result<Value, String> {
         }
     });
     if let Ok(app) = overlay_app_handle() {
-        // The state snapshot remains authoritative even if a renderer is still
-        // mounting and cannot receive this best-effort event yet.
         let _ = app.emit_to(OVERLAY_WINDOW_LABEL, OVERLAY_EVENT, event_payload);
     }
     Ok(status_payload())
@@ -871,12 +1048,12 @@ fn overlay_app_handle() -> Result<tauri::AppHandle, String> {
         .ok_or_else(|| "Tauri overlay app handle is not available".to_string())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn overlay_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(OVERLAY_WINDOW_LABEL)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn ensure_overlay_window(
     app: &tauri::AppHandle,
     initial_mode: &str,
@@ -913,11 +1090,8 @@ fn ensure_overlay_window(
     Ok(window)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn show_overlay_window(window: &WebviewWindow) -> Result<(), String> {
-    // Keep Tauri's window state synchronized with the HWND. Bypassing Tauri
-    // can race the WebView builder's deferred hidden state and make the overlay
-    // flash briefly before the builder hides it again.
     window
         .show()
         .map_err(|err| format!("overlay show failed: {err}"))?;
@@ -927,7 +1101,7 @@ fn show_overlay_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn hide_overlay_window(window: &WebviewWindow) -> Result<(), String> {
     window
         .hide()
@@ -938,24 +1112,14 @@ fn hide_overlay_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn overlay_window_is_visible(window: &WebviewWindow) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        let hwnd = window
-            .hwnd()
-            .map_err(|err| format!("overlay window handle lookup failed: {err}"))?;
-        Ok(unsafe { IsWindowVisible(hwnd.0) != 0 })
-    }
-    #[cfg(not(windows))]
-    {
-        window
-            .is_visible()
-            .map_err(|err| format!("overlay visibility lookup failed: {err}"))
-    }
+    window
+        .is_visible()
+        .map_err(|err| format!("overlay visibility lookup failed: {err}"))
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn set_overlay_cursor_events_ignored(window: &WebviewWindow, ignored: bool) -> Result<(), String> {
     window
         .set_ignore_cursor_events(ignored)
@@ -964,7 +1128,12 @@ fn set_overlay_cursor_events_ignored(window: &WebviewWindow, ignored: bool) -> R
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn native_overlay_visibility() -> Option<bool> {
+    crate::win32_overlay::is_visible().or(Some(false))
+}
+
+#[cfg(all(not(test), not(windows)))]
 fn native_overlay_visibility() -> Option<bool> {
     let Some(app) = OVERLAY_APP_HANDLE.get() else {
         return Some(false);
@@ -980,14 +1149,14 @@ fn native_overlay_visibility() -> Option<bool> {
     Some(false)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_cursor_events_ignored(ignored: bool) {
     update_state(|state| {
         state.cursor_events_ignored = ignored;
     });
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn position_overlay_window(window: &WebviewWindow) -> tauri::Result<()> {
     let monitor = window
         .current_monitor()?
@@ -1015,7 +1184,7 @@ fn position_overlay_window(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn ensure_overlay_positioned(window: &WebviewWindow) -> tauri::Result<()> {
     let already_positioned = update_state(|state| state.position_initialized);
     if already_positioned {
@@ -1026,27 +1195,28 @@ fn ensure_overlay_positioned(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_position_initialized() {
     update_state(|state| {
         state.position_initialized = true;
     });
 }
 
-#[cfg_attr(test, allow(dead_code))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_window_created() {
     update_state(|state| {
         state.window_created = true;
     });
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 fn mark_overlay_renderer_unready() {
     update_state(|state| {
         state.renderer_ready = false;
     });
 }
 
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 fn overlay_position_for_work_area(
     work_x: f64,
     work_y: f64,
@@ -1059,6 +1229,36 @@ fn overlay_position_for_work_area(
     let x = work_x + ((work_width - overlay_width) / 2.0).max(0.0);
     let y = work_y + (work_height - overlay_height - bottom_margin).max(0.0);
     (x.round(), y.round())
+}
+
+fn normalize_visualizer_style(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bars" | "energy_wave" | "blue_flame" => Ok(raw.trim().to_ascii_lowercase()),
+        other => Err(format!("unsupported overlay visualizer style: {other}")),
+    }
+}
+
+fn apply_visualizer_settings_from_payload(payload: &Value) -> Result<(), String> {
+    let parsed_style = payload
+        .get("visualizerStyle")
+        .and_then(Value::as_str)
+        .map(normalize_visualizer_style)
+        .transpose()?;
+    let parsed_bar_count = payload
+        .get("visualizerBarCount")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(16, 128) as u32);
+    if parsed_style.is_some() || parsed_bar_count.is_some() {
+        update_state(|state| {
+            if let Some(style) = parsed_style {
+                state.visualizer_style = style;
+            }
+            if let Some(count) = parsed_bar_count {
+                state.visualizer_bar_count = count;
+            }
+        });
+    }
+    Ok(())
 }
 
 fn normalize_overlay_mode(raw: &str) -> Result<String, String> {
@@ -1096,7 +1296,7 @@ fn status_payload() -> Value {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     json!({
-        "renderer": "tauri-webview",
+        "renderer": if cfg!(windows) { "win32-layered" } else { "tauri-webview" },
         "windowLabel": OVERLAY_WINDOW_LABEL,
         "revision": state.revision,
         "ownerId": state.owner_id,
@@ -1108,6 +1308,8 @@ fn status_payload() -> Value {
         "nativeVisible": native_overlay_visibility(),
         "cursorEventsIgnored": state.cursor_events_ignored,
         "lastRms": state.last_rms,
+        "visualizerStyle": state.visualizer_style,
+        "visualizerBarCount": state.visualizer_bar_count,
         "windowCreated": state.window_created,
         "rendererReady": state.renderer_ready,
         "positionInitialized": state.position_initialized,
@@ -1126,293 +1328,5 @@ fn overlay_runtime_available() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn overlay_position_centers_above_work_area_bottom() {
-        let (x, y) = overlay_position_for_work_area(
-            0.0,
-            0.0,
-            1920.0,
-            1040.0,
-            OVERLAY_WIDTH,
-            OVERLAY_HEIGHT,
-            OVERLAY_BOTTOM_MARGIN,
-        );
-        assert_eq!((x, y), (833.0, 950.0));
-    }
-
-    #[test]
-    fn overlay_mode_validation_accepts_known_modes() {
-        assert_eq!(normalize_overlay_mode("Recording").unwrap(), "recording");
-        assert_eq!(
-            normalize_overlay_mode("transcribing").unwrap(),
-            "transcribing"
-        );
-        assert!(normalize_overlay_mode("floating").is_err());
-    }
-
-    #[test]
-    fn fallback_notification_copy_is_localized_and_uses_product_model_names() {
-        assert_eq!(
-            fallback_notification_copy(
-                "cerebras/gemma-4-31b",
-                "minimax/minimax-m3:nitro",
-                crate::UiLocale::De,
-            ),
-            (
-                "Fallback-Modell verwendet".to_string(),
-                "Scriber hat für dieses Diktat MiniMax M3 statt Gemma 4 31B verwendet.".to_string(),
-            )
-        );
-        assert_eq!(
-            fallback_notification_copy(
-                "cerebras/gemma-4-31b",
-                "z-ai/glm-5.3-flash",
-                crate::UiLocale::En,
-            ),
-            (
-                "Fallback model used".to_string(),
-                "Scriber used GLM 5.3 Flash instead of Gemma 4 31B for this dictation.".to_string(),
-            )
-        );
-    }
-
-    #[test]
-    fn fallback_notification_rejects_unbounded_or_unsafe_models() {
-        assert!(fallback_notification_model(&json!({ "model": "" }), "model").is_err());
-        assert!(
-            fallback_notification_model(&json!({ "model": "safe/model\nsecret" }), "model")
-                .is_err()
-        );
-        assert!(
-            fallback_notification_model(&json!({ "model": "x".repeat(161) }), "model").is_err()
-        );
-        assert_eq!(
-            fallback_notification_model(&json!({ "model": "z-ai/glm-5.3-flash:nitro" }), "model")
-                .unwrap(),
-            "z-ai/glm-5.3-flash:nitro"
-        );
-    }
-
-    #[test]
-    fn fallback_notification_rejects_unbounded_or_unsafe_event_ids() {
-        assert!(fallback_notification_event_id(&json!({ "eventId": "" })).is_err());
-        assert!(fallback_notification_event_id(&json!({ "eventId": "fallback\nsecret" })).is_err());
-        assert!(fallback_notification_event_id(&json!({ "eventId": "x".repeat(201) })).is_err());
-        assert_eq!(
-            fallback_notification_event_id(
-                &json!({ "eventId": "post-processing-fallback:session-1" })
-            )
-            .unwrap(),
-            "post-processing-fallback:session-1"
-        );
-    }
-
-    #[test]
-    fn fallback_notification_history_deduplicates_and_evicts_oldest_event() {
-        let mut history = FallbackNotificationHistory::default();
-        history.record("event-0".to_string());
-        history.record("event-0".to_string());
-        assert_eq!(history.accepted_events.len(), 1);
-
-        for index in 1..=MAX_FALLBACK_NOTIFICATION_EVENTS {
-            history.record(format!("event-{index}"));
-        }
-
-        assert_eq!(
-            history.accepted_events.len(),
-            MAX_FALLBACK_NOTIFICATION_EVENTS
-        );
-        assert!(!history.contains("event-0"));
-        assert!(history.contains("event-1"));
-        assert!(history.contains(&format!("event-{MAX_FALLBACK_NOTIFICATION_EVENTS}")));
-    }
-
-    #[test]
-    fn only_window_mutations_require_the_tauri_ui_thread() {
-        assert!(overlay_command_requires_ui_thread("overlayPrepare"));
-        assert!(overlay_command_requires_ui_thread("overlayShow"));
-        assert!(overlay_command_requires_ui_thread("overlayHide"));
-        assert!(!overlay_command_requires_ui_thread("overlayAudioLevel"));
-        assert!(!overlay_command_requires_ui_thread("overlayStatus"));
-    }
-
-    #[test]
-    fn renderer_ready_handshake_returns_authoritative_snapshot() {
-        let _lane = overlay_mutation_lock();
-        update_state(|state| {
-            state.mode = "recording".to_string();
-            state.visible = true;
-            state.renderer_ready = false;
-        });
-
-        let status = mark_renderer_ready();
-
-        assert_eq!(status["mode"], "recording");
-        assert_eq!(status["visible"], true);
-        assert_eq!(status["rendererReady"], true);
-    }
-
-    #[test]
-    fn preview_cleanup_cannot_hide_backend_takeover_or_a_new_preview() {
-        let _lane = overlay_mutation_lock();
-        hide_overlay().unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let preview = show_overlay(&json!({"mode": "initializing", "previewId": id})).unwrap();
-        let revision = preview["revision"].as_u64().unwrap();
-        assert_eq!(preview["previewApplied"], true);
-        // Even an initializing backend transition claims the preview's ownership.
-        show_overlay(&json!({"mode": "initializing"})).unwrap();
-        let retained = hide_overlay_if_current(&json!({"expectedPreviewId": id})).unwrap();
-        assert_eq!(retained["visible"], true);
-        assert!(retained["revision"].as_u64().unwrap() > revision);
-        show_overlay(&json!({"mode": "recording"})).unwrap();
-        let retained = hide_overlay_if_current(&json!({"expectedPreviewId": id})).unwrap();
-        assert_eq!(retained["mode"], "recording");
-        // A delayed optimistic preview also cannot replace a current recording.
-        let skipped = show_overlay(
-            &json!({"mode": "initializing", "previewId": uuid::Uuid::new_v4().to_string()}),
-        )
-        .unwrap();
-        assert_eq!(skipped["previewApplied"], false);
-        assert_eq!(skipped["mode"], "recording");
-        hide_overlay().unwrap();
-        let newer = show_overlay(
-            &json!({"mode": "initializing", "previewId": uuid::Uuid::new_v4().to_string()}),
-        )
-        .unwrap();
-        hide_overlay_if_current(&json!({"expectedPreviewId": id})).unwrap();
-        assert_eq!(status_payload()["revision"], newer["revision"]);
-        assert_eq!(status_payload()["visible"], true);
-        hide_overlay().unwrap();
-    }
-
-    #[test]
-    fn preview_failure_hides_only_its_own_initializing_revision() {
-        let _lane = overlay_mutation_lock();
-        hide_overlay().unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        show_overlay(&json!({"mode": "initializing", "previewId": id})).unwrap();
-        let hidden = hide_overlay_if_current(&json!({"expectedPreviewId": id})).unwrap();
-        assert_eq!(hidden["mode"], "hidden");
-        assert_eq!(hidden["visible"], false);
-        assert!(hide_overlay_if_current(&json!({"expectedPreviewId": "invalid"})).is_err());
-        assert!(show_overlay(&json!({"previewId": "not-an-id"})).is_err());
-    }
-
-    #[test]
-    fn backend_cleanup_cannot_hide_a_successor_during_initialization() {
-        let _lane = overlay_mutation_lock();
-        hide_overlay().unwrap();
-        let first = uuid::Uuid::new_v4().to_string();
-        let second = uuid::Uuid::new_v4().to_string();
-        show_overlay(&json!({"mode": "transcribing", "ownerId": first})).unwrap();
-        for mode in ["initializing", "recording"] {
-            let successor = show_overlay(&json!({"mode": mode, "ownerId": second})).unwrap();
-            let retained = hide_overlay_if_current(&json!({"expectedOwnerId": first})).unwrap();
-            assert_eq!(retained["mode"], mode);
-            assert_eq!(retained["visible"], true);
-            assert_eq!(retained["ownerId"], second);
-            assert_eq!(retained["revision"], successor["revision"]);
-        }
-        let hidden = hide_overlay_if_current(&json!({"expectedOwnerId": second})).unwrap();
-        assert_eq!(hidden["visible"], false);
-        assert!(hidden["ownerId"].is_null());
-        assert!(hide_overlay_if_current(&json!({"expectedOwnerId": "invalid"})).is_err());
-        assert!(show_overlay(&json!({"ownerId": "invalid"})).is_err());
-    }
-
-    #[test]
-    fn backend_hide_retry_preserves_a_new_shell_preview_and_unowned_shutdown_still_hides() {
-        let _lane = overlay_mutation_lock();
-        hide_overlay().unwrap();
-        let owner = uuid::Uuid::new_v4().to_string();
-        show_overlay(&json!({"mode": "recording", "ownerId": owner})).unwrap();
-        hide_overlay_if_current(&json!({"expectedOwnerId": owner})).unwrap();
-        // The hide's reply was lost; another hotkey has already shown a preview.
-        let preview = show_overlay(
-            &json!({"mode": "initializing", "previewId": uuid::Uuid::new_v4().to_string()}),
-        )
-        .unwrap();
-        let retained = hide_overlay_if_current(&json!({"expectedOwnerId": owner})).unwrap();
-        assert_eq!(retained["visible"], true);
-        assert_eq!(retained["revision"], preview["revision"]);
-        assert!(retained["ownerId"].is_null());
-        assert_eq!(
-            hide_overlay_if_current(&json!({})).unwrap()["visible"],
-            false
-        );
-    }
-
-    #[test]
-    fn overlay_mutation_lane_serializes_owner_transitions() {
-        use std::{sync::mpsc, thread, time::Duration};
-
-        let first = overlay_mutation_lock();
-        let (acquired_tx, acquired_rx) = mpsc::sync_channel(1);
-        let waiter = thread::spawn(move || {
-            let _second = overlay_mutation_lock();
-            let _ = acquired_tx.send(());
-        });
-
-        assert!(acquired_rx.recv_timeout(Duration::from_millis(25)).is_err());
-        drop(first);
-        acquired_rx
-            .recv_timeout(Duration::from_millis(250))
-            .expect("second overlay mutation should proceed after the owner lane is released");
-        waiter.join().unwrap();
-    }
-
-    #[test]
-    fn error_overlay_retains_category_and_yields_to_a_new_hotkey_preview() {
-        let _lane = overlay_mutation_lock();
-        hide_overlay().unwrap();
-        let owner = uuid::Uuid::new_v4().to_string();
-        let shown = show_overlay(&json!({
-            "mode": "error",
-            "ownerId": owner,
-            "errorCategory": "transient_network",
-        }))
-        .unwrap();
-        assert_eq!(shown["mode"], "error");
-        assert_eq!(shown["visible"], true);
-        assert_eq!(shown["errorCategory"], "transient_network");
-
-        // A new hotkey preview must replace a terminal error pill immediately.
-        let preview_id = uuid::Uuid::new_v4().to_string();
-        let preview = show_overlay(&json!({
-            "mode": "initializing",
-            "previewId": preview_id,
-        }))
-        .unwrap();
-        assert_eq!(preview["previewApplied"], true);
-        assert_eq!(preview["mode"], "initializing");
-        assert!(preview["errorCategory"].is_null());
-
-        // The previous error's delayed auto-hide must not hide the new preview.
-        let retained = hide_overlay_if_current(&json!({"expectedOwnerId": owner})).unwrap();
-        assert_eq!(retained["visible"], true);
-        assert_eq!(retained["mode"], "initializing");
-        hide_overlay().unwrap();
-    }
-
-    #[test]
-    fn live_mic_error_notification_validates_payload_and_localizes_copy() {
-        assert!(show_live_mic_error_notification(&json!({
-            "eventId": "live-mic-error:session-1",
-            "category": "not_a_real_category",
-        }))
-        .is_err());
-
-        let (de_title, de_body) =
-            live_mic_error_notification_copy("transient_network", crate::UiLocale::De);
-        assert_eq!(de_title, "Diktat fehlgeschlagen");
-        assert!(de_body.contains("Internetverbindung"));
-
-        let (en_title, en_body) =
-            live_mic_error_notification_copy("transient_network", crate::UiLocale::En);
-        assert_eq!(en_title, "Dictation failed");
-        assert!(en_body.contains("internet connection"));
-    }
+    include!("tests/native_overlay_test.rs");
 }

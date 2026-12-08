@@ -342,10 +342,17 @@ async def export_transcript(request: web.Request) -> web.StreamResponse:
     if export_format not in _EXPORT_FORMATS:
         return web.json_response({"message": "Invalid format. Use 'pdf' or 'docx'"}, status=400)
 
+    variant = (request.query.get("variant", "full") or "full").strip().lower()
+    if variant not in {"full", "summary"}:
+        return web.json_response({"message": "Invalid variant. Use 'full' or 'summary'"}, status=400)
+
     view = await service.controller.transcript_view(transcript_id)
     if view is None:
         return web.json_response({"message": "Transcript not found"}, status=404)
-    if not view.content:
+    if variant == "summary":
+        if not (view.summary or "").strip():
+            return web.json_response({"message": "Transcript has no summary to export"}, status=400)
+    elif not view.content:
         return web.json_response({"message": "Transcript has no content to export"}, status=400)
 
     try:
@@ -353,14 +360,15 @@ async def export_transcript(request: web.Request) -> web.StreamResponse:
             TranscriptDocumentRenderCommand(
                 export_format=export_format,
                 title=view.title or "Transcript",
-                content=view.content,
+                content="" if variant == "summary" else view.content,
                 summary=view.summary,
                 summary_format=view.summary_format or "markdown",
                 date=view.date,
                 duration=view.duration,
             )
         )
-        filename = f"{_export_filename_stem(view.title)}.{ext}"
+        stem = _export_filename_stem(view.title)
+        filename = f"{stem} - Summary.{ext}" if variant == "summary" else f"{stem}.{ext}"
         return web.Response(
             body=data,
             content_type=content_type,

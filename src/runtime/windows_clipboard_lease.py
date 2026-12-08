@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from ctypes import wintypes
+from typing import Any
 
 from loguru import logger
 
@@ -26,65 +27,18 @@ _WM_DESTROYCLIPBOARD = 0x0307
 _CF_UNICODETEXT = 13
 _SINGLE_READ_CONTROL_CLASSES = {"edit"}
 
+_WIN32_LOCK = threading.Lock()
+_WIN32_APIS: tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]] | None = None
 
-class WindowsClipboardLease:
-    """Own one temporary clipboard publication until consumed or timed out."""
 
-    def __init__(
-        self,
-        text: str,
-        snapshot: Sequence[tuple[int, bytes]],
-        *,
-        target_process_id: int,
-        restore_delay_ms: int,
-        expected_sequence: int | None = None,
-    ) -> None:
-        self._text_bytes = text.encode("utf-16-le") + b"\0\0"
-        self._snapshot = tuple(snapshot)
-        self._target_process_id = target_process_id
-        self._restore_delay = max(0, restore_delay_ms) / 1000
-        self._expected_initial_sequence = expected_sequence
-        self._ready = threading.Event()
-        self._finished = threading.Event()
-        self._cancelled = threading.Event()
-        self._dispatch_at: float | None = None
-        self._restore_at: float | None = None
-        self._consumed = False
-        self._rendered = False
-        self._published = False
-        self._mutated = False
-        self._sequence = 0
-        self._hwnd = None
-        self._created_at = time.perf_counter()
-        self.status = "starting"
-
-    @property
-    def mutated(self) -> bool:
-        return self._mutated
-
-    def publish(self) -> bool:
-        if sys.platform != "win32":
-            return False
-        threading.Thread(target=self._run, name="scriber-clipboard-lease", daemon=True).start()
-        if not self._ready.wait(2):
-            self._cancelled.set()
-            # A late owner must observe cancellation before publication. If it
-            # has already published, keep it responsible for restoring data.
-            self.finish(dispatched=False)
-            self.status = "ownerStartTimeout"
-            return False
-        return self._published
-
-    def arm_for_paste(self) -> None:
-        self._dispatch_at = time.perf_counter()
-
-    def finish(self, *, dispatched: bool) -> None:
-        self._restore_at = time.perf_counter() + (self._restore_delay if dispatched else 0)
-
-    def wait(self, timeout: float) -> bool:
-        return self._finished.wait(timeout)
-
-    def _run(self) -> None:
+def _get_win32_clipboard_apis() -> tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]]:
+    """Initialize Win32 DLL bindings and exclusion format IDs once per process."""
+    global _WIN32_APIS
+    if _WIN32_APIS is not None:
+        return _WIN32_APIS
+    with _WIN32_LOCK:
+        if _WIN32_APIS is not None:
+            return _WIN32_APIS
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         pointer = ctypes.c_ssize_t
@@ -160,6 +114,78 @@ class WindowsClipboardLease:
         ):
             function = getattr(kernel32, name)
             function.argtypes, function.restype = args, result
+
+        exclusion_formats = tuple(
+            fmt
+            for fmt in (
+                int(user32.RegisterClipboardFormatW("CanIncludeInClipboardHistory")),
+                int(user32.RegisterClipboardFormatW("CanUploadToCloudClipboard")),
+            )
+            if fmt
+        )
+        _WIN32_APIS = (user32, kernel32, WNDCLASS, wndproc_type, exclusion_formats)
+        return _WIN32_APIS
+
+
+class WindowsClipboardLease:
+    """Own one temporary clipboard publication until consumed or timed out."""
+
+    def __init__(
+        self,
+        text: str,
+        snapshot: Sequence[tuple[int, bytes]],
+        *,
+        target_process_id: int,
+        restore_delay_ms: int,
+        expected_sequence: int | None = None,
+    ) -> None:
+        self._text_bytes = text.encode("utf-16-le") + b"\0\0"
+        self._snapshot = tuple(snapshot)
+        self._target_process_id = target_process_id
+        self._restore_delay = max(0, restore_delay_ms) / 1000
+        self._expected_initial_sequence = expected_sequence
+        self._ready = threading.Event()
+        self._finished = threading.Event()
+        self._cancelled = threading.Event()
+        self._dispatch_at: float | None = None
+        self._restore_at: float | None = None
+        self._consumed = False
+        self._rendered = False
+        self._published = False
+        self._mutated = False
+        self._sequence = 0
+        self._hwnd = None
+        self._created_at = time.perf_counter()
+        self.status = "starting"
+
+    @property
+    def mutated(self) -> bool:
+        return self._mutated
+
+    def publish(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        threading.Thread(target=self._run, name="scriber-clipboard-lease", daemon=True).start()
+        if not self._ready.wait(2):
+            self._cancelled.set()
+            # A late owner must observe cancellation before publication. If it
+            # has already published, keep it responsible for restoring data.
+            self.finish(dispatched=False)
+            self.status = "ownerStartTimeout"
+            return False
+        return self._published
+
+    def arm_for_paste(self) -> None:
+        self._dispatch_at = time.perf_counter()
+
+    def finish(self, *, dispatched: bool) -> None:
+        self._restore_at = time.perf_counter() + (self._restore_delay if dispatched else 0)
+
+    def wait(self, timeout: float) -> bool:
+        return self._finished.wait(timeout)
+
+    def _run(self) -> None:
+        user32, kernel32, WNDCLASS, wndproc_type, exclusion_formats = _get_win32_clipboard_apis()
 
         def allocate(data: bytes):
             handle = kernel32.GlobalAlloc(0x0002, max(1, len(data)))
@@ -251,10 +277,8 @@ class WindowsClipboardLease:
                 self._mutated = True
                 # Windows clipboard history otherwise may consume the delayed
                 # format before the intended target has a chance to paste it.
-                for name in ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
-                    format_id = user32.RegisterClipboardFormatW(name)
-                    if format_id:
-                        put(format_id, b"\0\0\0\0")
+                for format_id in exclusion_formats:
+                    put(format_id, b"\0\0\0\0")
                 user32.SetClipboardData(_CF_UNICODETEXT, None)
                 if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
                     raise OSError("clipboardDelayedPublishFailed")

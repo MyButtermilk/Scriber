@@ -142,24 +142,27 @@ def _build_export_blocks(
                 blocks.append(_ExportBlock("body", _parse_inline_markdown(text)))
         blocks.append(_ExportBlock("spacer"))
 
-    blocks.append(_ExportBlock("heading1", (_InlineSpan(labels["transcript"]),)))
-    for transcript_block in parse_transcript_blocks(content):
-        spans: list[_InlineSpan] = []
-        if transcript_block.start_label is not None:
-            spans.append(_InlineSpan(f"[{transcript_block.start_label}] "))
-        if transcript_block.speaker is not None and not transcript_block.continued:
-            label = (
-                f"[{transcript_block.speaker}]: "
-                if transcript_block.legacy_speaker
-                else f"{transcript_block.speaker}: "
+    if content or not summary:
+        blocks.append(_ExportBlock("heading1", (_InlineSpan(labels["transcript"]),)))
+        for transcript_block in parse_transcript_blocks(content):
+            spans: list[_InlineSpan] = []
+            if transcript_block.start_label is not None:
+                spans.append(_InlineSpan(f"[{transcript_block.start_label}] "))
+            if transcript_block.speaker is not None and not transcript_block.continued:
+                label = (
+                    f"[{transcript_block.speaker}]: "
+                    if transcript_block.legacy_speaker
+                    else f"{transcript_block.speaker}: "
+                )
+                spans.append(_InlineSpan(label, bold=True))
+            if transcript_block.text or not spans:
+                spans.append(_InlineSpan(transcript_block.text))
+            kind = (
+                "speaker"
+                if transcript_block.speaker is not None and not transcript_block.continued
+                else "transcript_body"
             )
-            spans.append(_InlineSpan(label, bold=True))
-        if transcript_block.text or not spans:
-            spans.append(_InlineSpan(transcript_block.text))
-        kind = (
-            "speaker" if transcript_block.speaker is not None and not transcript_block.continued else "transcript_body"
-        )
-        blocks.append(_ExportBlock(kind, tuple(spans)))
+            blocks.append(_ExportBlock(kind, tuple(spans)))
     return blocks
 
 

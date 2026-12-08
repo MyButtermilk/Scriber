@@ -1,17 +1,37 @@
 import { render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WavePhysicsLoader } from "./wave-physics-loader";
 
-const reducedMotion = vi.hoisted(() => ({ enabled: false }));
-vi.mock("motion/react", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("motion/react")>()),
-  useReducedMotion: () => reducedMotion.enabled,
-}));
+const reducedMotion = { enabled: false };
 
 describe("WavePhysicsLoader", () => {
+  const originalMatchMedia = window.matchMedia;
+
   beforeEach(() => {
     reducedMotion.enabled = false;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query === "(prefers-reduced-motion: reduce)" ? reducedMotion.enabled : false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: originalMatchMedia,
+    });
   });
 
   it("renders a compact accessible loading status", () => {

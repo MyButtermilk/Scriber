@@ -19,12 +19,18 @@ PROVIDER_WRAPPER_MODULES = (
 
 
 def test_pipeline_workers_disable_unused_rtvi_turn_tracking_and_idle_cancellation() -> None:
-    source = (REPO_ROOT / "src" / "pipeline.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    pipeline_files = [REPO_ROOT / "src" / "pipeline.py", *sorted((REPO_ROOT / "src").glob("pipeline_*.py"))]
+    sources = [path.read_text(encoding="utf-8") for path in pipeline_files]
+    source = "\n".join(sources)
     calls = [
         node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "PipelineWorker"
+        for path, text in zip(pipeline_files, sources, strict=True)
+        for node in ast.walk(ast.parse(text, filename=str(path)))
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "PipelineWorker")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "PipelineWorker")
+        )
     ]
 
     assert len(calls) == 2
@@ -86,3 +92,19 @@ def test_pipeline_does_not_eagerly_import_provider_wrappers() -> None:
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.splitlines()[-1])
     assert payload == {name: False for name in PROVIDER_WRAPPER_MODULES}
+
+
+def test_silero_vad_shares_immutable_ort_session_with_isolated_state() -> None:
+    import src.pipeline as pipeline_module
+    from src.pipeline_analyzers import _create_vad_analyzer
+
+    if not pipeline_module.HAS_SILERO_VAD or pipeline_module.SileroVADAnalyzer is None:
+        return
+
+    first = _create_vad_analyzer(quiet_mic=True)
+    second = _create_vad_analyzer(quiet_mic=True)
+    assert first is not None and second is not None
+    assert first is not second
+    assert first._model is not second._model
+    assert first._model.session is second._model.session
+    assert first._model._state is not second._model._state

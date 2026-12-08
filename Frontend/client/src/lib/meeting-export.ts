@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { MeetingExportDocument } from "@/lib/api-types";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import {
@@ -11,7 +10,6 @@ import {
   meetingExportFitsNativeLimit,
   meetingExportNativeCommandError,
   meetingExportNativeLimitErrorMessage,
-  meetingPdfExportMeetingId,
 } from "@/lib/meeting-export-utils";
 
 export { meetingExportFolderName } from "@/lib/meeting-export-utils";
@@ -94,43 +92,6 @@ async function saveMeetingBytes(blob: Blob, filename: string, desktop: boolean):
   return { status: "saved", desktop: true, ...saved };
 }
 
-function isMeetingExportDocument(value: unknown): value is MeetingExportDocument {
-  const candidate = value as Partial<MeetingExportDocument> | null;
-  return (
-    Boolean(candidate) &&
-    candidate?.apiVersion === "1" &&
-    candidate.kind === "meeting" &&
-    typeof candidate.title === "string" &&
-    typeof candidate.filename === "string" &&
-    typeof candidate.labels === "object" &&
-    candidate.labels !== null &&
-    Array.isArray(candidate.sections) &&
-    Array.isArray(candidate.notes) &&
-    Array.isArray(candidate.segments)
-  );
-}
-
-/**
- * Typeset the Meeting PDF in the WebView with the pdfcn document components.
- * Returns null when that is not possible, so the caller downloads the
- * backend-rendered PDF instead.
- */
-async function typesetMeetingPdf(meetingId: string): Promise<{ blob: Blob; filename: string } | null> {
-  try {
-    const path = meetingExportApiPath(`/api/meetings/${meetingId}/export/document`);
-    const response = await fetchWithTimeout(apiUrl(path), { credentials: "include" }, EXPORT_TIMEOUT_MS);
-    if (!response.ok) return null;
-    const model: unknown = await response.json();
-    if (!isMeetingExportDocument(model)) return null;
-    // The typesetting engine is a separate chunk that loads on the first export.
-    const { renderMeetingPdf } = await import("@/lib/pdf-export");
-    const bytes = await renderMeetingPdf(model);
-    return { blob: new Blob([bytes as BlobPart], { type: "application/pdf" }), filename: model.filename };
-  } catch {
-    return null;
-  }
-}
-
 export async function saveMeetingExport(path: string, fallbackName: string): Promise<MeetingExportResult> {
   const desktop = isTauriRuntime();
   const safePath = meetingExportApiPath(path);
@@ -150,12 +111,6 @@ export async function saveMeetingExport(path: string, fallbackName: string): Pro
     }
     if (!saved) return { status: "cancelled" };
     return { status: "saved", desktop: true, ...saved };
-  }
-
-  const pdfMeetingId = meetingPdfExportMeetingId(safePath);
-  if (pdfMeetingId) {
-    const typeset = await typesetMeetingPdf(pdfMeetingId);
-    if (typeset) return saveMeetingBytes(typeset.blob, typeset.filename, desktop);
   }
 
   let response: Response;

@@ -323,6 +323,7 @@ class MeetingImportStore:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA cache_size=-512")
             self._thread_local.conn = connection
             self._thread_local.connection_generation = self._connection_generation
             with self._connections_lock:

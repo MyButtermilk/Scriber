@@ -75,13 +75,6 @@ export default defineConfig(({ mode }) => {
               return "vendor-query";
             }
             if (
-              normalizedId.includes("/node_modules/motion/") ||
-              normalizedId.includes("/node_modules/motion-dom/") ||
-              normalizedId.includes("/node_modules/motion-utils/")
-            ) {
-              return "vendor-motion";
-            }
-            if (
               normalizedId.includes("/node_modules/react-markdown/") ||
               normalizedId.includes("/node_modules/remark-") ||
               normalizedId.includes("/node_modules/mdast-") ||
@@ -123,12 +116,6 @@ export default defineConfig(({ mode }) => {
               normalizedId.includes("/node_modules/attr-accept/")
             ) {
               return "vendor-upload";
-            }
-            if (normalizedId.includes("/node_modules/@formepdf/")) {
-              // Only the lazily imported PDF export uses the layout engine.
-              // Leaving it unassigned keeps it in that lazy chunk instead of
-              // the eagerly preloaded shared vendor chunk.
-              return undefined;
             }
             return "vendor";
           },

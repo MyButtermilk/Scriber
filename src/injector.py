@@ -1010,10 +1010,12 @@ def _paste_text_locked(
     finally:
         if lease is not None:
             lease.finish(dispatched=paste_dispatched)
-            # Usually the consumer has already read the clipboard by the time
-            # its paste keystroke returns. Give the owner a short bounded chance
-            # to restore before the injection completion callback becomes visible.
-            lease.wait(0.06)
+            # When Ctrl+V has already been dispatched, let the background lease
+            # thread handle restoration asynchronously instead of blocking the
+            # hot path for 60 ms on every non-Edit window. Wait briefly only
+            # when aborting before dispatch so the snapshot is restored promptly.
+            if not paste_dispatched:
+                lease.wait(0.06)
         elif skip_clipboard_restore or not isinstance(previous_clipboard, _ClipboardSnapshot):
             pass  # Skip restoration for speed or no previous content
         else:

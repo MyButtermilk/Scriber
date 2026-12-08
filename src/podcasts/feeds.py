@@ -21,7 +21,6 @@ from typing import Any
 from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
-import truststore
 from aiohttp.abc import AbstractResolver
 from aiohttp.resolver import DefaultResolver
 
@@ -262,6 +261,8 @@ class PodcastHttp:
     def _new_session(*, limit: int, cookies: bool = True) -> aiohttp.ClientSession:
         # Use the OS certificate policy, including managed Windows trust,
         # without changing TLS settings for unrelated provider clients.
+        import truststore
+
         tls = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         return aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(resolver=PublicResolver(), limit=limit, ttl_dns_cache=60, ssl=tls),

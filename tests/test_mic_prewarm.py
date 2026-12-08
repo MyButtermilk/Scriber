@@ -2285,3 +2285,106 @@ def test_rust_audio_prewarm_watchdog_restarts_missing_sidecar_session(monkeypatc
     assert sum(1 for event in events if event["event"] == "started") == 2
     assert "prewarm-old" not in str(snapshot)
     assert "prewarm-new" not in str(snapshot)
+
+
+def test_rust_audio_prewarm_adopts_demoted_capture_without_restarting_sidecar(monkeypatch):
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True, raising=False)
+    monkeypatch.setattr(Config, "SAMPLE_RATE", 16000, raising=False)
+    monkeypatch.setattr(Config, "CHANNELS", 1, raising=False)
+    monkeypatch.setattr(Config, "MIC_BLOCK_SIZE", 160, raising=False)
+    monkeypatch.setattr(Config, "MIC_PREBUFFER_MS", 400, raising=False)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default", raising=False)
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "", raising=False)
+    commands: list[tuple[str, dict]] = []
+
+    def shell_call(command, payload=None, **_kwargs):
+        commands.append((command, payload or {}))
+        if command == "audioPrewarmStart":
+            return {"success": True, "payload": {"prewarmId": "prewarm-initial"}}
+        if command == "audioPrewarmStop":
+            return {"success": True, "payload": {"stopped": True, "prewarmId": payload["prewarmId"]}}
+        raise AssertionError(command)
+
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    monkeypatch.setattr(
+        manager,
+        "_device_selection_payload",
+        lambda *_args, **_kwargs: {
+            "devicePreference": "default",
+            "portAudioLabel": "",
+            "nativeEndpointIdHash": None,
+        },
+    )
+
+    assert manager.start_if_enabled() is True
+    adopted = manager.attach_active_capture(
+        None,
+        sample_rate=16000,
+        target_channels=1,
+        block_size=160,
+        device="default",
+    )
+    assert adopted is not None
+    assert manager.commit_active_capture("prewarm-initial") is True
+
+    # In-place demotion adopts the new prewarmId without calling audioPrewarmStart again.
+    assert (
+        manager.adopt_demoted_prewarm("prewarm-demoted", payload={"handoffMode": "in-place-iaudio-client-demotion"})
+        is True
+    )
+    assert manager.is_active is True
+    assert [cmd for cmd, _ in commands] == ["audioPrewarmStart"]
+
+    # The demoted prewarm is immediately adoptable by the next dictation.
+    re_adopted = manager.attach_active_capture(
+        None,
+        sample_rate=16000,
+        target_channels=1,
+        block_size=160,
+        device="default",
+    )
+    assert re_adopted is not None
+    assert re_adopted["prewarmId"] == "prewarm-demoted"
+
+
+def test_rust_audio_prewarm_rejects_demoted_capture_if_favorite_mic_changed(monkeypatch):
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True, raising=False)
+    monkeypatch.setattr(Config, "SAMPLE_RATE", 16000, raising=False)
+    monkeypatch.setattr(Config, "CHANNELS", 1, raising=False)
+    monkeypatch.setattr(Config, "MIC_BLOCK_SIZE", 160, raising=False)
+    monkeypatch.setattr(Config, "MIC_PREBUFFER_MS", 400, raising=False)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default", raising=False)
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "", raising=False)
+    commands: list[tuple[str, dict]] = []
+
+    def shell_call(command, payload=None, **_kwargs):
+        commands.append((command, payload or {}))
+        if command == "audioPrewarmStart":
+            return {"success": True, "payload": {"prewarmId": "prewarm-initial"}}
+        if command == "audioPrewarmStop":
+            return {"success": True, "payload": {"stopped": True, "prewarmId": payload["prewarmId"]}}
+        raise AssertionError(command)
+
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    monkeypatch.setattr(
+        manager,
+        "_device_selection_payload",
+        lambda *_args, **_kwargs: {
+            "devicePreference": "default",
+            "portAudioLabel": "",
+            "nativeEndpointIdHash": None,
+        },
+    )
+
+    assert manager.start_if_enabled() is True
+    assert (
+        manager.attach_active_capture(None, sample_rate=16000, target_channels=1, block_size=160, device="default")
+        is not None
+    )
+    assert manager.commit_active_capture("prewarm-initial") is True
+
+    # Simulate user changing favorite mic while recording.
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "USB Mic", raising=False)
+    assert manager.adopt_demoted_prewarm("prewarm-stale") is False
+    assert manager.is_active is False
+    assert commands[-1] == ("audioPrewarmStop", {"prewarmId": "prewarm-stale"})
