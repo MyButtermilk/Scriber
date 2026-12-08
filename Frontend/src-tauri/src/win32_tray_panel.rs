@@ -15,16 +15,15 @@ mod imp {
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    use windows_sys::Win32::Foundation::{
+        COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
-        DeleteObject, DrawTextW, EndPaint, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC,
-        SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-        DT_VCENTER, HBITMAP, HDC, HFONT, LOGPIXELSX, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+        BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+        DrawTextW, EndPaint, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode,
+        SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, LOGPIXELSX, PAINTSTRUCT, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Registry::{
@@ -36,17 +35,18 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsWindowVisible,
         LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, TranslateMessage, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-        IDC_HAND, MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-        WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
-        WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HTCLIENT,
+        HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, ULW_ALPHA,
+        WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::win32_tray_panel_render::{
         build_layout, hit_test_layout, icon_glyph, palette_for_theme, render_panel_chrome,
         row_icon_color, shortcut_badge_rect, HoverTarget, PanelDrawContext, PanelLayout, RowIcon,
         RowVariant, TrayPanelModel, TrayPanelRecentItem, TrayPanelView, CHEVRON_RIGHT_GLYPH,
-        LOGICAL_WIDTH, PAD_X, PAD_Y,
+        LOGICAL_WIDTH, PAD_X, PAD_Y, SHADOW_PAD,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -163,6 +163,8 @@ mod imp {
 
     struct PaintState {
         scale: f32,
+        x: i32,
+        y: i32,
         width: i32,
         height: i32,
         hover: HoverTarget,
@@ -282,7 +284,7 @@ mod imp {
         SelectObject(hdc, old_font);
     }
 
-    unsafe fn paint_panel(
+    unsafe fn present_panel(
         hwnd: HWND,
         model: &TrayPanelModel,
         view: TrayPanelView,
@@ -291,29 +293,16 @@ mod imp {
         let w = state.width;
         let h = state.height;
         let s = state.scale;
+        let ox = (SHADOW_PAD * s).round() as i32;
+        let oy = (SHADOW_PAD * s).round() as i32;
+        let card_right = ox + (state.layout.width * s).round() as i32;
         let pal = palette_for_theme(detect_windows_dark_theme());
 
-        let corner_pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            windows::Win32::Foundation::HWND(hwnd),
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::from_ref(&corner_pref).cast(),
-            std::mem::size_of_val(&corner_pref) as u32,
-        );
-        let border_col = rgb_colorref(pal.border_rgb);
-        let _ = DwmSetWindowAttribute(
-            windows::Win32::Foundation::HWND(hwnd),
-            DWMWA_BORDER_COLOR,
-            std::ptr::from_ref(&border_col).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-
-        let mut ps: PAINTSTRUCT = std::mem::zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if hdc.is_null() {
+        let screen_dc = GetDC(null_mut());
+        if screen_dc.is_null() {
             return;
         }
-        let mem_dc = CreateCompatibleDC(hdc);
+        let mem_dc = CreateCompatibleDC(screen_dc);
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -331,7 +320,7 @@ mod imp {
             CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut raw_bits, null_mut(), 0);
         if hbm.is_null() || raw_bits.is_null() {
             DeleteDC(mem_dc);
-            EndPaint(hwnd, &ps);
+            ReleaseDC(null_mut(), screen_dc);
             return;
         }
         let old_bm = SelectObject(mem_dc, hbm);
@@ -346,6 +335,9 @@ mod imp {
             scale: s,
         };
         render_panel_chrome(buf, w, h, &draw_ctx);
+        // Save per-pixel premultiplied alpha so ClearType DrawTextW (which zeros
+        // alpha bytes on touched interior pixels) cannot punch transparent holes.
+        let alpha_orig: Vec<u8> = buf.chunks_exact(4).map(|px| px[3]).collect();
 
         SetBkMode(mem_dc, TRANSPARENT as i32);
         let f_title = make_font((19.5 * s).round() as i32, 600);
@@ -358,7 +350,7 @@ mod imp {
         let f_icon = make_icon_font((15.0 * s).round() as i32);
         let f_chevron = make_icon_font((11.0 * s).round() as i32);
 
-        let text_left = ((PAD_X + 52.0) * s).round() as i32;
+        let text_left = ox + ((PAD_X + 52.0) * s).round() as i32;
         draw_text_rect(
             mem_dc,
             f_title,
@@ -366,9 +358,9 @@ mod imp {
             "Scriber",
             RECT {
                 left: text_left,
-                top: ((PAD_Y + 4.0) * s).round() as i32,
-                right: ((PAD_X + 130.0) * s).round() as i32,
-                bottom: ((PAD_Y + 28.0) * s).round() as i32,
+                top: oy + ((PAD_Y + 4.0) * s).round() as i32,
+                right: ox + ((PAD_X + 130.0) * s).round() as i32,
+                bottom: oy + ((PAD_Y + 28.0) * s).round() as i32,
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
@@ -380,10 +372,10 @@ mod imp {
                 pal.text_muted,
                 &ver,
                 RECT {
-                    left: ((PAD_X + 122.0) * s).round() as i32,
-                    top: ((PAD_Y + 8.0) * s).round() as i32,
-                    right: w - (PAD_X * s).round() as i32,
-                    bottom: ((PAD_Y + 26.0) * s).round() as i32,
+                    left: ox + ((PAD_X + 122.0) * s).round() as i32,
+                    top: oy + ((PAD_Y + 8.0) * s).round() as i32,
+                    right: card_right - (PAD_X * s).round() as i32,
+                    bottom: oy + ((PAD_Y + 26.0) * s).round() as i32,
                 },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
@@ -412,10 +404,10 @@ mod imp {
             pal.text_secondary,
             status_text,
             RECT {
-                left: ((PAD_X + 65.0) * s).round() as i32,
-                top: ((PAD_Y + 27.0) * s).round() as i32,
-                right: w - (PAD_X * s).round() as i32,
-                bottom: ((PAD_Y + 44.0) * s).round() as i32,
+                left: ox + ((PAD_X + 65.0) * s).round() as i32,
+                top: oy + ((PAD_Y + 27.0) * s).round() as i32,
+                right: card_right - (PAD_X * s).round() as i32,
+                bottom: oy + ((PAD_Y + 44.0) * s).round() as i32,
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -428,10 +420,10 @@ mod imp {
                     pal.text_primary,
                     icon_glyph(RowIcon::Back),
                     RECT {
-                        left: (bx * s).round() as i32,
-                        top: (by * s).round() as i32,
-                        right: ((bx + bw) * s).round() as i32,
-                        bottom: ((by + bh) * s).round() as i32,
+                        left: ox + (bx * s).round() as i32,
+                        top: oy + (by * s).round() as i32,
+                        right: ox + ((bx + bw) * s).round() as i32,
+                        bottom: oy + ((by + bh) * s).round() as i32,
                     },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -446,10 +438,10 @@ mod imp {
                     pal.text_primary,
                     title,
                     RECT {
-                        left: ((bx + bw + 8.0) * s).round() as i32,
-                        top: (by * s).round() as i32,
-                        right: ((LOGICAL_WIDTH - PAD_X - 38.0) * s).round() as i32,
-                        bottom: ((by + bh) * s).round() as i32,
+                        left: ox + ((bx + bw + 8.0) * s).round() as i32,
+                        top: oy + (by * s).round() as i32,
+                        right: ox + ((LOGICAL_WIDTH - PAD_X - 38.0) * s).round() as i32,
+                        bottom: oy + ((by + bh) * s).round() as i32,
                     },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
@@ -461,10 +453,10 @@ mod imp {
                     pal.text_secondary,
                     icon_glyph(RowIcon::Refresh),
                     RECT {
-                        left: (rx * s).round() as i32,
-                        top: (ry * s).round() as i32,
-                        right: ((rx + rw) * s).round() as i32,
-                        bottom: ((ry + rh) * s).round() as i32,
+                        left: ox + (rx * s).round() as i32,
+                        top: oy + (ry * s).round() as i32,
+                        right: ox + ((rx + rw) * s).round() as i32,
+                        bottom: oy + ((ry + rh) * s).round() as i32,
                     },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -508,8 +500,8 @@ mod imp {
                 pal.text_secondary
             };
 
-            let rx = (row.x * s).round() as i32;
-            let ry = (row.y * s).round() as i32;
+            let rx = ox + (row.x * s).round() as i32;
+            let ry = oy + (row.y * s).round() as i32;
             let rw = (row.w * s).round() as i32;
             let rh = (row.h * s).round() as i32;
             let icon_cx = rx + (21.0 * s).round() as i32;
@@ -620,7 +612,33 @@ mod imp {
             }
         }
 
-        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        for (px, &a) in buf.chunks_exact_mut(4).zip(&alpha_orig) {
+            px[3] = a;
+        }
+
+        let pt_dst = POINT {
+            x: state.x,
+            y: state.y,
+        };
+        let size = SIZE { cx: w, cy: h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            null_mut(),
+            &pt_dst,
+            &size,
+            mem_dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
 
         DeleteObject(f_title);
         DeleteObject(f_version);
@@ -634,7 +652,21 @@ mod imp {
         SelectObject(mem_dc, old_bm);
         DeleteObject(hbm);
         DeleteDC(mem_dc);
-        EndPaint(hwnd, &ps);
+        ReleaseDC(null_mut(), screen_dc);
+    }
+
+    unsafe fn repaint_current(hwnd: HWND) {
+        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+            let (model, view) = {
+                let shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                (shared.model.clone(), shared.view)
+            };
+            THREAD_PAINT.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    present_panel(hwnd, &model, view, state);
+                }
+            });
+        }
     }
 
     unsafe fn sync_geometry_and_show(
@@ -645,10 +677,9 @@ mod imp {
     ) {
         let scale = dpi_scale_for_window(hwnd);
         let layout = build_layout(model, view);
-        let phys_w = (layout.width * scale).round() as i32;
-        let phys_h = (layout.height * scale).round() as i32;
-        let margin = (12.0 * scale).round() as i32;
-        let (x, y) = work_area_bottom_right(phys_w, phys_h, margin);
+        let phys_w = ((layout.width + SHADOW_PAD * 2.0) * scale).round() as i32;
+        let phys_h = ((layout.height + SHADOW_PAD * 2.0) * scale).round() as i32;
+        let (x, y) = work_area_bottom_right(phys_w, phys_h, 0);
 
         THREAD_PAINT.with(|cell| {
             let prev_hover = cell
@@ -658,12 +689,17 @@ mod imp {
                 .unwrap_or(HoverTarget::None);
             *cell.borrow_mut() = Some(PaintState {
                 scale,
+                x,
+                y,
                 width: phys_w,
                 height: phys_h,
                 hover: if show { HoverTarget::None } else { prev_hover },
                 tracking_mouse: false,
                 layout,
             });
+            if let Some(state) = cell.borrow().as_ref() {
+                present_panel(hwnd, model, view, state);
+            }
         });
 
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, 0);
@@ -671,7 +707,6 @@ mod imp {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
         }
-        InvalidateRect(hwnd, null(), 0);
     }
 
     unsafe extern "system" fn tray_panel_wnd_proc(
@@ -741,7 +776,7 @@ mod imp {
                     false
                 });
                 if changed {
-                    InvalidateRect(hwnd, null(), 0);
+                    repaint_current(hwnd);
                 }
                 0
             }
@@ -757,7 +792,7 @@ mod imp {
                     false
                 });
                 if changed {
-                    InvalidateRect(hwnd, null(), 0);
+                    repaint_current(hwnd);
                 }
                 0
             }
@@ -916,17 +951,9 @@ mod imp {
                 0
             }
             WM_PAINT => {
-                if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
-                    let (model, view) = {
-                        let shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-                        (shared.model.clone(), shared.view)
-                    };
-                    THREAD_PAINT.with(|cell| {
-                        if let Some(state) = cell.borrow().as_ref() {
-                            paint_panel(hwnd, &model, view, state);
-                        }
-                    });
-                }
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let _ = BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
                 0
             }
             WM_DESTROY => 0,
@@ -957,14 +984,14 @@ mod imp {
                 }
                 let title = utf16_null("Scriber Tray");
                 let hwnd = CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                     class_name.as_ptr(),
                     title.as_ptr(),
                     WS_POPUP,
                     0,
                     0,
-                    312,
-                    480,
+                    368,
+                    540,
                     null_mut(),
                     null_mut(),
                     hinstance,

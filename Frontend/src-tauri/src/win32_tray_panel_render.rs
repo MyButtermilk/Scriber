@@ -6,6 +6,8 @@
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
 pub const LOGICAL_WIDTH: f32 = 344.0;
+pub const SHADOW_PAD: f32 = 12.0;
+pub const CARD_RADIUS: f32 = 14.0;
 pub const PAD_X: f32 = 14.0;
 pub const PAD_Y: f32 = 14.0;
 pub const HEADER_H: f32 = 54.0;
@@ -209,14 +211,16 @@ pub fn palette_for_theme(dark: bool) -> Palette {
     }
 }
 
-/// Exact physical pixel rectangle `(x, y, w, h)` for a row's shortcut badge.
-/// Shared by both the pill background renderer and the centered text renderer.
+/// Exact physical pixel rectangle `(x, y, w, h)` for a row's shortcut badge
+/// in layered-window coordinates (including `SHADOW_PAD` offset).
 pub fn shortcut_badge_rect(row: &PanelRow, s: f32) -> Option<(f32, f32, f32, f32)> {
     if row.shortcut.is_empty() {
         return None;
     }
-    let rx = row.x * s;
-    let ry = row.y * s;
+    let ox = SHADOW_PAD * s;
+    let oy = SHADOW_PAD * s;
+    let rx = ox + row.x * s;
+    let ry = oy + row.y * s;
     let rw = row.w * s;
     let rh = row.h * s;
     let badge_w = ((row.shortcut.chars().count() as f32 * 6.8 + 18.0).clamp(44.0, 118.0)) * s;
@@ -653,8 +657,8 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
 }
 
 pub fn hit_test_layout(layout: &PanelLayout, scale: f32, px: i32, py: i32) -> HoverTarget {
-    let lx = px as f32 / scale;
-    let ly = py as f32 / scale;
+    let lx = px as f32 / scale - SHADOW_PAD;
+    let ly = py as f32 / scale - SHADOW_PAD;
     if let Some((bx, by, bw, bh)) = layout.back_rect {
         if lx >= bx && lx <= bx + bw && ly >= by && ly <= by + bh {
             return HoverTarget::Back;
@@ -815,22 +819,87 @@ pub struct PanelDrawContext<'a> {
     pub scale: f32,
 }
 
-/// Rasterize all non-text visual chrome (background, single-circle app logo,
-/// status dot, dividers, row cards, icon containers, and shortcut pills).
+/// Rasterize all non-text visual chrome in premultiplied BGRA (transparent outer
+/// corners, soft elevation shadow, anti-aliased rounded card + 1px border,
+/// single-circle app logo, status dot, dividers, row cards, and shortcut pills).
 pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContext<'_>) {
     let pal = ctx.pal;
     let s = ctx.scale;
 
-    for px in buf.chunks_exact_mut(4) {
-        px[0] = pal.bg.2;
-        px[1] = pal.bg.1;
-        px[2] = pal.bg.0;
-        px[3] = 255;
+    let ox = SHADOW_PAD * s;
+    let oy = SHADOW_PAD * s;
+    let card_w = ctx.layout.width * s;
+    let card_h = ctx.layout.height * s;
+    let cx = ox + card_w * 0.5;
+    let cy = oy + card_h * 0.5;
+    let hw = card_w * 0.5;
+    let hh = card_h * 0.5;
+    let rad = CARD_RADIUS * s;
+    let shadow_blur = (SHADOW_PAD - 1.0) * s;
+    let shadow_offset_y = 3.0 * s;
+    let border_w = (1.0 * s).max(1.0);
+    let shadow_strength = if pal.dark { 0.42_f32 } else { 0.22_f32 };
+
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        let row_off = (y as usize) * (w as usize);
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let sdf = sdf_rounded_box(px, py, cx, cy, hw, hh, rad);
+            let idx = (row_off + x as usize) * 4;
+
+            let mut out_r = 0.0_f32;
+            let mut out_g = 0.0_f32;
+            let mut out_b = 0.0_f32;
+            let mut out_a = 0.0_f32;
+
+            if sdf > -s {
+                let s_sdf = sdf_rounded_box(
+                    px,
+                    py,
+                    cx,
+                    cy + shadow_offset_y,
+                    hw - 0.5 * s,
+                    hh - 0.5 * s,
+                    (rad - 0.5 * s).max(1.0),
+                );
+                if s_sdf < shadow_blur {
+                    let t = (1.0 - (s_sdf.max(0.0) / shadow_blur)).clamp(0.0, 1.0);
+                    out_a = t * t * shadow_strength;
+                    out_r = 10.0;
+                    out_g = 15.0;
+                    out_b = 28.0;
+                }
+            }
+
+            let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if fill_cov > 0.0 {
+                let rim = (1.0 - ((sdf + 0.65 * border_w).abs() / border_w)).clamp(0.0, 1.0);
+                let bg_r = pal.bg.0 as f32 + (pal.border_rgb.0 as f32 - pal.bg.0 as f32) * rim;
+                let bg_g = pal.bg.1 as f32 + (pal.border_rgb.1 as f32 - pal.bg.1 as f32) * rim;
+                let bg_b = pal.bg.2 as f32 + (pal.border_rgb.2 as f32 - pal.bg.2 as f32) * rim;
+                let inv = 1.0 - fill_cov;
+                let final_a = (fill_cov + out_a * inv).clamp(0.0, 1.0);
+                let premul_r = bg_r * fill_cov + out_r * out_a * inv;
+                let premul_g = bg_g * fill_cov + out_g * out_a * inv;
+                let premul_b = bg_b * fill_cov + out_b * out_a * inv;
+                buf[idx] = premul_b.clamp(0.0, 255.0) as u8;
+                buf[idx + 1] = premul_g.clamp(0.0, 255.0) as u8;
+                buf[idx + 2] = premul_r.clamp(0.0, 255.0) as u8;
+                buf[idx + 3] = (final_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            } else {
+                let a = out_a.clamp(0.0, 1.0);
+                buf[idx] = (out_b * a).clamp(0.0, 255.0) as u8;
+                buf[idx + 1] = (out_g * a).clamp(0.0, 255.0) as u8;
+                buf[idx + 2] = (out_r * a).clamp(0.0, 255.0) as u8;
+                buf[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
     }
     let mut canvas = DibCanvas { buf, w, h };
 
     // Render Scriber's circular app icon directly without an extra outer circle.
-    let logo_center = ((PAD_X + 20.0) * s, (PAD_Y + 22.0) * s);
+    let logo_center = (ox + (PAD_X + 20.0) * s, oy + (PAD_Y + 22.0) * s);
     canvas.blit_app_logo(logo_center, 38.0 * s);
 
     let status_rgb = if ctx.model.recording_active {
@@ -843,16 +912,16 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         (16, 185, 129)
     };
     canvas.draw_circle(
-        ((PAD_X + 56.0) * s, (PAD_Y + 35.5) * s),
+        (ox + (PAD_X + 56.0) * s, oy + (PAD_Y + 35.5) * s),
         3.8 * s,
         status_rgb,
         1.0,
     );
 
     for div_y in &ctx.layout.dividers {
-        let py = (*div_y * s).round() as i32;
-        let x0 = (PAD_X * s).round() as i32;
-        let x1 = (w - x0).max(x0);
+        let py = (oy + *div_y * s).round() as i32;
+        let x0 = (ox + PAD_X * s).round() as i32;
+        let x1 = (ox + card_w - PAD_X * s).round().max(x0 as f32) as i32;
         for x in x0..x1 {
             canvas.blend_px(x, py, pal.divider, 1.0);
         }
@@ -861,7 +930,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
     if let Some((bx, by, bw, bh)) = ctx.layout.back_rect {
         if ctx.hover == HoverTarget::Back {
             canvas.fill_rounded_rect(
-                (bx * s, by * s, bw * s, bh * s),
+                (ox + bx * s, oy + by * s, bw * s, bh * s),
                 9.0 * s,
                 pal.row_hover,
                 1.0,
@@ -871,7 +940,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
     if let Some((rx, ry, rw, rh)) = ctx.layout.refresh_rect {
         if ctx.hover == HoverTarget::Refresh {
             canvas.fill_rounded_rect(
-                (rx * s, ry * s, rw * s, rh * s),
+                (ox + rx * s, oy + ry * s, rw * s, rh * s),
                 9.0 * s,
                 pal.row_hover,
                 1.0,
@@ -881,11 +950,11 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
 
     for (idx, row) in ctx.layout.rows.iter().enumerate() {
         let is_hovered = row.enabled && ctx.hover == HoverTarget::Row(idx);
-        let rx = row.x * s;
-        let ry = row.y * s;
+        let rx = ox + row.x * s;
+        let ry = oy + row.y * s;
         let rw = row.w * s;
         let rh = row.h * s;
-        let rad = 11.0 * s;
+        let row_rad = 11.0 * s;
 
         let (bg_opt, icon_bg_opt) = match row.variant {
             RowVariant::Primary => (
@@ -944,7 +1013,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         };
 
         if let Some(bg) = bg_opt {
-            canvas.fill_rounded_rect((rx, ry, rw, rh), rad, bg, 1.0);
+            canvas.fill_rounded_rect((rx, ry, rw, rh), row_rad, bg, 1.0);
         }
 
         let icon_cx = rx + 21.0 * s;
@@ -1033,11 +1102,11 @@ mod tests {
     }
 
     #[test]
-    fn render_panel_chrome_produces_non_empty_pixels_for_light_and_dark() {
+    fn render_panel_chrome_produces_transparent_corners_and_opaque_card_for_light_and_dark() {
         let model = sample_model();
         let layout = build_layout(&model, TrayPanelView::Main);
-        let w = layout.width.round() as i32;
-        let h = layout.height.round() as i32;
+        let w = (layout.width + SHADOW_PAD * 2.0).round() as i32;
+        let h = (layout.height + SHADOW_PAD * 2.0).round() as i32;
         for dark in [false, true] {
             let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
             let ctx = PanelDrawContext {
@@ -1048,7 +1117,9 @@ mod tests {
                 scale: 1.0,
             };
             render_panel_chrome(&mut buf, w, h, &ctx);
-            assert_eq!(buf[3], 255);
+            assert_eq!(buf[3], 0, "outer shadow corner must stay transparent");
+            let center_idx = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
+            assert_eq!(buf[center_idx + 3], 255, "card interior must be opaque");
         }
     }
 }
