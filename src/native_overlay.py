@@ -20,8 +20,8 @@ from src.runtime.shell_ipc import available as shell_ipc_available
 from src.runtime.shell_ipc import call_shell_ipc
 
 _DISABLE_TAURI_OVERLAY_ENV = "SCRIBER_DISABLE_TAURI_OVERLAY"
-_OVERLAY_AUDIO_INTERVAL_SECONDS = 1.0 / 12.0
-_OVERLAY_AUDIO_DELTA_EPSILON = 0.015
+_OVERLAY_AUDIO_INTERVAL_SECONDS = 1.0 / 30.0
+_OVERLAY_AUDIO_DELTA_EPSILON = 0.002
 # Rust bounds UI-thread overlay mutations at two seconds. Leave enough client-side
 # headroom for scheduling, response serialization, and the request-bound ACK so a
 # successful transition is not cancelled while Tauri is still completing it.

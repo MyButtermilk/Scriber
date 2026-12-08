@@ -4,18 +4,22 @@
 //! and a premultiplied 32-bit BGRA DIB section, eliminating the dedicated
 //! WebView2 renderer/GPU footprint in tray-idle and during dictation.
 //!
-//! Static geometry (style-matched gradients, radial sapphire glow, glass rim,
-//! and layered drop shadow) is pre-rendered once per surface; each animation
-//! frame copies the cached backdrop and rasterizes the active visualizer style
-//! (`bars`, `energy_wave`, or `blue_flame`) plus the left status/stop emblem.
+//! - Uses a DWM VSync (`DwmFlush`) 60 FPS pacer thread that sleeps at 0% CPU
+//!   whenever the pill is hidden.
+//! - Uses per-monitor HiDPI sizing (`GetDpiForWindow`), pre-rendered style
+//!   backdrops, and a precomputed capsule alpha mask.
+//! - Explicitly handles `WM_SETCURSOR` (`IDC_HAND` on clickable recording pill,
+//!   `IDC_ARROW` otherwise) so Windows never shows a loading-spinner cursor.
+//! - Tracks mouse hover (`WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)` +
+//!   `WM_MOUSELEAVE`) so the Stop button smoothly appears only on hover.
 
 #[cfg(all(not(test), windows))]
 mod imp {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::{mpsc, Mutex, OnceLock};
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -23,28 +27,34 @@ mod imp {
         ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, LOGPIXELSX,
     };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsWindowVisible, KillTimer,
-        PostMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MA_NOACTIVATE, MSG, SPI_GETWORKAREA,
-        SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
-        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsWindowVisible,
+        LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HTCLIENT, HWND_TOPMOST,
+        IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE,
+        SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+        WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::win32_overlay_render::{
-        advance_visualizer_envelope, clamp_bar_count, overlay_visualizer_level_from_rms,
-        render_pill_background_for_style, render_pill_dynamic_styled, RenderFrameParams,
-        VisualizerStyle, DEFAULT_VISUALIZER_BAR_COUNT,
+        advance_visualizer_envelope, build_capsule_mask, clamp_bar_count,
+        overlay_visualizer_level_from_rms, point_inside_pill, render_pill_background_for_style,
+        render_pill_dynamic_styled, RenderFrameParams, VisualizerStyle,
+        DEFAULT_VISUALIZER_BAR_COUNT,
     };
 
     const LOGICAL_PILL_WIDTH: f32 = 244.0;
     const LOGICAL_PILL_HEIGHT: f32 = 72.0;
     const LOGICAL_BOTTOM_MARGIN: f32 = 12.0;
-    const TIMER_ID: usize = 1;
-    const FRAME_INTERVAL_MS: u32 = 33;
+    const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(14);
+    const WM_MOUSELEAVE: u32 = 0x02A3;
     const WM_OVERLAY_SYNC: u32 = WM_APP + 1;
+    const WM_OVERLAY_TICK: u32 = WM_APP + 2;
 
     fn system_dpi_scale() -> f32 {
         unsafe {
@@ -57,13 +67,34 @@ mod imp {
             if dpi <= 0 {
                 1.0
             } else {
-                (dpi as f32 / 96.0).clamp(1.0, 2.5)
+                (dpi as f32 / 96.0).clamp(1.0, 3.0)
             }
         }
     }
 
-    fn physical_pill_size() -> (i32, i32, i32) {
-        let scale = system_dpi_scale();
+    fn dpi_scale_for_window(hwnd: HWND) -> f32 {
+        unsafe {
+            if !hwnd.is_null() {
+                let user32_name = utf16_null("user32.dll");
+                let hmod = GetModuleHandleW(user32_name.as_ptr());
+                if !hmod.is_null() {
+                    if let Some(proc_addr) = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr()) {
+                        let get_dpi_for_window = std::mem::transmute::<
+                            unsafe extern "system" fn() -> isize,
+                            unsafe extern "system" fn(HWND) -> u32,
+                        >(proc_addr);
+                        let dpi = get_dpi_for_window(hwnd);
+                        if dpi >= 96 {
+                            return (dpi as f32 / 96.0).clamp(1.0, 3.0);
+                        }
+                    }
+                }
+            }
+            system_dpi_scale()
+        }
+    }
+
+    fn physical_pill_size_for_scale(scale: f32) -> (i32, i32, i32) {
         let w = (LOGICAL_PILL_WIDTH * scale).round() as i32;
         let h = (LOGICAL_PILL_HEIGHT * scale).round() as i32;
         let margin = (LOGICAL_BOTTOM_MARGIN * scale).round() as i32;
@@ -97,6 +128,8 @@ mod imp {
         hwnd: AtomicIsize,
         snapshot: Mutex<Snapshot>,
         sync_reply: Mutex<Option<mpsc::SyncSender<bool>>>,
+        pacer_gate: Arc<(Mutex<bool>, Condvar)>,
+        tick_pending: Arc<AtomicBool>,
     }
 
     static RUNTIME: OnceLock<Result<OverlayRuntime, String>> = OnceLock::new();
@@ -108,6 +141,7 @@ mod imp {
         bits: *mut u8,
         width: i32,
         height: i32,
+        capsule_mask: Vec<u8>,
         base_bg_bars: Vec<u8>,
         base_bg_energy: Vec<u8>,
         base_bg_blue_flame: Vec<u8>,
@@ -116,11 +150,13 @@ mod imp {
         started_at: Instant,
         last_present: Instant,
         envelope: f32,
-        timer_active: bool,
+        hovered: bool,
+        tracking_mouse: bool,
+        hover_alpha: f32,
     }
 
     impl Surface {
-        unsafe fn new(width: i32, height: i32) -> Result<Self, String> {
+        unsafe fn new(width: i32, height: i32, bottom_margin: i32) -> Result<Self, String> {
             let screen_dc = GetDC(null_mut());
             let mem_dc = CreateCompatibleDC(screen_dc);
             ReleaseDC(null_mut(), screen_dc);
@@ -151,6 +187,7 @@ mod imp {
             let old_obj = SelectObject(mem_dc, bitmap);
 
             let byte_len = (width as usize) * (height as usize) * 4;
+            let capsule_mask = build_capsule_mask(width, height);
             let mut base_bg_bars = vec![0u8; byte_len];
             let mut base_bg_energy = vec![0u8; byte_len];
             let mut base_bg_blue_flame = vec![0u8; byte_len];
@@ -184,7 +221,6 @@ mod imp {
                 true,
             );
 
-            let (_, _, bottom_margin) = physical_pill_size();
             let now = Instant::now();
             Ok(Self {
                 hdc: mem_dc,
@@ -193,6 +229,7 @@ mod imp {
                 bits: raw_bits as *mut u8,
                 width,
                 height,
+                capsule_mask,
                 base_bg_bars,
                 base_bg_energy,
                 base_bg_blue_flame,
@@ -201,7 +238,9 @@ mod imp {
                 started_at: now,
                 last_present: now,
                 envelope: 0.0,
-                timer_active: false,
+                hovered: false,
+                tracking_mouse: false,
+                hover_alpha: 0.0,
             })
         }
 
@@ -214,10 +253,23 @@ mod imp {
             target_rms: f32,
         ) {
             let now = Instant::now();
-            let dt_ms = now.duration_since(self.last_present).as_secs_f32() * 1000.0;
+            let dt_ms = (now.duration_since(self.last_present).as_secs_f32() * 1000.0).min(100.0);
             self.last_present = now;
+
             let target_level = overlay_visualizer_level_from_rms(target_rms);
             self.envelope = advance_visualizer_envelope(self.envelope, target_level, dt_ms);
+
+            let target_hover = if mode == "recording" && self.hovered {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            let hover_step = (dt_ms / 110.0).clamp(0.0, 1.0);
+            if target_hover > self.hover_alpha {
+                self.hover_alpha = (self.hover_alpha + hover_step).min(1.0);
+            } else {
+                self.hover_alpha = (self.hover_alpha - hover_step).max(0.0);
+            }
 
             let phase = self.started_at.elapsed().as_secs_f32();
             let byte_len = (self.width as usize) * (self.height as usize) * 4;
@@ -238,8 +290,15 @@ mod imp {
                 bar_count,
                 phase,
                 envelope: self.envelope,
+                stop_hover_alpha: self.hover_alpha,
             };
-            render_pill_dynamic_styled(slice, self.width, self.height, &frame);
+            render_pill_dynamic_styled(
+                slice,
+                Some(&self.capsule_mask),
+                self.width,
+                self.height,
+                &frame,
+            );
 
             let (x, y) = self.cached_pos;
             let dst_pt = POINT { x, y };
@@ -316,6 +375,65 @@ mod imp {
             .map_err(Clone::clone)
     }
 
+    fn set_pacer_active(rt: &OverlayRuntime, active: bool) {
+        let (lock, cvar) = &*rt.pacer_gate;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = active;
+        if active {
+            cvar.notify_one();
+        }
+    }
+
+    fn spawn_vsync_pacer(
+        hwnd_raw: isize,
+        pacer_gate: Arc<(Mutex<bool>, Condvar)>,
+        tick_pending: Arc<AtomicBool>,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("scriber-win32-overlay-vsync".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*pacer_gate;
+                let mut last_post = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
+                loop {
+                    {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        while !*guard {
+                            guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                    }
+
+                    // Synchronize directly to the Windows DWM compositor VSync (~60 FPS,
+                    // capped to 60 FPS on 120/144/240 Hz displays).
+                    let dwm_ok = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
+                    if !dwm_ok {
+                        std::thread::sleep(Duration::from_millis(16));
+                    } else if last_post.elapsed() < MIN_FRAME_INTERVAL {
+                        continue;
+                    }
+
+                    let still_active = *lock.lock().unwrap_or_else(|p| p.into_inner());
+                    if !still_active {
+                        continue;
+                    }
+
+                    if tick_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        last_post = Instant::now();
+                        let hwnd = hwnd_raw as HWND;
+                        unsafe {
+                            if PostMessageW(hwnd, WM_OVERLAY_TICK, 0, 0) == 0 {
+                                tick_pending.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
     fn start_overlay_thread() -> Result<OverlayRuntime, String> {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
         std::thread::Builder::new()
@@ -323,10 +441,12 @@ mod imp {
             .spawn(move || unsafe {
                 let hinstance = GetModuleHandleW(null());
                 let class_name = utf16_null("ScriberNativeOverlayPill");
+                let arrow_cursor = LoadCursorW(null_mut(), IDC_ARROW);
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(overlay_wnd_proc),
                     hInstance: hinstance,
+                    hCursor: arrow_cursor,
                     lpszClassName: class_name.as_ptr(),
                     ..Default::default()
                 };
@@ -334,7 +454,8 @@ mod imp {
                     let _ = ready_tx.send(Err("RegisterClassExW failed".to_string()));
                     return;
                 }
-                let (pill_w, pill_h, bottom_margin) = physical_pill_size();
+                let (pill_w, pill_h, bottom_margin) =
+                    physical_pill_size_for_scale(system_dpi_scale());
                 let (x, y) = work_area_position(pill_w, pill_h, bottom_margin);
                 let title = utf16_null("Scriber Recording Overlay");
                 let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -356,7 +477,23 @@ mod imp {
                     let _ = ready_tx.send(Err("CreateWindowExW failed".to_string()));
                     return;
                 }
-                match Surface::new(pill_w, pill_h) {
+                // Re-query per-monitor DPI for the newly created HWND so 4K/HiDPI displays
+                // render at full native physical pixel resolution.
+                let (actual_w, actual_h, actual_margin) =
+                    physical_pill_size_for_scale(dpi_scale_for_window(hwnd));
+                if actual_w != pill_w || actual_h != pill_h {
+                    let (ax, ay) = work_area_position(actual_w, actual_h, actual_margin);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        ax,
+                        ay,
+                        actual_w,
+                        actual_h,
+                        SWP_NOACTIVATE,
+                    );
+                }
+                match Surface::new(actual_w, actual_h, actual_margin) {
                     Ok(surface) => {
                         THREAD_SURFACE.with(|cell| {
                             *cell.borrow_mut() = Some(surface);
@@ -381,13 +518,19 @@ mod imp {
             .map_err(|err| format!("failed to spawn Win32 overlay thread: {err}"))?;
 
         let hwnd_raw = ready_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(3))
             .map_err(|_| "Win32 overlay initialization timed out".to_string())??;
+
+        let pacer_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let tick_pending = Arc::new(AtomicBool::new(false));
+        spawn_vsync_pacer(hwnd_raw, Arc::clone(&pacer_gate), Arc::clone(&tick_pending));
 
         Ok(OverlayRuntime {
             hwnd: AtomicIsize::new(hwnd_raw),
             snapshot: Mutex::new(Snapshot::default()),
             sync_reply: Mutex::new(None),
+            pacer_gate,
+            tick_pending,
         })
     }
 
@@ -399,16 +542,101 @@ mod imp {
     ) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+            WM_SETCURSOR => {
+                if (lparam as u32 & 0xFFFF) == HTCLIENT {
+                    let is_recording = RUNTIME
+                        .get()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|rt| {
+                            let s = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                            s.visible && s.mode == "recording"
+                        })
+                        .unwrap_or(false);
+                    let hovered = THREAD_SURFACE
+                        .with(|cell| cell.borrow().as_ref().map(|s| s.hovered).unwrap_or(false));
+                    let cursor_id = if is_recording && hovered {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    let cursor = LoadCursorW(null_mut(), cursor_id);
+                    if !cursor.is_null() {
+                        SetCursor(cursor);
+                    }
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                let hovered_now = THREAD_SURFACE.with(|cell| {
+                    if let Some(surface) = cell.borrow_mut().as_mut() {
+                        surface.hovered = point_inside_pill(surface.width, surface.height, x, y);
+                        if !surface.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if TrackMouseEvent(&mut tme) != 0 {
+                                surface.tracking_mouse = true;
+                            }
+                        }
+                        surface.hovered
+                    } else {
+                        false
+                    }
+                });
+                let is_recording = RUNTIME
+                    .get()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|rt| {
+                        let s = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                        s.visible && s.mode == "recording"
+                    })
+                    .unwrap_or(false);
+                let cursor_id = if is_recording && hovered_now {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                let cursor = LoadCursorW(null_mut(), cursor_id);
+                if !cursor.is_null() {
+                    SetCursor(cursor);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                THREAD_SURFACE.with(|cell| {
+                    if let Some(surface) = cell.borrow_mut().as_mut() {
+                        surface.hovered = false;
+                        surface.tracking_mouse = false;
+                    }
+                });
+                0
+            }
             WM_LBUTTONUP => {
-                if let Some(Ok(rt)) = RUNTIME.get() {
-                    let snap = rt
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if snap.visible && snap.mode == "recording" {
-                        if let Some(callback) = snap.on_click_stop {
-                            std::thread::spawn(callback);
+                let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                let inside = THREAD_SURFACE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|s| point_inside_pill(s.width, s.height, x, y))
+                        .unwrap_or(true)
+                });
+                if inside {
+                    if let Some(Ok(rt)) = RUNTIME.get() {
+                        let snap = rt
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        if snap.visible && snap.mode == "recording" {
+                            if let Some(callback) = snap.on_click_stop {
+                                std::thread::spawn(callback);
+                            }
                         }
                     }
                 }
@@ -422,9 +650,22 @@ mod imp {
                         .unwrap_or_else(|p| p.into_inner())
                         .clone();
                     THREAD_SURFACE.with(|cell| {
-                        if let Some(surface) = cell.borrow_mut().as_mut() {
-                            if snap.visible {
-                                let (_, _, bottom_margin) = physical_pill_size();
+                        if snap.visible {
+                            let (target_w, target_h, bottom_margin) =
+                                physical_pill_size_for_scale(dpi_scale_for_window(hwnd));
+                            let needs_recreate = cell
+                                .borrow()
+                                .as_ref()
+                                .map(|s| s.width != target_w || s.height != target_h)
+                                .unwrap_or(true);
+                            if needs_recreate {
+                                if let Ok(new_surface) =
+                                    Surface::new(target_w, target_h, bottom_margin)
+                                {
+                                    *cell.borrow_mut() = Some(new_surface);
+                                }
+                            }
+                            if let Some(surface) = cell.borrow_mut().as_mut() {
                                 let (x, y) = work_area_position(
                                     surface.width,
                                     surface.height,
@@ -436,9 +677,9 @@ mod imp {
                                     HWND_TOPMOST,
                                     x,
                                     y,
-                                    0,
-                                    0,
-                                    SWP_NOACTIVATE | SWP_NOSIZE,
+                                    surface.width,
+                                    surface.height,
+                                    SWP_NOACTIVATE,
                                 );
                                 surface.last_present = Instant::now();
                                 surface.present(
@@ -449,18 +690,18 @@ mod imp {
                                     snap.rms,
                                 );
                                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                if !surface.timer_active {
-                                    SetTimer(hwnd, TIMER_ID, FRAME_INTERVAL_MS, None);
-                                    surface.timer_active = true;
-                                }
-                            } else {
-                                if surface.timer_active {
-                                    KillTimer(hwnd, TIMER_ID);
-                                    surface.timer_active = false;
-                                }
-                                surface.envelope = 0.0;
-                                ShowWindow(hwnd, SW_HIDE);
+                                set_pacer_active(rt, true);
                             }
+                        } else {
+                            set_pacer_active(rt, false);
+                            rt.tick_pending.store(false, Ordering::Release);
+                            if let Some(surface) = cell.borrow_mut().as_mut() {
+                                surface.envelope = 0.0;
+                                surface.hovered = false;
+                                surface.tracking_mouse = false;
+                                surface.hover_alpha = 0.0;
+                            }
+                            ShowWindow(hwnd, SW_HIDE);
                         }
                     });
                     let visible_now = IsWindowVisible(hwnd) != 0;
@@ -475,8 +716,9 @@ mod imp {
                 }
                 0
             }
-            WM_TIMER => {
+            WM_OVERLAY_TICK => {
                 if let Some(Ok(rt)) = RUNTIME.get() {
+                    rt.tick_pending.store(false, Ordering::Release);
                     let snap = rt
                         .snapshot
                         .lock()
@@ -565,7 +807,7 @@ mod imp {
                 return Err("PostMessageW to Win32 overlay failed".to_string());
             }
         }
-        rx.recv_timeout(std::time::Duration::from_secs(2))
+        rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "Win32 overlay sync timed out".to_string())
     }
 
