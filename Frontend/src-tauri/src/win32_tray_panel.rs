@@ -1,0 +1,959 @@
+//! Lightweight native Win32 Tray Panel window host.
+//!
+//! Pairs Windows 11 DWM rounded corners/shadow with the pure-Rust chrome
+//! renderer in `win32_tray_panel_render` and ClearType `Segoe UI` text drawing.
+//! Consumes 0 MB WebView2 and 0% CPU when hidden.
+
+#[cfg(all(not(test), windows))]
+pub use crate::win32_tray_panel_render::{TrayPanelModel, TrayPanelRecentItem};
+
+#[cfg(all(not(test), windows))]
+mod imp {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
+        DeleteObject, DrawTextW, EndPaint, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC,
+        SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
+        DT_VCENTER, HBITMAP, HDC, HFONT, LOGPIXELSX, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsWindowVisible,
+        LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
+        IDC_HAND, MSG, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+        WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+        WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    use crate::win32_tray_panel_render::{
+        build_layout, hit_test_layout, palette_for_theme, render_panel_chrome, HoverTarget,
+        PanelDrawContext, PanelLayout, RowVariant, TrayPanelModel, TrayPanelRecentItem,
+        TrayPanelView, LOGICAL_WIDTH, PAD_X, PAD_Y,
+    };
+
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const VK_ESCAPE_KEY: usize = 0x1B;
+    const WM_TRAY_SHOW: u32 = WM_APP + 10;
+    const WM_TRAY_HIDE: u32 = WM_APP + 11;
+    const WM_TRAY_REFRESH: u32 = WM_APP + 12;
+    const DEACTIVATE_TOGGLE_COOLDOWN_MS: u128 = 240;
+
+    type ActionCallback = Box<dyn Fn(String) + Send + Sync + 'static>;
+    type RefreshRecentCallback = Box<dyn Fn() + Send + Sync + 'static>;
+
+    #[inline]
+    fn rgb_colorref(rgb: (u8, u8, u8)) -> COLORREF {
+        (rgb.0 as u32) | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16)
+    }
+
+    fn utf16_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn detect_windows_dark_theme() -> bool {
+        unsafe {
+            let subkey =
+                utf16_null("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+            let value_name = utf16_null("AppsUseLightTheme");
+            let mut hkey: HKEY = null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut data: u32 = 1;
+            let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                null_mut(),
+                null_mut(),
+                (&mut data as *mut u32).cast::<u8>(),
+                &mut data_size,
+            );
+            RegCloseKey(hkey);
+            rc == 0 && data == 0
+        }
+    }
+
+    fn dpi_scale_for_window(hwnd: HWND) -> f32 {
+        unsafe {
+            if !hwnd.is_null() {
+                let user32_name = utf16_null("user32.dll");
+                let hmod = GetModuleHandleW(user32_name.as_ptr());
+                if !hmod.is_null() {
+                    if let Some(proc_addr) =
+                        GetProcAddress(hmod, c"GetDpiForWindow".as_ptr().cast::<u8>())
+                    {
+                        let get_dpi = std::mem::transmute::<
+                            unsafe extern "system" fn() -> isize,
+                            unsafe extern "system" fn(HWND) -> u32,
+                        >(proc_addr);
+                        let dpi = get_dpi(hwnd);
+                        if dpi >= 96 {
+                            return (dpi as f32 / 96.0).clamp(1.0, 2.75);
+                        }
+                    }
+                }
+            }
+            let dc = GetDC(null_mut());
+            if dc.is_null() {
+                return 1.0;
+            }
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32);
+            ReleaseDC(null_mut(), dc);
+            if dpi <= 0 {
+                1.0
+            } else {
+                (dpi as f32 / 96.0).clamp(1.0, 2.75)
+            }
+        }
+    }
+
+    fn work_area_bottom_right(width: i32, height: i32, margin: i32) -> (i32, i32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut rect as *mut RECT).cast::<c_void>(),
+                0,
+            );
+        }
+        let x = (rect.right - width - margin).max(rect.left);
+        let y = (rect.bottom - height - margin).max(rect.top);
+        (x, y)
+    }
+
+    struct PanelShared {
+        model: TrayPanelModel,
+        view: TrayPanelView,
+        on_action: Option<ActionCallback>,
+        on_refresh_recent: Option<RefreshRecentCallback>,
+        last_deactivated_at: Option<Instant>,
+    }
+
+    struct PanelRuntime {
+        hwnd: AtomicIsize,
+        shared: Mutex<PanelShared>,
+    }
+
+    static PANEL_RUNTIME: OnceLock<Result<PanelRuntime, String>> = OnceLock::new();
+
+    struct PaintState {
+        scale: f32,
+        width: i32,
+        height: i32,
+        hover: HoverTarget,
+        tracking_mouse: bool,
+        layout: PanelLayout,
+    }
+
+    thread_local! {
+        static THREAD_PAINT: std::cell::RefCell<Option<PaintState>> = const { std::cell::RefCell::new(None) };
+    }
+
+    unsafe fn make_font(px_height: i32, weight: i32) -> HFONT {
+        let face = utf16_null("Segoe UI");
+        CreateFontW(
+            -px_height.max(10),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            face.as_ptr(),
+        )
+    }
+
+    unsafe fn draw_text_rect(
+        hdc: HDC,
+        font: HFONT,
+        color: (u8, u8, u8),
+        text: &str,
+        mut rect: RECT,
+        flags: u32,
+    ) {
+        if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let old_font = SelectObject(hdc, font);
+        SetTextColor(hdc, rgb_colorref(color));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, &mut rect, flags);
+        SelectObject(hdc, old_font);
+    }
+
+    unsafe fn paint_panel(
+        hwnd: HWND,
+        model: &TrayPanelModel,
+        view: TrayPanelView,
+        state: &PaintState,
+    ) {
+        let w = state.width;
+        let h = state.height;
+        let s = state.scale;
+        let pal = palette_for_theme(detect_windows_dark_theme());
+
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            windows::Win32::Foundation::HWND(hwnd),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const _).cast(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let border_col = rgb_colorref(pal.border_rgb);
+        let _ = DwmSetWindowAttribute(
+            windows::Win32::Foundation::HWND(hwnd),
+            DWMWA_BORDER_COLOR,
+            (&border_col as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() {
+            return;
+        }
+        let mem_dc = CreateCompatibleDC(hdc);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw_bits: *mut c_void = null_mut();
+        let hbm: HBITMAP =
+            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut raw_bits, null_mut(), 0);
+        if hbm.is_null() || raw_bits.is_null() {
+            DeleteDC(mem_dc);
+            EndPaint(hwnd, &ps);
+            return;
+        }
+        let old_bm = SelectObject(mem_dc, hbm);
+        let buf =
+            std::slice::from_raw_parts_mut(raw_bits as *mut u8, (w as usize) * (h as usize) * 4);
+
+        let draw_ctx = PanelDrawContext {
+            model,
+            layout: &state.layout,
+            pal,
+            hover: state.hover,
+            scale: s,
+        };
+        render_panel_chrome(buf, w, h, &draw_ctx);
+
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        let f_title = make_font((20.0 * s).round() as i32, 600);
+        let f_version = make_font((11.5 * s).round() as i32, 500);
+        let f_status = make_font((12.0 * s).round() as i32, 500);
+        let f_row = make_font((13.5 * s).round() as i32, 500);
+        let f_row_bold = make_font((13.8 * s).round() as i32, 600);
+        let f_detail = make_font((11.5 * s).round() as i32, 400);
+        let f_badge = make_font((11.0 * s).round() as i32, 600);
+
+        let text_left = ((PAD_X + 54.0) * s).round() as i32;
+        draw_text_rect(
+            mem_dc,
+            f_title,
+            pal.text_primary,
+            "Scriber",
+            RECT {
+                left: text_left,
+                top: ((PAD_Y + 4.0) * s).round() as i32,
+                right: ((PAD_X + 132.0) * s).round() as i32,
+                bottom: ((PAD_Y + 28.0) * s).round() as i32,
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        if !model.app_version.is_empty() {
+            let ver = format!("v{}", model.app_version.trim_start_matches(['v', 'V']));
+            draw_text_rect(
+                mem_dc,
+                f_version,
+                pal.text_muted,
+                &ver,
+                RECT {
+                    left: ((PAD_X + 126.0) * s).round() as i32,
+                    top: ((PAD_Y + 8.0) * s).round() as i32,
+                    right: w - (PAD_X * s).round() as i32,
+                    bottom: ((PAD_Y + 26.0) * s).round() as i32,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        let status_text = if model.recording_active {
+            if model.is_german {
+                "Aufnahme läuft"
+            } else {
+                "Recording"
+            }
+        } else if model.recording_mode == "transcribing" {
+            if model.is_german {
+                "Transkribiere..."
+            } else {
+                "Transcribing..."
+            }
+        } else if model.is_german {
+            "Bereit"
+        } else {
+            "Ready"
+        };
+        draw_text_rect(
+            mem_dc,
+            f_status,
+            pal.text_secondary,
+            status_text,
+            RECT {
+                left: ((PAD_X + 67.0) * s).round() as i32,
+                top: ((PAD_Y + 27.0) * s).round() as i32,
+                right: w - (PAD_X * s).round() as i32,
+                bottom: ((PAD_Y + 44.0) * s).round() as i32,
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        if view == TrayPanelView::Recent {
+            if let Some((bx, by, bw, bh)) = state.layout.back_rect {
+                let title = if model.is_german {
+                    "Letzte Transkripte"
+                } else {
+                    "Recent Transcripts"
+                };
+                draw_text_rect(
+                    mem_dc,
+                    f_row_bold,
+                    pal.text_primary,
+                    title,
+                    RECT {
+                        left: ((bx + bw + 8.0) * s).round() as i32,
+                        top: (by * s).round() as i32,
+                        right: ((LOGICAL_WIDTH - PAD_X - 38.0) * s).round() as i32,
+                        bottom: ((by + bh) * s).round() as i32,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
+
+        for (idx, row) in state.layout.rows.iter().enumerate() {
+            let is_hovered = row.enabled && state.hover == HoverTarget::Row(idx);
+            let is_colored = matches!(
+                row.variant,
+                RowVariant::Primary | RowVariant::DangerPrimary | RowVariant::Update
+            );
+            let label_color = if is_colored {
+                (255, 255, 255)
+            } else if row.variant == RowVariant::Destructive && is_hovered {
+                if pal.dark {
+                    (248, 113, 113)
+                } else {
+                    (220, 38, 38)
+                }
+            } else if row.variant == RowVariant::Success {
+                if pal.dark {
+                    (110, 231, 183)
+                } else {
+                    (21, 128, 61)
+                }
+            } else if row.variant == RowVariant::Muted {
+                pal.text_muted
+            } else {
+                pal.text_primary
+            };
+            let detail_color = if is_colored {
+                (224, 236, 255)
+            } else if row.variant == RowVariant::Success {
+                if pal.dark {
+                    (52, 211, 153)
+                } else {
+                    (22, 163, 74)
+                }
+            } else {
+                pal.text_secondary
+            };
+
+            let rx = (row.x * s).round() as i32;
+            let ry = (row.y * s).round() as i32;
+            let rw = (row.w * s).round() as i32;
+            let rh = (row.h * s).round() as i32;
+            let tx = rx + (42.0 * s).round() as i32;
+            let right_reserve = if !row.shortcut.is_empty() {
+                ((row.shortcut.chars().count() as f32 * 6.4 + 28.0).clamp(48.0, 110.0) * s).round()
+                    as i32
+            } else if row.trailing_chevron {
+                (26.0 * s).round() as i32
+            } else {
+                (10.0 * s).round() as i32
+            };
+            let tr = (rx + rw - right_reserve).max(tx + 20);
+            let font_main = if is_colored { f_row_bold } else { f_row };
+
+            if row.detail.is_empty() {
+                draw_text_rect(
+                    mem_dc,
+                    font_main,
+                    label_color,
+                    &row.label,
+                    RECT {
+                        left: tx,
+                        top: ry,
+                        right: tr,
+                        bottom: ry + rh,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            } else {
+                let mid = ry + (rh as f32 * 0.52).round() as i32;
+                draw_text_rect(
+                    mem_dc,
+                    font_main,
+                    label_color,
+                    &row.label,
+                    RECT {
+                        left: tx,
+                        top: ry + (4.0 * s).round() as i32,
+                        right: tr,
+                        bottom: mid + (2.0 * s).round() as i32,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                draw_text_rect(
+                    mem_dc,
+                    f_detail,
+                    detail_color,
+                    &row.detail,
+                    RECT {
+                        left: tx,
+                        top: mid - (1.0 * s).round() as i32,
+                        right: tr,
+                        bottom: ry + rh - (4.0 * s).round() as i32,
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+
+            if !row.shortcut.is_empty() {
+                let badge_w = ((row.shortcut.chars().count() as f32 * 6.4 + 14.0).clamp(38.0, 96.0)
+                    * s)
+                    .round() as i32;
+                let bx = rx + rw - badge_w - (9.0 * s).round() as i32;
+                draw_text_rect(
+                    mem_dc,
+                    f_badge,
+                    if is_colored {
+                        (255, 255, 255)
+                    } else {
+                        pal.badge_fg
+                    },
+                    &row.shortcut,
+                    RECT {
+                        left: bx,
+                        top: ry,
+                        right: bx + badge_w - (5.0 * s).round() as i32,
+                        bottom: ry + rh,
+                    },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+        }
+
+        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+
+        DeleteObject(f_title);
+        DeleteObject(f_version);
+        DeleteObject(f_status);
+        DeleteObject(f_row);
+        DeleteObject(f_row_bold);
+        DeleteObject(f_detail);
+        DeleteObject(f_badge);
+        SelectObject(mem_dc, old_bm);
+        DeleteObject(hbm);
+        DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn sync_geometry_and_show(
+        hwnd: HWND,
+        model: &TrayPanelModel,
+        view: TrayPanelView,
+        show: bool,
+    ) {
+        let scale = dpi_scale_for_window(hwnd);
+        let layout = build_layout(model, view);
+        let phys_w = (layout.width * scale).round() as i32;
+        let phys_h = (layout.height * scale).round() as i32;
+        let margin = (12.0 * scale).round() as i32;
+        let (x, y) = work_area_bottom_right(phys_w, phys_h, margin);
+
+        THREAD_PAINT.with(|cell| {
+            let prev_hover = cell
+                .borrow()
+                .as_ref()
+                .map(|s| s.hover)
+                .unwrap_or(HoverTarget::None);
+            *cell.borrow_mut() = Some(PaintState {
+                scale,
+                width: phys_w,
+                height: phys_h,
+                hover: if show { HoverTarget::None } else { prev_hover },
+                tracking_mouse: false,
+                layout,
+            });
+        });
+
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, 0);
+        if show {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+
+    unsafe extern "system" fn tray_panel_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_SETCURSOR => {
+                if (lparam as u32 & 0xFFFF) == HTCLIENT {
+                    let hover = THREAD_PAINT.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .map(|s| s.hover)
+                            .unwrap_or(HoverTarget::None)
+                    });
+                    let cursor = LoadCursorW(
+                        null_mut(),
+                        if hover != HoverTarget::None {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        },
+                    );
+                    if !cursor.is_null() {
+                        SetCursor(cursor);
+                    }
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                let changed = THREAD_PAINT.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        if !state.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if TrackMouseEvent(&mut tme) != 0 {
+                                state.tracking_mouse = true;
+                            }
+                        }
+                        let next = hit_test_layout(&state.layout, state.scale, x, y);
+                        if next != state.hover {
+                            state.hover = next;
+                            let cursor = LoadCursorW(
+                                null_mut(),
+                                if next != HoverTarget::None {
+                                    IDC_HAND
+                                } else {
+                                    IDC_ARROW
+                                },
+                            );
+                            if !cursor.is_null() {
+                                SetCursor(cursor);
+                            }
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if changed {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                let changed = THREAD_PAINT.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.tracking_mouse = false;
+                        if state.hover != HoverTarget::None {
+                            state.hover = HoverTarget::None;
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if changed {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                let hit = THREAD_PAINT.with(|cell| {
+                    cell.borrow().as_ref().map(|s| {
+                        (
+                            hit_test_layout(&s.layout, s.scale, x, y),
+                            s.layout.rows.clone(),
+                        )
+                    })
+                });
+                if let (Some((target, rows)), Some(Ok(rt))) = (hit, PANEL_RUNTIME.get()) {
+                    match target {
+                        HoverTarget::Back => {
+                            let (model, view) = {
+                                let mut shared =
+                                    rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                shared.view = TrayPanelView::Main;
+                                shared.model.copied_id = None;
+                                (shared.model.clone(), shared.view)
+                            };
+                            sync_geometry_and_show(hwnd, &model, view, false);
+                        }
+                        HoverTarget::Refresh => {
+                            std::thread::spawn(move || {
+                                if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                                    let shared =
+                                        rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                    if let Some(cb) = &shared.on_refresh_recent {
+                                        cb();
+                                    }
+                                }
+                            });
+                        }
+                        HoverTarget::Row(idx) => {
+                            if let Some(row) = rows.get(idx) {
+                                let action = row.action.clone();
+                                if action == "__view_recent" {
+                                    let (model, view) = {
+                                        let mut shared =
+                                            rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                        shared.view = TrayPanelView::Recent;
+                                        shared.model.copied_id = None;
+                                        (shared.model.clone(), shared.view)
+                                    };
+                                    sync_geometry_and_show(hwnd, &model, view, false);
+                                    std::thread::spawn(move || {
+                                        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                                            let shared =
+                                                rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                            if let Some(cb) = &shared.on_refresh_recent {
+                                                cb();
+                                            }
+                                        }
+                                    });
+                                } else if !action.is_empty() {
+                                    let is_copy = action.starts_with("copy_transcript:");
+                                    if is_copy {
+                                        if let Some(id) = action.strip_prefix("copy_transcript:") {
+                                            let (model, view) = {
+                                                let mut shared = rt
+                                                    .shared
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner());
+                                                shared.model.copied_id = Some(id.to_string());
+                                                (shared.model.clone(), shared.view)
+                                            };
+                                            sync_geometry_and_show(hwnd, &model, view, false);
+                                        }
+                                    } else {
+                                        ShowWindow(hwnd, SW_HIDE);
+                                    }
+                                    std::thread::spawn(move || {
+                                        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                                            let shared =
+                                                rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                            if let Some(cb) = &shared.on_action {
+                                                cb(action);
+                                            }
+                                        }
+                                        if is_copy {
+                                            std::thread::sleep(Duration::from_millis(480));
+                                            hide();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        HoverTarget::None => {}
+                    }
+                }
+                0
+            }
+            WM_KEYDOWN => {
+                if wparam == VK_ESCAPE_KEY {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                0
+            }
+            WM_ACTIVATE => {
+                if (wparam as u32 & 0xFFFF) == WA_INACTIVE {
+                    if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                        let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                        shared.last_deactivated_at = Some(Instant::now());
+                    }
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                0
+            }
+            WM_TRAY_SHOW => {
+                if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                    let (model, view) = {
+                        let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                        shared.view = TrayPanelView::Main;
+                        shared.model.copied_id = None;
+                        (shared.model.clone(), shared.view)
+                    };
+                    sync_geometry_and_show(hwnd, &model, view, true);
+                }
+                0
+            }
+            WM_TRAY_REFRESH => {
+                if IsWindowVisible(hwnd) != 0 {
+                    if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                        let (model, view) = {
+                            let shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                            (shared.model.clone(), shared.view)
+                        };
+                        sync_geometry_and_show(hwnd, &model, view, false);
+                    }
+                }
+                0
+            }
+            WM_TRAY_HIDE => {
+                ShowWindow(hwnd, SW_HIDE);
+                0
+            }
+            WM_PAINT => {
+                if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                    let (model, view) = {
+                        let shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                        (shared.model.clone(), shared.view)
+                    };
+                    THREAD_PAINT.with(|cell| {
+                        if let Some(state) = cell.borrow().as_ref() {
+                            paint_panel(hwnd, &model, view, state);
+                        }
+                    });
+                }
+                0
+            }
+            WM_DESTROY => 0,
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn start_panel_thread() -> Result<PanelRuntime, String> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
+        std::thread::Builder::new()
+            .name("scriber-win32-tray-panel".to_string())
+            .spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(null());
+                let class_name = utf16_null("ScriberNativeTrayPanel");
+                let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(tray_panel_wnd_proc),
+                    hInstance: hinstance,
+                    hCursor: arrow,
+                    lpszClassName: class_name.as_ptr(),
+                    ..Default::default()
+                };
+                if RegisterClassExW(&wc) == 0 {
+                    let _ =
+                        ready_tx.send(Err("RegisterClassExW for tray panel failed".to_string()));
+                    return;
+                }
+                let title = utf16_null("Scriber Tray");
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    312,
+                    480,
+                    null_mut(),
+                    null_mut(),
+                    hinstance,
+                    null(),
+                );
+                if hwnd.is_null() {
+                    let _ = ready_tx.send(Err("CreateWindowExW for tray panel failed".to_string()));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(hwnd as isize));
+
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            })
+            .map_err(|err| format!("failed to spawn Win32 tray panel thread: {err}"))?;
+
+        let hwnd_raw = ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "Win32 tray panel initialization timed out".to_string())??;
+
+        let default_model = TrayPanelModel {
+            is_german: false,
+            app_version: String::new(),
+            recording_active: false,
+            recording_mode: "idle".to_string(),
+            update_available: false,
+            update_version: None,
+            recording_shortcut: String::new(),
+            meeting_shortcut: String::new(),
+            recent: Vec::new(),
+            copied_id: None,
+        };
+
+        Ok(PanelRuntime {
+            hwnd: AtomicIsize::new(hwnd_raw),
+            shared: Mutex::new(PanelShared {
+                model: default_model,
+                view: TrayPanelView::Main,
+                on_action: None,
+                on_refresh_recent: None,
+                last_deactivated_at: None,
+            }),
+        })
+    }
+
+    fn runtime_ref() -> Result<&'static PanelRuntime, String> {
+        PANEL_RUNTIME
+            .get_or_init(start_panel_thread)
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    pub fn set_callbacks(
+        on_action: impl Fn(String) + Send + Sync + 'static,
+        on_refresh_recent: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let rt = runtime_ref()?;
+        let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.on_action = Some(Box::new(on_action));
+        shared.on_refresh_recent = Some(Box::new(on_refresh_recent));
+        Ok(())
+    }
+
+    pub fn toggle(model: TrayPanelModel) -> Result<(), String> {
+        let rt = runtime_ref()?;
+        let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return Err("Win32 tray panel HWND unavailable".to_string());
+        }
+        let visible_now = unsafe { IsWindowVisible(hwnd) != 0 };
+        let recently_deactivated = {
+            let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+            shared.model = model;
+            shared
+                .last_deactivated_at
+                .map(|t| t.elapsed().as_millis() < DEACTIVATE_TOGGLE_COOLDOWN_MS)
+                .unwrap_or(false)
+        };
+        if visible_now || recently_deactivated {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_TRAY_HIDE, 0, 0);
+            }
+            return Ok(());
+        }
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_TRAY_SHOW, 0, 0);
+        }
+        Ok(())
+    }
+
+    pub fn update_model(model: TrayPanelModel) {
+        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+            {
+                let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                let keep_copied = shared.model.copied_id.clone();
+                shared.model = model;
+                shared.model.copied_id = keep_copied;
+            }
+            let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_TRAY_REFRESH, 0, 0);
+                }
+            }
+        }
+    }
+
+    pub fn update_recent(items: Vec<TrayPanelRecentItem>) {
+        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+            {
+                let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                shared.model.recent = items;
+            }
+            let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_TRAY_REFRESH, 0, 0);
+                }
+            }
+        }
+    }
+
+    pub fn hide() {
+        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+            let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_TRAY_HIDE, 0, 0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(not(test), windows))]
+pub use imp::{hide, set_callbacks, toggle, update_model, update_recent};

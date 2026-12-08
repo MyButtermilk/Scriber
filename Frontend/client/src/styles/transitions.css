@@ -337,49 +337,6 @@
   pointer-events: none;
 }
 
-@keyframes scriber-wave-bar {
-  0%,
-  100% {
-    transform: scaleY(0.28);
-    opacity: 0.55;
-  }
-  50% {
-    transform: scaleY(0.92);
-    opacity: 1;
-  }
-}
-
-@keyframes scriber-wave-ball {
-  0%,
-  100% {
-    transform: translateX(0) translateY(var(--wave-base-y, -15px));
-  }
-  25% {
-    transform: translateX(calc(var(--wave-travel-x, 30px) * 0.5)) translateY(var(--wave-peak-y, -26px));
-  }
-  50% {
-    transform: translateX(var(--wave-travel-x, 30px)) translateY(var(--wave-base-y, -15px));
-  }
-  75% {
-    transform: translateX(calc(var(--wave-travel-x, 30px) * 0.5)) translateY(var(--wave-peak-y, -26px));
-  }
-}
-
-.wave-physics-bar {
-  animation: scriber-wave-bar 1.35s ease-in-out infinite;
-}
-
-.wave-physics-ball {
-  animation: scriber-wave-ball 2.4s ease-in-out infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .wave-physics-bar,
-  .wave-physics-ball {
-    animation: none !important;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .t-tabs-pill,
   .t-tab {

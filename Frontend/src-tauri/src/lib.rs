@@ -13,6 +13,8 @@ mod remote_hotkey;
 mod shell_ipc;
 mod win32_overlay;
 mod win32_overlay_render;
+mod win32_tray_panel;
+mod win32_tray_panel_render;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -560,6 +562,23 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     ));
 
     tray.build(app)?;
+    #[cfg(all(not(test), windows))]
+    {
+        let action_app = app.handle().clone();
+        let recent_app = app.handle().clone();
+        if let Err(err) = win32_tray_panel::set_callbacks(
+            move |action| {
+                if let Err(err) = handle_tray_action(&action_app, &action) {
+                    write_shell_log(&format!("native tray panel action {action} failed: {err}"));
+                }
+            },
+            move || {
+                refresh_tray_recent_cache_for_app(&recent_app);
+            },
+        ) {
+            write_shell_log(&format!("native tray panel init warning: {err}"));
+        }
+    }
     refresh_tray_menu_for_app(app.handle(), "startup");
     Ok(())
 }
@@ -649,6 +668,8 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
 
 fn emit_tray_status_for_app<R: Runtime>(app: &AppHandle<R>, status: &TrayStatus) {
     let _ = app.emit(TRAY_STATUS_EVENT, status.clone());
+    #[cfg(all(not(test), windows))]
+    win32_tray_panel::update_model(build_tray_panel_model(app));
     // App-wide emit already reaches the tray WebView; do not deliver twice.
 }
 
@@ -661,14 +682,26 @@ fn request_tray_panel_from_event<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+#[cfg(all(not(test), windows))]
 fn show_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    // Native Win32 tray menu handles right-click quick actions with zero WebView2
-    // memory overhead. Left-click opens/recreates the main window directly.
+    let model = build_tray_panel_model(app);
+    win32_tray_panel::toggle(model)?;
+    let bg_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh_tray_recent_cache_for_app(&bg_app);
+    });
+    Ok(())
+}
+
+#[cfg(any(test, not(windows)))]
+fn show_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     show_main_window(app);
     Ok(())
 }
 
 fn hide_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    #[cfg(all(not(test), windows))]
+    win32_tray_panel::hide();
     if let Some(window) = app.get_webview_window(TRAY_PANEL_LABEL) {
         window
             .close()
@@ -724,6 +757,11 @@ fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<()
         }
         "open_settings" => {
             show_main_window_path(app, "/settings")?;
+            hide_tray_panel_for_app(app)
+        }
+        "install_update" => {
+            show_main_window_path(app, "/settings")?;
+            let _ = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(app));
             hide_tray_panel_for_app(app)
         }
         "open_recent" | "show_window" => {

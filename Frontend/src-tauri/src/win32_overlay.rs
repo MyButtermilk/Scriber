@@ -78,7 +78,9 @@ mod imp {
                 let user32_name = utf16_null("user32.dll");
                 let hmod = GetModuleHandleW(user32_name.as_ptr());
                 if !hmod.is_null() {
-                    if let Some(proc_addr) = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr()) {
+                    if let Some(proc_addr) =
+                        GetProcAddress(hmod, c"GetDpiForWindow".as_ptr().cast::<u8>())
+                    {
                         let get_dpi_for_window = std::mem::transmute::<
                             unsafe extern "system" fn() -> isize,
                             unsafe extern "system" fn(HWND) -> u32,

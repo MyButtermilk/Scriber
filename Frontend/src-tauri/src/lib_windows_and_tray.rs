@@ -424,6 +424,7 @@ fn is_shell_menu_item(item_id: &str) -> bool {
     ) || item_id.starts_with(MENU_ITEM_COPY_TRANSCRIPT_PREFIX)
 }
 
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 fn build_native_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
     recent: &[(String, String)],
@@ -615,6 +616,71 @@ fn truncate_menu_label(text: &str, max_chars: usize) -> String {
     out
 }
 
+#[cfg(all(not(test), windows))]
+static TRAY_RECENT_CACHE: OnceLock<Mutex<Vec<win32_tray_panel::TrayPanelRecentItem>>> =
+    OnceLock::new();
+
+#[cfg(all(not(test), windows))]
+fn cached_tray_recent_items() -> Vec<win32_tray_panel::TrayPanelRecentItem> {
+    let lock = TRAY_RECENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    lock_unpoisoned(lock).clone()
+}
+
+#[cfg(all(not(test), windows))]
+fn refresh_tray_recent_cache_for_app<R: Runtime>(app: &AppHandle<R>) {
+    let entries = app
+        .try_state::<BackendManager>()
+        .map(|manager| fetch_recent_transcript_menu_entries(&manager.access()))
+        .unwrap_or_default();
+    let items: Vec<win32_tray_panel::TrayPanelRecentItem> = entries
+        .into_iter()
+        .map(|(id, label)| win32_tray_panel::TrayPanelRecentItem { id, label })
+        .collect();
+    let lock = TRAY_RECENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    *lock_unpoisoned(lock) = items.clone();
+    win32_tray_panel::update_recent(items);
+}
+
+#[cfg(all(not(test), windows))]
+fn build_tray_panel_model<R: Runtime>(app: &AppHandle<R>) -> win32_tray_panel::TrayPanelModel {
+    let status = tray_status_for_app(app);
+    let is_german = ui_locale_for_app(app) == UiLocale::De;
+    let app_version = app.package_info().version.to_string();
+    let (recording_shortcut, meeting_shortcut) = app
+        .try_state::<DesktopHotkeyState>()
+        .map(|state| {
+            let inner = lock_unpoisoned(&state.inner);
+            (
+                inner.registered_hotkey.clone().unwrap_or_default(),
+                inner.meeting_hotkey.clone().unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    win32_tray_panel::TrayPanelModel {
+        is_german,
+        app_version,
+        recording_active: status.recording_active,
+        recording_mode: status.recording_mode,
+        update_available: status.update_available,
+        update_version: status.update_version,
+        recording_shortcut,
+        meeting_shortcut,
+        recent: cached_tray_recent_items(),
+        copied_id: None,
+    }
+}
+
+#[cfg(all(not(test), windows))]
+fn refresh_tray_menu_for_app<R: Runtime>(app: &AppHandle<R>, reason: &str) {
+    // On Windows, the custom native Win32 Tray Panel handles both left and right
+    // tray icon clicks cleanly without attaching a competing Win32 popup menu.
+    if matches!(reason, "backend ready" | "manual refresh") {
+        refresh_tray_recent_cache_for_app(app);
+    }
+    win32_tray_panel::update_model(build_tray_panel_model(app));
+}
+
+#[cfg(any(test, not(windows)))]
 fn refresh_tray_menu_for_app<R: Runtime>(app: &AppHandle<R>, reason: &str) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         write_shell_log(&format!(

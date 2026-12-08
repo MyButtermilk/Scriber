@@ -590,10 +590,10 @@ fn render_energy_wave_field(
         let core_base_a =
             visibility * 0.88 * (0.50 + energy * 0.50) * if is_core { 1.0 } else { 0.92 };
 
-        for i in 0..total_sub {
+        for (i, slot) in ys.iter_mut().take(total_sub).enumerate() {
             let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
             let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-            ys[i] = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+            *slot = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
         }
 
         for col in 0..col_count {
@@ -761,10 +761,10 @@ fn render_blue_flame_field(
         let core_a = energy * (0.26 + depth * 0.42);
         let y_margin = (halo_r + 1.5).ceil() as i32;
 
-        for i in 0..total_sub {
+        for (i, slot) in ys.iter_mut().take(total_sub).enumerate() {
             let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
             let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-            ys[i] = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+            *slot = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
         }
 
         for col in 0..col_count {
