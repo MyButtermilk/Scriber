@@ -89,6 +89,8 @@ struct OverlayState {
     visible: bool,
     cursor_events_ignored: bool,
     last_rms: f64,
+    visualizer_style: String,
+    visualizer_bar_count: u32,
     window_created: bool,
     renderer_ready: bool,
     #[cfg_attr(test, allow(dead_code))]
@@ -106,6 +108,8 @@ impl Default for OverlayState {
             visible: false,
             cursor_events_ignored: true,
             last_rms: 0.0,
+            visualizer_style: "bars".to_string(),
+            visualizer_bar_count: 60,
             window_created: false,
             renderer_ready: false,
             position_initialized: false,
@@ -657,6 +661,7 @@ fn show_overlay(payload: &Value) -> Result<Value, String> {
         None
     };
     let preview = preview_id.is_some();
+    apply_visualizer_settings_from_payload(payload)?;
     // Tray state is asynchronous. A hotkey worker must not replace a backend-owned
     // recording/transcribing window merely because its tray snapshot was stale.
     // A transient error pill is terminal and may be replaced immediately by a new hotkey.
@@ -712,17 +717,20 @@ fn prepare_overlay(payload: &Value) -> Result<Value, String> {
             .and_then(Value::as_str)
             .unwrap_or("initializing"),
     )?;
+    apply_visualizer_settings_from_payload(payload)?;
     prepare_overlay_mode(mode)
 }
 
 #[cfg(all(not(test), windows))]
 fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
     crate::win32_overlay::ensure_created(on_win32_overlay_click_stop)?;
-    update_state(|state| {
+    let (style, bar_count) = update_state(|state| {
         state.window_created = true;
         state.renderer_ready = true;
         state.position_initialized = true;
+        (state.visualizer_style.clone(), state.visualizer_bar_count)
     });
+    crate::win32_overlay::set_visualizer_settings(&style, bar_count);
     Ok(status_payload())
 }
 
@@ -746,7 +754,7 @@ fn show_overlay_mode(
     owner_id: Option<String>,
     error_category: Option<String>,
 ) -> Result<Value, String> {
-    let rms = update_state(|state| {
+    let (rms, visualizer_style, visualizer_bar_count) = update_state(|state| {
         state.transition(&mode, true);
         state.preview_id = preview_id;
         state.owner_id = owner_id;
@@ -758,10 +766,20 @@ fn show_overlay_mode(
         state.renderer_ready = true;
         state.position_initialized = true;
         state.cursor_events_ignored = false;
-        state.last_rms
+        (
+            state.last_rms,
+            state.visualizer_style.clone(),
+            state.visualizer_bar_count,
+        )
     });
-    let visible =
-        crate::win32_overlay::sync_visibility(true, &mode, rms, on_win32_overlay_click_stop)?;
+    let visible = crate::win32_overlay::sync_visibility(
+        true,
+        &mode,
+        rms,
+        &visualizer_style,
+        visualizer_bar_count,
+        on_win32_overlay_click_stop,
+    )?;
     if !visible {
         return Err("overlay show failed: native Win32 window remained hidden".to_string());
     }
@@ -859,8 +877,16 @@ fn show_overlay_mode(
 
 #[cfg(all(not(test), windows))]
 fn hide_overlay() -> Result<Value, String> {
-    let visible =
-        crate::win32_overlay::sync_visibility(false, "hidden", 0.0, on_win32_overlay_click_stop)?;
+    let (visualizer_style, visualizer_bar_count) =
+        update_state(|state| (state.visualizer_style.clone(), state.visualizer_bar_count));
+    let visible = crate::win32_overlay::sync_visibility(
+        false,
+        "hidden",
+        0.0,
+        &visualizer_style,
+        visualizer_bar_count,
+        on_win32_overlay_click_stop,
+    )?;
     if visible {
         return Err("overlay hide failed: native Win32 window remained visible".to_string());
     }
@@ -1147,6 +1173,36 @@ fn overlay_position_for_work_area(
     (x.round(), y.round())
 }
 
+fn normalize_visualizer_style(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bars" | "energy_wave" | "blue_flame" => Ok(raw.trim().to_ascii_lowercase()),
+        other => Err(format!("unsupported overlay visualizer style: {other}")),
+    }
+}
+
+fn apply_visualizer_settings_from_payload(payload: &Value) -> Result<(), String> {
+    let parsed_style = payload
+        .get("visualizerStyle")
+        .and_then(Value::as_str)
+        .map(normalize_visualizer_style)
+        .transpose()?;
+    let parsed_bar_count = payload
+        .get("visualizerBarCount")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(16, 128) as u32);
+    if parsed_style.is_some() || parsed_bar_count.is_some() {
+        update_state(|state| {
+            if let Some(style) = parsed_style {
+                state.visualizer_style = style;
+            }
+            if let Some(count) = parsed_bar_count {
+                state.visualizer_bar_count = count;
+            }
+        });
+    }
+    Ok(())
+}
+
 fn normalize_overlay_mode(raw: &str) -> Result<String, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "initializing" | "recording" | "transcribing" | "error" => {
@@ -1194,6 +1250,8 @@ fn status_payload() -> Value {
         "nativeVisible": native_overlay_visibility(),
         "cursorEventsIgnored": state.cursor_events_ignored,
         "lastRms": state.last_rms,
+        "visualizerStyle": state.visualizer_style,
+        "visualizerBarCount": state.visualizer_bar_count,
         "windowCreated": state.window_created,
         "rendererReady": state.renderer_ready,
         "positionInitialized": state.position_initialized,

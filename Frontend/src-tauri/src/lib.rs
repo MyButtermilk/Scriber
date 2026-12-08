@@ -12,6 +12,7 @@ mod redaction;
 mod remote_hotkey;
 mod shell_ipc;
 mod win32_overlay;
+mod win32_overlay_render;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

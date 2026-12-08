@@ -96,11 +96,29 @@ def _overlay_state_matches(
     return native_visible is False
 
 
+_VALID_VISUALIZER_STYLES = frozenset({"bars", "energy_wave", "blue_flame"})
+_last_synced_visualizer_settings: tuple[str, int] | None = None
+
+
+def _configured_overlay_visualizer_settings() -> tuple[str, int]:
+    from src.config import Config
+
+    raw_style = str(getattr(Config, "OVERLAY_VISUALIZER_STYLE", "bars") or "bars").strip().lower()
+    style = raw_style if raw_style in _VALID_VISUALIZER_STYLES else "bars"
+    try:
+        bar_count = max(16, min(128, int(getattr(Config, "VISUALIZER_BAR_COUNT", 60))))
+    except (TypeError, ValueError):
+        bar_count = 60
+    return style, bar_count
+
+
 def _show_overlay_mode(
     mode: str,
     *,
     owner_id: str | None = None,
     error_category: str | None = None,
+    visualizer_style: str | None = None,
+    visualizer_bar_count: int | None = None,
 ) -> dict[str, Any]:
     """Make a show transition durable across a transient pipe response loss.
 
@@ -113,6 +131,10 @@ def _show_overlay_mode(
         payload["ownerId"] = owner_id
     if error_category:
         payload["errorCategory"] = error_category
+    if visualizer_style is not None:
+        payload["visualizerStyle"] = visualizer_style
+    if visualizer_bar_count is not None:
+        payload["visualizerBarCount"] = visualizer_bar_count
     response = _call_overlay_response("overlayShow", payload)
     if response.get("success") is True:
         return response
@@ -120,6 +142,35 @@ def _show_overlay_mode(
     if _overlay_state_matches(status, mode=mode, visible=True, owner_id=owner_id):
         return status
     return _call_overlay_response("overlayShow", payload)
+
+
+def sync_overlay_visualizer_settings(
+    *,
+    style: str | None = None,
+    bar_count: int | None = None,
+) -> dict[str, Any] | None:
+    """Push the active overlay visualizer style and bar count to the native shell."""
+    global _last_synced_visualizer_settings
+    if not _tauri_overlay_enabled():
+        return None
+    default_style, default_count = _configured_overlay_visualizer_settings()
+    resolved_style = (
+        str(style).strip().lower()
+        if style is not None and str(style).strip().lower() in _VALID_VISUALIZER_STYLES
+        else default_style
+    )
+    resolved_count = max(16, min(128, int(bar_count))) if bar_count is not None else default_count
+    response = _call_overlay_response(
+        "overlayPrepare",
+        {
+            "mode": "initializing",
+            "visualizerStyle": resolved_style,
+            "visualizerBarCount": resolved_count,
+        },
+    )
+    if response.get("success") is True:
+        _last_synced_visualizer_settings = (resolved_style, resolved_count)
+    return response
 
 
 def _hide_overlay(*, expected_owner_id: str | None = None) -> dict[str, Any]:
@@ -208,9 +259,20 @@ class RecordingOverlay:
         self._on_stop = on_stop
 
     def start(self) -> dict[str, Any] | None:
+        global _last_synced_visualizer_settings
         if _tauri_overlay_enabled():
-            response = _call_overlay_response("overlayPrepare", {"mode": "initializing"})
-            if response.get("success") is not True:
+            style, bar_count = _configured_overlay_visualizer_settings()
+            response = _call_overlay_response(
+                "overlayPrepare",
+                {
+                    "mode": "initializing",
+                    "visualizerStyle": style,
+                    "visualizerBarCount": bar_count,
+                },
+            )
+            if response.get("success") is True:
+                _last_synced_visualizer_settings = (style, bar_count)
+            else:
                 _call_overlay_response("overlayStatus")
             return response
         return None
@@ -221,13 +283,35 @@ class RecordingOverlay:
         return None
 
     def show(self, *, owner_id: str | None = None) -> dict[str, Any] | None:
+        global _last_synced_visualizer_settings
         if _tauri_overlay_enabled():
-            return _show_overlay_mode("recording", owner_id=owner_id)
+            style, bar_count = _configured_overlay_visualizer_settings()
+            needs_sync = _last_synced_visualizer_settings != (style, bar_count)
+            response = _show_overlay_mode(
+                "recording",
+                owner_id=owner_id,
+                visualizer_style=style if needs_sync else None,
+                visualizer_bar_count=bar_count if needs_sync else None,
+            )
+            if needs_sync and response.get("success") is True:
+                _last_synced_visualizer_settings = (style, bar_count)
+            return response
         return None
 
     def show_initializing(self, *, owner_id: str | None = None) -> dict[str, Any] | None:
+        global _last_synced_visualizer_settings
         if _tauri_overlay_enabled():
-            return _show_overlay_mode("initializing", owner_id=owner_id)
+            style, bar_count = _configured_overlay_visualizer_settings()
+            needs_sync = _last_synced_visualizer_settings != (style, bar_count)
+            response = _show_overlay_mode(
+                "initializing",
+                owner_id=owner_id,
+                visualizer_style=style if needs_sync else None,
+                visualizer_bar_count=bar_count if needs_sync else None,
+            )
+            if needs_sync and response.get("success") is True:
+                _last_synced_visualizer_settings = (style, bar_count)
+            return response
         return None
 
     def show_transcribing(self, *, owner_id: str | None = None) -> dict[str, Any] | None:

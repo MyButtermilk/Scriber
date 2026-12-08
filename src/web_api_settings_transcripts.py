@@ -505,15 +505,26 @@ class _WebApiSettingsTranscriptsMixin:
         if onnx_use_gpu is not None:
             _wa().Config.set_onnx_use_gpu(onnx_use_gpu)
 
+        visualizer_settings_changed = False
         if "visualizerBarCount" in payload:
             try:
                 count = int(payload["visualizerBarCount"])
                 _wa().Config.set_visualizer_bar_count(count)
+                visualizer_settings_changed = True
             except ValueError, TypeError:
                 pass
 
         if validated_overlay_visualizer_style is not None:
             _wa().Config.set_overlay_visualizer_style(validated_overlay_visualizer_style)
+            visualizer_settings_changed = True
+
+        if visualizer_settings_changed:
+            from src.native_overlay import sync_overlay_visualizer_settings
+
+            try:
+                await to_thread_cancellation_barrier(sync_overlay_visualizer_settings)
+            except Exception as sync_err:
+                _wa().logger.debug("Native overlay visualizer settings sync failed: {}", sync_err)
 
         if diagnostic_logging_enabled is not None:
             from src.runtime.diagnostic_preferences import apply_diagnostic_logging_preference

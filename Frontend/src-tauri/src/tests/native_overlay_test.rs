@@ -54,12 +54,9 @@ fn fallback_notification_copy_is_localized_and_uses_product_model_names() {
 fn fallback_notification_rejects_unbounded_or_unsafe_models() {
     assert!(fallback_notification_model(&json!({ "model": "" }), "model").is_err());
     assert!(
-        fallback_notification_model(&json!({ "model": "safe/model\nsecret" }), "model")
-            .is_err()
+        fallback_notification_model(&json!({ "model": "safe/model\nsecret" }), "model").is_err()
     );
-    assert!(
-        fallback_notification_model(&json!({ "model": "x".repeat(161) }), "model").is_err()
-    );
+    assert!(fallback_notification_model(&json!({ "model": "x".repeat(161) }), "model").is_err());
     assert_eq!(
         fallback_notification_model(&json!({ "model": "z-ai/glm-5.3-flash:nitro" }), "model")
             .unwrap(),
@@ -73,10 +70,8 @@ fn fallback_notification_rejects_unbounded_or_unsafe_event_ids() {
     assert!(fallback_notification_event_id(&json!({ "eventId": "fallback\nsecret" })).is_err());
     assert!(fallback_notification_event_id(&json!({ "eventId": "x".repeat(201) })).is_err());
     assert_eq!(
-        fallback_notification_event_id(
-            &json!({ "eventId": "post-processing-fallback:session-1" })
-        )
-        .unwrap(),
+        fallback_notification_event_id(&json!({ "eventId": "post-processing-fallback:session-1" }))
+            .unwrap(),
         "post-processing-fallback:session-1"
     );
 }
@@ -286,4 +281,52 @@ fn live_mic_error_notification_validates_payload_and_localizes_copy() {
         live_mic_error_notification_copy("transient_network", crate::UiLocale::En);
     assert_eq!(en_title, "Dictation failed");
     assert!(en_body.contains("internet connection"));
+}
+
+#[test]
+fn overlay_prepare_and_show_persist_visualizer_style_and_bar_count() {
+    let _lane = overlay_mutation_lock();
+    hide_overlay().unwrap();
+
+    let prepared = prepare_overlay(&json!({
+        "mode": "initializing",
+        "visualizerStyle": "blue_flame",
+        "visualizerBarCount": 72,
+    }))
+    .unwrap();
+    assert_eq!(prepared["visualizerStyle"], "blue_flame");
+    assert_eq!(prepared["visualizerBarCount"], 72);
+
+    // Hotkey preview without explicit style must retain the configured style.
+    let preview = show_overlay(&json!({
+        "mode": "initializing",
+        "previewId": uuid::Uuid::new_v4().to_string(),
+    }))
+    .unwrap();
+    assert_eq!(preview["visualizerStyle"], "blue_flame");
+    assert_eq!(preview["visualizerBarCount"], 72);
+
+    let energy = show_overlay(&json!({
+        "mode": "recording",
+        "visualizerStyle": "energy_wave",
+        "visualizerBarCount": 200,
+    }))
+    .unwrap();
+    assert_eq!(energy["visualizerStyle"], "energy_wave");
+    assert_eq!(energy["visualizerBarCount"], 128);
+
+    assert!(prepare_overlay(&json!({
+        "mode": "initializing",
+        "visualizerStyle": "rainbow",
+    }))
+    .is_err());
+
+    // Restore defaults so other tests observe predictable baseline state.
+    prepare_overlay(&json!({
+        "mode": "initializing",
+        "visualizerStyle": "bars",
+        "visualizerBarCount": 60,
+    }))
+    .unwrap();
+    hide_overlay().unwrap();
 }
