@@ -545,6 +545,9 @@ fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32)
     (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
 }
 
+type Point2D = (f32, f32);
+type Segment2D = (Point2D, Point2D);
+
 struct DibCanvas<'a> {
     buf: &'a mut [u8],
     w: i32,
@@ -673,7 +676,7 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
-    fn draw_segs(&mut self, segs: &[((f32, f32), (f32, f32))], st: f32, rgb: (u8, u8, u8), a: f32) {
+    fn draw_segs(&mut self, segs: &[Segment2D], st: f32, rgb: (u8, u8, u8), a: f32) {
         for &(p0, p1) in segs {
             self.draw_seg(p0, p1, st, rgb, a);
         }

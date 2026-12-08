@@ -226,14 +226,14 @@ mod imp {
         let _ = DwmSetWindowAttribute(
             windows::Win32::Foundation::HWND(hwnd),
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner_pref as *const _).cast(),
+            std::ptr::from_ref(&corner_pref).cast(),
             std::mem::size_of_val(&corner_pref) as u32,
         );
         let border_col = rgb_colorref(pal.border_rgb);
         let _ = DwmSetWindowAttribute(
             windows::Win32::Foundation::HWND(hwnd),
             DWMWA_BORDER_COLOR,
-            (&border_col as *const u32).cast(),
+            std::ptr::from_ref(&border_col).cast(),
             std::mem::size_of::<u32>() as u32,
         );
 
