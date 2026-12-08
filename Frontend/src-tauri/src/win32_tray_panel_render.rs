@@ -5,7 +5,7 @@
 
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
-pub const LOGICAL_WIDTH: f32 = 312.0;
+pub const LOGICAL_WIDTH: f32 = 344.0;
 pub const PAD_X: f32 = 14.0;
 pub const PAD_Y: f32 = 14.0;
 pub const HEADER_H: f32 = 54.0;
@@ -214,7 +214,7 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
                         "Stop Recording".to_string()
                     }
                 } else if de {
-                    "Live-Transkription starten".to_string()
+                    "Live-Diktat starten".to_string()
                 } else {
                     "Start Live Transcription".to_string()
                 },
@@ -225,7 +225,7 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
                         "Live microphone is active".to_string()
                     }
                 } else if de {
-                    "Konfiguriertes Mikrofon nutzen".to_string()
+                    "Mikrofon verwenden".to_string()
                 } else {
                     "Use configured microphone".to_string()
                 },
@@ -254,7 +254,7 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
                     "open_meetings",
                     "Meetings",
                     if de {
-                        "Meeting-Arbeitsbereich öffnen"
+                        "Meeting-Bereich öffnen"
                     } else {
                         "Open meeting workspace"
                     },

@@ -23,7 +23,7 @@ mod imp {
         BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
         DeleteObject, DrawTextW, EndPaint, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC,
         SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
+        CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
         DT_VCENTER, HBITMAP, HDC, HFONT, LOGPIXELSX, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -484,10 +484,10 @@ mod imp {
                     RECT {
                         left: bx,
                         top: ry,
-                        right: bx + badge_w - (5.0 * s).round() as i32,
+                        right: bx + badge_w,
                         bottom: ry + rh,
                     },
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
             }
         }
