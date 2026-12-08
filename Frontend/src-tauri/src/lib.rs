@@ -353,9 +353,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
                     tauri::WindowEvent::Destroyed => {
                         // Release any stranded update-install gate owned by the closed WebView
                         // so a later install attempt is never permanently blocked.
-                        let _ = desktop_update::finish_desktop_update_install(
-                            window.app_handle().clone(),
-                        );
+                        desktop_update::release_on_window_destroyed(window.app_handle());
                     }
                     _ => {}
                 }

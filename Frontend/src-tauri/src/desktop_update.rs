@@ -45,6 +45,16 @@ pub(crate) fn finish_desktop_update_install(
     super::update_tray_status_for_app(&app, |status| status.update_installing = false);
 }
 
+pub(crate) fn release_on_window_destroyed(app: &AppHandle) {
+    use tauri::Manager;
+    if let Some(gate) = app.try_state::<DesktopUpdateInstallGate>() {
+        if gate.is_active() {
+            gate.finish();
+            super::update_tray_status_for_app(app, |status| status.update_installing = false);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::DesktopUpdateInstallGate;

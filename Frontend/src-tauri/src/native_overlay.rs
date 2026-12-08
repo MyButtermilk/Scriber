@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 #[cfg(all(not(test), windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(not(test), not(windows)))]
+#[cfg(not(test))]
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 #[cfg(not(test))]
