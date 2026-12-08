@@ -713,11 +713,11 @@ mod imp {
         let (x, y) = work_area_bottom_right(phys_w, phys_h, 0);
 
         THREAD_PAINT.with(|cell| {
-            let prev_hover = cell
+            let (prev_hover, prev_watch_fg) = cell
                 .borrow()
                 .as_ref()
-                .map(|s| s.hover)
-                .unwrap_or(HoverTarget::None);
+                .map(|s| (s.hover, s.watch_initial_fg))
+                .unwrap_or((HoverTarget::None, 0));
             *cell.borrow_mut() = Some(PaintState {
                 scale,
                 x,
@@ -726,7 +726,7 @@ mod imp {
                 height: phys_h,
                 hover: if show { HoverTarget::None } else { prev_hover },
                 pressed_target: HoverTarget::None,
-                watch_initial_fg: 0,
+                watch_initial_fg: if show { 0 } else { prev_watch_fg },
                 tracking_mouse: false,
                 layout,
             });
