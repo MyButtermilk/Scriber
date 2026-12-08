@@ -1255,10 +1255,10 @@ fn run_wasapi_prewarm_worker_inner(
             .map_err(|err| format!("GetMixFormat failed: {err}"))?;
         let mix_format = unsafe { wasapi_mix_format_from_ptr(mix_format_ptr) };
         let initialize_args = wasapi_shared_initialize_args("microphone");
-        // Request a 1.0 s shared-mode WASAPI kernel buffer for prewarm so idle
-        // capture can wake at ~4 Hz without ever overflowing the hardware ring.
-        // Drivers that reject 1.0 s transparently fall back to the standard 100 ms buffer.
-        const PREWARM_IDLE_BUFFER_DURATION_100NS: i64 = 10_000_000;
+        // Request a 450 ms shared-mode WASAPI kernel buffer for prewarm so idle
+        // capture can wake at ~6-7 Hz without overflowing while keeping sidecar
+        // private RAM minimal (~1 MB). Drivers that reject 450 ms fall back to 100 ms.
+        const PREWARM_IDLE_BUFFER_DURATION_100NS: i64 = 4_500_000;
         let audio_event = Win32WakeEvent::new();
         let (init_result, event_driven_audio) = if let Some(ref ev) = audio_event {
             let res = unsafe {

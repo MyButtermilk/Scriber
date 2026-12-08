@@ -752,13 +752,15 @@ class MicrophoneInput(BaseInputTransport):
                             )
 
             # Collapse attach + open + commit into one bounded worker-thread hop
-            # instead of three sequential asyncio.to_thread round-trips (~5 ms),
-            # while honoring cancellation between stages before rolling back.
-            transition_task = asyncio.create_task(asyncio.to_thread(open_capture_sequence))
+            # submitted directly via run_in_executor so the OS worker thread starts
+            # immediately on the first pre_start_capture() tick (in parallel with
+            # synchronous Pipecat pipeline setup), while honoring cancellation
+            # between stages before rolling back.
+            transition_future = asyncio.get_running_loop().run_in_executor(None, open_capture_sequence)
             pending_cancel: asyncio.CancelledError | None = None
             while True:
                 try:
-                    await asyncio.shield(transition_task)
+                    await asyncio.shield(transition_future)
                     break
                 except asyncio.CancelledError as exc:
                     cancel_requested.set()

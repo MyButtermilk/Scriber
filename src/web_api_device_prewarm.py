@@ -488,7 +488,7 @@ class _WebApiDevicePrewarmMixin:
             while True:
                 interval = self._mic_watchdog_interval_seconds
                 if not self._is_listening and not self._is_stopping and interval >= 1.0:
-                    interval = max(30.0, interval)
+                    interval = max(60.0, interval)
                 await asyncio.sleep(interval)
                 try:
                     await self._run_mic_watchdog_check()

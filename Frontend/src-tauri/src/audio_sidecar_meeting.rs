@@ -180,22 +180,22 @@ impl RawWasapiPrewarmRing {
     fn new(mix_format: &WasapiMixFormat, prebuffer_ms: u32) -> Self {
         let bytes_per_frame = usize::from(mix_format.channels)
             .saturating_mul(usize::from(mix_format.bits_per_sample / 8));
-        // Keep prebuffer_ms + 300 ms headroom so one-shot conversion on
-        // promotion always fills the full prebuffer window.
-        let window_ms = u64::from(prebuffer_ms).saturating_add(300);
+        // Keep prebuffer_ms + 180 ms headroom so one-shot conversion on
+        // promotion always fills the full prebuffer window with minimal RAM.
+        let window_ms = u64::from(prebuffer_ms).saturating_add(180);
         let max_frames = (u64::from(mix_format.sample_rate.max(1)).saturating_mul(window_ms)) / 1000;
         Self {
-            packets: VecDeque::with_capacity(64),
+            packets: VecDeque::with_capacity(16),
             total_frames: 0,
             max_frames: max_frames.max(1),
             bytes_per_frame: bytes_per_frame.max(1),
-            recycle: Vec::with_capacity(64),
+            recycle: Vec::with_capacity(8),
         }
     }
 
     fn clear(&mut self) {
         while let Some(pkt) = self.packets.pop_front() {
-            if self.recycle.len() < 64 {
+            if self.recycle.len() < 8 {
                 self.recycle.push(pkt.bytes);
             }
         }
@@ -227,7 +227,7 @@ impl RawWasapiPrewarmRing {
         {
             if let Some(evicted) = self.packets.pop_front() {
                 self.total_frames = self.total_frames.saturating_sub(u64::from(evicted.frames));
-                if self.recycle.len() < 64 {
+                if self.recycle.len() < 8 {
                     self.recycle.push(evicted.bytes);
                 }
             }
@@ -254,7 +254,7 @@ impl RawWasapiPrewarmRing {
             };
             let blocks = converter.push_packet(ptr, pkt.frames, pkt.silent)?;
             converted_blocks.extend(blocks);
-            if self.recycle.len() < 64 {
+            if self.recycle.len() < 8 {
                 self.recycle.push(pkt.bytes);
             }
         }
@@ -309,7 +309,7 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
     } = context;
     let idle_poll_ms: u32 = if actual_buffer_frames > 0 && mix_format.sample_rate > 0 {
         let buf_ms = (u64::from(actual_buffer_frames) * 1000) / u64::from(mix_format.sample_rate);
-        (buf_ms / 3).clamp(40, 250) as u32
+        (buf_ms / 3).clamp(40, 150) as u32
     } else {
         40
     };
