@@ -46,7 +46,7 @@ mod imp {
             if dc.is_null() {
                 return 1.0;
             }
-            let dpi = GetDeviceCaps(dc, LOGPIXELSX);
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32);
             ReleaseDC(null_mut(), dc);
             if dpi <= 0 {
                 1.0
