@@ -627,15 +627,21 @@ fn handle_shell_command_now(command: &str, payload: &Value) -> Result<Value, Str
     #[cfg(not(test))]
     if let Some((previous_revision, previous_mode)) = before {
         let snapshot = status_payload();
+        let next_mode = snapshot["mode"].as_str().unwrap_or("unknown");
+        let applied = result.is_ok() && snapshot["revision"].as_u64() != Some(previous_revision);
         crate::write_shell_log(&format!(
-            "overlay_transition command={command} from={previous_mode} to={} revision={} previous_revision={previous_revision} native_visible={} renderer_ready={} elapsed_ms={} outcome={}",
-            snapshot["mode"].as_str().unwrap_or("unknown"),
+            "overlay_transition command={command} from={previous_mode} to={next_mode} revision={} previous_revision={previous_revision} native_visible={} renderer_ready={} elapsed_ms={} outcome={}",
             snapshot["revision"],
             snapshot["nativeVisible"],
             snapshot["rendererReady"],
             started.elapsed().as_millis(),
-            if result.is_err() { "failed" } else if snapshot["revision"].as_u64() == Some(previous_revision) { "skipped" } else { "applied" },
+            if result.is_err() { "failed" } else if !applied { "skipped" } else { "applied" },
         ));
+        if applied {
+            if let Ok(app) = overlay_app_handle() {
+                crate::sync_tray_recording_from_overlay(&app, next_mode);
+            }
+        }
     }
     result
 }

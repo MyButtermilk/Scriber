@@ -12,7 +12,7 @@ mod imp {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use windows::Win32::Graphics::Dwm::{
@@ -56,8 +56,8 @@ mod imp {
     const WM_TRAY_REFRESH: u32 = WM_APP + 12;
     const DEACTIVATE_TOGGLE_COOLDOWN_MS: u128 = 240;
 
-    type ActionCallback = Box<dyn Fn(String) + Send + Sync + 'static>;
-    type RefreshRecentCallback = Box<dyn Fn() + Send + Sync + 'static>;
+    type ActionCallback = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync + 'static>;
+    type RefreshRecentCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
     #[inline]
     fn rgb_colorref(rgb: (u8, u8, u8)) -> COLORREF {
@@ -785,83 +785,79 @@ mod imp {
                             sync_geometry_and_show(hwnd, &model, view, false);
                         }
                         HoverTarget::Refresh => {
-                            std::thread::spawn(move || {
-                                if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
-                                    let shared =
-                                        rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-                                    if let Some(cb) = &shared.on_refresh_recent {
-                                        cb();
-                                    }
-                                }
-                            });
+                            let cb = {
+                                let shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                shared.on_refresh_recent.clone()
+                            };
+                            if let Some(cb) = cb {
+                                std::thread::spawn(move || cb());
+                            }
                         }
                         HoverTarget::Row(idx) => {
                             if let Some(row) = rows.get(idx) {
                                 let action = row.action.clone();
                                 if action == "__view_recent" {
-                                    let (model, view) = {
+                                    let (model, view, refresh_cb) = {
                                         let mut shared =
                                             rt.shared.lock().unwrap_or_else(|p| p.into_inner());
                                         shared.view = TrayPanelView::Recent;
                                         shared.model.copied_id = None;
-                                        (shared.model.clone(), shared.view)
+                                        (
+                                            shared.model.clone(),
+                                            shared.view,
+                                            shared.on_refresh_recent.clone(),
+                                        )
                                     };
                                     sync_geometry_and_show(hwnd, &model, view, false);
-                                    std::thread::spawn(move || {
-                                        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
-                                            let shared =
-                                                rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-                                            if let Some(cb) = &shared.on_refresh_recent {
-                                                cb();
-                                            }
-                                        }
-                                    });
+                                    if let Some(cb) = refresh_cb {
+                                        std::thread::spawn(move || cb());
+                                    }
                                 } else if action == "check_updates" {
-                                    let (model, view) = {
+                                    let (model, view, action_cb) = {
                                         let mut shared =
                                             rt.shared.lock().unwrap_or_else(|p| p.into_inner());
                                         shared.model.checking_updates = true;
                                         shared.model.update_check_message.clear();
-                                        (shared.model.clone(), shared.view)
+                                        (
+                                            shared.model.clone(),
+                                            shared.view,
+                                            shared.on_action.clone(),
+                                        )
                                     };
                                     sync_geometry_and_show(hwnd, &model, view, false);
-                                    std::thread::spawn(move || {
-                                        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
-                                            let shared =
-                                                rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-                                            if let Some(cb) = &shared.on_action {
-                                                cb(action);
-                                            }
-                                        }
-                                    });
+                                    if let Some(cb) = action_cb {
+                                        std::thread::spawn(move || {
+                                            let _ = cb(action);
+                                        });
+                                    }
                                 } else if !action.is_empty() {
                                     let is_copy = action.starts_with("copy_transcript:");
-                                    if is_copy {
-                                        if let Some(id) = action.strip_prefix("copy_transcript:") {
-                                            let (model, view) = {
-                                                let mut shared = rt
-                                                    .shared
-                                                    .lock()
-                                                    .unwrap_or_else(|p| p.into_inner());
-                                                shared.model.copied_id = Some(id.to_string());
-                                                (shared.model.clone(), shared.view)
-                                            };
-                                            sync_geometry_and_show(hwnd, &model, view, false);
-                                        }
-                                    } else {
+                                    let action_cb = {
+                                        let shared =
+                                            rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                        shared.on_action.clone()
+                                    };
+                                    if !is_copy {
                                         ShowWindow(hwnd, SW_HIDE);
                                     }
                                     std::thread::spawn(move || {
-                                        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
-                                            let shared =
-                                                rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-                                            if let Some(cb) = &shared.on_action {
-                                                cb(action);
-                                            }
-                                        }
+                                        let ok = if let Some(cb) = action_cb {
+                                            cb(action.clone()).is_ok()
+                                        } else {
+                                            false
+                                        };
                                         if is_copy {
-                                            std::thread::sleep(Duration::from_millis(480));
-                                            hide();
+                                            if ok {
+                                                if let Some(id) =
+                                                    action.strip_prefix("copy_transcript:")
+                                                {
+                                                    set_copied_id(Some(id.to_string()));
+                                                }
+                                                std::thread::sleep(Duration::from_millis(480));
+                                                hide();
+                                            } else {
+                                                set_copied_id(None);
+                                            }
                                         }
                                     });
                                 }
@@ -1027,14 +1023,39 @@ mod imp {
     }
 
     pub fn set_callbacks(
-        on_action: impl Fn(String) + Send + Sync + 'static,
+        on_action: impl Fn(String) -> Result<(), String> + Send + Sync + 'static,
         on_refresh_recent: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), String> {
         let rt = runtime_ref()?;
         let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-        shared.on_action = Some(Box::new(on_action));
-        shared.on_refresh_recent = Some(Box::new(on_refresh_recent));
+        shared.on_action = Some(Arc::new(on_action));
+        shared.on_refresh_recent = Some(Arc::new(on_refresh_recent));
         Ok(())
+    }
+
+    pub fn window_hwnd() -> Option<isize> {
+        let rt = runtime_ref().ok()?;
+        let raw = rt.hwnd.load(Ordering::Acquire);
+        if raw == 0 {
+            None
+        } else {
+            Some(raw)
+        }
+    }
+
+    fn set_copied_id(copied_id: Option<String>) {
+        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+            {
+                let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                shared.model.copied_id = copied_id;
+            }
+            let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_TRAY_REFRESH, 0, 0);
+                }
+            }
+        }
     }
 
     pub fn toggle(model: TrayPanelModel) -> Result<(), String> {
@@ -1129,4 +1150,6 @@ mod imp {
 }
 
 #[cfg(all(not(test), windows))]
-pub use imp::{hide, set_callbacks, set_update_check_result, toggle, update_model, update_recent};
+pub use imp::{
+    hide, set_callbacks, set_update_check_result, toggle, update_model, update_recent, window_hwnd,
+};

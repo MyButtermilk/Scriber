@@ -568,9 +568,11 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
         let recent_app = app.handle().clone();
         if let Err(err) = win32_tray_panel::set_callbacks(
             move |action| {
-                if let Err(err) = handle_tray_action(&action_app, &action) {
+                let res = handle_tray_action(&action_app, &action);
+                if let Err(err) = &res {
                     write_shell_log(&format!("native tray panel action {action} failed: {err}"));
                 }
+                res
             },
             move || {
                 refresh_tray_recent_cache_for_app(&recent_app);

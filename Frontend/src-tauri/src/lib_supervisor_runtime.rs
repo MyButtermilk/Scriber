@@ -8,8 +8,11 @@ fn toggle_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<()
         ));
     }
 
-    let current = tray_status_for_app(app);
-    let (path, active, mode) = if current.recording_active {
+    let backend_recording = request_backend_json(&manager.access(), "GET", "/api/status")
+        .ok()
+        .and_then(|value| value.get("isRecording").and_then(Value::as_bool))
+        .unwrap_or_else(|| tray_status_for_app(app).recording_active);
+    let (path, active, mode) = if backend_recording {
         ("/api/live-mic/stop-request", false, "transcribing")
     } else {
         ("/api/live-mic/start", true, "initializing")
@@ -178,13 +181,20 @@ fn sanitize_shell_log_token(value: &str) -> String {
 
 #[cfg(windows)]
 fn copy_text_to_clipboard<R: Runtime>(app: &AppHandle<R>, text: &str) -> Result<(), String> {
-    let owner = app
+    let webview_hwnd = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .or_else(|| app.get_webview_window(TRAY_PANEL_LABEL))
-        .ok_or_else(|| "clipboard owner window unavailable".to_string())?
-        .hwnd()
-        .map_err(|_| "clipboard owner window unavailable".to_string())?;
-    copy_text_to_clipboard_with_owner(owner.0 as _, text)
+        .and_then(|window| window.hwnd().ok())
+        .map(|hwnd| hwnd.0 as windows_sys::Win32::Foundation::HWND);
+    #[cfg(not(test))]
+    let fallback_hwnd = win32_tray_panel::window_hwnd()
+        .map(|raw| raw as windows_sys::Win32::Foundation::HWND);
+    #[cfg(test)]
+    let fallback_hwnd: Option<windows_sys::Win32::Foundation::HWND> = None;
+    let owner = webview_hwnd
+        .or(fallback_hwnd)
+        .ok_or_else(|| "clipboard owner window unavailable".to_string())?;
+    copy_text_to_clipboard_with_owner(owner, text)
 }
 
 #[cfg(any(windows, test))]

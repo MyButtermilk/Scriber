@@ -1119,6 +1119,25 @@ fn update_tray_status_for_app<R: Runtime>(
     status
 }
 
+#[cfg(not(test))]
+pub(crate) fn sync_tray_recording_from_overlay<R: Runtime>(app: &AppHandle<R>, mode: &str) {
+    let normalized = mode.trim().to_ascii_lowercase();
+    let (active, tray_mode) = match normalized.as_str() {
+        "initializing" => (true, "initializing"),
+        "recording" => (true, "recording"),
+        "transcribing" => (false, "transcribing"),
+        _ => (false, "idle"),
+    };
+    let app = app.clone();
+    let tray_mode = tray_mode.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        update_tray_status_for_app(&app, |state| {
+            state.recording_active = active;
+            state.recording_mode = tray_mode;
+        });
+    });
+}
+
 fn refresh_tray_visuals_for_app<R: Runtime>(app: &AppHandle<R>, status: &TrayStatus) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
