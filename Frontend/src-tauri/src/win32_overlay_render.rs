@@ -818,9 +818,9 @@ fn render_bars_visualizer(
     let phase = frame.phase;
     let envelope = frame.envelope;
     let count = clamp_bar_count(frame.bar_count);
-    // In recording mode (hover-only stop button), span cleanly across the full pill width.
-    // Non-recording modes keep space on the left for the status emblem.
-    let (bars_left, bars_span) = if mode == "recording" {
+    // Span cleanly across the full pill width in initializing and recording modes.
+    // Only error and transcribing reserve left space for their status emblem.
+    let (bars_left, bars_span) = if mode != "error" && mode != "transcribing" {
         (
             g.pad_x + 16.0 * g.scale,
             (g.pill_w - 32.0 * g.scale).max(60.0 * g.scale),
@@ -921,6 +921,9 @@ fn render_left_emblem(
     frame: &RenderFrameParams<'_>,
 ) {
     let hover_a = frame.stop_hover_alpha.clamp(0.0, 1.0);
+    if !matches!(frame.mode, "recording" | "transcribing" | "error") {
+        return;
+    }
     if frame.mode == "recording" && hover_a <= 0.005 {
         return;
     }
@@ -996,15 +999,6 @@ fn render_left_emblem(
                         };
                         blend_over_premul(buf, offset, rr, rg, rb, (0.20 + 0.80 * arc) * ring_cov);
                     }
-                    let core = (3.2 * g.scale - dist).clamp(0.0, 1.0);
-                    if core > 0.0 {
-                        let (cr, cg, cb) = if is_energy {
-                            (246.0, 207.0, 140.0)
-                        } else {
-                            (99.0, 102.0, 241.0)
-                        };
-                        blend_over_premul(buf, offset, cr, cg, cb, (0.62 + 0.34 * pulse) * core);
-                    }
                 }
                 "error" => {
                     let circle_cov = (11.5 * g.scale - dist).clamp(0.0, 1.0);
@@ -1028,29 +1022,7 @@ fn render_left_emblem(
                         blend_over_premul(buf, offset, 255.0, 255.0, 255.0, glyph);
                     }
                 }
-                _ => {
-                    let halo_r = 13.0 * g.scale;
-                    let (hr, hg, hb, cr, cg, cb) = if is_energy {
-                        (246.0, 207.0, 140.0, 255.0, 243.0, 220.0)
-                    } else {
-                        (96.0, 165.0, 250.0, 147.0, 197.0, 253.0)
-                    };
-                    if dist < halo_r {
-                        let halo = (1.0 - dist / halo_r).clamp(0.0, 1.0);
-                        blend_over_premul(
-                            buf,
-                            offset,
-                            hr,
-                            hg,
-                            hb,
-                            halo * halo * (0.30 + 0.18 * pulse),
-                        );
-                    }
-                    let core = ((5.2 + pulse * 0.8) * g.scale - dist).clamp(0.0, 1.0);
-                    if core > 0.0 {
-                        blend_over_premul(buf, offset, cr, cg, cb, 0.96 * core);
-                    }
-                }
+                _ => {}
             }
         }
     }
@@ -1191,6 +1163,27 @@ mod tests {
         let idx = (34 * 244 + 37) * 4;
         assert!(hovered[idx + 2] > 230 && hovered[idx + 1] > 230 && hovered[idx] > 230);
         assert!(unhovered[idx + 2] < 200);
+    }
+
+    #[test]
+    fn initializing_mode_draws_no_left_dot_emblem() {
+        let mut init_buf = vec![0u8; 244 * 72 * 4];
+        let frame = RenderFrameParams {
+            mode: "initializing",
+            style: VisualizerStyle::EnergyWave,
+            bar_count: 60,
+            phase: 1.0,
+            envelope: 0.0,
+            stop_hover_alpha: 0.0,
+        };
+        render_pill_pixels_styled(&mut init_buf, 244, 72, &frame);
+        // Old left dot center (37, 34) must NOT be a bright orb (R>200, G>200).
+        let idx = (34 * 244 + 37) * 4;
+        assert!(
+            init_buf[idx + 2] < 160,
+            "unexpected bright left dot pixel R={}",
+            init_buf[idx + 2]
+        );
     }
 
     #[test]

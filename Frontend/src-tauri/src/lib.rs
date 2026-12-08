@@ -759,6 +759,10 @@ fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<()
             show_main_window_path(app, "/settings")?;
             hide_tray_panel_for_app(app)
         }
+        "check_updates" => {
+            check_for_updates_from_tray(app);
+            Ok(())
+        }
         "install_update" => {
             show_main_window_path(app, "/settings")?;
             let _ = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(app));

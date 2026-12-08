@@ -1,7 +1,7 @@
-//! Pure-Rust layout, vector-icon, and DIB surface renderer for the native Win32 Tray Panel.
+//! Pure-Rust layout, icon metadata, and DIB surface renderer for the native Win32 Tray Panel.
 //!
 //! Keeps all geometry, theme palettes, rounded-card rasterization, app-logo
-//! supersampling, and vector icons platform-independent and unit-testable.
+//! supersampling, and shortcut badge layout platform-independent and unit-testable.
 
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
@@ -9,6 +9,7 @@ pub const LOGICAL_WIDTH: f32 = 344.0;
 pub const PAD_X: f32 = 14.0;
 pub const PAD_Y: f32 = 14.0;
 pub const HEADER_H: f32 = 54.0;
+pub const CHEVRON_RIGHT_GLYPH: &str = "\u{E76C}";
 
 #[derive(Debug, Clone)]
 pub struct TrayPanelRecentItem {
@@ -24,6 +25,8 @@ pub struct TrayPanelModel {
     pub recording_mode: String,
     pub update_available: bool,
     pub update_version: Option<String>,
+    pub checking_updates: bool,
+    pub update_check_message: String,
     pub recording_shortcut: String,
     pub meeting_shortcut: String,
     pub recent: Vec<TrayPanelRecentItem>,
@@ -54,12 +57,69 @@ pub enum RowIcon {
     Clock,
     Window,
     Settings,
+    UpdateCheck,
     Refresh,
     Restart,
     Quit,
     Download,
     Back,
     Check,
+}
+
+/// Windows 11 `Segoe Fluent Icons` Unicode codepoint for each row icon.
+pub fn icon_glyph(icon: RowIcon) -> &'static str {
+    match icon {
+        RowIcon::Mic => "\u{E720}",
+        RowIcon::Stop => "\u{E71A}",
+        RowIcon::Calendar => "\u{E787}",
+        RowIcon::Video => "\u{E768}",
+        RowIcon::File => "\u{E8A5}",
+        RowIcon::Clock => "\u{E81C}",
+        RowIcon::Window => "\u{E8A7}",
+        RowIcon::Settings => "\u{E713}",
+        RowIcon::UpdateCheck => "\u{E895}",
+        RowIcon::Refresh => "\u{E72C}",
+        RowIcon::Restart => "\u{E777}",
+        RowIcon::Quit => "\u{E7E8}",
+        RowIcon::Download => "\u{E896}",
+        RowIcon::Back => "\u{E76B}",
+        RowIcon::Check => "\u{E73E}",
+    }
+}
+
+/// Format raw shortcut strings (e.g. `ctrl+shift+d`) into clean display badges (`Ctrl+Shift+D`).
+pub fn format_shortcut_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "Ctrl".to_string(),
+            "shift" => "Shift".to_string(),
+            "alt" => "Alt".to_string(),
+            "super" | "meta" | "win" | "windows" | "cmdorctrl" => "Win".to_string(),
+            "space" => "Space".to_string(),
+            "enter" | "return" => "Enter".to_string(),
+            "esc" | "escape" => "Esc".to_string(),
+            "tab" => "Tab".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = first.to_uppercase().to_string();
+                        out.push_str(chars.as_str());
+                        out
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +173,6 @@ pub struct Palette {
     pub icon_fg: (u8, u8, u8),
     pub badge_bg: (u8, u8, u8),
     pub badge_fg: (u8, u8, u8),
-    pub logo_bg: (u8, u8, u8),
-    pub logo_rim: (u8, u8, u8),
 }
 
 pub fn palette_for_theme(dark: bool) -> Palette {
@@ -132,8 +190,6 @@ pub fn palette_for_theme(dark: bool) -> Palette {
             icon_fg: (203, 213, 225),
             badge_bg: (45, 52, 66),
             badge_fg: (186, 198, 218),
-            logo_bg: (36, 40, 49),
-            logo_rim: (54, 60, 74),
         }
     } else {
         Palette {
@@ -149,9 +205,51 @@ pub fn palette_for_theme(dark: bool) -> Palette {
             icon_fg: (51, 65, 85),
             badge_bg: (226, 232, 240),
             badge_fg: (71, 85, 105),
-            logo_bg: (255, 255, 255),
-            logo_rim: (226, 232, 240),
         }
+    }
+}
+
+/// Exact physical pixel rectangle `(x, y, w, h)` for a row's shortcut badge.
+/// Shared by both the pill background renderer and the centered text renderer.
+pub fn shortcut_badge_rect(row: &PanelRow, s: f32) -> Option<(f32, f32, f32, f32)> {
+    if row.shortcut.is_empty() {
+        return None;
+    }
+    let rx = row.x * s;
+    let ry = row.y * s;
+    let rw = row.w * s;
+    let rh = row.h * s;
+    let badge_w = ((row.shortcut.chars().count() as f32 * 6.8 + 18.0).clamp(44.0, 118.0)) * s;
+    let badge_h = 22.0 * s;
+    let bx = rx + rw - badge_w - 9.0 * s;
+    let by = ry + (rh - badge_h) * 0.5;
+    Some((bx, by, badge_w, badge_h))
+}
+
+/// Foreground RGB color for a row's Fluent icon glyph.
+pub fn row_icon_color(row: &PanelRow, is_hovered: bool, pal: Palette) -> (u8, u8, u8) {
+    match row.variant {
+        RowVariant::Primary | RowVariant::DangerPrimary | RowVariant::Update => (255, 255, 255),
+        RowVariant::Destructive => {
+            if is_hovered {
+                if pal.dark {
+                    (248, 113, 113)
+                } else {
+                    (220, 38, 38)
+                }
+            } else {
+                pal.icon_fg
+            }
+        }
+        RowVariant::Success => {
+            if pal.dark {
+                (52, 211, 153)
+            } else {
+                (22, 163, 74)
+            }
+        }
+        RowVariant::Muted => pal.text_muted,
+        RowVariant::Normal => pal.icon_fg,
     }
 }
 
@@ -229,7 +327,7 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
                 } else {
                     "Use configured microphone".to_string()
                 },
-                shortcut: model.recording_shortcut.clone(),
+                shortcut: format_shortcut_label(&model.recording_shortcut),
                 icon: if model.recording_active {
                     RowIcon::Stop
                 } else {
@@ -249,6 +347,7 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
             });
             y += 56.0;
 
+            let meeting_sc = format_shortcut_label(&model.meeting_shortcut);
             let main_items: [(&str, &str, &str, &str, RowIcon, f32); 3] = [
                 (
                     "open_meetings",
@@ -258,7 +357,7 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
                     } else {
                         "Open meeting workspace"
                     },
-                    &model.meeting_shortcut,
+                    &meeting_sc,
                     RowIcon::Calendar,
                     42.0,
                 ),
@@ -357,40 +456,78 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView) -> PanelLayout 
             dividers.push(y);
             y += 8.0;
 
-            for (action, label, icon, variant) in [
-                (
-                    "open_settings",
-                    if de { "Einstellungen" } else { "Settings" },
-                    RowIcon::Settings,
-                    RowVariant::Normal,
-                ),
-                (
-                    "restart_backend",
-                    if de {
-                        "Backend neu starten"
-                    } else {
-                        "Restart Backend"
-                    },
-                    RowIcon::Refresh,
-                    RowVariant::Normal,
-                ),
-            ] {
-                rows.push(PanelRow {
-                    action: action.to_string(),
-                    label: label.to_string(),
-                    detail: String::new(),
-                    shortcut: String::new(),
-                    icon,
-                    variant,
-                    trailing_chevron: false,
-                    enabled: true,
-                    x: PAD_X,
-                    y,
-                    w: content_w,
-                    h: 36.0,
-                });
-                y += 39.0;
-            }
+            rows.push(PanelRow {
+                action: "open_settings".to_string(),
+                label: if de {
+                    "Einstellungen".to_string()
+                } else {
+                    "Settings".to_string()
+                },
+                detail: String::new(),
+                shortcut: String::new(),
+                icon: RowIcon::Settings,
+                variant: RowVariant::Normal,
+                trailing_chevron: false,
+                enabled: true,
+                x: PAD_X,
+                y,
+                w: content_w,
+                h: 36.0,
+            });
+            y += 39.0;
+
+            let update_label = if model.checking_updates {
+                if de {
+                    "Suche nach Updates…".to_string()
+                } else {
+                    "Checking for updates…".to_string()
+                }
+            } else if de {
+                "Nach Updates suchen".to_string()
+            } else {
+                "Check for Updates".to_string()
+            };
+            let update_detail = model.update_check_message.trim().to_string();
+            let update_h = if update_detail.is_empty() { 36.0 } else { 42.0 };
+            rows.push(PanelRow {
+                action: "check_updates".to_string(),
+                label: update_label,
+                detail: update_detail,
+                shortcut: String::new(),
+                icon: RowIcon::UpdateCheck,
+                variant: if model.checking_updates {
+                    RowVariant::Muted
+                } else {
+                    RowVariant::Normal
+                },
+                trailing_chevron: false,
+                enabled: !model.checking_updates,
+                x: PAD_X,
+                y,
+                w: content_w,
+                h: update_h,
+            });
+            y += update_h + 3.0;
+
+            rows.push(PanelRow {
+                action: "restart_backend".to_string(),
+                label: if de {
+                    "Backend neu starten".to_string()
+                } else {
+                    "Restart Backend".to_string()
+                },
+                detail: String::new(),
+                shortcut: String::new(),
+                icon: RowIcon::Refresh,
+                variant: RowVariant::Normal,
+                trailing_chevron: false,
+                enabled: true,
+                x: PAD_X,
+                y,
+                w: content_w,
+                h: 36.0,
+            });
+            y += 39.0;
 
             y += 4.0;
             dividers.push(y);
@@ -545,9 +682,6 @@ fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32)
     (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
 }
 
-type Point2D = (f32, f32);
-type Segment2D = (Point2D, Point2D);
-
 struct DibCanvas<'a> {
     buf: &'a mut [u8],
     w: i32,
@@ -618,70 +752,6 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
-    fn draw_ring(
-        &mut self,
-        center: (f32, f32),
-        radius: f32,
-        stroke: f32,
-        rgb: (u8, u8, u8),
-        alpha: f32,
-    ) {
-        let (cx, cy) = center;
-        let half_s = stroke * 0.5;
-        let x0 = ((cx - radius - half_s - 1.5).floor() as i32).max(0);
-        let x1 = ((cx + radius + half_s + 1.5).ceil() as i32).min(self.w - 1);
-        let y0 = ((cy - radius - half_s - 1.5).floor() as i32).max(0);
-        let y1 = ((cy + radius + half_s + 1.5).ceil() as i32).min(self.h - 1);
-        for y in y0..=y1 {
-            let dy = y as f32 + 0.5 - cy;
-            for x in x0..=x1 {
-                let dx = x as f32 + 0.5 - cx;
-                let d = ((dx * dx + dy * dy).sqrt() - radius).abs();
-                let cov = (half_s + 0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_px(x, y, rgb, cov * alpha);
-                }
-            }
-        }
-    }
-
-    fn draw_seg(
-        &mut self,
-        p0: (f32, f32),
-        p1: (f32, f32),
-        stroke: f32,
-        rgb: (u8, u8, u8),
-        alpha: f32,
-    ) {
-        let half_s = stroke * 0.5;
-        let x0 = ((p0.0.min(p1.0) - half_s - 1.5).floor() as i32).max(0);
-        let x1 = ((p0.0.max(p1.0) + half_s + 1.5).ceil() as i32).min(self.w - 1);
-        let y0 = ((p0.1.min(p1.1) - half_s - 1.5).floor() as i32).max(0);
-        let y1 = ((p0.1.max(p1.1) + half_s + 1.5).ceil() as i32).min(self.h - 1);
-        let vx = p1.0 - p0.0;
-        let vy = p1.1 - p0.1;
-        let len2 = (vx * vx + vy * vy).max(0.0001);
-        for y in y0..=y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..=x1 {
-                let px = x as f32 + 0.5;
-                let t = (((px - p0.0) * vx + (py - p0.1) * vy) / len2).clamp(0.0, 1.0);
-                let dx = px - (p0.0 + vx * t);
-                let dy = py - (p0.1 + vy * t);
-                let cov = (half_s + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_px(x, y, rgb, cov * alpha);
-                }
-            }
-        }
-    }
-
-    fn draw_segs(&mut self, segs: &[Segment2D], st: f32, rgb: (u8, u8, u8), a: f32) {
-        for &(p0, p1) in segs {
-            self.draw_seg(p0, p1, st, rgb, a);
-        }
-    }
-
     fn blit_app_logo(&mut self, center: (f32, f32), icon_size: f32) {
         let (cx, cy) = center;
         let icon_rgba = include_bytes!("../icons/window-icon.rgba");
@@ -735,184 +805,6 @@ impl<'a> DibCanvas<'a> {
             }
         }
     }
-
-    fn draw_row_icon(&mut self, center: (f32, f32), s: f32, icon: RowIcon, rgb: (u8, u8, u8)) {
-        let (cx, cy) = center;
-        let st = (1.6 * s).max(1.2);
-        let p = |dx: f32, dy: f32| (cx + dx * s, cy + dy * s);
-        match icon {
-            RowIcon::Mic => {
-                self.fill_rounded_rect(
-                    (cx - 2.6 * s, cy - 6.2 * s, 5.2 * s, 8.0 * s),
-                    2.6 * s,
-                    rgb,
-                    1.0,
-                );
-                self.draw_segs(
-                    &[
-                        (p(-4.8, 0.2), p(-4.8, 2.2)),
-                        (p(4.8, 0.2), p(4.8, 2.2)),
-                        (p(-4.6, 2.6), p(4.6, 2.6)),
-                        (p(0.0, 2.8), p(0.0, 6.2)),
-                        (p(-3.0, 6.2), p(3.0, 6.2)),
-                    ],
-                    st,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::Stop => {
-                self.fill_rounded_rect(
-                    (cx - 4.6 * s, cy - 4.6 * s, 9.2 * s, 9.2 * s),
-                    2.2 * s,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::Calendar => {
-                self.draw_segs(
-                    &[
-                        (p(-5.5, -4.5), p(5.5, -4.5)),
-                        (p(-5.5, 5.5), p(5.5, 5.5)),
-                        (p(-5.5, -4.5), p(-5.5, 5.5)),
-                        (p(5.5, -4.5), p(5.5, 5.5)),
-                        (p(-2.6, -6.5), p(-2.6, -3.5)),
-                        (p(2.6, -6.5), p(2.6, -3.5)),
-                    ],
-                    st,
-                    rgb,
-                    1.0,
-                );
-                self.draw_seg(p(-5.5, -1.2), p(5.5, -1.2), st * 0.8, rgb, 0.85);
-            }
-            RowIcon::Video => {
-                self.draw_segs(
-                    &[
-                        (p(-3.6, -5.0), p(-3.6, 5.0)),
-                        (p(-3.6, -5.0), p(5.2, 0.0)),
-                        (p(-3.6, 5.0), p(5.2, 0.0)),
-                    ],
-                    st,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::File => {
-                self.draw_segs(
-                    &[
-                        (p(-4.5, -6.0), p(1.5, -6.0)),
-                        (p(1.5, -6.0), p(4.8, -2.6)),
-                        (p(4.8, -2.6), p(4.8, 6.0)),
-                        (p(-4.5, 6.0), p(4.8, 6.0)),
-                        (p(-4.5, -6.0), p(-4.5, 6.0)),
-                    ],
-                    st,
-                    rgb,
-                    1.0,
-                );
-                self.draw_segs(
-                    &[(p(-2.0, 0.6), p(2.2, 0.6)), (p(-2.0, 3.2), p(2.2, 3.2))],
-                    st * 0.85,
-                    rgb,
-                    0.85,
-                );
-            }
-            RowIcon::Clock => {
-                self.draw_ring(center, 5.8 * s, st, rgb, 1.0);
-                self.draw_segs(
-                    &[(p(0.0, -3.2), p(0.0, 0.3)), (p(0.0, 0.3), p(2.8, 1.8))],
-                    st,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::Window => {
-                self.draw_segs(
-                    &[
-                        (p(-6.0, -4.8), p(6.0, -4.8)),
-                        (p(-6.0, 4.8), p(6.0, 4.8)),
-                        (p(-6.0, -4.8), p(-6.0, 4.8)),
-                        (p(6.0, -4.8), p(6.0, 4.8)),
-                    ],
-                    st,
-                    rgb,
-                    1.0,
-                );
-                self.draw_seg(p(-6.0, -1.6), p(6.0, -1.6), st * 0.8, rgb, 0.85);
-            }
-            RowIcon::Settings => {
-                self.draw_ring(center, 5.0 * s, st, rgb, 1.0);
-                self.draw_circle(center, 2.0 * s, rgb, 1.0);
-            }
-            RowIcon::Refresh | RowIcon::Restart => {
-                self.draw_ring(center, 5.2 * s, st, rgb, 0.95);
-                self.draw_segs(
-                    &[(p(2.6, -5.6), p(5.6, -2.8)), (p(5.6, -2.8), p(2.4, -2.2))],
-                    st,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::Quit => {
-                self.draw_segs(
-                    &[
-                        (p(-5.2, -5.2), p(-0.5, -5.2)),
-                        (p(-5.2, 5.2), p(-0.5, 5.2)),
-                        (p(-5.2, -5.2), p(-5.2, 5.2)),
-                        (p(-1.5, 0.0), p(5.5, 0.0)),
-                        (p(2.5, -3.0), p(5.5, 0.0)),
-                        (p(2.5, 3.0), p(5.5, 0.0)),
-                    ],
-                    st,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::Download => {
-                self.draw_segs(
-                    &[
-                        (p(0.0, -5.5), p(0.0, 2.5)),
-                        (p(-3.2, -0.5), p(0.0, 2.8)),
-                        (p(3.2, -0.5), p(0.0, 2.8)),
-                        (p(-5.0, 5.4), p(5.0, 5.4)),
-                    ],
-                    st,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::Back => {
-                self.draw_segs(
-                    &[(p(2.5, -4.5), p(-2.5, 0.0)), (p(-2.5, 0.0), p(2.5, 4.5))],
-                    st,
-                    rgb,
-                    1.0,
-                );
-            }
-            RowIcon::Check => {
-                self.draw_segs(
-                    &[(p(-4.5, 0.5), p(-1.0, 4.0)), (p(-1.0, 4.0), p(5.0, -3.8))],
-                    st * 1.1,
-                    rgb,
-                    1.0,
-                );
-            }
-        }
-    }
-
-    fn draw_chevron_right(&mut self, center: (f32, f32), s: f32, rgb: (u8, u8, u8)) {
-        let (cx, cy) = center;
-        let st = (1.5 * s).max(1.2);
-        self.draw_segs(
-            &[
-                ((cx - 2.0 * s, cy - 4.0 * s), (cx + 2.2 * s, cy)),
-                ((cx + 2.2 * s, cy), (cx - 2.0 * s, cy + 4.0 * s)),
-            ],
-            st,
-            rgb,
-            0.85,
-        );
-    }
 }
 
 pub struct PanelDrawContext<'a> {
@@ -923,8 +815,8 @@ pub struct PanelDrawContext<'a> {
     pub scale: f32,
 }
 
-/// Rasterize all non-text visual chrome (background, logo medallion, status dot,
-/// dividers, buttons, icon badges, vector icons, shortcut pills, and chevrons).
+/// Rasterize all non-text visual chrome (background, single-circle app logo,
+/// status dot, dividers, row cards, icon containers, and shortcut pills).
 pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContext<'_>) {
     let pal = ctx.pal;
     let s = ctx.scale;
@@ -937,10 +829,9 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
     }
     let mut canvas = DibCanvas { buf, w, h };
 
-    let logo_center = ((PAD_X + 22.0) * s, (PAD_Y + 22.0) * s);
-    canvas.draw_circle(logo_center, 21.5 * s, pal.logo_bg, 1.0);
-    canvas.draw_ring(logo_center, 21.5 * s, 1.0 * s, pal.logo_rim, 1.0);
-    canvas.blit_app_logo(logo_center, 28.0 * s);
+    // Render Scriber's circular app icon directly without an extra outer circle.
+    let logo_center = ((PAD_X + 20.0) * s, (PAD_Y + 22.0) * s);
+    canvas.blit_app_logo(logo_center, 38.0 * s);
 
     let status_rgb = if ctx.model.recording_active {
         (239, 68, 68)
@@ -952,7 +843,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         (16, 185, 129)
     };
     canvas.draw_circle(
-        ((PAD_X + 58.0) * s, (PAD_Y + 35.5) * s),
+        ((PAD_X + 56.0) * s, (PAD_Y + 35.5) * s),
         3.8 * s,
         status_rgb,
         1.0,
@@ -976,12 +867,6 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                 1.0,
             );
         }
-        canvas.draw_row_icon(
-            ((bx + bw * 0.5) * s, (by + bh * 0.5) * s),
-            s,
-            RowIcon::Back,
-            pal.text_primary,
-        );
     }
     if let Some((rx, ry, rw, rh)) = ctx.layout.refresh_rect {
         if ctx.hover == HoverTarget::Refresh {
@@ -992,12 +877,6 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                 1.0,
             );
         }
-        canvas.draw_row_icon(
-            ((rx + rw * 0.5) * s, (ry + rh * 0.5) * s),
-            s * 0.9,
-            RowIcon::Refresh,
-            pal.text_secondary,
-        );
     }
 
     for (idx, row) in ctx.layout.rows.iter().enumerate() {
@@ -1008,7 +887,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         let rh = row.h * s;
         let rad = 11.0 * s;
 
-        let (bg_opt, icon_bg_opt, icon_fg) = match row.variant {
+        let (bg_opt, icon_bg_opt) = match row.variant {
             RowVariant::Primary => (
                 Some(if is_hovered {
                     (29, 78, 216)
@@ -1016,7 +895,6 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                     (37, 99, 235)
                 }),
                 Some((255, 255, 255)),
-                (255, 255, 255),
             ),
             RowVariant::DangerPrimary => (
                 Some(if is_hovered {
@@ -1025,7 +903,6 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                     (220, 38, 38)
                 }),
                 Some((255, 255, 255)),
-                (255, 255, 255),
             ),
             RowVariant::Update => (
                 Some(if is_hovered {
@@ -1034,7 +911,6 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                     (29, 78, 216)
                 }),
                 Some((255, 255, 255)),
-                (255, 255, 255),
             ),
             RowVariant::Destructive => (
                 if is_hovered {
@@ -1047,15 +923,6 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                     None
                 },
                 None,
-                if is_hovered {
-                    if pal.dark {
-                        (248, 113, 113)
-                    } else {
-                        (220, 38, 38)
-                    }
-                } else {
-                    pal.icon_fg
-                },
             ),
             RowVariant::Success => (
                 Some(if pal.dark {
@@ -1064,13 +931,8 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                     (220, 252, 231)
                 }),
                 None,
-                if pal.dark {
-                    (52, 211, 153)
-                } else {
-                    (22, 163, 74)
-                },
             ),
-            RowVariant::Muted => (None, None, pal.text_muted),
+            RowVariant::Muted => (None, None),
             RowVariant::Normal => (
                 if is_hovered {
                     Some(pal.row_hover)
@@ -1078,7 +940,6 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                     None
                 },
                 None,
-                pal.icon_fg,
             ),
         };
 
@@ -1103,21 +964,11 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
                 0.9,
             );
         }
-        canvas.draw_row_icon((icon_cx, icon_cy), s * 0.92, row.icon, icon_fg);
 
-        if row.trailing_chevron {
-            canvas.draw_chevron_right((rx + rw - 14.0 * s, icon_cy), s, pal.text_secondary);
-        }
-
-        if !row.shortcut.is_empty() {
-            let badge_w =
-                ((row.shortcut.chars().count() as f32 * 6.4 + 14.0).clamp(38.0, 96.0)) * s;
-            let badge_h = 20.0 * s;
-            let bx = rx + rw - badge_w - 9.0 * s;
-            let by = icon_cy - badge_h * 0.5;
+        if let Some((bx, by, bw, bh)) = shortcut_badge_rect(row, s) {
             let is_colored = matches!(row.variant, RowVariant::Primary | RowVariant::DangerPrimary);
             canvas.fill_rounded_rect(
-                (bx, by, badge_w, badge_h),
+                (bx, by, bw, bh),
                 6.0 * s,
                 if is_colored {
                     (255, 255, 255)
@@ -1142,8 +993,10 @@ mod tests {
             recording_mode: "idle".to_string(),
             update_available: false,
             update_version: None,
-            recording_shortcut: "Ctrl+Win".to_string(),
-            meeting_shortcut: String::new(),
+            checking_updates: false,
+            update_check_message: String::new(),
+            recording_shortcut: "ctrl+shift+d".to_string(),
+            meeting_shortcut: "ctrl+shift+m".to_string(),
             recent: vec![TrayPanelRecentItem {
                 id: "t-1".to_string(),
                 label: "Hallo Welt".to_string(),
@@ -1153,11 +1006,20 @@ mod tests {
     }
 
     #[test]
-    fn main_layout_places_featured_live_action_and_quit_within_bounds() {
+    fn shortcut_label_formats_modifiers_and_keys_cleanly() {
+        assert_eq!(format_shortcut_label("ctrl+shift+d"), "Ctrl+Shift+D");
+        assert_eq!(format_shortcut_label("super+space"), "Win+Space");
+        assert_eq!(format_shortcut_label(""), "");
+    }
+
+    #[test]
+    fn main_layout_includes_live_update_check_and_quit() {
         let layout = build_layout(&sample_model(), TrayPanelView::Main);
         assert_eq!(layout.width, LOGICAL_WIDTH);
-        assert!(layout.height > 420.0 && layout.height < 640.0);
+        assert!(layout.height > 440.0 && layout.height < 680.0);
         assert_eq!(layout.rows[0].action, "toggle_live");
+        assert_eq!(layout.rows[0].shortcut, "Ctrl+Shift+D");
+        assert!(layout.rows.iter().any(|r| r.action == "check_updates"));
         assert_eq!(layout.rows.last().unwrap().action, "quit");
     }
 

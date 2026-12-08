@@ -43,9 +43,10 @@ mod imp {
     };
 
     use crate::win32_tray_panel_render::{
-        build_layout, hit_test_layout, palette_for_theme, render_panel_chrome, HoverTarget,
-        PanelDrawContext, PanelLayout, RowVariant, TrayPanelModel, TrayPanelRecentItem,
-        TrayPanelView, LOGICAL_WIDTH, PAD_X, PAD_Y,
+        build_layout, hit_test_layout, icon_glyph, palette_for_theme, render_panel_chrome,
+        row_icon_color, shortcut_badge_rect, HoverTarget, PanelDrawContext, PanelLayout, RowIcon,
+        RowVariant, TrayPanelModel, TrayPanelRecentItem, TrayPanelView, CHEVRON_RIGHT_GLYPH,
+        LOGICAL_WIDTH, PAD_X, PAD_Y,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -173,14 +174,84 @@ mod imp {
         static THREAD_PAINT: std::cell::RefCell<Option<PaintState>> = const { std::cell::RefCell::new(None) };
     }
 
+    static SWITZER_LOADED: OnceLock<bool> = OnceLock::new();
+
+    fn ensure_switzer_loaded() -> bool {
+        *SWITZER_LOADED.get_or_init(|| unsafe {
+            let gdi32 = utf16_null("gdi32.dll");
+            let hmod = GetModuleHandleW(gdi32.as_ptr());
+            if hmod.is_null() {
+                return false;
+            }
+            let Some(proc_addr) =
+                GetProcAddress(hmod, c"AddFontMemResourceEx".as_ptr().cast::<u8>())
+            else {
+                return false;
+            };
+            let add_font = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(*const c_void, u32, *mut c_void, *mut u32) -> *mut c_void,
+            >(proc_addr);
+            let mut ok = true;
+            for bytes in [
+                include_bytes!("../icons/switzer-400.otf").as_slice(),
+                include_bytes!("../icons/switzer-500.otf").as_slice(),
+                include_bytes!("../icons/switzer-600.otf").as_slice(),
+            ] {
+                let mut count: u32 = 0;
+                let handle = add_font(
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u32,
+                    null_mut(),
+                    &mut count,
+                );
+                if handle.is_null() || count == 0 {
+                    ok = false;
+                }
+            }
+            ok
+        })
+    }
+
     unsafe fn make_font(px_height: i32, weight: i32) -> HFONT {
-        let face = utf16_null("Segoe UI");
+        let (face_name, gdi_weight) = if ensure_switzer_loaded() {
+            if weight >= 600 {
+                ("Switzer Semibold", 400)
+            } else if weight >= 500 {
+                ("Switzer Medium", 400)
+            } else {
+                ("Switzer", 400)
+            }
+        } else {
+            ("Segoe UI", weight)
+        };
+        let face = utf16_null(face_name);
         CreateFontW(
             -px_height.max(10),
             0,
             0,
             0,
-            weight,
+            gdi_weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            face.as_ptr(),
+        )
+    }
+
+    unsafe fn make_icon_font(px_height: i32) -> HFONT {
+        let face = utf16_null("Segoe Fluent Icons");
+        CreateFontW(
+            -px_height.max(10),
+            0,
+            0,
+            0,
+            400,
             0,
             0,
             0,
@@ -277,15 +348,17 @@ mod imp {
         render_panel_chrome(buf, w, h, &draw_ctx);
 
         SetBkMode(mem_dc, TRANSPARENT as i32);
-        let f_title = make_font((20.0 * s).round() as i32, 600);
+        let f_title = make_font((19.5 * s).round() as i32, 600);
         let f_version = make_font((11.5 * s).round() as i32, 500);
         let f_status = make_font((12.0 * s).round() as i32, 500);
         let f_row = make_font((13.5 * s).round() as i32, 500);
         let f_row_bold = make_font((13.8 * s).round() as i32, 600);
         let f_detail = make_font((11.5 * s).round() as i32, 400);
         let f_badge = make_font((11.0 * s).round() as i32, 600);
+        let f_icon = make_icon_font((15.0 * s).round() as i32);
+        let f_chevron = make_icon_font((11.0 * s).round() as i32);
 
-        let text_left = ((PAD_X + 54.0) * s).round() as i32;
+        let text_left = ((PAD_X + 52.0) * s).round() as i32;
         draw_text_rect(
             mem_dc,
             f_title,
@@ -294,7 +367,7 @@ mod imp {
             RECT {
                 left: text_left,
                 top: ((PAD_Y + 4.0) * s).round() as i32,
-                right: ((PAD_X + 132.0) * s).round() as i32,
+                right: ((PAD_X + 130.0) * s).round() as i32,
                 bottom: ((PAD_Y + 28.0) * s).round() as i32,
             },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -307,7 +380,7 @@ mod imp {
                 pal.text_muted,
                 &ver,
                 RECT {
-                    left: ((PAD_X + 126.0) * s).round() as i32,
+                    left: ((PAD_X + 122.0) * s).round() as i32,
                     top: ((PAD_Y + 8.0) * s).round() as i32,
                     right: w - (PAD_X * s).round() as i32,
                     bottom: ((PAD_Y + 26.0) * s).round() as i32,
@@ -339,7 +412,7 @@ mod imp {
             pal.text_secondary,
             status_text,
             RECT {
-                left: ((PAD_X + 67.0) * s).round() as i32,
+                left: ((PAD_X + 65.0) * s).round() as i32,
                 top: ((PAD_Y + 27.0) * s).round() as i32,
                 right: w - (PAD_X * s).round() as i32,
                 bottom: ((PAD_Y + 44.0) * s).round() as i32,
@@ -349,6 +422,19 @@ mod imp {
 
         if view == TrayPanelView::Recent {
             if let Some((bx, by, bw, bh)) = state.layout.back_rect {
+                draw_text_rect(
+                    mem_dc,
+                    f_icon,
+                    pal.text_primary,
+                    icon_glyph(RowIcon::Back),
+                    RECT {
+                        left: (bx * s).round() as i32,
+                        top: (by * s).round() as i32,
+                        right: ((bx + bw) * s).round() as i32,
+                        bottom: ((by + bh) * s).round() as i32,
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
                 let title = if model.is_german {
                     "Letzte Transkripte"
                 } else {
@@ -366,6 +452,21 @@ mod imp {
                         bottom: ((by + bh) * s).round() as i32,
                     },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+            if let Some((rx, ry, rw, rh)) = state.layout.refresh_rect {
+                draw_text_rect(
+                    mem_dc,
+                    f_icon,
+                    pal.text_secondary,
+                    icon_glyph(RowIcon::Refresh),
+                    RECT {
+                        left: (rx * s).round() as i32,
+                        top: (ry * s).round() as i32,
+                        right: ((rx + rw) * s).round() as i32,
+                        bottom: ((ry + rh) * s).round() as i32,
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
             }
         }
@@ -411,16 +512,47 @@ mod imp {
             let ry = (row.y * s).round() as i32;
             let rw = (row.w * s).round() as i32;
             let rh = (row.h * s).round() as i32;
+            let icon_cx = rx + (21.0 * s).round() as i32;
+            let icon_cy = ry + rh / 2;
+            let icon_half = (14.0 * s).round() as i32;
+            draw_text_rect(
+                mem_dc,
+                f_icon,
+                row_icon_color(row, is_hovered, pal),
+                icon_glyph(row.icon),
+                RECT {
+                    left: icon_cx - icon_half,
+                    top: icon_cy - icon_half,
+                    right: icon_cx + icon_half,
+                    bottom: icon_cy + icon_half,
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            if row.trailing_chevron {
+                draw_text_rect(
+                    mem_dc,
+                    f_chevron,
+                    pal.text_secondary,
+                    CHEVRON_RIGHT_GLYPH,
+                    RECT {
+                        left: rx + rw - (24.0 * s).round() as i32,
+                        top: ry,
+                        right: rx + rw - (6.0 * s).round() as i32,
+                        bottom: ry + rh,
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+
             let tx = rx + (42.0 * s).round() as i32;
-            let right_reserve = if !row.shortcut.is_empty() {
-                ((row.shortcut.chars().count() as f32 * 6.4 + 28.0).clamp(48.0, 110.0) * s).round()
-                    as i32
+            let badge_rect = shortcut_badge_rect(row, s);
+            let tr = if let Some((bx, _, _, _)) = badge_rect {
+                (bx.round() as i32 - (8.0 * s).round() as i32).max(tx + 20)
             } else if row.trailing_chevron {
-                (26.0 * s).round() as i32
+                (rx + rw - (26.0 * s).round() as i32).max(tx + 20)
             } else {
-                (10.0 * s).round() as i32
+                (rx + rw - (10.0 * s).round() as i32).max(tx + 20)
             };
-            let tr = (rx + rw - right_reserve).max(tx + 20);
             let font_main = if is_colored { f_row_bold } else { f_row };
 
             if row.detail.is_empty() {
@@ -467,11 +599,7 @@ mod imp {
                 );
             }
 
-            if !row.shortcut.is_empty() {
-                let badge_w = ((row.shortcut.chars().count() as f32 * 6.4 + 14.0).clamp(38.0, 96.0)
-                    * s)
-                    .round() as i32;
-                let bx = rx + rw - badge_w - (9.0 * s).round() as i32;
+            if let Some((bx, by, bw, bh)) = badge_rect {
                 draw_text_rect(
                     mem_dc,
                     f_badge,
@@ -482,10 +610,10 @@ mod imp {
                     },
                     &row.shortcut,
                     RECT {
-                        left: bx,
-                        top: ry,
-                        right: bx + badge_w,
-                        bottom: ry + rh,
+                        left: bx.round() as i32,
+                        top: by.round() as i32,
+                        right: (bx + bw).round() as i32,
+                        bottom: (by + bh).round() as i32,
                     },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -501,6 +629,8 @@ mod imp {
         DeleteObject(f_row_bold);
         DeleteObject(f_detail);
         DeleteObject(f_badge);
+        DeleteObject(f_icon);
+        DeleteObject(f_chevron);
         SelectObject(mem_dc, old_bm);
         DeleteObject(hbm);
         DeleteDC(mem_dc);
@@ -686,6 +816,24 @@ mod imp {
                                             }
                                         }
                                     });
+                                } else if action == "check_updates" {
+                                    let (model, view) = {
+                                        let mut shared =
+                                            rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                        shared.model.checking_updates = true;
+                                        shared.model.update_check_message.clear();
+                                        (shared.model.clone(), shared.view)
+                                    };
+                                    sync_geometry_and_show(hwnd, &model, view, false);
+                                    std::thread::spawn(move || {
+                                        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+                                            let shared =
+                                                rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                                            if let Some(cb) = &shared.on_action {
+                                                cb(action);
+                                            }
+                                        }
+                                    });
                                 } else if !action.is_empty() {
                                     let is_copy = action.starts_with("copy_transcript:");
                                     if is_copy {
@@ -746,6 +894,9 @@ mod imp {
                         let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
                         shared.view = TrayPanelView::Main;
                         shared.model.copied_id = None;
+                        if !shared.model.checking_updates {
+                            shared.model.update_check_message.clear();
+                        }
                         (shared.model.clone(), shared.view)
                     };
                     sync_geometry_and_show(hwnd, &model, view, true);
@@ -848,6 +999,8 @@ mod imp {
             recording_mode: "idle".to_string(),
             update_available: false,
             update_version: None,
+            checking_updates: false,
+            update_check_message: String::new(),
             recording_shortcut: String::new(),
             meeting_shortcut: String::new(),
             recent: Vec::new(),
@@ -916,8 +1069,28 @@ mod imp {
             {
                 let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
                 let keep_copied = shared.model.copied_id.clone();
+                let keep_checking = shared.model.checking_updates;
+                let keep_message = shared.model.update_check_message.clone();
                 shared.model = model;
                 shared.model.copied_id = keep_copied;
+                shared.model.checking_updates = keep_checking;
+                shared.model.update_check_message = keep_message;
+            }
+            let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_TRAY_REFRESH, 0, 0);
+                }
+            }
+        }
+    }
+
+    pub fn set_update_check_result(checking: bool, message: String) {
+        if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
+            {
+                let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
+                shared.model.checking_updates = checking;
+                shared.model.update_check_message = message;
             }
             let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
             if !hwnd.is_null() {
@@ -956,4 +1129,4 @@ mod imp {
 }
 
 #[cfg(all(not(test), windows))]
-pub use imp::{hide, set_callbacks, toggle, update_model, update_recent};
+pub use imp::{hide, set_callbacks, set_update_check_result, toggle, update_model, update_recent};

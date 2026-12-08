@@ -663,11 +663,66 @@ fn build_tray_panel_model<R: Runtime>(app: &AppHandle<R>) -> win32_tray_panel::T
         recording_mode: status.recording_mode,
         update_available: status.update_available,
         update_version: status.update_version,
+        checking_updates: false,
+        update_check_message: String::new(),
         recording_shortcut,
         meeting_shortcut,
         recent: cached_tray_recent_items(),
         copied_id: None,
     }
+}
+
+#[cfg(all(not(test), windows))]
+fn check_for_updates_from_tray<R: Runtime>(app: &AppHandle<R>) {
+    use tauri_plugin_updater::UpdaterExt;
+    let app = app.clone();
+    let is_german = ui_locale_for_app(&app) == UiLocale::De;
+    tauri::async_runtime::spawn(async move {
+        let result = match app.updater() {
+            Ok(updater) => updater.check().await.map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        match result {
+            Ok(Some(update)) => {
+                let version = update.version.clone();
+                write_shell_log(&format!("tray update check found version {version}"));
+                update_tray_status_for_app(&app, |state| {
+                    state.update_available = true;
+                    state.update_version = Some(version.clone());
+                    state.update_installing = false;
+                });
+                let msg = if is_german {
+                    format!("Update v{version} verfügbar")
+                } else {
+                    format!("Update v{version} available")
+                };
+                win32_tray_panel::set_update_check_result(false, msg);
+            }
+            Ok(None) => {
+                write_shell_log("tray update check: Scriber is up to date");
+                let msg = if is_german {
+                    "Scriber ist aktuell".to_string()
+                } else {
+                    "Scriber is up to date".to_string()
+                };
+                win32_tray_panel::set_update_check_result(false, msg);
+            }
+            Err(err) => {
+                write_shell_log(&format!("tray update check failed: {err}"));
+                let msg = if is_german {
+                    "Update-Prüfung fehlgeschlagen".to_string()
+                } else {
+                    "Update check failed".to_string()
+                };
+                win32_tray_panel::set_update_check_result(false, msg);
+            }
+        }
+    });
+}
+
+#[cfg(any(test, not(windows)))]
+fn check_for_updates_from_tray<R: Runtime>(app: &AppHandle<R>) {
+    let _ = show_main_window_path(app, "/settings");
 }
 
 #[cfg(all(not(test), windows))]
