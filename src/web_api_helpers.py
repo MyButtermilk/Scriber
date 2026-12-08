@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
+import os
 import re
 import sys
 import threading
@@ -348,14 +350,25 @@ def _runtime_feature_flags() -> dict[str, Any]:
     }
 
 
+def _default_rust_audio_cooldown_seconds() -> float:
+    raw = os.getenv("SCRIBER_RUST_AUDIO_FAILURE_COOLDOWN_SEC", "60")
+    try:
+        value = float(raw)
+        if not math.isfinite(value):
+            return 60.0
+        return max(0.0, min(3600.0, value))
+    except TypeError, ValueError:
+        return 60.0
+
+
 def _rust_audio_fallback_circuit_diagnostics() -> dict[str, Any]:
     if "src.microphone" not in sys.modules:
         return {
             "available": True,
             "open": False,
-            "reason": "unloaded",
+            "reason": "",
             "remainingSeconds": None,
-            "cooldownSeconds": None,
+            "cooldownSeconds": _default_rust_audio_cooldown_seconds(),
         }
     try:
         from src.microphone import rust_audio_fallback_circuit_diagnostics
