@@ -1425,4 +1425,6 @@ APP_PROVIDER_REPLAY: web.AppKey[ProviderReplayRegistry] = web.AppKey(
 )
 
 if __name__ == "__main__":
-    main()
+    from src.web_api import main as _canonical_main
+
+    _canonical_main()

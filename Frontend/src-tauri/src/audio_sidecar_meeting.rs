@@ -503,14 +503,22 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                     Ok(PrewarmWorkerCommand::DemoteToPrewarm(reply_tx)) => {
                         if let Some(mut state) = promotion_state.take() {
                             // Drain any buffered WASAPI packets already captured before stop.
-                            while let Ok(frames) = unsafe { capture_client.GetNextPacketSize() } {
-                                if frames == 0 {
-                                    break;
-                                }
+                            let mut drain_error: Option<String> = None;
+                            loop {
+                                let frames = match unsafe { capture_client.GetNextPacketSize() } {
+                                    Ok(0) => break,
+                                    Ok(frames) => frames,
+                                    Err(err) => {
+                                        drain_error =
+                                            Some(format!("demoteGetNextPacketSizeFailed: {err}"));
+                                        break;
+                                    }
+                                };
+                                let _ = frames;
                                 let mut data_ptr: *mut u8 = null_mut();
                                 let mut frames_to_read = 0_u32;
                                 let mut flags = 0_u32;
-                                if unsafe {
+                                if let Err(err) = unsafe {
                                     capture_client.GetBuffer(
                                         &mut data_ptr,
                                         &mut frames_to_read,
@@ -518,9 +526,8 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                                         None,
                                         None,
                                     )
-                                }
-                                .is_err()
-                                {
+                                } {
+                                    drain_error = Some(format!("demoteGetBufferFailed: {err}"));
                                     break;
                                 }
                                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
@@ -529,39 +536,66 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                                     frames_to_read,
                                     silent,
                                 );
-                                let _ = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
-                                if let Ok(blocks) = blocks {
-                                    if state.connected {
-                                        if let Some(capture_stats) = stats.promoted_capture.as_mut()
-                                        {
-                                            for payload in blocks {
-                                                let _ = write_wasapi_capture_frame(
-                                                    state.pipe.raw(),
-                                                    &state.request,
-                                                    payload,
-                                                    0,
-                                                    state.stream_started_micros,
-                                                    &mut state.sequence,
-                                                    capture_stats,
-                                                );
+                                let release_res =
+                                    unsafe { capture_client.ReleaseBuffer(frames_to_read) };
+                                if let Err(err) = release_res {
+                                    drain_error = Some(format!("demoteReleaseBufferFailed: {err}"));
+                                    break;
+                                }
+                                match blocks {
+                                    Ok(blocks) => {
+                                        if state.connected {
+                                            if let Some(capture_stats) =
+                                                stats.promoted_capture.as_mut()
+                                            {
+                                                for payload in blocks {
+                                                    if let Err(err) = write_wasapi_capture_frame(
+                                                        state.pipe.raw(),
+                                                        &state.request,
+                                                        payload,
+                                                        0,
+                                                        state.stream_started_micros,
+                                                        &mut state.sequence,
+                                                        capture_stats,
+                                                    ) {
+                                                        drain_error = Some(err);
+                                                        break;
+                                                    }
+                                                }
+                                                if drain_error.is_some() {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
+                                    Err(err) => {
+                                        drain_error = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let (Some(err), Some(capture_stats)) =
+                                (drain_error, stats.promoted_capture.as_mut())
+                            {
+                                if capture_stats.error.is_none() {
+                                    capture_stats.error = Some(err);
                                 }
                             }
                             if state.connected {
                                 if let Some(payload) = converter.drain_partial_block() {
                                     if let Some(capture_stats) = stats.promoted_capture.as_mut() {
-                                        if let Err(err) = write_wasapi_capture_frame(
-                                            state.pipe.raw(),
-                                            &state.request,
-                                            payload,
-                                            0,
-                                            state.stream_started_micros,
-                                            &mut state.sequence,
-                                            capture_stats,
-                                        ) {
-                                            capture_stats.error = Some(err);
+                                        if capture_stats.error.is_none() {
+                                            if let Err(err) = write_wasapi_capture_frame(
+                                                state.pipe.raw(),
+                                                &state.request,
+                                                payload,
+                                                0,
+                                                state.stream_started_micros,
+                                                &mut state.sequence,
+                                                capture_stats,
+                                            ) {
+                                                capture_stats.error = Some(err);
+                                            }
                                         }
                                     }
                                 }
@@ -581,7 +615,9 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                                         &mut state.sequence,
                                         capture_stats,
                                     ) {
-                                        capture_stats.error = Some(err);
+                                        if capture_stats.error.is_none() {
+                                            capture_stats.error = Some(err);
+                                        }
                                     }
                                 }
                                 unsafe {

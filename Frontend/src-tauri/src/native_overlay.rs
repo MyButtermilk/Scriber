@@ -4,9 +4,11 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 #[cfg(all(not(test), windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(not(test), not(windows)))]
+use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 #[cfg(not(test))]
-use std::{sync::mpsc, time::Duration};
+use std::time::Duration;
 #[cfg(not(test))]
 use tauri::Manager;
 #[cfg(all(not(test), not(windows)))]
@@ -33,7 +35,7 @@ const OVERLAY_BOTTOM_MARGIN: f64 = 12.0;
 const MAX_FALLBACK_NOTIFICATION_EVENTS: usize = 100;
 #[cfg(all(not(test), windows))]
 const FALLBACK_NOTIFICATION_RESULT_TIMEOUT: Duration = Duration::from_millis(350);
-#[cfg(not(test))]
+#[cfg(all(not(test), not(windows)))]
 const OVERLAY_UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(not(test))]
@@ -45,6 +47,8 @@ static FALLBACK_NOTIFICATION_HISTORY: OnceLock<Mutex<FallbackNotificationHistory
     OnceLock::new();
 #[cfg(all(not(test), windows))]
 static FALLBACK_NOTIFICATION_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(all(not(test), windows))]
+static PILL_STOP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Default)]
 struct FallbackNotificationHistory {
@@ -84,6 +88,7 @@ struct OverlayState {
     revision: u64,
     preview_id: Option<String>,
     owner_id: Option<String>,
+    retired_preview_ids: VecDeque<String>,
     mode: String,
     error_category: Option<String>,
     visible: bool,
@@ -103,6 +108,7 @@ impl Default for OverlayState {
             revision: 0,
             preview_id: None,
             owner_id: None,
+            retired_preview_ids: VecDeque::new(),
             mode: "hidden".to_string(),
             error_category: None,
             visible: false,
@@ -158,8 +164,21 @@ pub fn set_app_handle(_app: tauri::AppHandle) {}
 
 #[cfg(all(not(test), windows))]
 fn on_win32_overlay_click_stop() {
+    if PILL_STOP_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    struct StopLatchGuard;
+    impl Drop for StopLatchGuard {
+        fn drop(&mut self) {
+            PILL_STOP_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+    let _guard = StopLatchGuard;
     if let Ok(app) = overlay_app_handle() {
-        if let Err(err) = crate::toggle_live_recording_from_shell(&app) {
+        if let Err(err) = crate::stop_live_recording_from_shell(&app) {
             crate::write_shell_log(&format!("native overlay click stop failed: {err}"));
         }
     }
@@ -574,11 +593,20 @@ pub fn handle_shell_command(command: &str, payload: &Value) -> Result<Value, Str
     handle_shell_command_now(command, payload)
 }
 
+#[cfg_attr(all(not(test), windows), allow(dead_code))]
 fn overlay_command_requires_ui_thread(command: &str) -> bool {
     matches!(command, "overlayPrepare" | "overlayShow" | "overlayHide")
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Result<Value, String> {
+    // On Windows, the native Win32 overlay runs on its own dedicated Win32
+    // thread, so routing through Tauri's main UI thread is unnecessary and
+    // would couple dictation latency to WebView2 lifecycle work.
+    handle_shell_command_now(command, payload)
+}
+
+#[cfg(all(not(test), not(windows)))]
 pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Result<Value, String> {
     if !overlay_command_requires_ui_thread(command) {
         return handle_shell_command_now(command, payload);
@@ -638,8 +666,9 @@ fn handle_shell_command_now(command: &str, payload: &Value) -> Result<Value, Str
             if result.is_err() { "failed" } else if !applied { "skipped" } else { "applied" },
         ));
         if applied {
+            let next_revision = snapshot["revision"].as_u64().unwrap_or(0);
             if let Ok(app) = overlay_app_handle() {
-                crate::sync_tray_recording_from_overlay(&app, next_mode);
+                crate::sync_tray_recording_from_overlay(&app, next_mode, next_revision);
             }
         }
     }
@@ -671,7 +700,14 @@ fn show_overlay(payload: &Value) -> Result<Value, String> {
     // Tray state is asynchronous. A hotkey worker must not replace a backend-owned
     // recording/transcribing window merely because its tray snapshot was stale.
     // A transient error pill is terminal and may be replaced immediately by a new hotkey.
-    if preview && update_state(|state| state.visible && state.mode != "error") {
+    if preview
+        && update_state(|state| {
+            (state.visible && state.mode != "error")
+                || preview_id
+                    .as_deref()
+                    .is_some_and(|id| state.retired_preview_ids.iter().any(|r| r == id))
+        })
+    {
         let mut snapshot = status_payload();
         snapshot["previewApplied"] = json!(false);
         return Ok(snapshot);
@@ -707,9 +743,18 @@ fn hide_overlay_if_current(payload: &Value) -> Result<Value, String> {
         }
     }
     if let Some(expected) = overlay_preview_id(payload, "expectedPreviewId")? {
-        // This comparison and the hide share the mutation lane. In particular,
-        // a lost HTTP response cannot hide a recording that Python already owns.
-        if !update_state(|state| state.preview_cleanup_is_current(&expected)) {
+        // Record this preview ID as retired under the mutation lane so a late
+        // preview thread cannot show a stale `initializing` pill after cleanup.
+        let current = update_state(|state| {
+            if !state.retired_preview_ids.iter().any(|r| r == &expected) {
+                state.retired_preview_ids.push_back(expected.clone());
+                while state.retired_preview_ids.len() > 16 {
+                    state.retired_preview_ids.pop_front();
+                }
+            }
+            state.preview_cleanup_is_current(&expected)
+        });
+        if !current {
             return Ok(status_payload());
         }
     }
@@ -761,19 +806,13 @@ fn show_overlay_mode(
     error_category: Option<String>,
 ) -> Result<Value, String> {
     let (rms, visualizer_style, visualizer_bar_count) = update_state(|state| {
-        state.transition(&mode, true);
-        state.preview_id = preview_id;
-        state.owner_id = owner_id;
-        state.error_category = error_category;
-        if state.mode == "recording" {
-            state.last_rms = 0.0;
-        }
-        state.window_created = true;
-        state.renderer_ready = true;
-        state.position_initialized = true;
-        state.cursor_events_ignored = false;
+        let rms = if mode == "recording" {
+            0.0
+        } else {
+            state.last_rms
+        };
         (
-            state.last_rms,
+            rms,
             state.visualizer_style.clone(),
             state.visualizer_bar_count,
         )
@@ -789,6 +828,19 @@ fn show_overlay_mode(
     if !visible {
         return Err("overlay show failed: native Win32 window remained hidden".to_string());
     }
+    update_state(|state| {
+        state.transition(&mode, true);
+        state.preview_id = preview_id;
+        state.owner_id = owner_id;
+        state.error_category = error_category;
+        if state.mode == "recording" {
+            state.last_rms = 0.0;
+        }
+        state.window_created = true;
+        state.renderer_ready = true;
+        state.position_initialized = true;
+        state.cursor_events_ignored = false;
+    });
     Ok(status_payload())
 }
 

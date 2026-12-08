@@ -968,11 +968,23 @@ def _critical_ranges(text: str) -> tuple[tuple[int, int, str], ...]:
     return tuple(sorted(selected))
 
 
+def parse_policy_markers_bytes(raw: bytes) -> tuple[str, ...]:
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SafetyError("invalid_protection_policy") from error
+    return _validate_policy_markers_value(value)
+
+
 def load_policy_markers(path: Path) -> tuple[str, ...]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raw = path.read_bytes()
+    except OSError as error:
         raise SafetyError("invalid_protection_policy") from error
+    return parse_policy_markers_bytes(raw)
+
+
+def _validate_policy_markers_value(value: object) -> tuple[str, ...]:
     if not isinstance(value, dict):
         raise SafetyError("invalid_protection_policy")
     policy_id = value.get("policy_id")

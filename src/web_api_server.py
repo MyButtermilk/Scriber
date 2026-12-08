@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import re
 import signal
 import sys
@@ -25,7 +26,10 @@ if TYPE_CHECKING:
 
 
 def _wa() -> Any:
-    return sys.modules["src.web_api"]
+    module = sys.modules.get("src.web_api")
+    if module is None:
+        module = importlib.import_module("src.web_api")
+    return module
 
 
 @dataclass(frozen=True, slots=True)

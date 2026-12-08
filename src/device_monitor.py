@@ -381,13 +381,13 @@ class DeviceMonitor:
         self._pycaw_notification_base = _NoopNotificationClient
         self._comtypes_module = None
 
-        # When supervised by the Tauri shell with native Rust IMMNotificationClient
-        # events enabled, skip loading pycaw/comtypes (+10 MB RAM, +400 ms startup)
-        # because the shell forwards capture-device hints over /api/microphones/refresh-hint.
+        # Skip loading pycaw/comtypes (+10 MB RAM, +400 ms startup) only when
+        # the Tauri shell explicitly has native Rust IMMNotificationClient
+        # forwarding enabled (`auto` / `observe-only` does not forward hints).
         _native_events_env = (os.getenv("SCRIBER_NATIVE_DEVICE_EVENTS", "auto") or "auto").strip().lower()
         _shell_owns_native_device_events = (
             os.getenv("SCRIBER_RUNTIME_MODE", "") or ""
-        ).strip().lower() == "tauri-supervised" and _native_events_env not in {"0", "false", "no", "off", "disabled"}
+        ).strip().lower() == "tauri-supervised" and _native_events_env in {"1", "true", "yes", "on", "enabled"}
         if sys.platform.startswith("win") and not _shell_owns_native_device_events:
             try:
                 from pycaw.callbacks import MMNotificationClient  # type: ignore

@@ -36,9 +36,9 @@ mod imp {
         LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow,
         SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HTCLIENT, HWND_TOPMOST,
         IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE,
-        SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-        WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::win32_overlay_render::{
@@ -51,7 +51,8 @@ mod imp {
     const LOGICAL_PILL_WIDTH: f32 = 244.0;
     const LOGICAL_PILL_HEIGHT: f32 = 72.0;
     const LOGICAL_BOTTOM_MARGIN: f32 = 12.0;
-    const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(14);
+    const TARGET_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+    const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(12);
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const WM_OVERLAY_SYNC: u32 = WM_APP + 1;
     const WM_OVERLAY_TICK: u32 = WM_APP + 2;
@@ -154,6 +155,7 @@ mod imp {
         envelope: f32,
         hovered: bool,
         tracking_mouse: bool,
+        pressed_in_pill: bool,
         hover_alpha: f32,
     }
 
@@ -242,6 +244,7 @@ mod imp {
                 envelope: 0.0,
                 hovered: false,
                 tracking_mouse: false,
+                pressed_in_pill: false,
                 hover_alpha: 0.0,
             })
         }
@@ -398,20 +401,31 @@ mod imp {
                 let mut last_post = Instant::now()
                     .checked_sub(Duration::from_secs(1))
                     .unwrap_or_else(Instant::now);
+                let mut next_deadline = Instant::now();
                 loop {
                     {
                         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                         while !*guard {
                             guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+                            next_deadline = Instant::now();
                         }
                     }
 
-                    // Synchronize directly to the Windows DWM compositor VSync (~60 FPS,
-                    // capped to 60 FPS on 120/144/240 Hz displays).
+                    // Synchronize directly to Windows DWM VSync (~60 FPS, smoothly
+                    // paced on 60/75/120/144/240 Hz displays). Guard against DwmFlush
+                    // returning immediately on locked sessions / RDP / monitor-off so
+                    // this thread never busy-spins a CPU core.
+                    let flush_started = Instant::now();
                     let dwm_ok = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
-                    if !dwm_ok {
-                        std::thread::sleep(Duration::from_millis(16));
-                    } else if last_post.elapsed() < MIN_FRAME_INTERVAL {
+                    let flush_elapsed = flush_started.elapsed();
+                    let now = Instant::now();
+                    if !dwm_ok || flush_elapsed < Duration::from_millis(2) {
+                        if let Some(remaining) = next_deadline.checked_duration_since(now) {
+                            std::thread::sleep(remaining.min(TARGET_FRAME_INTERVAL));
+                        } else {
+                            std::thread::sleep(TARGET_FRAME_INTERVAL);
+                        }
+                    } else if now < next_deadline && last_post.elapsed() < MIN_FRAME_INTERVAL {
                         continue;
                     }
 
@@ -424,7 +438,11 @@ mod imp {
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        last_post = Instant::now();
+                        let posted_at = Instant::now();
+                        last_post = posted_at;
+                        next_deadline = (next_deadline + TARGET_FRAME_INTERVAL)
+                            .max(posted_at + MIN_FRAME_INTERVAL)
+                            .min(posted_at + TARGET_FRAME_INTERVAL);
                         let hwnd = hwnd_raw as HWND;
                         unsafe {
                             if PostMessageW(hwnd, WM_OVERLAY_TICK, 0, 0) == 0 {
@@ -615,6 +633,18 @@ mod imp {
                     if let Some(surface) = cell.borrow_mut().as_mut() {
                         surface.hovered = false;
                         surface.tracking_mouse = false;
+                        surface.pressed_in_pill = false;
+                    }
+                });
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                THREAD_SURFACE.with(|cell| {
+                    if let Some(surface) = cell.borrow_mut().as_mut() {
+                        surface.pressed_in_pill =
+                            point_inside_pill(surface.width, surface.height, x, y);
                     }
                 });
                 0
@@ -622,13 +652,16 @@ mod imp {
             WM_LBUTTONUP => {
                 let x = (lparam as i32 & 0xFFFF) as i16 as i32;
                 let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
-                let inside = THREAD_SURFACE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|s| point_inside_pill(s.width, s.height, x, y))
-                        .unwrap_or(true)
+                let should_fire = THREAD_SURFACE.with(|cell| {
+                    if let Some(surface) = cell.borrow_mut().as_mut() {
+                        let was_pressed = surface.pressed_in_pill;
+                        surface.pressed_in_pill = false;
+                        was_pressed && point_inside_pill(surface.width, surface.height, x, y)
+                    } else {
+                        false
+                    }
                 });
-                if inside {
+                if should_fire {
                     if let Some(Ok(rt)) = RUNTIME.get() {
                         let snap = rt
                             .snapshot
@@ -701,6 +734,7 @@ mod imp {
                                 surface.envelope = 0.0;
                                 surface.hovered = false;
                                 surface.tracking_mouse = false;
+                                surface.pressed_in_pill = false;
                                 surface.hover_alpha = 0.0;
                             }
                             ShowWindow(hwnd, SW_HIDE);

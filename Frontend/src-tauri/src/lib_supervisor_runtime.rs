@@ -1,3 +1,19 @@
+fn backend_is_recording_from_state(value: &Value) -> bool {
+    if value.get("listening").and_then(Value::as_bool) == Some(true)
+        || value.get("micStartPending").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    value
+        .get("recordingState")
+        .and_then(Value::as_str)
+        .map(|s| {
+            let norm = s.trim().to_ascii_lowercase();
+            !norm.is_empty() && norm != "idle" && norm != "error"
+        })
+        .unwrap_or(false)
+}
+
 fn toggle_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let manager = app.state::<BackendManager>();
     let backend_status = manager.ensure_started();
@@ -8,9 +24,9 @@ fn toggle_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<()
         ));
     }
 
-    let backend_recording = request_backend_json(&manager.access(), "GET", "/api/status")
+    let backend_recording = request_backend_json(&manager.access(), "GET", "/api/state")
         .ok()
-        .and_then(|value| value.get("isRecording").and_then(Value::as_bool))
+        .map(|value| backend_is_recording_from_state(&value))
         .unwrap_or_else(|| tray_status_for_app(app).recording_active);
     let (path, active, mode) = if backend_recording {
         ("/api/live-mic/stop-request", false, "transcribing")
@@ -21,6 +37,24 @@ fn toggle_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<()
     update_tray_status_for_app(app, |state| {
         state.recording_active = active;
         state.recording_mode = mode.to_string();
+    });
+    Ok(())
+}
+
+#[cfg(all(not(test), windows))]
+pub(crate) fn stop_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let manager = app.state::<BackendManager>();
+    let backend_status = manager.ensure_started();
+    if !backend_status.ready {
+        return Err(format!(
+            "backend is not ready to stop live recording: {}",
+            backend_status.message
+        ));
+    }
+    request_backend_json(&manager.access(), "POST", "/api/live-mic/stop-request")?;
+    update_tray_status_for_app(app, |state| {
+        state.recording_active = false;
+        state.recording_mode = "transcribing".to_string();
     });
     Ok(())
 }
@@ -272,9 +306,6 @@ fn should_show_tray_panel_for_event(event: &TrayIconEvent) -> bool {
             button_state,
             ..
         } => should_show_tray_panel_for_click(*button, Some(*button_state)),
-        TrayIconEvent::DoubleClick { button, .. } => {
-            should_show_tray_panel_for_click(*button, None)
-        }
         _ => false,
     }
 }
@@ -1197,18 +1228,19 @@ fn handle_shortcut_id_event<R: Runtime>(
         path
     };
 
-    if let Some(workspace_path) = workspace_path_for_hotkey_action(path) {
-        if let Err(err) = show_main_window_path(app, workspace_path) {
-            write_shell_log(&format!(
-                "meeting hotkey could not reveal the workspace: {err}"
-            ));
-        }
-    }
-
     let app_handle = app.clone();
     let action_id = Uuid::new_v4();
     let received_at = Instant::now();
     std::thread::spawn(move || {
+        // Reveal/recreate the main WebView off the synchronous Windows shortcut
+        // callback so close-to-tray recreation cannot deadlock the event loop.
+        if let Some(workspace_path) = workspace_path_for_hotkey_action(path) {
+            if let Err(err) = show_main_window_path(&app_handle, workspace_path) {
+                write_shell_log(&format!(
+                    "meeting hotkey could not reveal the workspace: {err}"
+                ));
+            }
+        }
         let recording_active = tray_status_for_app(&app_handle).recording_active;
         let show_initializing_overlay =
             should_show_initializing_overlay_for_hotkey(path, recording_active);
@@ -1276,18 +1308,29 @@ fn handle_shortcut_id_event<R: Runtime>(
 
         // Fast path: when the managed backend is already healthy and alive,
         // skip the synchronous GET /api/health roundtrip and post directly.
+        // Only fall through to ensure_started()+retry on a pre-send connect
+        // failure so a read timeout cannot dispatch a duplicate toggle.
         if let Some(fast_access) = manager.fast_ready_access() {
-            if let Ok(response) =
-                post_backend_path_with_body(&fast_access, path, request_body.as_ref())
-            {
-                if response.get("pushToTalkIgnored").and_then(Value::as_bool) == Some(true) {
-                    hide_hotkey_overlay_preview(show_initializing_overlay.then_some(action_id));
+            match post_backend_path_with_body(&fast_access, path, request_body.as_ref()) {
+                Ok(response) => {
+                    if response.get("pushToTalkIgnored").and_then(Value::as_bool) == Some(true) {
+                        hide_hotkey_overlay_preview(show_initializing_overlay.then_some(action_id));
+                    }
+                    write_shell_log(&format!(
+                        "hotkey_dispatch action_id={action_id} path={path} elapsed_ms={} outcome=completed",
+                        received_at.elapsed().as_millis()
+                    ));
+                    return;
                 }
-                write_shell_log(&format!(
-                    "hotkey_dispatch action_id={action_id} path={path} elapsed_ms={} outcome=completed",
-                    received_at.elapsed().as_millis()
-                ));
-                return;
+                Err(err) if !err.starts_with("could not connect to backend:") => {
+                    write_shell_log(&format!(
+                        "global hotkey fast-path failed without retry action_id={action_id} path={path} elapsed_ms={}: {err}",
+                        received_at.elapsed().as_millis()
+                    ));
+                    hide_hotkey_overlay_preview(show_initializing_overlay.then_some(action_id));
+                    return;
+                }
+                Err(_) => {}
             }
         }
 

@@ -677,14 +677,26 @@ fn check_for_updates_from_tray<R: Runtime>(app: &AppHandle<R>) {
     use tauri_plugin_updater::UpdaterExt;
     let app = app.clone();
     let is_german = ui_locale_for_app(&app) == UiLocale::De;
-    tauri::async_runtime::spawn(async move {
-        let result = match app.updater() {
-            Ok(updater) => updater.check().await.map_err(|err| err.to_string()),
-            Err(err) => Err(err.to_string()),
+    std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<String>, String>>(1);
+        let check_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let res = match check_app.updater() {
+                Ok(updater) => updater
+                    .check()
+                    .await
+                    .map(|opt| opt.map(|u| u.version))
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(res);
+        });
+        let result = match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(res) => res,
+            Err(_) => Err("update check timed out".to_string()),
         };
         match result {
-            Ok(Some(update)) => {
-                let version = update.version.clone();
+            Ok(Some(version)) => {
                 write_shell_log(&format!("tray update check found version {version}"));
                 update_tray_status_for_app(&app, |state| {
                     state.update_available = true;
@@ -1120,7 +1132,28 @@ fn update_tray_status_for_app<R: Runtime>(
 }
 
 #[cfg(not(test))]
-pub(crate) fn sync_tray_recording_from_overlay<R: Runtime>(app: &AppHandle<R>, mode: &str) {
+pub(crate) fn sync_tray_recording_from_overlay<R: Runtime>(
+    app: &AppHandle<R>,
+    mode: &str,
+    revision: u64,
+) {
+    static LAST_SYNCED_OVERLAY_REV: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let mut prev = LAST_SYNCED_OVERLAY_REV.load(Ordering::Acquire);
+    loop {
+        if revision != 0 && revision <= prev {
+            return;
+        }
+        match LAST_SYNCED_OVERLAY_REV.compare_exchange_weak(
+            prev,
+            revision,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
     let normalized = mode.trim().to_ascii_lowercase();
     let (active, tray_mode) = match normalized.as_str() {
         "initializing" => (true, "initializing"),
@@ -1131,6 +1164,9 @@ pub(crate) fn sync_tray_recording_from_overlay<R: Runtime>(app: &AppHandle<R>, m
     let app = app.clone();
     let tray_mode = tray_mode.to_string();
     tauri::async_runtime::spawn_blocking(move || {
+        if revision != 0 && LAST_SYNCED_OVERLAY_REV.load(Ordering::Acquire) > revision {
+            return;
+        }
         update_tray_status_for_app(&app, |state| {
             state.recording_active = active;
             state.recording_mode = tray_mode;

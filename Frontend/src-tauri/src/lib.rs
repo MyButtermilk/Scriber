@@ -340,14 +340,24 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
                 native_overlay::record_window_event(event);
             }
             if should_hide_window_instead_of_closing(window.label()) {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
-                    // Destroy the main WebView2 when closed to the tray so tray-idle
-                    // holds zero Chromium renderer/GPU processes. `RunEvent::ExitRequested`
-                    // keeps the shell process alive until explicit Quit, and `show_main_window`
-                    // recreates the WebView lazily on demand.
-                    write_shell_log(
-                        "main window close requested; destroying WebView2 to tray (lazy recreate on show)",
-                    );
+                match event {
+                    tauri::WindowEvent::CloseRequested { .. } => {
+                        // Destroy the main WebView2 when closed to the tray so tray-idle
+                        // holds zero Chromium renderer/GPU processes. `RunEvent::ExitRequested`
+                        // keeps the shell process alive until explicit Quit, and `show_main_window`
+                        // recreates the WebView lazily on demand.
+                        write_shell_log(
+                            "main window close requested; destroying WebView2 to tray (lazy recreate on show)",
+                        );
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        // Release any stranded update-install gate owned by the closed WebView
+                        // so a later install attempt is never permanently blocked.
+                        let _ = desktop_update::finish_desktop_update_install(
+                            window.app_handle().clone(),
+                        );
+                    }
+                    _ => {}
                 }
             }
         })
@@ -458,8 +468,8 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         .expect("failed to build Scriber desktop shell");
 
     app.run(|_app_handle, event| match event {
-        tauri::RunEvent::ExitRequested { api, .. } => {
-            if !EXPLICIT_SHELL_EXIT_REQUESTED.load(Ordering::SeqCst) {
+        tauri::RunEvent::ExitRequested { code, api, .. } => {
+            if code.is_none() && !EXPLICIT_SHELL_EXIT_REQUESTED.load(Ordering::SeqCst) {
                 api.prevent_exit();
                 return;
             }
@@ -570,7 +580,10 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
             move |action| {
                 let res = handle_tray_action(&action_app, &action);
                 if let Err(err) = &res {
-                    write_shell_log(&format!("native tray panel action {action} failed: {err}"));
+                    let action_kind = action.split(':').next().unwrap_or("unknown");
+                    write_shell_log(&format!(
+                        "native tray panel action {action_kind} failed: {err}"
+                    ));
                 }
                 res
             },

@@ -1249,76 +1249,45 @@ fn run_wasapi_prewarm_worker_inner(
         let selected = select_wasapi_capture_device(&enumerator, request)?;
         let device = selected.device;
         let endpoint_id_hash = selected.endpoint_id_hash.clone();
-        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        let mut client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
             .map_err(|err| format!("IAudioClient activation failed: {err}"))?;
         let mix_format_ptr = unsafe { client.GetMixFormat() }
             .map_err(|err| format!("GetMixFormat failed: {err}"))?;
         let mix_format = unsafe { wasapi_mix_format_from_ptr(mix_format_ptr) };
         let initialize_args = wasapi_shared_initialize_args("microphone");
-        // Request a 450 ms shared-mode WASAPI kernel buffer for prewarm so idle
-        // capture can wake at ~6-7 Hz without overflowing while keeping sidecar
-        // private RAM minimal (~1 MB). Drivers that reject 450 ms fall back to 100 ms.
+        // Shared-mode WASAPI event-driven streams require hnsBufferDuration=0 and
+        // hnsPeriodicity=0 per Microsoft's IAudioClient::Initialize contract.
+        // Drivers that reject EVENTCALLBACK or SetEventHandle fall back to a
+        // fresh IAudioClient using buffered polling (450 ms, then 100 ms).
         const PREWARM_IDLE_BUFFER_DURATION_100NS: i64 = 4_500_000;
         let audio_event = Win32WakeEvent::new();
-        let (init_result, event_driven_audio) = if let Some(ref ev) = audio_event {
-            let res = unsafe {
-                let large = client.Initialize(
+        let mut event_driven_audio = false;
+        let mut init_result: windows::core::Result<()> = Err(windows::core::Error::empty());
+        if let Some(ref ev) = audio_event {
+            let ev_init = unsafe {
+                client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     initialize_args.stream_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    PREWARM_IDLE_BUFFER_DURATION_100NS,
-                    initialize_args.periodicity_100ns,
+                    0,
+                    0,
                     mix_format_ptr,
                     None,
-                );
-                if large.is_ok() {
-                    large
-                } else {
-                    client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        initialize_args.stream_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        initialize_args.buffer_duration_100ns,
-                        initialize_args.periodicity_100ns,
-                        mix_format_ptr,
-                        None,
-                    )
-                }
+                )
             };
-            if res.is_ok() {
-                if unsafe { client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.raw())) }
+            if ev_init.is_ok()
+                && unsafe { client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.raw())) }
                     .is_ok()
-                {
-                    (Ok(()), true)
-                } else {
-                    (Ok(()), false)
-                }
+            {
+                init_result = Ok(());
+                event_driven_audio = true;
             } else {
-                // Fallback for drivers rejecting AUDCLNT_STREAMFLAGS_EVENTCALLBACK.
-                let fallback = unsafe {
-                    let large = client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        initialize_args.stream_flags,
-                        PREWARM_IDLE_BUFFER_DURATION_100NS,
-                        initialize_args.periodicity_100ns,
-                        mix_format_ptr,
-                        None,
-                    );
-                    if large.is_ok() {
-                        large
-                    } else {
-                        client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            initialize_args.stream_flags,
-                            initialize_args.buffer_duration_100ns,
-                            initialize_args.periodicity_100ns,
-                            mix_format_ptr,
-                            None,
-                        )
-                    }
-                };
-                (fallback, false)
+                // Activate a fresh IAudioClient before retrying buffered polling.
+                client = unsafe { device.Activate(CLSCTX_ALL, None) }
+                    .map_err(|err| format!("IAudioClient fallback activation failed: {err}"))?;
             }
-        } else {
-            let res = unsafe {
+        }
+        if !event_driven_audio {
+            init_result = unsafe {
                 let large = client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     initialize_args.stream_flags,
@@ -1330,6 +1299,9 @@ fn run_wasapi_prewarm_worker_inner(
                 if large.is_ok() {
                     large
                 } else {
+                    client = device
+                        .Activate(CLSCTX_ALL, None)
+                        .map_err(|err| format!("IAudioClient retry activation failed: {err}"))?;
                     client.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         initialize_args.stream_flags,
@@ -1340,8 +1312,7 @@ fn run_wasapi_prewarm_worker_inner(
                     )
                 }
             };
-            (res, false)
-        };
+        }
         unsafe {
             CoTaskMemFree(Some(mix_format_ptr.cast::<c_void>()));
         }
