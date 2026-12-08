@@ -198,6 +198,7 @@ mod imp {
         height: i32,
         hover: HoverTarget,
         pressed_target: HoverTarget,
+        watch_initial_fg: isize,
         tracking_mouse: bool,
         layout: PanelLayout,
     }
@@ -725,6 +726,7 @@ mod imp {
                 height: phys_h,
                 hover: if show { HoverTarget::None } else { prev_hover },
                 pressed_target: HoverTarget::None,
+                watch_initial_fg: 0,
                 tracking_mouse: false,
                 layout,
             });
@@ -737,7 +739,13 @@ mod imp {
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, 0);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
-            if GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            if fg != hwnd {
+                THREAD_PAINT.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.watch_initial_fg = fg as isize;
+                    }
+                });
                 SetTimer(hwnd, FOCUS_WATCH_TIMER_ID, 150, None);
             } else {
                 let _ = KillTimer(hwnd, FOCUS_WATCH_TIMER_ID);
@@ -1031,12 +1039,23 @@ mod imp {
                 0
             }
             WM_TIMER => {
-                if wparam == FOCUS_WATCH_TIMER_ID
-                    && (IsWindowVisible(hwnd) == 0 || GetForegroundWindow() != hwnd)
-                {
-                    let _ = KillTimer(hwnd, FOCUS_WATCH_TIMER_ID);
-                    if IsWindowVisible(hwnd) != 0 {
-                        ShowWindow(hwnd, SW_HIDE);
+                if wparam == FOCUS_WATCH_TIMER_ID {
+                    if IsWindowVisible(hwnd) == 0 {
+                        let _ = KillTimer(hwnd, FOCUS_WATCH_TIMER_ID);
+                    } else {
+                        let fg = GetForegroundWindow();
+                        let initial_fg = THREAD_PAINT.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .map(|s| s.watch_initial_fg)
+                                .unwrap_or(0)
+                        });
+                        if fg == hwnd {
+                            let _ = KillTimer(hwnd, FOCUS_WATCH_TIMER_ID);
+                        } else if (fg as isize) != initial_fg {
+                            let _ = KillTimer(hwnd, FOCUS_WATCH_TIMER_ID);
+                            ShowWindow(hwnd, SW_HIDE);
+                        }
                     }
                 }
                 0
