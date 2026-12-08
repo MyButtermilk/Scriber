@@ -107,7 +107,7 @@ def _configured_overlay_visualizer_settings() -> tuple[str, int]:
     style = raw_style if raw_style in _VALID_VISUALIZER_STYLES else "bars"
     try:
         bar_count = max(16, min(128, int(getattr(Config, "VISUALIZER_BAR_COUNT", 60))))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         bar_count = 60
     return style, bar_count
 

@@ -91,6 +91,15 @@ pub fn advance_visualizer_envelope(current: f32, target: f32, delta_ms: f32) -> 
     (safe_current + (safe_target - safe_current) * blend).clamp(0.0, 1.0)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RenderFrameParams<'a> {
+    pub mode: &'a str,
+    pub style: VisualizerStyle,
+    pub bar_count: usize,
+    pub phase: f32,
+    pub envelope: f32,
+}
+
 #[derive(Clone, Copy)]
 struct PillGeometry {
     scale: f32,
@@ -720,12 +729,12 @@ fn render_bars_visualizer(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    mode: &str,
-    phase: f32,
-    envelope: f32,
-    bar_count: usize,
+    frame: &RenderFrameParams<'_>,
 ) {
-    let count = clamp_bar_count(bar_count);
+    let mode = frame.mode;
+    let phase = frame.phase;
+    let envelope = frame.envelope;
+    let count = clamp_bar_count(frame.bar_count);
     let bars_left = g.pad_x + 42.0 * g.scale;
     let bars_span = (g.pill_w - 54.0 * g.scale).max(60.0 * g.scale);
     let bar_step = bars_span / (count as f32);
@@ -949,33 +958,40 @@ pub fn render_pill_dynamic_styled(
     buf: &mut [u8],
     width: i32,
     height: i32,
-    mode: &str,
-    style: VisualizerStyle,
-    bar_count: usize,
-    phase: f32,
-    envelope: f32,
+    frame: &RenderFrameParams<'_>,
 ) {
     let g = PillGeometry::from_dims(width, height);
-    let env = envelope.clamp(0.0, 1.0);
+    let env = frame.envelope.clamp(0.0, 1.0);
 
-    if mode == "error" {
-        render_bars_visualizer(buf, width, height, &g, "error", phase, env, 21);
-        render_left_emblem(buf, width, height, &g, "error", style, phase);
+    if frame.mode == "error" {
+        let error_frame = RenderFrameParams {
+            mode: "error",
+            style: frame.style,
+            bar_count: 21,
+            phase: frame.phase,
+            envelope: env,
+        };
+        render_bars_visualizer(buf, width, height, &g, &error_frame);
+        render_left_emblem(buf, width, height, &g, "error", frame.style, frame.phase);
         return;
     }
 
-    match style {
+    match frame.style {
         VisualizerStyle::EnergyWave => {
-            render_energy_wave_field(buf, width, height, &g, mode, phase, env);
+            render_energy_wave_field(buf, width, height, &g, frame.mode, frame.phase, env);
         }
         VisualizerStyle::BlueFlame => {
-            render_blue_flame_field(buf, width, height, &g, mode, phase, env);
+            render_blue_flame_field(buf, width, height, &g, frame.mode, frame.phase, env);
         }
         VisualizerStyle::Bars => {
-            render_bars_visualizer(buf, width, height, &g, mode, phase, env, bar_count);
+            let clamped_frame = RenderFrameParams {
+                envelope: env,
+                ..*frame
+            };
+            render_bars_visualizer(buf, width, height, &g, &clamped_frame);
         }
     }
-    render_left_emblem(buf, width, height, &g, mode, style, phase);
+    render_left_emblem(buf, width, height, &g, frame.mode, frame.style, frame.phase);
 }
 
 /// Render one complete premultiplied BGRA frame for a specific visualizer style.
@@ -984,14 +1000,10 @@ pub fn render_pill_pixels_styled(
     buf: &mut [u8],
     width: i32,
     height: i32,
-    mode: &str,
-    style: VisualizerStyle,
-    bar_count: usize,
-    phase: f32,
-    envelope: f32,
+    frame: &RenderFrameParams<'_>,
 ) {
-    render_pill_background_for_style(buf, width, height, style, mode == "error");
-    render_pill_dynamic_styled(buf, width, height, mode, style, bar_count, phase, envelope);
+    render_pill_background_for_style(buf, width, height, frame.style, frame.mode == "error");
+    render_pill_dynamic_styled(buf, width, height, frame);
 }
 
 #[cfg(test)]
@@ -1036,7 +1048,14 @@ mod tests {
             VisualizerStyle::BlueFlame,
         ] {
             let mut buf = vec![0u8; 244 * 72 * 4];
-            render_pill_pixels_styled(&mut buf, 244, 72, "recording", style, 45, 1.2, 0.65);
+            let frame = RenderFrameParams {
+                mode: "recording",
+                style,
+                bar_count: 45,
+                phase: 1.2,
+                envelope: 0.65,
+            };
+            render_pill_pixels_styled(&mut buf, 244, 72, &frame);
             assert_eq!(buf[3], 0, "corner must stay transparent for {style:?}");
             let center_alpha = buf[(34 * 244 + 122) * 4 + 3];
             assert!(
@@ -1055,31 +1074,37 @@ mod tests {
             &mut bars,
             244,
             72,
-            "recording",
-            VisualizerStyle::Bars,
-            60,
-            0.9,
-            0.7,
+            &RenderFrameParams {
+                mode: "recording",
+                style: VisualizerStyle::Bars,
+                bar_count: 60,
+                phase: 0.9,
+                envelope: 0.7,
+            },
         );
         render_pill_pixels_styled(
             &mut energy,
             244,
             72,
-            "recording",
-            VisualizerStyle::EnergyWave,
-            60,
-            0.9,
-            0.7,
+            &RenderFrameParams {
+                mode: "recording",
+                style: VisualizerStyle::EnergyWave,
+                bar_count: 60,
+                phase: 0.9,
+                envelope: 0.7,
+            },
         );
         render_pill_pixels_styled(
             &mut flame,
             244,
             72,
-            "recording",
-            VisualizerStyle::BlueFlame,
-            60,
-            0.9,
-            0.7,
+            &RenderFrameParams {
+                mode: "recording",
+                style: VisualizerStyle::BlueFlame,
+                bar_count: 60,
+                phase: 0.9,
+                envelope: 0.7,
+            },
         );
         assert_ne!(bars, energy);
         assert_ne!(energy, flame);
@@ -1095,9 +1120,16 @@ mod tests {
         ] {
             let mut full = vec![0u8; 318 * 94 * 4];
             let mut split = vec![0u8; 318 * 94 * 4];
-            render_pill_pixels_styled(&mut full, 318, 94, "recording", style, 60, 1.5, 0.55);
+            let frame = RenderFrameParams {
+                mode: "recording",
+                style,
+                bar_count: 60,
+                phase: 1.5,
+                envelope: 0.55,
+            };
+            render_pill_pixels_styled(&mut full, 318, 94, &frame);
             render_pill_background_for_style(&mut split, 318, 94, style, false);
-            render_pill_dynamic_styled(&mut split, 318, 94, "recording", style, 60, 1.5, 0.55);
+            render_pill_dynamic_styled(&mut split, 318, 94, &frame);
             assert_eq!(full, split, "split mismatch for {style:?}");
         }
     }

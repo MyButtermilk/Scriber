@@ -35,8 +35,8 @@ mod imp {
 
     use crate::win32_overlay_render::{
         advance_visualizer_envelope, clamp_bar_count, overlay_visualizer_level_from_rms,
-        render_pill_background_for_style, render_pill_dynamic_styled, VisualizerStyle,
-        DEFAULT_VISUALIZER_BAR_COUNT,
+        render_pill_background_for_style, render_pill_dynamic_styled, RenderFrameParams,
+        VisualizerStyle, DEFAULT_VISUALIZER_BAR_COUNT,
     };
 
     const LOGICAL_PILL_WIDTH: f32 = 244.0;
@@ -232,16 +232,14 @@ mod imp {
                 }
             };
             slice.copy_from_slice(backdrop);
-            render_pill_dynamic_styled(
-                slice,
-                self.width,
-                self.height,
+            let frame = RenderFrameParams {
                 mode,
                 style,
                 bar_count,
                 phase,
-                self.envelope,
-            );
+                envelope: self.envelope,
+            };
+            render_pill_dynamic_styled(slice, self.width, self.height, &frame);
 
             let (x, y) = self.cached_pos;
             let dst_pt = POINT { x, y };
