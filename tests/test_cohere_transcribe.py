@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -219,6 +220,27 @@ def test_just_over_the_limit_preserves_the_end_and_starts_a_fresh_decoder(model,
     graphs.tokens = [*_HALLO, 3]
     assert model.recognize(audio, language="de-DE") == "Hallo Hallo"
     assert graphs.prompts == [[13764, 7, 4, 5, 221, 76]] * 2
+
+
+def test_cancel_stops_at_the_next_decoder_step_without_emitting_partial_text(model, graphs, monkeypatch):
+    audio = np.full(64 * _RATE, 0.1, dtype=np.float32)
+    stop = threading.Event()
+
+    def cancel_after_first_token(names, feed):
+        result = graphs.decode(names, feed)
+        stop.set()
+        return result
+
+    monkeypatch.setattr(model._decoder, "run", cancel_after_first_token)
+    assert model.recognize(audio, cancelled=stop) == ""
+    assert len(graphs.features) == 1
+    assert graphs.step == 1
+    assert model.recognize(audio, cancelled=stop) == ""
+    assert len(graphs.features) == 1
+    # Cancellation is per request, including the next call on the same pair of graphs.
+    monkeypatch.setattr(model._decoder, "run", graphs.decode)
+    graphs.tokens = [*_HALLO, 3]
+    assert model.recognize(audio[:_RATE]) == "Hallo"
 
 
 def test_full_30_second_clip_sends_exactly_the_3000_valid_frames(model, graphs):

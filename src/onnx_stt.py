@@ -1000,14 +1000,20 @@ def start_model_preload(
 
 
 def _open_recognizer(model_name: str, q_label: str, quantization: str | None, use_vad: bool) -> Any:
-    cache_dir = get_model_cache_dir()
     if model_name == cohere.MODEL_ID:
-        root = cohere.directory(cache_dir)
-        cohere.verify(root)
+        try:
+            root = cohere.directory(get_model_cache_dir())
+            cohere.verify(root)
+        except FileNotFoundError:
+            raise FileNotFoundError(cohere.MISSING_ERROR) from None
+        except OSError:
+            # File-system exceptions can contain a user name or local path.
+            raise ValueError(cohere.VERIFICATION_ERROR) from None
         from src.cohere_transcribe import CohereTranscribe
 
         return CohereTranscribe(root, quantization=q_label)
 
+    get_model_cache_dir()  # Apply SCRIBER_MODEL_CACHE before importing the Hub client.
     onnx_asr = _get_onnx_asr()
     model_arg = _resolve_repo_id(model_name, q_label) if q_label == "fp16" else model_name
     model_path = None
@@ -1190,13 +1196,60 @@ async def _prepare_onnx_audio_path(audio_path: str | Path) -> tuple[Path, Path |
         raise
 
 
-async def _recognition_model(
-    model_name: str, quantization: str | None, use_vad: bool, language: str
-) -> tuple[Any, str | None]:
+async def _recognize(
+    source: Path | bytes,
+    model_name: str,
+    language: str,
+    quantization: str | None,
+    use_vad: bool,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+    cleanup_path: Path | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> str:
+    """Share recognition, cancellation and ownership of any temporary WAV."""
     loop = asyncio.get_running_loop()
-    model = await asyncio.shield(loop.run_in_executor(_executor, load_model, model_name, quantization, use_vad))
-    accepts_language = ONNX_MODELS.get(model_name, {}).get("supports_language_param")
-    return model, language if accepts_language and language != "auto" else None
+    cancelled = threading.Event() if model_name == cohere.MODEL_ID else None
+    worker_owns_file = False
+
+    def cleanup():
+        if cleanup_path is not None:
+            with contextlib.suppress(OSError):
+                cleanup_path.unlink(missing_ok=True)
+
+    def recognize():
+        try:
+            if isinstance(source, Path):
+                result = model.recognize(str(source), **options)
+            else:
+                audio, rate = _audio_bytes_to_float32(source, sample_rate, channels)
+                result = model.recognize(audio, sample_rate=rate, **options)
+            return _recognition_result_to_text(result)
+        finally:
+            cleanup()
+
+    try:
+        _notify_transcription_progress(on_progress, "Loading model...")
+        model = await asyncio.shield(loop.run_in_executor(_executor, load_model, model_name, quantization, use_vad))
+        accepts_language = ONNX_MODELS.get(model_name, {}).get("supports_language_param")
+        options: dict[str, Any] = {"language": language if accepts_language and language != "auto" else None}
+        if cancelled is not None:
+            options["cancelled"] = cancelled
+
+        _notify_transcription_progress(on_progress, "Transcribing...")
+        future = loop.run_in_executor(_executor, recognize)
+        worker_owns_file = True
+        text = await asyncio.shield(future)
+        _notify_transcription_progress(on_progress, "Complete")
+        return text
+    except asyncio.CancelledError:
+        if cancelled is not None:
+            cancelled.set()
+        raise
+    finally:
+        if not worker_owns_file:
+            cleanup()
 
 
 async def transcribe_audio(
@@ -1207,54 +1260,12 @@ async def transcribe_audio(
     use_vad: bool = True,
     on_progress: Callable[[str], None] | None = None,
 ) -> str:
-    """
-    Transcribe audio file using local ONNX model.
-
-    Args:
-        audio_path: Path to audio file (WAV, MP3, etc.)
-        model_name: ONNX model to use
-        language: Language code (e.g., "en", "de") or "auto"
-        quantization: Model quantization level
-        use_vad: Enable VAD for long audio
-        on_progress: Optional progress callback
-
-    Returns:
-        Transcribed text
-    """
+    """Recognize local audio, converting unsupported containers to a temporary WAV."""
     _notify_transcription_progress(on_progress, "Preparing audio...")
-
-    prepared_path, cleanup_path = await _prepare_onnx_audio_path(audio_path)
-    cleanup_owned_by_worker = False
-
-    _notify_transcription_progress(on_progress, "Loading model...")
-
-    loop = asyncio.get_running_loop()
-    try:
-        model, lang_param = await _recognition_model(model_name, quantization, use_vad, language)
-
-        _notify_transcription_progress(on_progress, "Transcribing...")
-
-        def _transcribe():
-            try:
-                result = model.recognize(str(prepared_path), language=lang_param)
-                return _recognition_result_to_text(result)
-            finally:
-                if cleanup_path is not None:
-                    with contextlib.suppress(OSError):
-                        cleanup_path.unlink(missing_ok=True)
-
-        recognition_future = loop.run_in_executor(_executor, _transcribe)
-        cleanup_owned_by_worker = True
-        text = await asyncio.shield(recognition_future)
-
-        _notify_transcription_progress(on_progress, "Complete")
-
-        logger.info(f"Transcription complete: {len(text)} characters")
-        return text
-    finally:
-        if cleanup_path is not None and not cleanup_owned_by_worker:
-            with contextlib.suppress(OSError):
-                cleanup_path.unlink(missing_ok=True)
+    prepared, temporary = await _prepare_onnx_audio_path(audio_path)
+    return await _recognize(
+        prepared, model_name, language, quantization, use_vad, cleanup_path=temporary, on_progress=on_progress
+    )
 
 
 async def transcribe_audio_bytes(
@@ -1267,16 +1278,9 @@ async def transcribe_audio_bytes(
     channels: int = 1,
 ) -> str:
     """Recognize raw interleaved PCM16 or a self-describing integer WAV."""
-    loop = asyncio.get_running_loop()
-    model, lang_param = await _recognition_model(model_name, quantization, use_vad, language)
-
-    def _transcribe():
-        audio, sr = _audio_bytes_to_float32(audio_bytes, sample_rate, channels)
-
-        result = model.recognize(audio, sample_rate=sr, language=lang_param)
-        return _recognition_result_to_text(result)
-
-    return await asyncio.shield(loop.run_in_executor(_executor, _transcribe))
+    return await _recognize(
+        audio_bytes, model_name, language, quantization, use_vad, sample_rate=sample_rate, channels=channels
+    )
 
 
 def _delete_cohere_model() -> bool:

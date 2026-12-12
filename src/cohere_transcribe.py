@@ -178,7 +178,12 @@ class CohereTranscribe:
             raise RuntimeError(f"Could not load local Cohere Transcribe 2 ({type(exc).__name__})") from None
 
     def recognize(
-        self, audio: str | Path | np.ndarray, *, sample_rate: int = _RATE, language: str | None = None
+        self,
+        audio: str | Path | np.ndarray,
+        *,
+        sample_rate: int = _RATE,
+        language: str | None = None,
+        cancelled: threading.Event | None = None,
     ) -> str:
         parts = []
         try:
@@ -188,14 +193,18 @@ class CohereTranscribe:
                     continue
                 # Bound activation memory if two Scriber workers share the model.
                 with self._lock:
-                    text = self._recognize_chunk(samples, prompt)
+                    if cancelled is not None and cancelled.is_set():
+                        return ""
+                    text = self._recognize_chunk(samples, prompt, cancelled)
+                if cancelled is not None and cancelled.is_set():
+                    return ""
                 if text:
                     parts.append(text)
         except Exception as exc:
             raise RuntimeError(f"Local Cohere transcription failed ({type(exc).__name__})") from None
         return " ".join(parts)
 
-    def _recognize_chunk(self, samples: np.ndarray, prompt: np.ndarray) -> str:
+    def _recognize_chunk(self, samples: np.ndarray, prompt: np.ndarray, cancelled: threading.Event | None) -> str:
         if samples.size < _MIN_TAIL:
             samples = np.pad(samples, (0, _MIN_TAIL - samples.size))
         # Bundled nemo128 matches this export's inference front end (no
@@ -210,6 +219,10 @@ class CohereTranscribe:
         tokens: list[int] = []
         # generation_config.json caps this export at 512 tokens including the prompt.
         for _ in range(512 - prompt.shape[1]):
+            # A cancelled dictation must not keep decoding a long buffer or
+            # block the next job behind this session's lock.
+            if cancelled is not None and cancelled.is_set():
+                return ""
             logits, *present = self._decoder.run(_DECODER_OUTPUTS, feed)
             scores = logits[0, -1]
             token = int(np.argmax(scores))
