@@ -9240,14 +9240,17 @@ if (new URLSearchParams(location.search).has('tray')) {
     const draw = createBlueWave({ctx,width,height,pixelRatio:scale});
     draw(level,now,16,false);
     const {data} = ctx.getImageData(0,0,canvas.width,canvas.height);
-    let top = canvas.height, bottom = -1;
+    let top = canvas.height, bottom = -1, outsideBlue = 0;
     for (let i=3;i<data.length;i+=4) {
       if (data[i]<32) continue;
+      // Keep saturated blues at or below 225 degrees, even along the fading tail.
+      const red=data[i-3], green=data[i-2], blue=data[i-1];
+      if (data[i]>=96 && blue-red>32 && 4*(green-red)<blue-red) outsideBlue++;
       const y = Math.floor(i/4/canvas.width);
       top=Math.min(y,top);
       bottom=Math.max(y,bottom);
     }
-    bounds.push({level,now,top:top/scale,bottom:(bottom+1)/scale});
+    bounds.push({level,now,top:top/scale,bottom:(bottom+1)/scale,outsideBlue});
   }
   document.body.append(board);
   // Time the real renderer, including pixel transport. Wall-clock samples are
@@ -9280,7 +9283,9 @@ if (new URLSearchParams(location.search).has('tray')) {
                 and state["clickable"]
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
-                and all(0 < pose["top"] < 22 < pose["bottom"] < 44 for pose in state["bounds"])
+                and all(
+                    0 < pose["top"] < 22 < pose["bottom"] < 44 and not pose["outsideBlue"] for pose in state["bounds"]
+                )
                 and state["bounds"][0]["bottom"] - state["bounds"][0]["top"] > 25
                 and abs(quiet["top"] + quiet["bottom"] - 44) < 0.1
                 and quiet["bottom"] - quiet["top"] <= 1.21 + 2 / scale

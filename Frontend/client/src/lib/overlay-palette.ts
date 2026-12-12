@@ -9,7 +9,7 @@ const ENERGY_PILL_BACKGROUND = [
 export const overlayBackground: Record<OverlayVisualizerStyle, string> = {
   bars: "linear-gradient(90deg, #092327, #0f363b, #092327)",
   blue_wave:
-    "linear-gradient(180deg, #89bfff26, #ebfcff00 38%, #ebfcff00 81%, #08041555), radial-gradient(ellipse 53% 82% at 59% 50%, #0b2a57, #081634 65%, #090f23)",
+    "linear-gradient(180deg, #88c8fa26, #ebfcff00 38%, #ebfcff00 81%, #020b1555), radial-gradient(ellipse 53% 82% at 59% 50%, #072949, #041c32 65%, #051321)",
   energy_wave: ENERGY_PILL_BACKGROUND,
   blue_flame: "linear-gradient(105deg, #040c18, #081a30 58%, #061021)",
 };

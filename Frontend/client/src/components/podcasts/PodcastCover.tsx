@@ -34,10 +34,10 @@ interface PodcastCoverProps {
 const inks = [
   ["#183954", "#f0ac75", "#f5e8ce"],
   ["#25413e", "#c5e488", "#70b3a5"],
-  ["#523664", "#fdb6aa", "#cbb7e6"],
+  ["#424732", "#f7c962", "#f6edd6"],
   ["#86453c", "#eaa456", "#ffddd7"],
   ["#10505e", "#9ddec6", "#f8bc65"],
-  ["#384482", "#a6caec", "#f4d791"],
+  ["#294d72", "#a6caec", "#f4d791"],
 ] as const;
 
 function CoverArt({ seed }: { seed: number }) {

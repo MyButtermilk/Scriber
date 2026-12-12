@@ -17,7 +17,7 @@ export default function MicrophoneBlueWave(props: VisualizerProps) {
         className="pointer-events-none absolute left-0 top-0"
         style={{ height: "100%", width: "auto" }}
       >
-        <circle cx="22" cy="22" r="13.5" fill="#719fe4" fillOpacity=".11" stroke="#a9d8fa" strokeOpacity=".26" />
+        <circle cx="22" cy="22" r="13.5" fill="#65a8d7" fillOpacity=".11" stroke="#a3dcfb" strokeOpacity=".26" />
         <path
           d="M16 21a6 6 0 0 0 12 0M22 27v2.5"
           fill="none"
@@ -26,7 +26,7 @@ export default function MicrophoneBlueWave(props: VisualizerProps) {
           strokeLinecap="round"
         />
         <rect x="19" y="14" width="6" height="10" rx="3" fill="#e1f4ff" />
-        <circle cx="30" cy="14" r="3" fill="#ff736e" stroke="#0f1b35" strokeWidth="2" paintOrder="stroke" />
+        <circle cx="30" cy="14" r="3" fill="#ff736e" stroke="#092035" strokeWidth="2" paintOrder="stroke" />
       </svg>
     </>
   );

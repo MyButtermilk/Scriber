@@ -21,13 +21,13 @@ export const createBlueWave: CreateRenderer = ({ ctx, width, height }) => {
     ramp.addColorStop(1, end + "00");
     return ramp;
   };
-  const crest = gradient("#55c7ff", "#b3fbff", "#b4d7ff");
-  const aqua = gradient("#2c8eff", "#00d6ff", "#638aff");
-  const water = gradient("#003fa1", "#003a8b", "#0c31a4");
-  const rear = gradient("#2784ed", "#5c70ff", "#ae98ff");
-  const depth = gradient("#1339b9", "#292fba", "#6137db");
+  const crest = gradient("#61caff", "#c4faff", "#a4ffff");
+  const aqua = gradient("#2484ef", "#03d1f6", "#20d1e4");
+  const water = gradient("#063c7a", "#004473", "#054a6a");
+  const rear = gradient("#2383de", "#2d80f2", "#389ce8");
+  const depth = gradient("#07386b", "#0d4da3", "#073d75");
 
-  const blue = gradient("#0753ce", "#0f92fe", "#344fff");
+  const blue = gradient("#0f5abc", "#009aec", "#1186c9");
   // Only tips catch this reflection, so the highlight travels with speech.
   const light = ctx.createLinearGradient(0, 0, 0, height);
   light.addColorStop(0, "#ecffff");
@@ -61,7 +61,7 @@ export const createBlueWave: CreateRenderer = ({ ctx, width, height }) => {
       line(crest, 1.21, 0.59);
       return;
     }
-    // The rear violet ribbon and its fine weave.
+    // The deeper blue ribbon and its fine weave.
     trace(BACK, 0);
     line(depth, 8, 0.09 * energy);
     line(depth, 4.2, 0.28 * energy);

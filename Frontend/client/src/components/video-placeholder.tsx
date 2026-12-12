@@ -4,10 +4,10 @@ import { mediaSeed } from "@/lib/media-art";
 // Missing images get a stable graphic, never a request to an external host.
 const PALETTES = [
   ["#1d535c", "#438789", "#a9e3ce"],
-  ["#674151", "#ab6860", "#ffcb95"],
+  ["#6d3d34", "#ab6860", "#ffcb95"],
   ["#283f62", "#5476a2", "#b9dbe5"],
   ["#394b47", "#698872", "#ebdca5"],
-  ["#554268", "#8e79a3", "#eacbd5"],
+  ["#283942", "#707e81", "#ffdca7"],
   ["#2a4d64", "#358892", "#f7ba83"],
 ] as const;
 

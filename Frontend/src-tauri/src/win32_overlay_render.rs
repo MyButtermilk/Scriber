@@ -422,10 +422,10 @@ fn pill_color(style: VisualizerStyle, x: f32, y: f32) -> Rgb {
             let gx = (x - 0.59) / 0.53;
             let gy = (y - 0.50) / 0.82;
             let radius = (gx * gx + gy * gy).sqrt().min(1.0);
-            let base = gradient(radius, 0.65, rgb(0x0b2a57), rgb(0x081634), rgb(0x090f23));
+            let base = gradient(radius, 0.65, rgb(0x072949), rgb(0x041c32), rgb(0x051321));
             let sky = 0.15 * (1.0 - y / 0.38).max(0.0);
             let shade = 0.33 * ((y - 0.81) / 0.19).max(0.0);
-            mix(mix(base, rgb(0x89bfff), sky), rgb(0x080415), shade)
+            mix(mix(base, rgb(0x88c8fa), sky), rgb(0x020b15), shade)
         }
         VisualizerStyle::EnergyWave => {
             let base = if x < 0.28 {
@@ -457,9 +457,9 @@ fn recording_light(base: Rgb, g: &PillGeometry, px: f32, py: f32) -> Rgb {
     let y = (py - g.cy) / g.scale;
     let coverage = |sdf: f32| (0.5 - sdf * g.scale).clamp(0.0, 1.0);
     let distance = (x * x + y * y).sqrt();
-    let lens = mix(base, rgb(0x719fe4), 0.11 * coverage(distance - 13.5));
+    let lens = mix(base, rgb(0x65a8d7), 0.11 * coverage(distance - 13.5));
     let rim = coverage((distance - 13.5).abs() - 0.5);
-    let lens = mix(lens, rgb(0xa9d8fa), 0.26 * rim);
+    let lens = mix(lens, rgb(0xa3dcfb), 0.26 * rim);
 
     // Three rounded paths: the U-shaped pickup, its short stem and the mic.
     let vertical = |top: f32, bottom: f32, radius: f32| {
@@ -475,7 +475,7 @@ fn recording_light(base: Rgb, g: &PillGeometry, px: f32, py: f32) -> Rgb {
     let mic = mix(lens, rgb(0x9fdaff), stand);
     let mic = mix(mic, rgb(0xe1f4ff), vertical(-5.0, -1.0, 3.0));
     let dot = ((x - 8.0).powi(2) + (y + 8.0).powi(2)).sqrt();
-    let ring = mix(mic, rgb(0x0f1b35), coverage(dot - 4.0));
+    let ring = mix(mic, rgb(0x092035), coverage(dot - 4.0));
     mix(ring, rgb(0xff736e), coverage(dot - 3.0))
 }
 
@@ -546,7 +546,7 @@ pub fn render_pill_background_for_style(
                 let color = if is_error {
                     mix(base, [248., 113., 113.], 0.38 * rim)
                 } else if style == VisualizerStyle::BlueWave {
-                    let glass = mix(base, rgb(0x7cafff), 0.15 * rim);
+                    let glass = mix(base, rgb(0x75b8ed), 0.15 * rim);
                     let top = (1.0 - 4.0 * norm_y).max(0.0);
                     let bottom = (4.0 * norm_y - 3.0).max(0.0);
                     mix(glass, rgb(0xc3e2ff), (0.22 * top + 0.10 * bottom) * rim)
@@ -1063,7 +1063,7 @@ fn render_blue_wave_field(
             }
         };
         let front = edge(0, 0.0);
-        let crest = ramp(0x55c7ff, 0xb3fbff, 0xb4d7ff);
+        let crest = ramp(0x61caff, 0xc4faff, 0xa4ffff);
         if level == 0.0 {
             paint(front.stroke(1.21), crest, 0.59);
             continue;
@@ -1077,8 +1077,8 @@ fn render_blue_wave_field(
             }
         };
         let thread = |i: f32| i * (0.6 + 0.05 * i) / 8.0;
-        let rear = ramp(0x2784ed, 0x5c70ff, 0xae98ff);
-        let depth = ramp(0x1339b9, 0x292fba, 0x6137db);
+        let rear = ramp(0x2383de, 0x2d80f2, 0x389ce8);
+        let depth = ramp(0x07386b, 0x0d4da3, 0x073d75);
         let back = edge(2, 0.0);
         paint(back.stroke(8.0), depth, 0.09 * level);
         paint(back.stroke(4.2), depth, 0.28 * level);
@@ -1096,9 +1096,9 @@ fn render_blue_wave_field(
         paint(back.stroke(1.01), rear, 0.81 * level);
         paint(back.stroke(0.91), rgb(0xdffeff), 0.66 * light(back) * level);
 
-        let aqua = ramp(0x2c8eff, 0x00d6ff, 0x638aff);
-        let water = ramp(0x003fa1, 0x003a8b, 0x0c31a4);
-        let blue = ramp(0x0753ce, 0x0f92fe, 0x344fff);
+        let aqua = ramp(0x2484ef, 0x03d1f6, 0x20d1e4);
+        let water = ramp(0x063c7a, 0x004473, 0x054a6a);
+        let blue = ramp(0x0f5abc, 0x009aec, 0x1186c9);
         let seam = edge(0, 1.0);
         paint(seam.stroke(0.85), aqua, 0.88 * level);
         paint(front.to(seam), water, 0.59 * level);
@@ -1557,13 +1557,24 @@ mod tests {
         };
         render_pill_pixels_styled(&mut pixels, 244, 72, &frame);
         // Where the ribbons separate, one column contains both a cyan
-        // highlight and a darker indigo crest, well apart from each other.
+        // highlight and a darker blue crest, well apart from each other.
         let column = |y: usize| {
             let at = (244 * y + 138) * 4;
             &pixels[at..at + 3]
         };
         assert!((34..40).any(|y| column(y)[1] > 170 && column(y)[0] > 205));
-        assert!((20..26).any(|y| column(y)[0] > 150 && column(y)[1] < 160));
+        assert!((20..26).any(|y| column(y)[0] > 150 && column(y)[1] < 180));
+        // Across the entire signal (including the dim tail), the darker blue
+        // must separate from the cyan by brightness, never drift into violet.
+        for pixel in pixels
+            .chunks_exact(244 * 4)
+            .flat_map(|row| row[60 * 4..216 * 4].chunks_exact(4))
+        {
+            let [b, g, r] = [pixel[0] as i32, pixel[1] as i32, pixel[2] as i32];
+            if b - r > 32 {
+                assert!(4 * (g - r) >= b - r);
+            }
+        }
 
         let quiet = RenderFrameParams {
             envelope: 0.0,
