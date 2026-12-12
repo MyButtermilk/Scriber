@@ -286,19 +286,45 @@ def _check_import_duplicate(conn: sqlite3.Connection, source: ImportSource, *, e
                COALESCE(duration, '') AS duration, COALESCE(created_at, '') AS createdAt
         FROM transcripts
         WHERE type = ? AND import_key = ? AND id <> ? AND id <> ''
-          AND status IN ('completed', 'processing')
+          AND status IN ('completed', 'processing', 'failed', 'stopped')
           AND COALESCE(step, '') NOT IN ('Deleting', 'Stopping...', 'Cancellation pending')
-          AND (status = 'processing' OR trim(content, char(9, 10, 13, 32)) <> '')
-        ORDER BY status, created_at DESC, id DESC
+          AND (status <> 'completed' OR trim(content, char(9, 10, 13, 32)) <> '')
+        ORDER BY (status = 'completed') DESC, created_at DESC, id DESC
         """,
         (source.kind, source.key, exclude_id),
     )
     for row in candidates:
         if row["status"] == "processing" and _job_failed_or_canceled(conn, row["id"]):
             continue
+        if row["status"] in {"failed", "stopped"} and not _active_checkpoint_resume(conn, row["id"], source.kind):
+            continue
         if not all(isinstance(value, str) for value in row):
             raise DuplicateCheckUnavailable()
-        raise DuplicateImport(dict(row))
+        metadata = dict(row)
+        if metadata["status"] in {"failed", "stopped"}:
+            metadata["status"] = "processing"
+        raise DuplicateImport(metadata)
+
+
+def _active_checkpoint_resume(conn: sqlite3.Connection, transcript_id: str, kind: str) -> bool:
+    # queue_checkpoint_resume commits before the history projection. In that
+    # window only the newest job of this parent can prove an explicit resume.
+    # Do not deserialize job payloads, manifests or paid part text in Python.
+    tables = conn.execute(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('jobs', 'transcription_checkpoints')"
+    ).fetchone()
+    if tables[0] != 2:
+        return False
+    match = conn.execute(
+        """
+        SELECT 1 FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id
+        WHERE j.id = (SELECT id FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1)
+          AND j.type = ? AND j.status IN ('queued', 'running')
+          AND json_type(j.payload, '$.checkpointResumeRequested') = 'true'
+        """,
+        (transcript_id, kind),
+    )
+    return match.fetchone() is not None
 
 
 def _job_failed_or_canceled(conn: sqlite3.Connection, transcript_id: str) -> bool:

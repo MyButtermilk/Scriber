@@ -554,6 +554,124 @@ async def test_terminal_failure_or_cancel_before_parent_projection_is_not_offere
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["file", "youtube"])
+@pytest.mark.parametrize(
+    "parent_status, running, miss_preflight",
+    [("failed", False, False), ("stopped", True, False), ("failed", True, True)],
+)
+async def test_active_checkpoint_resume_blocks_a_second_import_before_parent_save(
+    backend, tmp_path, kind, parent_status, running, miss_preflight
+):
+    async with backend() as (client, ctl):
+        submit = _upload if kind == "file" else _video
+        first = await submit(client)
+        assert first.status == 200
+        parent_id = (await first.json())["id"]
+        record = ctl._get_history_record(parent_id)
+        store = ctl._job_store
+        job = store.get_by_transcript_id(parent_id)
+        assert store.mark_running(job.id)
+        source = tmp_path / "prepared.mp3"
+        source.write_bytes(b"prepared audio")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        checkpoint = store.transcription_checkpoint(
+            job.id, source_digest=digest, source_path=source, execution_route={"provider": "azure_mai"}
+        )
+        await checkpoint.bind(manifest={"parts": [{"index": 1}, {"index": 2}]}, request_shape={})
+        await checkpoint.mark_started(1)
+        await checkpoint.save_success(1, {"text": "paid part"})
+        if parent_status == "failed":
+            assert store.mark_failed(job.id, last_error="interrupted")
+        else:
+            assert store.mark_canceled(job.id)
+        record.status = parent_status
+        record.step = "Failed" if parent_status == "failed" else "Stopped by user"
+        record.content = "partial text"
+        assert database.save_transcript_terminal_transition(record)
+
+        # Resume has committed, but the process died before the history row
+        # changed back to processing. Startup may already have claimed it.
+        assert store.queue_checkpoint_resume(job.id, source_digest=digest, expected_attempt=1)
+        if running:
+            assert store.mark_running(job.id)
+        if miss_preflight:
+            # Also exercise a resume racing between preflight and admission.
+            ctl.check_import_duplicate = AsyncMock()
+        match = await _match(await submit(client), kind=kind, status="processing", expected_id=parent_id)
+        assert "partial text" not in json.dumps(match)
+        assert database.get_transcript_state(parent_id) == (kind, parent_status)
+        assert store.get(job.id).payload["checkpointResumeRequested"] is True
+        assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 1
+        assert ctl._schedule_file_job.call_count + ctl._schedule_youtube_job.call_count == 1
+        if kind == "file":
+            assert [folder.name for folder in ctl.file_upload_root.iterdir()] == [parent_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "explicit",
+        "no-marker",
+        "string-marker",
+        "integer-marker",
+        "no-checkpoint",
+        "wrong-parent",
+        "wrong-kind",
+        "failed-again",
+        "canceled-again",
+        "completed",
+        "older",
+        "deleting",
+    ],
+)
+async def test_resume_requires_exact_active_job_and_boolean_authorization(backend, tmp_path, case):
+    async with backend() as (_client, ctl):
+        database.save_transcript(
+            {
+                "id": "stale",
+                "type": "youtube",
+                "sourceUrl": _URL,
+                "status": "failed",
+                "step": "Deleting" if case == "deleting" else "Failed",
+                "content": "partial result",
+            }
+        )
+        store = ctl._job_store
+        marker = {"string-marker": "true", "integer-marker": 1}.get(case, True)
+        job = store.enqueue(
+            transcript_id="another" if case == "wrong-parent" else "stale",
+            job_type="file" if case == "wrong-kind" else "youtube",
+            job_id="job-a",
+            payload={} if case == "no-marker" else {"checkpointResumeRequested": marker},
+        )
+        assert store.mark_running(job.id)
+        if case != "no-checkpoint":
+            checkpoint = store.transcription_checkpoint(
+                job.id, source_digest=_DIGEST.hex(), source_path=tmp_path / "source", execution_route={}
+            )
+            await checkpoint.bind(manifest={"parts": [{"index": 1}]}, request_shape={})
+        if case == "older":
+            newer = store.enqueue(transcript_id="stale", job_type="youtube", job_id="job-z")
+            assert store.mark_failed(newer.id, last_error="stopped")
+            assert store.get_by_transcript_id("stale").id == newer.id
+        elif case == "failed-again":
+            assert store.mark_failed(job.id, last_error="interrupted")
+        elif case == "canceled-again":
+            assert store.mark_canceled(job.id)
+        elif case == "completed":
+            assert store.mark_completed(job.id)
+        source = ImportSource("youtube", _VIDEO.encode("ascii"), check_duplicates=True)
+        if case == "explicit":
+            with pytest.raises(DuplicateImport) as match:
+                database.check_import_duplicate(source)
+            assert match.value.metadata["id"] == "stale"
+            assert match.value.metadata["status"] == "processing"
+        else:
+            database.check_import_duplicate(source)
+
+
+@pytest.mark.asyncio
 async def test_youtube_waits_for_a_visible_but_uncommitted_parent_to_roll_back(backend, monkeypatch):
     started = threading.Event()
     release = threading.Event()
