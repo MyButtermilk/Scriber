@@ -10,6 +10,7 @@ import {
 } from "@/lib/podcast-types";
 import { germanTranslations } from "@/i18n/translations/de";
 import { ApiRequestError } from "@/lib/request-errors";
+import { readPodcastBookmark, savePodcastBookmark, forgetPodcastSubscription } from "@/lib/podcast-bookmarks";
 import { podcastFailureKind, podcastFailureLabels } from "@/components/podcasts/episode-failure";
 import Podcasts from "./Podcasts";
 import { ListenInReader, PodcastPlayback } from "@/components/podcasts/PodcastPlayback";
@@ -151,6 +152,38 @@ describe("Podcasts", () => {
     request.mockReset();
     request.mockImplementation(async () => ({ json: async () => ({ items: [], total: 0 }) }));
   });
+
+  it.each([true, false])(
+    "clears the removed show's playback positions only after confirmation (%s)",
+    async (confirmed) => {
+      const sub = subscription();
+      const media = { subscriptionId: sub.id, episodeId: episode().id, mediaVersion: "01".repeat(8) };
+      const other = { ...media, subscriptionId: "e".repeat(32), episodeId: "d".repeat(32) };
+      savePodcastBookmark(media, 361, 1200);
+      savePodcastBookmark(other, 25, 300);
+      request.mockImplementation(async (method: string) => ({
+        json: async () => (method === "DELETE" ? { ok: confirmed } : { items: [], total: 0 }),
+      }));
+      const { client } = mount([sub]);
+      fireEvent.keyDown(await screen.findByRole("button", { name: "Subscription options" }), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Unsubscribe" }));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Unsubscribe" }));
+      await waitFor(() => {
+        expect(request).toHaveBeenCalledWith("DELETE", `/api/podcasts/subscriptions/${sub.id}`, undefined, {
+          timeoutMs: 60_000,
+        });
+        expect(client.isMutating()).toBe(0);
+      });
+      try {
+        expect(readPodcastBookmark(media)?.position).toBe(confirmed ? undefined : 361);
+        expect(readPodcastBookmark(other)?.position).toBe(25);
+      } finally {
+        forgetPodcastSubscription(sub.id);
+        forgetPodcastSubscription(other.subscriptionId);
+      }
+    },
+  );
 
   it("keeps the player and episode rows untouched during directory and RSS typing", async () => {
     request.mockResolvedValue({ json: async () => ({ items: [episode()], total: 1 }) });

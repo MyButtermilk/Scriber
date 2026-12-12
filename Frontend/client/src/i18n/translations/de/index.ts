@@ -6,6 +6,7 @@ import { dictationHelpDe } from "./dictation-help";
 import { mediaProgressTranslations } from "./media-progress";
 import { mediaRecoveryTranslations } from "./media-recovery";
 import { meetingsTranslations } from "./meetings";
+import { podcastRulesTranslations } from "./podcast-rules";
 import { podcastTranslations } from "./podcasts";
 import { settingsTranslations } from "./settings";
 import { transcriptionTranslations } from "./transcription";
@@ -20,5 +21,6 @@ export const germanTranslations: TranslationCatalog = {
   ...mediaRecoveryTranslations,
   ...meetingsTranslations,
   ...podcastTranslations,
+  ...podcastRulesTranslations,
   ...settingsTranslations,
 };

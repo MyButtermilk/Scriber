@@ -29,6 +29,7 @@ from src.podcasts.feeds import (
     public_url,
 )
 from src.podcasts.processor import PodcastProcessor
+from src.podcasts.rules import PodcastRules
 from src.podcasts.store import PodcastStore, subscription_identifier
 from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.runtime.task_supervisor import AsyncTaskSupervisor
@@ -86,7 +87,10 @@ class PodcastService:
             raise PodcastError("Podcast processing is shutting down.")
         async with self._ready_lock:
             if not self._ready:
-                await to_thread_cancellation_barrier(self._store.initialize)
+                # Cold rule edits can migrate the subscription table without
+                # starting recovery. Serialize only the schema change with them.
+                async with self._subscription_lock:
+                    await to_thread_cancellation_barrier(self._store.initialize)
                 await self._prune_completed_audio()
                 self._ready = True
 
@@ -156,6 +160,19 @@ class PodcastService:
             )
         self._wake.set()
         return result
+
+    async def preview_rules(self, identifier: str, rules: PodcastRules) -> list[dict[str, Any]] | None:
+        if self._closed:
+            raise PodcastError("Podcast processing is shutting down.")
+        return await asyncio.to_thread(self._store.preview_rules, identifier, rules)
+
+    async def set_rules(self, identifier: str, rules: PodcastRules) -> bool:
+        # Discovery reads the current rules under this lock. Do not start the
+        # scheduler, run recovery or wake workers for a preference change.
+        async with self._subscription_lock:
+            if self._closed:
+                raise PodcastError("Podcast processing is shutting down.")
+            return await to_thread_cancellation_barrier(self._store.set_rules, identifier, rules)
 
     async def unsubscribe(self, identifier: str) -> bool:
         await self._ensure_ready()

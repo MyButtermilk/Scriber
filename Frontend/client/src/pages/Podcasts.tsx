@@ -46,11 +46,13 @@ import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
 import { displayEpisode, podcastProblem } from "@/lib/podcast-recovery";
+import { forgetPodcastSubscription } from "@/lib/podcast-bookmarks";
 import { cn } from "@/lib/utils";
 import { PageIntro } from "@/components/page-intro";
 import { PodcastCover } from "@/components/podcasts/PodcastCover";
 import { PodcastEpisodeRow } from "@/components/podcasts/PodcastEpisodeRow";
 import { PodcastDirectory } from "@/components/podcasts/PodcastDirectory";
+import { PodcastRules } from "@/components/podcasts/PodcastRules";
 import { SubscriptionShelf } from "@/components/podcasts/SubscriptionShelf";
 import {
   PODCAST_EPISODES_KEY,
@@ -69,6 +71,7 @@ type PodcastChange = {
   body?: unknown;
   action?: "refresh" | "subscribe" | "queue";
   episodeId?: string;
+  removedSubscriptionId?: string;
 };
 
 async function submitPodcastChange({ method, path, body, action }: PodcastChange) {
@@ -297,8 +300,9 @@ export default function Podcasts() {
         );
       }
       if (variables.path === `/api/podcasts/subscriptions/${selected?.id}/read`) setNewThisVisit(new Set());
-      if (variables.method === "DELETE" && variables.path === `/api/podcasts/subscriptions/${selected?.id}`) {
-        selectedChange("");
+      if (variables.removedSubscriptionId) {
+        forgetPodcastSubscription(variables.removedSubscriptionId);
+        if (variables.removedSubscriptionId === selected?.id) selectedChange("");
       }
       invalidatePodcastLibrary(queryClient);
     },
@@ -486,6 +490,7 @@ export default function Podcasts() {
                   />
                   {t("Automatic transcripts & summaries")}
                 </label>
+                <PodcastRules key={selected.id} subscription={selected} disabled={pending} />
               </div>
               <div className="podcast-filters">
                 <div role="group" aria-label={t("Episode filter")} className="episode-filter">
@@ -653,7 +658,12 @@ export default function Podcasts() {
             <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
-                if (removeId) change({ method: "DELETE", path: `/api/podcasts/subscriptions/${removeId}` });
+                if (removeId)
+                  change({
+                    method: "DELETE",
+                    path: `/api/podcasts/subscriptions/${removeId}`,
+                    removedSubscriptionId: removeId,
+                  });
                 setRemoveId(null);
               }}
             >

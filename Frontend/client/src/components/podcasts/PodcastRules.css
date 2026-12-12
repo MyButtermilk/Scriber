@@ -1,0 +1,120 @@
+.podcast-automatic:has(.podcast-rules-trigger) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+}
+
+.podcast-rules-trigger {
+  color: hsl(var(--primary));
+  font-size: var(--font-size-ui-caption);
+}
+
+.podcast-rule-dialog {
+  grid-template-columns: minmax(0, 1fr);
+  font-size: var(--font-size-ui-caption);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.podcast-rule-dialog strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-bottom: 0.25rem;
+  color: hsl(var(--foreground));
+}
+
+.podcast-rule-dialog p {
+  color: hsl(var(--muted-foreground));
+}
+
+.podcast-rule-dialog fieldset,
+.podcast-rule-dialog label {
+  display: grid;
+  min-width: 0;
+  gap: 0.375rem;
+}
+
+.podcast-rule-dialog label,
+.podcast-rule-preview h3 {
+  font-weight: 600;
+}
+
+.podcast-rule-dialog :is(input, textarea) {
+  font-weight: 400;
+}
+
+.podcast-rule-titles,
+.podcast-rule-limit {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: 0.75rem;
+}
+
+.podcast-rule-limit {
+  margin-block-start: 0.5rem;
+  align-items: center;
+}
+
+.podcast-rule-preview header,
+.podcast-rule-preview li,
+.podcast-rule-preview [role="alert"],
+.podcast-rule-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.375rem 0.75rem;
+}
+
+.podcast-rule-preview ol {
+  max-height: min(25dvh, 12rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  margin-top: 0.375rem;
+  border-block: 1px solid hsl(var(--border));
+}
+
+.podcast-rule-preview li {
+  padding-block: 0.375rem;
+}
+
+.podcast-rule-preview li + li {
+  border-top: 1px solid hsl(var(--border) / 0.55);
+}
+
+.podcast-rule-preview li span:first-child {
+  flex: 1 1 12rem;
+}
+
+.podcast-rule-preview [data-match="false"] {
+  color: hsl(var(--muted-foreground));
+}
+
+.podcast-rule-preview [data-match="true"] {
+  color: hsl(var(--primary));
+  font-weight: 600;
+}
+
+.podcast-rule-dialog [role="alert"] {
+  color: hsl(var(--destructive));
+}
+
+.podcast-rule-actions {
+  justify-content: flex-end;
+}
+
+.podcast-rule-actions button:first-child {
+  margin-inline-end: auto;
+}
+
+@media (max-width: 35rem) {
+  .podcast-rule-titles,
+  .podcast-rule-limit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

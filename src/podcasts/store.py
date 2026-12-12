@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
-import unicodedata
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from src.podcasts.feeds import PodcastError, PodcastFeed
+from src.podcasts.rules import PodcastRules, title_key
 from src.runtime.paths import database_path
 
 # A ready episode is unread until its transcript is opened or its audio played.
@@ -18,12 +19,8 @@ _UNREAD = "status='completed' AND read_at='' AND played_at=''"
 _NEEDS_ATTENTION = f"(seen_at='' OR ({_UNREAD}))"
 _ACTIVE = "status IN ('queued','downloading','admitting','transcribing','summarizing')"
 _RETAINED_AUDIO = "status='completed' AND downloaded_bytes<>0"
+_UNFILTERED = PodcastRules()
 MAX_SEEN_BATCH = 200
-
-
-def _search_key(value: str) -> str:
-    # SQLite's built-in lower() and NOCASE only fold ASCII.
-    return unicodedata.normalize("NFC", value).casefold()
 
 
 def now_iso() -> str:
@@ -55,6 +52,15 @@ class PodcastStore:
         finally:
             connection.close()
 
+    @staticmethod
+    def _ensure_subscription_columns(con: sqlite3.Connection) -> None:
+        # Older subscriptions keep automatic processing exactly as configured.
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(subscriptions)")}
+        if "artwork_url" not in columns:
+            con.execute("ALTER TABLE subscriptions ADD COLUMN artwork_url TEXT NOT NULL DEFAULT ''")
+        if "rules_json" not in columns:
+            con.execute("ALTER TABLE subscriptions ADD COLUMN rules_json TEXT NOT NULL DEFAULT '{}'")
+
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as con:
@@ -65,7 +71,7 @@ class PodcastStore:
                     author TEXT NOT NULL, description TEXT NOT NULL, website_url TEXT NOT NULL,
                     auto_process INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
                     last_checked_at TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
-                    artwork_url TEXT NOT NULL DEFAULT ''
+                    artwork_url TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE TABLE IF NOT EXISTS episodes (
                     id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
@@ -87,11 +93,7 @@ class PodcastStore:
                     ON episodes(subscription_id, published_at DESC, discovered_at DESC, id DESC, transcript_id, title);
                 DROP INDEX IF EXISTS podcast_episode_subscription;
             """)
-            # Cover artwork is additive: older subscriptions start without one
-            # and receive it from their next successful feed refresh.
-            subscription_columns = {row["name"] for row in con.execute("PRAGMA table_info(subscriptions)")}
-            if "artwork_url" not in subscription_columns:
-                con.execute("ALTER TABLE subscriptions ADD COLUMN artwork_url TEXT NOT NULL DEFAULT ''")
+            self._ensure_subscription_columns(con)
             columns = {row["name"] for row in con.execute("PRAGMA table_info(episodes)")}
             if "download_only" not in columns:
                 con.execute("ALTER TABLE episodes ADD COLUMN download_only INTEGER NOT NULL DEFAULT 0")
@@ -186,13 +188,27 @@ class PodcastStore:
 
     @staticmethod
     def _insert_episodes(
-        con, identifier: str, feed: PodcastFeed, *, queue_limit: int, stamp: str, seen_at: str
+        con,
+        identifier: str,
+        feed: PodcastFeed,
+        *,
+        queue_limit: int,
+        stamp: str,
+        seen_at: str,
+        rules: PodcastRules | None = _UNFILTERED,
     ) -> RefreshResult:
         queued = 0
         inserted = 0
         for episode in feed.episodes:
             episode_id = sha256(f"{identifier}\n{episode.guid}".encode()).hexdigest()[:32]
-            status = "queued" if queued < queue_limit else "available"
+            # Only a successful INSERT can queue work. Rule or feed changes
+            # never retry, cancel, or promote an existing episode.
+            eligible = (
+                queued < queue_limit
+                and rules is not None
+                and rules.reason(episode.title, episode.duration_seconds) == "match"
+            )
+            status = "queued" if eligible else "available"
             result = con.execute(
                 """
                 INSERT OR IGNORE INTO episodes
@@ -264,6 +280,7 @@ class PodcastStore:
                 identifier,
                 recent,
                 queue_limit=len(recent.episodes) if row["auto_process"] else 0,
+                rules=PodcastRules.stored(row["rules_json"]),
                 stamp=stamp,
                 seen_at="",
             )
@@ -289,6 +306,34 @@ class PodcastStore:
                 (identifier, identifier),
             )
             return result
+
+    def preview_rules(self, identifier: str, rules: PodcastRules) -> list[dict[str, Any]] | None:
+        if not self.path.is_file():
+            return None
+        uri = self.path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as con:
+            rows = con.execute(
+                """SELECT e.id, e.title, e.duration_seconds
+                   FROM subscriptions s LEFT JOIN episodes e ON e.subscription_id=s.id
+                   WHERE s.id=? ORDER BY e.published_at DESC, e.discovered_at DESC, e.id DESC LIMIT 20""",
+                (identifier,),
+            ).fetchall()
+        if not rows:
+            return None
+        return [
+            {"id": episode_id, "title": title, "durationSeconds": seconds, "reason": rules.reason(title, seconds)}
+            for episode_id, title, seconds in rows
+            if episode_id is not None
+        ]
+
+    def set_rules(self, identifier: str, rules: PodcastRules) -> bool:
+        if not self.path.is_file():
+            return False
+        value = json.dumps(rules.payload(), ensure_ascii=False, separators=(",", ":"))
+        with self._connect() as con:
+            # A cold rules edit must not run episode recovery or audio cleanup.
+            self._ensure_subscription_columns(con)
+            return bool(con.execute("UPDATE subscriptions SET rules_json=? WHERE id=?", (value, identifier)).rowcount)
 
     def set_subscription(self, identifier: str, *, auto_process: bool) -> bool:
         with self._connect() as con:
@@ -377,9 +422,9 @@ class PodcastStore:
             if query:
                 # Return one boolean per title instead of re-encoding each folded
                 # title for SQLite. The search string never enters SQL or a log.
-                needle = _search_key(query)
+                needle = title_key(query)
                 con.create_function(
-                    "podcast_title_matches", 1, lambda title: needle in _search_key(title), deterministic=True
+                    "podcast_title_matches", 1, lambda title: needle in title_key(title), deterministic=True
                 )
                 conditions.append("""(e.subscription_id IN (
                     SELECT id FROM subscriptions WHERE podcast_title_matches(title)

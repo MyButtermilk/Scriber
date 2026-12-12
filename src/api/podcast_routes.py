@@ -14,6 +14,7 @@ from loguru import logger
 
 from src.core.logging_setup import emit_event
 from src.podcasts.feeds import PodcastError
+from src.podcasts.rules import PodcastRules
 from src.podcasts.store import MAX_SEEN_BATCH
 
 
@@ -31,6 +32,10 @@ class PodcastServicePort(Protocol):
     async def subscribe(self, feed_url: str, *, auto_process: bool = True) -> str: ...
 
     async def set_subscription(self, identifier: str, *, auto_process: bool) -> bool: ...
+
+    async def preview_rules(self, identifier: str, rules: PodcastRules) -> list[dict[str, Any]] | None: ...
+
+    async def set_rules(self, identifier: str, rules: PodcastRules) -> bool: ...
 
     async def unsubscribe(self, identifier: str) -> bool: ...
 
@@ -100,6 +105,7 @@ async def _body(request: web.Request, keys: set[str]) -> dict[str, Any]:
 
 
 def _subscription(row: dict[str, Any]) -> dict[str, Any]:
+    rules = PodcastRules.stored(row.get("rules_json", "{}"))
     return {
         "id": row["id"],
         "title": row["title"],
@@ -107,6 +113,7 @@ def _subscription(row: dict[str, Any]) -> dict[str, Any]:
         "description": row["description"],
         "feedUrl": row["feed_url"],
         "autoProcess": bool(row["auto_process"]),
+        "rules": rules.payload() if rules is not None else None,
         "lastCheckedAt": row["last_checked_at"],
         "error": row["error"],
         "episodeCount": row["episode_count"],
@@ -180,7 +187,7 @@ def _episode(row: dict[str, Any]) -> dict[str, Any]:
 async def podcast_library(request: web.Request) -> web.Response:
     result = await _service(request).library()
     result["subscriptions"] = [_subscription(row) for row in result["subscriptions"]]
-    return web.json_response(result)
+    return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
 async def podcast_search(request: web.Request) -> web.Response:
@@ -196,12 +203,28 @@ async def podcast_subscribe(request: web.Request) -> web.Response:
 
 
 async def podcast_subscription_update(request: web.Request) -> web.Response:
-    body = await _body(request, {"autoProcess"})
-    if type(body.get("autoProcess")) is not bool:
+    body = await _body(request, {"autoProcess", "rules"})
+    identifier = _id(request)
+    if set(body) == {"rules"}:
+        rules = PodcastRules.parse(body["rules"])
+        updated = await _service(request, start=False).set_rules(identifier, rules)
+    elif set(body) == {"autoProcess"} and type(body["autoProcess"]) is bool:
+        updated = await _service(request).set_subscription(identifier, auto_process=body["autoProcess"])
+    else:
         raise PodcastError("Provide a valid automatic-processing preference.")
-    if not await _service(request).set_subscription(_id(request), auto_process=body["autoProcess"]):
+    if not updated:
         raise web.HTTPNotFound()
     return web.json_response({"ok": True})
+
+
+async def podcast_rules_preview(request: web.Request) -> web.Response:
+    identifier = _id(request)
+    body = await _body(request, {"rules"})
+    rules = PodcastRules.parse(body.get("rules"))
+    items = await _service(request, start=False).preview_rules(identifier, rules)
+    if items is None:
+        raise web.HTTPNotFound()
+    return web.json_response({"items": items}, headers={"Cache-Control": "no-store"})
 
 
 async def podcast_unsubscribe(request: web.Request) -> web.Response:
@@ -454,6 +477,7 @@ def register_podcast_routes(
     app.router.add_post("/api/podcasts/subscriptions", guarded(podcast_subscribe))
     app.router.add_post("/api/podcasts/refresh", guarded(podcast_refresh))
     app.router.add_patch("/api/podcasts/subscriptions/{id}", guarded(podcast_subscription_update))
+    app.router.add_post("/api/podcasts/subscriptions/{id}/rules/preview", guarded(podcast_rules_preview))
     app.router.add_delete("/api/podcasts/subscriptions/{id}", guarded(podcast_unsubscribe))
     app.router.add_get("/api/podcasts/subscriptions/{id}/episodes", guarded(podcast_episodes))
     app.router.add_post("/api/podcasts/subscriptions/{id}/read", guarded(podcast_subscription_read))
