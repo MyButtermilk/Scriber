@@ -569,6 +569,22 @@ def test_shell_ipc_windows_transport_writes_bounded_response_ack(monkeypatch):
             ctypes.cast(bytes_read_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = len(encoded)
             return True
 
+    # A short status reply must not copy the full half-megabyte response capacity.
+    class BoundedResponse(ctypes.Array):
+        _type_ = ctypes.c_char
+        _length_ = shell_ipc.MAX_RESPONSE_BYTES + 1
+
+        def __getattribute__(self, name):
+            if name == "raw":
+                raise AssertionError("copied the entire response buffer")
+            return super().__getattribute__(name)
+
+    create_buffer = ctypes.create_string_buffer
+
+    def allocate(value, *args):
+        return BoundedResponse() if value == shell_ipc.MAX_RESPONSE_BYTES + 1 else create_buffer(value, *args)
+
+    monkeypatch.setattr(ctypes, "create_string_buffer", allocate)
     fake_kernel32 = FakeKernel32()
     monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: fake_kernel32, raising=False)
     monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)

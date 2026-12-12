@@ -742,7 +742,9 @@ def _send_request_over_pipe_windows(
             response_size = int(bytes_read.value)
         if response_size > MAX_RESPONSE_BYTES:
             raise ValueError("shell IPC response exceeded maximum size")
-        response = response_buffer.raw[:response_size]
+        # Slice the ctypes buffer directly. Its .raw property copies all 512 KiB
+        # even for the short status replies used throughout an active recording.
+        response = response_buffer[:response_size]
         newline_at = response.find(b"\n")
         if newline_at >= 0:
             response = response[:newline_at]

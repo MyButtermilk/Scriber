@@ -23,6 +23,7 @@ from src.api.voice_component_routes import APP_VOICE_COMPONENT_STATE
 from src.data.meeting_import_store import MeetingImportStatus, MeetingImportStore
 from src.data.meeting_store import MeetingCreate, MeetingStore
 from src.data.transcript_artifact_store import SourceAssetState, TranscriptArtifactStore
+from src.runtime import shell_ipc
 from src.speaker_enrollment import voice_reference_wav
 
 
@@ -227,13 +228,60 @@ class FakeWebhookSession:
         pass
 
 
+class _RecordingState:
+    @staticmethod
+    def state(_meeting_id):
+        return "recording"
+
+
+@pytest.mark.asyncio
+async def test_meeting_capture_watchdog_survives_two_real_transport_timeouts_between_healthy_checks(monkeypatch):
+    """The IPC adapter returns a failed envelope for a timeout instead of raising."""
+    controller = object.__new__(web_api.ScriberWebController)
+    controller._shutting_down = False
+    controller._meeting_recorders = {}
+    calls = []
+    statuses = iter(["recording"] * 6 + ["paused"])
+    controller._meeting_store = SimpleNamespace(state=lambda _id: next(statuses))
+    monkeypatch.setattr(shell_ipc.sys, "platform", "win32")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_PIPE_ENV, r"\\.\pipe\scriber-shell-synthetic")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_TOKEN_ENV, "synthetic-token")
+
+    def transport(_pipe, line, _seconds):
+        request = json.loads(line)
+        calls.append(request["command"])
+        if len(calls) % 3:
+            raise TimeoutError("synthetic busy pipe")
+        return json.dumps(
+            {
+                "apiVersion": request["apiVersion"],
+                "requestId": request["requestId"],
+                "success": True,
+                "payload": {"active": True},
+            }
+        )
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(web_api.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(shell_ipc, "_call_shell_ipc_windows", transport)
+    monkeypatch.setattr(web_api, "call_shell_ipc", shell_ipc.call_shell_ipc)
+    try:
+        await controller._meeting_capture_watchdog("transient", "current")
+        assert calls == ["audioMeetingStatus"] * 6
+        assert not controller._shutting_down
+    finally:
+        shell_ipc._reset_diagnostics_for_tests()
+
+
 @pytest.mark.asyncio
 async def test_meeting_capture_watchdog_stops_visibly_on_disk_full(monkeypatch):
     transitions = []
     events = []
     shell_calls = []
 
-    class Store:
+    class Store(_RecordingState):
         def get(self, _meeting_id):
             return {"id": "meeting-disk", "state": "recording"}
 
@@ -296,6 +344,7 @@ async def test_meeting_capture_watchdog_stops_visibly_on_disk_full(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered_watchdog", [False, True])
+@pytest.mark.parametrize("failure", ["exception", "transportError"])
 @pytest.mark.parametrize(
     ("claim_kind", "claim_id", "should_release"),
     [
@@ -303,8 +352,9 @@ async def test_meeting_capture_watchdog_stops_visibly_on_disk_full(monkeypatch):
         ("live_mic", "foreign-live-session", False),
     ],
 )
-async def test_meeting_capture_watchdog_fails_after_three_status_exceptions_and_releases_only_matching_claim(
+async def test_meeting_capture_watchdog_fails_after_three_status_errors_and_releases_only_matching_claim(
     monkeypatch,
+    failure,
     claim_kind,
     claim_id,
     should_release,
@@ -318,7 +368,7 @@ async def test_meeting_capture_watchdog_fails_after_three_status_exceptions_and_
     released = []
     prewarm_resumes = []
 
-    class Store:
+    class Store(_RecordingState):
         def get(self, _meeting_id):
             return {
                 "id": meeting_id,
@@ -368,6 +418,8 @@ async def test_meeting_capture_watchdog_fails_after_three_status_exceptions_and_
     def shell_call(command, payload, **_kwargs):
         shell_calls.append((command, payload))
         if command == "audioMeetingStatus":
+            if failure == "transportError":
+                return {"success": False, "errorCode": "transportError", "payload": {}}
             raise OSError("private IPC transport failed")
         assert command == "audioMeetingStop"
         return {"success": True, "payload": {"stopped": True}}
@@ -452,7 +504,7 @@ async def test_meeting_capture_watchdog_retains_every_claim_until_reader_join(
     released = []
     timeline = []
 
-    class Store:
+    class Store(_RecordingState):
         def get(self, _meeting_id):
             return {
                 "id": meeting_id,
@@ -560,7 +612,7 @@ async def test_meeting_capture_watchdog_retains_claim_when_native_stop_is_unconf
     prewarm_resumes = []
     events = []
 
-    class Store:
+    class Store(_RecordingState):
         @staticmethod
         def get(_meeting_id):
             return {
@@ -666,18 +718,16 @@ async def test_meeting_capture_watchdog_aborts_stale_status_failure_after_locked
             self.get_count = 0
             self.transitions = []
 
+        def state(self, _meeting_id):
+            self.get_count += 1
+            return "recording"
+
         def get(self, _meeting_id):
             self.get_count += 1
-            if self.get_count <= 3:
-                state = "recording"
-                current_capture_id = capture_id
-            else:
-                state = reread_state
-                current_capture_id = reread_capture_id
             return {
                 "id": meeting_id,
-                "state": state,
-                "captureMetadata": {"captureId": current_capture_id},
+                "state": reread_state,
+                "captureMetadata": {"captureId": reread_capture_id},
             }
 
         def transition(self, changed_id, state, **kwargs):

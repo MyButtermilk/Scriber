@@ -436,8 +436,7 @@ class _WebApiMeetingCaptureMixin:
         try:
             while not self._shutting_down:
                 await asyncio.sleep(2.0)
-                current = await asyncio.to_thread(self._meeting_store.get, meeting_id)
-                if current.get("state") != "recording":
+                if await asyncio.to_thread(self._meeting_store.state, meeting_id) != "recording":
                     return
                 active_recorder = self._meeting_recorders.get(meeting_id)
                 recorder_snapshot = active_recorder.snapshot() if active_recorder is not None else {}
@@ -486,24 +485,30 @@ class _WebApiMeetingCaptureMixin:
                             timeout_seconds=2.0,
                         )
                     except Exception as exc:
+                        status_error = type(exc).__name__
+                    else:
+                        payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
+                        if response.get("success") and payload.get("active") is True:
+                            consecutive_status_failures = 0
+                            continue
+                        # The IPC client normally returns transport failures as
+                        # envelopes. Never defer a confirmed inactive producer.
+                        status_error = (
+                            "transportError"
+                            if response.get("errorCode") == "transportError" and "active" not in payload
+                            else ""
+                        )
+                    if status_error:
                         consecutive_status_failures += 1
                         _wa().logger.warning(
                             "Meeting capture status retry: error={} attempt={}",
-                            type(exc).__name__,
+                            status_error,
                             consecutive_status_failures,
                         )
                         if consecutive_status_failures < 3:
                             continue
-                        response = {
-                            "success": False,
-                            "errorCode": "meeting_capture_status_unavailable",
-                        }
-                        payload = {"reason": "meeting_capture_status_unavailable"}
-                    else:
-                        consecutive_status_failures = 0
-                        payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
-                        if response.get("success") and payload.get("active") is True:
-                            continue
+                        response = {"success": False, "errorCode": "meeting_capture_status_unavailable"}
+                        payload = {}
 
                 # Status polling stays outside admission, but every destructive
                 # recovery step shares the same lane as HTTP pause/stop/resume.

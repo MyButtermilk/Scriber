@@ -898,6 +898,22 @@ def test_meeting_output_fts_initialization_scales_linearly(store: MeetingStore):
     assert max(migrated, repaired, steady) < 5.0
 
 
+def test_recording_state_check_does_not_decode_capture_history(store: MeetingStore, monkeypatch):
+    meeting_id = store.create(create_request())["id"]
+    store.transition(meeting_id, "recording", capture_metadata={"captureId": "active", "sessions": list(range(50))})
+
+    def unexpected_decode(*_args):
+        pytest.fail("the recording watchdog decoded a full meeting")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store, "_meeting", unexpected_decode)
+        assert store.state(meeting_id) == "recording"
+        with pytest.raises(MeetingNotFound):
+            store.state("missing")
+    store.transition(meeting_id, "paused")
+    assert store.state(meeting_id) == "paused"
+
+
 def test_enforces_one_open_meeting_and_state_transitions(store: MeetingStore):
     meeting = store.create(create_request())
     assert meeting["state"] == "starting"
