@@ -80,8 +80,13 @@ export function youtubeThumbnailUrl(value: unknown): string {
   }
 }
 
+function hasYoutubeError(value: object) {
+  return "error" in value || ("code" in value && "message" in value);
+}
+
 /** Project only display fields. A malformed envelope must not look like a successful empty search. */
 export function youtubeSearchResults(payload: unknown, expectedVideoId?: string): YouTubeSearchItem[] {
+  if (payload && typeof payload === "object" && hasYoutubeError(payload)) throw new Error("Invalid YouTube results");
   const items = expectedVideoId
     ? [payload]
     : payload && typeof payload === "object" && "items" in payload
@@ -91,7 +96,7 @@ export function youtubeSearchResults(payload: unknown, expectedVideoId?: string)
 
   const results = new Map<string, YouTubeSearchItem>();
   for (const item of items) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || hasYoutubeError(item)) continue;
     const { videoId } = item;
     if (typeof videoId !== "string" || !VIDEO_ID.test(videoId) || results.has(videoId)) continue;
     if (expectedVideoId && videoId !== expectedVideoId) continue;

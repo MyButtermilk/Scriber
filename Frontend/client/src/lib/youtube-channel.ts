@@ -112,7 +112,11 @@ function readChannel(payload: unknown, source: string): YoutubeChannel | null {
         isPublished(item.publishedAt, now),
     );
     if (videos.length !== items.length) return null;
-    return { channelId, title: title.trim(), url, items: videos };
+    // Older feeds can retain the previous channel label after a rename.
+    // Only use the current name once every video's owner has been verified.
+    const channelTitle = title.trim();
+    for (const video of videos) video.channelTitle = channelTitle;
+    return { channelId, title: channelTitle, url, items: videos };
   } catch {
     return null;
   }

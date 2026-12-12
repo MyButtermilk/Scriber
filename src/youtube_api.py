@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
@@ -318,15 +318,32 @@ def _video_details(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _requested_video_details(payload: dict[str, Any], requested: Collection[str]) -> dict[str, dict[str, Any] | None]:
+    """Keep only requested IDs. A conflicting owner cannot be resolved by response order."""
+    details: dict[str, dict[str, Any] | None] = {}
+    for video in _items(payload):
+        video_id = _text_field(video, "id")
+        if video_id not in requested:
+            continue
+        if video_id not in details:
+            details[video_id] = video
+            continue
+        previous = details[video_id]
+        if previous is not None:
+            owner = _text_field(_object_field(previous, "snippet"), "channelId")
+            if owner != _text_field(_object_field(video, "snippet"), "channelId"):
+                details[video_id] = None
+    return details
+
+
 def _published_channel_videos(
-    payload: dict[str, Any], channel_id: str, requested: dict[str, None]
+    payload: dict[str, Any], channel_id: str, channel_title: str, requested: dict[str, None]
 ) -> list[dict[str, Any]]:
     now = datetime.now(UTC)
     videos: dict[str, tuple[datetime, dict[str, Any]]] = {}
     saw_excluded_upload = False
-    for video in _items(payload):
-        video_id = _text_field(video, "id")
-        if video_id not in requested or video_id in videos:
+    for video_id, video in _requested_video_details(payload, requested).items():
+        if video is None:
             continue
         snippet = _object_field(video, "snippet")
         status = _object_field(video, "status")
@@ -358,7 +375,10 @@ def _published_channel_videos(
         if published > now:
             saw_excluded_upload = True
             continue
-        videos[video_id] = (published, {**_video_preview(video_id, video), **_video_details(video)})
+        # Older uploads can retain a previous name after a channel is renamed.
+        preview = _video_preview(video_id, video)
+        preview["channelTitle"] = channel_title
+        videos[video_id] = (published, {**preview, **_video_details(video)})
 
     if not videos and not saw_excluded_upload:
         _verify_empty_channel_page(payload)
@@ -384,10 +404,15 @@ async def get_youtube_channel(
         {"part": "snippet,contentDetails", selector_name: value, "key": api_key},
         timeout=timeout,
     )
-    channel = next(_items(channels), None)
+    candidates = _items(channels)
+    channel = next(candidates, None)
     if channel is None:
         _verify_empty_channel_page(channels)
         raise _channel_not_found()
+    if next(candidates, None) is not None:
+        # Each supported selector identifies exactly one channel. Never
+        # choose between conflicting results by their position.
+        raise YouTubeApiError("Unexpected YouTube API response")
     channel_id = _text_field(channel, "id")
     title = _text_field(_object_field(channel, "snippet"), "title")
     playlists = _object_field(_object_field(channel, "contentDetails"), "relatedPlaylists")
@@ -422,7 +447,7 @@ async def get_youtube_channel(
             {"part": "snippet,contentDetails,statistics,status", "id": ",".join(video_ids), "key": api_key},
             timeout=timeout,
         )
-        items = _published_channel_videos(videos, channel_id, video_ids)
+        items = _published_channel_videos(videos, channel_id, title, video_ids)
     else:
         _verify_empty_channel_page(playlist)
     return {
@@ -431,6 +456,21 @@ async def get_youtube_channel(
         "url": f"https://www.youtube.com/channel/{channel_id}",
         "items": items,
     }
+
+
+def _update_search_preview(preview: dict[str, Any], video: dict[str, Any]) -> None:
+    preview.update(_video_details(video))
+    snippet = _object_field(video, "snippet")
+    # Prefer the video's current title to the search index's escaped or
+    # stale text. Literal entities in titles must remain literal.
+    if title := _text_field(snippet, "title"):
+        preview["title"] = title
+    owner = _text_field(snippet, "channelId")
+    if _YOUTUBE_CHANNEL_ID_RE.fullmatch(owner):
+        label = _text_field(snippet, "channelTitle")
+        if label or owner != preview.get("channelId"):
+            preview["channelTitle"] = label
+        preview["channelId"] = owner
 
 
 async def search_youtube_videos(
@@ -480,18 +520,25 @@ async def search_youtube_videos(
             "viewCount": 0,
             "likeCount": 0,
         }
+        if len(results) >= max_results:
+            break
 
     if results:
         videos_params: dict[str, str] = {
-            "part": "contentDetails,statistics",
+            "part": "snippet,contentDetails,statistics",
+            "fields": "items(id,snippet(title,channelId,channelTitle),contentDetails(duration),statistics(viewCount,likeCount))",
             "id": ",".join(results),
             "key": api_key,
         }
         videos = await _request_json(session, YOUTUBE_VIDEOS_URL, videos_params, timeout=timeout)
-        for video in _items(videos):
-            video_id = _text_field(video, "id")
-            if video_id in results:
-                results[video_id].update(_video_details(video))
+        for video_id, detail in _requested_video_details(videos, results).items():
+            if detail is None:
+                # The video link is still usable, but do not offer a
+                # subscription based on contradictory channel IDs.
+                results[video_id].pop("channelId", None)
+                results[video_id]["channelTitle"] = ""
+            else:
+                _update_search_preview(results[video_id], detail)
 
     page_info = _object_field(search, "pageInfo")
     return {
@@ -527,10 +574,13 @@ async def get_video_by_id(
         "key": api_key,
     }
     videos = await _request_json(session, YOUTUBE_VIDEOS_URL, videos_params, timeout=timeout)
-    for video in _items(videos):
-        if _text_field(video, "id") == video_id:
-            return {**_video_preview(video_id, video), **_video_details(video)}
-    return None
+    details = _requested_video_details(videos, {video_id})
+    if not details:
+        return None
+    video = details[video_id]
+    if video is None:
+        raise YouTubeApiError("Unexpected YouTube API response")
+    return {**_video_preview(video_id, video), **_video_details(video)}
 
 
 def _youtube_video_token(url: str) -> str:
