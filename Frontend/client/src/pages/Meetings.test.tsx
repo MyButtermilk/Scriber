@@ -470,8 +470,67 @@ it("never saves a meeting alias on blur or writes it to a linked voice profile",
   expect(screen.getByTestId("edit-meeting-voice-name-profile-0")).toHaveTextContent("Ada");
 });
 
+it("keeps the active editor mounted during a failed background refresh and a successful retry", async () => {
+  const detail = meeting();
+  const { audio } = renderMeeting(detail);
+  fireEvent.click(screen.getByTestId("meeting-title-edit"));
+  const title = screen.getByTestId<HTMLInputElement>("meeting-title-input");
+  fireEvent.change(title, { target: { value: "Local title edit" } });
+  title.setSelectionRange(3, 10);
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ message: "private server path" }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ ...detail, title: "Refreshed meeting" }));
+  vi.stubGlobal("fetch", fetch);
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["/api/meetings", detail.id], exact: true });
+  });
+  await screen.findByText("The meeting could not be refreshed. You can still review the last loaded version.");
+  expect(title).toHaveFocus();
+  expect(title).toHaveValue("Local title edit");
+  expect([title.selectionStart, title.selectionEnd]).toEqual([3, 10]);
+  expect(audio).toBeInTheDocument();
+  expect(screen.queryByText(/private server path/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => {
+    expect(client.getQueryData(["/api/meetings", detail.id])).toMatchObject({ title: "Refreshed meeting" });
+  });
+  expect(title).toHaveValue("Local title edit");
+  expect([title.selectionStart, title.selectionEnd]).toEqual([3, 10]);
+  fireEvent.keyDown(title, { key: "Escape" });
+  await screen.findByText("Refreshed meeting");
+  expect(audio).toBeInTheDocument();
+  expect(
+    screen.queryByText("The meeting could not be refreshed. You can still review the last loaded version."),
+  ).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each([401, 403, 404, 410])("retires the cached detail when the meeting is unavailable (%s)", async (status) => {
+  const detail = meeting();
+  const { audio } = renderMeeting(detail);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValueOnce(new Response(null, { status })).mockRejectedValueOnce(new TypeError("disconnected")),
+  );
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["/api/meetings", detail.id], exact: true });
+  });
+  await screen.findByText("Meeting could not be loaded.");
+  expect(audio).not.toBeInTheDocument();
+  expect(client.getQueryData(["/api/meetings", detail.id])).toBeNull();
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ["/api/meetings", detail.id], exact: true });
+  });
+  expect(screen.queryByTestId("meeting-detail-title")).toBeNull();
+});
+
 it("requires a separate decision to rename a saved voice and preserves a rejected draft", async () => {
   samplePlayers();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(null, { status: 503 })),
+  );
   const field = editName("meeting-voice-name-profile-0");
   fireEvent.change(field, { target: { value: "Ada Lovelace" } });
   fireEvent.blur(field);
@@ -499,6 +558,7 @@ it("requires a separate decision to rename a saved voice and preserves a rejecte
   expect(observed.apiRequest).toHaveBeenLastCalledWith("PATCH", "/api/meetings/speaker-profiles/profile-0", {
     displayName: "Ada Lovelace",
   });
+  await waitFor(() => expect(client.getQueryState(["/api/meetings", "meeting-1"])?.status).toBe("error"));
   expect(screen.getByTestId("edit-meeting-speaker-name-speaker-0")).toHaveTextContent("Ada");
   expect(screen.getByTestId("edit-meeting-voice-name-profile-0")).toHaveTextContent("Ada Lovelace");
 });

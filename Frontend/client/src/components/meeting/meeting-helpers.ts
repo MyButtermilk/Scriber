@@ -168,8 +168,11 @@ export function importStateTone(state: MeetingImportJob["state"]): string {
 
 export const MEETING_DETAIL_STALE_TIME_MS = 30_000;
 
-export async function fetchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+export async function fetchJson<T>(path: string, signal?: AbortSignal, unavailable?: () => T): Promise<T> {
   const response = await fetchWithTimeout(apiUrl(path), { credentials: "include", signal }, 15_000);
+  // A denied or missing document must replace the cached detail. A
+  // temporary transport failure should leave the last known version intact.
+  if (unavailable && [401, 403, 404, 410].includes(response.status)) return unavailable();
   if (!response.ok) throw new Error(`Request failed (${response.status})`);
   return response.json() as Promise<T>;
 }

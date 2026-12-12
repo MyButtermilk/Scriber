@@ -324,11 +324,11 @@ export function useMeetingsState(selectedId: string) {
     },
     [meetingDetailPrefetch, meetingPendingDelete?.id, selectedId],
   );
-  const detailQuery = useQuery<MeetingDetail>({
+  const detailQuery = useQuery<MeetingDetail | null>({
     queryKey: ["/api/meetings", selectedId],
-    queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}`, signal),
+    queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}`, signal, () => null),
     enabled: Boolean(selectedId && !deletingSelectedMeeting),
-    staleTime: MEETING_DETAIL_STALE_TIME_MS,
+    staleTime: (query) => (query.state.data === null ? 0 : MEETING_DETAIL_STALE_TIME_MS),
     refetchInterval: (query) => meetingDetailRefetchInterval(query.state.data?.state, meetingWsConnected),
   });
   const deliveriesQuery = useQuery<{
@@ -339,7 +339,7 @@ export function useMeetingsState(selectedId: string) {
     enabled: Boolean(selectedId && !deletingSelectedMeeting),
     staleTime: 5_000,
   });
-  const detail = detailQuery.data;
+  const detail = detailQuery.data ?? undefined;
   const analysisFailure = useMemo(
     () =>
       detail?.state === "analysis_failed"
@@ -373,7 +373,7 @@ export function useMeetingsState(selectedId: string) {
   }>({
     queryKey: ["/api/meetings", selectedId, "email-preview"],
     queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}/email-preview`, signal),
-    enabled: Boolean(selectedId && emailDialogOpen && !deletingSelectedMeeting),
+    enabled: Boolean(detail && selectedId && emailDialogOpen && !deletingSelectedMeeting),
     staleTime: 10_000,
   });
 

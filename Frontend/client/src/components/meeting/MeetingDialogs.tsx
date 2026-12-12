@@ -240,7 +240,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={ctrl.emailDialogOpen} onOpenChange={ctrl.setEmailDialogOpen}>
+      <Dialog open={!!detail && ctrl.emailDialogOpen} onOpenChange={ctrl.setEmailDialogOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[680px]">
           <DialogHeader>
             <DialogTitle>{t("Share meeting by email")}</DialogTitle>
@@ -344,7 +344,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
       </Dialog>
 
       <Dialog
-        open={ctrl.reprocessDialogOpen}
+        open={!!detail && ctrl.reprocessDialogOpen}
         onOpenChange={(open) => {
           if (!reprocessMutation.isPending) ctrl.setReprocessDialogOpen(open);
         }}

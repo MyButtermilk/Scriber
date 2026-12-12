@@ -273,6 +273,8 @@ export const meetingsTranslations = {
   "Meeting control failed": "Die Meeting-Steuerung ist fehlgeschlagen",
   "Meeting could not be deleted": "Das Meeting konnte nicht gelöscht werden",
   "Meeting could not be loaded.": "Das Meeting konnte nicht geladen werden.",
+  "The meeting could not be refreshed. You can still review the last loaded version.":
+    "Das Meeting konnte nicht aktualisiert werden. Du siehst den zuletzt geladenen Stand.",
   "Meeting could not be processed again": "Das Meeting konnte nicht erneut verarbeitet werden",
   "Meeting could not be recovered": "Das Meeting konnte nicht wiederhergestellt werden",
   "Meeting could not start": "Das Meeting konnte nicht gestartet werden",

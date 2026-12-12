@@ -162,7 +162,7 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
           <div className="flex min-h-96 items-center justify-center">
             <WavePhysicsLoader size="panel" label={t("Loading…")} />
           </div>
-        ) : detailQuery.isError || !detail ? (
+        ) : !detail ? (
           <div className="flex min-h-56 items-center justify-center p-5 text-center" role="alert">
             <div>
               <AlertTriangle className="mx-auto mb-3 h-8 w-8 text-destructive" />
@@ -173,7 +173,29 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
             </div>
           </div>
         ) : (
-          <MeetingDetailWorkspace ctrl={ctrl} />
+          <>
+            {detailQuery.isRefetchError && (
+              <div
+                role="status"
+                className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm"
+              >
+                <AlertTriangle className="size-4 shrink-0 text-warning" aria-hidden="true" />
+                <span className="min-w-40 flex-1">
+                  {t("The meeting could not be refreshed. You can still review the last loaded version.")}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={detailQuery.isFetching}
+                  onClick={() => void detailQuery.refetch()}
+                >
+                  {t("Retry")}
+                </Button>
+              </div>
+            )}
+            <MeetingDetailWorkspace ctrl={ctrl} />
+          </>
         )}
       </section>
       {!capturing && <MeetingHistoryRail ctrl={ctrl} />}
