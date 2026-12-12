@@ -341,6 +341,7 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                     "overlayStatus",
                     "postProcessingFallbackNotify",
                     "liveMicErrorNotify",
+                    "dictationInsertionSkippedNotify",
                 ],
                 "textInjection": true,
                 "nativeDeviceEventsStatus": true,
@@ -493,6 +494,19 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                     false,
                     "desktopNotificationUnavailable",
                     &err,
+                    started,
+                    json!({ "accepted": false }),
+                ),
+            }
+        }
+        "dictationInsertionSkippedNotify" => {
+            match crate::native_overlay::show_dictation_insertion_skipped_notification(payload) {
+                Ok(payload) => response_line(request_id, true, "", "", started, payload),
+                Err(_) => response_line(
+                    request_id,
+                    false,
+                    "desktopNotificationUnavailable",
+                    "",
                     started,
                     json!({ "accepted": false }),
                 ),

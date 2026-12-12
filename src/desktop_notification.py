@@ -17,6 +17,14 @@ _FALLBACK_NOTIFICATION_EXECUTOR = ThreadPoolExecutor(
     max_workers=1,
     thread_name_prefix="scriber-fallback-notification",
 )
+_DICTATION_INSERTION_SKIP_REASONS = frozenset(
+    {
+        "target_changed",
+        "target_unavailable",
+        "insertion_unconfirmed",
+        "method_unsupported",
+    }
+)
 
 
 def show_post_processing_fallback_notification(
@@ -103,12 +111,23 @@ def show_live_mic_error_notification(
 
     normalized_event_id = str(event_id or "").strip()
     normalized_category = str(category or "").strip().lower()
-    if not normalized_event_id or not normalized_category or not shell_ipc_available():
+    if not normalized_event_id or not normalized_category:
         return False
-    request_payload = {
-        "eventId": normalized_event_id,
-        "category": normalized_category,
-    }
+    return _show_live_mic_notification(
+        "liveMicErrorNotify",
+        {"eventId": normalized_event_id, "category": normalized_category},
+        deadline_monotonic=deadline_monotonic,
+    )
+
+
+def _show_live_mic_notification(
+    command: str,
+    request_payload: dict[str, str],
+    *,
+    deadline_monotonic: float | None,
+) -> bool:
+    if not shell_ipc_available():
+        return False
     deadline = (
         float(deadline_monotonic)
         if deadline_monotonic is not None
@@ -119,13 +138,13 @@ def show_live_mic_error_notification(
         return False
     try:
         response = call_shell_ipc(
-            "liveMicErrorNotify",
+            command,
             request_payload,
             timeout_seconds=min(_FALLBACK_NOTIFICATION_SHELL_TIMEOUT_SECONDS, remaining),
         )
     except Exception as exc:
         logger.debug(
-            "Desktop live-mic error notification request failed: error_type={}",
+            "Desktop live-mic notification request failed: error_type={}",
             type(exc).__name__,
         )
         return False
@@ -159,4 +178,25 @@ async def request_live_mic_error_notification(
             "Desktop live-mic error notification executor failed: error_type={}",
             type(exc).__name__,
         )
+        return False
+
+
+def is_dictation_insertion_skip_reason(reason: object) -> bool:
+    return type(reason) is str and reason in _DICTATION_INSERTION_SKIP_REASONS
+
+
+async def request_dictation_insertion_skipped_notification(reason: str) -> bool:
+    """Submit only a known reason to the bounded desktop notification worker."""
+
+    if not is_dictation_insertion_skip_reason(reason):
+        return False
+    call = functools.partial(
+        _show_live_mic_notification,
+        "dictationInsertionSkippedNotify",
+        {"reason": reason},
+        deadline_monotonic=time.monotonic() + _FALLBACK_NOTIFICATION_TIMEOUT_SECONDS,
+    )
+    try:
+        return await asyncio.get_running_loop().run_in_executor(_FALLBACK_NOTIFICATION_EXECUTOR, call)
+    except Exception:
         return False

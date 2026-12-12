@@ -308,6 +308,17 @@
   Cargo's multiple-binary ambiguity from making the Meeting route test disagree
   with installed capture behavior.
 
+### Background dictation insertion notice
+
+The optional private shell command `dictationInsertionSkippedNotify` accepts
+only `reason` with the exact value `target_changed`, `target_unavailable`,
+`insertion_unconfirmed` or `method_unsupported`. Reject extra payload fields.
+Queue it off the insertion path without transcript, target or session data.
+The foreground main window owns the in-app notice. Otherwise Windows can show
+a short localized reminder to copy the dictation from History. For uncertain
+insertion, check the target first to avoid duplicates. For an unsupported
+method, offer manual paste. Delivery never changes the clipboard or overlay.
+
 ## REST and WebSocket Contracts
 
 - WebSocket events are versioned with `apiVersion`. The app and recording

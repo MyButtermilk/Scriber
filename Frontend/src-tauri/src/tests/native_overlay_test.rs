@@ -284,6 +284,65 @@ fn live_mic_error_notification_validates_payload_and_localizes_copy() {
 }
 
 #[test]
+fn dictation_insertion_notices_offer_localized_recovery_from_history() {
+    for reason in [
+        "target_changed",
+        "target_unavailable",
+        "insertion_unconfirmed",
+        "method_unsupported",
+    ] {
+        let payload = json!({ "reason": reason });
+        let (de_title, de_body) =
+            dictation_insertion_skipped_copy(&payload, crate::UiLocale::De).unwrap();
+        let (en_title, en_body) =
+            dictation_insertion_skipped_copy(&payload, crate::UiLocale::En).unwrap();
+        assert!(de_body.contains("Verlauf") && de_body.to_lowercase().contains("kopier"));
+        assert!(en_body.contains("History") && en_body.to_lowercase().contains("copy"));
+        match reason {
+            "insertion_unconfirmed" => {
+                assert_eq!(de_title, "Einfügen nicht bestätigt");
+                assert!(de_body.starts_with("Prüfe zuerst das Zielfenster"));
+                assert!(de_body.contains("doppelt"));
+                assert_eq!(en_title, "Insertion unconfirmed");
+                assert!(en_body.starts_with("Check the target window first"));
+                assert!(en_body.contains("twice"));
+            }
+            "method_unsupported" => {
+                assert_eq!(de_title, "Diktat manuell einfügen");
+                assert_eq!(en_title, "Paste your dictation manually");
+            }
+            _ => {
+                assert_eq!(de_title, "Diktat nicht eingefügt");
+                assert_eq!(en_title, "Dictation not inserted");
+            }
+        }
+    }
+}
+
+#[test]
+fn dictation_insertion_notices_reject_unknown_reasons_and_extra_fields() {
+    for payload in [
+        Value::Null,
+        json!({}),
+        json!(["target_changed"]),
+        json!({ "reason": 1 }),
+        json!({ "reason": "TARGET_CHANGED" }),
+        json!({ "reason": " target_unavailable" }),
+        json!({ "reason": "insertion_unconfirmed\nPRIVATE_TEXT" }),
+        json!({ "reason": "unknown" }),
+        json!({ "reason": "target_changed", "eventId": "PRIVATE_ID" }),
+        json!({ "reason": "method_unsupported", "text": "PRIVATE_TEXT" }),
+    ] {
+        for locale in [crate::UiLocale::De, crate::UiLocale::En] {
+            assert_eq!(
+                dictation_insertion_skipped_copy(&payload, locale).unwrap_err(),
+                "invalid dictation insertion notification"
+            );
+        }
+    }
+}
+
+#[test]
 fn overlay_prepare_and_show_persist_visualizer_style_and_bar_count() {
     let _lane = overlay_mutation_lock();
     hide_overlay().unwrap();
