@@ -28,6 +28,11 @@ def _wa() -> Any:
 class _WebApiSettingsTranscriptsMixin:
     """Settings get/update, transcript summarization/cancel/delete/list/get, and microphone queries."""
 
+    async def settings_snapshot(self) -> dict[str, Any]:
+        """Wait for admitted changes before reconciling a missing PUT response."""
+        async with self._settings_update_lock:
+            return await asyncio.to_thread(self.get_settings)
+
     def get_settings(self) -> dict[str, Any]:
         # Track favorite mic availability for UI feedback
         _favorite_mic_available = False
@@ -590,6 +595,7 @@ class _WebApiSettingsTranscriptsMixin:
             )
 
         await self.broadcast({"type": "settings_updated"})
+        # update_settings already holds the snapshot lock.
         settings = await asyncio.to_thread(self.get_settings)
         # Start the quiet period only after the update response snapshot is
         # ready. Slow device/config reads must not consume the debounce window

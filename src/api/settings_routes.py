@@ -2,15 +2,12 @@
 
 Fifth domain lifted out of ``web_api.create_app``.
 
-Reading and writing settings are both bounded controller operations already:
-``update_settings`` owns the settings lock, the validation, and the persistence
-protocol behind its public signature. These handlers only shape the transport,
-so this module stays thin by design.
+The controller serializes settings snapshots with updates and owns validation
+and persistence. These handlers only shape the transport.
 """
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -21,7 +18,7 @@ from loguru import logger
 class SettingsControllerPort(Protocol):
     """The controller surface consumed by the settings routes."""
 
-    def get_settings(self) -> dict[str, Any]: ...
+    async def settings_snapshot(self) -> dict[str, Any]: ...
 
     async def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -44,8 +41,7 @@ def _controller(request: web.Request) -> SettingsControllerPort:
 
 
 async def get_settings(request: web.Request) -> web.Response:
-    # Reading settings touches the settings file, so it stays off the loop.
-    return web.json_response(await asyncio.to_thread(_controller(request).get_settings))
+    return web.json_response(await _controller(request).settings_snapshot(), headers={"Cache-Control": "no-store"})
 
 
 async def put_settings(request: web.Request) -> web.Response:
@@ -56,7 +52,7 @@ async def put_settings(request: web.Request) -> web.Response:
         return web.json_response({"message": "Invalid JSON"}, status=400)
     try:
         updated = await controller.update_settings(payload if isinstance(payload, dict) else {})
-        return web.json_response(updated)
+        return web.json_response(updated, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     except Exception as exc:

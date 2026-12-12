@@ -319,6 +319,24 @@
   subscribes to transcript progress. Refresh cached histories and details
   after reconnect so missed changes do not leave a stale transcript.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
+- `GET /api/settings` reads the current runtime configuration under the same
+  lock as `PUT /api/settings`. A GET can reconcile an unconfirmed change once
+  the update has entered the controller. It cannot confirm delivery of a PUT
+  still in transit. Successful responses share the same uncached snapshot,
+  including `postProcessingEngine`, `localPolishingVariant` and unmasked
+  `apiKeys`. Keep these values out of logs. Persistence is debounced, so the
+  response confirms runtime state without guaranteeing a completed disk write.
+- `GET /api/podcasts/episodes` searches the local library. Optional `subscription`
+  scopes it to one current subscription. Without an ID, supply a nonempty `q`
+  or a `filter` other than `all`. Match `q` (up to 500 characters) literally
+  against podcast and episode titles with Unicode case folding. `filter=transcript`
+  checks the linked File transcript's saved completion status without loading
+  text. `filter=unread` selects completed episodes neither read nor played.
+  Return `{items, total}` with each item's `subscriptionId`, up to 50 items at
+  `offset` (0–100000), newest first with the episode ID breaking ties.
+  `GET /api/podcasts/subscriptions/{id}/episodes` also accepts `q` and `filter`
+  and preserves its existing `view=unread` contract. Searches never mark
+  episodes seen or read, schedule work or call the external directory.
 - `GET /api/transcripts/{id}?view=recovery` checks saved progress on demand.
   The response contains only `id`, `type`, `status` and the boolean
   `resumeAvailable`. Read the live record or just its type and status in SQLite.
