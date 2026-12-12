@@ -26,7 +26,64 @@ from src.youtube_session import attach_youtube_session, youtube_session
 
 
 class YouTubeDownloadError(RuntimeError):
-    pass
+    def public_message(self) -> str:
+        """Map extractor diagnostics to fixed recovery hints without persisting URLs or local paths."""
+        text = re.sub(r"https?://\S+", "", str(self)[:2048], flags=re.IGNORECASE).lower()
+        auth = _youtube_auth_error(text)
+        if auth:
+            return auth
+        if "private video" in text or "video is private" in text or "members-only" in text or "members only" in text:
+            return "This is a private video or requires channel membership."
+        if "youtube requires sign-in" in text or "login required" in text or "sign in to watch" in text:
+            return _SIGN_IN_MESSAGE
+        if "youtube rejected playback extraction" in text or ("cookie" in text and "expired" in text):
+            return _SESSION_REJECTED_MESSAGE
+        if any(
+            token in text
+            for token in (
+                "unavailable in your country",
+                "not available in your country",
+                "video unavailable",
+                "removed",
+                "taken down",
+                "video is not available",
+                "drm protected",
+            )
+        ):
+            return "This video is unavailable."
+        if "no space left" in text or "disk full" in text or "winerror 112" in text:
+            return "Not enough disk space for the YouTube download."
+        for tool in ("ffmpeg", "ffprobe", "yt-dlp"):
+            if tool in text and any(
+                token in text
+                for token in (
+                    "not found",
+                    "is required",
+                    "not installed",
+                    "runtime is unavailable",
+                    "library is required",
+                )
+            ):
+                return f"{tool} not found."
+        if "timed out" in text or "timeout" in text:
+            return "YouTube download timed out."
+        if "429" in text or "too many requests" in text:
+            return "YouTube download temporarily rate limited."
+        if any(
+            token in text
+            for token in (
+                "getaddrinfo",
+                "connection",
+                "could not connect",
+                "name resolution",
+                "network",
+                "resolve host",
+                "failed to resolve",
+                "internet disconnected",
+            )
+        ):
+            return "Could not connect to YouTube."
+        return "YouTube download failed."
 
 
 _SIGN_IN_MESSAGE = "YouTube requires sign-in. Connect your YouTube account below to continue."

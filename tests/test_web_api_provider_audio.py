@@ -457,8 +457,9 @@ async def test_failed_file_displays_received_provider_cause(tmp_path, provider, 
     ):
         await controller._run_file_transcription(rec, source, provider=provider)
     assert rec.status == "failed"
-    assert expected in rec.content_text()
-    assert "outcome is unknown" not in rec.content_text()
+    assert rec.content_text() == ""
+    assert expected in rec.media_error
+    assert "outcome is unknown" not in rec.media_error
     assert call.await_count == 1
     assert store.get(job.id).next_retry_at == ""
 

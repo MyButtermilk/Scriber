@@ -535,6 +535,7 @@ class _WebApiRuntimeDiagnosticsMixin:
             summary_status=data.get("summaryStatus", "idle"),
             summary_error=str(data.get("summaryError", "") or ""),
             summary_updated_at=str(data.get("summaryUpdatedAt", "") or ""),
+            media_error=str(data.get("mediaError", "") or ""),
             _preview=str(data.get("preview", "") or data.get("_previewText", "") or ""),
             _content_loaded=True,
             _summary_loaded=True,

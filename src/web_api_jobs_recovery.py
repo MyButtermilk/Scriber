@@ -550,9 +550,7 @@ class _WebApiJobsRecoveryMixin:
                 raise
             except Exception as exc:
                 if not await self._schedule_retry_if_allowed(rec, exc):
-                    rec.status = "failed"
-                    rec.step = "Failed"
-                    rec.append_final_text(f"[Error] {exc}")
+                    rec.fail_media(self._provider_user_error(exc, provider=provider or "").message)
                 rec.updated_at = _wa().datetime.now().isoformat()
                 await self._save_transcript_to_db_async(
                     rec,
@@ -575,11 +573,11 @@ class _WebApiJobsRecoveryMixin:
                     await self._finalize_canceled_background_job(rec)
                 raise
             except Exception as exc:
-                _wa().logger.exception("YouTube background job failed outside the transcription runner")
+                _wa().logger.error(
+                    "YouTube background job failed outside the transcription runner ({})", type(exc).__name__
+                )
                 if not await self._schedule_retry_if_allowed(rec, exc):
-                    rec.status = "failed"
-                    rec.step = "Failed"
-                    rec.append_final_text(f"[Error] {exc}")
+                    rec.fail_media(self._provider_user_error(exc, provider=provider or "").message)
                 rec.updated_at = _wa().datetime.now().isoformat()
                 await self._save_transcript_to_db_async(
                     rec,
@@ -627,9 +625,7 @@ class _WebApiJobsRecoveryMixin:
                 raise
             except Exception as exc:
                 if not await self._schedule_retry_if_allowed(rec, exc):
-                    rec.status = "failed"
-                    rec.step = "Failed"
-                    rec.append_final_text(f"[Error] {self._provider_user_error(exc, provider='').message}")
+                    rec.fail_media(self._provider_user_error(exc, provider="").message)
                 self._emit_workflow_event(
                     message="File job admission failed",
                     event="api.job.admission_failed",
@@ -729,10 +725,7 @@ class _WebApiJobsRecoveryMixin:
                 authoritative.processing_started_at = processing_started_at
             for record_field in fields(TranscriptRecord):
                 setattr(rec, record_field.name, getattr(authoritative, record_field.name))
-        rec.status = "failed"
-        rec.step = "Failed"
-        rec.append_final_text(f"[Error] {message}")
-        rec.updated_at = _wa().datetime.now().isoformat()
+        rec.fail_media(message)
         await self._transition_terminal_parent_to_db_async(rec)
         await self._settle_terminal_background_job(rec, cleanup_reason="resume_failed")
         await self._broadcast_history_updated(record=rec, reason="job_failed")

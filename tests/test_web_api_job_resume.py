@@ -374,7 +374,8 @@ async def test_resume_file_job_without_source_marks_failed(isolated_recovery_dat
     rec = ctl._get_history_record("tx-resume-file-missing")
     assert rec is not None
     assert rec.status == "failed"
-    assert "no longer available" in rec.content.lower()
+    assert rec.content_text() == "stale projection"
+    assert "no longer available" in rec.media_error.lower()
     job = store.get_by_transcript_id("tx-resume-file-missing")
     assert job is not None
     assert job.status == JobStatus.FAILED
@@ -1021,7 +1022,8 @@ async def test_startup_unbound_provider_results_fail_closed(
         assert persisted_job.provider_result_attempt_id == ""
         failed_projection = database.get_transcript(transcript_id)
         assert failed_projection is not None
-        assert "automatic replay was disabled" in failed_projection["content"]
+        assert "automatic replay was disabled" in failed_projection["mediaError"]
+        assert "automatic replay was disabled" not in failed_projection["content"]
         assert all(
             ctl._transcript_artifacts.require_attempt(attempt_id).state == AttemptState.PROVIDER_RESULT_READY
             for attempt_id in attempt_ids

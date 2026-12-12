@@ -249,9 +249,8 @@ class _WebApiYoutubeMixin:
             # turning a successful File or YouTube transcription into a failed
             # job.
             _wa().logger.warning(
-                "Optional local speaker separation failed; keeping the provider transcript unchanged: {}: {}",
+                "Optional local speaker separation failed, keeping the provider transcript unchanged ({})",
                 type(exc).__name__,
-                str(exc),
             )
             return []
         rendered = format_speaker_transcript(segments)
@@ -427,7 +426,7 @@ class _WebApiYoutubeMixin:
                 _wa().logger.warning(
                     "YouTube captions unavailable for {} ({}); falling back to audio transcription",
                     rec.id,
-                    caption_error,
+                    type(caption_error).__name__,
                 )
             if captions is not None and captions.cues:
                 self._publish_media_progress(rec, "finalizing")

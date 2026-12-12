@@ -131,11 +131,14 @@ def init_database() -> None:
                 summary_format TEXT DEFAULT 'markdown',
                 summary_status TEXT DEFAULT 'idle',
                 summary_error TEXT DEFAULT '',
-                summary_updated_at TEXT DEFAULT ''
+                summary_updated_at TEXT DEFAULT '',
+                media_error TEXT DEFAULT ''
             )
         """)
         # Migration: add columns for existing databases.
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(transcripts)").fetchall()}
+        if "media_error" not in cols:
+            conn.execute("ALTER TABLE transcripts ADD COLUMN media_error TEXT DEFAULT ''")
         if "preview" not in cols:
             conn.execute("ALTER TABLE transcripts ADD COLUMN preview TEXT DEFAULT ''")
         if "summary_status" not in cols:
@@ -254,6 +257,7 @@ def _transcript_fields(data: dict[str, Any], status: str) -> tuple[Any, ...]:
         data.get("summaryStatus", "completed" if summary else "idle"),
         data.get("summaryError", ""),
         data.get("summaryUpdatedAt", ""),
+        data.get("mediaError", "") if status == "failed" and data.get("type") in ("file", "youtube") else "",
     )
 
 
@@ -269,8 +273,8 @@ def save_transcript(record: Any) -> None:
                 INSERT INTO transcripts
                 (id, title, date, duration, status, type, language, step,
                  source_url, channel, thumbnail_url, content, preview, created_at, updated_at,
-                 summary, summary_format, summary_status, summary_error, summary_updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 summary, summary_format, summary_status, summary_error, summary_updated_at, media_error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     date = excluded.date,
@@ -290,7 +294,8 @@ def save_transcript(record: Any) -> None:
                     summary_format = excluded.summary_format,
                     summary_status = excluded.summary_status,
                     summary_error = excluded.summary_error,
-                    summary_updated_at = excluded.summary_updated_at
+                    summary_updated_at = excluded.summary_updated_at,
+                    media_error = excluded.media_error
             """,
                 (transcript_id, *fields),
             )
@@ -326,7 +331,7 @@ def save_transcript_terminal_transition(record: Any) -> bool:
                 language = ?, step = ?, source_url = ?, channel = ?,
                 thumbnail_url = ?, content = ?, preview = ?, created_at = ?,
                 updated_at = ?, summary = ?, summary_format = ?,
-                summary_status = ?, summary_error = ?, summary_updated_at = ?
+                summary_status = ?, summary_error = ?, summary_updated_at = ?, media_error = ?
             WHERE id = ? AND status = 'processing'
             """,
             (*fields, transcript_id),
@@ -348,6 +353,7 @@ def save_transcript_terminal_transition(record: Any) -> bool:
 _TRANSCRIPT_COLUMNS = """
     t.id, t.title, t.date, t.duration, t.status, t.type, t.language, t.step,
     t.source_url AS sourceUrl, t.channel, t.thumbnail_url AS thumbnailUrl,
+    CASE WHEN t.status = 'failed' THEN COALESCE(t.media_error, '') ELSE '' END AS mediaError,
     t.created_at AS createdAt, t.updated_at AS updatedAt,
     COALESCE(NULLIF(t.summary_format, ''), 'markdown') AS summaryFormat,
     COALESCE(t.summary_error, '') AS summaryError,

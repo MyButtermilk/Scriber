@@ -60,9 +60,10 @@ async def test_file_transcription_timeout_marks_failed(monkeypatch, tmp_path, pr
         await asyncio.gather(task, return_exceptions=True)
 
     assert rec.status == "failed"
-    assert rec.content == "[Timeout] File transcription timed out. Please try again."
-    assert "private transcript" not in rec.content
-    assert "token=secret" not in rec.content
+    assert rec.content_text() == ""
+    assert rec.media_error == "File transcription timed out."
+    assert "private transcript" not in repr(rec.to_public(include_content=True))
+    assert "token=secret" not in repr(rec.to_public(include_content=True))
 
 
 @pytest.mark.asyncio
@@ -86,4 +87,5 @@ async def test_youtube_download_timeout_marks_failed(monkeypatch):
         await asyncio.gather(task, return_exceptions=True)
 
     assert rec.status == "failed"
-    assert "[Timeout] YouTube download timed out" in rec.content
+    assert rec.content_text() == ""
+    assert rec.media_error == "YouTube download timed out."

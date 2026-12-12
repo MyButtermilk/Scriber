@@ -1436,43 +1436,41 @@ class _WebApiFileMediaMixin:
         if await self._schedule_retry_if_allowed(rec, retry_error):
             return
 
-        rec.status = "failed"
-        rec.step = "Failed to save transcript" if storage else "Failed"
         meta = {"error_type": type(exc).__name__}
         category = classify_error_message(str(exc))
+        message = f"{label} transcription failed"
         if storage:
-            detail = str(exc) if youtube else "Failed to save transcript. Retry local completion."
-            rec.append_final_text(f"[Storage error] {detail}")
+            detail = "Failed to save transcript."
             message = f"{label} transcript persistence failed"
             category = ErrorCategory.INTERNAL_BUG
         elif download:
-            rec.append_final_text(f"[Download error] {exc}")
+            detail = exc.public_message()
             message = "YouTube download failed"
         elif isinstance(exc, TimeoutError):
-            detail = str(exc) if youtube else "File transcription timed out. Please try again."
-            rec.append_final_text(f"[Timeout] {detail}")
+            subject = "YouTube download" if youtube and not provider_phase else f"{label} transcription"
+            detail = f"{subject} timed out."
             message = f"{label} transcription timed out"
-        elif isinstance(exc, (ValueError, ImportError)):
-            if youtube or isinstance(exc, _TranscriptionValidationError):
-                detail = str(exc)
-            else:
-                detail = self._provider_user_error(exc, provider=provider).message
-            if not youtube and isinstance(exc, _TranscriptionValidationError):
-                category = ErrorCategory.AUDIO_INVALID
-            rec.append_final_text(f"[Error] {detail}")
-            message = f"{label} transcription failed"
+        elif isinstance(exc, ProviderRequestAcceptanceUnknown):
+            detail = "The provider request outcome is unknown. Automatic replay was disabled."
+        elif isinstance(exc, _TranscriptionValidationError):
+            detail = str(exc)
+            category = ErrorCategory.AUDIO_INVALID
+        elif isinstance(exc, OSError) and (exc.errno == 28 or getattr(exc, "winerror", None) == 112):
+            detail = "Not enough disk space."
+        elif str(exc) in (
+            "Uploaded file not found",
+            "The original transcription source is no longer available",
+            "The frozen provider/model route has no verified batch audio capability.",
+        ):
+            detail = str(exc)
         else:
-            message = f"{label} job failed"
-            if not youtube or isinstance(exc, ProviderTransportError):
-                public_error = self._provider_user_error(exc, provider=provider)
-                detail = public_error.message
-                category = public_error.category
-                message = f"{message}: {detail}"
-            else:
-                detail = str(exc)
-            rec.append_final_text(f"[Error] {detail}")
+            public_error = self._provider_user_error(exc, provider=provider)
+            detail = public_error.message
+            category = public_error.category
             if isinstance(exc, ProviderTransportError):
                 meta.update(exc.diagnostic_metadata())
+
+        rec.fail_media(detail, step="Failed to save transcript" if storage else "Failed")
 
         self._emit_workflow_event(
             message=message,

@@ -200,6 +200,13 @@
   all task owners have released it, through a durable
   `purge_pending -> purged` transition, and retain a non-sensitive asset
   tombstone. Public transcript metadata must never expose absolute local paths.
+- Failed File and YouTube jobs save an application-authored recovery hint in
+  `media_error` and expose it as `mediaError` on detail and history records.
+  Keep provider payloads, extractor output, local paths and URLs out of this
+  field. Only actual speech belongs in the transcript body, previews, exports
+  and full-text index. Clear the hint on a new attempt. Existing records stay
+  untouched during migration. The reader can recognize a legacy failure-only
+  marker when the field is empty. Never infer a cause from arbitrary speech.
 - Meeting live-STT timestamps use the sent-audio-to-Meeting-clock span map.
   Backpressure may discard live preview frames while durable capture continues;
   provider time is then discontinuous relative to the Meeting clock. Keep span

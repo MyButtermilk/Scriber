@@ -58,6 +58,49 @@ def record(transcript_id="file-1", kind="file"):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "failure", "hint"),
+    [
+        ("file", TimeoutError("private response?token=secret"), "timed out"),
+        ("youtube", YouTubeDownloadError("Private video at https://private.url/?token=secret"), "private video"),
+        ("youtube", YouTubeDownloadError("Sign in to confirm your age: token=secret"), "sign-in"),
+        ("youtube", YouTubeDownloadError("socket.gaierror: getaddrinfo failed token=secret"), "connect"),
+        ("youtube", RuntimeError("private response?token=secret"), ""),
+    ],
+)
+async def test_media_failure_keeps_speech_and_separates_recovery_hints(controller, monkeypatch, kind, failure, hint):
+    rec = record("failed-media", kind)
+    database.save_transcript(rec)
+    rec.append_final_text("[Error] is a word from the recording.")
+    rec.append_final_text("These are the last words.")
+    expected = "[Error] is a word from the recording.\n\nThese are the last words."
+    monkeypatch.setattr(controller, "_schedule_retry_if_allowed", AsyncMock(return_value=False))
+    await controller._fail_media_transcription(
+        rec,
+        failure,
+        workflow=kind,
+        provider="soniox",
+        provider_phase=False,
+        provider_result_received=False,
+    )
+    assert rec.content_text() == expected
+    assert database.save_transcript_terminal_transition(rec)
+    detail = await controller.get_transcript(rec.id)
+    history = await controller.list_transcripts()
+    assert detail["content"] == expected
+    assert detail["mediaError"] and hint in detail["mediaError"].lower()
+    assert "secret" not in repr(detail)
+    assert "secret" not in repr(history)
+    assert history["items"][0]["mediaError"] == detail["mediaError"]
+    assert history["items"][0]["preview"] == " ".join(expected.split())
+    assert database.search_transcript_metadata("secret")["total"] == 0
+    restored = controller._record_from_persisted_data(detail)
+    assert restored.media_error == detail["mediaError"]
+    restored.reset_transcription_attempt()
+    assert not restored.media_error
+
+
 def test_snapshot_clock_is_stable_until_a_new_measurement(monkeypatch):
     clock = Mock(return_value=100)
     monkeypatch.setattr("src.core.media_progress.time", SimpleNamespace(monotonic=clock))

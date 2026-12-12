@@ -56,6 +56,7 @@ class TranscriptRecord:
     summary_status: SummaryStatus = "idle"
     summary_error: str = ""
     summary_updated_at: str = ""
+    media_error: str = ""
 
     _started_at_monotonic: float | None = None
     _last_segment: str = ""
@@ -125,6 +126,7 @@ class TranscriptRecord:
             "summaryError": self.summary_error,
             "summaryUpdatedAt": self.summary_updated_at,
             "summaryFormat": self.summary_format,
+            "mediaError": self.media_error if self.status == "failed" else "",
         }
 
         content = self.content_text() if include_content or not self._preview else self.content
@@ -207,9 +209,17 @@ class TranscriptRecord:
         self._preview_has_more = False
         self.append_final_text(text)
 
+    def fail_media(self, public_message: str, *, step: str = "Failed") -> None:
+        """Keep application-authored recovery information out of speech, preview, export and search."""
+        self.status = "failed"
+        self.step = step
+        self.media_error = public_message
+        self.updated_at = _wa().datetime.now().isoformat()
+
     def reset_transcription_attempt(self) -> None:
         """Discard provider output that belongs to an unsuccessful attempt."""
         self._media_progress = MediaProgress()
+        self.media_error = ""
         self.replace_content("")
         self.summary = ""
         self.summary_format = "markdown"

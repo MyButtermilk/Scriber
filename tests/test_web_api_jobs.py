@@ -5102,7 +5102,8 @@ async def test_file_transcription_empty_provider_result_fails_job(monkeypatch, t
 
     assert rec.status == "failed"
     assert rec.step == "Failed"
-    assert "provider returned no transcript text" in rec.content
+    assert rec.content_text() == ""
+    assert "provider returned no transcript text" in rec.media_error
     assert save_mock.await_count >= 1
     assert broadcast_mock.await_count >= 1
     assert file_path.exists(), "source files outside Scriber's upload workspace must never be deleted"
@@ -5244,7 +5245,8 @@ async def test_youtube_transcription_empty_provider_result_fails_job(monkeypatch
 
     assert rec.status == "failed"
     assert rec.step == "Failed"
-    assert "provider returned no transcript text" in rec.content
+    assert rec.content_text() == ""
+    assert "provider returned no transcript text" in rec.media_error
     assert save_mock.await_count >= 1
     assert broadcast_mock.await_count >= 1
 
@@ -5825,7 +5827,8 @@ async def test_file_duration_limit_uses_concrete_frozen_route_model_before_pipel
     assert observed_routes == [("soniox", "stt-async-concrete-test")]
     pipeline_mock.assert_not_called()
     assert rec.status == "failed"
-    assert "up to 10 minutes" in rec.content
+    assert rec.content_text() == ""
+    assert "up to 10 minutes" in rec.media_error
 
 
 @pytest.mark.asyncio
@@ -5868,7 +5871,8 @@ async def test_youtube_duration_limit_is_checked_after_real_audio_download(monke
     register_asset.assert_not_awaited()
     pipeline_mock.assert_not_called()
     assert rec.status == "failed"
-    assert "up to 10 minutes" in rec.content
+    assert rec.content_text() == ""
+    assert "up to 10 minutes" in rec.media_error
 
 
 @pytest.mark.asyncio
