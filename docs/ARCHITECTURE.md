@@ -1503,9 +1503,9 @@ tests.
 
 Key modules:
 
-- `Frontend/client/src/App.tsx`: Wouter routes. Live Mic, Meetings, YouTube,
-  File, and Settings are eager because they are primary desktop tabs; Debug
-  Console, transcript detail, and not-found remain lazy.
+- `Frontend/client/src/App.tsx` loads the primary Wouter routes for Live Mic,
+  Meetings, YouTube, File, Podcasts and Settings eagerly. Debug Console,
+  transcript detail and not-found load on demand.
 - `Frontend/client/src/pages/LiveMic.tsx`: live recording UI, canvas waveform,
   durable elapsed-time presentation, retained last-transcript preview, and
   transcript-excerpt history cards.
@@ -1517,10 +1517,17 @@ Key modules:
   active-segment, search/filter, wrap, and marker-position policy;
   `MeetingReviewToolbar` owns the matching controls without taking audio or
   persistence ownership from the page/controller boundaries.
-- `Frontend/client/src/pages/Youtube.tsx`: YouTube search, URL workflow,
-  explicit loading/empty/start states, recent videos, and thumbnail display.
-- `Frontend/client/src/pages/FileTranscribe.tsx`: file upload and drag/drop,
-  inline rejection feedback, provider-aware limits, and processing queue.
+- `Frontend/client/src/pages/Youtube.tsx` separates opening a source from
+  starting a job. The paste control reads the clipboard only on request.
+  `lib/youtube-source.ts` validates links in results, history and detail.
+- `Frontend/client/src/pages/FileTranscribe.tsx` owns file selection and drop,
+  rejection feedback and provider-aware limits. The processing queue follows
+  the unfiltered query so a history search keeps active jobs in reach.
+- `Frontend/client/src/pages/Podcasts.tsx` keeps a single player for the
+  selected subscription. Directory input, RSS entry and filtering cannot
+  replace its stream. Only an explicit Listen action mounts the media.
+  `components/audio-player.tsx` uses browser media events for the timeline
+  and limits seeking to the ranges made available by the audio source.
 - `Frontend/client/src/components/transcription-history-toolbar.tsx`: shared
   count, search, and list/grid controls for Live Mic, YouTube, and File history.
 - `Frontend/client/src/pages/DebugConsole.tsx`: token-protected log viewer,

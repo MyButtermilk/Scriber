@@ -344,6 +344,11 @@
   Sidebar attention counts deduplicate their overlap; their description exposes
   both counts. Keep read and played indicators independent, and never treat
   merely displaying the episode list as consuming a ready episode.
+  Listening starts on demand. Record playback on the media element's
+  `playing` event. A filter, page change or directory lookup keeps the stream
+  alive for that podcast. The active row can remain on its original unread
+  page while the player is open. Changing podcasts closes the player.
+  Both directory and RSS subscriptions pass the chosen `autoProcess` value.
 
 - `browser-extension/chrome/`: loadable Manifest V3 extension for the
   user-initiated YouTube-to-Scriber handoff. It extracts only the current public

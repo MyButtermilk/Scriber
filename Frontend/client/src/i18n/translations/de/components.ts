@@ -2,6 +2,16 @@ import type { TranslationCatalog } from "@/i18n/types";
 
 export const componentTranslations = {
   Actions: "Aktionen",
+  "Pause playback": "Wiedergabe pausieren",
+  "Retry playback": "Wiedergabe erneut versuchen",
+  "Play audio": "Audio abspielen",
+  "Back 15 seconds": "15 Sekunden zurück",
+  "Forward 30 seconds": "30 Sekunden vor",
+  "Playback position": "Wiedergabeposition",
+  "Playback speed": "Wiedergabegeschwindigkeit",
+  Mute: "Stummschalten",
+  Unmute: "Ton einschalten",
+  Volume: "Lautstärke",
   "Failed to load settings": "Einstellungen konnten nicht geladen werden",
   "Failed to load transcripts": "Transkripte konnten nicht geladen werden",
   "File upload": "Datei-Upload",

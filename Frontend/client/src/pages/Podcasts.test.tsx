@@ -467,7 +467,10 @@ describe("Podcasts", () => {
     );
     await waitFor(() => expect(request.mock.calls.filter(([method]) => method === "GET")).toHaveLength(2));
     fireEvent.playing(audio);
-    await screen.findByText("Understanding tomorrow");
+    const player = screen.getByRole("region", { name: "Playback" });
+    expect(within(player).getByRole("heading", { name: ready.title })).toBeVisible();
+    expect(player.querySelector("audio")).toBe(audio);
+    expect(within(screen.getByRole("article")).getByRole("heading", { name: ready.title })).toBeVisible();
     expect(request.mock.calls.filter(([method]) => method === "PATCH")).toHaveLength(1);
   });
 
@@ -509,6 +512,54 @@ describe("Podcasts", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close player" }));
     expect(await screen.findByText(/You're all caught up/)).toBeVisible();
+  });
+
+  it("keeps the stream in the same podcast without mixing rows across filters", async () => {
+    const ready = episode({ status: "completed", transcriptId: "d".repeat(32), isUnread: true });
+    const another = episode({ id: "c".repeat(32), status: "completed", title: "Not yet read", isUnread: true });
+    request.mockImplementation(async (_method: string, path: string) => ({
+      json: async () => (path.includes("view=unread") ? { items: [another], total: 1 } : { items: [ready], total: 1 }),
+    }));
+    const { container } = mount([subscription({ unreadCount: 1, attentionCount: 1 })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
+    const stream = container.querySelector("audio")!;
+    expect(screen.getByRole("button", { name: "Play audio" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Still open (1)" }));
+    expect(await screen.findByRole("heading", { name: another.title })).toBeVisible();
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(container.querySelector("audio")).toBe(stream);
+    fireEvent.click(screen.getByRole("button", { name: "All episodes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Go to player" }));
+    expect(screen.getByRole("button", { name: "Play audio" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Close player" }));
+    await waitFor(() => expect(container.querySelector("audio")).toBeNull());
+    expect(request.mock.calls.every(([method]) => method === "GET")).toBe(true);
+  });
+
+  it("can subscribe to RSS without starting automatic processing", async () => {
+    request.mockResolvedValue({ json: async () => ({ id: "e".repeat(32) }) });
+    mount();
+    await screen.findByText("Your next good listen starts here");
+    const directory = screen.getByRole("textbox", { name: "Find a podcast" });
+    fireEvent.change(directory, { target: { value: "local draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
+    const feed = screen.getByRole("textbox", { name: "Podcast RSS feed URL" });
+    expect(feed).toHaveFocus();
+    fireEvent.change(feed, { target: { value: "https://example.com/show.xml" } });
+    fireEvent.click(screen.getByRole("switch", { name: "Transcribe new episodes automatically" }));
+    fireEvent.keyDown(feed, { key: "Escape" });
+    expect(directory).toHaveValue("local draft");
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
+    fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        "POST",
+        "/api/podcasts/subscriptions",
+        { feedUrl: "https://example.com/show.xml", autoProcess: false },
+        { timeoutMs: 60_000 },
+      ),
+    );
   });
 
   it("returns to the preceding unread page after its last episode leaves the filter", async () => {

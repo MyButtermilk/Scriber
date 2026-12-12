@@ -40,6 +40,7 @@ ROUTE_EXPECTATIONS: dict[str, list[str]] = {
     "/": ["Live Transcription", "Recent Recordings"],
     "/youtube": ["YouTube transcription", "Recent videos"],
     "/file": ["File transcription", "Recent files"],
+    "/podcasts": ["Podcasts", "Your subscriptions", "Der Markt am alten Hafen"],
     "/meetings": ["Meeting workspace", "Meetings", "Start meeting"],
     "/debug": [
         "Debug Console",
@@ -70,13 +71,25 @@ ROUTE_EXPECTATIONS: dict[str, list[str]] = {
     ],
 }
 
-FAST_TAB_SWITCH_SEQUENCE = ["/youtube", "/file", "/meetings", "/settings", "/", "/youtube", "/meetings", "/file", "/"]
+FAST_TAB_SWITCH_SEQUENCE = [
+    "/youtube",
+    "/file",
+    "/podcasts",
+    "/meetings",
+    "/settings",
+    "/",
+    "/youtube",
+    "/meetings",
+    "/file",
+    "/",
+]
 
 PRIMARY_TAB_SHELLS = [
     ("/", "live-mic"),
     ("/meetings", "meetings"),
     ("/youtube", "youtube"),
     ("/file", "file"),
+    ("/podcasts", "podcasts"),
     ("/debug", "console"),
     ("/settings", "settings"),
 ]
@@ -125,6 +138,8 @@ class FrontendSmokeBackend:
         self.cancel_counts: dict[str, int] = {}
         self.settings_patches: list[dict[str, Any]] = []
         self.settings_get_count = 0
+        self.podcast_streams: list[str] = []
+        self.podcast_progress: list[dict[str, Any]] = []
         self.live_mic_state: dict[str, Any] = {
             "apiVersion": "1",
             "type": "state",
@@ -237,6 +252,8 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/settings", self.get_settings)
         app.router.add_get("/api/podcasts", self.podcasts)
         app.router.add_get("/api/podcasts/subscriptions/{id}/episodes", self.podcast_episodes)
+        app.router.add_get("/api/podcasts/episodes/{id}/audio", self.podcast_audio)
+        app.router.add_patch("/api/podcasts/episodes/{id}", self.podcast_mark)
         app.router.add_put("/api/settings", self.put_settings)
         app.router.add_get("/api/state", self.live_mic_get_state)
         app.router.add_post("/api/live-mic/start", self.live_mic_start)
@@ -413,8 +430,9 @@ class FrontendSmokeBackend:
                 "id": f"{index:032x}",
                 "title": title,
                 "author": author,
-                "description": "",
+                "description": "Geschichten aus dem Viertel und Gespräche mit seinen Bewohnern.",
                 "feedUrl": f"https://example.invalid/{index}/feed",
+                "hasArtwork": False,
                 "autoProcess": index == 1,
                 "lastCheckedAt": self.processing_started_at,
                 "error": "",
@@ -462,6 +480,29 @@ class FrontendSmokeBackend:
             if not index or request.query.get("view") != "unread"
         ]
         return web.json_response({"items": items, "total": len(items)})
+
+    async def podcast_audio(self, request: web.Request) -> web.Response:
+        self.podcast_streams.append(request.match_info["id"])
+        output = io.BytesIO()
+        with wave.open(output, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(8_000)
+            writer.writeframes(bytes(8_000 * 2 * 75))
+        data = output.getvalue()
+        if int(request.match_info["id"], 16) == 11:
+            return web.Response(body=data, content_type="audio/wav")
+        headers = {"Accept-Ranges": "bytes"}
+        start = request.http_range.start
+        if start is not None:
+            end = min(len(data), request.http_range.stop or len(data))
+            headers["Content-Range"] = f"bytes {start}-{end - 1}/{len(data)}"
+            return web.Response(body=data[start:end], headers=headers, status=206, content_type="audio/wav")
+        return web.Response(body=data, headers=headers, content_type="audio/wav")
+
+    async def podcast_mark(self, request: web.Request) -> web.Response:
+        self.podcast_progress.append({"id": request.match_info["id"], "body": await request.json()})
+        return web.json_response({"ok": True})
 
     async def get_settings(self, request: web.Request) -> web.Response:
         self.settings_get_count += 1
@@ -3022,6 +3063,132 @@ async def exercise_fast_tab_switch(
         "transitions": transitions,
         "screenshot": screenshot_path,
     }
+
+
+async def exercise_podcast_player(
+    cdp: CdpClient, *, backend: FrontendSmokeBackend, timeout_sec: float, screenshot_dir: Path | None
+) -> dict[str, Any]:
+    """Exercise a real, silent stream with pointer and keyboard controls."""
+    if backend.podcast_streams or backend.podcast_progress:
+        raise RuntimeError("The podcast page requested audio or marked progress before Listen")
+
+    async def click(label: str) -> None:
+        await click_visible_target(cdp, label=label, selector=f'button[aria-label="{label}"]', timeout_sec=timeout_sec)
+
+    await click("Listen")
+    await wait_for_interaction_state(
+        cdp,
+        label="podcast-playing",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const el = document.querySelector('.podcast-player audio');
+          return {ok: el?.duration === 75 && !el.paused && el.currentTime > 0.02, error: el?.error?.message};
+        })()""",
+    )
+    await click("Pause playback")
+    await click("Forward 30 seconds")
+    await click("Back 15 seconds")
+    await cdp.evaluate(
+        """(() => {
+          const el = document.querySelector('audio');
+          window.__podcastStream = el;
+          window.__scriberSmoke.pausedAt = el.currentTime;
+          document.querySelector('[aria-label="Playback position"]').focus();
+        })()""",
+        timeout=5,
+    )
+    for event_type in ("keyDown", "keyUp"):
+        await cdp.call(
+            "Input.dispatchKeyEvent",
+            {
+                "type": event_type,
+                "key": "ArrowRight",
+                "code": "ArrowRight",
+                "windowsVirtualKeyCode": 39,
+            },
+            timeout=5,
+        )
+    await click_visible_button(cdp, label="Still open (1)", timeout_sec=timeout_sec)
+    state = await wait_for_interaction_state(
+        cdp,
+        label="podcast-filter-preserves-stream",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const audio = document.querySelector('audio');
+          const stream = window.__podcastStream;
+          const {pausedAt} = window.__scriberSmoke;
+          return {
+            ok: audio === stream && audio.paused && pausedAt >= 15 && pausedAt < 25 &&
+              audio.currentTime > pausedAt && document.querySelectorAll('.podcast-episode').length === 1,
+            pausedAt, position: audio?.currentTime, sameStream: audio === stream, paused: audio?.paused,
+            seekable: audio?.seekable.length ? audio.seekable.end(audio.seekable.length-1) : 0,
+            rows: document.querySelectorAll('.podcast-episode').length
+          };
+        })()""",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="podcast-player")
+    try:
+        for width in (320, 390, 720):
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": width, "height": 730, "deviceScaleFactor": 1, "mobile": False},
+                timeout=5,
+            )
+            await wait_for_interaction_state(
+                cdp,
+                label=f"podcast-player-{width}",
+                timeout_sec=timeout_sec,
+                expression="""(() => {
+                  const panel = document.querySelector('.podcast-player');
+                  const rect = panel.getBoundingClientRect();
+                  const controls = panel.querySelectorAll('button, input, select');
+                  const visible = [...controls].every(node => {
+                    const {top, left, right, bottom, width} = node.getBoundingClientRect();
+                    return top >= 0 && bottom <= innerHeight && left >= 0 && right <= innerWidth && width > 0;
+                  });
+                  return {ok: visible && panel.scrollWidth <= panel.clientWidth + 1 &&
+                    rect.bottom <= innerHeight && window.__podcastStream === panel.querySelector('audio'),
+                    width: innerWidth, visible, playerWidth: rect.width, playerBottom: rect.bottom};
+                })()""",
+            )
+            if screenshot_dir:
+                await capture_page_screenshot(cdp, output_dir=screenshot_dir, label=f"podcast-player-{width}")
+        await click("Close player")
+        await wait_for_interaction_state(
+            cdp,
+            label="podcast-closed",
+            timeout_sec=timeout_sec,
+            expression="({ok: !document.querySelector('audio') && window.__podcastStream.paused})",
+        )
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride", {}, timeout=5)
+    await click_visible_button(cdp, label="All episodes", timeout_sec=timeout_sec)
+    await click_visible_target(
+        cdp,
+        label="podcast-progressive",
+        selector=".podcast-episode:nth-of-type(2) .episode-play",
+        timeout_sec=timeout_sec,
+    )
+    progressive = await wait_for_interaction_state(
+        cdp,
+        label="podcast-stream-limits",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const el = document.querySelector('.podcast-player audio');
+          const forward = document.querySelector('[aria-label="Forward 30 seconds"]');
+          const end = el?.seekable.length ? el.seekable.end(el.seekable.length-1) : 0;
+          return {ok: el?.currentTime > 0.1 && !el.paused &&
+            (end >= el.currentTime + 30 || forward?.disabled), end, disabled: forward?.disabled};
+        })()""",
+    )
+    await click("Close player")
+    expected = [f"{number:032x}" for number in (10, 11)]
+    if backend.podcast_streams != expected or backend.podcast_progress != [
+        {"id": episode_id, "body": {"played": True}} for episode_id in expected
+    ]:
+        raise RuntimeError(f"Unexpected podcast events: {backend.podcast_streams} / {backend.podcast_progress}")
+    return {"name": "podcast-playback", "ok": True, "state": state, "progressive": progressive}
 
 
 async def exercise_meeting_end_to_end(
@@ -7234,9 +7401,7 @@ async def exercise_rapid_theme_change(
     }
 
 
-async def exercise_history_return(
-    cdp: CdpClient, *, timeout_sec: float, filtered: bool
-) -> dict[str, Any]:
+async def exercise_history_return(cdp: CdpClient, *, timeout_sec: float, filtered: bool) -> dict[str, Any]:
     """Reopen a filtered result or a row several virtual screens down and go back."""
     suffix = "filtered" if filtered else "scrolled"
     await wait_for_interaction_state(
@@ -8260,7 +8425,8 @@ async def exercise_desktop_page_shell_layouts(
         ),
         default=999_999.0,
     )
-    page_intros_aligned = len(intro_measurements) == 5 and all(
+    expected_intros = {route for route, _shell in PRIMARY_TAB_SHELLS if route != "/debug"}
+    page_intros_aligned = {item["route"] for item in intro_measurements} == expected_intros and all(
         item.get("introMatchesContent") is True for item in intro_measurements
     )
     live = next((item for item in measured if item.get("route") == "/"), None)
@@ -8508,6 +8674,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     "/meetings": "meetings",
                     "/youtube": "youtube-transcription",
                     "/file": "file-transcription",
+                    "/podcasts": "podcasts",
                     "/debug": "debug-console",
                     "/settings": "settings",
                     "/transcript/file-00001": "transcript-detail",
@@ -8593,6 +8760,12 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                             backend=backend,
                             timeout_sec=args.page_timeout_sec,
                             screenshot_dir=Path(args.evidence_dir).resolve() if args.evidence_dir else None,
+                        )
+                    )
+                elif route == "/podcasts":
+                    interaction_checks.append(
+                        await exercise_podcast_player(
+                            cdp, backend=backend, timeout_sec=args.page_timeout_sec, screenshot_dir=screenshot_dir
                         )
                     )
                 elif route == "/debug":
@@ -8933,6 +9106,8 @@ def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:
                 {"name": "file-drag-drop", "ok": True},
             ]
             if route == "/file"
+            else [{"name": "podcast-playback", "ok": True}]
+            if route == "/podcasts"
             else [{"name": "meeting-end-to-end", "ok": True}]
             if route == "/meetings"
             else [{"name": "debug-console-actions", "ok": True}]
