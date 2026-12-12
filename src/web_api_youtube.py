@@ -502,9 +502,16 @@ class _WebApiYoutubeMixin:
                     rec.id,
                 )
 
-        if provider is None:
+        # Caption lookup can outlive a settings change. Check the original
+        # audio fallback only once captions and durable recovery are ruled out.
+        if frozen_route is not None:
+            provider = frozen_route.provider
+        elif provider is None:
             provider = self._select_available_provider()
-        _wa()._validate_provider_ready(provider)
+        if frozen_route is not None and provider == "onnx_local":
+            _wa()._validate_local_provider_ready(provider, model=frozen_route.model)
+        else:
+            _wa()._validate_provider_ready(provider)
         rec._youtube_stt_provider_used = provider
         route = frozen_route or self._freeze_background_provider_route(
             workload="youtube",

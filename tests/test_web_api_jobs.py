@@ -4914,6 +4914,49 @@ async def test_youtube_captions_skip_audio_download_and_stt_provider(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cohere_planned", [False, True], ids=["installed-parakeet", "missing-cohere"])
+async def test_youtube_audio_fallback_checks_frozen_local_model_after_settings_change(
+    monkeypatch, isolated_youtube_database, cohere_planned
+):
+    from src import cohere_model, onnx_stt
+
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    rec = _completed_record(transcript_type="youtube", tmp_path=isolated_youtube_database)
+    rec._youtube_prefer_captions = True
+    planned = cohere_model.MODEL_ID if cohere_planned else onnx_stt.DEFAULT_MODEL
+    selected = onnx_stt.DEFAULT_MODEL if cohere_planned else cohere_model.MODEL_ID
+    monkeypatch.setattr(Config, "ONNX_MODEL", planned)
+    monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+    monkeypatch.setattr(onnx_stt, "is_model_downloaded", lambda model: model == onnx_stt.DEFAULT_MODEL)
+    route = ctl._freeze_background_provider_route(workload="youtube", provider="onnx_local", language=rec.language)
+    ctl._scheduled_frozen_routes[rec.id] = route
+
+    async def no_captions(*_args, **_kwargs):
+        monkeypatch.setattr(Config, "ONNX_MODEL", selected)
+        return None
+
+    audio = AsyncMock(side_effect=YouTubeDownloadError("Synthetic download failure"))
+    monkeypatch.setattr(web_api, "download_youtube_transcript", no_captions)
+    monkeypatch.setattr(ctl, "_youtube_audio_source", audio)
+    try:
+        if cohere_planned:
+            with pytest.raises(RuntimeError) as error:
+                await ctl._run_youtube_transcription(rec, provider=route.provider)
+            assert str(error.value) == cohere_model.MISSING_ERROR
+            audio.assert_not_awaited()
+        else:
+            await ctl._run_youtube_transcription(rec, provider=route.provider)
+            audio.assert_awaited_once()
+            assert rec._youtube_stt_provider_used == "onnx_local"
+        assert route.model == planned
+        assert route.model != Config.ONNX_MODEL
+    finally:
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=0.5)
+        ctl.shutdown()
+        ctl.close_persistence_stores()
+
+
+@pytest.mark.asyncio
 async def test_youtube_audio_status_is_truthful_before_bytes_and_during_403_retry(
     monkeypatch,
     tmp_path,
