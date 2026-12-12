@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -54,6 +54,39 @@ describe("shared backend connection", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("only rerenders shared subscribers on a real connection change across 20 failed retries", () => {
+    const renders = vi.fn();
+    const receive = vi.fn();
+    function Subscriber() {
+      const { isConnected } = useSharedWebSocket(receive);
+      renders(isConnected);
+      return null;
+    }
+    const view = render(
+      <WebSocketProvider>
+        {Array.from({ length: 8 }, (_, key) => (
+          <Subscriber key={key} />
+        ))}
+      </WebSocketProvider>,
+    );
+    act(() => Socket.instances[0].open());
+    act(() => Socket.instances[0].close());
+    expect(renders.mock.calls.slice(-8)).toEqual(Array(8).fill([false]));
+    renders.mockClear();
+    for (let attempt = 1; attempt <= 20; attempt++) {
+      act(() => vi.advanceTimersByTime(30_000));
+      act(() => Socket.instances[attempt].close());
+    }
+    expect(renders).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(30_000));
+    const recovered = Socket.instances[21];
+    act(() => recovered.open());
+    expect(renders.mock.calls).toEqual(Array(8).fill([true]));
+    recovered.emit("state");
+    expect(receive).toHaveBeenCalledTimes(8);
+    view.unmount();
   });
 
   it("only sends high-rate meter samples to interested views and keeps direct subscribers compatible", () => {

@@ -234,7 +234,10 @@ interface WebSocketContextValue {
   send: (data: unknown) => void;
 }
 
-const WebSocketContext = createContext<WebSocketContextValue | null>(null);
+// Most views subscribe to connection edges and messages. A failed retry
+// changes neither, so only consumers of the retry counter should rerender.
+const WebSocketContext = createContext<Omit<WebSocketContextValue, "reconnectCount"> | null>(null);
+const ReconnectCountContext = createContext(0);
 
 interface WebSocketProviderProps {
   children: React.ReactNode;
@@ -399,14 +402,15 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
       }
     },
   });
-  const value = useMemo(
-    () => ({ isConnected, reconnectCount, subscribe, send }),
-    [isConnected, reconnectCount, subscribe, send],
+  const value = useMemo(() => ({ isConnected, subscribe, send }), [isConnected, subscribe, send]);
+  return (
+    <WebSocketContext.Provider value={value}>
+      <ReconnectCountContext.Provider value={reconnectCount}>{children}</ReconnectCountContext.Provider>
+    </WebSocketContext.Provider>
   );
-  return <WebSocketContext.Provider value={value}>{children}</WebSocketContext.Provider>;
 }
 
-export function useWebSocketContext(): WebSocketContextValue {
+function useSocketConnection() {
   const context = useContext(WebSocketContext);
   if (!context) {
     throw new Error("useWebSocketContext must be used within WebSocketProvider");
@@ -414,9 +418,15 @@ export function useWebSocketContext(): WebSocketContextValue {
   return context;
 }
 
+export function useWebSocketContext(): WebSocketContextValue {
+  const connection = useSocketConnection();
+  const reconnectCount = useContext(ReconnectCountContext);
+  return useMemo(() => ({ ...connection, reconnectCount }), [connection, reconnectCount]);
+}
+
 /** Only subscribe to high-rate samples when the consumer needs that stream. */
 export function useSharedWebSocket(onMessage: MessageHandler, subscription: Subscription = "events") {
-  const { isConnected, subscribe, send } = useWebSocketContext();
+  const { isConnected, subscribe, send } = useSocketConnection();
   const receive = useEffectEvent(onMessage);
   useEffect(() => subscribe((message) => receive(message), subscription), [subscribe, subscription]);
   return { isConnected, send };
