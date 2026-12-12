@@ -1,4 +1,5 @@
 import { isScriberId, type TranscriptHistoryItem } from "@/lib/api-types";
+import type { ChannelErrorCode } from "@/lib/youtube-channel";
 import { isFailureOnlyContent, requiresYouTubeSignIn } from "@/lib/request-errors";
 
 export type MediaRecoveryAction =
@@ -142,6 +143,39 @@ const help = {
     reason: "YouTube search needs a valid key with access to the YouTube Data API.",
     guidance: "In Settings, open API keys and check the YouTube key and its permissions.",
     action: "settings-keys",
+  },
+  channelKey: {
+    title: "Check the YouTube API key",
+    reason: "Loading channels requires access to the YouTube Data API.",
+    guidance: "In Settings, open API keys and check the YouTube key and its permissions.",
+    action: "settings-keys",
+  },
+  channelAccess: {
+    title: "YouTube denied access",
+    reason: "This channel or its videos may be restricted.",
+    guidance: "In Settings, open API keys and check the YouTube key and its permissions.",
+    action: "settings-keys",
+  },
+  channelQuota: {
+    title: "YouTube quota reached",
+    reason: "The YouTube Data API quota for this project has been used up.",
+    guidance: "Check the quota in the Google project or wait for it to reset.",
+    action: "settings-keys",
+  },
+  channelInvalid: {
+    title: "Check the channel link",
+    reason: "Scriber could not identify a YouTube channel.",
+    guidance: "Enter an @handle, a channel ID or an HTTPS link to a channel.",
+  },
+  channelMissing: {
+    title: "Channel not found",
+    reason: "This channel may have moved or been removed.",
+    guidance: "Check the channel on YouTube and copy its current link.",
+  },
+  channelTimeout: {
+    title: "Channel request timed out",
+    reason: "The channel did not load in time.",
+    guidance: "Check your internet connection and try again.",
   },
   missingKey: {
     title: "API key missing",
@@ -378,6 +412,25 @@ export interface MediaRecovery extends RecoveryText {
   kind: Issue;
 }
 export type MediaRecoveryText = (typeof help)[Issue]["title" | "reason" | "guidance"];
+
+const channelIssues = {
+  youtube_channel_invalid: "channelInvalid",
+  youtube_channel_not_found: "channelMissing",
+  youtube_api_key_missing: "channelKey",
+  youtube_api_key_invalid: "channelKey",
+  youtube_access_denied: "channelAccess",
+  youtube_quota_exceeded: "channelQuota",
+  youtube_offline: "offline",
+  youtube_timeout: "channelTimeout",
+  youtube_service_unreachable: "localService",
+  youtube_invalid_response: "service",
+  youtube_api_error: "service",
+} as const satisfies Record<ChannelErrorCode, Issue>;
+
+export function youtubeChannelRecovery(code: ChannelErrorCode): MediaRecovery {
+  const kind = channelIssues[code];
+  return { kind, ...help[kind] };
+}
 
 /** A retry after one of these outcomes can incur a second charge. */
 export function mayHaveStarted(recovery: MediaRecovery) {

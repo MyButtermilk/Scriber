@@ -1,21 +1,29 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type RefObject } from "react";
 import { ClipboardPaste, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useI18n } from "@/i18n";
+import { youtubeChannelQuery, youtubeChannelSource } from "@/lib/youtube-channel";
 import { normalizeYoutubeSourceUrl } from "@/lib/youtube-source";
 
 interface YoutubeSearchProps {
+  channels?: boolean;
+  fieldRef?: RefObject<HTMLInputElement | null>;
   query: string;
   busy: boolean;
   onChange: (value: string) => void;
   onSubmit: () => void;
 }
 
-export function YoutubeSearch({ query, busy, onChange, onSubmit }: YoutubeSearchProps) {
+export function YoutubeSearch({ channels = false, fieldRef, query, busy, onChange, onSubmit }: YoutubeSearchProps) {
   const { t } = useI18n();
-  const inputRef = useRef<HTMLInputElement>(null);
+  const channelLookup = channels || !!youtubeChannelQuery(query);
+  const inputId = channels ? "youtube-channel-search" : "youtube-source-search";
+  const submitLabel = channelLookup ? t("Preview channel") : t("Find video");
+  const busyLabel = channelLookup ? t("Loading channel") : t("Searching YouTube");
+  const localRef = useRef<HTMLInputElement>(null);
+  const inputRef = fieldRef ?? localRef;
   const [pasteMessage, setPasteMessage] = useState("");
   const pasteRequest = useRef(0);
 
@@ -39,9 +47,13 @@ export function YoutubeSearch({ query, busy, onChange, onSubmit }: YoutubeSearch
     try {
       const text = await navigator.clipboard.readText();
       if (!current()) return;
-      const link = normalizeYoutubeSourceUrl(text);
+      const channel = youtubeChannelQuery(text);
+      const link = channel ? youtubeChannelSource(channel) : !channels && normalizeYoutubeSourceUrl(text);
       if (link) updateQuery(link);
-      else setPasteMessage(t("No YouTube link found on the clipboard."));
+      else
+        setPasteMessage(
+          channels ? t("Copy a YouTube channel link or @handle first.") : t("No YouTube link found on the clipboard."),
+        );
     } catch {
       if (current()) setPasteMessage(t("Paste the link directly into the search field."));
     }
@@ -54,7 +66,7 @@ export function YoutubeSearch({ query, busy, onChange, onSubmit }: YoutubeSearch
         event.preventDefault();
         onSubmit();
       }}
-      aria-label={t("Find a YouTube video")}
+      aria-label={channels ? t("Find a YouTube channel") : t("Find a YouTube video")}
     >
       <div className="video-source-icon" aria-hidden="true">
         <svg viewBox="0 0 32 24" fill="none">
@@ -62,14 +74,14 @@ export function YoutubeSearch({ query, busy, onChange, onSubmit }: YoutubeSearch
           <path d="m13 7 8 5-8 5Z" fill="white" stroke="white" strokeLinejoin="round" />
         </svg>
       </div>
-      <label htmlFor="youtube-source-search">{t("YouTube URL or search terms")}</label>
+      <label htmlFor={inputId}>{channels ? t("YouTube channel") : t("YouTube URL or search terms")}</label>
       <div className="youtube-field neu-search-inset">
         <Input
-          id="youtube-source-search"
+          id={inputId}
           ref={inputRef}
           value={query}
           onChange={(event) => updateQuery(event.target.value)}
-          placeholder={t("Link, video title or channel")}
+          placeholder={channels ? t("@handle or channel link") : t("Link, video title or channel")}
           aria-describedby={pasteMessage ? "youtube-paste-message" : undefined}
           autoComplete="off"
           spellCheck={false}
@@ -82,7 +94,13 @@ export function YoutubeSearch({ query, busy, onChange, onSubmit }: YoutubeSearch
           className="min-w-0 flex-1 border-0 shadow-none focus-visible:ring-0"
         />
         {query ? (
-          <Button type="button" variant="ghost" size="icon" onClick={clear} aria-label={t("Clear YouTube search")}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            onClick={clear}
+            aria-label={channels ? t("Clear channel search") : t("Clear YouTube search")}
+          >
             <X aria-hidden="true" />
           </Button>
         ) : (
@@ -103,15 +121,22 @@ export function YoutubeSearch({ query, busy, onChange, onSubmit }: YoutubeSearch
         className="youtube-submit"
         disabled={!query.trim() || busy}
         type="submit"
-        aria-label={busy ? t("Searching YouTube") : t("Find video")}
+        aria-label={busy ? busyLabel : submitLabel}
         aria-busy={busy}
       >
         {busy ? <WavePhysicsLoader size="inline" /> : <Search aria-hidden="true" />}
-        {busy ? t("Searching") : t("Find video")}
+        {busy ? (channels ? busyLabel : t("Searching")) : submitLabel}
       </Button>
       {pasteMessage && (
         <p id="youtube-paste-message" role="status">
           {pasteMessage}
+        </p>
+      )}
+      {channels && (
+        <p className="youtube-local-note">
+          {t(
+            "Subscriptions stay on this device. Your YouTube account is unchanged. Transcription starts only when you click Transcribe and may incur charges.",
+          )}
         </p>
       )}
     </form>

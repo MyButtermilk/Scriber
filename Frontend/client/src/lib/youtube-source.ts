@@ -132,7 +132,14 @@ async function openYoutubeSourceUrl(url: string): Promise<void> {
 
 export function youtubeSourceLink(value: string | null | undefined) {
   const href = normalizeYoutubeSourceUrl(value);
-  if (!youtubeVideoId(href)) return null;
+  return youtubeVideoId(href) ? youtubeLink(href) : null;
+}
+
+export function youtubeChannelLink(channelId: unknown) {
+  return isYoutubeChannelId(channelId) ? youtubeLink("https://www.youtube.com/channel/" + channelId) : null;
+}
+
+function youtubeLink(href: string) {
   return {
     href,
     target: "_blank",

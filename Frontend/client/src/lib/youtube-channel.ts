@@ -22,7 +22,7 @@ const serviceCodes = {
   youtube_timeout: 504,
 } as const;
 
-type ChannelErrorCode =
+export type ChannelErrorCode =
   keyof typeof serviceCodes | "youtube_api_error" | "youtube_invalid_response" | "youtube_service_unreachable";
 
 function isServiceCode(code: unknown, status: number): code is keyof typeof serviceCodes {
@@ -57,7 +57,7 @@ const channelName = /^(?=[\p{L}\p{N}])[\p{L}\p{N}\p{M}._·-]{0,99}[\p{L}\p{N}\p{
 
 // Mirror parse_youtube_channel_source. Decode each path segment once and
 // discard tracking parameters. URL() would silently normalize dot segments.
-function channelSource(input: string): string {
+export function youtubeChannelSource(input: string): string {
   if (typeof input !== "string" || input.length > 4096 || Array.from(input).length > 2048) return "";
   const value = input.trim();
   if (value.startsWith("UC")) return isYoutubeChannelId(value) ? value : "";
@@ -78,6 +78,20 @@ function channelSource(input: string): string {
   if (count === 1) return channelName.test(kind.slice(1)) ? kind : "";
   if (kind === "channel" && isYoutubeChannelId(name)) return name;
   return kind === "user" && channelName.test(name) ? "https://www.youtube.com/user/" + name : "";
+}
+
+/** Route channel input to the private POST, including mistyped handles that
+ * should get channel-specific help instead of becoming a public search. */
+export function youtubeChannelQuery(input: string): string | null {
+  const value = input.trim();
+  const source = /^(?:(?:www|m)\.)?youtube\.com\//i.test(value) ? "https://" + value : value;
+  const identity = youtubeChannelSource(source);
+  if (identity) return identity;
+  return /^@|^UC[\w-]{22}[?#/]|^https?:\/\/(?:(?:www|m)\.)?youtube\.com(?::443)?\/(?:@|%40|(?:channel|user|c)\/)/i.test(
+    source,
+  )
+    ? source
+    : null;
 }
 
 function isPublished(value: string, now: number) {
@@ -125,7 +139,7 @@ function readChannel(payload: unknown, source: string): YoutubeChannel | null {
 /** One explicit lookup. The server has a 12-second budget for the complete page. */
 export async function fetchYoutubeChannel(source: string, signal: AbortSignal): Promise<YoutubeChannel> {
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-  const identity = channelSource(source);
+  const identity = youtubeChannelSource(source);
   if (!identity) throw new YoutubeChannelError("youtube_channel_invalid");
   let status = 0;
   let payload: unknown;

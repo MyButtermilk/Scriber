@@ -76,6 +76,23 @@ export const mediaRecoveryTranslations = {
   "Reopen Scriber. If the problem persists, check access to the selected service.":
     "Öffne Scriber erneut. Bleibt das Problem bestehen, prüfe den Zugang zum gewählten Dienst.",
   "Check the YouTube API key": "YouTube-API-Schlüssel prüfen",
+  "Loading channels requires access to the YouTube Data API.":
+    "Zum Laden von Kanälen braucht Scriber Zugriff auf die YouTube Data API.",
+  "YouTube denied access": "YouTube hat den Zugriff verweigert",
+  "This channel or its videos may be restricted.":
+    "Der Zugriff auf den Kanal oder seine Videos ist möglicherweise eingeschränkt.",
+  "YouTube quota reached": "YouTube-Kontingent ausgeschöpft",
+  "Check the channel link": "Kanallink prüfen",
+  "Scriber could not identify a YouTube channel.": "Scriber konnte keinen YouTube-Kanal erkennen.",
+  "Enter an @handle, a channel ID or an HTTPS link to a channel.":
+    "Gib einen @Namen, eine Kanal-ID oder einen HTTPS-Link zu einem Kanal ein.",
+  "Channel not found": "Kanal nicht gefunden",
+  "This channel may have moved or been removed.": "Der Kanal wurde möglicherweise verschoben oder entfernt.",
+  "Check the channel on YouTube and copy its current link.":
+    "Prüfe den Kanal auf YouTube und kopiere seinen aktuellen Link.",
+  "Channel request timed out": "Zeitüberschreitung beim Kanalabruf",
+  "The channel did not load in time.": "Der Kanal konnte nicht rechtzeitig geladen werden.",
+  "Check your internet connection and try again.": "Prüfe deine Internetverbindung und versuche es erneut.",
   "YouTube search needs a valid key with access to the YouTube Data API.":
     "Die Suche benötigt Zugriff auf die YouTube Data API.",
   "In Settings, open API keys and check the YouTube key and its permissions.":

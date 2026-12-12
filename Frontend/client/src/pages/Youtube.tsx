@@ -1,6 +1,7 @@
-import { Captions, Clock, ExternalLink, ThumbsUp, Eye, RotateCcw } from "lucide-react";
+import { Captions, CircleCheck, CirclePlus, Clock, ExternalLink, ThumbsUp, Eye, RotateCcw } from "lucide-react";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { YoutubeSearch } from "@/components/youtube-search";
+import { YoutubeChannelFeed, YoutubeChannelLookup } from "@/components/youtube-channels";
 import { VideoPlaceholder } from "@/components/video-placeholder";
 import { SectionHeading } from "@/components/ui/section-heading";
 import {
@@ -16,6 +17,8 @@ import { useState, useEffect, useMemo, useCallback, memo, useRef } from "react";
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { useYoutubeSubmission } from "@/hooks/use-youtube-submission";
+import { useYoutubeChannels } from "@/hooks/use-youtube-channels";
+import { youtubeChannelQuery } from "@/lib/youtube-channel";
 import { useOfflineHint } from "@/hooks/use-offline-hint";
 import { MediaHelp } from "@/components/media-help";
 import { YoutubeRecovery } from "@/components/youtube-recovery";
@@ -201,32 +204,59 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardP
   );
 });
 
-function VideoResult({
+const VideoResult = memo(function VideoResult({
   item,
   pending,
   starting,
   onStart,
+  onChannel,
+  subscribed,
+  isNew,
 }: {
   item: YouTubeSearchItem;
   pending: boolean;
   starting: boolean;
   onStart: (item: YouTubeSearchItem) => void;
+  onChannel?: (channelId: string) => void;
+  subscribed?: boolean;
+  isNew?: boolean;
 }) {
   const { t, formatNumber, formatFullDateTime, formatRelativeDate } = useI18n();
   const link = youtubeSourceLink(item.url);
   const title = item.title || t("Untitled");
   const published = item.publishedAt ? formatRelativeDate(item.publishedAt, { time: false }) : "";
   const channel = youtubeChannelLabel(item.channelTitle);
+  // youtubeSearchResults only retains a valid owner ID. A label alone
+  // cannot identify the channel to preview.
+  const channelId = item.channelId;
+  const action = !channel
+    ? t("Preview channel")
+    : subscribed
+      ? t("View subscribed channel {{channel}}", { channel })
+      : t("Preview {{channel}} to subscribe", { channel });
 
   return (
     <article className="youtube-result-card">
       <YoutubeThumbnail link={link} thumbnailUrl={item.thumbnailUrl} duration={item.duration} title={title} />
       <div className="min-w-0">
         <h3 title={title}>{title}</h3>
-        {(channel || published) && (
-          <p className="video-channel">
-            {channel}
-            {channel && published ? " · " : null}
+        {(channel || published || (channelId && onChannel)) && (
+          <p className="video-channel youtube-result-meta">
+            {isNew && <span className="youtube-new">{t("New")}</span>}
+            {channelId && onChannel ? (
+              <button
+                type="button"
+                className="youtube-channel-link"
+                aria-label={action}
+                title={action}
+                onClick={() => onChannel(channelId)}
+              >
+                {subscribed ? <CircleCheck aria-hidden="true" /> : <CirclePlus aria-hidden="true" />}
+                <span>{channel || action}</span>
+              </button>
+            ) : (
+              channel && <span>{channel}</span>
+            )}
             {published && (
               <time dateTime={item.publishedAt} title={formatFullDateTime(item.publishedAt)}>
                 {published}
@@ -264,10 +294,14 @@ function VideoResult({
       </Button>
     </article>
   );
-}
+});
 
 export default function Youtube() {
   const { formatNumber, t } = useI18n();
+  const channels = useYoutubeChannels();
+  const [channelView, setChannelView] = useState(false);
+  const channelsButton = useRef<HTMLButtonElement>(null);
+  const page = useRef<HTMLDivElement>(null);
   // Pasted links and search terms belong to this view, never to the navigation history.
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<YouTubeSearchItem[]>([]);
@@ -286,7 +320,7 @@ export default function Youtube() {
 
   const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("youtube", viewMode);
 
-  const showResults = submittedQuery && query.trim() === submittedQuery;
+  const showResults = !channelView && submittedQuery && query.trim() === submittedQuery;
   const sortedResults = useMemo(() => {
     if (!searchResults.length) return [];
     return [...searchResults].sort((a, b) => {
@@ -320,20 +354,41 @@ export default function Youtube() {
     [cardProps],
   );
 
-  const changeSearch = (value: string) => {
-    setQuery(value);
-    if (!submittedQuery || value.trim() === submittedQuery) return;
+  const stopSearch = () => {
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setIsSearching(false);
+  };
+
+  const changeSearch = (value: string) => {
+    setQuery(value);
+    if (!submittedQuery || value.trim() === submittedQuery) return;
+    stopSearch();
     setSubmittedQuery("");
     setSearchResults([]);
     setSearchError(null);
   };
 
+  const showChannels = (source?: string) => {
+    if (channelView) return;
+    if (isSearching && !searchResults.length) setSubmittedQuery("");
+    stopSearch();
+    setChannelView(true);
+    page.current?.scrollIntoView?.({ block: "start" });
+    if (source) {
+      channelsButton.current?.focus({ preventScroll: true });
+      channels.preview(source);
+    }
+  };
+
   const runSearch = async () => {
     const q = query.trim();
     if (!q || searchRequestRef.current) return;
+    const channel = youtubeChannelQuery(q);
+    if (channel) {
+      showChannels(channel);
+      return;
+    }
 
     const request = new AbortController();
     searchRequestRef.current = request;
@@ -395,12 +450,38 @@ export default function Youtube() {
 
   return (
     <div
+      ref={page}
       className="app-page-shell transcription-page youtube-page px-4 py-5 md:px-6 md:py-6"
       data-page-accent="youtube"
       data-page-shell="youtube"
     >
-      <PageIntro title={t("YouTube transcription")} />
-      <YoutubeSearch query={query} busy={isSearching} onChange={changeSearch} onSubmit={runSearch} />
+      <PageIntro
+        title={t("YouTube transcription")}
+        actions={
+          <div className="segmented-control youtube-views" role="group" aria-label={t("YouTube view")}>
+            <button
+              type="button"
+              aria-pressed={!channelView}
+              onClick={() => {
+                if (!channelView) return;
+                channels.cancel();
+                setChannelView(false);
+                page.current?.scrollIntoView?.({ block: "start" });
+              }}
+            >
+              {t("Videos")}
+            </button>
+            <button ref={channelsButton} type="button" aria-pressed={channelView} onClick={() => showChannels()}>
+              {t("Subscriptions ({{count}})", { count: formatNumber(channels.subscriptions.length) })}
+            </button>
+          </div>
+        }
+      />
+      {channelView ? (
+        <YoutubeChannelLookup channels={channels} offline={offline} />
+      ) : (
+        <YoutubeSearch query={query} busy={isSearching} onChange={changeSearch} onSubmit={runSearch} />
+      )}
       {isSearching && <RequestProgress label={t("Searching YouTube")} />}
       {showResults && searchError && (
         <div className="mb-5">
@@ -428,7 +509,7 @@ export default function Youtube() {
       )}
       {startPending && !retryingTranscriptId && <RequestProgress label={t("Submitting transcription")} />}
 
-      {offline && !(showResults && searchError) && (
+      {!channelView && offline && !(showResults && searchError) && (
         <div className="mb-5">
           <MediaHelp recovery={mediaRecovery({ source: "youtube", stage: "search", error: "Device is offline" })} />
         </div>
@@ -443,6 +524,21 @@ export default function Youtube() {
         detail={queueDetail}
         actions={queueActions}
       />
+      {channelView && (
+        <YoutubeChannelFeed
+          channels={channels}
+          renderVideo={(item, isNew) => (
+            <VideoResult
+              key={item.channelId + item.videoId}
+              item={item}
+              pending={startPending}
+              starting={startingVideoId === item.videoId}
+              onStart={startTranscription}
+              isNew={isNew}
+            />
+          )}
+        />
+      )}
       {showResults && searchResults.length > 0 && (
         <section className="video-results mb-7 space-y-3" aria-labelledby="video-results-heading">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -484,6 +580,8 @@ export default function Youtube() {
               pending={startPending}
               starting={startingVideoId === item.videoId}
               onStart={startTranscription}
+              onChannel={showChannels}
+              subscribed={channels.subscriptions.some((row) => row.channelId === item.channelId)}
             />
           ))}
         </section>
