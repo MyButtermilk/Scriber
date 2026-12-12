@@ -6,6 +6,7 @@ import {
   BLUE_FLAME_STRAND_COUNT,
   fillBlueFlameCoordinates,
 } from "../client/src/lib/blue-flame-visualizer";
+import { BLUE_WAVE_POINTS, fillBlueWave } from "../client/src/lib/blue-wave-visualizer";
 import {
   ENERGY_WAVE_SAMPLE_COUNT,
   ENERGY_WAVE_STRAND_COUNT,
@@ -13,6 +14,7 @@ import {
 } from "../client/src/lib/native-overlay-visualizer";
 
 const frames = 1200;
+const ribbon = new Float32Array(4 * BLUE_WAVE_POINTS);
 const wave = new Float32Array(ENERGY_WAVE_SAMPLE_COUNT * ENERGY_WAVE_STRAND_COUNT);
 const flame = new Float32Array(BLUE_FLAME_SAMPLE_COUNT * BLUE_FLAME_STRAND_COUNT);
 
@@ -47,12 +49,15 @@ const energyWave = measure(wave, (energy, time) => {
     );
   }
 });
+const blueWave = measure(ribbon, (energy, time) => fillBlueWave(ribbon, 44, energy, time * 0.001));
 const blueFlame = measure(flame, (energy, time) => fillBlueFlameCoordinates(flame, 41, energy, time * 0.0018));
 
 console.log(
   JSON.stringify({
     node: process.version,
     frames,
+    blueWaveMs: blueWave.ms,
+    blueWaveHash: blueWave.hash,
     waveMs: energyWave.ms,
     flameMs: blueFlame.ms,
     waveHash: energyWave.hash,

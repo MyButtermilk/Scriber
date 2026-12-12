@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import {
   advanceReducedMotionEnvelope,
   advanceVisualizerEnvelope,
+  OVERLAY_SETTLED_LEVEL,
   type OverlayMeter,
 } from "@/lib/native-overlay-visualizer";
 
@@ -30,7 +31,6 @@ type Props = VisualizerProps & {
 };
 
 const FRAME_TOLERANCE_MS = 1.5;
-const SETTLED_LEVEL = 0.002;
 
 export default function OverlayCanvas({
   active,
@@ -99,7 +99,7 @@ export default function OverlayCanvas({
       const advance = reduced ? advanceReducedMotionEnvelope : advanceVisualizerEnvelope;
       // Bars already apply their own rise and fall to each individual level.
       envelope = bars ? target : advance(envelope, target, deltaMs);
-      const settled = Math.abs(envelope - target) < SETTLED_LEVEL;
+      const settled = Math.abs(envelope - target) < OVERLAY_SETTLED_LEVEL;
       if (settled) envelope = target;
       const interval = reduced ? 100 : 1000 / 60;
       // Skip missed frames in constant time after the WebView was suspended.

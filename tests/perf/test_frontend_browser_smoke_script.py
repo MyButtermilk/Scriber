@@ -121,6 +121,15 @@ def test_connection_states_are_isolated_from_other_browser_scenarios() -> None:
         smoke_frontend_browser.parse_args(["--layout", "de-light", "--connection-states", "--auxiliary-windows"])
 
 
+def test_overlay_samples_use_the_isolated_recording_window() -> None:
+    parse = smoke_frontend_browser.parse_args
+    args = parse(["--layout", "en-light", "--overlay-samples"])
+    assert args.auxiliary_windows and args.overlay_samples
+    for extra in ([], ["--layout", "de-dark", "--routes", "/"], ["--layout", "en-light", "--connection-states"]):
+        with pytest.raises(SystemExit):
+            parse([*extra, "--overlay-samples"])
+
+
 def test_auxiliary_windows_use_their_own_layout_scenarios() -> None:
     args = smoke_frontend_browser.parse_args(["--layout", "en-dark", "--auxiliary-windows"])
     assert args.auxiliary_windows is True

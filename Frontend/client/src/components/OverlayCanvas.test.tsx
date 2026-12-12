@@ -242,10 +242,15 @@ it("keeps Blue Wave flat during silence, reuses its gradients and responds to sp
   expect(context.fill).not.toHaveBeenCalled();
   expect(context.lineTo).toHaveBeenLastCalledWith(200, 22);
   expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+  meter.setRms(0.000031);
+  expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+  const gradients = vi.mocked(context.createLinearGradient).mock.calls.length;
+  expect(gradients).toBeGreaterThan(0);
   meter.setRms(0.02);
   frame(51);
-  expect(context.fill).toHaveBeenCalledTimes(2);
-  expect(context.createLinearGradient).toHaveBeenCalledTimes(3);
+  frame(68);
+  expect(context.fill).toHaveBeenCalled();
+  expect(context.createLinearGradient).toHaveBeenCalledTimes(gradients);
   view.unmount();
   expect(cancelAnimationFrame).toHaveBeenCalled();
 });

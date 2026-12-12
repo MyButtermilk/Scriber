@@ -1,5 +1,6 @@
 export const OVERLAY_RMS_NOISE_FLOOR = 0.00003;
 export const OVERLAY_RMS_DISPLAY_SCALE = 90;
+export const OVERLAY_SETTLED_LEVEL = 0.002;
 export const ENERGY_WAVE_FOCUS = 0.46;
 export const ENERGY_WAVE_STRAND_COUNT = 9;
 export const ENERGY_WAVE_SAMPLE_COUNT = 96;
@@ -15,7 +16,9 @@ export function clampUnit(value: unknown): number {
 export function overlayVisualizerLevelFromRms(rms: unknown): number {
   const level = clampUnit(rms);
   if (level <= OVERLAY_RMS_NOISE_FLOOR) return 0;
-  return Math.min(1, Math.pow((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE, 0.72));
+  const target = Math.pow((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE, 0.72);
+  // A subpixel signal must not keep scheduling a perfectly flat wave.
+  return target <= OVERLAY_SETTLED_LEVEL ? 0 : Math.min(1, target);
 }
 
 /** Coalesce levels before scheduling a frame, including repeats below the

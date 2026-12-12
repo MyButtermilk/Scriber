@@ -16,6 +16,7 @@ pub const MAX_VISUALIZER_BAR_COUNT: usize = 128;
 
 const OVERLAY_RMS_NOISE_FLOOR: f32 = 0.00003;
 const OVERLAY_RMS_DISPLAY_SCALE: f32 = 90.0;
+const OVERLAY_SETTLED_LEVEL: f32 = 0.002;
 const ENERGY_WAVE_FOCUS: f32 = 0.46;
 const ENERGY_WAVE_STRAND_COUNT: usize = 9;
 const BLUE_FLAME_STRAND_COUNT: usize = 16;
@@ -68,9 +69,12 @@ pub fn overlay_visualizer_level_from_rms(rms: f32) -> f32 {
     if level <= OVERLAY_RMS_NOISE_FLOOR {
         return 0.0;
     }
-    ((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE)
-        .powf(0.72)
-        .clamp(0.0, 1.0)
+    let target = ((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE).powf(0.72);
+    if target <= OVERLAY_SETTLED_LEVEL {
+        0.0
+    } else {
+        target.min(1.0)
+    }
 }
 
 /// Match `advanceVisualizerEnvelope` from `native-overlay-visualizer.ts`
@@ -192,7 +196,7 @@ impl OverlayMotion {
             return false;
         }
         self.envelope = advance_visualizer_envelope(self.envelope, level, dt_ms);
-        if level == 0.0 && self.envelope < 0.002 {
+        if level == 0.0 && self.envelope <= OVERLAY_SETTLED_LEVEL {
             self.envelope = 0.0;
         }
         let step = (dt_ms / 110.0).clamp(0.0, 1.0);
@@ -390,6 +394,13 @@ fn mask_at(mask: Option<&[u8]>, g: &PillGeometry, width: i32, x: i32, y: i32) ->
 
 type Rgb = [f32; 3];
 
+/// Match the sRGB hex values in the WebView palette.
+#[inline]
+fn rgb(hex: u32) -> Rgb {
+    let [_, r, g, b] = hex.to_be_bytes();
+    [r as f32, g as f32, b as f32]
+}
+
 #[inline]
 fn mix(left: Rgb, right: Rgb, t: f32) -> Rgb {
     std::array::from_fn(|i| lerp_f32(left[i], right[i], t))
@@ -408,7 +419,13 @@ fn pill_color(style: VisualizerStyle, x: f32, y: f32) -> Rgb {
     match style {
         VisualizerStyle::Bars => mix([9., 35., 39.], [15., 54., 59.], 1.0 - (x - 0.5).abs() * 2.0),
         VisualizerStyle::BlueWave => {
-            gradient(x, 0.56, [9., 23., 54.], [13., 48., 102.], [16., 28., 72.])
+            let gx = (x - 0.59) / 0.53;
+            let gy = (y - 0.50) / 0.82;
+            let radius = (gx * gx + gy * gy).sqrt().min(1.0);
+            let base = gradient(radius, 0.65, rgb(0x0b2a57), rgb(0x081634), rgb(0x090f23));
+            let sky = 0.15 * (1.0 - y / 0.38).max(0.0);
+            let shade = 0.33 * ((y - 0.81) / 0.19).max(0.0);
+            mix(mix(base, rgb(0x89bfff), sky), rgb(0x080415), shade)
         }
         VisualizerStyle::EnergyWave => {
             let base = if x < 0.28 {
@@ -433,17 +450,33 @@ fn pill_color(style: VisualizerStyle, x: f32, y: f32) -> Rgb {
     }
 }
 
-// Baked into the backdrop only when Blue Wave is actually recording. No
-// extra per-frame work at silence, on hover, or while the level changes.
+// Match the lens, microphone and coral recording light in MicrophoneBlueWave.
+// These are part of the static backdrop, outside the per-frame animation.
 fn recording_light(base: Rgb, g: &PillGeometry, px: f32, py: f32) -> Rgb {
-    let dx = px - g.emblem_center_x();
-    let dy = py - g.cy;
-    let dist = (dx * dx + dy * dy).sqrt();
-    let disk = |r: f32| (r * g.scale + 0.5 - dist).clamp(0.0, 1.0);
-    let rim = disk(13.5) - disk(12.5);
-    let well = mix(base, [255.; 3], 0.06 * disk(13.0) + 0.15 * rim);
-    let coral = [255., 115., 109.];
-    mix(mix(well, coral, 0.13 * disk(8.0)), coral, disk(4.5))
+    let x = (px - g.emblem_center_x()) / g.scale;
+    let y = (py - g.cy) / g.scale;
+    let coverage = |sdf: f32| (0.5 - sdf * g.scale).clamp(0.0, 1.0);
+    let distance = (x * x + y * y).sqrt();
+    let lens = mix(base, rgb(0x719fe4), 0.11 * coverage(distance - 13.5));
+    let rim = coverage((distance - 13.5).abs() - 0.5);
+    let lens = mix(lens, rgb(0xa9d8fa), 0.26 * rim);
+
+    // Three rounded paths: the U-shaped pickup, its short stem and the mic.
+    let vertical = |top: f32, bottom: f32, radius: f32| {
+        let dy = y - y.clamp(top, bottom);
+        coverage((x * x + dy * dy).sqrt() - radius)
+    };
+    let arc = if y >= -1.0 {
+        ((x * x + (y + 1.0).powi(2)).sqrt() - 6.0).abs()
+    } else {
+        ((x.abs() - 6.0).powi(2) + (y + 1.0).powi(2)).sqrt()
+    };
+    let stand = coverage(arc - 0.8).max(vertical(5.0, 7.5, 0.8));
+    let mic = mix(lens, rgb(0x9fdaff), stand);
+    let mic = mix(mic, rgb(0xe1f4ff), vertical(-5.0, -1.0, 3.0));
+    let dot = ((x - 8.0).powi(2) + (y + 8.0).powi(2)).sqrt();
+    let ring = mix(mic, rgb(0x0f1b35), coverage(dot - 4.0));
+    mix(ring, rgb(0xff736e), coverage(dot - 3.0))
 }
 
 /// Pre-render the static pill backdrop (drop shadow, style-matched gradient,
@@ -512,6 +545,11 @@ pub fn render_pill_background_for_style(
                     (1.0 - ((sdf + 0.75 * rim_width).abs() / rim_width)).clamp(0.0, 1.0) * fill_cov;
                 let color = if is_error {
                     mix(base, [248., 113., 113.], 0.38 * rim)
+                } else if style == VisualizerStyle::BlueWave {
+                    let glass = mix(base, rgb(0x7cafff), 0.15 * rim);
+                    let top = (1.0 - 4.0 * norm_y).max(0.0);
+                    let bottom = (4.0 * norm_y - 3.0).max(0.0);
+                    mix(glass, rgb(0xc3e2ff), (0.22 * top + 0.10 * bottom) * rim)
                 } else {
                     mix(base, [255.; 3], (0.18 - 0.09 * norm_y) * rim)
                 };
@@ -925,28 +963,48 @@ fn render_blue_flame_field(
 
 const BLUE_WAVE_POINTS: usize = 81;
 
-/// Three synchronized curves, also used in the settings sample. The number of
-/// trigonometric evaluations is independent of the desktop scale.
-fn blue_wave_points(height: f32, level: f32, seconds: f32) -> [[f32; 3]; BLUE_WAVE_POINTS] {
+/// The same four contours as blue-wave-visualizer.ts. The amount of
+/// trigonometry is fixed, even on high DPI monitors.
+fn blue_wave_points(height: f32, level: f32, seconds: f32) -> [[f32; 4]; BLUE_WAVE_POINTS] {
     let mid = height * 0.5;
-    if level <= 0.002 {
-        return [[mid; 3]; BLUE_WAVE_POINTS];
+    if level <= OVERLAY_SETTLED_LEVEL {
+        return [[mid; 4]; BLUE_WAVE_POINTS];
     }
     let amplitude = height * 0.395 * level;
     std::array::from_fn(|i| {
         let x = PI * i as f32 / (BLUE_WAVE_POINTS - 1) as f32;
         let window = x.sin();
-        let spread = amplitude * window * (1.32 - 0.32 * window);
-        let crest = x * 4.8 - 2.85 * seconds;
-        let drift = x * 2.0 + 1.4 * seconds;
-        let roll = drift.sin();
-        let (sine, cosine) = crest.sin_cos();
+        let spread = amplitude * window * (1.46 - 0.46 * window);
+        let roll = (2.44 * x + 1.04 * seconds).sin();
+        let crest = 4.4 * x - 2.22 * seconds + 0.43 * roll - 0.18;
+        let turn = 2.88 * x - 1.37 * seconds + 0.22 * roll;
+        let (sin_turn, cos_turn) = turn.sin_cos();
         [
-            mid - spread * (0.87 * sine + 0.13 * (2.2 * crest + drift).sin()),
-            mid + spread * (0.7 * cosine + 0.12 * roll),
-            mid + spread * (0.65 * (crest + 0.7 * roll).sin() - 0.08 * roll),
+            mid - spread * (0.93 * crest.sin() + 0.07 * (2.0 * crest + roll).cos()),
+            mid - spread * (0.82 * (crest + 1.66 - 0.83 * cos_turn).sin() - 0.1 * roll),
+            mid + spread * (0.85 * (crest + 0.29 + 0.78 * sin_turn).sin() + 0.08 * roll),
+            mid + spread
+                * (0.73 * (crest - 1.47 + 0.66 * (2.16 * x + 1.08 * seconds).cos()).sin()
+                    - 0.14 * roll),
         ]
     })
+}
+
+#[derive(Clone, Copy)]
+struct WaveEdge {
+    y: f32,
+    half_weight: f32,
+}
+
+impl WaveEdge {
+    fn stroke(self, thickness: f32) -> (f32, f32) {
+        let radius = thickness * self.half_weight;
+        (self.y - radius, self.y + radius)
+    }
+
+    fn to(self, other: Self) -> (f32, f32) {
+        (self.y.min(other.y), self.y.max(other.y))
+    }
 }
 
 fn render_blue_wave_field(
@@ -964,7 +1022,7 @@ fn render_blue_wave_field(
     if span <= 0.0 {
         return;
     }
-    let level = if frame.envelope <= 0.002 {
+    let level = if frame.envelope <= OVERLAY_SETTLED_LEVEL {
         0.0
     } else {
         frame.envelope
@@ -979,59 +1037,89 @@ fn render_blue_wave_field(
         let index = (position as usize).min(BLUE_WAVE_POINTS - 2);
         let a = samples[index];
         let b = samples[index + 1];
-        let centers = mix(a, b, position - index as f32).map(|v| v + g.pill_top);
-        // Correct for the slope of each span so even steep strokes keep the
-        // same optical weight. Only visit rows touched by the two ribbons.
-        let normal: [f32; 3] = std::array::from_fn(|i| {
-            let slope = (b[i] - a[i]) * per_pixel;
-            1.0 / (1.0 + slope * slope).sqrt()
-        });
-        let margin = 3.5 * g.scale + 1.0;
-        let top = centers[0].min(centers[1]).min(centers[2]) - margin;
-        let bottom = centers[0].max(centers[1]).max(centers[2]) + margin;
-        let fade = (p.min(1.0 - p) / 0.13).min(1.0);
-        let t = ((p - 0.13) / 0.74).clamp(0.0, 1.0);
-        let ice = gradient(
-            t,
-            0.5,
-            [100., 223., 255.],
-            [203., 255., 255.],
-            [169., 186., 255.],
-        );
-        let water = gradient(
-            t,
-            0.5,
-            [19., 122., 247.],
-            [20., 186., 255.],
-            [65., 92., 254.],
-        );
-        let undertow = gradient(
-            t,
-            0.5,
-            [54., 107., 251.],
-            [85., 101., 255.],
-            [128., 103., 245.],
-        );
-        for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(height) {
-            let offset = ((y * width + x) * 4) as usize;
-            let alpha = fade * mask_at(mask, g, width, x, y);
-            let mut paint = |[r, green, blue]: Rgb, opacity: f32| {
-                blend_over_premul(buf, offset, r, green, blue, opacity * alpha);
-            };
-            let dy = centers.map(|center| y as f32 + 0.5 - center);
-            let stroke = |i: usize, weight: f32| {
-                (0.5 + weight * 0.5 * g.scale - dy[i].abs() * normal[i]).clamp(0.0, 1.0)
-            };
-            if level > 0.0 {
-                let fill = dy.map(|d| d.clamp(-0.5, 0.5));
-                paint(undertow, 0.9 * stroke(2, 1.5));
-                paint(undertow, 0.68 * (fill[2] - fill[1]).abs());
-                paint(water, stroke(1, 1.25));
-                paint(water, 0.66 * (fill[1] - fill[0]).abs());
-                paint(water, 0.16 * level * stroke(0, 5.0));
+        // Rasterize the same strokes as blue-wave-paint.ts. The slope correction
+        // keeps the apparent weight constant on both a bend and a horizontal tip.
+        let fraction = position - index as f32;
+        let edge = |layer: usize, t: f32| {
+            let from = lerp_f32(a[layer], a[layer + 1], t);
+            let to = lerp_f32(b[layer], b[layer + 1], t);
+            let slope = (to - from) * per_pixel;
+            WaveEdge {
+                y: g.pill_top + lerp_f32(from, to, fraction),
+                half_weight: 0.5 * g.scale * (1.0 + slope * slope).sqrt(),
             }
-            paint(ice, (0.52 + 0.48 * level) * stroke(0, 1.55));
+        };
+        let fade = (p.min(1.0 - p) / 0.13).min(1.0);
+        let ramp = |left, center, right| {
+            let t = ((p - 0.13) / 0.74).clamp(0.0, 1.0);
+            gradient(t, 0.5, rgb(left), rgb(center), rgb(right))
+        };
+        let mut paint = |(top, bottom): (f32, f32), [r, green, blue]: Rgb, alpha: f32| {
+            for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(height) {
+                let coverage = bottom.min(y as f32 + 1.0) - top.max(y as f32);
+                let opacity = alpha * fade * coverage * mask_at(mask, g, width, x, y);
+                let offset = ((y * width + x) * 4) as usize;
+                blend_over_premul(buf, offset, r, green, blue, opacity);
+            }
+        };
+        let front = edge(0, 0.0);
+        let crest = ramp(0x55c7ff, 0xb3fbff, 0xb4d7ff);
+        if level == 0.0 {
+            paint(front.stroke(1.21), crest, 0.59);
+            continue;
         }
+        let light = |line: WaveEdge| {
+            let rise = ((line.y - g.cy) / g.half_h).abs();
+            if rise < 0.34 {
+                0.19 * (rise / 0.34)
+            } else {
+                0.19 + 0.81 * ((rise - 0.34) / 0.66)
+            }
+        };
+        let thread = |i: f32| i * (0.6 + 0.05 * i) / 8.0;
+        let rear = ramp(0x2784ed, 0x5c70ff, 0xae98ff);
+        let depth = ramp(0x1339b9, 0x292fba, 0x6137db);
+        let back = edge(2, 0.0);
+        paint(back.stroke(8.0), depth, 0.09 * level);
+        paint(back.stroke(4.2), depth, 0.28 * level);
+        paint(back.stroke(2.5), rear, 0.18 * level);
+        paint(back.to(edge(2, 1.0)), depth, 0.44 * level);
+        paint(back.to(edge(2, 0.23)), rear, 0.21 * level);
+        for i in 1..=8 {
+            let t = i as f32;
+            paint(
+                edge(2, thread(t)).stroke(0.5),
+                rear,
+                (0.72 - 0.04 * t) * level,
+            );
+        }
+        paint(back.stroke(1.01), rear, 0.81 * level);
+        paint(back.stroke(0.91), rgb(0xdffeff), 0.66 * light(back) * level);
+
+        let aqua = ramp(0x2c8eff, 0x00d6ff, 0x638aff);
+        let water = ramp(0x003fa1, 0x003a8b, 0x0c31a4);
+        let blue = ramp(0x0753ce, 0x0f92fe, 0x344fff);
+        let seam = edge(0, 1.0);
+        paint(seam.stroke(0.85), aqua, 0.88 * level);
+        paint(front.to(seam), water, 0.59 * level);
+        paint(edge(0, 0.84).to(seam), blue, 0.29 * level);
+        paint(front.to(edge(0, 0.38)), blue, 0.26 * level);
+        paint(front.to(edge(0, 0.17)), aqua, 0.33 * level);
+        for i in 1..8 {
+            let t = i as f32;
+            paint(
+                edge(0, thread(t)).stroke(0.52),
+                crest,
+                (0.8 - 0.045 * t) * level,
+            );
+        }
+        paint(front.stroke(10.0), blue, 0.065 * level);
+        paint(front.stroke(7.0), blue, 0.105 * level);
+        paint(front.stroke(4.2), aqua, 0.14 * level);
+        paint(front.stroke(3.0), aqua, 0.21 * level);
+        paint(front.stroke(1.9), aqua, 0.38 * level);
+        paint(front.stroke(1.21), crest, 0.59 + 0.41 * level);
+        paint(front.stroke(1.01), rgb(0xdffeff), light(front) * level);
     }
 }
 
@@ -1405,6 +1493,7 @@ mod tests {
     fn rms_curve_and_envelope_match_frontend_behavior() {
         assert_eq!(overlay_visualizer_level_from_rms(0.0), 0.0);
         assert_eq!(overlay_visualizer_level_from_rms(0.00002), 0.0);
+        assert_eq!(overlay_visualizer_level_from_rms(0.000031), 0.0);
         let speech = overlay_visualizer_level_from_rms(0.01);
         assert!(speech > 0.7 && speech <= 1.0, "speech level was {speech}");
 
@@ -1440,19 +1529,59 @@ mod tests {
     fn blue_wave_matches_webview_preview_and_flattens_when_quiet() {
         let sample = blue_wave_points(44.0, 0.9, 1.37);
         for (i, expected) in [
-            (0, [22.0; 3]),
-            (12, [29.9806, 21.8591, 16.4331]),
-            (40, [27.4906, 10.5932, 24.8417]),
-            (58, [14.3533, 28.8797, 28.2079]),
-            (80, [22.0; 3]),
+            (0, [22.0, 22.0, 22.0, 22.0]),
+            (12, [28.3908, 22.63, 16.3193, 19.8733]),
+            (40, [23.652, 28.494, 10.0159, 34.4472]),
+            (58, [13.8104, 15.2307, 26.0899, 20.6114]),
+            (80, [22.0, 22.0, 22.0, 22.0]),
         ] {
             for (y, reference) in sample[i].iter().zip(expected) {
                 assert!((y - reference).abs() < 0.001);
             }
         }
-        let flat = [[22.0; 3]; BLUE_WAVE_POINTS];
+        let flat = [[22.0; 4]; BLUE_WAVE_POINTS];
         assert_eq!(blue_wave_points(44.0, 0.0, 3.0), flat);
         assert_eq!(blue_wave_points(44.0, 0.001, 8.0), flat);
+    }
+
+    #[test]
+    fn blue_wave_has_a_bright_front_and_dim_back_but_no_movement_at_silence() {
+        let mut pixels = vec![0_u8; 244 * 72 * 4];
+        let frame = RenderFrameParams {
+            content: OverlayContent::Recording,
+            style: VisualizerStyle::BlueWave,
+            bar_count: 45,
+            phase: 1.37,
+            envelope: 0.9,
+            stop_hover_alpha: 0.0,
+        };
+        render_pill_pixels_styled(&mut pixels, 244, 72, &frame);
+        // Where the ribbons separate, one column contains both a cyan
+        // highlight and a darker indigo crest, well apart from each other.
+        let column = |y: usize| {
+            let at = (244 * y + 138) * 4;
+            &pixels[at..at + 3]
+        };
+        assert!((34..40).any(|y| column(y)[1] > 170 && column(y)[0] > 205));
+        assert!((20..26).any(|y| column(y)[0] > 150 && column(y)[1] < 160));
+
+        let quiet = RenderFrameParams {
+            envelope: 0.0,
+            ..frame
+        };
+        render_pill_pixels_styled(&mut pixels, 244, 72, &quiet);
+        let mut later = vec![0_u8; pixels.len()];
+        render_pill_pixels_styled(
+            &mut later,
+            244,
+            72,
+            &RenderFrameParams {
+                phase: 8.0,
+                envelope: 0.001,
+                ..quiet
+            },
+        );
+        assert_eq!(pixels, later);
     }
 
     #[test]
@@ -1480,7 +1609,9 @@ mod tests {
             let light = render(0.0);
             let stop = render(1.0);
             let center = ((34.5 * scale) as usize * width as usize + (38.0 * scale) as usize) * 4;
-            assert!(light[center + 2] > 240 && light[center + 1] < 130);
+            let dot = ((26.5 * scale) as usize * width as usize + (46.0 * scale) as usize) * 4;
+            assert!(light[dot + 2] > 240 && light[dot + 1] < 130);
+            assert!(light[center..center + 3].iter().all(|v| *v > 210));
             assert!(stop[center..center + 3].iter().all(|v| *v > 240));
             let stride = width as usize * 4;
             let signal_start = (60.0 * scale) as usize * 4;

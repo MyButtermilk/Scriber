@@ -8,7 +8,8 @@ const ENERGY_PILL_BACKGROUND = [
 ].join(", ");
 export const overlayBackground: Record<OverlayVisualizerStyle, string> = {
   bars: "linear-gradient(90deg, #092327, #0f363b, #092327)",
-  blue_wave: "linear-gradient(90deg, #091736, #0d3066 56%, #101c48)",
+  blue_wave:
+    "linear-gradient(180deg, #89bfff26, #ebfcff00 38%, #ebfcff00 81%, #08041555), radial-gradient(ellipse 53% 82% at 59% 50%, #0b2a57, #081634 65%, #090f23)",
   energy_wave: ENERGY_PILL_BACKGROUND,
   blue_flame: "linear-gradient(105deg, #040c18, #081a30 58%, #061021)",
 };

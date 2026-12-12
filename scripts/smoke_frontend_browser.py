@@ -9181,7 +9181,7 @@ if (new URLSearchParams(location.search).has('tray')) {
         },
     )
 
-    async def size(width: int, height: int, scale: int = 1) -> None:
+    async def size(width: int, height: int, scale: float = 1) -> None:
         await cdp.call(
             "Emulation.setDeviceMetricsOverride",
             {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": False},
@@ -9201,6 +9201,95 @@ if (new URLSearchParams(location.search).has('tray')) {
 
     async def move_pointer(x: int, y: int) -> None:
         await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+
+    if args.overlay_samples:
+        # Fixed speech envelopes and phases make tiny shape changes comparable across runs.
+        await move_pointer(1, 1)
+        for scale in (1, 1.25, 1.5, 1.75, 2, 3):
+            await size(732, 216, scale)
+            await arrive(
+                "/?overlay=1&overlayMode=recording&overlayStyle=blue_wave&overlayRms=0", ".native-recording-pill canvas"
+            )
+            state = await cdp.evaluate(r"""
+(async () => {
+  const {createBlueWave} = await import('/src/lib/blue-wave-paint.ts');
+  const example = document.querySelector('.native-recording-pill').parentElement;
+  const stop = example.querySelector('button');
+  const box = stop.getBoundingClientRect();
+  const icon = stop.querySelector('.native-stop-icon').getBoundingClientRect();
+  const cap = example.querySelector('svg circle:first-child').getBoundingClientRect();
+  const centered = [icon,cap].every(b=>Math.abs(b.x+b.width/2-box.x-22)<0.1 && Math.abs(b.y+b.height/2-box.y-22)<0.1);
+  const clickable = [22,106,200].every(x=>stop.contains(document.elementFromPoint(box.x+x,box.y+22)));
+  const board = document.createElement('div');
+  board.style.cssText = 'position:fixed;inset:0;display:grid;grid-template-columns:repeat(3,1fr);z-index:10';
+  const poses = [[0.9,1370],[0.98,100],[0.92,680],[1,1900],[0.82,3400],[0.74,4100],[0.46,0],[0.24,2000],[0,3000]];
+  const scale = devicePixelRatio;
+  const bounds = [];
+  for (const [level, now] of poses) {
+    const cell = document.createElement('div');
+    cell.style.cssText = 'display:grid;place-items:center;background:'+['#ecf1f6','#171b24','#96b2d8'][bounds.length%3];
+    board.append(cell);
+    const copy = example.cloneNode(true);
+    copy.querySelector('button').remove();
+    cell.append(copy);
+    const canvas = copy.querySelector('canvas'), ctx = canvas.getContext('2d');
+    const width = 212, height = 44;
+    canvas.width = width*scale;
+    canvas.height = height*scale;
+    ctx.setTransform(scale,0,0,scale,0,0);
+    const draw = createBlueWave({ctx,width,height,pixelRatio:scale});
+    draw(level,now,16,false);
+    const {data} = ctx.getImageData(0,0,canvas.width,canvas.height);
+    let top = canvas.height, bottom = -1;
+    for (let i=3;i<data.length;i+=4) {
+      if (data[i]<32) continue;
+      const y = Math.floor(i/4/canvas.width);
+      top=Math.min(y,top);
+      bottom=Math.max(y,bottom);
+    }
+    bounds.push({level,now,top:top/scale,bottom:(bottom+1)/scale});
+  }
+  document.body.append(board);
+  // Time the real renderer, including pixel transport. Wall-clock samples are
+  // evidence only, not a threshold tied to a particular test machine.
+  const canvas = document.createElement('canvas');
+  canvas.width = 212*scale;
+  canvas.height = 44*scale;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(scale,0,0,scale,0,0);
+  const draw = createBlueWave({ctx,width:212,height:44,pixelRatio:scale});
+  const times=[];
+  for (let batch=0;batch<13;batch++) {
+    const start=performance.now();
+    for(let i=0;i<16;i++){
+      const frame=batch*16+i;
+      ctx.clearRect(0,0,212,44);
+      draw(0.65+0.35*Math.cos(frame*0.1),frame*(1000/60),16,false);
+    }
+    if(batch>1) times.push((performance.now()-start)/16);
+  }
+  times.sort((a,b)=>a-b);
+  const {pageErrors,unhandledRejections} = window.__scriberSmoke;
+  return {scale,bounds,centered,clickable,pageErrors,unhandledRejections,medianDrawMs:times[5],slowDrawMs:times[9]};
+})()
+""")
+            quiet = state["bounds"][-1]
+            state["ok"] = (
+                state["scale"] == scale
+                and state["centered"]
+                and state["clickable"]
+                and not state["pageErrors"]
+                and not state["unhandledRejections"]
+                and all(0 < pose["top"] < 22 < pose["bottom"] < 44 for pose in state["bounds"])
+                and state["bounds"][0]["bottom"] - state["bounds"][0]["top"] > 25
+                and abs(quiet["top"] + quiet["bottom"] - 44) < 0.1
+                and quiet["bottom"] - quiet["top"] <= 1.21 + 2 / scale
+            )
+            state["screenshot"] = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"blue-wave-{scale}x-{args.layout}", reset_scroll=False
+            )
+            samples.append(state)
+        return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
 
     async def tray_view(name: str, count: int) -> None:
         await move_pointer(1, 1)
@@ -9354,7 +9443,7 @@ if (new URLSearchParams(location.search).has('tray')) {
   const box=sample.getBoundingClientRect();
   const canvas=sample.querySelector('canvas');
   const offset=pill=>{
-    const cap=pill.getBoundingClientRect(), dot=pill.querySelector('svg circle:last-child')?.getBoundingClientRect();
+    const cap=pill.getBoundingClientRect(), dot=pill.querySelector('svg circle:first-child')?.getBoundingClientRect();
     if (!dot) return null;
     return Math.max(Math.abs(dot.x+dot.width/2-cap.x-cap.height/2),Math.abs(dot.y+dot.height/2-cap.y-cap.height/2));
   };
@@ -10172,7 +10261,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Simulate startup delay, disconnect and session loss. Requires --layout.",
     )
-    parser.add_argument(
+    windows = parser.add_mutually_exclusive_group()
+    windows.add_argument(
+        "--overlay-samples",
+        action="store_true",
+        help="Inspect fixed Blue Wave levels and phases at 100% through 300% desktop scale. Requires --layout.",
+    )
+    windows.add_argument(
         "--auxiliary-windows",
         action="store_true",
         help="Measure WebView tray and recording overlay layouts with synthetic events. Requires --layout.",
@@ -10194,6 +10289,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-tab-max-ms", type=float, default=2000.0)
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
+    args.auxiliary_windows = args.auxiliary_windows or args.overlay_samples
     if args.accessibility and (not args.layout or args.auxiliary_windows or args.connection_states):
         parser.error("--accessibility requires a workspace layout")
     if args.connection_states and (not args.layout or args.auxiliary_windows or args.routes):
