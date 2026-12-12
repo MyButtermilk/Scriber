@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { failedSessionToastMessage, rememberReportedErrorSession } from "@/lib/recording-error-toast";
-
-const fallback = { title: "Recording Error", message: "Live mic transcription failed." };
+import {
+  failedSessionToastMessage,
+  rememberReportedErrorSession,
+  showRecordingErrorToast,
+} from "@/lib/recording-error-toast";
 
 function finished(session: Record<string, unknown>, sessionId = "session-1") {
   return { apiVersion: "1", type: "session_finished" as const, sessionId, session: { id: sessionId, ...session } };
@@ -12,37 +14,40 @@ function finished(session: Record<string, unknown>, sessionId = "session-1") {
 test("a failed session already reported by its error event does not replace that toast", () => {
   const reported = new Set<string>();
   rememberReportedErrorSession(reported, "session-1");
-
-  assert.equal(
-    failedSessionToastMessage(finished({ status: "failed", step: "API key invalid." }), reported, fallback),
-    null,
-  );
+  assert.equal(failedSessionToastMessage(finished({ status: "failed", step: "API key invalid." }), reported), null);
   assert.equal(reported.has("session-1"), false);
 });
 
-test("an unreported failed session shows its retained failure step instead of the generic fallback", () => {
-  const toast = failedSessionToastMessage(
-    finished({ status: "failed", step: "API key invalid.", content: "partial speech" }),
-    new Set(),
-    fallback,
-  );
-
-  assert.equal(toast?.message, "API key invalid.");
-  assert.equal(toast?.title, "Recording Error");
-  assert.equal(toast?.sessionId, "session-1");
+test("uses the failure step or a legacy marker without treating speech as a diagnostic", () => {
+  const kind = (content: string, step?: string) =>
+    failedSessionToastMessage(finished({ status: "failed", content, step }), new Set())?.kind;
+  assert.equal(kind("partial speech", "API key invalid."), "rejectedKey");
+  assert.equal(kind("[Error] Connection failed"), "connection");
+  assert.equal(kind("I said [Error] Connection failed"), "failed");
+  assert.equal(kind(""), "failed");
+  assert.equal(failedSessionToastMessage(finished({ status: "completed" }), new Set()), null);
 });
 
-test("legacy error content and the generic fallback remain available", () => {
-  assert.equal(
-    failedSessionToastMessage(finished({ status: "failed", content: "[Error] Connection failed" }), new Set(), fallback)
-      ?.message,
-    "Connection failed",
-  );
-  assert.equal(
-    failedSessionToastMessage(finished({ status: "failed", content: "" }), new Set(), fallback)?.message,
-    fallback.message,
-  );
-  assert.equal(failedSessionToastMessage(finished({ status: "completed" }), new Set(), fallback), null);
+test("only app-owned guidance reaches notifications, once per error and session", () => {
+  const shown: object[] = [];
+  const event = {
+    type: "error",
+    apiVersion: "1",
+    sessionId: "a",
+    category: "auth_invalid",
+    message: "Arbitrary server error with secret token",
+    title: "secret title",
+    providerLabel: "secret provider",
+    code: "secret code",
+  } as const;
+  const toast = (item: object) => shown.push(item);
+  showRecordingErrorToast(toast, event);
+  showRecordingErrorToast(toast, event);
+  assert.equal(shown.length, 1);
+  assert.doesNotMatch(JSON.stringify(shown), /secret|Arbitrary/);
+  assert.match(JSON.stringify(shown), /API key|API-Schlüssel/i);
+  showRecordingErrorToast(toast, { ...event, sessionId: "b" });
+  assert.equal(shown.length, 2);
 });
 
 test("reported error sessions stay bounded", () => {

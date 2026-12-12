@@ -21,7 +21,7 @@ const { start, stop, toast, socket, history, loadMore, recordingSettings } = vi.
   toast: vi.fn(),
   history: [] as TranscriptHistoryItem[],
   loadMore: vi.fn(),
-  socket: { listener: null as ((message: ScriberWebSocketMessage) => void) | null },
+  socket: { listener: null as ((message: ScriberWebSocketMessage) => void) | null, connected: true },
   recordingSettings: { value: null as SettingsResponse | null },
 }));
 vi.mock("@/hooks/use-recording-settings", () => ({
@@ -30,7 +30,7 @@ vi.mock("@/hooks/use-recording-settings", () => ({
 vi.mock("@/contexts/WebSocketContext", () => ({
   useSharedWebSocket: (listener: (message: ScriberWebSocketMessage) => void) => {
     socket.listener = listener;
-    return { isConnected: true };
+    return { isConnected: socket.connected };
   },
 }));
 vi.mock("@/lib/live-mic-control", () => ({
@@ -66,6 +66,7 @@ vi.mock("@tanstack/react-virtual", async (importOriginal) => {
 });
 afterEach(() => {
   history.length = 0;
+  socket.connected = true;
   recordingSettings.value = null;
   vi.unstubAllGlobals();
 });
@@ -304,6 +305,176 @@ describe("Live Mic consecutive recordings", () => {
     expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
     expect(screen.getByRole("button", { name: "Copy visible text" })).toBeEnabled();
   });
+
+  it("keeps precise key guidance and usable words when a generic final event follows a typed failure", () => {
+    mount();
+    send({ type: "session_started", sessionId: "speech", session: {} });
+    send({ type: "transcript", sessionId: "speech", text: "Existing words", isFinal: true });
+    send({
+      type: "error",
+      sessionId: "speech",
+      provider: "soniox",
+      category: "auth_invalid",
+      title: "secret title",
+      message: "provider detail token=secret",
+      code: "secret api code",
+    });
+    send({
+      type: "session_finished",
+      sessionId: "speech",
+      session: { id: "speech", status: "failed", content: "Existing words", step: "Failed" },
+    });
+    const help = screen.getByRole("alert");
+    expect(help).toHaveTextContent("Check the API key");
+    expect(help).toHaveTextContent("Copy the visible text");
+    expect(screen.getByRole("link", { name: "Open API keys" })).toHaveAttribute("href", "/settings#settings-api-keys");
+    expect(document.body).not.toHaveTextContent("secret");
+    expect(screen.getByRole("button", { name: "Copy visible text" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Existing words");
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("keeps partial words when only a failed status arrives and accepts a later specific diagnosis", () => {
+    mount();
+    send({ type: "session_started", sessionId: "speech", session: {} });
+    send({ type: "transcript", sessionId: "speech", text: "Last words", isFinal: false });
+    const failed = {
+      type: "status",
+      sessionId: "speech",
+      status: "Error",
+      recordingState: "failed",
+      listening: false,
+    } as const;
+    send(failed);
+    expect(screen.getByRole("alert")).toHaveTextContent("Dictation interrupted");
+    expect(screen.getByRole("heading", { name: "Partial transcript" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy visible text" })).toBeEnabled();
+    send({ type: "error", sessionId: "speech", message: "Invalid API key" });
+    send(failed);
+    state({ sessionId: "speech", recordingState: "failed", current: null });
+    expect(screen.getByRole("alert")).toHaveTextContent("Check the API key");
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Last words");
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("translates the advice and the microphone settings action in German", async () => {
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
+    mount();
+    send({ type: "error", provider: "microphone", code: "rustFirstLiveFrameTimeout", message: "capture diagnostics" });
+    expect(await screen.findByText("Mikrofon nicht verfügbar")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Schließe das Mikrofon erneut an");
+    expect(screen.getByRole("link", { name: "Mikrofoneinstellungen öffnen" })).toHaveAttribute(
+      "href",
+      "/settings#setting-mic",
+    );
+    expect(document.body).not.toHaveTextContent(/rustFirstLiveFrameTimeout|capture diagnostics/);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("does not mistake the local socket for the internet, and leaves Stop available", () => {
+    socket.connected = false;
+    recordingSettings.value = { defaultSttService: "onnx_local" };
+    mount();
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("local service");
+    expect(document.body).not.toHaveTextContent(/internet|offline/i);
+    state({ sessionId: "active", recordingState: "recording", listening: true, status: "Listening" });
+    expect(screen.getByRole("alert")).toHaveTextContent("microphone may still be active");
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+    socket.connected = true;
+    state({ recordingState: "idle", sessionId: null, current: null, status: "Stopped" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it.each(["onnx_local", "nemo_local"])("does not ask for internet or a key with %s", (model) => {
+    vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+    recordingSettings.value = { defaultSttService: model };
+    mount();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
+    send({ type: "error", category: "transient_network", message: "Could not connect to STT service." });
+    expect(screen.getByRole("alert")).toHaveTextContent("Check the local speech model");
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/API key|internet|offline/i);
+    expect(screen.getByRole("link", { name: "Open providers" })).toHaveAttribute(
+      "href",
+      "/settings#setting-provider-filter",
+    );
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("shows a cloud-only offline hint and never starts a new recording on reconnect", () => {
+    const online = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+    recordingSettings.value = { defaultSttService: "soniox" };
+    mount();
+    expect(screen.getByRole("alert")).toHaveTextContent("This speech model needs internet access");
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
+    send({ type: "error", provider: "soniox", category: "transient_network", message: "network unavailable" });
+    online.mockReturnValue(true);
+    fireEvent(window, new Event("online"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Back online").closest("[role=status]")).toHaveTextContent("recording history");
+    expect(start).not.toHaveBeenCalled();
+    send({ type: "session_started", sessionId: "new", session: {} });
+    expect(screen.queryByText("Back online")).toBeNull();
+  });
+
+  it("keeps failure markers and raw provider status out of a restored text pane", () => {
+    mount();
+    state({
+      recordingState: "failed",
+      status: "Error: secret",
+      current: { id: "old-session", content: "[Error] secret", status: "failed", step: "Soniox API key is missing." },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("API key missing");
+    expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+    send({ type: "session_started", sessionId: "next", session: {} });
+    send({ type: "status", sessionId: "next", recordingState: "recording", listening: true, status: "Error: secret" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body).not.toHaveTextContent("secret");
+    send({
+      type: "input_warning",
+      sessionId: "next",
+      active: true,
+      code: "mic_level_very_low",
+      message: "secret warning",
+      actions: [{ id: "open_input_volume", label: "secret action", uri: "ms-settings:unrelated" }],
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Microphone input level is very low.");
+    expect(screen.getByRole("button", { name: "Open Input Volume" })).toBeEnabled();
+    expect(document.body).not.toHaveTextContent("secret");
+  });
+
+  it("does not classify a spoken error as a diagnosis when only a failed session arrives", () => {
+    mount();
+    const words = "In the demo it said invalid API key. We checked the settings.";
+    send({ type: "session_finished", sessionId: "partial", session: { status: "failed", content: words } });
+    expect(screen.getByRole("alert")).toHaveTextContent("Dictation interrupted");
+    expect(screen.queryByRole("link", { name: "Open API keys" })).toBeNull();
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(words);
+  });
+
+  it.each(["", "[Error] OpenRouter is temporarily rate limited (HTTP 429). secret"])(
+    "shows one actionable failure for an empty or legacy recording without inventing spoken words (%#)",
+    (content) => {
+      mount();
+      send({
+        type: "session_finished",
+        sessionId: "empty",
+        session: { status: "failed", content, step: content ? "Transcribing..." : "Too many requests" },
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("Too many requests");
+      expect(screen.getByRole("alert")).toHaveTextContent("Wait a few minutes");
+      expect(document.body).not.toHaveTextContent(/secret|\[Error\]|Copy the visible text/);
+      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("No transcript content available");
+      expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+      expect(start).not.toHaveBeenCalled();
+    },
+  );
 
   it("clears unconfirmed text after an explicitly empty successful result", () => {
     mount();
@@ -755,6 +926,7 @@ it("marks failed recordings and never copies a legacy failure message as transcr
       type: "mic",
       status: "failed",
       step: "Soniox rejected the API key.",
+      preview: "[Error] secret provider details",
       date: "2026-10-06",
       duration: "0:04",
     },
@@ -771,6 +943,11 @@ it("marks failed recordings and never copies a legacy failure message as transcr
   mount();
 
   expect(screen.getAllByText("Failed")).toHaveLength(1);
+  expect(document.body).not.toHaveTextContent("secret provider details");
+  expect(screen.getByRole("button", { name: "Check the API key" })).toHaveAttribute(
+    "title",
+    "Check the key in Settings and make sure it belongs to the right project.",
+  );
   fireEvent.click(screen.getByRole("button", { name: "Copy transcript Failed dictation" }));
 
   await waitFor(() =>
@@ -780,6 +957,38 @@ it("marks failed recordings and never copies a legacy failure message as transcr
   );
   expect(writeText).not.toHaveBeenCalled();
 });
+
+it.each(["grid", "list"] as const)(
+  "keeps real words and replaces only empty or diagnostic previews in %s history",
+  (mode) => {
+    setHistoryViewport();
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    window.localStorage.setItem(TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY, mode);
+    const words = "In the demo [Error] invalid API key appeared on the screen.";
+    const marker = "[Error] OpenRouter is temporarily rate limited (HTTP 429). secret";
+    const base: TranscriptHistoryItem = {
+      id: "partial",
+      title: "Recording",
+      type: "mic",
+      status: "failed",
+      date: "2026-10-06",
+      duration: "0:12",
+    };
+    history.push(
+      { ...base, preview: words, step: "Too many requests" },
+      { ...base, id: "legacy", title: marker, preview: marker, step: "Transcribing..." },
+      { ...base, id: "empty", preview: "", step: "Soniox API key is missing." },
+    );
+    mount();
+    expect(screen.getByRole("button", { name: words })).toHaveAccessibleDescription(
+      "Too many requests. Wait a few minutes before starting another dictation.",
+    );
+    expect(screen.getByRole("button", { name: "Too many requests" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "API key missing" })).toBeVisible();
+    expect(document.body.innerHTML).not.toContain("secret");
+    expect(history[0].preview).toBe(words);
+  },
+);
 
 describe("Live Mic start hint", () => {
   beforeEach(() => {

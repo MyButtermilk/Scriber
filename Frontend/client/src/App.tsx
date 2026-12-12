@@ -21,6 +21,7 @@ import { useSharedWebSocket, WebSocketProvider, type ScriberWebSocketMessage } f
 import {
   failedSessionToastMessage,
   rememberReportedErrorSession,
+  showDictationToast,
   showRecordingErrorToast,
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
@@ -98,28 +99,19 @@ function Router() {
 }
 
 function RecordingErrorToastBridge() {
-  const { t } = useI18n();
   const reportedErrorSessionsRef = useRef<Set<string>>(new Set());
 
-  const handleWsMessage = useCallback(
-    (msg: ScriberWebSocketMessage) => {
-      if (msg.type === "error") {
-        rememberReportedErrorSession(reportedErrorSessionsRef.current, msg.sessionId);
-        showRecordingErrorToast(toast, msg);
-        return;
-      }
-      if (msg.type === "session_finished") {
-        const recordingError = failedSessionToastMessage(msg, reportedErrorSessionsRef.current, {
-          title: t("Recording Error"),
-          message: t("Live mic transcription failed. Check the selected provider and try again."),
-        });
-        if (recordingError) {
-          showRecordingErrorToast(toast, recordingError);
-        }
-      }
-    },
-    [t],
-  );
+  const handleWsMessage = useCallback((msg: ScriberWebSocketMessage) => {
+    if (msg.type === "error") {
+      rememberReportedErrorSession(reportedErrorSessionsRef.current, msg.sessionId);
+      showRecordingErrorToast(toast, msg);
+      return;
+    }
+    if (msg.type === "session_finished") {
+      const help = failedSessionToastMessage(msg, reportedErrorSessionsRef.current);
+      if (help) showDictationToast(toast, help, msg.sessionId);
+    }
+  }, []);
 
   useSharedWebSocket(handleWsMessage);
   return null;
@@ -191,17 +183,15 @@ function QueryInvalidationBridge() {
       return;
     }
     if (msg.type === "history_updated") {
-      if (
-        msg.transcriptId &&
-        ((msg.status && msg.status !== "processing") ||
-          msg.reason === "cancel_requested" ||
-          msg.reason === "resumed" ||
-          msg.reason === "job_done")
-      ) {
-        progress.clear(msg.transcriptId);
+      const { transcriptId, reason, status } = msg;
+      if (transcriptId) {
+        if (reason === "resumed") progress.resume(transcriptId, msg.updatedAt);
+        else if (reason === "deleted") forgetTranscript(client, transcriptId);
+        else if (reason === "cancel_requested" || (status ? status !== "processing" : reason === "job_done")) {
+          progress.clear(transcriptId);
+        }
       }
-      if (msg.reason === "deleted" && msg.transcriptId) forgetTranscript(client, msg.transcriptId);
-      transcripts.queue(msg.transcriptId, msg.transcriptType);
+      transcripts.queue(transcriptId, msg.transcriptType);
     }
     if (msg.type === "settings_updated" || msg.type === "microphones_updated") invalidateSettingsBootstrap();
   }, "transcript_progress");
@@ -218,7 +208,7 @@ function QueryInvalidationBridge() {
       connection.current = "online";
     } else if (connection.current === "online") {
       connection.current = "interrupted";
-      progress.reset();
+      progress.disconnect();
     }
   }, [isConnected, progress, transcripts]);
   return null;

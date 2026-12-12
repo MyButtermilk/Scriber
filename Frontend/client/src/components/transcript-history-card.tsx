@@ -6,6 +6,8 @@ import { DeleteActionButton } from "@/components/ui/delete-action-button";
 import type { TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { useI18n } from "@/i18n";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
+import { MediaHelp } from "@/components/media-help";
+import { transcriptRecovery } from "@/lib/media-recovery";
 
 export function TranscriptHistoryCard({
   item,
@@ -50,19 +52,13 @@ export const TranscriptHistoryDate = memo(function TranscriptHistoryDate({
 
 export function HistoryFailure({ item, summary }: { item: TranscriptHistoryItem; summary: boolean }) {
   const { t } = useI18n();
-  const reference = t("Reference: {{id}}", { id: item.id });
   return (
     <details className="history-failure" data-summary={summary} onClick={(event) => event.stopPropagation()}>
       <summary>
         <ChevronRight className="size-4 shrink-0" aria-hidden="true" />
         {summary ? t("Summary failed") : t("Transcription failed")}
       </summary>
-      <span
-        className="block cursor-text select-all break-all font-mono text-ui-micro text-muted-foreground"
-        title={reference}
-      >
-        {reference}
-      </span>
+      <MediaHelp variant="history" recovery={transcriptRecovery(item, summary)} />
     </details>
   );
 }

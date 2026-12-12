@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { initializeLocaleCatalog, translate } from "@/i18n";
 import { mediaRecoveryTranslations } from "@/i18n/translations/de/media-recovery";
-import { mediaRecovery, type MediaRecoveryAction, type MediaRecoveryInput } from "./media-recovery";
+import { mediaRecovery, mayHaveStarted, type MediaRecoveryAction, type MediaRecoveryInput } from "./media-recovery";
 import { ApiRequestError, responseRequestError } from "./request-errors";
 
 type Context = Omit<MediaRecoveryInput, "error">;
@@ -69,12 +69,23 @@ test("only a search timeout can suggest repeating the request immediately", () =
   check(summary, "Summarization timed out after 120s. Please try again.", "Summary took too long", "history");
 });
 
+test("distinguishes an uncertain paid request from a rejected request or a failed local check", () => {
+  const unknown = mediaRecovery({ ...video, error: "Azure MAI is temporarily unavailable (HTTP 500)." });
+  assert.equal(unknown.kind, "providerService");
+  assert.ok(mayHaveStarted(unknown));
+  assert.match(unknown.guidance, /usage/);
+  assert.ok(!mayHaveStarted(mediaRecovery({ ...video, error: "Azure MAI rate limited (HTTP 429)." })));
+  check({ source: "youtube", stage: "check" }, new Error("Failed to fetch"), "Scriber service unavailable");
+  check({ source: "file", stage: "check" }, "404: Not found", "Transcript unavailable", "history");
+  check({ source: "file", stage: "check" }, "503: unavailable", "Saved progress unavailable", "history");
+});
+
 test("a declined resume and an unresolved provider request outrank stale checkpoint eligibility", () => {
   const saved = { ...file, resumeAvailable: true };
   check(saved, "Stopped by user", "Transcription interrupted", "resume");
   check(saved, "File transcription timed out", "Transcription interrupted", "resume");
   check({ ...file, resumeAvailable: false }, "Stopped by user", "Transcription incomplete", "history");
-  check({ ...video, resumeAvailable: true }, "Failed", "Transcription incomplete", "history");
+  check({ ...video, resumeAvailable: true }, "Failed", "Transcription interrupted", "resume");
   check(
     { ...resume, resumeAvailable: true },
     "409: This transcription cannot be safely resumed from its saved progress.",

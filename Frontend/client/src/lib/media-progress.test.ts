@@ -71,3 +71,38 @@ test("async progress is bounded and ignores malformed or unrelated payloads", ()
   assert.equal(feed.get("36")?.estimate.completed, 500);
   assert.equal(mediaProgressFor(new QueryClient()).get("99"), undefined);
 });
+
+test("resuming discards the old phase but does not retire a new worker that reported first", () => {
+  const feed = mediaProgressFor(new QueryClient());
+  const resumedAt = sample(2000).sampledAt;
+  feed.push("video", "youtube", sample(1000));
+  feed.resume("video", resumedAt);
+  assert.equal(feed.get("video"), undefined);
+  const resumed = { ...sample(3000, 100), phaseStartedAt: resumedAt };
+  feed.push("video", "youtube", resumed);
+  feed.resume("video", resumedAt);
+  feed.resume("video");
+  assert.equal(feed.get("video")?.estimate.completed, 100);
+  feed.push("video", "youtube", { ...resumed, sampledAt: sample(4000).sampledAt, completed: 200 });
+  assert.equal(feed.get("video")?.estimate.completed, 200);
+  feed.reset();
+  feed.push("video", "youtube", resumed);
+  assert.equal(feed.get("video")?.estimate.completed, 100);
+});
+
+test("short completed imports cannot evict a still-running transcription", () => {
+  const feed = mediaProgressFor(new QueryClient());
+  feed.push("long", "file", {
+    phase: "transcribing",
+    phaseStartedAt: start,
+    sampledAt: start,
+    estimatedRemainingSeconds: 1_800,
+  });
+  for (let n = 0; n < 100; n++) {
+    const id = "clip-" + n;
+    feed.push(id, "youtube", sample(250));
+    feed.clear(id);
+  }
+  assert.equal(feed.snapshot("clip-0"), undefined);
+  assert.equal(readMediaEstimate(feed.get("long")?.estimate, Date.parse(start) + 60_000).overallEtaSeconds, 1_740);
+});

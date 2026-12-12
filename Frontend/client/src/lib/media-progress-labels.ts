@@ -72,7 +72,9 @@ export function progressEvidence(state: MediaEstimateState | undefined, { format
     return t("{{done}} of {{total}} sections ready", { done: formatNumber(completed), total: formatNumber(total) });
   if (unit !== "bytes" || !completed) return "";
   const done = bytes(completed, formatNumber);
-  return total && completed <= total
-    ? t("{{done}} of {{total}} transferred", { done, total: bytes(total, formatNumber) })
-    : t("{{done}} transferred", { done });
+  if (!total || completed > total) return t("{{done}} transferred", { done });
+  const size = bytes(total, formatNumber);
+  if (done === size && completed < total)
+    return t("{{size}} left to transfer", { size: bytes(total - completed, formatNumber) });
+  return t("{{done}} of {{total}} transferred", { done, total: size });
 }

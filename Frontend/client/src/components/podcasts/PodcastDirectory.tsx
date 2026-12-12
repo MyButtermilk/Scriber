@@ -5,7 +5,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useI18n } from "@/i18n";
-import { apiJson } from "@/lib/api-json";
+import { apiUrl } from "@/lib/backend";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { podcastProblem, validPodcastFeed } from "@/lib/podcast-recovery";
 import type { PodcastLibrary, PodcastSearchResult } from "@/lib/podcast-types";
 import { PodcastCover } from "./PodcastCover";
 
@@ -13,8 +15,13 @@ interface PodcastDirectoryProps {
   subscriptions: PodcastLibrary["subscriptions"];
   libraryReady: boolean;
   pending: boolean;
-  onSubscribe: (feedUrl: string, autoProcess: boolean, reset: () => void) => void;
-  requestErrorMessage: (error: Error) => string;
+  onSubscribe: (
+    feedUrl: string,
+    autoProcess: boolean,
+    resetDraft: () => boolean,
+    failed: (error: Error) => void,
+  ) => void;
+  requestErrorMessage: (error: Error, fallback: string) => string;
 }
 
 // Keep typing and directory responses independent of the episode list and stream.
@@ -31,46 +38,88 @@ export function PodcastDirectory({
   const [feedUrl, setFeedUrl] = useState("");
   const [rss, setRss] = useState(false);
   const [automatic, setAutomatic] = useState(true);
+  const [problem, setProblem] = useState<Error | "invalid" | null>(null);
+  const draft = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const search = useQuery<{ items: PodcastSearchResult[] }>({
+  const search = useQuery({
     queryKey: ["/api/podcasts/search", submitted],
-    queryFn: ({ signal }) =>
-      apiJson("GET", `/api/podcasts/search?q=${encodeURIComponent(submitted)}`, undefined, { signal }),
+    queryFn: async ({ signal }) => {
+      const response = await fetchJsonWithTimeout<{ items: PodcastSearchResult[] }>(
+        apiUrl(`/api/podcasts/search?q=${encodeURIComponent(submitted)}`),
+        { credentials: "include", signal },
+        30_000,
+      );
+      if (!Array.isArray(response?.items)) throw new Error("Missing podcast search results");
+      const items = response.items.filter(
+        (item) =>
+          typeof item?.id === "string" &&
+          typeof item.title === "string" &&
+          typeof item.author === "string" &&
+          validPodcastFeed(item.feedUrl),
+      );
+      if (response.items.length && !items.length) throw new Error("Invalid podcast search results");
+      return items;
+    },
     enabled: submitted.length >= 2,
     staleTime: 15 * 60_000,
+    retry: false,
+    refetchOnReconnect: false,
+    refetchOnWindowFocus: false,
   });
-  const results = submitted ? search.data?.items : undefined;
+  const results = submitted ? search.data : undefined;
   const feeds = results?.length ? new Set(subscriptions.map((item) => item.feedUrl)) : undefined;
+  function edit() {
+    draft.current++;
+    setProblem(null);
+  }
   function switchMode() {
+    edit();
     setRss(!rss);
     setSubmitted("");
     inputRef.current?.focus();
   }
   function clearSearch() {
+    edit();
     setQuery("");
     setSubmitted("");
     inputRef.current?.focus();
   }
   function subscribe(url: string) {
-    if (pending || !url.trim()) return;
-    onSubscribe(url.trim(), automatic, () => {
-      setFeedUrl("");
-      setRss(false);
-      clearSearch();
-    });
+    if (pending) return;
+    if (!validPodcastFeed(url.trim())) {
+      setProblem("invalid");
+      inputRef.current?.focus();
+      return;
+    }
+    setProblem(null);
+    const revision = draft.current;
+    onSubscribe(
+      url.trim(),
+      automatic,
+      () => {
+        if (revision !== draft.current) return false;
+        setFeedUrl("");
+        setRss(false);
+        clearSearch();
+        return true;
+      },
+      (error) => {
+        if (revision === draft.current) setProblem(error);
+      },
+    );
   }
   function submit(event: FormEvent) {
     event.preventDefault();
     if (rss) return subscribe(feedUrl);
     const term = query.trim();
     if (term.length < 2 || search.isFetching) return;
-    if (term === submitted && search.error) void search.refetch();
+    if (term === submitted && search.error) void search.refetch({ cancelRefetch: false });
     else setSubmitted(term);
   }
 
   return (
     <section className="podcast-directory" aria-label={t("Find a podcast")}>
-      <form className="podcast-search" onSubmit={submit}>
+      <form className="podcast-search" noValidate onSubmit={submit}>
         <div className="relative min-w-0 flex-1">
           {rss ? <Rss aria-hidden="true" /> : <Search aria-hidden="true" />}
           <Input
@@ -81,6 +130,7 @@ export function PodcastDirectory({
             autoComplete="off"
             value={rss ? feedUrl : query}
             onChange={({ target }) => {
+              edit();
               if (rss) setFeedUrl(target.value);
               else {
                 setQuery(target.value);
@@ -97,6 +147,8 @@ export function PodcastDirectory({
             maxLength={rss ? 4096 : 160}
             placeholder={rss ? "https://example.com/feed.xml" : t("Title or creator…")}
             aria-label={t(rss ? "Podcast RSS feed URL" : "Find a podcast")}
+            aria-invalid={problem === "invalid"}
+            aria-describedby={problem ? "podcast-subscription-error" : undefined}
           />
           {!rss && query && (
             <button
@@ -114,6 +166,7 @@ export function PodcastDirectory({
           className="podcast-submit"
           disabled={rss ? pending || !feedUrl.trim() : query.trim().length < 2 || search.isFetching}
           aria-label={t(rss ? "Subscribe" : "Search")}
+          aria-busy={rss ? pending : search.isFetching}
           aria-describedby={rss ? "podcast-subscription-note" : undefined}
         >
           {(!rss && search.isFetching) || (rss && pending) ? (
@@ -171,10 +224,26 @@ export function PodcastDirectory({
           </p>
         </div>
       )}
-      {search.error && (
-        <p role="alert" className="mt-4 text-sm text-destructive">
-          {requestErrorMessage(search.error)}
+      {problem && (
+        <p id="podcast-subscription-error" role="alert" className="mt-4 text-sm text-destructive">
+          {problem === "invalid"
+            ? t("Enter a valid public podcast feed URL.")
+            : requestErrorMessage(problem, t(podcastProblem(problem, "subscribe")))}
         </p>
+      )}
+      {submitted && search.error && (
+        <div role="alert" className="mt-4 text-sm text-destructive">
+          {requestErrorMessage(search.error, t(podcastProblem(search.error, "search")))}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={search.isFetching}
+            onClick={() => void search.refetch({ cancelRefetch: false })}
+          >
+            {t("Retry")}
+          </Button>
+        </div>
       )}
       {results && (
         <div className="podcast-results">

@@ -1,12 +1,14 @@
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 // One UI clock for all visible jobs. Nothing polls the server on a tick.
 const subscribers = new Set<() => void>();
 let timer: number | undefined;
+let sampledAt = 0;
 function tick() {
   window.clearTimeout(timer);
   if (!subscribers.size || document.hidden) return;
-  timer = window.setTimeout(tick, 1000 - (Date.now() % 1000) + 10);
+  sampledAt = Date.now();
+  timer = window.setTimeout(tick, 1000);
   subscribers.forEach((notify) => notify());
 }
 
@@ -21,13 +23,16 @@ function subscribe(notify: () => void) {
     if (!subscribers.size) {
       document.removeEventListener("visibilitychange", tick);
       window.clearTimeout(timer);
+      sampledAt = 0;
     }
   };
 }
 
-const now = () => Math.floor(Date.now() / 1000) * 1000;
+const now = () => sampledAt;
 const noop = () => () => {};
 
 export function useMediaClock(running: boolean) {
-  return useSyncExternalStore(running ? subscribe : noop, now);
+  // A new reader may open between ticks, just after an ETA has expired.
+  const [openedAt] = useState(Date.now);
+  return Math.max(openedAt, useSyncExternalStore(running ? subscribe : noop, now));
 }

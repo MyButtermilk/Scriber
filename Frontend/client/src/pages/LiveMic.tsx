@@ -24,10 +24,23 @@ import { toast } from "@/hooks/use-toast";
 import { onTranscriptDeleted } from "@/lib/transcript-cache";
 import { createLiveTranscript } from "@/components/live-mic/live-transcript-store";
 import { showRecordingErrorToast } from "@/lib/recording-error-toast";
+import {
+  dictationHelp,
+  dictationNotice,
+  dictationTranscriptHelp,
+  isLocalSpeechModel,
+  type DictationHelp,
+} from "@/lib/dictation-help";
+import { isFailureOnlyContent } from "@/lib/request-errors";
+import { useOfflineHint } from "@/hooks/use-offline-hint";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { formatDurationLikeYoutube } from "@/lib/duration";
 import { normalizeVisualizerBarCount } from "@/lib/visualizer-settings";
-import { LANGUAGE_OPTIONS } from "@/lib/transcription-options";
+import {
+  LANGUAGE_OPTIONS,
+  serviceToTranscriptionModel,
+  TRANSCRIPTION_MODEL_OPTIONS,
+} from "@/lib/transcription-options";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { transcriptHistoryPeriod } from "@/lib/transcript-history-period";
 import { useLiveMicCommand } from "@/contexts/LiveMicContext";
@@ -55,16 +68,18 @@ function coerceRecordingState(value: unknown, fallback: LiveRecordingState = "id
   }
 }
 
-function localizedLiveStatus(
-  value: string | null | undefined,
-  fallback: string,
-  t: ReturnType<typeof useI18n>["t"],
-): string {
-  const source = String(value || fallback).trim();
-  if (source.startsWith("Error: ")) {
-    return `${t("Error")}: ${source.slice("Error: ".length)}`;
+// Status can also carry provider diagnostics. Keep those out of the text pane.
+function liveStatus(value: unknown): string {
+  switch (value) {
+    case "Listening":
+    case "Preparing microphone...":
+    case "Transcribing...":
+    case "Finalizing your transcript":
+    case "Stopping recording":
+      return value;
+    default:
+      return "";
   }
-  return t(source);
 }
 
 function localizedTranscriptLanguage(value: string | null | undefined, t: ReturnType<typeof useI18n>["t"]): string {
@@ -80,13 +95,18 @@ const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCard
   const { t } = useI18n();
   const languageLabel = localizedTranscriptLanguage(item.language, t);
   const failed = item.status === "failed";
-  const snippet = (item.preview || "").trim();
-  const visibleSnippet =
-    snippet && snippet !== item.title
-      ? snippet
-      : item.status === "processing" || item.status === "recording"
-        ? t(item.step || "Transcription in progress")
-        : item.title.trim() || t("No transcript preview available");
+  const issue = failed ? dictationTranscriptHelp(item) : null;
+  const preview = item.preview?.trim();
+  const hasPreview = preview && preview !== item.title && !isFailureOnlyContent(item.status, preview, item.mediaError);
+  const fallback = issue
+    ? t(issue.title)
+    : item.status === "processing" || item.status === "recording"
+      ? t(liveStatus(item.step) || "Transcription in progress")
+      : item.title.trim() || t("No transcript preview available");
+  const actionItem = isFailureOnlyContent(item.status, item.title, item.mediaError)
+    ? { ...item, title: fallback }
+    : item;
+  const description = issue && (hasPreview ? [t(issue.title), t(issue.guidance)].join(". ") : t(issue.guidance));
 
   return (
     <TranscriptHistoryCard {...props} className="live-recording-card">
@@ -96,7 +116,9 @@ const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCard
         {failed && <span className="history-failed">{t("Failed")}</span>}
       </div>
       <h3 className="history-title">
-        <button type="button">{visibleSnippet}</button>
+        <button type="button" title={description || undefined} aria-description={description || undefined}>
+          {hasPreview ? preview : fallback}
+        </button>
       </h3>
       <div className="history-meta">
         <span className="inline-flex items-center gap-1.5 tabular-nums">
@@ -108,7 +130,7 @@ const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCard
           <span className="truncate">{languageLabel}</span>
         </span>
       </div>
-      <TranscriptHistoryActions {...props} />
+      <TranscriptHistoryActions {...props} item={actionItem} />
     </TranscriptHistoryCard>
   );
 });
@@ -139,21 +161,6 @@ const INPUT_WARNING_ACTIONS_BY_CODE: Record<string, InputWarningAction[]> = {
   ],
 };
 
-function normalizeInputWarningActions(value: unknown): InputWarningAction[] {
-  if (!Array.isArray(value)) return [];
-  const normalized: InputWarningAction[] = [];
-  for (const raw of value) {
-    if (!raw || typeof raw !== "object") continue;
-    const action = raw as Record<string, unknown>;
-    const id = typeof action.id === "string" ? action.id.trim() : "";
-    const label = typeof action.label === "string" ? action.label.trim() : "";
-    const uri = typeof action.uri === "string" ? action.uri.trim() : "";
-    if (!id || !label || !uri) continue;
-    normalized.push({ id, label, uri });
-  }
-  return normalized;
-}
-
 interface LiveMicStageProps {
   onSessionFinished: () => void;
 }
@@ -165,6 +172,13 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const { pending: toggleAction, run } = useLiveMicCommand();
   const queryClient = useQueryClient();
   const settings = useRecordingSettings();
+  const offline = useOfflineHint();
+  const model = settings?.defaultSttService;
+  const currentModel = useRef(model);
+  useEffect(() => {
+    currentModel.current = model;
+  }, [model]);
+  const [failure, setFailure] = useState<DictationHelp | null>(null);
   const meeting = useActiveMeeting();
   const [recordingState, setRecordingState] = useState<LiveRecordingState>("idle");
   const isRecording = recordingState === "recording";
@@ -199,14 +213,25 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   });
   const beginPreview = useCallback((sessionId: string | null) => {
     previewRef.current = { sessionId, transcriptId: sessionId ?? "", closed: false };
+    setFailure(null);
     recordingStartedAtMsRef.current = null;
     setElapsed(0);
   }, []);
+  const finishFailedPreview = useCallback(
+    (issue: DictationHelp, content?: string) => {
+      stream.finish("", content, "failed");
+      // The status, typed error and final record can arrive separately.
+      // A generic status must never replace a more specific diagnosis.
+      setFailure((previous) => (previous && previous.kind !== "failed" ? previous : issue));
+    },
+    [stream],
+  );
   useEffect(
     () =>
       onTranscriptDeleted(queryClient, (id) => {
         if (previewRef.current.transcriptId !== id) return;
         previewRef.current.closed = true;
+        setFailure(null);
         stream.clear();
       }),
     [queryClient, stream],
@@ -228,22 +253,20 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   }, [isRecording]);
 
   const applyInputWarning = useCallback((message: unknown, code: unknown, actions: unknown) => {
-    const normalizedMessage = String(message || "").trim();
-    setInputWarning(normalizedMessage);
-    if (!normalizedMessage) {
+    if (typeof message !== "string" || !message.trim()) {
+      setInputWarning("");
       setInputWarningActions([]);
       return;
     }
-
-    const normalizedActions = normalizeInputWarningActions(actions);
-    if (normalizedActions.length > 0) {
-      setInputWarningActions(normalizedActions);
-      return;
-    }
-
-    const normalizedCode = typeof code === "string" ? code.trim() : "";
-    const fallback = INPUT_WARNING_ACTIONS_BY_CODE[normalizedCode] || [];
-    setInputWarningActions(fallback.map((action) => ({ ...action })));
+    const low = code === "mic_level_very_low" || /very low|niedriger eingangspegel/i.test(message);
+    setInputWarning(low ? "Microphone input level is very low." : dictationNotice("audio").guidance);
+    // Use only known destinations and translate our own labels. Older servers
+    // supply German action labels even when the app language is English.
+    const known = INPUT_WARNING_ACTIONS_BY_CODE.mic_level_very_low;
+    const selected = Array.isArray(actions)
+      ? known.filter((action) => actions.some((entry) => entry?.id === action.id))
+      : [];
+    setInputWarningActions(selected.length ? selected : low ? known : []);
   }, []);
 
   const applyBackendStateSnapshot = useCallback(
@@ -269,13 +292,21 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       if (nextState !== "recording") {
         updateLevel(0);
       }
-      setStatus(state.status || "Stopped");
+      setStatus(liveStatus(state.status));
       applyInputWarning(state.inputWarning, state.inputWarningCode, state.inputWarningActions);
-      if (!previewRef.current.closed && (typeof state.current?.content === "string" || newSession)) {
+      if (previewRef.current.closed) return;
+      if (nextState === "failed" || state.current?.status === "failed") {
+        if (newSession) stream.clear();
+        const issue = dictationTranscriptHelp(state.current ?? {}, {
+          model: currentModel.current,
+          offline: navigator.onLine === false,
+        });
+        finishFailedPreview(issue, preserveFinalText ? undefined : state.current?.content);
+      } else if (typeof state.current?.content === "string" || newSession) {
         stream.restore(state.current?.content ?? "", { preserveFinalText, preserveInterimText });
       }
     },
-    [applyInputWarning, beginPreview, stream, updateLevel],
+    [applyInputWarning, beginPreview, finishFailedPreview, stream, updateLevel],
   );
 
   const handleInputWarningAction = useCallback(
@@ -288,10 +319,10 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           throw new Error("Unsupported settings URI scheme");
         }
         window.location.href = action.uri;
-      } catch (e: any) {
+      } catch {
         toast({
           title: t("Could not open settings"),
-          description: t(String(e?.message || e || "Please open Windows Sound settings manually.")),
+          description: t("Please open Windows Sound settings manually."),
           duration: 4000,
         });
       }
@@ -343,11 +374,12 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
               setNativeCleanupPending(msg.nativeCleanupPending);
             }
             setRecordingState(nextState);
+            if (nextState === "failed" && !preview.closed) finishFailedPreview(dictationNotice("failed"));
             if (nextState !== "recording") {
               updateLevel(0);
             }
           }
-          setStatus(msg.status || "Stopped");
+          setStatus(liveStatus(msg.status));
           applyInputWarning(msg.inputWarning, msg.inputWarningCode, msg.inputWarningActions);
           break;
         case "audio_level":
@@ -385,17 +417,25 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           setRecordingState("idle");
           setStatus("Stopped");
           applyInputWarning("", "", []);
-          stream.finish(transcriptId, content, status);
+          if (status === "failed") {
+            const issue = dictationTranscriptHelp(msg.session, { model, offline: navigator.onLine === false });
+            finishFailedPreview(issue, content);
+          } else {
+            stream.finish(transcriptId, content, status);
+            setFailure(null);
+          }
           onSessionFinished();
           break;
         }
         case "error":
+          if (msgSessionId && preview.closed && stream.getSnapshot().outcome !== "failed") break;
           showRecordingErrorToast(toast, msg);
           if (!msgSessionId && activeSessionId) {
             // Sessionless errors are rejected starts; the displayed session,
             // for example a transcript still finalizing, is unaffected.
             break;
           }
+          setFailure(dictationHelp({ ...msg, model, offline: navigator.onLine === false }));
           if (msgSessionId && !preview.closed) stream.finish("", undefined, "failed");
           updateLevel(0);
           setRecordingState("idle");
@@ -409,7 +449,17 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           break;
       }
     },
-    [applyBackendStateSnapshot, applyInputWarning, beginPreview, stream, updateLevel, onSessionFinished, queryClient],
+    [
+      applyBackendStateSnapshot,
+      applyInputWarning,
+      beginPreview,
+      finishFailedPreview,
+      stream,
+      updateLevel,
+      onSessionFinished,
+      queryClient,
+      model,
+    ],
   );
 
   // PERFORMANCE: Uses singleton WebSocket connection (shared across all pages)
@@ -547,13 +597,17 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         action: t("Open meeting"),
         hint: t("Dictation is available after the meeting."),
       };
+    if (!isConnected)
+      return {
+        status: t("Reconnecting to Scriber"),
+        action: t(isTranscribing ? "Start next recording" : "Start recording"),
+      };
     if (isTranscribing)
       return {
         status: t("Transcribing"),
         action: t("Start next recording"),
         hint: t("You can start your next recording now"),
       };
-    if (!isConnected) return { status: t("Offline"), action: t("Start recording"), hint: t("Reconnecting to Scriber") };
 
     const keys = hotkeyKeyLabels(settings?.hotkey || settings?.hotkeyRaw, t);
     return {
@@ -580,8 +634,21 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         ? "ready"
         : "offline";
   const placeholder = hasActiveSession
-    ? localizedLiveStatus(status, isTranscribing ? "Transcribing..." : "Listening", t)
+    ? t(
+        liveStatus(status) ||
+          (isTranscribing ? "Transcribing..." : isPreparing ? "Preparing microphone..." : "Listening"),
+      )
     : t("Your transcript will appear here.");
+
+  function currentNotice(): DictationHelp | null {
+    if (nativeCleanupPending) return dictationNotice("stopping");
+    if (!isConnected && !meetingInUse) return dictationNotice(isMicCaptureActive ? "active" : "service");
+    if (failure) return failure.kind === "offline" && !offline ? dictationNotice("backOnline") : failure;
+    if (!offline || !model || isLocalSpeechModel(model) || hasActiveSession || meetingInUse) return null;
+    const selected = serviceToTranscriptionModel(model, settings?.sonioxMode || "realtime");
+    return TRANSCRIPTION_MODEL_OPTIONS.some((option) => option.value === selected) ? dictationNotice("offline") : null;
+  }
+  const notice = currentNotice();
 
   return (
     <>
@@ -645,19 +712,30 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 
         <div className="recorder-document">
           <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-            {micStartPending
-              ? t("Next recording queued. Starts as soon as the microphone is ready.")
-              : isRecording
-                ? t("Recording started.")
-                : isPreparing
-                  ? t("Preparing microphone.")
-                  : isTranscribing
-                    ? t("Transcribing recording.")
-                    : t("Recording stopped.")}
+            {nativeCleanupPending
+              ? t("Microphone stop not confirmed")
+              : micStartPending
+                ? t("Next recording queued. Starts as soon as the microphone is ready.")
+                : isRecording
+                  ? t("Recording started.")
+                  : isPreparing
+                    ? t("Preparing microphone.")
+                    : isTranscribing
+                      ? t("Transcribing recording.")
+                      : t("Recording stopped.")}
           </p>
-          <LiveTranscript recording={isRecording} active={hasActiveSession} stream={stream} placeholder={placeholder} />
+          <LiveTranscript
+            recording={isRecording}
+            active={hasActiveSession}
+            stream={stream}
+            placeholder={placeholder}
+            notice={notice}
+            onDismiss={
+              failure && (notice === failure || notice?.kind === "backOnline") ? () => setFailure(null) : undefined
+            }
+          />
 
-          {isRecording && inputWarning && (
+          {isConnected && isRecording && inputWarning && (
             <div
               className="mt-3 space-y-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning"
               role="alert"

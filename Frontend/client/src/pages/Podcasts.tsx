@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useSearch } from "wouter";
 import {
   CheckCheck,
@@ -38,10 +38,14 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useI18n } from "@/i18n";
+import { useOfflineHint } from "@/hooks/use-offline-hint";
 import { usePodcastFeedback } from "@/hooks/use-podcast-feedback";
+import { toast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
-import { apiJson } from "@/lib/api-json";
+import { apiUrl } from "@/lib/backend";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
+import { displayEpisode, podcastProblem } from "@/lib/podcast-recovery";
 import { cn } from "@/lib/utils";
 import { PageIntro } from "@/components/page-intro";
 import { PodcastCover } from "@/components/podcasts/PodcastCover";
@@ -56,6 +60,36 @@ import {
   type PodcastEpisodeView,
   type PodcastLibrary,
 } from "@/lib/podcast-types";
+
+const podcastChanges = { mutationKey: ["podcasts", "change"] };
+
+type PodcastChange = {
+  method: "POST" | "PATCH" | "DELETE";
+  path: string;
+  body?: unknown;
+  action?: "refresh" | "subscribe" | "queue";
+  episodeId?: string;
+};
+
+async function submitPodcastChange({ method, path, body, action }: PodcastChange) {
+  const result = await fetchJsonWithTimeout<{ id?: string; ok?: boolean; updated?: number }>(
+    apiUrl(path),
+    {
+      method,
+      credentials: "include",
+      ...(body !== undefined ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    },
+    60_000,
+  );
+  const confirmed =
+    action === "subscribe"
+      ? typeof result?.id === "string" && isPodcastIdentifier(result.id)
+      : path.endsWith("/read")
+        ? Number.isInteger(result?.updated)
+        : result?.ok === true;
+  if (!confirmed) throw new Error("Missing podcast confirmation");
+  return result;
+}
 
 /** Only a page the user can see may mark episodes as seen. */
 function usePageVisible(): boolean {
@@ -102,6 +136,7 @@ function PodcastInfo({ interval }: { interval?: number }) {
 export default function Podcasts() {
   const { t, formatNumber } = useI18n();
   const queryClient = useQueryClient();
+  const offline = useOfflineHint();
   const requestedSubscription = new URLSearchParams(useSearch()).get("subscription") ?? "";
   const { player, setPlayer, listen, mark, marking } = usePodcastPlayback();
   const [returnTo] = useState(() => (requestedSubscription ? null : readEpisodeLink()));
@@ -117,6 +152,7 @@ export default function Podcasts() {
   // Episodes stay marked "New" for this visit after the server records them as seen.
   const [newThisVisit, setNewThisVisit] = useState<ReadonlySet<string>>(() => new Set());
   const seenRequestedRef = useRef<Set<string>>(new Set());
+  const selectionRevision = useRef(0);
   const pageVisible = usePageVisible();
   const [, navigate] = useLocation();
   const library = useQuery<PodcastLibrary>({
@@ -130,13 +166,29 @@ export default function Podcasts() {
   const episodeQueryKey = [PODCAST_EPISODES_KEY, selected?.id, offset, view] as const;
   const episodes = useQuery<PodcastEpisodePage>({
     queryKey: episodeQueryKey,
-    queryFn: ({ signal }) =>
-      apiJson(
-        "GET",
-        `/api/podcasts/subscriptions/${selected?.id}/episodes?offset=${offset}${view === "unread" ? "&view=unread" : ""}`,
-        undefined,
-        { signal },
-      ),
+    queryFn: async ({ signal }) => {
+      const page = await fetchJsonWithTimeout<PodcastEpisodePage>(
+        apiUrl(
+          `/api/podcasts/subscriptions/${selected?.id}/episodes?offset=${offset}${view === "unread" ? "&view=unread" : ""}`,
+        ),
+        { credentials: "include", signal },
+        30_000,
+      );
+      if (
+        !Array.isArray(page?.items) ||
+        !Number.isInteger(page.total) ||
+        !page.items.every(
+          (item) =>
+            typeof item?.id === "string" &&
+            isPodcastIdentifier(item.id) &&
+            typeof item.title === "string" &&
+            typeof item.description === "string",
+        )
+      ) {
+        throw new Error("Invalid podcast episode page");
+      }
+      return { ...page, items: page.items.map(displayEpisode) };
+    },
     enabled: Boolean(selected),
     staleTime: 10_000,
     refetchInterval: library.data?.activeCount ? 5000 : 30_000,
@@ -145,6 +197,7 @@ export default function Podcasts() {
 
   const selectedChange = useCallback(
     (id: string, next: PodcastEpisodeView = "all") => {
+      selectionRevision.current++;
       setSelectedId(id);
       setOffset(0);
       setView(next);
@@ -213,7 +266,7 @@ export default function Podcasts() {
       });
   }, [episodes.data, pageVisible, requestedSubscription, queryClient, selected?.id]);
 
-  const { requestErrorMessage, showActionError } = usePodcastFeedback();
+  const { requestErrorMessage } = usePodcastFeedback();
   const listedEpisodes = episodes.data?.items ?? [];
   // A playing episode can disappear from this unread page on its first "playing" event.
   // Keep the row here only, never inject it into a different page or filter.
@@ -221,25 +274,72 @@ export default function Podcasts() {
     keepEpisode && player?.page && !listedEpisodes.some((item) => item.id === player.episode.id)
       ? [...listedEpisodes.slice(0, player.index), player.episode, ...listedEpisodes.slice(player.index)]
       : listedEpisodes;
+  const pending = useIsMutating(podcastChanges) > 0;
   const mutation = useMutation({
-    mutationFn: ({ method, path, body }: { method: string; path: string; body?: unknown }) =>
-      apiJson<{ id?: string }>(method, path, body, { timeoutMs: 60_000 }),
-    onSuccess: (result, variables) => {
-      if (result.id && variables.path === "/api/podcasts/subscriptions") selectedChange(result.id);
+    ...podcastChanges,
+    mutationFn: submitPodcastChange,
+    retry: false,
+    onSuccess: (_result, variables) => {
+      if (variables.episodeId) {
+        // The accepted queue request must not be offered again while the
+        // library reloads, even if a subsequent local read fails.
+        queryClient.setQueriesData<PodcastEpisodePage>({ queryKey: [PODCAST_EPISODES_KEY] }, (page) =>
+          page?.items.some((item) => item.id === variables.episodeId)
+            ? {
+                ...page,
+                items: page.items.map((item) =>
+                  item.id === variables.episodeId && (item.status === "available" || item.status === "failed")
+                    ? { ...item, status: "queued", error: "" }
+                    : item,
+                ),
+              }
+            : undefined,
+        );
+      }
       if (variables.path === `/api/podcasts/subscriptions/${selected?.id}/read`) setNewThisVisit(new Set());
       if (variables.method === "DELETE" && variables.path === `/api/podcasts/subscriptions/${selected?.id}`) {
         selectedChange("");
       }
       invalidatePodcastLibrary(queryClient);
     },
-    onError: showActionError,
+    onError: (error, { action }) => {
+      // Only refresh local reads when a paid operation may have reached
+      // the backend. Its next attempt always needs another user action.
+      if (action === "queue" || action === "subscribe") invalidatePodcastLibrary(queryClient);
+      if (!action) {
+        toast({
+          title: t("Podcast action failed"),
+          description: requestErrorMessage(error, t(podcastProblem(error, "change"))),
+          variant: "destructive",
+        });
+      }
+    },
   });
 
-  const subscribe = (feedUrl: string, autoProcess: boolean, onSuccess: () => void) =>
-    mutation.mutate(
-      { method: "POST", path: "/api/podcasts/subscriptions", body: { feedUrl, autoProcess } },
-      { onSuccess },
+  function change(input: PodcastChange, options?: Parameters<typeof mutation.mutate>[1]) {
+    // Close the gap before React commits disabled controls, including when
+    // returning to this page while the first request is still in flight.
+    if (!queryClient.isMutating(podcastChanges)) mutation.mutate(input, options);
+  }
+  function subscribe(
+    feedUrl: string,
+    autoProcess: boolean,
+    resetDraft: () => boolean,
+    onError: (error: Error) => void,
+  ) {
+    const revision = selectionRevision.current;
+    change(
+      { method: "POST", path: "/api/podcasts/subscriptions", action: "subscribe", body: { feedUrl, autoProcess } },
+      {
+        onSuccess: ({ id }) => {
+          // A later click on Listen or another subscription takes precedence.
+          if (resetDraft() && id && revision === selectionRevision.current) selectedChange(id);
+        },
+        onError,
+      },
     );
+  }
+  const checking = Boolean(library.data?.refreshing || (mutation.isPending && mutation.variables.action === "refresh"));
   const showOverviewEpisodes = (kind: "new" | "unread") => {
     const target = subscriptions.find((item) => (kind === "new" ? item.newCount : item.unreadCount) > 0);
     if (!target) return;
@@ -266,32 +366,56 @@ export default function Podcasts() {
               className="podcast-refresh"
               aria-label={t("Check for episodes")}
               title={t("Check for episodes")}
-              disabled={mutation.isPending || library.data?.refreshing || !subscriptions.length}
-              onClick={() => mutation.mutate({ method: "POST", path: "/api/podcasts/refresh" })}
+              disabled={pending || checking}
+              aria-busy={checking}
+              onClick={() => change({ method: "POST", path: "/api/podcasts/refresh", action: "refresh" })}
             >
-              <RefreshCw className={cn("h-3.5 w-3.5", library.data?.refreshing && "motion-safe:animate-spin")} />
+              <RefreshCw className={cn("h-3.5 w-3.5", checking && "motion-safe:animate-spin")} />
               <span>{t("Check for episodes")}</span>
             </Button>
           )
         }
       />
 
+      {offline && (
+        <p role="status" className="mb-3 text-sm text-muted-foreground">
+          <strong>{t("You appear to be offline")}</strong>{" "}
+          {t("Search, feed updates and playback need internet access. You can still open saved transcripts.")}
+        </p>
+      )}
+      {mutation.error && mutation.variables?.action === "refresh" && (
+        <p role="alert" className="mb-3 text-sm text-destructive">
+          {requestErrorMessage(mutation.error, t(podcastProblem(mutation.error, "refresh")))}
+        </p>
+      )}
       <PodcastDirectory
         subscriptions={subscriptions}
         libraryReady={library.isSuccess}
-        pending={mutation.isPending}
+        pending={pending}
         onSubscribe={subscribe}
         requestErrorMessage={requestErrorMessage}
       />
 
-      {library.error ? (
+      {library.error && (
         <div role="alert" className="rounded-2xl border border-border p-6 text-sm text-muted-foreground">
-          {requestErrorMessage(library.error, t("Your podcast library could not be loaded."))}
-          <Button variant="ghost" size="sm" className="ml-2" onClick={() => void library.refetch()}>
+          {requestErrorMessage(
+            library.error,
+            library.data
+              ? t("The library could not be updated. Showing the last loaded subscriptions.")
+              : t("Your podcast library could not be loaded."),
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="ml-2"
+            disabled={library.isFetching}
+            onClick={() => void library.refetch()}
+          >
             {t("Retry")}
           </Button>
         </div>
-      ) : library.isLoading ? (
+      )}
+      {library.isLoading ? (
         <div className="flex min-h-48 items-center justify-center gap-3 text-sm text-muted-foreground">
           <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
           {t("Loading podcasts…")}
@@ -350,9 +474,9 @@ export default function Podcasts() {
                 <label>
                   <Switch
                     checked={selected.autoProcess}
-                    disabled={mutation.isPending}
+                    disabled={pending}
                     onCheckedChange={(checked) =>
-                      mutation.mutate({
+                      change({
                         method: "PATCH",
                         path: `/api/podcasts/subscriptions/${selected.id}`,
                         body: { autoProcess: checked },
@@ -388,10 +512,8 @@ export default function Podcasts() {
                     size="sm"
                     title={t("Mark all as read")}
                     aria-label={t("Mark all as read")}
-                    disabled={mutation.isPending}
-                    onClick={() =>
-                      mutation.mutate({ method: "POST", path: `/api/podcasts/subscriptions/${selected.id}/read` })
-                    }
+                    disabled={pending}
+                    onClick={() => change({ method: "POST", path: `/api/podcasts/subscriptions/${selected.id}/read` })}
                   >
                     <CheckCheck className="h-3.5 w-3.5" />
                     <span>{t("Mark all as read")}</span>
@@ -400,10 +522,28 @@ export default function Podcasts() {
               </div>
               {selected.error && (
                 <p role="status" className="mt-3 rounded-lg bg-muted/60 p-3 text-xs text-muted-foreground">
-                  {t(selected.error)}
+                  {t(podcastProblem(selected.error, "refresh"))}
                 </p>
               )}
             </header>
+            {episodes.error && (
+              <p role="alert" className="py-6 text-sm text-muted-foreground">
+                {requestErrorMessage(
+                  episodes.error,
+                  episodes.data
+                    ? t("The episode list could not be updated. Showing the last loaded episodes.")
+                    : t("Episodes could not be loaded. Try again."),
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={episodes.isFetching}
+                  onClick={() => void episodes.refetch()}
+                >
+                  {t("Retry")}
+                </Button>
+              </p>
+            )}
             {episodes.isLoading ? (
               <div className="flex min-h-48 items-center justify-center">
                 <Loader2
@@ -411,42 +551,52 @@ export default function Podcasts() {
                   aria-label={t("Loading episodes…")}
                 />
               </div>
-            ) : episodes.error ? (
-              <p role="alert" className="py-6 text-sm text-muted-foreground">
-                {requestErrorMessage(episodes.error, t("Episodes could not be loaded. Try again."))}
-                <Button variant="ghost" size="sm" onClick={() => void episodes.refetch()}>
-                  {t("Retry")}
-                </Button>
-              </p>
             ) : shownEpisodes.length ? (
               shownEpisodes.map((episode, index) => (
-                <PodcastEpisodeRow
-                  key={episode.id}
-                  episode={episode}
-                  isNew={episode.isNew || newThisVisit.has(episode.id)}
-                  active={playingId === episode.id}
-                  pending={mutation.isPending}
-                  marking={marking}
-                  onListen={() => listen({ episode, subscription: selected.id, page: { offset, view }, index })}
-                  onOpen={(event) =>
-                    rememberEpisodeLink(event, { subscription: selected.id, offset, view, id: episode.id })
-                  }
-                  onQueue={() =>
-                    mutation.mutate({ method: "POST", path: `/api/podcasts/episodes/${episode.id}/queue` })
-                  }
-                  onRemove={() => {
-                    if (playingId === episode.id) setPlayer(null);
-                    mutation.mutate({ method: "DELETE", path: `/api/podcasts/episodes/${episode.id}/audio` });
-                  }}
-                  onMark={() =>
-                    mark({
-                      id: episode.id,
-                      body: episode.isUnread ? { read: true } : { read: false, played: false },
-                    })
-                  }
-                />
+                <Fragment key={episode.id}>
+                  <PodcastEpisodeRow
+                    episode={episode}
+                    isNew={episode.isNew || newThisVisit.has(episode.id)}
+                    active={playingId === episode.id}
+                    pending={pending}
+                    marking={marking}
+                    onListen={() => {
+                      selectionRevision.current++;
+                      setSelectedId(selected.id);
+                      listen({ episode, subscription: selected.id, page: { offset, view }, index });
+                    }}
+                    onOpen={(event) =>
+                      rememberEpisodeLink(event, { subscription: selected.id, offset, view, id: episode.id })
+                    }
+                    onQueue={() =>
+                      change({
+                        method: "POST",
+                        path: `/api/podcasts/episodes/${episode.id}/queue`,
+                        action: "queue",
+                        episodeId: episode.id,
+                      })
+                    }
+                    onRemove={() => {
+                      if (playingId === episode.id) setPlayer(null);
+                      change({ method: "DELETE", path: `/api/podcasts/episodes/${episode.id}/audio` });
+                    }}
+                    onMark={() =>
+                      mark({
+                        id: episode.id,
+                        body: episode.isUnread ? { read: true } : { read: false, played: false },
+                      })
+                    }
+                  />
+                  {mutation.error &&
+                    mutation.variables?.episodeId === episode.id &&
+                    (episode.status === "failed" || episode.status === "available") && (
+                      <p role="alert" className="pb-3 text-sm text-muted-foreground">
+                        {requestErrorMessage(mutation.error, t(podcastProblem(mutation.error, "queue")))}
+                      </p>
+                    )}
+                </Fragment>
               ))
-            ) : (
+            ) : episodes.error ? null : (
               <p className="py-8 text-sm text-muted-foreground">
                 {view === "unread"
                   ? t("You're all caught up. Every ready episode has been read or played.")
@@ -503,7 +653,7 @@ export default function Podcasts() {
             <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
-                if (removeId) mutation.mutate({ method: "DELETE", path: `/api/podcasts/subscriptions/${removeId}` });
+                if (removeId) change({ method: "DELETE", path: `/api/podcasts/subscriptions/${removeId}` });
                 setRemoveId(null);
               }}
             >

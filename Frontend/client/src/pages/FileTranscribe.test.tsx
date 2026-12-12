@@ -22,7 +22,10 @@ const { history, request, navigate, toast, view, historyInputs } = vi.hoisted(()
 
 vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
-vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: request }));
+vi.mock("@/lib/fetch-with-timeout", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/fetch-with-timeout")>()),
+  fetchWithTimeout: request,
+}));
 vi.mock("wouter", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wouter")>()),
   useLocation: () => ["/file", navigate],
@@ -99,9 +102,10 @@ describe("File transcription recovery", () => {
     view.replacement = undefined;
     historyInputs.length = 0;
     request.mockReset();
+    vi.stubGlobal("fetch", request);
     request.mockResolvedValue({
       ok: true,
-      json: async () => ({ episode: null, type: "file", status: "failed", resumeAvailable: false }),
+      json: async () => ({ id: "failed-file", episode: null, type: "file", status: "failed", resumeAvailable: false }),
     });
   });
 
@@ -231,7 +235,7 @@ describe("File transcription recovery", () => {
     class SuccessfulUpload {
       upload = {};
       status = 200;
-      responseText = JSON.stringify({ id: "new", status: "processing" });
+      responseText = JSON.stringify({ id: "b".repeat(32), status: "processing" });
       onload?: () => void;
       open() {}
       send() {
@@ -319,10 +323,11 @@ describe("File transcription recovery", () => {
 
   it.each(["grid", "list"] as const)("resumes saved paid progress from %s without another upload", async (mode) => {
     view.mode = mode;
-    request.mockResolvedValue({
-      ok: true,
-      json: async () => ({ type: "file", status: "failed", resumeAvailable: true }),
-    });
+    request
+      .mockResolvedValueOnce(
+        Response.json({ id: "failed-file", type: "file", status: "failed", resumeAvailable: true }),
+      )
+      .mockResolvedValueOnce(Response.json({ success: true, id: "failed-file" }, { status: 202 }));
     mount({});
     expect(request).not.toHaveBeenCalled();
     const retry = screen.getByRole("button", { name: "Retry transcription" });
@@ -330,11 +335,11 @@ describe("File transcription recovery", () => {
     fireEvent.click(retry);
     fireEvent.click(await screen.findByRole("button", { name: "Resume transcription" }));
     await waitFor(() =>
-      expect(request).toHaveBeenCalledWith(
-        "/api/transcripts/failed-file/resume-file",
-        { method: "POST", credentials: "include" },
-        60_000,
-      ),
+      expect(request).toHaveBeenCalledWith("/api/transcripts/failed-file/resume-file", {
+        method: "POST",
+        credentials: "include",
+        signal: expect.any(AbortSignal),
+      }),
     );
     expect(screen.queryByRole("button", { name: "Retry transcription" })).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -422,32 +427,41 @@ describe("File transcription recovery", () => {
       date: "2026-10-02",
       duration: "50:16",
     });
-    const { container } = mount({ status: "failed", title: "Failed file" });
+    const id = "ad".repeat(16);
+    const { container } = mount({
+      id,
+      mediaError: "Provider rate limit reached. token=redact",
+      status: "failed",
+      title: "Failed file",
+    });
     const cards = Array.from(container.querySelectorAll(".file-history-card"));
     expect(cards).toHaveLength(2);
     for (const card of cards) {
       expect(card).toHaveClass("h-full");
       expect(card.parentElement).toHaveClass("h-full");
     }
-    const reference = screen.getByText("Reference: failed-file");
+    const reference = screen.getByText(`Reference: ${id}`);
     const details = screen.getByText("Transcription failed").closest("details");
     expect(details).not.toHaveAttribute("open");
     fireEvent.click(screen.getByText("Transcription failed"));
     expect(details).toHaveAttribute("open");
     expect(reference).toBeVisible();
     expect(navigate).not.toHaveBeenCalled();
-    expect(reference).toHaveAttribute("title", "Reference: failed-file");
+    expect(reference).toHaveAttribute("title", `Reference: ${id}`);
+    expect(screen.getByText("Too many requests")).toBeVisible();
+    expect(document.body).not.toHaveTextContent("token=redact");
   });
 
   it.each(["failed", "pending"] as const)("retries only the summary for an inactive %s job", async (summaryStatus) => {
+    request.mockResolvedValueOnce(Response.json({ success: true, summary: "Updated summary", summaryFormat: "html" }));
     mount({ status: "completed", summaryStatus, summaryRunning: false });
     fireEvent.click(screen.getByRole("button", { name: "Retry summary for A failed uploaded recording.mp4" }));
     await waitFor(() =>
-      expect(request).toHaveBeenCalledWith(
-        "/api/transcripts/failed-file/summarize",
-        { method: "POST", credentials: "include" },
-        15 * 60_000,
-      ),
+      expect(request).toHaveBeenCalledWith("/api/transcripts/failed-file/summarize", {
+        method: "POST",
+        credentials: "include",
+        signal: expect.any(AbortSignal),
+      }),
     );
     expect(navigate).not.toHaveBeenCalled();
   });

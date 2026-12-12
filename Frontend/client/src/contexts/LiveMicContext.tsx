@@ -85,7 +85,7 @@ export function LiveMicCommandProvider({ children }: { children: ReactNode }) {
         else await requestLiveMicStart();
         return true;
       } catch (error) {
-        presentLiveMicControlFailure(error, { toast, checkBackendStatus });
+        presentLiveMicControlFailure(error, { toast, checkBackendStatus, action });
         return false;
       } finally {
         inFlight.current = false;

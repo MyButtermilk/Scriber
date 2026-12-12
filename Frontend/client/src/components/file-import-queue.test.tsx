@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { expect, it } from "vitest";
 import { LocaleProvider } from "@/i18n";
 import type { FileUploadQueueItem } from "@/lib/file-upload-store";
+import { mediaRecovery } from "@/lib/media-recovery";
 import { FileImportQueue } from "./file-import-queue";
 
 it("separates measured upload progress from audio preparation and shows failures", () => {
@@ -11,8 +12,6 @@ it("separates measured upload progress from audio preparation and shows failures
     status: "uploading",
     progress: 47,
     statusText: "Uploading…",
-    response: null,
-    error: "",
   };
   render(
     <LocaleProvider>
@@ -32,8 +31,13 @@ it("separates measured upload progress from audio preparation and shows failures
             id: "c",
             fileName: "failed.wav",
             status: "failed",
-            error: "Upload failed",
-            correlationId: "0123456789abcdef0123456789abcdef",
+            recovery: mediaRecovery({
+              source: "file",
+              stage: "upload",
+              error: "HTTP 413 token=very-private",
+              httpStatus: 413,
+              reference: "0123456789abcdef0123456789abcdef",
+            }),
           },
           { ...item, id: "d", fileName: "finished.wav", status: "completed" },
         ]}
@@ -45,6 +49,8 @@ it("separates measured upload progress from audio preparation and shows failures
   expect(bars[0]).toHaveAttribute("aria-valuenow", "47");
   expect(bars[1]).not.toHaveAttribute("aria-valuenow");
   expect(screen.getByRole("alert")).not.toBeEmptyDOMElement();
+  expect(screen.getByRole("alert")).toHaveTextContent("File exceeds the import limit");
+  expect(document.body).not.toHaveTextContent("very-private");
   expect(screen.getByText(/0123456789abcdef0123456789abcdef/)).toHaveClass("select-text");
   expect(screen.getByRole("alert")).not.toHaveTextContent("0123456789abcdef0123456789abcdef");
   expect(screen.queryByText("finished.wav")).toBeNull();
@@ -61,8 +67,6 @@ it("renders a bounded preview and leaves waiting file labels alone when upload p
     status: "queued",
     progress: 0,
     statusText: "Queued",
-    response: null,
-    error: "",
   }));
   const first = { ...waiting[0], id: "first" };
   const second = { ...waiting[1], id: "second" };

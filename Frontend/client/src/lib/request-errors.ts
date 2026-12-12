@@ -1,3 +1,4 @@
+import { isScriberId } from "@/lib/api-types";
 import { translateNow } from "@/i18n";
 
 const NETWORK_ERROR_TOKENS = [
@@ -18,11 +19,14 @@ const STATUS_PREFIX_PATTERN = /^\d{3}:\s*/;
 /** Optional content-free backend reference; never carry arbitrary response metadata. */
 export class ApiRequestError extends Error {
   readonly reference?: string;
+  readonly httpStatus?: number;
 
   constructor(message: string, reference?: unknown, options?: ErrorOptions) {
     super(message, options);
     this.name = "ApiRequestError";
-    this.reference = typeof reference === "string" && /^[0-9a-f]{32}$/.test(reference) ? reference : undefined;
+    this.reference = isScriberId(reference) ? reference : undefined;
+    const prefix = /^([45]\d{2}):/.exec(message);
+    this.httpStatus = prefix ? Number(prefix[1]) : undefined;
   }
 }
 
@@ -127,20 +131,10 @@ export async function responseErrorMessage(res: Response): Promise<string> {
 }
 
 /** Legacy failed records stored only their failure text as transcript content. */
-export function isFailureOnlyContent(status: unknown, content: unknown): boolean {
-  return status === "failed" && /^\[(error|timeout|download error|storage error)\]/i.test(String(content || "").trim());
-}
-
-export function extractFailureMessage(content: string, step: string): string {
-  const rawContent = (content || "").trim();
-  if (rawContent) {
-    const matches = Array.from(rawContent.matchAll(/\[(error|timeout|download error|storage error)\]\s*([^\n]+)/gi));
-    if (matches.length > 0) {
-      const last = matches[matches.length - 1];
-      const reason = (last?.[2] || "").trim();
-      if (reason) return reason;
-    }
-    return rawContent;
-  }
-  return (step || "").trim();
+export function isFailureOnlyContent(status: unknown, content: unknown, mediaError?: string): boolean {
+  return (
+    !mediaError &&
+    status === "failed" &&
+    /^\[(error|timeout|download error|storage error)\]/i.test(String(content || "").trim())
+  );
 }

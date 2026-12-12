@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
 import { useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
-import { FileTranscriptResumeButton } from "@/components/file-transcript-resume-button";
+import { TranscriptResumeButton } from "@/components/transcript-resume-button";
 import {
   Dialog,
   DialogContent,
@@ -15,17 +15,14 @@ import {
 import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { ApiRequestError, friendlyError, responseRequestError } from "@/lib/request-errors";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { ApiRequestError } from "@/lib/request-errors";
+import { readMediaRetryState } from "@/lib/media-retry";
+import { mayHaveStarted, mediaRecovery, type MediaRecovery } from "@/lib/media-recovery";
+import { MediaHelp } from "@/components/media-help";
 import { onTranscriptDeleted, invalidateTranscripts } from "@/lib/transcript-cache";
 import { startFileUploadBatch } from "@/lib/file-upload-store";
-import type { TranscriptDetailResponse } from "@/lib/api-types";
-
-async function readRecovery<T>(path: string, signal: AbortSignal): Promise<T> {
-  const response = await fetchWithTimeout(apiUrl(path), { credentials: "include", signal });
-  if (!response.ok) throw await responseRequestError(response);
-  return response.json();
-}
+import { isScriberId } from "@/lib/api-types";
 
 export function FileTranscriptRetryButton({
   transcriptId,
@@ -43,6 +40,7 @@ export function FileTranscriptRetryButton({
   const trigger = useRef<HTMLButtonElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const [chooseFileOpen, setChooseFileOpen] = useState(false);
+  const [problem, setProblem] = useState<MediaRecovery | null>(null);
   const [state, setState] = useState<"idle" | "checking" | "uploading" | "queued" | "resume">("idle");
   const pending = state === "checking" || state === "uploading";
   const canResume = state === "resume" || resumeAvailable === true;
@@ -73,31 +71,26 @@ export function FileTranscriptRetryButton({
       refresh();
       toast({ title: t("Transcription status changed"), description: t("Check the latest status in Recent files.") });
     };
+    setProblem(null);
     setState("checking");
     let submitted = false;
     try {
       // A history row has no checkpoint metadata. Use a fresh, one-shot read
       // on activation and again after the potentially long native file picker.
       if (file || resumeAvailable === undefined) {
-        const detail = await readRecovery<TranscriptDetailResponse>(`/api/transcripts/${id}`, signal);
+        const current = await readMediaRetryState(transcriptId, "file", signal);
         if (!ownsNavigation()) return;
-        if (
-          detail?.type !== "file" ||
-          (detail.id && detail.id !== transcriptId) ||
-          typeof detail.resumeAvailable !== "boolean"
-        )
-          throw new Error(t("Could not restart transcription."));
-        if (detail.resumeAvailable && (detail.status === "failed" || detail.status === "stopped")) {
+        if (current === "resume") {
           setChooseFileOpen(false);
           setState("resume");
           return;
         }
-        if (detail.status !== "failed") return changed();
+        if (current !== "failed") return changed();
       }
       if (!file) {
-        const lookup = await readRecovery<{ episode: { id: string; status: string } | null }>(
-          `/api/podcasts/transcripts/${id}`,
-          signal,
+        const lookup = await fetchJsonWithTimeout<{ episode: { id: string; status: string } | null }>(
+          apiUrl(`/api/podcasts/transcripts/${id}`),
+          { credentials: "include", signal },
         );
         if (!ownsNavigation()) return;
         // Only a confirmed null means that the user should supply a local file.
@@ -106,15 +99,18 @@ export function FileTranscriptRetryButton({
           setChooseFileOpen(true);
           return;
         }
-        if (!episode || !/^[a-f0-9]{32}$/.test(episode.id) || !episode.status)
+        if (!episode || !isScriberId(episode.id) || !episode.status)
           throw new Error(t("Could not restart transcription."));
         if (episode.status !== "failed") return changed();
         submitted = true;
-        const response = await fetchWithTimeout(apiUrl(`/api/podcasts/episodes/${episode.id}/queue`), {
-          method: "POST",
-          credentials: "include",
-        });
-        if (!response.ok) throw await responseRequestError(response);
+        const response = await fetchJsonWithTimeout<{ ok: boolean }>(
+          apiUrl(`/api/podcasts/episodes/${episode.id}/queue`),
+          {
+            method: "POST",
+            credentials: "include",
+          },
+        );
+        if (response?.ok !== true) throw new Error("Missing episode confirmation");
         setState("queued");
         toast({ title: t("Podcast retry queued"), description: t("The new attempt will appear in File history.") });
         refresh();
@@ -128,27 +124,42 @@ export function FileTranscriptRetryButton({
         getServerProcessingText: () => ({ key: "Preparing audio…" }),
       });
       const failure = result.failures[0];
-      if (failure && !failure.unconfirmed) throw new ApiRequestError(failure.error, failure.correlationId);
+      if (failure) {
+        const help = failure.recovery;
+        if (!mayHaveStarted(help) && ownsNavigation()) {
+          setProblem(help);
+        } else {
+          setChooseFileOpen(false);
+          refresh();
+          toast({ title: t(help.title), description: t(help.guidance), duration: 8000 });
+        }
+        return;
+      }
       setChooseFileOpen(false);
       if (result.canceled) return;
       refresh();
-      if (failure) {
-        toast({ title: t("Upload not confirmed"), description: t(failure.error), duration: 8000 });
-        return;
-      }
       const transcript = result.responses[0];
       if (!transcript?.id) throw new Error(t("Retry started, but no transcript ID was returned."));
       toast({ title: t("Retry started"), description: t("A new file transcription attempt has been queued.") });
       if (ownsNavigation()) setLocation(`/transcript/${encodeURIComponent(transcript.id)}`);
     } catch (error) {
       if (!submitted && !ownsNavigation()) return;
-      const description = friendlyError(error, t("Could not restart transcription."));
-      const reference = error instanceof ApiRequestError ? error.reference : undefined;
-      toast({
-        title: t("Retry failed"),
-        description: reference ? `${description}\n${t("Reference: {{id}}", { id: reference })}` : description,
-        variant: "destructive",
+      const help = mediaRecovery({
+        source: "file",
+        stage: !submitted ? "check" : file ? "upload" : "resume",
+        error,
+        unconfirmed: submitted && !(error instanceof ApiRequestError),
       });
+      if (submitted || help.kind === "missingTranscript") refresh();
+      if (submitted && !file) void client.invalidateQueries({ queryKey: ["/api/podcasts"] });
+      if (file && ownsNavigation()) setProblem(help);
+      else
+        toast({
+          title: t("Retry failed"),
+          description: [t(help.reason), t(help.guidance)].join(" "),
+          variant: "destructive",
+          duration: 8000,
+        });
     } finally {
       unsubscribe();
       request.current = null;
@@ -159,7 +170,12 @@ export function FileTranscriptRetryButton({
   if (canResume === true) {
     return (
       <div className="contents" onClick={(event) => event.stopPropagation()}>
-        <FileTranscriptResumeButton key={transcriptId} transcriptId={transcriptId} onError={() => setState("idle")} />
+        <TranscriptResumeButton
+          source="file"
+          key={transcriptId}
+          transcriptId={transcriptId}
+          onError={() => setState("idle")}
+        />
       </div>
     );
   }
@@ -212,6 +228,7 @@ export function FileTranscriptRetryButton({
                     )}
               </DialogDescription>
             </DialogHeader>
+            {problem && <MediaHelp recovery={problem} variant="inline" />}
             <input
               ref={fileInput}
               type="file"

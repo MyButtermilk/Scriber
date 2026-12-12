@@ -25,6 +25,7 @@ type ProgressProps = {
   title: string;
   label?: string;
   started?: number;
+  serverAheadMs?: number;
   state?: MediaEstimateState;
   percent?: number;
   mode: "reader" | "row" | "import" | "request";
@@ -83,12 +84,21 @@ function ReaderNote({ phase, stalled }: { phase: Phase; stalled: boolean }) {
   }
 }
 
-function ProgressView({ phase, title, label, started, state, percent: legacyPercent, mode }: ProgressProps) {
+function ProgressView({
+  phase,
+  title,
+  label,
+  started,
+  serverAheadMs = 0,
+  state,
+  percent: legacyPercent,
+  mode,
+}: ProgressProps) {
   const i18n = useI18n();
   const { t, formatNumber } = i18n;
   const reader = mode === "reader";
   const canTime = started != null && Number.isFinite(started);
-  const now = useMediaClock(canTime || Boolean(state));
+  const now = useMediaClock(canTime || Boolean(state)) + serverAheadMs;
   const elapsed = canTime ? Math.max(0, Math.floor((now - started) / 1000)) : null;
   const estimate = readMediaEstimate(state, now);
   const measured =
@@ -203,12 +213,14 @@ export const TranscriptProgressDisplay = memo(function TranscriptProgressDisplay
   reader?: boolean;
 }) {
   const { t, formatNumber } = useI18n();
-  const progress = useMediaProgress(item);
-  const summary = item.status === "completed" && item.summaryStatus === "pending";
-  const legacy = !progress && !summary ? /^Downloading\.\.\.\s+([\d.,]+)%/.exec(item.step ?? "") : null;
+  const { frame: progress, allowLegacyProgress } = useMediaProgress(item);
+  const summary = item.status === "completed" && item.summaryStatus === "pending" && item.summaryRunning !== false;
+  if (item.status !== "processing" && !summary) return null;
+  const step = !allowLegacyProgress && /^(Downloading|Retrying)/.test(item.step ?? "") ? undefined : item.step;
+  const legacy = !progress && !summary ? /^Downloading\.\.\.\s+([\d.,]+)%/.exec(step ?? "") : null;
   const phase = summary ? "summary" : (progress?.phase ?? (legacy ? "download" : "waiting"));
   const base = Date.parse((summary ? item.summaryUpdatedAt : item.processingStartedAt) || "");
-  const fallback = phase === "waiting" ? localizedProcessingStep(item.step, "Processing", t, formatNumber) : undefined;
+  const fallback = phase === "waiting" ? localizedProcessingStep(step, "Processing", t, formatNumber) : undefined;
   return (
     <ProgressView
       mode={reader ? "reader" : "row"}
@@ -216,6 +228,7 @@ export const TranscriptProgressDisplay = memo(function TranscriptProgressDisplay
       title={item.title}
       label={fallback}
       started={Number.isFinite(base) ? base : progress?.started}
+      serverAheadMs={progress?.serverAheadMs}
       state={!summary ? progress?.estimate : undefined}
       percent={legacy ? Number(legacy[1].replace(",", ".")) : undefined}
     />

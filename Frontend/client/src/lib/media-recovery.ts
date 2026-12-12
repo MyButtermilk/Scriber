@@ -1,4 +1,5 @@
-import { requiresYouTubeSignIn } from "@/lib/request-errors";
+import { isScriberId, type TranscriptHistoryItem } from "@/lib/api-types";
+import { isFailureOnlyContent, requiresYouTubeSignIn } from "@/lib/request-errors";
 
 export type MediaRecoveryAction =
   | "settings-provider"
@@ -11,7 +12,7 @@ export type MediaRecoveryAction =
 
 export interface MediaRecoveryInput {
   source: "file" | "youtube";
-  stage: "search" | "start" | "upload" | "transcription" | "summary" | "resume";
+  stage: "search" | "start" | "upload" | "transcription" | "summary" | "check" | "resume";
   /** A request error, upload failure, summaryError or isolated failure marker. Never a transcript. */
   error: unknown;
   httpStatus?: number;
@@ -19,12 +20,13 @@ export interface MediaRecoveryInput {
   origin?: "backend" | "provider" | "youtube";
   /** A current connectivity hint, not a diagnosis of a failure stored in history. */
   offline?: boolean;
+  reconnected?: boolean;
   unconfirmed?: boolean;
   resumeAvailable?: boolean;
   reference?: unknown;
 }
 
-export interface MediaRecovery {
+interface RecoveryText {
   title: string;
   reason: string;
   guidance: string;
@@ -65,6 +67,11 @@ const help = {
     reason: "Scriber has saved progress for this recording.",
     guidance: "Resume the transcription to reuse the parts that are already complete.",
     action: "resume",
+  },
+  backOnline: {
+    title: "Back online",
+    reason: "Your search is still here.",
+    guidance: "Retry when you are ready.",
   },
   offline: {
     title: "You appear to be offline",
@@ -110,8 +117,8 @@ const help = {
   },
   providerService: {
     title: "Provider temporarily unavailable",
-    reason: "The provider could not complete this request.",
-    guidance: "Wait a few minutes, then try this step again.",
+    reason: "The provider did not return a usable result.",
+    guidance: "Check the history and your provider’s usage records before starting a new attempt.",
   },
   access: {
     title: "Access denied",
@@ -352,10 +359,26 @@ const help = {
     guidance: "Open the transcript and check for saved progress before starting a new attempt.",
     action: "history",
   },
-} as const satisfies Record<string, MediaRecovery>;
+} as const satisfies Record<string, RecoveryText>;
 
 type Issue = keyof typeof help;
+export interface MediaRecovery extends RecoveryText {
+  kind: Issue;
+}
 export type MediaRecoveryText = (typeof help)[Issue]["title" | "reason" | "guidance"];
+
+/** A retry after one of these outcomes can incur a second charge. */
+export function mayHaveStarted(recovery: MediaRecovery) {
+  return [
+    "unconfirmed",
+    "unconfirmedSummary",
+    "providerOutcome",
+    "providerService",
+    "timeout",
+    "localConnectionLost",
+    "storage",
+  ].includes(recovery.kind);
+}
 
 // Match only a bounded diagnostic line and the public code/category fields.
 // Never inspect the rest of the response, a stack, a nested cause or a URL.
@@ -394,7 +417,7 @@ function signals(input: MediaRecoveryInput, failure: Record<string, unknown>) {
   const namedProvider =
     /\b(?:provider|stt service|openai|openrouter|soniox|gemini|assemblyai|azure|deepgram|mistral|modulate|smallest ai|celeris|cerebras|meta model|speechmatics|elevenlabs|groq|gladia)\b/;
   const provider = origin === "provider" || (!download && stage !== "search" && namedProvider.test(text));
-  const canResume = source === "file" && stage === "transcription" && input.resumeAvailable === true;
+  const canResume = stage === "transcription" && input.resumeAvailable === true;
   return { text, name, status, responseStatus, youtube, download, provider, canResume };
 }
 
@@ -431,7 +454,10 @@ const fileMessages: TextRule[] = [
   ["empty", /file-too-small|file is empty|no file uploaded|no files selected/],
   ["fileFormat", /file-invalid-type|unsupported file (?:type|format)|choose a supported audio or video/],
   ["preparedSize", /compressed audio (?:still )?too large|prepared audio too large/],
-  ["missingSource", /source file is no longer available|missing source file path|audio upload not found/],
+  [
+    "missingSource",
+    /source file is no longer available|missing source file path|audio upload not found|uploaded file not found/,
+  ],
   ["missingSource", /original transcription source is no longer available/],
   ["fileAudio", /failed to extract audio|no audio (?:track|stream)|audio invalid|invalid audio|unsupported audio/],
   ["fileAudio", /cannot decode|could not decode|could not process (?:this|the) audio|audio could not be processed/],
@@ -589,11 +615,18 @@ function connectionIssue(input: MediaRecoveryInput, facts: Signals): Issue | und
 
 function classify(input: MediaRecoveryInput, failure: Record<string, unknown>): Issue {
   const { stage } = input;
+  if (stage === "search" && input.reconnected) return "backOnline";
   const facts = signals(input, failure);
   const { text, name, status, youtube, download, provider, canResume } = facts;
 
   // A lost POST acknowledgement, a lost provider result and a rejected
   // checkpoint are distinct. None is permission to submit another job.
+  if (stage === "check") {
+    if (status === 404 || status === 410) return "missingTranscript";
+    if (status === 401 || status === 403) return "localSession";
+    if (name === "timeouterror" || /failed to fetch|network|connection refused/.test(text)) return "localService";
+    return "resumeBlocked";
+  }
   if (
     stage !== "search" &&
     (input.unconfirmed ||
@@ -646,15 +679,34 @@ export function mediaRecovery(
   t: (source: string) => string = (source) => source,
 ): MediaRecovery {
   const failure = input.error && typeof input.error === "object" ? (input.error as Record<string, unknown>) : {};
-  const { title, reason, guidance, action }: MediaRecovery = help[classify(input, failure)];
-  const reference = [input.reference, failure.reference, failure.correlationId].find(
-    (value): value is string => typeof value === "string" && /^[a-f0-9]{32}$/.test(value),
-  );
+  const kind = classify(input, failure);
+  const { title, reason, guidance, action }: RecoveryText = help[kind];
+  const reference = [input.reference, failure.reference, failure.correlationId].find(isScriberId);
   return {
+    kind,
     title: t(title),
     reason: t(reason),
     guidance: t(guidance),
     ...(action && { action }),
     ...(reference && { reference }),
   };
+}
+
+/** Only the dedicated error field or a legacy failure-only marker can stand in for the cause. */
+export function transcriptRecovery(item: TranscriptHistoryItem, summary = false): MediaRecovery {
+  const { mediaError, content, preview, step, status, summaryStatus, summaryError } = item;
+  const legacy = content ?? preview;
+  const legacyFailure = isFailureOnlyContent(status, legacy, mediaError);
+  const error = summary
+    ? summaryStatus === "pending"
+      ? "Summary interrupted"
+      : summaryError
+    : mediaError || (legacyFailure ? legacy : step);
+  return mediaRecovery({
+    source: item.type === "youtube" ? "youtube" : "file",
+    stage: summary ? "summary" : "transcription",
+    error,
+    reference: item.id,
+    resumeAvailable: item.resumeAvailable,
+  });
 }

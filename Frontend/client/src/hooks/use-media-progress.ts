@@ -7,7 +7,7 @@ export function useMediaProgress(item: TranscriptHistoryItem) {
   const feed = mediaProgressFor(useQueryClient());
   const id = item.id;
   const subscribe = useCallback((notify: () => void) => feed.subscribe(id, notify), [feed, id]);
-  const live = useSyncExternalStore(subscribe, () => feed.get(id));
+  const live = useSyncExternalStore(subscribe, () => feed.snapshot(id));
   const frame = useMemo(() => currentProgress(item, live), [item, live]);
   // Keep the newest REST observation for a subsequent switch to a different
   // cached view. A later socket event always takes precedence.
@@ -16,5 +16,5 @@ export function useMediaProgress(item: TranscriptHistoryItem) {
     const saved = currentProgress(item);
     if (saved) feed.push(item.id, saved.source, item.progress);
   }, [feed, item]);
-  return frame;
+  return { frame, allowLegacyProgress: !live && !item.progress };
 }

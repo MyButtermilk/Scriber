@@ -42,6 +42,9 @@ from scripts.measure_history_scroll_baseline import (  # noqa: E402
     wait_http,
 )
 
+YOUTUBE_JOB_ID = "acc309fa39cf4eb7979ec379a34f60e6"
+# Use the production allowlist. The local proxy fixture returns its own SVG without a network request.
+YOUTUBE_THUMBNAIL = "https://i.ytimg.com/vi/video-smoke/hqdefault.jpg"
 ROUTE_EXPECTATIONS: dict[str, list[str]] = {
     "/": ["Live Transcription", "Recent Recordings"],
     "/youtube": ["YouTube transcription", "Recent videos"],
@@ -146,6 +149,7 @@ class FrontendSmokeBackend:
         self.summarize_counts: dict[str, int] = {}
         self.canceled_transcripts: set[str] = set()
         self.cancel_counts: dict[str, int] = {}
+        self.resume_ids: list[str] = []
         self.settings_patches: list[dict[str, Any]] = []
         self.settings_get_count = 0
         self.podcast_streams: list[str] = []
@@ -182,6 +186,7 @@ class FrontendSmokeBackend:
         self.deleted_transcript_ids: set[str] = set()
         self.processing_started_at = datetime.now(UTC).isoformat()
         self.media_examples: dict[str, dict[str, Any]] = {}
+        self.media_help_case = ""
         self.meeting: dict[str, Any] | None = None
         self.meeting_requests: list[str] = []
         self.meeting_exports: list[str] = []
@@ -339,6 +344,9 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/youtube/search", self.youtube_search)
         app.router.add_get("/api/youtube/video", self.youtube_video)
         app.router.add_get("/api/youtube/thumbnail", self.youtube_thumbnail)
+        app.router.add_get("/api/youtube/session", self.ok_response)
+        app.router.add_get("/api/youtube/session/login", self.ok_response)
+        app.router.add_get("/api/youtube/session/browser-connect", self.ok_response)
         app.router.add_post("/api/youtube/transcribe", self.youtube_transcribe)
         app.router.add_post("/api/file/transcribe", self.file_transcribe)
         app.router.add_get("/api/runtime/logs", self.runtime_logs)
@@ -351,6 +359,7 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/transcripts/{transcript_id}", self.transcript_detail)
         app.router.add_delete("/api/transcripts/{transcript_id}", self.delete_transcript)
         app.router.add_post("/api/transcripts/{transcript_id}/cancel", self.ok_response)
+        app.router.add_post("/api/transcripts/{transcript_id}/resume-file", self.resume_file)
         app.router.add_post("/api/transcripts/{transcript_id}/summarize", self.summarize_transcript)
         app.router.add_get("/ws", self.websocket)
         self.runner = web.AppRunner(app)
@@ -584,15 +593,21 @@ class FrontendSmokeBackend:
 
     async def youtube_search(self, request: web.Request) -> web.Response:
         self.youtube_search_requests.append(request.query.get("q", ""))
+        if self.media_help_case == "offline":
+            return web.json_response({"message": "YouTube API request failed"}, status=502)
+        if self.media_help_case == "access":
+            return web.json_response(
+                {"message": "YouTube API key is missing. PRIVATE_PAYLOAD", "reference": "ac" * 16}, status=403
+            )
         return web.json_response(
             {
                 "items": [
                     {
-                        "videoId": "video-smoke-1",
+                        "videoId": "video-smoke",
                         "title": "Synthetic YouTube Result",
                         "channelTitle": "Smoke Channel",
-                        "url": "https://www.youtube.com/watch?v=video-smoke-1",
-                        "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg",
+                        "url": "https://www.youtube.com/watch?v=video-smoke",
+                        "thumbnailUrl": YOUTUBE_THUMBNAIL,
                         "duration": "04:20",
                         "publishedAt": "2026-06-01T12:00:00Z",
                         "viewCount": 1234,
@@ -605,11 +620,11 @@ class FrontendSmokeBackend:
     async def youtube_video(self, request: web.Request) -> web.Response:
         return web.json_response(
             {
-                "videoId": "video-smoke-1",
+                "videoId": "0wEjbSYNUM8",
                 "title": "Synthetic YouTube URL Result",
                 "channelTitle": "Smoke Channel",
                 "url": "https://www.youtube.com/watch?v=0wEjbSYNUM8",
-                "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg",
+                "thumbnailUrl": YOUTUBE_THUMBNAIL,
                 "duration": "04:20",
                 "publishedAt": "2026-06-01T12:00:00Z",
                 "viewCount": 1234,
@@ -632,10 +647,12 @@ class FrontendSmokeBackend:
         payload = await request.json()
         if isinstance(payload, dict):
             self.youtube_transcribe_requests.append(payload)
+        if self.media_help_case == "unconfirmed":
+            return web.json_response({"success": True, "id": None, "message": "PRIVATE_PAYLOAD"}, status=202)
         return web.json_response(
             {
                 "success": True,
-                "id": "youtube-queued-smoke",
+                "id": YOUTUBE_JOB_ID,
                 "title": "Synthetic Queued YouTube Transcription",
                 "date": "Today, 12:40",
                 "duration": "04:20",
@@ -644,7 +661,7 @@ class FrontendSmokeBackend:
                 "language": "auto",
                 "step": "Queued",
                 "channel": "Smoke Channel",
-                "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg",
+                "thumbnailUrl": YOUTUBE_THUMBNAIL,
                 "message": "Synthetic transcription queued.",
             }
         )
@@ -1765,7 +1782,7 @@ class FrontendSmokeBackend:
             return web.json_response({"message": "Synthetic upload limit exceeded"}, status=413)
         return web.json_response(
             {
-                "id": "file-upload-smoke",
+                "id": "f" * 32,
                 "title": "Synthetic File Upload",
                 "date": "Today, 12:03",
                 "duration": "00:01",
@@ -1891,7 +1908,7 @@ class FrontendSmokeBackend:
             "channel": "Atelier für Gestaltung" if youtube else "38.4MB",
             "duration": "28:15" if youtube else "47:10",
             "sourceUrl": "https://www.youtube.com/watch?v=0wEjbSYNUM8" if youtube else "",
-            "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg" if youtube else "",
+            "thumbnailUrl": YOUTUBE_THUMBNAIL if youtube else "",
             "processingStartedAt": started,
             "step": "Downloading audio..." if youtube else "Transcribing...",
             "progress": {"phaseStartedAt": started, "sampledAt": now.isoformat(), **sample},
@@ -1972,6 +1989,47 @@ class FrontendSmokeBackend:
         self.transcript_detail_counts[transcript_id] = count
         if transcript_id in self.deleted_transcript_ids:
             return web.json_response({"message": "Transcript not found"}, status=404)
+        if transcript_id in self.resume_ids:
+            return web.json_response(
+                {
+                    **self._active_media("file"),
+                    "type": "youtube",
+                    "id": transcript_id,
+                    "title": LAYOUT_EXAMPLES["youtube"][0],
+                }
+            )
+        hints = {
+            "file-partial": "Soniox API key is missing. PRIVATE_PAYLOAD",
+            "youtube-login": "YouTube requires sign-in. PRIVATE_PAYLOAD",
+            "file-summary": "HTTP 429 PRIVATE_PAYLOAD",
+            "youtube-unconfirmed": "The provider request outcome is unknown. Automatic replay was disabled.",
+            "youtube-resume": "HTTP 429 PRIVATE_PAYLOAD",
+            "youtube-service": "Azure MAI is temporarily unavailable (HTTP 500). PRIVATE_PAYLOAD",
+            "mic-failed": "Soniox API key is missing. PRIVATE_PAYLOAD",
+        }
+        if transcript_id in hints:
+            source = transcript_id.split("-")[0]
+            summary = transcript_id == "file-summary"
+            return web.json_response(
+                {
+                    "id": transcript_id,
+                    "type": source,
+                    "duration": "28:15",
+                    "title": "Live Mic" if source == "mic" else LAYOUT_EXAMPLES[source][0],
+                    "date": "Today, 12:50",
+                    "createdAt": self.processing_started_at,
+                    "sourceUrl": "https://www.youtube.com/watch?v=0wEjbSYNUM8" if source == "youtube" else "",
+                    "status": "completed" if summary else "failed",
+                    "step": hints[transcript_id] if source == "mic" else "Completed" if summary else "Failed",
+                    "content": "Wir bleiben beim vereinbarten Termin. Die Planung ist bis Freitag fertig."
+                    if source in {"file", "mic"}
+                    else "",
+                    "mediaError": "" if summary or source == "mic" else hints[transcript_id],
+                    "summaryStatus": "failed" if summary else "idle",
+                    "summaryError": hints[transcript_id] if summary else "",
+                    "resumeAvailable": transcript_id == "youtube-resume",
+                }
+            )
         if transcript_id in ("youtube-progress", "file-progress"):
             return web.json_response(self._active_media(transcript_id.split("-")[0]))
         if transcript_id == "youtube-processing-smoke":
@@ -1993,7 +2051,7 @@ class FrontendSmokeBackend:
                         "step": "Download complete",
                         "sourceUrl": "https://www.youtube.com/watch?v=0wEjbSYNUM8",
                         "channel": "Smoke Channel",
-                        "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg",
+                        "thumbnailUrl": YOUTUBE_THUMBNAIL,
                         "content": "",
                         "summary": "",
                         "summaryStatus": "pending",
@@ -2016,7 +2074,7 @@ class FrontendSmokeBackend:
                     "step": "Completed",
                     "sourceUrl": "https://www.youtube.com/watch?v=0wEjbSYNUM8",
                     "channel": "Smoke Channel",
-                    "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg",
+                    "thumbnailUrl": YOUTUBE_THUMBNAIL,
                     "content": "Speaker 1: Synthetic completed YouTube transcript.",
                     "summary": "Synthetic completed summary after YouTube processing.",
                     "summaryStatus": "completed",
@@ -2082,7 +2140,7 @@ class FrontendSmokeBackend:
                     "step": "Cancelled" if canceled else "Downloading audio",
                     "sourceUrl": "https://www.youtube.com/watch?v=cancel-smoke",
                     "channel": "Smoke Channel",
-                    "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg",
+                    "thumbnailUrl": YOUTUBE_THUMBNAIL,
                     "content": "",
                     "summary": "",
                     "summaryStatus": "idle",
@@ -2093,7 +2151,7 @@ class FrontendSmokeBackend:
                     "processingStartedAt": self.processing_started_at,
                 }
             )
-        if transcript_id == "youtube-queued-smoke":
+        if transcript_id == YOUTUBE_JOB_ID:
             return web.json_response(
                 {
                     "id": transcript_id,
@@ -2104,9 +2162,9 @@ class FrontendSmokeBackend:
                     "type": "youtube",
                     "language": "auto",
                     "step": "Queued",
-                    "sourceUrl": "https://www.youtube.com/watch?v=video-smoke-1",
+                    "sourceUrl": "https://www.youtube.com/watch?v=video-smoke",
                     "channel": "Smoke Channel",
-                    "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg",
+                    "thumbnailUrl": YOUTUBE_THUMBNAIL,
                     "content": "",
                     "summary": "",
                     "summaryStatus": "pending",
@@ -2301,6 +2359,11 @@ class FrontendSmokeBackend:
         else:
             summary = "Synthetic summary for browser smoke."
         return web.json_response({"success": True, "summary": summary})
+
+    async def resume_file(self, request: web.Request) -> web.Response:
+        transcript_id = request.match_info["transcript_id"]
+        self.resume_ids.append(transcript_id)
+        return web.json_response({"success": True, "id": transcript_id}, status=202)
 
     async def ok_response(self, request: web.Request) -> web.Response:
         transcript_id = request.match_info.get("transcript_id", "")
@@ -6742,7 +6805,7 @@ async def exercise_youtube_start_transcription(
   const card = document.querySelector('[aria-label="Start transcription for Synthetic YouTube Result"]');
   const source = card?.closest('article')?.querySelector('a');
   const sourceSeparate = card?.tagName === 'BUTTON'
-    && source?.href === 'https://www.youtube.com/watch?v=video-smoke-1'
+    && source?.href === 'https://www.youtube.com/watch?v=video-smoke'
     && source.target === '_blank' && source.relList.contains('noopener') && source.relList.contains('noreferrer');
   return {
     ok: sourceSeparate && text.includes('Synthetic YouTube Result') && text.includes('Transcribe'),
@@ -6813,7 +6876,7 @@ async def exercise_youtube_start_transcription(
   const text = document.body ? document.body.innerText : '';
   const elapsed = (/Time elapsed\s*([0-9:]+)/.exec(text) || [])[1] || '';
   return {
-    ok: window.location.pathname === '/transcript/youtube-queued-smoke'
+    ok: window.location.pathname === '/transcript/__JOB_ID__'
       && text.includes('Synthetic Queued YouTube Transcription')
       && text.includes('Queued')
       && text.includes('Time elapsed')
@@ -6827,7 +6890,7 @@ async def exercise_youtube_start_transcription(
     elapsed
   };
 })()
-""",
+""".replace("__JOB_ID__", YOUTUBE_JOB_ID),
     )
     queued_state["backendRequestCount"] = len(backend.youtube_transcribe_requests)
     queued_state["searchRequestCount"] = len(backend.youtube_search_requests)
@@ -7355,14 +7418,14 @@ async def exercise_file_upload_error_interaction(cdp: CdpClient, *, timeout_sec:
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const text = document.body ? document.body.innerText : '';
+  const row = document.querySelector('.file-import-row[data-status="failed"]');
+  const message = row?.querySelector('[role=alert]')?.innerText || '';
+  const identifiesLimit = message.includes('File exceeds the import limit');
+  const suggestsRemedy = message.includes('Export a smaller copy or split');
+  const rawErrorShown = document.body.innerText.includes('Synthetic upload limit exceeded');
   return {
-    ok: window.location.pathname === '/file'
-      && text.includes('Upload failed')
-      && text.includes('Synthetic upload limit exceeded'),
-    route: window.location.pathname,
-    hasUploadFailed: text.includes('Upload failed'),
-    hasProviderError: text.includes('Synthetic upload limit exceeded')
+    ok: window.location.pathname === '/file' && identifiesLimit && suggestsRemedy && !rawErrorShown,
+    route: window.location.pathname, identifiesLimit, suggestsRemedy, rawErrorShown
   };
 })()
 """,
@@ -7370,7 +7433,7 @@ async def exercise_file_upload_error_interaction(cdp: CdpClient, *, timeout_sec:
     await click_visible_target(
         cdp,
         label="dismiss-upload-failure",
-        selector='.file-import-row[data-status="failed"] button',
+        selector='.file-import-row[data-status="failed"] .file-import-remove',
         timeout_sec=timeout_sec,
     )
     await cdp.evaluate("""(() => {
@@ -7386,8 +7449,26 @@ async def exercise_file_upload_error_interaction(cdp: CdpClient, *, timeout_sec:
         timeout_sec=timeout_sec,
         expression="""(() => {
           const row=document.querySelector('.file-import-row[data-status="unconfirmed"]');
-          return {ok:!!row && row.textContent.includes('Check Recent files') && !row.textContent.includes('Upload failed')
-            && row.querySelectorAll('button').length===1 && !row.querySelector('[role=progressbar]')};
+          return {ok:!!row && row.textContent.includes('Start not confirmed')
+            && row.textContent.includes('may already be running')
+            && row.querySelector('.media-help-actions button')?.textContent.includes('Check history')
+            && !row.querySelector('[role=progressbar]')};
+        })()""",
+    )
+    await click_visible_target(
+        cdp,
+        label="check-before-duplicate",
+        selector='.file-import-row[data-status="unconfirmed"] .media-help-actions button',
+        timeout_sec=timeout_sec,
+    )
+    uncertain["history"] = await wait_for_interaction_state(
+        cdp,
+        label="safe-file-history-focus",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const target = document.activeElement;
+            return {ok: target.matches(".media-queue,.transcription-history") && !target.matches('button'),
+                    region:target.getAttribute("aria-label") || target.getAttribute("aria-labelledby")};
         })()""",
     )
     await click_visible_target(
@@ -7998,13 +8079,13 @@ async def exercise_transcript_cancel_action(
   const stopButtonStillVisible = Array.from(document.querySelectorAll('button'))
     .some((node) => (node.textContent || '').trim() === 'Stop');
   return {
-    ok: text.includes('Task cancellation requested.')
+    ok: text.includes('Stop request confirmed')
       && text.includes('Synthetic Cancel Processing')
       && !text.includes('Downloading audio')
       && !text.includes('Time elapsed')
       && !stopButtonStillVisible,
     route: window.location.pathname,
-    hasToast: text.includes('Task cancellation requested.'),
+    hasToast: text.includes('Stop request confirmed'),
     hasTitle: text.includes('Synthetic Cancel Processing'),
     processingBannerHidden: !text.includes('Downloading audio') && !text.includes('Time elapsed'),
     stopButtonStillVisible
@@ -9826,6 +9907,17 @@ LAYOUT_PAGES = {
     "/transcript/file-long": "main [data-summary-scroll] .summary-document",
     "/transcript/file-progress": "main .media-progress[data-phase=transcribing]",
     "/transcript/youtube-progress": "main .media-progress[data-phase=download]",
+    "/transcript/file-partial": "main .media-help",
+    "/transcript/youtube-login": "main .media-help",
+    "/transcript/file-summary": "main .media-help",
+    "/transcript/youtube-unconfirmed": "main .media-help",
+    "/transcript/youtube-resume": "main .media-help[data-kind=rate]",
+    "/transcript/youtube-service": "main .media-help[data-kind=providerService]",
+    "/transcript/mic-failed": "main .media-help[data-kind=missingKey]",
+    "/youtube#access": "main #youtube-source-search",
+    "/youtube#offline": "main #youtube-source-search",
+    "/youtube#unconfirmed": "main #youtube-source-search",
+    "/file#help": "main input[type=file]",
     "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
@@ -11021,6 +11113,123 @@ async def exercise_progress_motion(
     return data
 
 
+async def prepare_media_help(cdp: CdpClient, case: str, *, timeout_sec: float) -> None:
+    """Drive failed requests against the isolated backend. Never change host network state."""
+    if case == "offline":
+        await cdp.evaluate("""(() => {
+            Object.defineProperty(navigator, 'onLine', {configurable:true, value:false});
+            window.dispatchEvent(new Event('offline'));
+        })()""")
+    if case == "help":
+        await cdp.evaluate("""(() => {
+            document.querySelector('#file-open').focus();
+            const input = document.querySelector('input[type=file]');
+            const transfer = new DataTransfer();
+            for (const name of ['too-large-smoke.wav', 'unknown-smoke.wav']) {
+              transfer.items.add(new File(['sample'], name, {type:'audio/wav'}));
+            }
+            input.files = transfer.files;
+            input.dispatchEvent(new Event('change', {bubbles:true}));
+        })()""")
+        await wait_for_interaction_state(
+            cdp,
+            label="file-help",
+            timeout_sec=timeout_sec,
+            expression="({ok:document.querySelectorAll('.file-import-row .media-help').length === 2})",
+        )
+        return
+
+    await cdp.evaluate("""(() => {
+        const input = document.querySelector('#youtube-source-search');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Interviews am Bodensee');
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+    })()""")
+    await click_visible_target(
+        cdp, label="send-search", selector="main form button[type=submit]", timeout_sec=timeout_sec
+    )
+    if case == "unconfirmed":
+        await click_visible_target(
+            cdp, label="help-start", selector=".video-results article button", timeout_sec=timeout_sec
+        )
+    await wait_for_interaction_state(
+        cdp,
+        label=f"youtube-{case}",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const help = document.querySelector('main .media-help');
+            return {ok:!!help?.querySelector('button') && !!help.querySelector('[role=alert]')
+              && document.querySelector('#youtube-source-search').value === 'Interviews am Bodensee'
+              && !document.body.innerText.includes('PRIVATE_PAYLOAD'),
+              kind:help?.dataset.kind, pressed:document.activeElement?.tagName,
+              first:document.querySelector('main')?.innerText.slice(0,200)};
+        })()""",
+    )
+
+
+async def exercise_media_help(cdp: CdpClient, backend: FrontendSmokeBackend, *, timeout_sec: float) -> dict[str, Any]:
+    """Visit fixes through the real controls and count attempted requests."""
+    case = backend.media_help_case
+
+    async def activate(selector: str, step: str) -> None:
+        await click_visible_target(cdp, selector=selector, label=f"{case}-{step}", timeout_sec=timeout_sec)
+
+    async def expect(selector: str, step: str) -> None:
+        await wait_for_interaction_state(
+            cdp,
+            label=f"{case}-{step}",
+            timeout_sec=timeout_sec,
+            expression="({ok:!!document.querySelector(" + json.dumps(selector) + ")})",
+        )
+
+    primary = ".media-help-actions button:first-child"
+    expected = {"searches": 1, "starts": 0, "files": 0}
+    if case == "access":
+        # A reference is optional. Only the user should expose it for support.
+        await activate('.media-help[data-kind="youtubeKey"] summary', "show-reference")
+        await expect(".media-help-support[open] .media-help-ref", "shown")
+        if "ac" * 16 not in await cdp.evaluate("document.querySelector('.media-help-ref').innerText"):
+            raise RuntimeError("YouTube search error did not preserve the support reference")
+        await activate('.media-help[data-kind="youtubeKey"] ' + primary, "open-settings")
+        await expect("main #settings-api-keys", "destination")
+    elif case == "offline":
+        # A browser offline event must not pause reads from the local service.
+        await press_key(cdp, "k", 75, modifiers=2)
+        await expect("[role=dialog] [cmdk-input]:focus", "local-search")
+        await cdp.call("Input.insertText", {"text": "Synthetic Recording 00003"})
+        await expect('[data-command-transcripts=search] [data-value="transcript:mic-00002"]', "local-results")
+        await press_key(cdp, "Escape", 27)
+        await expect("body:not(:has([cmdk-input]))", "close-local-search")
+        await cdp.evaluate("""(() => {
+            delete navigator.onLine;
+            window.dispatchEvent(new Event('online'));
+        })()""")
+        await expect('.media-help[data-kind="backOnline"] [role=status]', "back-online")
+        if len(backend.youtube_search_requests) != 1:
+            raise RuntimeError("YouTube retried without a user action after reconnection")
+        backend.media_help_case = ""
+        await activate('.media-help[data-kind="backOnline"] ' + primary, "repeat-search")
+        await expect(".video-results article button", "results")
+        expected["searches"] = 2
+    else:
+        if case == "unconfirmed":
+            await activate('.media-help[data-kind="unconfirmed"] .media-help-actions button:last-child', "another")
+            await expect("[role=alertdialog] button:focus", "explicit-confirmation")
+            await press_key(cdp, "Escape", 27)
+            await expect("body:not(:has([role=alertdialog]))", "cancel")
+            expected["starts"] = 1
+        else:
+            await expect('.file-import-row .media-help[data-kind="fileSize"]', "size")
+            expected.update(searches=0, files=2)
+        await activate('.media-help[data-kind="unconfirmed"] ' + primary, "check-history")
+        await expect(".media-queue:focus, .transcription-history:focus", "safe-destination")
+    counts = {
+        "searches": len(backend.youtube_search_requests),
+        "starts": len(backend.youtube_transcribe_requests),
+        "files": len(backend.file_uploads),
+    }
+    return {"ok": counts == expected, "case": case, **counts}
+
+
 async def inspect_layouts(
     cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
 ) -> dict[str, Any]:
@@ -11053,11 +11262,12 @@ async def inspect_layouts(
             if route.startswith("/meetings/example-")
             else None
         )
-        slug = route.strip("/").replace("/", "-").replace("#settings-", "-") or "live"
+        slug = route.strip("/").replace("/", "-").replace("#settings-", "-").replace("#", "-") or "live"
         # A hash change alone keeps the previous document's focus and scroll position.
         # Load each settings sample from a fresh page, as for all other workspaces.
         path, _, fragment = route.partition("#")
         url = f"{path}?sample={fragment}#{fragment}" if fragment else path
+        backend.media_help_case = fragment if path in {"/file", "/youtube"} else ""
         await cdp.call("Page.navigate", {"url": base_url + url})
         await wait_for_interaction_state(
             cdp,
@@ -11069,6 +11279,7 @@ async def inspect_layouts(
               text: document.body?.innerText.slice(0, 180)
             }}))()""",
         )
+        initial_focus = None
         speaker_panel = route in {"/meetings/example-speakers", "/meetings/example-people"}
         for width_index, width in enumerate(args.widths):
             last_width = width_index == len(args.widths) - 1
@@ -11081,11 +11292,17 @@ async def inspect_layouts(
                     "deviceScaleFactor": args.display_scale,
                 },
             )
-            if speaker_panel and width_index == 0:
-                # The first Tab on a fresh page precedes the click used to open
-                # a disclosure. Checking that Tab afterwards tests a different path.
+            if width_index == 0 and (speaker_panel or backend.media_help_case):
+                # The first Tab belongs to a fresh page. Once a user activates
+                # a control, the next Tab should continue from that control.
                 if args.accessibility and not args.layout_end:
                     initial_focus = await inspect_keyboard(cdp)
+                if backend.media_help_case:
+                    backend.youtube_search_requests.clear()
+                    backend.youtube_transcribe_requests.clear()
+                    backend.file_uploads.clear()
+                    await prepare_media_help(cdp, backend.media_help_case, timeout_sec=args.page_timeout_sec)
+            if speaker_panel and width_index == 0:
                 await click_visible_target(
                     cdp,
                     label="review-speaker-assignments",
@@ -11364,7 +11581,7 @@ async def inspect_layouts(
                     and report["forcedColors"] == (args.accessibility == "contrast")
                 )
                 if last_width and not args.layout_end:
-                    state["keyboard"] = initial_focus if speaker_panel else await inspect_keyboard(cdp)
+                    state["keyboard"] = initial_focus or await inspect_keyboard(cdp)
                     state["ok"] = state["ok"] and state["keyboard"]["ok"]
             if speaker_panel and (width_index == 0 or last_width) and not args.layout_end:
                 state["speakerConfirmation"] = await exercise_speaker_confirmation(
@@ -11409,6 +11626,31 @@ async def inspect_layouts(
             if route == "/meetings/example-long" and last_width and not (args.accessibility or args.layout_end):
                 state["liveReading"] = await exercise_live_meeting_scroll(cdp, backend, args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["liveReading"]["ok"]
+            if route in {"/transcript/mic-failed", "/transcript/youtube-resume", "/transcript/youtube-service"}:
+                state["ok"] = state["ok"] and not await cdp.evaluate(
+                    "document.body.innerText.includes('PRIVATE_PAYLOAD')"
+                )
+            if route == "/transcript/youtube-resume" and last_width and not args.layout_end:
+                attempts = len(backend.youtube_transcribe_requests)
+                await click_visible_target(
+                    cdp,
+                    label="resume-video",
+                    selector=".media-help-actions button:last-child",
+                    timeout_sec=args.page_timeout_sec,
+                )
+                await wait_for_interaction_state(
+                    cdp,
+                    label="resume-video-progress",
+                    timeout_sec=args.page_timeout_sec,
+                    expression="({ok:!!document.querySelector('main .media-progress[data-phase=transcribing]')})",
+                )
+                state["resumed"] = (
+                    backend.resume_ids == ["youtube-resume"] and len(backend.youtube_transcribe_requests) == attempts
+                )
+                state["ok"] = state["ok"] and state["resumed"]
+            if backend.media_help_case and last_width and not args.layout_end:
+                state["recovery"] = await exercise_media_help(cdp, backend, timeout_sec=args.page_timeout_sec)
+                state["ok"] = state["ok"] and state["recovery"]["ok"]
             samples.append({"route": route, **state})
     return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
 

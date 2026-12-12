@@ -1,4 +1,5 @@
 import { translateNow } from "@/i18n";
+import { responseRequestError } from "@/lib/request-errors";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
@@ -12,6 +13,28 @@ export async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
 ): Promise<Response> {
+  return fetchAndReadWithTimeout(input, init, timeoutMs, (response) => response);
+}
+
+/** Keep the same cancellation signal and deadline through the entire JSON body. */
+export function fetchJsonWithTimeout<T>(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+): Promise<T> {
+  return fetchAndReadWithTimeout(input, init, timeoutMs, async (response) => {
+    if (!response.ok) throw await responseRequestError(response);
+    return response.json();
+  });
+}
+
+/** Keep custom acknowledgements and their error bodies under the same deadline. */
+export async function fetchAndReadWithTimeout<T>(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs: number,
+  read: (response: Response) => T | Promise<T>,
+): Promise<T> {
   const controller = new AbortController();
   const callerSignal = init.signal;
   const abortFromCaller = () => controller.abort(callerSignal?.reason);
@@ -27,7 +50,8 @@ export async function fetchWithTimeout(
     Math.max(1, timeoutMs),
   );
   try {
-    return await fetch(input, { ...init, signal: controller.signal });
+    const response = await fetch(input, { ...init, signal: controller.signal });
+    return await read(response);
   } finally {
     globalThis.clearTimeout(timeoutId);
     callerSignal?.removeEventListener("abort", abortFromCaller);

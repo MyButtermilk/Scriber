@@ -7,6 +7,15 @@ export interface ProgressFrame {
   phase: TranscriptProgress["phase"];
   started: number;
   estimate: MediaEstimateState;
+  serverAheadMs: number;
+}
+
+// A lifecycle event can precede the refreshed history or reader query.
+// Retain just the cutoff so an older cache cannot republish that phase.
+type ProgressSnapshot = ProgressFrame | { cutoffMs: number; retired: boolean };
+
+function activeFrame(snapshot?: ProgressSnapshot) {
+  return snapshot && "estimate" in snapshot ? snapshot : undefined;
 }
 
 // Python timestamps can be just microseconds apart, particularly when
@@ -22,12 +31,18 @@ function advance(
   id: string,
   source: ProgressFrame["source"],
   progress: TranscriptProgress,
-  current?: ProgressFrame,
+  snapshot?: ProgressSnapshot,
 ): ProgressFrame | undefined {
+  const current = activeFrame(snapshot);
   if (!progress || !TRANSCRIPT_PHASES.includes(progress.phase)) return current;
   const started = timestamp(progress.phaseStartedAt);
   const atMs = timestamp(progress.sampledAt);
   if (!Number.isFinite(started) || !Number.isFinite(atMs) || atMs < started) return current;
+  if (snapshot && "cutoffMs" in snapshot) {
+    // Reconnect may restore the same measurement. A retired attempt needs
+    // a phase that started after the last known sample.
+    if (snapshot.retired ? started <= snapshot.cutoffMs : atMs < snapshot.cutoffMs) return;
+  }
   if (current && (atMs <= current.estimate.atMs || started < current.started)) return current;
   const unit = progress.unit === "bytes" || progress.unit === "parts" ? progress.unit : undefined;
   const estimate = updateMediaEstimate(current?.estimate, {
@@ -40,14 +55,14 @@ function advance(
     etaSeconds: progress.etaSeconds,
     overallEtaSeconds: progress.estimatedRemainingSeconds,
   });
-  return { source, phase: progress.phase, started, estimate };
+  return { source, phase: progress.phase, started, estimate, serverAheadMs: current?.serverAheadMs ?? 0 };
 }
 
 type MediaRecord = Pick<TranscriptHistoryItem, "id" | "type" | "status" | "processingStartedAt" | "progress" | "step">;
 
 /** The history page, reader and socket can arrive in any order. Never
  * restart an estimate from the time the user happened to open the view. */
-export function currentProgress(item: MediaRecord, live?: ProgressFrame) {
+export function currentProgress(item: MediaRecord, live?: ProgressSnapshot) {
   const { id, type, status, step, progress } = item;
   if (
     status !== "processing" ||
@@ -55,8 +70,8 @@ export function currentProgress(item: MediaRecord, live?: ProgressFrame) {
     /^(?:stopping|cancellation pending|deleting)/i.test(step ?? "")
   )
     return;
-  const match = live?.source === type && live.estimate.id === id ? live : undefined;
-  const latest = progress ? advance(id, type, progress, match) : match;
+  const match = live && ("cutoffMs" in live || (live.source === type && live.estimate.id === id)) ? live : undefined;
+  const latest = progress ? advance(id, type, progress, match) : activeFrame(match);
   if (!latest || latest.started < timestamp(item.processingStartedAt)) return;
   return latest;
 }
@@ -66,10 +81,14 @@ export function currentProgress(item: MediaRecord, live?: ProgressFrame) {
 type Notify = () => void;
 const feeds = new WeakMap<QueryClient, ProgressFeed>();
 class ProgressFeed {
-  private frames = new Map<string, ProgressFrame>();
+  private frames = new Map<string, ProgressSnapshot>();
   private listeners = new Map<string, Set<Notify>>();
 
   get(id: string) {
+    return activeFrame(this.frames.get(id));
+  }
+
+  snapshot(id: string) {
     return this.frames.get(id);
   }
 
@@ -92,21 +111,53 @@ class ProgressFeed {
     const current = this.frames.get(id);
     const next = advance(id, source, progress, current);
     if (!next || next === current) return;
+    // Keep server timestamps for ordering. The least delayed sample gives
+    // the best lower bound on clock skew. Delayed packets must still age.
+    next.serverAheadMs = Math.max(next.serverAheadMs, next.estimate.atMs - Date.now());
     this.frames.delete(id);
     this.frames.set(id, next);
     if (this.frames.size > 64) {
-      const oldest = this.frames.keys().next().value;
-      if (oldest) this.clear(oldest);
+      // Quiet provider calls can outlive a whole queue of short imports.
+      let victim = this.frames.keys().next().value;
+      for (const [key, frame] of this.frames) {
+        if ("cutoffMs" in frame) {
+          victim = key;
+          break;
+        }
+      }
+      if (victim && this.frames.delete(victim)) this.notify(victim);
     }
     this.notify(id);
   }
 
   clear = (id: string) => {
-    if (this.frames.delete(id)) this.notify(id);
+    const frame = this.frames.get(id);
+    if (!frame || ("cutoffMs" in frame && frame.retired)) return;
+    const cutoffMs = "estimate" in frame ? frame.estimate.atMs : frame.cutoffMs;
+    this.frames.set(id, { cutoffMs, retired: true });
+    this.notify(id);
   };
 
+  resume(id: string, updatedAt?: string) {
+    // The restarted worker can publish a sample before the coalesced
+    // history event arrives. REST supplies processingStartedAt as a fallback.
+    const active = this.get(id);
+    if (active && active.estimate.atMs < timestamp(updatedAt)) this.clear(id);
+  }
+
+  disconnect() {
+    for (const [id, frame] of this.frames) {
+      if ("cutoffMs" in frame) continue;
+      this.frames.set(id, { cutoffMs: frame.estimate.atMs, retired: false });
+      this.notify(id);
+    }
+  }
+
   reset = () => {
-    for (const id of this.frames.keys()) this.clear(id);
+    for (const id of this.frames.keys()) {
+      this.frames.delete(id);
+      this.notify(id);
+    }
   };
 }
 

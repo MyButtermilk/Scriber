@@ -2,6 +2,9 @@ import type { TranslationCatalog } from "@/i18n/types";
 import type { MediaRecoveryText } from "@/lib/media-recovery";
 
 export const mediaRecoveryTranslations = {
+  "Back online": "Wieder online",
+  "Your search is still here.": "Deine Suchanfrage ist noch da.",
+  "Retry when you are ready.": "Du kannst die Suche jetzt erneut starten.",
   "Start not confirmed": "Start nicht bestätigt",
   "The transcription may already be running.": "Die Transkription läuft möglicherweise schon.",
   "Check the history for this recording before starting another transcription.":
@@ -57,7 +60,7 @@ export const mediaRecoveryTranslations = {
   "The service could not complete this request.": "Der Dienst konnte die Anfrage nicht abschließen.",
   "Wait a few minutes, then try this step again.": "Warte ein paar Minuten und wiederhole dann diesen Schritt.",
   "Provider temporarily unavailable": "Anbieter vorübergehend nicht verfügbar",
-  "The provider could not complete this request.": "Der Anbieter konnte die Anfrage nicht abschließen.",
+  "The provider did not return a usable result.": "Der Anbieter hat kein verwertbares Ergebnis übermittelt.",
   "Access denied": "Zugriff verweigert",
   "The service did not accept this request.": "Der Dienst hat die Anfrage abgelehnt.",
   "Reopen Scriber. If the problem persists, check access to the selected service.":

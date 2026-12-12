@@ -1,6 +1,29 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const transcriptionTranslations = {
+  "Some uploads need attention": "Einige Importe brauchen deine Aufmerksamkeit",
+  "Updating status…": "Status wird aktualisiert …",
+  "{{size}} left to transfer": "Noch {{size}} zu übertragen",
+  "Start again…": "Neu starten …",
+  "Shorten your search to 500 characters or fewer.": "Kürze deine Suche auf höchstens 500 Zeichen.",
+  "Scriber received an incomplete list. Try loading it again.":
+    "Scriber hat eine unvollständige Liste erhalten. Lade sie erneut.",
+  "The local service took too long to respond. Wait a moment and try again.":
+    "Der lokale Dienst hat nicht rechtzeitig geantwortet. Warte kurz und versuche es erneut.",
+  "Wait a moment and try again. If the problem persists, reopen Scriber.":
+    "Warte kurz und versuche es erneut. Wenn das Problem bleibt, öffne Scriber erneut.",
+  "Check the transcript first. A second summary request may incur an additional charge.":
+    "Prüfe zuerst das Transkript. Eine zweite Zusammenfassung kann erneut Kosten verursachen.",
+  "Start another transcription?": "Noch eine Transkription starten?",
+  "Start another transcription": "Weitere Transkription starten",
+  "“{{title}}” may already be processing. Check history first. A new request could be charged separately.":
+    "„{{title}}“ wird möglicherweise schon verarbeitet. Prüfe zuerst den Verlauf. Für einen neuen Auftrag können erneut Kosten anfallen.",
+  "Open providers": "Anbieter öffnen",
+  "Open summary settings": "Zusammenfassung einrichten",
+  "Open API keys": "API-Schlüssel öffnen",
+  "Check history": "Verlauf prüfen",
+  "The available text is below. You can copy or export it.":
+    "Der vorhandene Text steht unten. Du kannst ihn kopieren oder exportieren.",
   "A new file transcription attempt has been queued.": "Ein neuer Transkriptionsversuch für die Datei wurde gestartet.",
   "Original audio or video file": "Ursprüngliche Audio- oder Videodatei",
   "Choose file": "Datei auswählen",
@@ -143,6 +166,8 @@ export const transcriptionTranslations = {
   "Transcribing recording": "Aufnahme wird transkribiert",
   "Transcribing recording.": "Aufnahme wird transkribiert.",
   "Transcribing...": "Wird transkribiert …",
+  "Open the meeting to check the recording and recovery options.":
+    "Öffne das Meeting, um die Aufnahme und die Optionen zur Wiederherstellung zu prüfen.",
   "Transcription failed": "Transkription fehlgeschlagen",
   "Transcription in progress": "Transkription läuft",
   Unknown: "Unbekannt",
@@ -322,7 +347,7 @@ export const transcriptionTranslations = {
   "Open transcript actions": "Transkriptaktionen öffnen",
   "Please retry loading this transcript.": "Bitte versuche erneut, dieses Transkript zu laden.",
   "Processing…": "Wird verarbeitet …",
-  "Retry Summary": "Zusammenfassung erneut versuchen",
+  "Retry Summary": "Erneut zusammenfassen",
   "Scriber could not access the clipboard.": "Scriber konnte nicht auf die Zwischenablage zugreifen.",
   "Scriber could not save the transcript export. Please try again.":
     "Scriber konnte den Transkript-Export nicht speichern. Versuche es erneut.",
@@ -333,13 +358,22 @@ export const transcriptionTranslations = {
   "Search transcript": "Transkript durchsuchen",
   "Close search": "Suche schließen",
   Stop: "Stoppen",
-  "Stopping…": "Wird beendet …",
+  "Stopping…": "Wird gestoppt …",
+  "Stop request confirmed": "Stopp bestätigt",
+  "This transcription is no longer running.": "Diese Transkription läuft nicht mehr.",
+  "This transcript is no longer available.": "Dieses Transkript ist nicht mehr verfügbar.",
+  "Scriber could not save the stop request.": "Scriber konnte den Stopp nicht speichern.",
+  "Stop not confirmed": "Stopp nicht bestätigt",
+  "Check the transcript. If it is still running, try stopping again.":
+    "Prüfe den Stand im Transkript. Läuft die Verarbeitung noch, drücke erneut auf „Stoppen“.",
+  "Support reference": "Referenz für den Support",
+  "Previous summary": "Frühere Fassung",
   "Summarization failed": "Zusammenfassung fehlgeschlagen",
   "Summarization interrupted": "Zusammenfassung unterbrochen",
   Summarize: "Zusammenfassen",
   Summary: "Zusammenfassung",
   "Summary generated": "Zusammenfassung erstellt",
-  "Summary generation failed": "Erstellung der Zusammenfassung fehlgeschlagen",
+  "Summary generation failed": "Zusammenfassung fehlgeschlagen",
   "Summary generation failed.": "Die Zusammenfassung konnte nicht erstellt werden.",
   "Muse Spark 1.3 Contributor is not available for this Meta project. Choose Muse Spark 1.3 Standard in Settings or request Contributor access in the Meta dashboard, then try again.":
     "Muse Spark 1.3 Contributor ist für dieses Meta-Projekt nicht verfügbar. Wähle in den Einstellungen Muse Spark 1.3 Standard oder beantrage im Meta-Dashboard Zugriff auf Contributor und versuche es anschließend erneut.",
@@ -347,8 +381,6 @@ export const transcriptionTranslations = {
     "Die Zusammenfassung wurde unterbrochen. Wähle oben „Zusammenfassen“, um es erneut zu versuchen.",
   "Summary has been copied.": "Die Zusammenfassung wurde kopiert.",
   "Summary is currently being generated.": "Die Zusammenfassung wird gerade erstellt.",
-  "Summary will be available after transcription completes.":
-    "Die Zusammenfassung ist verfügbar, sobald die Transkription abgeschlossen ist.",
   "Task cancellation requested.": "Das Beenden der Aufgabe wurde angefordert.",
   "Technical details": "Technische Details",
   "The transcript has been summarized.": "Das Transkript wurde zusammengefasst.",

@@ -3,7 +3,7 @@ import { useReaderOrigin } from "@/contexts/ReaderOriginContext";
 import { pageAccent, routeTitleSource, transcriptHome } from "@/lib/route-titles";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
 import { TranscriptionBoundaryNotice } from "@/components/transcription-boundary-notice";
-import { FileTranscriptResumeButton } from "@/components/file-transcript-resume-button";
+import { TranscriptResumeButton } from "@/components/transcript-resume-button";
 import {
   ArrowLeft,
   Download,
@@ -33,24 +33,22 @@ import { useReaderPanels } from "@/components/transcript/useReaderPanels";
 import { onTranscriptDeleted } from "@/lib/transcript-cache";
 import { apiUrl } from "@/lib/backend";
 import { youtubeSourceLink } from "@/lib/youtube-source";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import ReactMarkdown from "react-markdown";
 import { QueryErrorState } from "@/components/ui/query-error-state";
-import { YouTubeSessionSettings } from "@/components/settings/YouTubeSessionSettings";
-import { requiresYouTubeSignIn } from "@/lib/request-errors";
+import { DictationNotice } from "@/components/live-mic/DictationNotice";
+import { dictationTranscriptHelp } from "@/lib/dictation-help";
+import { YoutubeTranscriptHelp } from "@/components/youtube-recovery";
+import { MediaHelp } from "@/components/media-help";
+import { transcriptRecovery } from "@/lib/media-recovery";
+import { TranscriptSummaryButton } from "@/components/transcript-summary-button";
 import { SummaryTableOfContents, TranscriptSummaryDocument } from "@/components/transcript-summary-document";
 import { TranscriptStopButton } from "@/components/transcript-stop-button";
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
 import { useAppScrollContainerRef } from "@/contexts/AppScrollContainerContext";
 import { useWebSocketContext } from "@/contexts/WebSocketContext";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import {
-  extractFailureMessage,
-  friendlyError,
-  friendlyRequestMessage,
-  isFailureOnlyContent,
-  responseErrorMessage,
-} from "@/lib/request-errors";
+import { friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
 import { prepareSummaryHtml } from "@/lib/summary-html";
 import { summaryTableOfContentsTitle } from "@/lib/summary-document-language";
 import { saveTranscriptExport, saveTranscriptPdfExport } from "@/lib/transcript-export";
@@ -60,7 +58,7 @@ import { countTranscriptWords, parseTranscriptContent, prepareTranscriptSource }
 import { TranscriptProgressDisplay } from "@/components/media-progress";
 import { TranscriptBlocksView, TranscriptFindBar } from "@/components/transcript/TranscriptBlocksView";
 import { useTranscriptFind } from "@/components/transcript/useTranscriptFind";
-import type { SettingsResponse, TranscriptDetailResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import type { SettingsResponse, TranscriptDetailResponse } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 
 const MemoizedMarkdown = memo(ReactMarkdown);
@@ -72,61 +70,6 @@ function normalizeSummaryMarkdown(text: string): string {
     .replace(/\u200b/g, "")
     .replace(/^([ \t]*)[•●◦▪▫‣⁃]\s+/gm, "$1- ")
     .trim();
-}
-
-function SummarizeButton({
-  transcriptId,
-  onComplete,
-  disabled = false,
-  label = "Summarize",
-}: {
-  transcriptId: string | undefined;
-  onComplete: () => void;
-  disabled?: boolean;
-  label?: string;
-}) {
-  const [isSummarizing, setIsSummarizing] = useState(false);
-  const { t } = useI18n();
-
-  const handleSummarize = async () => {
-    if (!transcriptId || isSummarizing || disabled) return;
-    setIsSummarizing(true);
-    try {
-      const res = await fetchWithTimeout(
-        apiUrl(`/api/transcripts/${encodeURIComponent(transcriptId)}/summarize`),
-        {
-          method: "POST",
-          credentials: "include",
-        },
-        15 * 60_000,
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.message || res.statusText);
-      }
-      toast({
-        title: t("Summary generated"),
-        description: t("The transcript has been summarized."),
-        duration: 3000,
-      });
-    } catch (e: any) {
-      toast({
-        title: t("Summarization failed"),
-        description: t(String(e?.message || e)),
-        duration: 4000,
-      });
-    } finally {
-      onComplete();
-      setIsSummarizing(false);
-    }
-  };
-
-  return (
-    <Button size="sm" variant="outline" onClick={handleSummarize} disabled={isSummarizing || disabled} type="button">
-      {isSummarizing ? <WavePhysicsLoader className="mr-1" size="micro" /> : <Sparkles className="mr-1 h-3 w-3" />}
-      {isSummarizing ? t("Summarizing…") : t(label)}
-    </Button>
-  );
 }
 
 function useCopyFeedback(content: string, description: string) {
@@ -177,7 +120,6 @@ export default function TranscriptDetail() {
   const summaryScrollRef = useRef<HTMLDivElement | null>(null);
   const isMobile = useMediaQuery("(max-width: 767px)");
   const canCompare = useMediaQuery("(min-width: 1040px)");
-  const [isRetryingYoutube, setIsRetryingYoutube] = useState(false);
   const detailActive = useRef(true);
   const exportPending = useRef(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -242,15 +184,12 @@ export default function TranscriptDetail() {
     queryKey: ["/api/podcasts/transcripts", id],
     enabled: Boolean(id) && transcriptData?.type === "file",
     staleTime: 60_000,
-    queryFn: async ({ signal }) => {
-      const res = await fetchWithTimeout(
+    queryFn: ({ signal }) =>
+      fetchJsonWithTimeout(
         apiUrl(`/api/podcasts/transcripts/${encodeURIComponent(id || "")}`),
         { credentials: "include", signal },
         10_000,
-      );
-      if (!res.ok) throw new Error(await responseErrorMessage(res));
-      return res.json();
-    },
+      ),
   });
   const podcastEpisode = transcriptData?.type === "file" ? podcastEpisodeQuery.data?.episode : null;
   const needsAutoSummarySetting = Boolean(
@@ -268,19 +207,12 @@ export default function TranscriptDetail() {
     queryKey: ["/api/settings"],
     enabled: needsAutoSummarySetting,
     staleTime: 5 * 60_000,
-    queryFn: async ({ signal }) => {
-      const res = await fetchWithTimeout(
+    queryFn: ({ signal }) =>
+      fetchJsonWithTimeout<SettingsResponse>(
         apiUrl("/api/settings"),
-        {
-          credentials: "include",
-          cache: "no-store",
-          signal,
-        },
+        { credentials: "include", cache: "no-store", signal },
         10_000,
-      );
-      if (!res.ok) return {};
-      return (await res.json()) as SettingsResponse;
-    },
+      ),
   });
   const transcript: TranscriptDetailResponse = transcriptQuery.data || {
     id: id || "",
@@ -311,13 +243,17 @@ export default function TranscriptDetail() {
   );
   const hasSummary = summarySource.length > 0;
   const isFailedTranscript = transcript.status === "failed";
-  const failedContentLooksLikeErrorOnly = isFailureOnlyContent(transcript.status, transcript.content);
+  const failedContentLooksLikeErrorOnly = isFailureOnlyContent(
+    transcript.status,
+    transcript.content,
+    transcript.mediaError,
+  );
   const transcriptContent = failedContentLooksLikeErrorOnly ? "" : String(transcript.content || "");
   const sourceLines = useMemo(() => prepareTranscriptSource(transcriptContent), [transcriptContent]);
   const transcriptWordCount = useMemo(() => countTranscriptWords(sourceLines), [sourceLines]);
   const hasText = sourceLines.lines.length > 0;
-  const processingOnly = transcript.status === "processing" && !hasText && !hasSummary;
-  const hasExportableContent = !failedContentLooksLikeErrorOnly && (hasText || hasSummary);
+  const hasContent = hasSummary || hasText;
+  const hasExportableContent = !failedContentLooksLikeErrorOnly && hasContent;
   const summaryStatus = String(transcript?.summaryStatus || (hasSummary ? "completed" : "idle")).toLowerCase();
   const summaryStepLower = String(transcript?.step || "").toLowerCase();
   const updatedAtMs = Date.parse(String(transcript?.updatedAt || ""));
@@ -330,98 +266,18 @@ export default function TranscriptDetail() {
   const isSummaryInProgress = isSummaryStep && isSummaryStepFresh;
   const isSummaryStepStale = isSummaryStep && !isSummaryStepFresh;
   const isSummaryFailed = canSummarize && summaryStatus === "failed";
-  const summaryFailureMessage = friendlyRequestMessage(
-    String(transcript?.summaryError || "").trim(),
-    t("Summary generation failed."),
-  );
   const showHeaderSummaryAction =
     canSummarize && (!hasSummary || isSummaryStepStale) && !isSummaryInProgress && !isSummaryFailed;
-  const isFailedYoutubeTranscript = transcript?.status === "failed" && transcript?.type === "youtube";
-  const rawFailureMessage = useMemo(() => {
-    if (!isFailedTranscript) return "";
-    const step = String(transcript.step || "");
-    if (transcript.type === "mic" && !failedContentLooksLikeErrorOnly) return step;
-    return extractFailureMessage(String(transcript.content || ""), step);
-  }, [isFailedTranscript, failedContentLooksLikeErrorOnly, transcript.content, transcript.step, transcript.type]);
-  const failedMessage = useMemo(
-    () => (isFailedTranscript ? t(friendlyRequestMessage(rawFailureMessage, t("Transcription failed."))) : ""),
-    [isFailedTranscript, rawFailureMessage, t],
-  );
-  const technicalFailureMessage = useMemo(() => {
-    if (!isFailedYoutubeTranscript) return "";
-    const technical = (rawFailureMessage || "").trim();
-    if (!technical || technical === failedMessage) return "";
-    return technical;
-  }, [failedMessage, isFailedYoutubeTranscript, rawFailureMessage]);
-
-  const retryYoutubeTranscription = useCallback(async () => {
-    if (!id || isRetryingYoutube) return;
-    const sourceUrl = String(transcript?.sourceUrl || "").trim();
-    if (!sourceUrl) {
-      toast({
-        title: t("Retry unavailable"),
-        description: t("No source URL is available for this transcript."),
-        variant: "destructive",
-      });
-      return;
-    }
-
-    setIsRetryingYoutube(true);
-    try {
-      const res = await fetchWithTimeout(
-        apiUrl("/api/youtube/transcribe"),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          credentials: "include",
-          body: JSON.stringify({
-            url: sourceUrl,
-            title: transcript?.title,
-            channelTitle: transcript?.channel,
-            thumbnailUrl: transcript?.thumbnailUrl,
-            duration: transcript?.duration,
-          }),
-        },
-        15_000,
-      );
-      if (!res.ok) {
-        throw new Error(await responseErrorMessage(res));
-      }
-
-      const rec = (await res.json()) as TranscriptHistoryItem;
-      if (typeof rec?.id !== "string" || !rec.id.trim()) {
-        throw new Error(t("Retry started, but no transcript ID was returned."));
-      }
-
-      toast({
-        title: t("Retry started"),
-        description: t("A new YouTube transcription attempt has been queued."),
-        duration: 3000,
-      });
-      queryClient.invalidateQueries({ queryKey: ["/api/transcripts"] });
-      if (detailActive.current) setLocation(`/transcript/${encodeURIComponent(rec.id.trim())}`);
-    } catch (e) {
-      toast({
-        title: t("Retry failed"),
-        description: t(friendlyError(e, t("Could not restart transcription."))),
-        variant: "destructive",
-        duration: 5000,
-      });
-    } finally {
-      setIsRetryingYoutube(false);
-    }
-  }, [
-    id,
-    isRetryingYoutube,
-    queryClient,
-    setLocation,
-    t,
-    transcript?.sourceUrl,
-    transcript?.title,
-    transcript?.channel,
-    transcript?.thumbnailUrl,
-    transcript?.duration,
-  ]);
+  const resumeSource =
+    transcript.resumeAvailable === true &&
+    (isFailedTranscript || transcript.status === "stopped") &&
+    (transcript.type === "file" || transcript.type === "youtube")
+      ? transcript.type
+      : null;
+  const isFailedYoutubeTranscript = isFailedTranscript && transcript.type === "youtube" && !resumeSource;
+  const mediaFailure =
+    resumeSource || (isFailedTranscript && transcript.type === "file") ? transcriptRecovery(transcript) : null;
+  const summaryFailure = isSummaryFailed ? transcriptRecovery(transcript, true) : null;
 
   useEffect(() => {
     detailActive.current = true;
@@ -683,21 +539,18 @@ export default function TranscriptDetail() {
                 <TranscriptStopButton
                   key={id}
                   transcriptId={id!}
+                  transcriptTitle={title}
                   onStop={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
                 />
               )}
-              {transcript.type === "file" &&
-                transcript.resumeAvailable === true &&
-                (transcript.status === "failed" || transcript.status === "stopped") && (
-                  <FileTranscriptResumeButton key={transcript.id} transcriptId={transcript.id} />
-                )}
               {showHeaderSummaryAction && (
-                <SummarizeButton
-                  transcriptId={id}
-                  onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
+                <TranscriptSummaryButton
+                  mode="create"
+                  transcriptId={transcript.id}
+                  onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts"] })}
                 />
               )}
-              {!processingOnly && (
+              {(hasContent || transcript.status !== "processing") && (
                 <DropdownMenu modal={false}>
                   <DropdownMenuTrigger asChild>
                     <Button
@@ -747,53 +600,57 @@ export default function TranscriptDetail() {
 
           {transcript.status === "processing" && <TranscriptProgressDisplay item={transcript} reader />}
 
-          {isFailedTranscript && (
-            <div className="space-y-2">
-              <QueryErrorState
-                title={t(isFailedYoutubeTranscript ? "YouTube transcription failed" : "Transcription failed")}
-                className="text-foreground [&>svg]:text-destructive"
-                description={failedMessage || t("The transcription failed. Please try again.")}
-                onRetry={
-                  isFailedYoutubeTranscript
-                    ? () => {
-                        void retryYoutubeTranscription();
-                      }
-                    : undefined
-                }
-              />
-              {isFailedYoutubeTranscript && requiresYouTubeSignIn(rawFailureMessage) && (
-                <YouTubeSessionSettings
+          {isFailedYoutubeTranscript && (
+            <YoutubeTranscriptHelp
+              key={`recovery-${transcript.id}`}
+              transcript={transcript}
+              partial={hasText}
+              onHistory={() => setLocation(backLink)}
+            />
+          )}
+          {mediaFailure && (
+            <MediaHelp recovery={mediaFailure} partial={hasText} onHistory={() => setLocation(backLink)}>
+              {resumeSource ? (
+                <TranscriptResumeButton key={transcript.id} transcriptId={transcript.id} source={resumeSource} />
+              ) : (
+                <FileTranscriptRetryButton
                   key={transcript.id}
-                  recoveryKey={transcript.id}
-                  videoUrl={transcript.sourceUrl}
-                  onConnected={retryYoutubeTranscription}
+                  transcriptId={transcript.id}
+                  resumeAvailable={transcript.resumeAvailable}
                 />
               )}
-              {transcript.type === "file" && transcript.resumeAvailable !== true && (
-                <FileTranscriptRetryButton key={transcript.id} transcriptId={id!} resumeAvailable={false} />
-              )}
-              {technicalFailureMessage && (
-                <p className="text-xs text-muted-foreground px-1">
-                  {t("Technical details")}: {technicalFailureMessage}
-                </p>
-              )}
-            </div>
+            </MediaHelp>
           )}
-
-          {isSummaryFailed && (
-            <div className="space-y-3">
-              <QueryErrorState title={t("Summary generation failed")} description={t(summaryFailureMessage)} />
-              <SummarizeButton
-                transcriptId={id}
-                label={t("Retry Summary")}
-                onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
+          {isFailedTranscript && transcript.type === "mic" && (
+            <DictationNotice help={dictationTranscriptHelp(transcript)} partial={hasText} reader />
+          )}
+          {isFailedTranscript && transcript.type === "meeting" && (
+            <QueryErrorState
+              title={t("Transcription failed")}
+              description={t("Open the meeting to check the recording and recovery options.")}
+            />
+          )}
+          {summaryFailure && (
+            <MediaHelp
+              recovery={summaryFailure}
+              context={t("Summary generation failed")}
+              onHistory={() => setLocation(backLink)}
+            >
+              <TranscriptSummaryButton
+                transcriptId={transcript.id}
+                mode="retry"
+                onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts"] })}
               />
-            </div>
+            </MediaHelp>
           )}
 
           <TranscriptionDiarizationNotice code={transcript.diarizationFallback} />
           <TranscriptionBoundaryNotice warnings={transcript.chunkBoundaryWarnings} />
-          {!processingOnly && (
+          {transcriptQuery.isLoading && <p aria-busy="true">{t("Loading…")}</p>}
+          {transcriptData && !hasText && transcript.status !== "processing" && (
+            <p className="text-sm text-muted-foreground">{t("No transcript text captured.")}</p>
+          )}
+          {hasContent && (
             <div key={id} className="transcript-summary-layout">
               {showSummaryToc && (
                 <SummaryTableOfContents
@@ -803,100 +660,84 @@ export default function TranscriptDetail() {
                   title={summaryTocTitle}
                 />
               )}
-              {/* Accordion with Summary and Transcript */}
               <Accordion
                 type="multiple"
                 value={accordionValue}
                 onValueChange={changePanels}
                 className="transcript-detail-accordion"
               >
-                {/* Summary Section */}
-                <AccordionItem value="summary" className="transcript-summary-panel neu-recording-row">
-                  <div data-transcript-section-header="">
-                    <AccordionTrigger className="transcript-summary-panel__trigger">
-                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                        <Sparkles className="summary-accent-icon w-4 h-4" />
-                        <span className="text-base font-semibold tracking-tight">{t("Summary")}</span>
-                        {isSummaryInProgress && (
-                          <span className="flex items-center gap-1 text-xs text-muted-foreground ml-2">
-                            <WavePhysicsLoader size="micro" />
-                            {t("Summarizing…")}
-                          </span>
-                        )}
-                        {isSummaryStepStale && (
-                          <span className="text-xs text-warning ml-2">{t("Summarization interrupted")}</span>
-                        )}
-                        {isSummaryFailed && (
-                          <span className="text-xs text-destructive ml-2">{t("Summarization failed")}</span>
-                        )}
-                      </div>
-                    </AccordionTrigger>
-                    {copySection("summary")}
-                  </div>
-                  <AccordionContent
-                    ref={summaryScrollRef}
-                    data-summary-scroll="true"
-                    tabIndex={0}
-                    className="reader-content"
-                  >
-                    {hasSummary ? (
-                      summaryFormat === "html" ? (
-                        <TranscriptSummaryDocument prepared={preparedSummaryHtml} />
-                      ) : (
-                        <div className="summary-document summary-document--markdown">
-                          <MemoizedMarkdown>{summaryCopyText}</MemoizedMarkdown>
+                {(hasSummary || isSummaryStep) && (
+                  <AccordionItem value="summary" className="transcript-summary-panel neu-recording-row">
+                    <div data-transcript-section-header="">
+                      <AccordionTrigger className="transcript-summary-panel__trigger">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          <Sparkles className="summary-accent-icon w-4 h-4" />
+                          <span className="text-base font-semibold tracking-tight">{t("Summary")}</span>
+                          {isSummaryInProgress && (
+                            <span className="flex items-center gap-1 text-xs text-muted-foreground ml-2">
+                              <WavePhysicsLoader size="micro" />
+                              {t("Summarizing…")}
+                            </span>
+                          )}
+                          {isSummaryStepStale && (
+                            <span className="text-xs text-warning ml-2">{t("Summarization interrupted")}</span>
+                          )}
+                          {isSummaryFailed && (
+                            <span className="text-xs text-muted-foreground ml-2">{t("Previous summary")}</span>
+                          )}
                         </div>
-                      )
-                    ) : (
-                      <p className="text-base text-muted-foreground italic">
-                        {transcript.status === "completed"
-                          ? !canSummarize
-                            ? t("No transcript text captured.")
-                            : isSummaryInProgress
-                              ? t("Summary is currently being generated.")
-                              : isSummaryFailed
-                                ? t("{{message}} Use “Retry Summary” to try again.", {
-                                    message: t(summaryFailureMessage),
-                                  })
-                                : isSummaryStepStale
-                                  ? t("Summary interrupted. Select “Summarize” in the header to retry.")
-                                  : t("No summary yet. Select “Summarize” in the header to generate one.")
-                          : t("Summary will be available after transcription completes.")}
-                      </p>
-                    )}
-                  </AccordionContent>
-                </AccordionItem>
-
-                {/* Transcript Section */}
-                <AccordionItem value="transcript" className="neu-recording-row overflow-hidden">
-                  <div data-transcript-section-header="">
-                    <AccordionTrigger>
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                        <span className="text-base font-semibold tracking-tight">{t("Transcript")}</span>
-                        {transcriptWordCount > 0 && (
-                          <span className="truncate text-xs font-normal text-muted-foreground">
-                            {t(transcriptWordCount === 1 ? "{{count}} word" : "{{count}} words", {
-                              count: formatNumber(transcriptWordCount),
-                            })}
-                          </span>
-                        )}
-                      </div>
-                    </AccordionTrigger>
-                    {copySection("transcript")}
-                  </div>
-                  <AccordionContent tabIndex={0} className="reader-content">
-                    <div ref={find.contentRef} className="transcript-content">
-                      {transcriptQuery.isLoading ? (
-                        t("Loading…")
-                      ) : !hasText ? (
-                        t("No transcript text captured.")
-                      ) : original ? (
-                        <TranscriptBlocksView blocks={transcriptBlocks} {...find.results} />
-                      ) : null}
+                      </AccordionTrigger>
+                      {copySection("summary")}
                     </div>
-                  </AccordionContent>
-                </AccordionItem>
+                    <AccordionContent
+                      ref={summaryScrollRef}
+                      data-summary-scroll="true"
+                      tabIndex={0}
+                      className="reader-content"
+                    >
+                      {hasSummary ? (
+                        summaryFormat === "html" ? (
+                          <TranscriptSummaryDocument prepared={preparedSummaryHtml} />
+                        ) : (
+                          <div className="summary-document summary-document--markdown">
+                            <MemoizedMarkdown>{summaryCopyText}</MemoizedMarkdown>
+                          </div>
+                        )
+                      ) : (
+                        <p className="text-base text-muted-foreground italic">
+                          {isSummaryStepStale
+                            ? t("Summary interrupted. Select “Summarize” in the header to retry.")
+                            : t("Summary is currently being generated.")}
+                        </p>
+                      )}
+                    </AccordionContent>
+                  </AccordionItem>
+                )}
+                {hasText && (
+                  <AccordionItem value="transcript" className="neu-recording-row overflow-hidden">
+                    <div data-transcript-section-header="">
+                      <AccordionTrigger>
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                          <span className="text-base font-semibold tracking-tight">{t("Transcript")}</span>
+                          {transcriptWordCount > 0 && (
+                            <span className="truncate text-xs font-normal text-muted-foreground">
+                              {t(transcriptWordCount === 1 ? "{{count}} word" : "{{count}} words", {
+                                count: formatNumber(transcriptWordCount),
+                              })}
+                            </span>
+                          )}
+                        </div>
+                      </AccordionTrigger>
+                      {copySection("transcript")}
+                    </div>
+                    <AccordionContent tabIndex={0} className="reader-content">
+                      <div ref={find.contentRef} className="transcript-content">
+                        {original && <TranscriptBlocksView blocks={transcriptBlocks} {...find.results} />}
+                      </div>
+                    </AccordionContent>
+                  </AccordionItem>
+                )}
               </Accordion>
             </div>
           )}

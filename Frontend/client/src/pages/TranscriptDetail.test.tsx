@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Route, Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
@@ -10,7 +10,6 @@ import TranscriptDetail from "./TranscriptDetail";
 import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext";
 import ReactMarkdown from "react-markdown";
 import { forgetTranscript } from "@/lib/transcript-cache";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { parseTranscriptContent, prepareTranscriptSearchIndex } from "@/lib/transcript-content";
 
 vi.mock("@/lib/transcript-content", async (importOriginal) => {
@@ -39,16 +38,14 @@ const { saveTranscriptExport, saveTranscriptPdfExport } = vi.hoisted(() => ({
   saveTranscriptPdfExport: vi.fn(async (_request: unknown) => ({ status: "cancelled" as const })),
 }));
 vi.mock("@/lib/transcript-export", () => ({ saveTranscriptExport, saveTranscriptPdfExport }));
-const { defaultFetch } = vi.hoisted(() => ({
-  defaultFetch: async (_input: RequestInfo | URL, _init?: RequestInit, _timeoutMs?: number) =>
-    new Response(JSON.stringify({ episode: null })),
-}));
-vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn(defaultFetch) }));
-// restoreMocks does not reset vi.fn implementations; a test override must not leak.
 beforeEach(() => {
   readerSize.mobile = false;
-  vi.mocked(fetchWithTimeout).mockImplementation(defaultFetch);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ episode: null })),
+  );
 });
+afterEach(() => vi.unstubAllGlobals());
 
 const rateLimitMessage =
   "Microsoft MAI Transcribe via OpenRouter is temporarily rate limited (HTTP 429). Wait briefly or switch transcription provider.";
@@ -364,7 +361,7 @@ describe("completed transcript", () => {
   });
 
   it("returns from a podcast transcript to its podcast", async () => {
-    vi.mocked(fetchWithTimeout).mockImplementation(async (input) =>
+    vi.mocked(fetch).mockImplementation(async (input) =>
       String(input).includes("/api/podcasts/transcripts/")
         ? Response.json({ episode: { id: "episode-1", status: "completed", subscriptionId: "sub 1/2" } })
         : Response.json({}),
@@ -383,9 +380,7 @@ describe("completed transcript", () => {
         `/podcasts?subscription=${encodeURIComponent("sub 1/2")}`,
       ),
     );
-    expect(
-      vi.mocked(fetchWithTimeout).mock.calls.some(([url]) => String(url).includes("/api/podcasts/transcripts/p")),
-    ).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/api/podcasts/transcripts/p"))).toBe(true);
   });
 
   it("retires the open reader only when its own transcript is deleted", async () => {
@@ -415,7 +410,7 @@ describe("completed transcript", () => {
     mountRoute({ f: completed("f", "Uploaded words.") }, "/transcript/f");
     await screen.findByText("Uploaded words.");
     await waitFor(() =>
-      expect(vi.mocked(fetchWithTimeout).mock.calls.some(([url]) => String(url).includes("/api/podcasts/"))).toBe(true),
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/api/podcasts/"))).toBe(true),
     );
     expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute("href", "/file");
   });
@@ -535,16 +530,21 @@ describe("failed transcript", () => {
 
   it("keeps the active page when a YouTube retry returns after navigating away", async () => {
     let finish!: (response: Response) => void;
-    vi.mocked(fetchWithTimeout).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ id: "a", type: "youtube", status: "failed", resumeAvailable: false }))
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
     const { client, location } = mountRoute(
       { a: completed("a", "", { type: "youtube", status: "failed", sourceUrl: "https://youtu.be/abcdefghijk" }) },
       "/transcript/a",
     );
     const invalidate = vi.spyOn(client, "invalidateQueries");
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
     act(() => location.navigate("/podcasts"));
-    finish(Response.json({ id: "another-video" }));
-    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["/api/transcripts"] }));
+    finish(Response.json({ id: "b".repeat(32) }));
+    await waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["/api/transcripts"] })),
+    );
     expect(location.history.at(-1)).toBe("/podcasts");
   });
 
@@ -591,7 +591,7 @@ describe("failed transcript", () => {
     async (summaryStatus) => {
       mount("", "", "", "youtube", { status: "completed", summaryStatus });
       await screen.findByRole("heading", { name: "Live Mic" });
-      fireEvent.click(sectionTrigger(/^Summary/i));
+      expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
       expect(screen.queryAllByRole("button", { name: /^(Summarize|Retry Summary)$/ })).toHaveLength(0);
       expect(screen.queryByText(/Select “Summarize”|Use “Retry Summary”/)).toBeNull();
     },
@@ -719,17 +719,78 @@ describe("failed transcript", () => {
     expect(markPodcastTranscriptRead).toHaveBeenLastCalledWith(secondVisit.client, id);
   });
 
+  it("does not mistake quoted YouTube errors in retained speech for a sign-in request", async () => {
+    const user = userEvent.setup();
+    const speech = "[Error] Sign in to confirm your age. This is a quote.";
+    mount(speech, "Failed", "", "youtube", {
+      sourceUrl: "https://youtu.be/abcdefghijk",
+      mediaError: "YouTube download timed out.",
+    });
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Response took too long");
+    expect(notice).not.toHaveTextContent(speech);
+    expect(screen.queryByText("Connect from browser")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Copy transcript" }));
+    expect(await navigator.clipboard.readText()).toBe(speech);
+    expect(screen.getByRole("button", { name: "Export" })).toBeEnabled();
+  });
+
+  it("keeps a legacy partial transcript out of error recovery even when it mentions sign-in", async () => {
+    mount("In the training they said [Error] Sign in to confirm your age.", "Failed", "", "youtube");
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Transcription incomplete");
+    expect(notice).not.toHaveTextContent("Sign in");
+    expect(screen.queryByText("Connect from browser")).toBeNull();
+  });
+
+  it("offers a direct, redacted fix for missing credentials", async () => {
+    mount("", "Failed", "", "file", {
+      id: "c".repeat(32),
+      mediaError: "Soniox API key is missing. token=never-display",
+    });
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("API key missing");
+    expect(document.body).not.toHaveTextContent("never-display");
+    expect(screen.getByRole("button", { name: "Open API keys" })).toBeEnabled();
+    expect(screen.getByText("No transcript text captured.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^(Transcript|Summary)$/ })).toBeNull();
+    const reference = screen.getByText(`Reference: ${"c".repeat(32)}`);
+    expect(reference).not.toBeVisible();
+    fireEvent.click(screen.getByText("Support reference"));
+    expect(reference).toBeVisible();
+  });
+
+  it("scopes recovery to a summary when the speech is already ready", async () => {
+    mount("Keep these words", "Completed", "", "file", {
+      status: "completed",
+      summaryStatus: "failed",
+      summaryError: "HTTP 429 token=sensitive",
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests");
+    expect(document.body).not.toHaveTextContent("sensitive");
+    expect(screen.getByRole("button", { name: "Retry Summary" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Retry transcription" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy transcript" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
+  });
+
   it("does not mark failed transcripts as read", async () => {
     mount("", "Podcast processing failed.", "", "file", { id: "c".repeat(32) });
-    await screen.findByText("Podcast processing failed.");
+    await screen.findByText("Transcription incomplete");
     expect(markPodcastTranscriptRead).not.toHaveBeenCalled();
   });
 
   it("offers transcription retry beside the error for an ordinary uploaded file", async () => {
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      String(url).endsWith("?view=recovery")
+        ? Response.json({ id: "failed-mic", type: "file", status: "failed", resumeAvailable: false })
+        : Response.json({ episode: null }),
+    );
     mount("[Error] Cannot connect to host openrouter.ai:443", "Failed", "", "file");
     const button = await screen.findByRole("button", { name: "Retry transcription" });
     await waitFor(() => expect(button).toBeEnabled());
-    expect(button.closest(".space-y-2")).toHaveTextContent("Transcription failed");
+    expect(screen.getByRole("alert")).toHaveTextContent("Online service unreachable");
     fireEvent.click(button);
     expect(await screen.findByRole("dialog")).toBeVisible();
   });
@@ -786,17 +847,28 @@ describe("failed transcript", () => {
 
   it("shows the persisted failure separately from transcript text and actions", async () => {
     mount();
-    expect(await screen.findByRole("alert")).toHaveTextContent(rateLimitMessage);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests");
+    expect(screen.getByRole("alert")).toHaveTextContent("Wait a few minutes before starting another dictation.");
     expect(screen.getByText("No transcript text captured.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy transcript" })).toBeNull();
     expect(screen.getByRole("button", { name: "Export" })).toBeDisabled();
     expect(screen.queryByText(/\d+ words/)).toBeNull();
   });
 
+  it("offers a direct remedy for failed dictation without exposing raw service details", async () => {
+    mount("Keep this sentence.", "Invalid API key. model=unused token=secret");
+    const help = await screen.findByRole("alert");
+    expect(help).toHaveTextContent("Check the API key");
+    expect(help).toHaveTextContent("You can copy or export it.");
+    expect(document.body).not.toHaveTextContent("token=secret");
+    expect(screen.getByRole("link", { name: "Open API keys" })).toHaveAttribute("href", "/settings#settings-api-keys");
+    expect(screen.getByText("Keep this sentence.")).toBeVisible();
+  });
+
   it("copies and counts only retained speech when a recording fails", async () => {
     const user = userEvent.setup();
     mount("Retained speech.");
-    expect(await screen.findByRole("alert")).toHaveTextContent(rateLimitMessage);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests");
     expect(screen.getByText("2 words")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Copy transcript" }));
     expect(await navigator.clipboard.readText()).toBe("Retained speech.");
@@ -812,7 +884,7 @@ describe("failed transcript", () => {
   ] as const)("excludes legacy %s content from a %s transcript", async (prefix, type) => {
     mount(`[${prefix}] ${rateLimitMessage}`, "Transcribing...", "Earlier summary", type);
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(rateLimitMessage);
+    expect(alert).toHaveTextContent(prefix === "Storage error" ? "Transcript save not confirmed" : "Too many requests");
     expect(alert).not.toHaveTextContent(`[${prefix}]`);
     expect(screen.queryByText(/\d+ words/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Copy transcript" })).toBeNull();
@@ -820,15 +892,36 @@ describe("failed transcript", () => {
     expect(screen.getByRole("button", { name: "Export" })).toBeDisabled();
   });
 
-  it.each(["failed", "stopped"] as const)(
-    "offers resume for a %s file only when the backend confirms eligibility",
-    async (status) => {
-      mount("Retained speech.", "", "", "file", { status, resumeAvailable: true });
-      expect(await screen.findByRole("button", { name: "Resume transcription" })).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Retry transcription" })).toBeNull();
-      expect(screen.queryByRole("dialog")).toBeNull();
-    },
-  );
+  it.each([
+    ["failed", "file"],
+    ["stopped", "file"],
+    ["failed", "youtube"],
+    ["stopped", "youtube"],
+  ] as const)("offers only a saved resume for a %s %s when the backend confirms eligibility", async (status, type) => {
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      String(url).endsWith("/resume-file")
+        ? Response.json({ success: true, id: "failed-mic" }, { status: 202 })
+        : Response.json({ episode: null }),
+    );
+    mount("Retained speech.", "Failed", "", type, {
+      status,
+      resumeAvailable: true,
+      sourceUrl: "https://youtu.be/abcdefghijk",
+    });
+    const resume = await screen.findByRole("button", { name: "Resume transcription" });
+    expect(resume).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /^(Retry|Retry transcription|Start again…)/ })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText(/reuse the parts that are already complete/)).toBeVisible();
+    fireEvent.click(resume);
+    await screen.findByRole("button", { name: "Queued" });
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(([, init]) => init?.method === "POST")
+        .map(([url]) => String(url)),
+    ).toEqual([expect.stringMatching(/\/api\/transcripts\/failed-mic\/resume-file$/)]);
+  });
 
   it("offers a new upload retry when saved progress is explicitly unavailable", async () => {
     mount("Retained speech.", "Failed", "", "file", { resumeAvailable: false });

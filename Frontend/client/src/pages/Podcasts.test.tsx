@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY, initializeLocaleCatalog } from "@/i18n";
@@ -19,6 +19,19 @@ const { request, toast } = vi.hoisted(() => {
   return { request: vi.fn(), toast: vi.fn() };
 });
 vi.mock("@/lib/queryClient", () => ({ apiRequest: request }));
+// Keep one request ledger for the page and the independent playback context.
+// Podcasts.request-errors exercises the real deadline, response and reference handling.
+vi.mock("@/lib/fetch-with-timeout", () => ({
+  fetchJsonWithTimeout: async (path: string, init: RequestInit, timeoutMs: number) => {
+    const response = await request(
+      init.method ?? "GET",
+      path,
+      init.body ? JSON.parse(String(init.body)) : undefined,
+      init.signal ? { signal: init.signal } : { timeoutMs },
+    );
+    return response.json();
+  },
+}));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 
@@ -88,7 +101,7 @@ function mount(subscriptions: PodcastSubscription[] = [], libraryError?: Error) 
       },
     },
   });
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
         <PodcastPlayback path="/podcasts">
@@ -97,6 +110,7 @@ function mount(subscriptions: PodcastSubscription[] = [], libraryError?: Error) 
       </LocaleProvider>
     </QueryClientProvider>,
   );
+  return { ...view, client };
 }
 
 describe("Podcasts", () => {
@@ -170,7 +184,7 @@ describe("Podcasts", () => {
     expect(request.mock.calls[0][3]?.signal.aborted).toBe(true);
     expect(submit).toBeEnabled();
     fireEvent.click(submit);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Search failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Podcast search is temporarily unavailable.");
     fireEvent.click(submit);
     expect(await screen.findByText(/No podcasts found/)).toBeVisible();
     expect(request).toHaveBeenCalledTimes(3);
@@ -181,7 +195,7 @@ describe("Podcasts", () => {
       json: async () =>
         path.startsWith("/api/podcasts/search")
           ? { items: [{ id: "found", title: "Search result", author: "Creator", feedUrl: "https://example.com/show" }] }
-          : { id: "new-subscription" },
+          : { id: "e".repeat(32) },
     }));
     mount();
     await screen.findByText("Listen to podcasts and read along");
@@ -211,7 +225,7 @@ describe("Podcasts", () => {
   it.each([
     ["library", "Deine Podcast-Bibliothek konnte nicht geladen werden."],
     ["episodes", "Folgen konnten nicht geladen werden. Versuche es erneut."],
-    ["search", "Die Podcast-Anfrage ist fehlgeschlagen. Bitte versuche es erneut."],
+    ["search", "Die Podcast-Suche ist vorübergehend nicht verfügbar. Du kannst weiterhin einen RSS-Feed hinzufügen."],
   ])("shows the diagnostic reference beside a translated %s query error", async (query, message) => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
     const reference = "d".repeat(32);
@@ -234,6 +248,130 @@ describe("Podcasts", () => {
     expect(alert).not.toHaveTextContent("Internal details");
     expect(alert).not.toHaveTextContent("private.example");
     expect(alert).not.toHaveTextContent("Reference:");
+  });
+
+  it("keeps loaded episodes, transcripts and the same stream when refreshing local data fails", async () => {
+    const ready = episode({ status: "completed", transcriptId: "c".repeat(32) });
+    request.mockResolvedValueOnce({ json: async () => ({ items: [ready], total: 1 }) });
+    const { client, container } = mount([subscription()]);
+    fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
+    const audio = container.querySelector("audio");
+    const privateError = new Error("SQL error at C:/private/data");
+    request.mockRejectedValue(privateError);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["/api/podcasts/episodes"] });
+      await expect(
+        client.fetchQuery({
+          queryKey: ["/api/podcasts"],
+          queryFn: async () => {
+            throw privateError;
+          },
+          staleTime: 0,
+        }),
+      ).rejects.toBe(privateError);
+    });
+    expect(await screen.findByText(/Showing the last loaded subscriptions/)).toBeVisible();
+    expect(screen.getByText(/Showing the last loaded episodes/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "Open transcript" })).toHaveAttribute(
+      "href",
+      `/transcript/${ready.transcriptId}`,
+    );
+    expect(container.querySelector("audio")).toBe(audio);
+    expect(document.body).not.toHaveTextContent("C:/private");
+    expect(screen.queryByText(/No audio episodes/)).toBeNull();
+  });
+
+  it("replaces unsafe stored feed and episode failures with localized guidance and a safe reference", async () => {
+    const secret = "credentials=private-secret https://private.invalid/feed";
+    const failed = episode({ status: "failed", failureKind: "summary", error: secret, transcriptId: secret });
+    request.mockResolvedValueOnce({ json: async () => ({ items: [failed], total: 1 }) });
+    mount([subscription({ error: secret })]);
+    expect(await screen.findByText(failed.title)).toBeVisible();
+    expect(screen.getByText("The podcast feed could not be refreshed. Try again later.")).toBeVisible();
+    expect(screen.getByText(/The transcript is ready, but its summary failed/)).toBeVisible();
+    expect(screen.getByText(`Reference: ${failed.id}`)).toBeVisible();
+    expect(document.body.innerHTML).not.toContain("private-secret");
+    expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
+  });
+
+  it("submits a double-clicked queue request once and keeps its confirmation through a failed reload", async () => {
+    const item = episode();
+    let confirm!: () => void;
+    request
+      .mockResolvedValueOnce({ json: async () => ({ items: [item], total: 1 }) })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          confirm = () => resolve({ json: async () => ({ ok: true }) });
+        }),
+      )
+      .mockRejectedValue(new Error("lost local connection"));
+    mount([subscription()]);
+    const queue = await screen.findByRole("button", { name: "Download & transcribe" });
+    act(() => {
+      queue.click();
+      queue.click();
+    });
+    await waitFor(() => expect(queue).toBeDisabled());
+    await act(async () => confirm());
+    expect(await screen.findByText("Queued")).toBeVisible();
+    expect(await screen.findByText(/Showing the last loaded episodes/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Download & transcribe" })).toBeNull();
+    expect(request.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
+  });
+
+  it.each([
+    [409, "This episode is already queued or processed."],
+    [503, "Scriber could not confirm whether this episode was queued."],
+  ])(
+    "rechecks the local status after a queue error (%i) without resubmitting the episode",
+    async (status, expected) => {
+      const item = episode();
+      request.mockImplementation(async (method: string) => {
+        if (method === "POST") throw new ApiRequestError(`${status}: internal URL token=private-secret`);
+        return { json: async () => ({ items: [item], total: 1 }) };
+      });
+      mount([subscription()]);
+      fireEvent.click(await screen.findByRole("button", { name: "Download & transcribe" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+      await waitFor(() => expect(request.mock.calls.filter(([method]) => method === "GET")).toHaveLength(2));
+      expect(request.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
+      expect(document.body).not.toHaveTextContent("private-secret");
+      expect(toast).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])("keeps playback started during an earlier subscription (edited draft: %s)", async (edited) => {
+    let confirm!: () => void;
+    request.mockImplementation((method: string) => {
+      if (method === "GET") return Promise.resolve({ json: async () => ({ items: [episode()], total: 1 }) });
+      return new Promise((resolve) => {
+        confirm = () => resolve({ json: async () => ({ id: "c".repeat(32) }) });
+      });
+    });
+    const { container } = mount([subscription()]);
+    const listen = await screen.findByRole("button", { name: "Listen" });
+    fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
+    const feed = screen.getByRole("textbox", { name: "Podcast RSS feed URL" });
+    fireEvent.change(feed, { target: { value: "https://example.com/first" } });
+    const subscribe = screen.getByRole("button", { name: "Subscribe" });
+    act(() => {
+      subscribe.click();
+      subscribe.click();
+    });
+    await waitFor(() => expect(subscribe).toBeDisabled());
+    if (edited) fireEvent.change(feed, { target: { value: "https://example.com/next" } });
+    fireEvent.click(listen);
+    const audio = container.querySelector("audio");
+    expect(audio).not.toBeNull();
+    await act(async () => confirm());
+    if (edited) {
+      await waitFor(() => expect(subscribe).toBeEnabled());
+      expect(feed).toHaveValue("https://example.com/next");
+    } else {
+      expect(await screen.findByRole("textbox", { name: "Find a podcast" })).toHaveValue("");
+    }
+    expect(container.querySelector("audio")).toBe(audio);
+    expect(request.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
   });
 
   it("pauses new automatic work and offers an explicit retry for a failed episode", async () => {
@@ -704,7 +842,11 @@ describe("Podcasts", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
     await waitFor(() =>
-      expect(toast).toHaveBeenCalledWith(expect.objectContaining({ description: "Unable to mark as read" })),
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description: "Scriber could not confirm the change. Check your podcast library before trying again.",
+        }),
+      ),
     );
     expect(within(row).getByText("New")).toBeVisible();
   });

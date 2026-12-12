@@ -3,16 +3,22 @@ import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { YoutubeSearch } from "@/components/youtube-search";
 import { VideoPlaceholder } from "@/components/video-placeholder";
 import { SectionHeading } from "@/components/ui/section-heading";
-import { youtubeSourceLink } from "@/lib/youtube-source";
+import {
+  youtubeSearchResults,
+  youtubeSourceLink,
+  youtubeThumbnailUrl,
+  youtubeVideoId,
+  youtubeWatchUrl,
+} from "@/lib/youtube-source";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { useLocation } from "wouter";
 import { useState, useEffect, useMemo, useCallback, memo, useRef } from "react";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { toast } from "@/hooks/use-toast";
-import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { QueryErrorState } from "@/components/ui/query-error-state";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { useYoutubeSubmission } from "@/hooks/use-youtube-submission";
+import { useOfflineHint } from "@/hooks/use-offline-hint";
+import { MediaHelp } from "@/components/media-help";
+import { YoutubeRecovery } from "@/components/youtube-recovery";
 import { useUrlQueryState } from "@/hooks/use-url-query-state";
 import {
   HistoryFailure,
@@ -23,27 +29,21 @@ import {
 import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { PageIntro } from "@/components/page-intro";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
-import { TranscriptSummaryRetryButton } from "@/components/transcript-summary-retry-button";
+import { TranscriptSummaryButton } from "@/components/transcript-summary-button";
 import { MediaProcessingQueue } from "@/components/media-processing-queue";
 import { useMediaHistory } from "@/hooks/use-media-history";
-import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
-import {
-  prependTranscriptHistoryItem,
-  transcriptHistoryQueryKey,
-  type TranscriptHistoryPage,
-} from "@/hooks/use-transcript-history-query";
-import type { TranscriptHistoryItem, YouTubeSearchItem, YouTubeSearchResponse } from "@/lib/api-types";
+import { mediaRecovery, type MediaRecovery } from "@/lib/media-recovery";
+import type { TranscriptHistoryItem, YouTubeSearchItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { useBrowserYoutubeImport } from "@/hooks/use-browser-youtube-import";
-import { parseBrowserYoutubeImport } from "@/lib/browser-youtube-import";
 import { transcriptHistoryStatus } from "@/lib/transcript-processing";
 import { RequestProgress, TranscriptProgressDisplay } from "@/components/media-progress";
 
 type SortOption = "date" | "likes" | "views";
 
 function youtubeThumbnailSrc(thumbnailUrl?: string): string {
-  const value = (thumbnailUrl || "").trim();
+  const value = youtubeThumbnailUrl(thumbnailUrl);
   return value ? apiUrl(`/api/youtube/thumbnail?url=${encodeURIComponent(value)}`) : "";
 }
 
@@ -134,7 +134,7 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardP
   const historyStatus = transcriptHistoryStatus(item);
   const link = useMemo(() => youtubeSourceLink(item.sourceUrl), [item.sourceUrl]);
   const channelLabel = youtubeChannelLabel(item.channel, item.channelTitle);
-  const canRetry = historyStatus === "failed" || (historyStatus === "stopped" && item.sourceUrl?.trim());
+  const canRetry = (historyStatus === "failed" || historyStatus === "stopped") && link;
   return (
     <TranscriptHistoryCard {...props} className="youtube-history-card">
       <YoutubeThumbnail link={link} thumbnailUrl={item.thumbnailUrl} title={item.title} duration={item.duration} />
@@ -152,7 +152,14 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardP
       </div>
       <TranscriptHistoryDate item={item} className="history-date tabular-nums" />
       {historyStatus !== "ready" && (
-        <div className="video-history-state">
+        <div
+          className="video-history-state"
+          onClick={(event) => {
+            // Disabled buttons skip their own click handler. A click on a
+            // nested label or icon must not fall through to card navigation.
+            if (event.target instanceof Element && event.target.closest("button:disabled")) event.stopPropagation();
+          }}
+        >
           {historyStatus === "processing" && <TranscriptProgressDisplay item={item} />}
           {historyStatus === "stopped" && <span className="text-muted-foreground">{t("Stopped")}</span>}
           {(historyStatus === "failed" || historyStatus === "summary_failed") && (
@@ -180,7 +187,7 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardP
             </Button>
           )}
           {historyStatus === "summary_failed" && (
-            <TranscriptSummaryRetryButton
+            <TranscriptSummaryButton
               transcriptId={item.id}
               transcriptTitle={item.title}
               onComplete={onTranscriptChange}
@@ -260,49 +267,24 @@ function VideoResult({
 }
 
 export default function Youtube() {
-  const [location, setLocation] = useLocation();
   const { formatNumber, t } = useI18n();
-  const [query, setQuery] = useUrlQueryState("search", "", {
-    parse: (raw) => raw ?? "",
-    serialize: (value) => {
-      const trimmed = value.trim();
-      return trimmed ? trimmed : null;
-    },
-    syncDelayMs: 250,
-  });
+  // Pasted links and search terms belong to this view, never to the navigation history.
+  const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<YouTubeSearchItem[]>([]);
-  const [searchError, setSearchError] = useState<string>("");
+  const offline = useOfflineHint();
+  const [searchError, setSearchError] = useState<MediaRecovery | null>(null);
   const [submittedQuery, setSubmittedQuery] = useState("");
-  const [startError, setStartError] = useState<string>("");
-  const [lastFailedStartItem, setLastFailedStartItem] = useState<YouTubeSearchItem | null>(null);
   const [isSearching, setIsSearching] = useState(false);
-  const [startingVideoId, setStartingVideoId] = useState<string | null>(null);
-  const [retryingTranscriptId, setRetryingTranscriptId] = useState<string | null>(null);
   const searchRequestRef = useRef<AbortController | null>(null);
-  const startRequestInFlightRef = useRef<string | null>(null);
-  const startPending = startingVideoId !== null || retryingTranscriptId !== null;
   const [sortBy, setSortBy] = useUrlQueryState<SortOption>("sort", "date", {
     parse: (raw) => (raw === "likes" || raw === "views" ? raw : "date"),
   });
-  const queryClient = useQueryClient();
   const filters = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
-  const { debouncedSearch: debouncedHistorySearch, viewMode } = filters;
+  const { viewMode } = filters;
 
-  useEffect(
-    () => () => {
-      searchRequestRef.current?.abort();
-      // The submitted job may still be accepted, but this visit no longer
-      // owns navigation once the user has left the tab.
-      startRequestInFlightRef.current = null;
-    },
-    [],
-  );
+  useEffect(() => () => searchRequestRef.current?.abort(), []);
 
   const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("youtube", viewMode);
-  const transcriptsQueryKey = useMemo(
-    () => transcriptHistoryQueryKey("youtube", debouncedHistorySearch),
-    [debouncedHistorySearch],
-  );
 
   const showResults = submittedQuery && query.trim() === submittedQuery;
   const sortedResults = useMemo(() => {
@@ -321,7 +303,18 @@ export default function Youtube() {
     });
   }, [searchResults, sortBy]);
 
-  const { query: transcriptsQuery, active, recent } = useMediaHistory("youtube", debouncedHistorySearch);
+  const {
+    query: transcriptsQuery,
+    active,
+    recent,
+    queueRef,
+    historyRef,
+    showHistory,
+  } = useMediaHistory("youtube", filters, refreshHistory);
+  const submission = useYoutubeSubmission({ active });
+  const { pending, busy: startPending, start: startTranscription } = submission;
+  const startingVideoId = pending && "videoId" in pending ? pending.videoId : null;
+  const retryingTranscriptId = pending && "id" in pending ? pending.id : null;
   const queueActions = useCallback(
     (item: TranscriptHistoryItem) => <TranscriptHistoryActions {...cardProps(item)} />,
     [cardProps],
@@ -335,7 +328,7 @@ export default function Youtube() {
     setIsSearching(false);
     setSubmittedQuery("");
     setSearchResults([]);
-    setSearchError("");
+    setSearchError(null);
   };
 
   const runSearch = async () => {
@@ -346,32 +339,27 @@ export default function Youtube() {
     searchRequestRef.current = request;
     setIsSearching(true);
     setSubmittedQuery(q);
-    setSearchResults([]);
-    setSearchError("");
+    setSearchError(null);
 
     try {
-      // Leave video ID validation to the backend. A pasted URL must not be
-      // forwarded to the external search API as a text query.
+      // A pasted URL must not be forwarded as a search term. Strip sharing
+      // parameters and verify the lookup really returned the selected video.
       const byUrl = /^(?:(?:[a-z][\w+.-]*:)?\/\/|(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com|youtu\.be)\/)/i.test(q);
-      const url = byUrl
-        ? `/api/youtube/video?url=${encodeURIComponent(q)}`
+      const videoId = byUrl ? youtubeVideoId(q) : undefined;
+      if (byUrl && !videoId) throw new Error("Unsupported YouTube URL");
+      const link = videoId && /[?#]/.test(q) ? youtubeWatchUrl(videoId) : q;
+      const url = videoId
+        ? `/api/youtube/video?url=${encodeURIComponent(link)}`
         : `/api/youtube/search?q=${encodeURIComponent(q)}&maxResults=10`;
-      const res = await fetchWithTimeout(apiUrl(url), { credentials: "include", signal: request.signal }, 30_000);
-      if (!res.ok) throw new Error(await responseErrorMessage(res));
-      let items: YouTubeSearchItem[];
-      if (byUrl) {
-        const video = (await res.json()) as YouTubeSearchItem;
-        items = video?.videoId ? [video] : [];
-      } else {
-        const payload = (await res.json()) as YouTubeSearchResponse;
-        items = Array.isArray(payload?.items) ? payload.items : [];
-      }
+      const response = await fetchJsonWithTimeout<unknown>(
+        apiUrl(url),
+        { credentials: "include", signal: request.signal },
+        30_000,
+      );
+      if (!request.signal.aborted) setSearchResults(youtubeSearchResults(response, videoId));
+    } catch (error) {
       if (request.signal.aborted) return;
-      setSearchResults(items);
-    } catch (e: any) {
-      if (request.signal.aborted) return;
-      const msg = t(friendlyError(e, t("YouTube lookup failed.")));
-      setSearchError(msg);
+      setSearchError(mediaRecovery({ source: "youtube", stage: "search", error, offline: navigator.onLine === false }));
     } finally {
       if (searchRequestRef.current === request) {
         searchRequestRef.current = null;
@@ -380,154 +368,14 @@ export default function Youtube() {
     }
   };
 
-  const startTranscription = useCallback(
-    async (item: YouTubeSearchItem) => {
-      if (!item?.url || startRequestInFlightRef.current) return;
-      const requestKey = item.videoId || item.url;
-      startRequestInFlightRef.current = requestKey;
-      setStartError("");
-      setLastFailedStartItem(null);
-      setStartingVideoId(requestKey);
-
-      try {
-        const res = await fetchWithTimeout(
-          apiUrl("/api/youtube/transcribe"),
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({
-              url: item.url,
-              title: item.title,
-              channelTitle: item.channelTitle,
-              thumbnailUrl: item.thumbnailUrl,
-              duration: item.duration,
-              videoId: item.videoId,
-            }),
-          },
-          15_000,
-        );
-        if (!res.ok) {
-          throw new Error(await responseErrorMessage(res));
-        }
-        const rec = (await res.json()) as TranscriptHistoryItem;
-        if (typeof rec?.id !== "string" || !rec.id.trim()) {
-          throw new Error(t("Failed to start transcription."));
-        }
-        if (!debouncedHistorySearch) {
-          queryClient.setQueryData<InfiniteData<TranscriptHistoryPage<TranscriptHistoryItem>, number>>(
-            transcriptsQueryKey,
-            (previous) => {
-              const optimistic: TranscriptHistoryItem = {
-                ...rec,
-                type: rec.type || "youtube",
-                title: rec.title || item.title,
-                channel: rec.channel || item.channelTitle || "",
-                thumbnailUrl: rec.thumbnailUrl || item.thumbnailUrl || "",
-                duration: rec.duration || item.duration || "",
-                status: rec.status || "processing",
-                step: rec.step || "Queued",
-              };
-
-              return prependTranscriptHistoryItem(previous, optimistic);
-            },
-          );
-        }
-
-        refreshHistory();
-        // Stay out of the user's way if they intentionally switched tabs while
-        // the async YouTube start request was still running.
-        if (startRequestInFlightRef.current === requestKey) {
-          const currentPath = typeof window !== "undefined" ? window.location.pathname : location;
-          const queuedBrowserImport =
-            typeof window !== "undefined" ? parseBrowserYoutubeImport(window.location.search) : null;
-          if (currentPath === "/youtube" && !queuedBrowserImport) {
-            setLocation(`/transcript/${encodeURIComponent(rec.id.trim())}`);
-          }
-        }
-      } catch (e: any) {
-        const msg = t(friendlyError(e, t("Failed to start transcription.")));
-        setStartError(msg);
-        setLastFailedStartItem(item);
-        toast({
-          title: t("Failed to start transcription"),
-          description: msg,
-          variant: "destructive",
-          duration: 4000,
-        });
-      } finally {
-        startRequestInFlightRef.current = null;
-        setStartingVideoId(null);
-      }
-    },
-    [debouncedHistorySearch, location, queryClient, refreshHistory, setLocation, t, transcriptsQueryKey],
-  );
-
-  useBrowserYoutubeImport({ busy: startPending, onImport: startTranscription });
+  useBrowserYoutubeImport({ busy: startPending || !!submission.confirmation, onImport: startTranscription });
 
   const retryYoutubeTranscription = useCallback(
-    async (event: React.MouseEvent, item: TranscriptHistoryItem) => {
+    (event: React.MouseEvent, item: TranscriptHistoryItem) => {
       event.stopPropagation();
-      if (startRequestInFlightRef.current) return;
-
-      const sourceUrl = String(item.sourceUrl || "").trim();
-      if (!sourceUrl) {
-        toast({
-          title: t("Retry unavailable"),
-          description: t("No source URL is available for this video."),
-          variant: "destructive",
-          duration: 5000,
-        });
-        return;
-      }
-
-      startRequestInFlightRef.current = item.id;
-      setRetryingTranscriptId(item.id);
-      try {
-        const response = await fetchWithTimeout(
-          apiUrl("/api/youtube/transcribe"),
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({
-              url: sourceUrl,
-              title: item.title,
-              channelTitle: item.channel || item.channelTitle,
-              thumbnailUrl: item.thumbnailUrl,
-              duration: item.duration,
-            }),
-          },
-          15_000,
-        );
-        if (!response.ok) {
-          throw new Error(await responseErrorMessage(response));
-        }
-
-        const retry = (await response.json()) as TranscriptHistoryItem;
-        if (!retry?.id) {
-          throw new Error(t("Retry started, but no transcript ID was returned."));
-        }
-
-        toast({
-          title: t("Retry started"),
-          description: t("A new transcription attempt for “{{title}}” has been queued.", { title: item.title }),
-          duration: 3000,
-        });
-        refreshHistory();
-      } catch (error) {
-        toast({
-          title: t("Retry failed"),
-          description: t(friendlyError(error, t("Scriber could not restart this transcription."))),
-          variant: "destructive",
-          duration: 5000,
-        });
-      } finally {
-        startRequestInFlightRef.current = null;
-        setRetryingTranscriptId(null);
-      }
+      void startTranscription(item);
     },
-    [refreshHistory, t],
+    [startTranscription],
   );
 
   const renderHistoryItem = useCallback(
@@ -550,17 +398,41 @@ export default function Youtube() {
     >
       <PageIntro title={t("YouTube transcription")} />
       <YoutubeSearch query={query} busy={isSearching} onChange={changeSearch} onSubmit={runSearch} />
-      {startingVideoId && <RequestProgress label={t("Submitting transcription")} />}
-
-      {startError && (
-        <QueryErrorState
-          title={t("Could not start transcription")}
-          description={lastFailedStartItem?.title ? `${lastFailedStartItem.title} · ${startError}` : startError}
-          onRetry={lastFailedStartItem && !startPending ? () => startTranscription(lastFailedStartItem) : undefined}
-          className="mb-4"
-        />
+      {isSearching && <RequestProgress label={t("Searching YouTube")} />}
+      {showResults && searchError && (
+        <div className="mb-5">
+          <MediaHelp
+            recovery={
+              searchError.kind === "offline" && !offline
+                ? mediaRecovery({ source: "youtube", stage: "search", error: null, reconnected: true })
+                : searchError
+            }
+          >
+            <Button size="sm" type="button" variant="outline" onClick={runSearch}>
+              <RotateCcw aria-hidden="true" />
+              {t("Retry")}
+            </Button>
+          </MediaHelp>
+        </div>
       )}
+      {showResults && !isSearching && !searchError && !searchResults.length && (
+        <div className="transcription-neutral-state mb-5 rounded-[18px] px-5 py-6 text-center" role="status">
+          <p className="font-heading text-[15px] font-semibold text-foreground">{t("No videos found")}</p>
+          <p className="mx-auto mt-1 max-w-[52ch] text-[12px] leading-5 text-muted-foreground">
+            {t("Try a more specific title, a channel name, or paste the full YouTube URL.")}
+          </p>
+        </div>
+      )}
+      {startPending && !retryingTranscriptId && <RequestProgress label={t("Submitting transcription")} />}
+
+      {offline && !(showResults && searchError) && (
+        <div className="mb-5">
+          <MediaHelp recovery={mediaRecovery({ source: "youtube", stage: "search", error: "Device is offline" })} />
+        </div>
+      )}
+      <YoutubeRecovery submission={submission} onHistory={showHistory} />
       <MediaProcessingQueue
+        ref={queueRef}
         items={active}
         onView={navigateToTranscript}
         onStop={refreshHistory}
@@ -568,13 +440,13 @@ export default function Youtube() {
         detail={queueDetail}
         actions={queueActions}
       />
-      {showResults && (
+      {showResults && searchResults.length > 0 && (
         <section className="video-results mb-7 space-y-3" aria-labelledby="video-results-heading">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <SectionHeading
               id="video-results-heading"
               title={t("Search results")}
-              count={searchResults.length ? formatNumber(searchResults.length) : undefined}
+              count={formatNumber(searchResults.length)}
             />
             {searchResults.length > 1 && (
               <Select value={sortBy} onValueChange={(v) => setSortBy(v as SortOption)}>
@@ -602,38 +474,25 @@ export default function Youtube() {
             )}
           </div>
 
-          {!isSearching && searchError && (
-            <QueryErrorState
-              title={t("YouTube search failed")}
-              description={t(searchError)}
-              onRetry={query.trim() ? runSearch : undefined}
-              className="mx-2"
-            />
-          )}
-
-          {!isSearching && !searchError && !searchResults.length && (
-            <div className="transcription-neutral-state rounded-[18px] px-5 py-6 text-center" role="status">
-              <p className="font-heading text-[15px] font-semibold text-foreground">{t("No videos found")}</p>
-              <p className="mx-auto mt-1 max-w-[52ch] text-[12px] leading-5 text-muted-foreground">
-                {t("Try a more specific title, a channel name, or paste the full YouTube URL.")}
-              </p>
-            </div>
-          )}
-
-          {isSearching && <RequestProgress label={t("Searching YouTube")} />}
           {sortedResults.map((item) => (
             <VideoResult
-              key={item.videoId || item.url}
+              key={item.videoId}
               item={item}
               pending={startPending}
-              starting={startingVideoId === (item.videoId || item.url)}
+              starting={startingVideoId === item.videoId}
               onStart={startTranscription}
             />
           ))}
         </section>
       )}
 
-      <div className="transcription-history space-y-3">
+      <div
+        ref={historyRef}
+        tabIndex={-1}
+        role="region"
+        aria-label={t("Recent videos")}
+        className="transcription-history space-y-3"
+      >
         <TranscriptHistoryPanel
           source="youtube"
           filters={filters}

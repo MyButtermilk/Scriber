@@ -97,6 +97,10 @@ export function TranscriptHistoryPanel({
   const updating = searchPending || query.isPlaceholderData;
   const showResults = items.length > 0 || (query.hasNextPage && !query.isError);
   const showControls = Boolean(showResults || filters.searchValue || updating || query.isLoading);
+  const failure = !updating && query.isError;
+  const hint = failure && query.failure ? t(query.failure.hint) : "";
+  const retained = items.length > 0 ? t("Your loaded transcripts are still available.") : "";
+  const description = [hint, retained].filter(Boolean).join(" ");
 
   return (
     <>
@@ -132,11 +136,11 @@ export function TranscriptHistoryPanel({
         </div>
       ) : (
         <div className="transcript-history-reveal min-w-0" aria-busy={updating} inert={updating}>
-          {query.isError && !query.isFetchNextPageError && (
+          {failure && !query.isFetchNextPageError && (
             <QueryErrorState
               title={t(labels.error)}
-              description={t(labels.retry)}
-              onRetry={() => void query.refetch()}
+              description={description || t(labels.retry)}
+              onRetry={query.failure?.retry === false ? undefined : () => void query.refetch()}
             />
           )}
           {showResults && (
@@ -153,15 +157,16 @@ export function TranscriptHistoryPanel({
               renderItem={renderItem}
             />
           )}
-          {query.isFetchNextPageError && (
+          {failure && query.isFetchNextPageError && (
             <QueryErrorState
               ref={revealPageError}
               title={t("Could not load older transcripts")}
-              description={t("Your loaded transcripts are still available.")}
+              description={description || t(labels.retry)}
               onRetry={() => void query.fetchNextPage()}
             />
           )}
-          {!query.isError &&
+          {!updating &&
+            !query.isError &&
             !showResults &&
             (debouncedSearch ? (
               <EmptyState

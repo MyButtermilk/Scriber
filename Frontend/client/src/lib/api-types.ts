@@ -4,6 +4,11 @@ export type SummaryFormat = "html" | "markdown";
 
 export const REST_API_VERSION = "1";
 
+/** The local API creates new transcript, episode and support IDs with uuid4().hex. */
+export function isScriberId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+}
+
 export interface LiveMicRuntimeErrorResponse {
   apiVersion: typeof REST_API_VERSION;
   type: "error";
@@ -949,6 +954,8 @@ export interface TranscriptProgress {
 }
 
 export interface TranscriptHistoryItem {
+  /** Application-authored hint. A failure never replaces or extends captured speech. */
+  mediaError?: string;
   progress?: TranscriptProgress;
   diarizationFallback?: "diarization_unavailable" | null;
   resumeAvailable?: boolean;

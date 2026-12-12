@@ -25,12 +25,15 @@ class UploadRequest {
   finish(id: string, status = 200, correlationId?: unknown) {
     this.status = status;
     this.responseText = JSON.stringify(
-      status === 200 ? { id, status: "processing" } : { message: "Upload failed", correlationId },
+      status === 200
+        ? { id, status: "processing" }
+        : { message: status === 500 ? "Failed to process file upload" : "Upload failed", correlationId },
     );
     this.onload?.();
   }
 }
 
+const [idA, idB, idC, idD] = ["a", "b", "c", "d"].map((char) => char.repeat(32));
 const files = (...names: string[]) => names.map((name) => new File(["audio"], name));
 const options = { getServerProcessingText: () => ({ key: "Preparing audio…" }) };
 const settle = async () => {
@@ -65,8 +68,8 @@ describe("file upload queue", () => {
     expect(getFileUploadSnapshot()).toMatchObject({ status: "server_processing", progress: 100 });
     request.upload.onload?.();
     expect(changed).toHaveBeenCalledTimes(101);
-    request.finish("finished");
-    expect((await batch).responses).toEqual([{ id: "finished", status: "processing" }]);
+    request.finish(idA);
+    expect((await batch).responses).toEqual([{ id: idA, status: "processing" }]);
     expect(getFileUploadSnapshot().status).toBe("completed");
     stop();
     await settle();
@@ -90,11 +93,38 @@ describe("file upload queue", () => {
     request.upload.onload?.();
     expect(current().transfer).toBeUndefined();
     expect(current().phaseStartedAt).toBe(start + 4000);
-    request.finish("accepted");
+    request.finish(idA);
     await batch;
   });
 
-  it("tracks bytes with no advertised size and preserves the HTTP status when the server rejects an upload", async () => {
+  it.each([
+    [200, { id: "token=private", status: "processing" }, "unconfirmed", "unconfirmed"],
+    [200, { id: idA, success: false }, "unconfirmed", "unconfirmed"],
+    [200, { id: idA, type: "youtube" }, "unconfirmed", "unconfirmed"],
+    [200, { id: idA, status: "failed" }, "unconfirmed", "unconfirmed"],
+    [503, { message: "gateway error token=private" }, "unconfirmed", "unconfirmed"],
+    [507, { message: "Full: secret token=private" }, "disk", "failed"],
+    [500, { message: "Failed to extract audio from video. token=private" }, "fileAudio", "failed"],
+  ] as const)(
+    "keeps only safe guidance for %i %# and never trusts a contradictory acknowledgement",
+    async (status, data, kind, expected) => {
+      vi.stubGlobal("XMLHttpRequest", UploadRequest);
+      const { startFileUploadBatch, getFileUploadSnapshot } = await import("./file-upload-store");
+      const batch = startFileUploadBatch(files("unreliable.wav"), options);
+      const xhr = UploadRequest.requests[0];
+      xhr.status = status;
+      xhr.responseText = JSON.stringify(data);
+      xhr.onload?.();
+      const result = await batch;
+      const queue = getFileUploadSnapshot();
+      expect(JSON.stringify({ result, queue })).not.toContain("token=private");
+      expect(queue.items[0]).toMatchObject({ status: expected, recovery: { kind } });
+      expect(result).toMatchObject({ responses: [], failures: [{ recovery: { kind } }] });
+      expect(UploadRequest.requests).toHaveLength(1);
+    },
+  );
+
+  it("tracks bytes with no advertised size and uses the HTTP status to explain a rejected upload", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
     const { startFileUploadBatch, getFileUploadSnapshot } = await import("./file-upload-store");
     const batch = startFileUploadBatch(files("stream.wav"), options);
@@ -102,8 +132,8 @@ describe("file upload queue", () => {
     request.upload.onprogress?.({ lengthComputable: false, loaded: 3_200, total: 0 });
     expect(getFileUploadSnapshot().items[0].transfer).toMatchObject({ completed: 3_200, total: null });
     request.finish("unused", 413);
-    expect((await batch).failures[0].httpStatus).toBe(413);
-    expect(getFileUploadSnapshot().items[0].httpStatus).toBe(413);
+    expect((await batch).failures[0].recovery.kind).toBe("fileSize");
+    expect(getFileUploadSnapshot().items[0].recovery?.kind).toBe("fileSize");
   });
 
   it.each(["body", "header"])(
@@ -117,9 +147,10 @@ describe("file upload queue", () => {
       if (source === "header") request.correlationHeader = correlationId;
       request.finish("unused", 500, source === "body" ? correlationId : undefined);
       const result = await batch;
-      expect(result.failures[0].correlationId).toBe(correlationId);
-      expect(result.failures[0].error).not.toContain(correlationId);
-      expect(getFileUploadSnapshot().items[0]).toMatchObject({ status: "failed", correlationId });
+      const { recovery } = result.failures[0];
+      expect(recovery.reference).toBe(correlationId);
+      expect(recovery.guidance).not.toContain(correlationId);
+      expect(getFileUploadSnapshot().items[0]).toMatchObject({ status: "failed", recovery });
       await settle();
     },
   );
@@ -130,8 +161,8 @@ describe("file upload queue", () => {
     const batch = startFileUploadBatch(files("failed.wav"), options);
     UploadRequest.requests[0].correlationHeader = "private-file.wav";
     UploadRequest.requests[0].finish("unused", 500, "token=private-secret");
-    expect((await batch).failures[0].correlationId).toBeUndefined();
-    expect(getFileUploadSnapshot().items[0].correlationId).toBeUndefined();
+    expect((await batch).failures[0].recovery.reference).toBeUndefined();
+    expect(getFileUploadSnapshot().items[0].recovery?.reference).toBeUndefined();
     await settle();
   });
 
@@ -150,19 +181,14 @@ describe("file upload queue", () => {
     request.onload?.();
     await settle();
     expect(UploadRequest.requests).toHaveLength(3);
-    UploadRequest.requests[1].finish("second");
-    UploadRequest.requests[2].finish("last");
+    UploadRequest.requests[1].finish(idB);
+    UploadRequest.requests[2].finish(idC);
     expect(await batch).toMatchObject({
-      responses: [{ id: "second" }, { id: "last" }],
+      responses: [{ id: idB }, { id: idC }],
       failures: [
         {
           fileName: "bad.wav",
-          error:
-            status === 200
-              ? "Check Recent files before uploading again. The transcription may already have started."
-              : "Upload failed",
-          unconfirmed: status === 200,
-          correlationId: request.correlationHeader,
+          recovery: { kind: "unconfirmed", reference: request.correlationHeader },
         },
       ],
     });
@@ -182,13 +208,13 @@ describe("file upload queue", () => {
     expect(removeFileImport(removed.id)).toBe(false);
     expect(await extra).toMatchObject({ responses: [], failures: [], canceled: 1 });
     expect(getFileUploadSnapshot().items.map((i) => i.id)).toEqual([one.id, two.id, kept.id]);
-    UploadRequest.requests[0].finish("one");
+    UploadRequest.requests[0].finish(idA);
     await settle();
     expect(UploadRequest.requests).toHaveLength(3);
     expect(removeFileImport(kept.id)).toBe(false);
-    UploadRequest.requests[2].finish("third");
-    UploadRequest.requests[1].finish("two");
-    expect((await running).responses.map((r) => r.id)).toEqual(["one", "two", "third"]);
+    UploadRequest.requests[2].finish(idC);
+    UploadRequest.requests[1].finish(idB);
+    expect((await running).responses.map((r) => r.id)).toEqual([idA, idB, idC]);
     await settle();
     expect(UploadRequest.requests).toHaveLength(3);
   });
@@ -206,10 +232,10 @@ describe("file upload queue", () => {
       const [item] = getFileUploadSnapshot().items;
       expect(item.status).toBe("unconfirmed");
       expect(removeFileImport(item.id)).toBe(true);
-      second.finish("next");
+      second.finish(idB);
       expect(await batch).toMatchObject({
-        responses: [{ id: "next" }],
-        failures: [{ fileName: "started.wav", unconfirmed: true }],
+        responses: [{ id: idB }],
+        failures: [{ fileName: "started.wav", recovery: { kind: "unconfirmed" } }],
       });
       expect(UploadRequest.requests).toHaveLength(2);
       expect(getFileUploadSnapshot().items.map((i) => i.fileName)).toEqual(["next.wav"]);
@@ -234,20 +260,20 @@ describe("file upload queue", () => {
     UploadRequest.requests[1].upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 });
     expect(getFileUploadSnapshot().items[0].progress).toBe(0);
     expect(getFileUploadSnapshot().items[1].progress).toBeGreaterThan(0);
-    UploadRequest.requests[1].finish("two");
+    UploadRequest.requests[1].finish(idB);
     await settle();
     expect(UploadRequest.requests).toHaveLength(3);
-    UploadRequest.requests[0].finish("one", 500);
+    UploadRequest.requests[0].finish(idA, 500);
     await settle();
     expect(UploadRequest.requests).toHaveLength(4);
-    UploadRequest.requests[2].finish("three");
-    UploadRequest.requests[3].finish("four");
+    UploadRequest.requests[2].finish(idC);
+    UploadRequest.requests[3].finish(idD);
     await outcomes;
     expect(await first).toMatchObject({
-      responses: [{ id: "two" }, { id: "three" }],
+      responses: [{ id: idB }, { id: idC }],
       failures: [{ fileName: "one.wav" }],
     });
-    expect(await added).toMatchObject({ responses: [{ id: "four" }], failures: [] });
+    expect(await added).toMatchObject({ responses: [{ id: idD }], failures: [] });
     expect(getFileUploadSnapshot()).toMatchObject({
       completedFiles: 3,
       failedFiles: 1,

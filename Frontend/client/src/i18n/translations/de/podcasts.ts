@@ -2,7 +2,6 @@ import type { TranslationCatalog } from "@/i18n/types";
 
 export const podcastTranslations: TranslationCatalog = {
   "Reference: {{id}}": "Referenz: {{id}}",
-  Retry: "Wiederholen",
   "Please try again.": "Bitte versuche es erneut.",
   "Podcast retry queued": "Podcast wird erneut verarbeitet",
   "The new attempt will appear in File history.": "Der neue Versuch erscheint im Dateiverlauf.",
@@ -30,6 +29,21 @@ export const podcastTranslations: TranslationCatalog = {
   "Search uses Apple's public podcast directory without an API key. Audio comes directly from the publisher's public RSS feed. Downloads are limited to 256 MB per episode and 2 GB in total.":
     "Die Suche nutzt Apples öffentliches Podcast-Verzeichnis ohne API-Schlüssel. Audio stammt direkt aus dem öffentlichen RSS-Feed des Anbieters. Downloads sind auf 256 MB je Folge und insgesamt 2 GB begrenzt.",
   "Podcast action failed": "Podcast-Aktion fehlgeschlagen",
+  "Search, feed updates and playback need internet access. You can still open saved transcripts.":
+    "Für Suche, neue Folgen und Wiedergabe brauchst du Internet. Gespeicherte Transkripte kannst du weiterhin öffnen.",
+  "Scriber could not confirm the subscription. Check your subscriptions before trying again.":
+    "Das Abo wurde nicht bestätigt. Prüfe vor einem neuen Versuch deine Abonnements.",
+  "Scriber could not confirm whether this episode was queued. Check its status before trying again.":
+    "Es ist unklar, ob diese Folge vorgemerkt wurde. Prüfe vor einem neuen Versuch ihren Status.",
+  "The library could not be updated. Showing the last loaded subscriptions.":
+    "Aktualisierung fehlgeschlagen. Du siehst die zuletzt geladenen Abos.",
+  "The episode list could not be updated. Showing the last loaded episodes.":
+    "Aktualisierung fehlgeschlagen. Du siehst die zuletzt geladenen Folgen.",
+  "Scriber could not confirm the change. Check your podcast library before trying again.":
+    "Die Änderung wurde nicht bestätigt. Prüfe vor einem neuen Versuch deine Podcast-Bibliothek.",
+  "Episode status not confirmed": "Folgenstatus nicht bestätigt",
+  "Check the read and listened marks in your library. If needed, update the episode again.":
+    "Prüfe in der Bibliothek, ob die Folge als gelesen oder angehört markiert ist. Du kannst den Status dort erneut ändern.",
   "{{minutes}} min": "{{minutes}} Min.",
   Available: "Verfügbar",
   Downloading: "Wird heruntergeladen",

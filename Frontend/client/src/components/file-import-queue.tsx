@@ -1,6 +1,7 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { AlertCircle, ChevronDown, FileAudio, FileVideoCamera, Info, X } from "lucide-react";
 import { ImportProgress } from "@/components/media-progress";
+import { MediaHelp } from "@/components/media-help";
 import { SectionHeading } from "@/components/ui/section-heading";
 import { useI18n } from "@/i18n";
 import { removeFileImport, type FileUploadQueueItem } from "@/lib/file-upload-store";
@@ -10,9 +11,11 @@ type RemoveImport = (id: string, button: HTMLButtonElement) => void;
 const FileImportRow = memo(function FileImportRow({
   item,
   onRemove,
+  onHistory,
 }: {
   item: FileUploadQueueItem;
   onRemove: RemoveImport;
+  onHistory?: () => void;
 }) {
   const { t } = useI18n();
   const failed = item.status === "failed";
@@ -22,7 +25,6 @@ const FileImportRow = memo(function FileImportRow({
   const video = /\.(mp4|mov|webm|avi|mkv|m4v|flv|wmv)$/i.test(item.fileName);
   const Icon = notice ? (failed ? AlertCircle : Info) : video ? FileVideoCamera : FileAudio;
   const tone = notice ? (failed ? "danger" : "warning") : item.status === "queued" ? "stopped" : "media";
-  const label = notice ? t(item.error) : t(item.statusText, item.statusValues);
   const action = notice
     ? t("Dismiss notice for {{file}}", { file: item.fileName })
     : t("Remove {{file}} from queue", { file: item.fileName });
@@ -37,18 +39,10 @@ const FileImportRow = memo(function FileImportRow({
         </div>
         {uploading || preparing ? (
           <ImportProgress item={item} />
+        ) : item.recovery ? (
+          <MediaHelp variant="inline" onHistory={onHistory} recovery={item.recovery} />
         ) : (
-          <p
-            className={`break-words text-xs leading-5 ${failed ? "text-destructive" : "text-muted-foreground"}`}
-            role={notice ? "alert" : undefined}
-          >
-            {label}
-          </p>
-        )}
-        {notice && item.correlationId && (
-          <p className="select-text break-all font-mono text-xs text-muted-foreground">
-            {t("Reference: {{id}}", { id: item.correlationId })}
-          </p>
+          <p className="text-xs leading-5 text-muted-foreground">{t(item.statusText, item.statusValues)}</p>
         )}
       </div>
       {(notice || item.status === "queued") && (
@@ -67,13 +61,13 @@ const FileImportRow = memo(function FileImportRow({
 });
 
 const PREVIEW_SIZE = 4;
-export function FileImportQueue({ items }: { items: FileUploadQueueItem[] }) {
+export function FileImportQueue({ items, onHistory }: { items: FileUploadQueueItem[]; onHistory?: () => void }) {
   const { t, formatNumber } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const list = useRef<HTMLUListElement>(null);
   const focusIndex = useRef<number | null>(null);
   const remove = useCallback<RemoveImport>((id, button) => {
-    const buttons = list.current?.querySelectorAll("button");
+    const buttons = list.current?.querySelectorAll<HTMLButtonElement>(".file-import-remove");
     if (buttons && removeFileImport(id)) focusIndex.current = Array.from(buttons).indexOf(button);
   }, []);
   const active: FileUploadQueueItem[] = [];
@@ -91,7 +85,7 @@ export function FileImportQueue({ items }: { items: FileUploadQueueItem[] }) {
   useLayoutEffect(() => {
     if (remaining <= 0) setExpanded(false);
     if (focusIndex.current === null) return;
-    const buttons = list.current?.querySelectorAll("button");
+    const buttons = list.current?.querySelectorAll<HTMLButtonElement>(".file-import-remove");
     const next = buttons?.[Math.min(focusIndex.current, buttons.length - 1)];
     (next || document.getElementById("file-open"))?.focus();
     focusIndex.current = null;
@@ -118,7 +112,7 @@ export function FileImportQueue({ items }: { items: FileUploadQueueItem[] }) {
         data-expanded={expanded}
       >
         {(expanded ? visible : visible.slice(0, PREVIEW_SIZE)).map((item) => (
-          <FileImportRow key={item.id} item={item} onRemove={remove} />
+          <FileImportRow key={item.id} item={item} onRemove={remove} onHistory={onHistory} />
         ))}
       </ul>
       {remaining > 0 && (

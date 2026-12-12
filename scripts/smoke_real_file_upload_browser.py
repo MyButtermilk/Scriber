@@ -150,6 +150,34 @@ async def _exercise_file_recovery(
                 )
             )
 
+    partial_id = "d" * 32
+    await asyncio.to_thread(
+        web_api.db.save_transcript,
+        {
+            "id": partial_id,
+            "title": "Bauplanung im Dezember",
+            "type": "file",
+            "status": "failed",
+            "step": "Failed",
+            "mediaError": "Provider rate limit or quota reached.",
+            "content": "[Error] ist ein Zitat. Der Termin bleibt am Montag.",
+        },
+    )
+    await cdp.call("Page.navigate", {"url": f"{frontend_url}/transcript/{partial_id}"})
+    partial = await wait_for_interaction_state(
+        cdp,
+        label="file-detail-separate-hint",
+        timeout_sec=args.page_timeout_sec,
+        expression="""(() => {
+          const notice = document.querySelector('main .media-help [role=alert]')?.innerText || '';
+          const text = document.querySelector('main')?.innerText || '';
+          const retained = text.includes('Der Termin bleibt am Montag.');
+          const safe = !notice.includes('Zitat') && !text.includes('Provider rate limit');
+          const copy = !!document.querySelector('button.reader-copy[title="Transkript kopieren"]:enabled');
+          return {ok: retained && safe && copy && notice.includes('Nutzungslimit erreicht')
+            && notice.includes('kopieren oder exportieren'), safe, copy, retained};
+        })()""",
+    )
     await cdp.call("Page.navigate", {"url": f"{frontend_url}/transcript/{failed_id}"})
     await wait_for_interaction_state(
         cdp,
@@ -157,7 +185,10 @@ async def _exercise_file_recovery(
         timeout_sec=args.page_timeout_sec,
         expression=f"""(() => {{
           const button = document.querySelector('[data-transcript-retry="{failed_id}"]:enabled');
-          return {{ok: !!button && button.closest('.space-y-2')?.textContent.includes('Transkription fehlgeschlagen')}};
+          const help = button?.closest('.media-help')?.querySelector('[role=alert]')?.innerText || '';
+          return {{ok: !!button && help.includes('Onlinedienst nicht erreichbar')
+            && help.includes('Prüfe deine Internetverbindung')
+            && !document.body.innerText.includes('[Error] Connection failed')}};
         }})()""",
     )
     if args.evidence_dir:
@@ -199,6 +230,7 @@ async def _exercise_file_recovery(
         and bool(retry_job and retry_job.transcript_id == retry_id and source.is_file())
         and bool(original and original["status"] == "failed"),
         "layouts": layouts,
+        "partialText": partial,
         "newDurableAttempt": bool(retry_job and retry_job.transcript_id == retry_id),
         "originalFailurePreserved": bool(original and original["status"] == "failed"),
         "screenshots": screenshots,

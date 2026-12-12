@@ -25,7 +25,13 @@ import {
 } from "lucide-react";
 import { apiUrl } from "@/lib/backend";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { isFailureOnlyContent } from "@/lib/request-errors";
+import {
+  transcriptListFailure,
+  validateTranscriptRows,
+  validateTranscriptSearch,
+} from "@/hooks/use-transcript-history-query";
 import { micActivity, useLiveMicCommand, useMicActivity, type MicActivity } from "@/contexts/LiveMicContext";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { pageAccent, transcriptHome } from "@/lib/route-titles";
@@ -39,7 +45,7 @@ interface CommandPaletteProps {
 }
 
 interface TranscriptPage {
-  items?: TranscriptHistoryItem[];
+  items: TranscriptHistoryItem[];
 }
 
 const TRANSCRIPT_ICONS = { mic: Mic, file: FolderOpen, youtube: Youtube, meeting: CalendarClock };
@@ -75,21 +81,23 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   useEffect(() => {
     // The socket normally knows the mode before the palette opens. Only read
     // /api/state on a cold open, and never let it override newer socket events.
-    if (activity !== null) return;
+    if (!open || activity !== null) return;
     const controller = new AbortController();
     const { signal } = controller;
     void (async () => {
       try {
-        const response = await fetchWithTimeout(apiUrl("/api/state"), { credentials: "include", signal }, 5_000);
-        if (!response.ok) return;
-        const state = (await response.json()) as BackendStateResponse;
+        const state = await fetchJsonWithTimeout<BackendStateResponse>(
+          apiUrl("/api/state"),
+          { credentials: "include", signal },
+          5_000,
+        );
         if (!signal.aborted) setSnapshot(micActivity({ ...state, type: "state", apiVersion: "1" }));
       } catch {
         // Keep navigation and search available until the first socket snapshot.
       }
     })();
     return () => controller.abort();
-  }, [activity]);
+  }, [activity, open]);
 
   const settings = useRecordingSettings();
   const recordingHotkey = settings?.hotkey || settings?.hotkeyRaw || "";
@@ -109,14 +117,15 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const query = useQuery<TranscriptPage>({
     queryKey: ["/api/transcripts", params],
     queryFn: async ({ signal }) => {
+      validateTranscriptSearch(term);
       const prefix = term ? `q=${encodeURIComponent(term)}&` : "";
-      const res = await fetchWithTimeout(
+      const page = await fetchJsonWithTimeout<TranscriptPage>(
         apiUrl(`/api/transcripts?${prefix}limit=${params.limit}`),
         { credentials: "include", signal },
         10_000,
       );
-      if (!res.ok) throw new Error(t("Failed to load transcripts"));
-      return (await res.json()) as TranscriptPage;
+      validateTranscriptRows(page?.items);
+      return page;
     },
     enabled: open && !debouncing,
     staleTime: isSearching ? 15_000 : 30_000,
@@ -183,17 +192,21 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     });
   };
 
-  // Untitled transcripts show the start of their stored preview text.
-  const getDisplayTitle = (transcript: TranscriptHistoryItem) => {
-    const title = String(transcript.title || "").trim();
-    if (title) return title;
-    const preview = previewText(transcript.preview);
-    if (preview) return preview.length > 80 ? `${preview.slice(0, 80).trimEnd()}…` : preview;
-    return t("Untitled transcript");
+  // Old failed recordings can carry the diagnostic in the title or preview.
+  const displayText = (transcript: TranscriptHistoryItem) => {
+    const text = (value?: string) =>
+      isFailureOnlyContent(transcript.status, value, transcript.mediaError) ? "" : String(value || "").trim();
+    const title = text(transcript.title);
+    const preview = previewText(text(transcript.preview));
+    const fallback = transcript.status === "failed" ? t("Transcription failed") : t("Untitled transcript");
+    return {
+      title: title || (preview.length > 80 ? `${preview.slice(0, 80).trimEnd()}…` : preview) || fallback,
+      preview: isSearching && title && title !== preview ? preview : "",
+    };
   };
 
   const showTranscriptsGroup = transcripts.length > 0;
-  const searchFailed = !searchPending && query.isError;
+  const failure = !searchPending && query.isError ? transcriptListFailure(query.error) : null;
   const hasStaticItems = showRecordingAction || visibleNavigation.length > 0;
 
   return (
@@ -226,19 +239,29 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           </button>
         )}
       </div>
-      <CommandList aria-busy={searchPending}>
-        {!searchPending && !searchFailed && <CommandEmpty>{t("No results found.")}</CommandEmpty>}
-        {searchFailed && (
-          <div role="alert" className="flex items-center justify-center gap-3 p-3 text-sm text-destructive">
-            {t("Failed to load transcripts")}
-            <button
-              type="button"
-              className="min-h-10 rounded-lg px-2 font-medium text-primary hover:bg-muted"
-              onKeyDown={(event) => event.stopPropagation()}
-              onClick={() => void query.refetch()}
-            >
-              {t("Retry")}
-            </button>
+      <CommandList aria-busy={searchPending || query.isFetching}>
+        {!searchPending && !failure && <CommandEmpty>{t("No results found.")}</CommandEmpty>}
+        {failure && (
+          <div className="flex flex-wrap items-center gap-2 p-3 text-sm">
+            <div role="alert" className="min-w-0 flex-[1_1_15rem]">
+              <strong className="text-destructive">{t("Failed to load transcripts")}</strong>
+              <p>{t(failure.hint)}</p>
+              {showTranscriptsGroup && <p>{t("Your loaded transcripts are still available.")}</p>}
+            </div>
+            {failure.retry && (
+              <button
+                type="button"
+                className="min-h-10 rounded-lg px-2 font-medium text-primary hover:bg-muted"
+                disabled={query.isFetching}
+                onKeyDown={(event) => event.stopPropagation()}
+                onClick={() => {
+                  inputRef.current?.focus();
+                  void query.refetch();
+                }}
+              >
+                {t(query.isFetching ? "Retrying…" : "Retry")}
+              </button>
+            )}
           </div>
         )}
 
@@ -284,8 +307,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 const { id, type } = transcript;
                 const Icon = TRANSCRIPT_ICONS[type] ?? Mic;
                 const target = type === "meeting" ? "/meetings" : "/transcript";
-                const displayTitle = getDisplayTitle(transcript);
-                const preview = isSearching && transcript.title ? previewText(transcript.preview) : "";
+                const { title: displayTitle, preview } = displayText(transcript);
 
                 return (
                   <CommandItem

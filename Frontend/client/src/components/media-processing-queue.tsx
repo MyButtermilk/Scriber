@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from "react";
+import { memo, useState, type Ref, type ReactNode } from "react";
 import { ArrowRight, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SectionHeading } from "@/components/ui/section-heading";
@@ -11,12 +11,14 @@ const PREVIEW_SIZE = 4;
 
 export const MediaProcessingQueue = memo(function MediaProcessingQueue({
   items,
+  ref,
   onView,
   onStop,
   artwork,
   detail,
   actions,
 }: {
+  ref?: Ref<HTMLElement>;
   items: TranscriptHistoryItem[];
   onView: (id: string) => void;
   onStop: (id: string) => void;
@@ -30,7 +32,7 @@ export const MediaProcessingQueue = memo(function MediaProcessingQueue({
   const more = items.length > PREVIEW_SIZE;
   const visible = expanded || !more ? items : items.slice(0, PREVIEW_SIZE);
   return (
-    <section className="media-queue mb-6" aria-labelledby="media-processing-heading">
+    <section ref={ref} tabIndex={-1} className="media-queue mb-6" aria-labelledby="media-processing-heading">
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <SectionHeading
           id="media-processing-heading"
@@ -56,7 +58,12 @@ export const MediaProcessingQueue = memo(function MediaProcessingQueue({
             </div>
             <div className="media-queue-actions">
               {actions?.(item)}
-              <TranscriptStopButton transcriptId={item.id} compact onStop={() => onStop(item.id)} />
+              <TranscriptStopButton
+                transcriptId={item.id}
+                transcriptTitle={item.title}
+                compact
+                onStop={() => onStop(item.id)}
+              />
               <Button
                 variant="outline"
                 size="sm"

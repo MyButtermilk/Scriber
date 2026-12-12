@@ -1,9 +1,12 @@
 import type { MouseEvent } from "react";
+import type { YouTubeSearchItem } from "@/lib/api-types";
 import { isTauriRuntime } from "@/lib/backend";
 
-export function normalizeYoutubeSourceUrl(value: string | null | undefined): string {
-  const rawValue = String(value || "").trim();
-  if (!rawValue || /\s/.test(rawValue)) return "";
+const VIDEO_ID = /^[a-zA-Z0-9_-]{11}$/;
+
+export function normalizeYoutubeSourceUrl(value: unknown): string {
+  const rawValue = typeof value === "string" ? value.trim() : "";
+  if (!rawValue || /[\s\\]/.test(rawValue)) return "";
 
   let parsed: URL;
   try {
@@ -21,11 +24,85 @@ export function normalizeYoutubeSourceUrl(value: string | null | undefined): str
   const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
   const trustedHost =
     hostname === "youtu.be" ||
+    hostname === "www.youtu.be" ||
     hostname === "youtube.com" ||
     hostname.endsWith(".youtube.com") ||
     hostname === "youtube-nocookie.com" ||
     hostname.endsWith(".youtube-nocookie.com");
   return trustedHost ? parsed.toString() : "";
+}
+
+/** Match the video selected by the backend, including path links that carry an unrelated v parameter. */
+export function youtubeVideoId(value: unknown): string {
+  const url = normalizeYoutubeSourceUrl(value);
+  if (!url) return "";
+  const { hostname, pathname, searchParams } = new URL(url);
+  const [path, id] = pathname.split("/").filter(Boolean);
+  const values = searchParams.getAll("v");
+  let selected = "";
+  if (/^(?:www\.)?youtu\.be\.?$/.test(hostname)) selected = path;
+  else if (/^(embed|v|shorts|live)$/i.test(path)) selected = id;
+  else if ((!path || path === "watch") && values.length === 1) selected = values[0];
+  return VIDEO_ID.test(selected) ? selected : "";
+}
+
+export function youtubeWatchUrl(videoId: string): string {
+  return `https://www.youtube.com/watch?v=${videoId}`;
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function count(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+/** Only send the local thumbnail proxy URLs it can consume. */
+export function youtubeThumbnailUrl(value: unknown): string {
+  if (typeof value !== "string" || !value || value.length > 2048) return "";
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return "";
+    return url.hostname === "i.ytimg.com" || url.hostname === "img.youtube.com" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Project only display fields. A malformed envelope must not look like a successful empty search. */
+export function youtubeSearchResults(payload: unknown, expectedVideoId?: string): YouTubeSearchItem[] {
+  const items = expectedVideoId
+    ? [payload]
+    : payload && typeof payload === "object" && "items" in payload
+      ? payload.items
+      : null;
+  if (!Array.isArray(items)) throw new Error("Missing YouTube results");
+
+  const results = new Map<string, YouTubeSearchItem>();
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const { videoId } = item;
+    if (typeof videoId !== "string" || !VIDEO_ID.test(videoId) || results.has(videoId)) continue;
+    if (expectedVideoId && videoId !== expectedVideoId) continue;
+    if (item.url !== undefined && youtubeVideoId(item.url) !== videoId) continue;
+    const publishedAt = text(item.publishedAt);
+    results.set(videoId, {
+      videoId,
+      url: normalizeYoutubeSourceUrl(item.url) || youtubeWatchUrl(videoId),
+      title: text(item.title),
+      description: text(item.description),
+      channelTitle: text(item.channelTitle),
+      publishedAt: Number.isFinite(Date.parse(publishedAt)) ? publishedAt : "",
+      thumbnailUrl: youtubeThumbnailUrl(item.thumbnailUrl),
+      duration: text(item.duration),
+      durationSeconds: count(item.durationSeconds),
+      viewCount: count(item.viewCount),
+      likeCount: count(item.likeCount),
+    });
+  }
+  if (items.length && !results.size) throw new Error("Invalid YouTube results");
+  return Array.from(results.values());
 }
 
 async function openYoutubeSourceUrl(url: string): Promise<void> {
@@ -39,7 +116,7 @@ async function openYoutubeSourceUrl(url: string): Promise<void> {
 
 export function youtubeSourceLink(value: string | null | undefined) {
   const href = normalizeYoutubeSourceUrl(value);
-  if (!href) return null;
+  if (!youtubeVideoId(href)) return null;
   return {
     href,
     target: "_blank",

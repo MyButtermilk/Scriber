@@ -283,7 +283,7 @@
   cursor: pointer;
 }
 
-.history-failure[open] svg {
+.history-failure[open] > summary svg {
   transform: rotate(90deg);
 }
 

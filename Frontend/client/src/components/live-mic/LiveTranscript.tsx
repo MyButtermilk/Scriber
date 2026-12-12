@@ -4,6 +4,8 @@ import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
+import type { DictationHelp } from "@/lib/dictation-help";
+import { DictationNotice } from "./DictationNotice";
 import type { LiveTranscriptStore } from "./live-transcript-store";
 
 interface LiveTranscriptProps {
@@ -11,6 +13,8 @@ interface LiveTranscriptProps {
   active: boolean;
   stream: LiveTranscriptStore;
   placeholder: string;
+  notice?: DictationHelp | null;
+  onDismiss?: () => void;
 }
 
 export const LiveTranscript = memo(function LiveTranscript({
@@ -18,6 +22,8 @@ export const LiveTranscript = memo(function LiveTranscript({
   active,
   stream,
   placeholder,
+  notice,
+  onDismiss,
 }: LiveTranscriptProps) {
   const { t } = useI18n();
   const { text, interim, lastId, outcome } = useSyncExternalStore(stream.subscribe, stream.getSnapshot);
@@ -147,6 +153,7 @@ export const LiveTranscript = memo(function LiveTranscript({
           )}
         </div>
       </div>
+      {notice && <DictationNotice help={notice} partial={failed && hasText} onDismiss={onDismiss} />}
     </>
   );
 });

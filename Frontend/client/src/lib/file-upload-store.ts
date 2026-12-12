@@ -1,5 +1,6 @@
 import { apiUrl } from "@/lib/backend";
-import type { ApiMessageResponse, FileTranscribeResponse } from "@/lib/api-types";
+import { isScriberId, type ApiMessageResponse, type FileTranscribeResponse } from "@/lib/api-types";
+import { mayHaveStarted, mediaRecovery, type MediaRecovery } from "./media-recovery";
 import { translateNow, type TranslationValues } from "@/i18n";
 import { updateMediaEstimate, type MediaEstimateState } from "./media-estimate";
 
@@ -20,18 +21,12 @@ export interface FileUploadQueueItem {
   phaseStartedAt?: number;
   statusText: string;
   statusValues?: TranslationValues;
-  response: FileTranscribeResponse | null;
-  error: string;
-  correlationId?: string;
-  httpStatus?: number;
+  recovery?: MediaRecovery;
 }
 
 export interface FileUploadBatchFailure {
   fileName: string;
-  error: string;
-  correlationId?: string;
-  httpStatus?: number;
-  unconfirmed?: boolean;
+  recovery: MediaRecovery;
 }
 
 export interface FileUploadBatchResult {
@@ -54,7 +49,6 @@ interface StartFileUploadBatchOptions {
   getServerProcessingText: (file: File) => FileUploadLocalizedText;
 }
 
-const UNCONFIRMED_MESSAGE = "Check Recent files before uploading again. The transcription may already have started.";
 const FILE_UPLOAD_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 // Bound simultaneous local copies and ffmpeg preparation; admitted provider jobs
 // run independently in the backend's durable job scheduler.
@@ -81,10 +75,6 @@ class FileUploadError extends Error {
   ) {
     super(message);
   }
-}
-
-function uploadCorrelationId(value: unknown): string | undefined {
-  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value) ? value : undefined;
 }
 
 function publishItems(items: FileUploadQueueItem[]) {
@@ -233,13 +223,12 @@ function uploadSingleFile(
     };
     xhr.upload.onload = switchToServerPhase;
     // Once the bytes have arrived a lost acknowledgement is not proof of failure.
-    const interrupted = (message: string) =>
-      reject(serverPhase ? new FileUploadError(UNCONFIRMED_MESSAGE, undefined, true) : new FileUploadError(message));
+    const interrupted = (message: string) => reject(new FileUploadError(message, undefined, serverPhase));
     xhr.onerror = () => interrupted("Network error during file upload");
     xhr.ontimeout = () => interrupted("File upload timed out");
     xhr.onabort = () => interrupted("File upload was canceled");
     xhr.onload = () => {
-      let parsed: Partial<FileTranscribeResponse> & ApiMessageResponse = {};
+      let parsed: Partial<FileTranscribeResponse> & ApiMessageResponse & { success?: boolean } = {};
       try {
         const body = JSON.parse(xhr.responseText);
         if (body && typeof body === "object" && !Array.isArray(body)) parsed = body;
@@ -247,22 +236,21 @@ function uploadSingleFile(
         // A non-JSON response must still settle the request and free its slot.
       }
       const success = xhr.status >= 200 && xhr.status < 300;
-      if (success && typeof parsed.id === "string" && parsed.id.trim()) {
+      if (
+        success &&
+        isScriberId(parsed.id) &&
+        parsed.success !== false &&
+        (parsed.type === undefined || parsed.type === "file") &&
+        (parsed.status === "processing" || parsed.status === "completed")
+      ) {
         resolve(parsed as FileTranscribeResponse);
-      } else {
-        const reference =
-          uploadCorrelationId(parsed.correlationId) ||
-          uploadCorrelationId(xhr.getResponseHeader("X-Scriber-Correlation-Id"));
-        const message = typeof parsed.message === "string" ? parsed.message.trim() : "";
-        reject(
-          new FileUploadError(
-            success ? UNCONFIRMED_MESSAGE : message || "Upload failed",
-            reference,
-            success,
-            xhr.status,
-          ),
-        );
+        return;
       }
+      const reference = isScriberId(parsed.correlationId)
+        ? parsed.correlationId
+        : xhr.getResponseHeader("X-Scriber-Correlation-Id");
+      const message = typeof parsed.message === "string" ? parsed.message.trim() : "";
+      reject(new FileUploadError(message || "Upload failed", reference ?? undefined, success, xhr.status));
     };
     xhr.send(formData);
   });
@@ -279,8 +267,6 @@ export async function startFileUploadBatch(
     status: "queued",
     progress: 0,
     statusText: "Queued",
-    response: null,
-    error: "",
   }));
   const previous = isFileUploadActive()
     ? snapshot.items
@@ -302,25 +288,20 @@ export async function startFileUploadBatch(
                 progress: 100,
                 statusText: "Transcription started…",
                 transfer: undefined,
-                response,
               });
               resolve({ response });
             } catch (error) {
-              const failure: FileUploadBatchFailure = {
-                fileName: file.name,
-                error: error instanceof FileUploadError ? error.message : "Upload failed",
-                correlationId: error instanceof FileUploadError ? error.correlationId : undefined,
-                unconfirmed: error instanceof FileUploadError && error.unconfirmed,
-                httpStatus: error instanceof FileUploadError ? error.httpStatus : undefined,
-              };
+              // Classify once before either the queue or a caller can retain
+              // a response string (which might include a URL or file path).
+              const recovery = mediaRecovery({ source: "file", stage: "upload", error });
+              const failure = { fileName: file.name, recovery };
+              const uncertain = mayHaveStarted(recovery);
               updateQueueItem(id, {
-                status: failure.unconfirmed ? "unconfirmed" : "failed",
-                statusText: failure.unconfirmed ? "Upload not confirmed" : "Upload failed",
+                status: uncertain ? "unconfirmed" : "failed",
+                statusText: uncertain ? "Upload not confirmed" : "Upload failed",
                 progress: 100,
                 transfer: undefined,
-                httpStatus: failure.httpStatus,
-                error: failure.error,
-                correlationId: failure.correlationId,
+                recovery,
               });
               resolve({ failure });
             }

@@ -111,7 +111,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
         const data = (await res.json()) as TranscriptDetailResponse;
         if (request.signal.aborted) return;
         const content = String(data?.content || "");
-        if (!content.trim() || isFailureOnlyContent(data?.status, content)) {
+        if (!content.trim() || isFailureOnlyContent(data?.status, content, data?.mediaError)) {
           throw new Error(t("No transcript content available"));
         }
         await navigator.clipboard.writeText(content);

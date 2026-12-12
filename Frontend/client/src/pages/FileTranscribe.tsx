@@ -17,10 +17,11 @@ import {
 import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { PageIntro } from "@/components/page-intro";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
-import { TranscriptSummaryRetryButton } from "@/components/transcript-summary-retry-button";
+import { TranscriptSummaryButton } from "@/components/transcript-summary-button";
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
 import { MediaProcessingQueue } from "@/components/media-processing-queue";
 import { ErrorShake } from "@/components/ui/error-shake";
+import { mayHaveStarted } from "@/lib/media-recovery";
 import { useMediaHistory } from "@/hooks/use-media-history";
 import {
   getFileUploadSnapshot,
@@ -156,7 +157,7 @@ const FileCard = memo(function FileCard(props: TranscriptHistoryCardProps) {
           {status === "failed" && <FileTranscriptRetryButton transcriptId={item.id} compact={compact} />}
           {status === "stopped" && <span className="text-muted-foreground">{t("Stopped")}</span>}
           {status === "summary_failed" && (
-            <TranscriptSummaryRetryButton
+            <TranscriptSummaryButton
               transcriptId={item.id}
               transcriptTitle={item.title}
               onComplete={onTranscriptChange}
@@ -177,7 +178,7 @@ function isPreparingFiles() {
   return status === "uploading" || status === "server_processing";
 }
 
-function LiveFileImports({ refreshHistory }: { refreshHistory: () => void }) {
+function LiveFileImports({ refreshHistory, onHistory }: { refreshHistory: () => void; onHistory: () => void }) {
   const uploadSnapshot = useSyncExternalStore(subscribeFileUpload, getFileUploadSnapshot, getFileUploadSnapshot);
   const isUploading = uploadSnapshot.status === "uploading" || uploadSnapshot.status === "server_processing";
   useEffect(() => {
@@ -185,7 +186,7 @@ function LiveFileImports({ refreshHistory }: { refreshHistory: () => void }) {
     // The batch callback refreshes the terminal state even if the tab closes.
     if (isUploading && uploadSnapshot.completedFiles > 0) refreshHistory();
   }, [isUploading, uploadSnapshot.completedFiles, refreshHistory]);
-  return <FileImportQueue items={uploadSnapshot.items} />;
+  return <FileImportQueue items={uploadSnapshot.items} onHistory={onHistory} />;
 }
 
 const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory: () => void }) {
@@ -233,34 +234,22 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
           getServerProcessingText: (file) => inferServerProcessingText(file, compressionThresholdBytes),
         });
         if (!result.responses.length && !result.failures.length) return;
-        const unknown = result.failures.find((failure) => failure.unconfirmed);
-        if (unknown) {
+        const failure = result.failures.find((entry) => mayHaveStarted(entry.recovery)) || result.failures[0];
+        refreshHistory();
+        if (failure) {
+          // Keep the inline remedy and its buttons unobstructed. A background
+          // import still needs a notification when this section is out of view.
+          const notice = document.querySelector("#file-import-list [role=alert]")?.getBoundingClientRect();
+          if (notice && notice.top < window.innerHeight - 40 && notice.bottom > 40) return;
+          const { recovery } = failure;
           toast({
-            title: translateNow("Upload not confirmed"),
+            title: result.responses.length ? translateNow("Some uploads need attention") : translateNow(recovery.title),
             description: translateNow("{{file}}: {{error}}", {
-              file: unknown.fileName,
-              error: translateNow(unknown.error),
+              file: failure.fileName,
+              error: translateNow(recovery.guidance),
             }),
+            variant: mayHaveStarted(recovery) ? "default" : "destructive",
             duration: 8000,
-          });
-        } else if (result.failures.length > 0) {
-          const firstFailure = result.failures[0];
-          toast({
-            title: result.responses.length > 0 ? translateNow("Some uploads failed") : translateNow("Upload failed"),
-            description:
-              result.responses.length > 0
-                ? translateNow("{{started}} started, {{failed}} failed. {{file}}: {{error}}", {
-                    started: formatNumberNow(result.responses.length),
-                    failed: formatNumberNow(result.failures.length),
-                    file: firstFailure.fileName,
-                    error: translateNow(firstFailure.error),
-                  })
-                : translateNow("{{file}}: {{error}}", {
-                    file: firstFailure.fileName,
-                    error: translateNow(firstFailure.error),
-                  }),
-            variant: "destructive",
-            duration: 7000,
           });
         } else {
           toast({
@@ -274,8 +263,6 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
             duration: 3000,
           });
         }
-
-        refreshHistory();
       } catch {
         toast({
           title: translateNow("Upload failed"),
@@ -372,7 +359,6 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
           </div>
         </ErrorShake>
       )}
-      <LiveFileImports refreshHistory={refreshHistory} />
     </>
   );
 });
@@ -380,10 +366,17 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
 export default function FileTranscribe() {
   const { t, formatNumber } = useI18n();
   const filters = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
-  const { debouncedSearch, viewMode } = filters;
+  const { viewMode } = filters;
 
   const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("file", viewMode);
-  const { query: transcriptsQuery, active, recent } = useMediaHistory("file", debouncedSearch);
+  const {
+    query: transcriptsQuery,
+    active,
+    recent,
+    queueRef,
+    historyRef,
+    showHistory,
+  } = useMediaHistory("file", filters, refreshHistory);
   const queueDetail = useCallback(
     (item: TranscriptHistoryItem) =>
       item.channel ? <span>{formatFileSizeLabel(t(item.channel), formatNumber)}</span> : null,
@@ -403,7 +396,9 @@ export default function FileTranscribe() {
     >
       <PageIntro title={t("File transcription")} />
       <FileIntake refreshHistory={refreshHistory} />
+      <LiveFileImports refreshHistory={refreshHistory} onHistory={showHistory} />
       <MediaProcessingQueue
+        ref={queueRef}
         items={active}
         onView={navigateToTranscript}
         onStop={refreshHistory}
@@ -411,7 +406,13 @@ export default function FileTranscribe() {
         detail={queueDetail}
       />
 
-      <div className="transcription-history space-y-3">
+      <div
+        ref={historyRef}
+        tabIndex={-1}
+        role="region"
+        aria-label={t("Recent files")}
+        className="transcription-history space-y-3"
+      >
         <TranscriptHistoryPanel
           source="file"
           filters={filters}

@@ -14,7 +14,7 @@ _SOURCE_TOKEN_PATTERN = re.compile(
     |'(?:\\.|[^'\\])*'
     |`(?:\\.|[^`\\])*`
     |[A-Za-z_$][A-Za-z0-9_$]*
-    |\d+(?:\.\d+)?
+    |\d(?:_?\d)*(?:\.\d+)?
     |===|!==|==|!=|=>|\?\?|\?\.|&&|\|\||<=|>=|\+\+|--|\+=|-=|\*=|/=|\*\*
     |[^\s]
     """,
@@ -35,7 +35,7 @@ def source_token_sequence_position(source: str, expected: str) -> int:
         escaped = re.escape(token)
         if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", token):
             escaped = rf"(?<![A-Za-z0-9_$]){escaped}(?![A-Za-z0-9_$])"
-        elif re.fullmatch(r"\d+(?:\.\d+)?", token):
+        elif re.fullmatch(r"\d(?:_?\d)*(?:\.\d+)?", token):
             escaped = rf"(?<![A-Za-z0-9_$.]){escaped}(?![A-Za-z0-9_$.])"
         pattern_parts.append(escaped)
 
@@ -124,12 +124,12 @@ def test_history_and_command_requests_are_abortable_and_deadlined() -> None:
         encoding="utf-8"
     )
 
-    assert "fetchWithTimeout(" in history_source
+    assert "fetchJsonWithTimeout<TranscriptHistoryPage<TItem>>(" in history_source
     assert "queryFn: ({ pageParam, signal })" in history_source
     assert "offset: pageParam, pageSize, signal" in history_source
     assert "signal?: AbortSignal" in history_source
-    assert command_source.count("fetchWithTimeout(") >= 2
-    assert "fetchWithTimeout(" in live_mic_control_source
+    assert command_source.count("fetchJsonWithTimeout<") >= 2
+    assert "fetchAndReadWithTimeout(" in live_mic_control_source
     assert "queryFn: async ({ signal })" in command_source
     assert "fetchWithTimeout(" in tray_source
 
@@ -299,7 +299,7 @@ def test_settings_microphones_use_shared_api_types() -> None:
     assert "if (!pending.current) confirmed.current = current;" in source
     assert "select(confirmed.current);" in source
     assert 'favoriteMicRestored && typeof msg.restoredDeviceId === "string"' in source
-    assert "import type { MicrophoneDevice }" in websocket_source
+    assert re.search(r'import type \{[^}]*\bMicrophoneDevice\b[^}]*\} from "@/lib/api-types"', websocket_source)
     assert "devices: MicrophoneDevice[]" in websocket_source
     assert "function closeCurrentSocket()" in websocket_source
     assert "if (wsRef.current !== ws)" in websocket_source
@@ -361,20 +361,23 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     api_types = (frontend / "lib" / "api-types.ts").read_text(encoding="utf-8")
     processing = (frontend / "lib" / "transcript-processing.ts").read_text(encoding="utf-8")
     actions = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
+    queue = (frontend / "components" / "media-processing-queue.tsx").read_text(encoding="utf-8")
+    urls = (frontend / "lib" / "youtube-source.ts").read_text(encoding="utf-8")
+    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
 
     assert "export interface YouTubeSearchItem" in api_types
     assert "export interface YouTubeSearchResponse" in api_types
     assert "TranscriptDetailResponse," in actions
-    assert_source_contains_tokens(
-        source,
-        'import type { TranscriptHistoryItem, YouTubeSearchItem, YouTubeSearchResponse } from "@/lib/api-types";',
-    )
-    assert "(await res.json()) as YouTubeSearchItem" in source
-    assert "(await res.json()) as YouTubeSearchResponse" in source
+    assert "import type { TranscriptHistoryItem, YouTubeSearchItem }" in source
+    # Search responses are untrusted until each video and its source agree.
+    assert "fetchJsonWithTimeout<unknown>" in source
+    assert "youtubeSearchResults(response, videoId)" in source
+    assert "function youtubeSearchResults(payload: unknown" in urls
+    assert "youtubeVideoId(item.url) !== videoId" in urls
     assert "(await res.json()) as TranscriptDetailResponse" in actions
     assert "type YouTubeSearchItem = {" not in source
     assert "/api/youtube/thumbnail?url=" in source
-    assert "/api/youtube/video?url=${encodeURIComponent(q)}" in source
+    assert "/api/youtube/video?url=${encodeURIComponent(link)}" in source
     assert "encodeURIComponent(value)" in source
     assert 'decoding="async"' in source
     assert 'referrerPolicy="no-referrer"' in source
@@ -382,30 +385,31 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert "historyStatus = transcriptHistoryStatus(item)" in source
     assert "function isCompletedStep" in processing
     assert 'item.type !== "youtube" || !isCompletedStep(item.step)' in processing
-    assert 'item.summaryStatus === "pending"' in processing
+    assert 'summaryStatus === "pending"' in processing
+    assert 'status === "completed" && item.summaryRunning === false' in processing
     assert (
         'type TranscriptHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";' in processing
     )
     assert "function transcriptHistoryStatus(item: TranscriptHistoryItem): TranscriptHistoryStatus" in processing
-    assert 'item.summaryStatus === "failed" ? "summary_failed"' in processing
+    assert 'summaryStatus === "failed" ? "summary_failed"' in processing
     assert 'historyStatus === "summary_failed"' in source
-    assert "TranscriptSummaryRetryButton" in source
+    assert "TranscriptSummaryButton" in source
     assert "onComplete={onTranscriptChange}" in source
-    assert "onStop={() => onTranscriptChange(item.id)}" in source
+    assert "onStop={refreshHistory}" in source
+    assert "onStop={() => onStop(item.id)}" in queue
     assert 'historyStatus === "failed"' in source
     assert "onTranscriptionRetry(event, item)" in source
     assert 't("Retry transcription")' in source
-    assert 'apiUrl("/api/youtube/transcribe")' in source
-    assert 'description: t("No source URL is available for this video."),' in source
-    assert (
-        'description: t("A new transcription attempt for “{{title}}” has been queued.", { title: item.title }),'
-        in source
-    )
+    assert 'apiUrl("/api/youtube/transcribe")' in submission
+    assert 'stage: "start", error: "Missing video URL"' in submission
+    assert "A new transcription attempt for “{{title}}” has been queued." in submission
     assert "isRetryingTranscription={retryingTranscriptId === item.id}" in source
-    assert '? t("Summarizing…")' in source
+    assert "<TranscriptProgressDisplay item={item}" in source
+    assert "<MediaProcessingQueue" in source
     # Both layouts share a single reachable set of state-dependent actions.
-    assert source.count("<TranscriptStopButton") == 1
-    assert source.count("<TranscriptSummaryRetryButton") == 1
+    assert queue.count("<TranscriptStopButton") == 1
+    assert "<TranscriptStopButton" not in source
+    assert source.count("<TranscriptSummaryButton") == 1
     assert 'historyStatus !== "ready"' in source
     assert '<HistoryFailure item={item} summary={historyStatus === "summary_failed"}' in source
     assert "onClick={() => onStart(item)}" in source
@@ -472,25 +476,28 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
     assert "if (!q || searchRequestRef.current) return;" in youtube_source
     assert "searchRequestRef.current = request;" in youtube_source
     assert "searchRequestRef.current?.abort()" in youtube_source
-    assert "const startRequestInFlightRef = useRef<string | null>(null);" in youtube_source
-    assert "if (!item?.url || startRequestInFlightRef.current) return;" in youtube_source
-    assert "startRequestInFlightRef.current = requestKey;" in youtube_source
+    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
+    lock = (frontend / "lib" / "youtube-submissions.ts").read_text(encoding="utf-8")
+    assert submission.index("if (!submissions.begin()) return;") < submission.index("await submit(item, videoId)")
+    assert "submissions.finish();" in submission
+    assert_source_contains_tokens(lock, "if (this.busy) return false; this.busy = true;")
 
 
-def test_youtube_async_start_only_navigates_while_the_user_is_still_on_youtube() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
-    start_section = source[
-        source.index("const startTranscription = useCallback(") : source.index("const retryYoutubeTranscription")
-    ]
-
-    assert "const [location, setLocation] = useLocation();" in source
-    assert ('const currentPath = typeof window !== "undefined" ? window.location.pathname : location;') in start_section
-    assert "const queuedBrowserImport =" in start_section
-    assert (
-        'if (currentPath === "/youtube" && !queuedBrowserImport) {\n'
-        "            setLocation(`/transcript/${encodeURIComponent(rec.id.trim())}`);\n"
-        "          }"
-    ) in start_section
+def test_youtube_async_start_only_navigates_from_a_mounted_origin() -> None:
+    frontend = REPO_ROOT / "Frontend" / "client" / "src"
+    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
+    # Both the reader and the search page can initiate work. History gets
+    # the result even if the submitting component has since unmounted.
+    update = submission.index("client.setQueryData")
+    owns_request = submission.index("if (signal.aborted) return;", update)
+    navigation = submission.index("navigate(`/transcript/")
+    assert update < owns_request < navigation
+    assert 'window.location.pathname === "/youtube"' in submission[owns_request:navigation]
+    assert "!parseBrowserYoutubeImport(window.location.search)" in submission[owns_request:navigation]
+    assert "request.current?.controller.abort();" in submission[:update]
+    check = submission.index("await readMediaRetryState(")
+    send = submission.index("await submit(item, videoId)")
+    assert check < submission.index("if (signal.aborted) return;", check) < send < update
 
 
 def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> None:
@@ -501,6 +508,12 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     )
     youtube_source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
     detail_source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "TranscriptDetail.tsx").read_text(
+        encoding="utf-8"
+    )
+    submission = (REPO_ROOT / "Frontend" / "client" / "src" / "hooks" / "use-youtube-submission.ts").read_text(
+        encoding="utf-8"
+    )
+    recovery = (REPO_ROOT / "Frontend" / "client" / "src" / "components" / "youtube-recovery.tsx").read_text(
         encoding="utf-8"
     )
 
@@ -521,11 +534,19 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert "fetchWithTimeout(" in visualizer_helper_source
     assert '{ credentials: "include", signal }' in visualizer_helper_source
 
-    assert 'fetchWithTimeout(apiUrl(url), { credentials: "include", signal: request.signal }, 30_000)' in youtube_source
-    assert_source_contains_tokens(youtube_source, 'fetchWithTimeout(apiUrl("/api/youtube/transcribe"), {')
-    assert 'credentials: "include",' in youtube_source
-    assert re.search(r'fetchWithTimeout\(\s*apiUrl\("/api/youtube/transcribe"\),\s*\{', detail_source)
-    assert 'credentials: "include",' in detail_source
+    assert_source_contains_tokens(
+        youtube_source,
+        'fetchJsonWithTimeout<unknown>(apiUrl(url), { credentials: "include", signal: request.signal }, 30_000)',
+    )
+    assert "useYoutubeSubmission(" in youtube_source
+    assert "<YoutubeTranscriptHelp" in detail_source
+    assert "useYoutubeSubmission({ readerId: props.transcript.id })" in recovery
+    assert_source_contains_tokens(
+        submission,
+        'apiUrl("/api/youtube/transcribe"), { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",',
+    )
+    for source in (youtube_source, detail_source, recovery):
+        assert "/api/youtube/transcribe" not in source
 
 
 def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:

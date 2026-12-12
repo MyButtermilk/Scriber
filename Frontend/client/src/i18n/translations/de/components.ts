@@ -202,7 +202,7 @@ export const componentTranslations = {
   "Request timed out": "Zeitüberschreitung bei der Anfrage",
   "Restart Application": "Scriber neu starten",
   "Restart Backend": "Lokalen Dienst neu starten",
-  Retry: "Erneut versuchen",
+  Retry: "Wiederholen",
   "Retry Connection": "Erneut verbinden",
   "Retry summary": "Zusammenfassung erneut erstellen",
   "Service unavailable": "Dienst nicht erreichbar",

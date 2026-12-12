@@ -1,0 +1,108 @@
+/* Recovery belongs next to the affected item. Only standalone notices have a frame. */
+.media-help {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  font-size: var(--font-size-ui-caption);
+  line-height: 1.55;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  color: hsl(var(--foreground));
+  cursor: auto;
+  scroll-margin-block: 4rem 1rem;
+}
+.media-help[data-kind="backOnline"] {
+  --notice-color: var(--success);
+}
+.media-help[data-variant="panel"] {
+  border-radius: var(--radius-panel);
+  border: 1px solid hsl(var(--notice-color, var(--warning)) / 0.31);
+  background: color-mix(in srgb, hsl(var(--notice-color, var(--warning))) 4%, hsl(var(--card)));
+  padding: clamp(0.75rem, 2vw, 1.125rem);
+}
+.media-help-icon {
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-top: 0.125rem;
+  color: hsl(var(--notice-color, var(--warning)));
+  flex: none;
+}
+.media-help-main {
+  min-width: 0;
+  flex: 1;
+}
+.media-help-copy {
+  max-width: 79ch;
+}
+.media-help strong {
+  display: block;
+  font-weight: 600;
+}
+.media-help[data-variant="panel"] strong {
+  font-size: 0.9375rem;
+}
+.media-help-context,
+.media-help-support,
+.media-help-ref {
+  display: block;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-ui-micro);
+}
+.media-help-context {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.media-help-copy p {
+  margin-top: 0.1875rem;
+}
+.media-help-retained {
+  font-weight: 550;
+}
+.media-help-support {
+  margin-top: 0.375rem;
+}
+.media-help-support summary {
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+  padding-block: 0.25rem;
+  border-radius: 0.25rem;
+}
+.media-help-support summary:hover {
+  color: hsl(var(--foreground));
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.media-help-ref {
+  margin-top: 0.125rem;
+  font-family: var(--font-mono);
+  cursor: text;
+}
+.media-help-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.625rem;
+}
+.media-help-actions button {
+  max-width: 100%;
+  height: auto;
+  min-height: 2.25rem;
+  white-space: normal;
+  line-height: 1.35;
+}
+.media-help-actions button .truncate {
+  white-space: normal;
+  overflow: visible;
+}
+.media-help:is([data-variant="history"], [data-variant="inline"]) {
+  margin-top: 0.125rem;
+  font-size: 0.8125rem;
+}
+.media-help[data-variant="history"] {
+  margin-bottom: 0.5rem;
+}

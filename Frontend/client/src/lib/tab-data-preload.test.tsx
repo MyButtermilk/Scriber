@@ -3,9 +3,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { preloadPrimaryTabData } from "./tab-data-preload";
 import { invalidateSettingsBootstrap } from "./settings-bootstrap";
 import { transcriptHistoryQueryKey, transcriptHistoryOptions } from "@/hooks/use-transcript-history-query";
-import { fetchWithTimeout } from "./fetch-with-timeout";
+import { fetchJsonWithTimeout } from "./fetch-with-timeout";
 
-vi.mock("./fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
+vi.mock("./fetch-with-timeout", { spy: true });
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -24,7 +24,8 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   settings = deferred<Response>();
   microphones = deferred<Response>();
-  vi.mocked(fetchWithTimeout).mockImplementation((url) => {
+  vi.stubGlobal("fetch", vi.fn());
+  vi.mocked(fetch).mockImplementation((url) => {
     if (String(url).includes("/api/transcripts?")) {
       return Promise.resolve(Response.json({ items: [], total: 0, offset: 0, limit: 100, hasMore: false }));
     }
@@ -56,12 +57,12 @@ it("history warms before slow settings and Meeting reads finish, one page at a t
   startIdle();
   await vi.waitFor(() => expect(frames.length).toBe(1));
   const meetingRequests = vi
-    .mocked(fetchWithTimeout)
+    .mocked(fetch)
     .mock.calls.filter(([url]) => new URL(String(url), "http://localhost").pathname === "/api/meetings");
   expect(meetingRequests).toHaveLength(1);
   expect(new URL(String(meetingRequests[0][0]), "http://localhost").searchParams.get("limit")).toBe("1");
   const historyRequests = () =>
-    vi.mocked(fetchWithTimeout).mock.calls.filter(([url]) => String(url).includes("/api/transcripts?"));
+    vi.mocked(fetchJsonWithTimeout).mock.calls.filter(([url]) => String(url).includes("/api/transcripts?"));
   const types = () =>
     historyRequests().map(([url]) => new URL(String(url), "http://localhost").searchParams.get("type"));
   expect(types()).toEqual(["mic"]);
@@ -86,7 +87,7 @@ it("canceling idle preload prevents work and suppresses late settings publicatio
   const canceled = preloadPrimaryTabData(client);
   canceled();
   startIdle();
-  expect(fetchWithTimeout).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
   const stop = preloadPrimaryTabData(client);
   startIdle();
   stop();
