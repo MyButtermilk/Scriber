@@ -65,6 +65,7 @@
   transform: none;
 }
 .info-tooltip-title {
+  color: hsl(var(--primary));
   margin: 0 0 0.4rem;
   font-size: 12px;
   line-height: 1.4;

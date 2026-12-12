@@ -23,6 +23,7 @@ import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/s
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { pageAccent } from "@/lib/route-titles";
+import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { ReaderOriginContext } from "@/contexts/ReaderOriginContext";
 import { preloadRouteChunk } from "@/lib/route-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
@@ -366,7 +367,11 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
                 <div className="min-h-full min-w-0 bg-background">
                   <AppScrollContainerContext.Provider value={scrollContainerRef}>
                     <MeetingControlsContext.Provider value={setInlineMeeting}>
-                      <ReaderOriginContext.Provider value={setReaderOrigin}>{children}</ReaderOriginContext.Provider>
+                      <ReaderOriginContext.Provider value={setReaderOrigin}>
+                        <PageAccentContext.Provider value={pageAccent(currentPath)}>
+                          {children}
+                        </PageAccentContext.Provider>
+                      </ReaderOriginContext.Provider>
                     </MeetingControlsContext.Provider>
                   </AppScrollContainerContext.Provider>
                 </div>

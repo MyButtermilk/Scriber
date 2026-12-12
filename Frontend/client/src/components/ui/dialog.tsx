@@ -2,6 +2,7 @@ import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 
+import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { cn } from "@/lib/utils";
 import { modalBackdrop, modalClose, modalPanel } from "./modal-styles";
 import { useI18n } from "@/i18n";
@@ -28,7 +29,12 @@ const DialogContent = React.forwardRef<
   return (
     <DialogPortal>
       <DialogOverlay />
-      <DialogPrimitive.Content ref={ref} className={cn(modalPanel, className)} {...props}>
+      <DialogPrimitive.Content
+        ref={ref}
+        data-page-accent={React.useContext(PageAccentContext)}
+        className={cn(modalPanel, className)}
+        {...props}
+      >
         {children}
         <DialogPrimitive.Close className={modalClose}>
           <X className="h-4 w-4" />

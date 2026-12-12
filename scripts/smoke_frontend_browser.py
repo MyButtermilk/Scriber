@@ -10351,6 +10351,49 @@ async def inspect_connection_states(
     }
 
 
+async def exercise_choice_panel(
+    cdp: CdpClient, output: Path, label: str, *, selector: str, timeout_sec: float
+) -> dict[str, Any]:
+    """Keyboard-only open and close, including Radix menus outside the page's DOM."""
+    trigger = f"document.querySelector({json.dumps(selector)})"
+    await cdp.evaluate(f"""(() => {{
+      const button={trigger};
+      button.scrollIntoView({{block:'center',behavior:'instant'}});
+      button.focus({{preventScroll:true}});
+    }})()""")
+    await press_key(cdp, "ArrowDown", 40)
+    await wait_for_interaction_state(
+        cdp,
+        label="open-options",
+        timeout_sec=timeout_sec,
+        expression="({ok:!!document.activeElement?.closest('.option-row')})",
+    )
+    result = await cdp.evaluate(r"""(async () => {
+      const row=document.activeElement.closest('.option-row'), panel=row.closest('.option-panel');
+      await Promise.all(panel.getAnimations().map(a=>a.finished));
+      const rect=panel.getBoundingClientRect(), item=row.getBoundingClientRect();
+      const bounds=rect.left>=0 && rect.right<=innerWidth+1 && rect.top>=0 && rect.bottom<=innerHeight+1;
+      const radius=node=>parseFloat(getComputedStyle(node).borderTopLeftRadius);
+      const inset=item.left-rect.left, outer=radius(panel), inner=radius(row);
+      const accent=node=>getComputedStyle(node).getPropertyValue('--primary').trim();
+      const accentMatched=accent(panel)===accent(document.querySelector('main [data-page-accent]'));
+      const visible=row.contains(document.elementFromPoint(item.x+item.width/2,item.y+item.height/2));
+      const fits=panel.scrollWidth<=panel.clientWidth+1 && [...panel.querySelectorAll('.option-row')].every(node=>
+        node.clientHeight>=36 && node.scrollWidth<=node.clientWidth+1);
+      return {bounds,accentMatched,visible,fits,inset,outer,inner,
+        ok:bounds && accentMatched && visible && fits && inner>0 && Math.abs(outer-inner-inset)<0.25};
+    })()""")
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await press_key(cdp, "Escape", 27)
+    await wait_for_interaction_state(
+        cdp,
+        label="close-options",
+        timeout_sec=timeout_sec,
+        expression=f"({{ok: !document.querySelector('.option-panel') && document.activeElement === {trigger}}})",
+    )
+    return result
+
+
 async def exercise_speaker_confirmation(
     cdp: CdpClient, output: Path, label: str, *, suggestions: bool, timeout_sec: float
 ) -> dict[str, Any]:
@@ -10408,7 +10451,12 @@ async def exercise_speaker_confirmation(
       const review=copy.includes('synthetic') ? !copy.includes('@') :
         copy.includes('Speaker a1b2c3') && copy.includes('Grace Hopper') &&
         copy.indexOf('Grace Hopper')<copy.indexOf('Speaker a1b2c3');
-      return {bounds,visible,review,cancelFocused:document.activeElement===buttons[0],overflow:dialog.scrollWidth-dialog.clientWidth};
+      const panel=document.querySelector('main [data-page-shell]');
+      const palette=node=>['--primary','--ring','--action','--accent'].map(token=>getComputedStyle(node).getPropertyValue(token).trim());
+      const origin=palette(panel);
+      const current=palette(dialog);
+      const accentMatched=origin.every((value,index)=>value && value===current[index]);
+      return {bounds,visible,review,accentMatched,cancelFocused:document.activeElement===buttons[0],overflow:dialog.scrollWidth-dialog.clientWidth};
     })()""")
     await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
     await press_key(cdp, "Escape", 27)
@@ -10428,6 +10476,7 @@ async def exercise_speaker_confirmation(
         result["bounds"]
         and result["visible"]
         and result["review"]
+        and result["accentMatched"]
         and result["cancelFocused"]
         and result["overflow"] <= 1
     )
@@ -10817,6 +10866,18 @@ async def inspect_layouts(
                     timeout_sec=args.page_timeout_sec,
                 )
                 state["ok"] = state["ok"] and state["speakerConfirmation"]["ok"]
+                state["options"] = await exercise_choice_panel(
+                    cdp,
+                    output,
+                    f"{slug}-options-{width}-{args.layout}",
+                    selector=(
+                        "[data-speaker-assignment-trigger]"
+                        if route.endswith("-people")
+                        else ".meeting-detail-actions [aria-haspopup=menu]"
+                    ),
+                    timeout_sec=args.page_timeout_sec,
+                )
+                state["ok"] = state["ok"] and state["options"]["ok"]
             if route == "/meetings/example-long" and last_width and not (args.accessibility or args.layout_end):
                 state["liveReading"] = await exercise_live_meeting_scroll(cdp, backend, args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["liveReading"]["ok"]

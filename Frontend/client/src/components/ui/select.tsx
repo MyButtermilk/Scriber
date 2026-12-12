@@ -4,6 +4,7 @@ import * as React from "react";
 import * as SelectPrimitive from "@radix-ui/react-select";
 import { Check, ChevronDown, ChevronUp } from "lucide-react";
 
+import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { cn } from "@/lib/utils";
 
 const Select = SelectPrimitive.Root;
@@ -66,8 +67,9 @@ const SelectContent = React.forwardRef<
   <SelectPrimitive.Portal>
     <SelectPrimitive.Content
       ref={ref}
+      data-page-accent={React.useContext(PageAccentContext)}
       className={cn(
-        "relative z-50 max-h-[var(--radix-select-content-available-height)] min-w-[8rem] max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-[var(--floating-shadow)]",
+        "relative z-50 max-h-[var(--radix-select-content-available-height)] option-panel min-w-[8rem] overflow-hidden",
         position === "popper" &&
           "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
         className,
@@ -79,7 +81,7 @@ const SelectContent = React.forwardRef<
       <SelectScrollUpButton />
       <SelectPrimitive.Viewport
         className={cn(
-          "p-1.5",
+          "option-viewport",
           position === "popper" &&
             "h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)]",
         )}
@@ -99,7 +101,7 @@ const SelectItem = React.forwardRef<
   <SelectPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex min-h-10 w-full cursor-default select-none items-center rounded-lg py-2 pl-2.5 pr-9 text-sm [&>span]:min-w-0",
+      "option-row relative flex w-full cursor-default select-none items-center py-2 pl-2.5 pr-9 text-sm [&>span]:min-w-0",
       "outline-none focus:bg-accent focus:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring data-[state=checked]:bg-accent data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className,
     )}

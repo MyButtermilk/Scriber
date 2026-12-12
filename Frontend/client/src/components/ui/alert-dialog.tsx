@@ -1,6 +1,7 @@
 import * as React from "react";
 import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog";
 
+import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { cn } from "@/lib/utils";
 import { modalBackdrop, modalPanel } from "./modal-styles";
 import { buttonVariants } from "@/components/ui/button";
@@ -24,7 +25,12 @@ const AlertDialogContent = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <AlertDialogPortal>
     <AlertDialogOverlay />
-    <AlertDialogPrimitive.Content ref={ref} className={cn(modalPanel, className)} {...props} />
+    <AlertDialogPrimitive.Content
+      ref={ref}
+      data-page-accent={React.useContext(PageAccentContext)}
+      className={cn(modalPanel, className)}
+      {...props}
+    />
   </AlertDialogPortal>
 ));
 AlertDialogContent.displayName = AlertDialogPrimitive.Content.displayName;
