@@ -5,7 +5,9 @@ import inspect
 import io
 import threading
 import weakref
+from contextlib import nullcontext
 from enum import StrEnum
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -1739,15 +1741,21 @@ def test_soniox_async_processor_disposal_closes_audio_spool():
 
 
 @pytest.mark.asyncio
-async def test_soniox_async_webm_upload_does_not_retry_as_wav_on_api_error():
+@pytest.mark.parametrize("base_url", [None, "https://api.eu.soniox.com/v1"])
+async def test_soniox_async_webm_upload_uses_selected_region_without_retry_on_api_error(monkeypatch, base_url):
     session = _RejectedSonioxUploadSession()
-    processor = SonioxAsyncProcessor(api_key="test-key", session=session)
+    processor = SonioxAsyncProcessor(api_key="test-key", session=session, base_url=base_url)
+    outputs = []
 
-    async def encode_webm(_audio_bytes, *, prefer_webm=True):
-        assert prefer_webm is True
-        return b"webm-audio", "audio/webm", "audio.webm"
+    async def encode(_ffmpeg, audio, rate, channels, target):
+        assert (rate, channels) == (16000, 1)
+        assert audio.read(320) == b"\0\0" * 160
+        outputs.append(Path(target))
+        outputs[-1].write_bytes(b"webm-audio")
+        return 0
 
-    processor._encode_audio = encode_webm
+    monkeypatch.setattr(pipeline_module, "find_media_tool", lambda _name: "ffmpeg")
+    monkeypatch.setattr(processor, "_encode_webm", encode)
 
     with pytest.raises(ProviderTransportError) as raised:
         await processor._transcribe_async(b"\0\0" * 160)
@@ -1765,36 +1773,9 @@ async def test_soniox_async_webm_upload_does_not_retry_as_wav_on_api_error():
     assert "unsupported request" not in repr(vars(error))
     assert "upload rejected" not in str(error)
     assert len(session.post_calls) == 1
-    assert session.post_calls[0][0] == "https://api.soniox.com/v1/files"
-
-
-@pytest.mark.asyncio
-async def test_soniox_async_upload_uses_selected_eu_region():
-    session = _RejectedSonioxUploadSession()
-    processor = SonioxAsyncProcessor(
-        api_key="test-key",
-        session=session,
-        base_url="https://api.eu.soniox.com/v1",
-    )
-
-    async def encode_webm(_audio_bytes, *, prefer_webm=True):
-        assert prefer_webm is True
-        return b"webm-audio", "audio/webm", "audio.webm"
-
-    processor._encode_audio = encode_webm
-
-    with pytest.raises(ProviderTransportError) as raised:
-        await processor._transcribe_async(b"\0\0" * 160)
-
-    error = raised.value
-    assert error.provider == "soniox"
-    assert error.operation == "upload"
-    assert error.status == 415
-    assert "unsupported request" not in str(error)
-    assert "unsupported request" not in repr(vars(error))
-    assert "upload rejected" not in str(error)
-    assert len(session.post_calls) == 1
-    assert session.post_calls[0][0] == "https://api.eu.soniox.com/v1/files"
+    expected_base = base_url or "https://api.soniox.com/v1"
+    assert session.post_calls[0][0] == f"{expected_base}/files"
+    assert len(outputs) == 1 and not outputs[0].exists()
 
 
 @pytest.mark.asyncio
@@ -1824,6 +1805,46 @@ async def test_soniox_async_terminal_frame_streams_spooled_audio():
         isinstance(frame, TranscriptionFrame) and frame.text == "streamed transcript" for frame, _direction in captured
     )
     assert processor._buffer_size == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poll_times", [[], [0, 10, 30, 120]])
+async def test_soniox_async_waits_between_pending_polls_only(monkeypatch, poll_times):
+    elapsed = 0
+    pending = iter(poll_times)
+    calls = []
+
+    def get(url, **kwargs):
+        nonlocal elapsed
+        if url.endswith("/transcript"):
+            calls.append("transcript")
+            return nullcontext(SimpleNamespace(status=200, payload={"text": "finished"}))
+        calls.append("poll")
+        next_time = next(pending, None)
+        if next_time is not None:
+            elapsed = next_time
+        status = "completed" if next_time is None else "processing"
+        return nullcontext(SimpleNamespace(status=200, payload={"status": status}))
+
+    session = SimpleNamespace(
+        get=get, post=lambda *args, **kwargs: nullcontext(SimpleNamespace(status=201, payload={"id": "test"}))
+    )
+    clock = SimpleNamespace(time=lambda: elapsed)
+    monkeypatch.setattr(
+        "src.pipeline_processors.asyncio",
+        SimpleNamespace(get_running_loop=lambda: clock, sleep=AsyncMock(side_effect=calls.append)),
+    )
+    monkeypatch.setattr(
+        pipeline_module, "read_response_json_limited", AsyncMock(side_effect=lambda r, limit: r.payload)
+    )
+    processor = SonioxAsyncProcessor(api_key="test-key", session=session)
+    processor._cleanup_soniox_resources = AsyncMock()
+    monkeypatch.setattr(
+        processor, "_encode_audio_stream", lambda source: nullcontext((source, "audio/wav", "test.wav"))
+    )
+    assert await processor._transcribe_async(b"\0\0" * 320) == "finished"
+    expected = ["poll", 0.5, "poll", 1.0, "poll", 2.0, "poll", 5.0] if poll_times else []
+    assert calls == [*expected, "poll", "transcript"]
 
 
 @pytest.mark.asyncio
@@ -1862,7 +1883,7 @@ async def test_soniox_async_cancellation_cleans_remote_resources(monkeypatch):
     processor = SonioxAsyncProcessor(api_key="test-key", session=_Session())
     processor._sample_rate = 16000
     processor._channels = 1
-    processor._encode_audio = AsyncMock(return_value=(b"webm", "audio/webm", "audio.webm"))
+    monkeypatch.setattr(pipeline_module, "find_media_tool", lambda _name: None)
     processor._cleanup_soniox_resources = AsyncMock()
     response_payloads = iter(({"id": "file-id"}, {"id": "transcription-id"}))
 
@@ -1894,17 +1915,68 @@ async def test_soniox_wav_stream_fallback_never_uses_unbounded_read():
     processor = SonioxAsyncProcessor(api_key="test-key", session=object())
     source = BoundedReadStream(b"\0\0" * 320)
 
-    encoded, content_type, filename, cleanup_paths = await processor._encode_audio_stream(
-        source,
-        prefer_webm=False,
-    )
-    try:
+    async with processor._encode_audio_stream(source, prefer_webm=False) as (encoded, content_type, filename):
         assert encoded.read(4) == b"RIFF"
         assert content_type == "audio/wav"
         assert filename == "audio.wav"
-        assert cleanup_paths == ()
+    assert encoded.closed
+    assert not source.closed
+
+
+@pytest.mark.asyncio
+async def test_soniox_real_webm_has_duration_and_releases_the_output():
+    from src.audio_prepare import probe_audio_input_file
+    from src.core.provider_audio_formats import AudioInputFormat
+
+    if not pipeline_module.find_media_tool("ffmpeg") or not pipeline_module.find_media_tool("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are unavailable")
+    processor = SonioxAsyncProcessor(api_key="test-key", session=object())
+    processor._sample_rate = 24_000
+    processor._channels = 2
+    source = io.BytesIO(b"\x01\x00\x02\x00" * 24_000)
+    async with processor._encode_audio_stream(source) as (encoded, content_type, filename):
+        assert (content_type, filename) == ("audio/webm", "audio.webm")
+        path = Path(encoded.name)
+        probe = probe_audio_input_file(path)
+        assert probe.audio_format == AudioInputFormat.WEBM_OPUS
+        assert probe.channels == 1
+        assert 990 <= probe.duration_ms <= 1_050
+    assert encoded.closed and not path.exists()
+    assert not source.closed
+
+
+@pytest.mark.asyncio
+async def test_soniox_cancel_during_wav_conversion_waits_for_the_reader_and_closes_its_result(monkeypatch):
+    processor = SonioxAsyncProcessor(api_key="test-key", session=object())
+    source = io.BytesIO(b"\0\0" * 320)
+    result = io.BytesIO()
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def convert(stream, *_args):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        assert not stream.closed
+        return result
+
+    async def encode():
+        with source:
+            async with processor._encode_audio_stream(source, prefer_webm=False):
+                pytest.fail("A cancelled conversion must not start an upload")
+
+    monkeypatch.setattr("src.pipeline_processors.pcm_stream_to_wav", convert)
+    task = asyncio.create_task(encode())
+    await asyncio.wait_for(started.wait(), timeout=3)
+    task.cancel()
+    await asyncio.sleep(0)
+    try:
+        assert not source.closed
     finally:
-        encoded.close()
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert source.closed and result.closed
 
 
 class _DummyAudioInput:
@@ -4325,6 +4397,7 @@ async def test_soniox_webm_encode_failure_logs_no_ffmpeg_stderr_paths(monkeypatc
 
     class FailedProcess:
         returncode = 1
+        stdin = SimpleNamespace(write=lambda _data: None, drain=AsyncMock(), close=lambda: None)
 
     async def fake_exec(*_args, **_kwargs):
         return FailedProcess()
@@ -4339,12 +4412,12 @@ async def test_soniox_webm_encode_failure_logs_no_ffmpeg_stderr_paths(monkeypatc
     sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
     try:
         processor = SonioxAsyncProcessor(api_key="test-key", session=object())
-        encoded, content_type, filename = await processor._encode_audio(b"\0\0" * 320)
+        source = io.BytesIO(b"\0\0" * 320)
+        async with processor._encode_audio_stream(source) as (encoded, content_type, filename):
+            assert encoded.read(4) == b"RIFF"
     finally:
         logger.remove(sink)
 
     assert (content_type, filename) == ("audio/wav", "audio.wav")
-    assert encoded[:4] == b"RIFF"
-    warnings = [message for message in messages if "WebM encode failed" in message]
-    assert warnings and "exit code 1" in warnings[0]
+    assert any("exit code 1" in message for message in messages)
     assert all("Private Person" not in message and "Invalid data" not in message for message in messages)

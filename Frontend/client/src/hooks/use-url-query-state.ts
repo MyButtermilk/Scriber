@@ -75,7 +75,9 @@ export function useUrlQueryState<T>(key: string, defaultValue: T, options: UseUr
       }
     };
 
-    if (syncDelayMs > 0) {
+    // Clearing the filter immediately enables unfiltered results. Back must
+    // not revive the old URL when one of them is opened before the debounce.
+    if (syncDelayMs > 0 && value !== defaultValue) {
       const timer = window.setTimeout(sync, syncDelayMs);
       return () => {
         window.clearTimeout(timer);

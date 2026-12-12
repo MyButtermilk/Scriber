@@ -1,6 +1,8 @@
-import { Component, useEffect, useRef, type ErrorInfo, type ReactNode } from "react";
-
+import { Component, type ReactNode } from "react";
+import { ArrowLeft, RotateCw, Unplug } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { WorkspaceMessage } from "@/components/ui/workspace-message";
+import { AppWindowFrame } from "@/components/layout/AppWindowFrame";
 import { useI18n } from "@/i18n";
 
 type AppErrorBoundaryVariant = "root" | "route";
@@ -14,10 +16,12 @@ interface AppErrorBoundaryProps {
 
 interface AppErrorBoundaryState {
   hasError: boolean;
+  retried: boolean;
 }
 
 const INITIAL_STATE: AppErrorBoundaryState = {
   hasError: false,
+  retried: false,
 };
 
 function AppErrorFallback({
@@ -26,97 +30,67 @@ function AppErrorFallback({
   variant,
 }: {
   onNavigateHome?: () => void;
-  onRetry: () => void;
+  onRetry?: () => void;
   variant: AppErrorBoundaryVariant;
 }) {
   const { t } = useI18n();
-  const headingRef = useRef<HTMLHeadingElement>(null);
-  const isRootFallback = variant === "root";
-  const headingId = `scriber-${variant}-error-heading`;
-  const descriptionId = `scriber-${variant}-error-description`;
-
-  useEffect(() => {
-    headingRef.current?.focus();
-  }, []);
-
-  return (
-    <div
-      className={
-        isRootFallback
-          ? "flex min-h-[100dvh] items-center justify-center bg-background px-5 py-10 text-foreground antialiased"
-          : "flex min-h-[320px] items-center justify-center px-5 py-10 text-foreground antialiased"
-      }
-      role="alert"
-      aria-labelledby={headingId}
-      aria-describedby={descriptionId}
+  const root = variant === "root";
+  const message = (
+    <WorkspaceMessage
+      alert
+      icon={Unplug}
+      title={t(root ? "Scriber could not start" : "This section could not be opened")}
+      description={t(
+        root
+          ? "Reload Scriber to try again."
+          : "The rest of Scriber is still available. Try opening this section again.",
+      )}
     >
-      <div className="w-full max-w-lg rounded-xl border border-border bg-card p-6 shadow-sm">
-        <h1
-          ref={headingRef}
-          id={headingId}
-          tabIndex={-1}
-          className="text-balance font-heading text-xl font-semibold tracking-tight outline-none"
-        >
-          {t(isRootFallback ? "Scriber could not start" : "This section could not be opened")}
-        </h1>
-        <p id={descriptionId} className="mt-2 text-pretty text-sm leading-6 text-muted-foreground">
-          {t(
-            isRootFallback
-              ? "Reload Scriber to try again."
-              : "The rest of Scriber is still available. Try opening this section again.",
-          )}
-        </p>
-        <div className="mt-5 flex flex-wrap gap-2">
-          <Button type="button" onClick={onRetry} className="min-h-10">
-            {t(isRootFallback ? "Reload Scriber" : "Try again")}
-          </Button>
-          {!isRootFallback && onNavigateHome && (
-            <Button type="button" variant="outline" onClick={onNavigateHome} className="min-h-10">
-              {t("Back to Live Mic")}
-            </Button>
-          )}
-        </div>
-      </div>
-    </div>
+      <Button type="button" onClick={onRetry ?? (() => window.location.reload())}>
+        <RotateCw aria-hidden="true" />
+        {t(onRetry ? "Try again" : "Reload Scriber")}
+      </Button>
+      {!root && onNavigateHome && (
+        <Button type="button" variant="outline" onClick={onNavigateHome}>
+          <ArrowLeft aria-hidden="true" />
+          {t("Back to Live Mic")}
+        </Button>
+      )}
+    </WorkspaceMessage>
   );
+  return root ? <AppWindowFrame>{message}</AppWindowFrame> : message;
 }
 
 export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
   state: AppErrorBoundaryState = INITIAL_STATE;
 
-  static getDerivedStateFromError(): AppErrorBoundaryState {
+  static getDerivedStateFromError() {
     return { hasError: true };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error(`Scriber ${this.props.variant} render failed.`, error, info.componentStack);
+  componentDidCatch() {
+    // Render errors can include the value of the field that triggered them.
+    console.error(`Scriber ${this.props.variant} render failed.`);
   }
 
   componentDidUpdate(previousProps: AppErrorBoundaryProps) {
-    if (this.state.hasError && previousProps.resetKey !== this.props.resetKey) {
+    if ((this.state.hasError || this.state.retried) && previousProps.resetKey !== this.props.resetKey) {
       this.setState(INITIAL_STATE);
     }
   }
 
-  private handleRetry = () => {
-    if (this.props.variant === "root") {
-      window.location.reload();
-      return;
-    }
-    this.setState(INITIAL_STATE);
-  };
+  private handleRetry = () => this.setState({ hasError: false, retried: true });
 
   render() {
-    if (this.state.hasError) {
-      return (
-        <AppErrorFallback
-          variant={this.props.variant}
-          onRetry={this.handleRetry}
-          onNavigateHome={this.props.onNavigateHome}
-        />
-      );
-    }
-
-    return this.props.children;
+    if (!this.state.hasError) return this.props.children;
+    // A rejected lazy import stays rejected until a reload. Offer that path
+    // explicitly after a route retry rather than looping on the same error.
+    return (
+      <AppErrorFallback
+        variant={this.props.variant}
+        onRetry={this.props.variant === "route" && !this.state.retried ? this.handleRetry : undefined}
+        onNavigateHome={this.props.onNavigateHome}
+      />
+    );
   }
 }

@@ -5,17 +5,16 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "ui-pressable ui-hit-target inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-[color,background-color,border-color,box-shadow,transform] duration-[var(--duration-quick)] ease-[var(--ease-smooth-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 motion-reduce:transform-none motion-reduce:transition-none [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0" +
-    " hover-elevate active-elevate-2",
+  "ui-pressable ui-hit-target inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-[color,background-color,border-color,box-shadow,transform] duration-[var(--duration-quick)] ease-[var(--ease-smooth-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 motion-reduce:transform-none motion-reduce:transition-none [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
   {
     variants: {
       variant: {
-        // Section-tinted primary action; see .ui-cta in index.css.
         default: "ui-cta border-0 font-semibold disabled:opacity-100 aria-disabled:opacity-100",
-        destructive: "border border-destructive-border bg-destructive text-destructive-foreground shadow-sm",
-        outline: "border [border-color:var(--button-outline)] shadow-xs active:shadow-none",
-        secondary: "border border-secondary-border bg-secondary text-secondary-foreground",
-        ghost: "border border-transparent",
+        destructive:
+          "border border-transparent bg-destructive hover:bg-destructive/90 text-destructive-foreground shadow-sm",
+        outline: "border border-input bg-card hover:border-muted-foreground/60 hover:bg-muted",
+        secondary: "border border-transparent bg-secondary text-secondary-foreground hover:bg-input/60",
+        ghost: "border border-transparent hover:bg-muted hover:text-foreground",
         link: "border border-transparent text-primary underline-offset-4 ui-hover-underline",
       },
       size: {

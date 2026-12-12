@@ -1,6 +1,21 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const diagnosticsTranslations = {
+  "1 recent run": "1 Durchlauf",
+  "1 warning": "1 Warnung",
+  "1 error including critical events": "1 Fehler einschließlich kritischer Ereignisse",
+  "All areas": "Alle Bereiche",
+  "All levels": "Alle Stufen",
+  "Errors and critical": "Fehler und kritisch",
+  Success: "Erfolg",
+  "Could not load diagnostics.": "Diagnose konnte nicht geladen werden.",
+  "Could not refresh logs.": "Protokolle konnten nicht aktualisiert werden.",
+  "Support bundle": "Supportpaket",
+  "Search logs": "Protokolle suchen",
+  "Log settings": "Ansicht und Filter",
+  "View options": "Ansicht",
+  "Restore view": "Wieder einblenden",
+  Timings: "Laufzeiten",
   "All activity": "Alle Aktivitäten",
   Files: "Dateien",
   "Other activity": "Weitere Aktivitäten",

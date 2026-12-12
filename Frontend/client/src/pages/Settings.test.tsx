@@ -6,7 +6,18 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { getAutostartStatus } from "@/lib/backend";
-import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
+import {
+  defaultPostProcessingPrompt,
+  SETTINGS_SECTION_IDS,
+  type SettingsSectionKey,
+} from "@/lib/settings-presentation";
+import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-section";
+import { useSharedWebSocket } from "@/contexts/WebSocketContext";
+import {
+  TRANSCRIPTION_MODEL_OPTIONS,
+  serviceToTranscriptionModel,
+  transcriptionSettingsPatch,
+} from "@/components/settings/settings-catalog";
 import Settings from "./Settings";
 
 const toast = vi.hoisted(() => vi.fn());
@@ -32,8 +43,8 @@ vi.mock("@/components/ui/slider", () => ({
     />
   ),
 }));
-vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: () => ({ isConnected: true }) }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: vi.fn(() => ({ isConnected: true })) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
 vi.mock("@/lib/backend", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/backend")>()),
@@ -51,6 +62,9 @@ let finishMicrophones: (response: Response) => void;
 let finishAutostart: (status: { enabled: boolean; available: boolean }) => void;
 
 beforeEach(() => {
+  // Rendering is exercised with a real drawing harness in OverlayCanvas.test.
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  vi.stubGlobal("scrollTo", vi.fn());
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -79,12 +93,21 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   client.clear();
   invalidateSettingsBootstrap();
 });
 
-function mount() {
+function navigate(section: SettingsSectionKey) {
+  fireEvent.click(document.querySelector('[data-settings-nav-section="' + section + '"]')!);
+}
+function mount(initial: SettingsSectionKey | null = "transcription") {
+  if (initial) {
+    const original = window.location.href;
+    history.replaceState(null, "", "/settings#" + SETTINGS_SECTION_IDS[initial]);
+    onTestFinished(() => history.replaceState(null, "", original));
+  }
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
@@ -110,6 +133,69 @@ it("shows persisted settings before slow devices and autostart, and keeps them a
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Failed to load microphones" }));
 });
 
+const defaultDevice = { deviceId: "default", label: "Default microphone" };
+const cameraMic = { deviceId: "test-camera", label: "Insta360 Link" };
+
+function restoreFavorite() {
+  const receive = vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];
+  act(() =>
+    receive({
+      type: "microphones_updated",
+      apiVersion: "1",
+      devices: [defaultDevice, cameraMic],
+      favoriteMicRestored: true,
+      restoredDeviceId: cameraMic.deviceId,
+      restoredDeviceLabel: cameraMic.label,
+    }),
+  );
+}
+
+it("keeps a restored favorite when startup device discovery returns an older list", async () => {
+  mount();
+  const picker = await screen.findByLabelText("Select input device");
+  restoreFavorite();
+  await act(async () => {
+    finishMicrophones(Response.json({ devices: [defaultDevice] }));
+  });
+  expect(picker).toHaveTextContent(cameraMic.label);
+  fireEvent.click(picker);
+  expect(screen.getByLabelText("Remove Insta360 Link from favorites")).toBeChecked();
+});
+
+it("merges focus refreshes, discards stale results and rolls back a failed microphone selection", async () => {
+  await mountLoaded();
+  const request = vi.mocked(fetchWithTimeout);
+  const original = request.getMockImplementation()!;
+  let finish!: (response: Response) => void;
+  const outdated = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  request.mockImplementation((url, ...args) =>
+    String(url).endsWith("/api/microphones") ? outdated : original(url, ...args),
+  );
+  fireEvent.focus(window);
+  fireEvent.focus(window);
+  restoreFavorite();
+  await act(async () => {
+    finish(Response.json({ devices: [defaultDevice] }));
+  });
+  const reads = request.mock.calls.filter(([url]) => String(url).endsWith("/api/microphones"));
+  expect(reads).toHaveLength(2); // Startup and one refresh.
+  expect(reads[1][1]?.signal?.aborted).toBe(true);
+  const picker = screen.getByLabelText("Select input device");
+  expect(picker).toHaveTextContent(cameraMic.label);
+  fireEvent.click(picker);
+  const failSave = deferNextResponse();
+  fireEvent.click(screen.getByLabelText("Select microphone Default microphone"));
+  expect(picker).toHaveTextContent(defaultDevice.label);
+  await act(async () => {
+    failSave(new Response("failed", { status: 500 }));
+  });
+  expect(settingsPuts()).toEqual([{ micDevice: "default" }]);
+  expect(picker).toHaveTextContent(cameraMic.label);
+  expect(picker).toHaveAttribute("aria-expanded", "true");
+});
+
 it("section nav scrolls only the app viewport, clamped to its range, so the layout frame never shifts", async () => {
   const scrollIntoView = vi.fn();
   const originalScrollIntoView = Element.prototype.scrollIntoView;
@@ -131,18 +217,72 @@ it("section nav scrolls only the app viewport, clamped to its range, so the layo
     </QueryClientProvider>,
   );
   const viewport = view.getByTestId("viewport");
-  const scrollTo = vi.fn();
-  viewport.scrollTo = scrollTo as unknown as typeof viewport.scrollTo;
   Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 3000 });
   Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 800 });
   await waitFor(() => expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"));
-  const language = view.container.querySelector<HTMLElement>("#settings-language")!;
-  language.getBoundingClientRect = () => ({ top: 5000 }) as DOMRect;
+  viewport.scrollTop = 500;
+  expect(view.container.querySelector("#settings-language")).toBeNull();
+  navigate("language");
+  expect(viewport.scrollTop).toBe(0);
+  expect(view.container.querySelector("#settings-transcription")).toBeNull();
+  const target = view.container.querySelector<HTMLElement>("#setting-language")!;
+  target.getBoundingClientRect = () => ({ top: 5000 }) as DOMRect;
 
-  fireEvent.click(view.container.querySelector('[data-settings-nav-section="language"]')!);
-
+  const input = screen.getByRole("combobox", { name: "Search settings" });
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "preferred language" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(target).toHaveFocus();
   expect(scrollIntoView).not.toHaveBeenCalled();
-  expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 2200 }));
+  expect(viewport.scrollTop).toBe(2200);
+});
+
+it("opens the tray update destination immediately inside Settings without overwriting a later selection", async () => {
+  const view = mount("providers");
+  await waitFor(() => expect(view.container.querySelector("#settings-providers")).not.toBeNull());
+  const route = vi.fn();
+  act(() => openDesktopPath("/settings#settings-updates", route));
+  expect(view.container.querySelector("#settings-updates")).not.toBeNull();
+  expect(window.location.hash).toBe("#settings-updates");
+  expect(route).not.toHaveBeenCalled();
+  navigate("language");
+  expect(view.container.querySelector("#settings-language")).not.toBeNull();
+  openDesktopPath("/meetings", route);
+  expect(route).toHaveBeenCalledWith("/meetings");
+});
+
+it("opens a shareable section link without writing temporary state", () => {
+  const write = vi.spyOn(Storage.prototype, "setItem");
+  const route = vi.fn();
+  openSettingsSection("updates", route);
+  expect(route).toHaveBeenCalledWith("/settings#settings-updates");
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["setting-mic", "settings-transcription"],
+  ["setting-provider-filter", "settings-providers"],
+  ["setting-language", "settings-language"],
+])("opens %s after the settings response and keeps focus there", async (target, section) => {
+  const original = window.location.href;
+  history.replaceState(null, "", "/settings#" + target);
+  onTestFinished(() => history.replaceState(null, "", original));
+  mount(null);
+  await waitFor(() => expect(document.getElementById(target)).toHaveFocus());
+  expect(document.getElementById(section)).toContainElement(document.getElementById(target));
+  expect(window.location.hash).toBe("#" + target);
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("does not focus arbitrary elements from the fragment or trigger changes", async () => {
+  const original = window.location.href;
+  history.replaceState(null, "", "/settings#setting-warm");
+  onTestFinished(() => history.replaceState(null, "", original));
+  mount(null);
+  await waitFor(() => expect(document.getElementById("setting-warm")).toBeInTheDocument());
+  expect(document.getElementById("setting-warm")).not.toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
 });
 
 it("reports only the primary settings error when settings and microphones both fail", async () => {
@@ -156,6 +296,8 @@ it("reports only the primary settings error when settings and microphones both f
   mount();
   await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Failed to load settings" }));
+  expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  expect(screen.queryByRole("combobox", { name: "Search settings" })).not.toBeInTheDocument();
 });
 
 function settingsPuts(): Array<Record<string, unknown>> {
@@ -165,16 +307,18 @@ function settingsPuts(): Array<Record<string, unknown>> {
     .map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
 }
 
-async function mountLoaded(settings: Record<string, unknown> = {}) {
+async function mountLoaded(settings: Record<string, unknown> = {}, initial: SettingsSectionKey = "transcription") {
   vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith("/api/settings")) {
       return Response.json({ hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" }, ...settings });
     }
     if (path.endsWith("/api/microphones")) return Response.json({ devices: [] });
+    if (path.endsWith("/api/meetings/speaker-model")) return Response.json({ installed: true });
+    if (path.endsWith("/api/meetings/audio-devices")) return Response.json({ available: true, capture: [] });
     return Response.json({ items: [], models: [], available: false, profiles: [] });
   });
-  const view = mount();
+  const view = mount(initial);
   await waitFor(() => expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"));
   await act(async () => {
     finishAutostart({ enabled: false, available: true });
@@ -186,9 +330,227 @@ it.each([
   [undefined, "MAI-Transcribe-2.5"],
   ["MAI-Transcribe-2", "MAI-Transcribe-2"],
 ])("loads the Azure model field for saved value %s", async (savedModel, expectedModel) => {
-  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } });
+  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } }, "apiKeys");
   fireEvent.click(view.container.querySelector('[data-credential-id="Azure"]')!);
   expect(screen.getByPlaceholderText("MAI-Transcribe-2.5")).toHaveValue(expectedModel);
+});
+
+it.each(TRANSCRIPTION_MODEL_OPTIONS)("round trips the service and mode for $value", ({ value }) => {
+  const { defaultSttService, sonioxMode } = transcriptionSettingsPatch(value);
+  expect(defaultSttService).toMatch(/^[a-z0-9_]+$/);
+  expect(serviceToTranscriptionModel(defaultSttService!, sonioxMode ?? "realtime")).toBe(value);
+});
+
+it("keeps historical service aliases readable and preserves unfamiliar providers", () => {
+  expect(serviceToTranscriptionModel("nemo_local", "")).toBe("onnx_local");
+  expect(serviceToTranscriptionModel("soniox_async", "realtime")).toBe("soniox-async");
+  expect(serviceToTranscriptionModel("", "async")).toBe("soniox-realtime");
+  expect(transcriptionSettingsPatch("future_service")).toEqual({ defaultSttService: "future_service" });
+  expect(serviceToTranscriptionModel("future_service", "async")).toBe("future_service");
+});
+
+it("opens missing credentials without saving or rebuilding unrelated provider choices", async () => {
+  await mountLoaded({}, "providers");
+  const missing = screen.getByTitle(/^Meta Muse Voice Transcribe Realtime:/);
+  expect(missing).toHaveAttribute("aria-haspopup", "dialog");
+  expect(missing).toHaveAccessibleName(/Key missing/);
+  const routeNotes = () =>
+    vi.mocked(InfoTooltip).mock.calls.filter(([props]) => props.label === "Meta Muse Voice Transcribe Realtime");
+  expect(routeNotes().length).toBeGreaterThan(0);
+  vi.mocked(InfoTooltip).mockClear();
+  fireEvent.click(missing);
+  expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  expect(settingsPuts()).toEqual([]);
+  expect(routeNotes()).toHaveLength(0);
+});
+
+it("keeps a disconnected favorite private and only clears it on a deliberate action", async () => {
+  await mountLoaded({ favoriteMic: "private-device-id" });
+  expect(screen.getByText(/favorite microphone is unavailable/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Select input device")).toHaveTextContent("No microphones available.");
+  expect(document.body.innerHTML).not.toContain("private-device-id");
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Clear favorite" }));
+  await waitFor(() => expect(settingsPuts()).toEqual([{ favoriteMic: "" }]));
+  expect(screen.queryByText(/favorite microphone is unavailable/)).toBeNull();
+});
+
+it("allows arrow-key exploration without changing the saved microphone", async () => {
+  await mountLoaded();
+  restoreFavorite();
+  const picker = screen.getByLabelText("Select input device");
+  fireEvent.click(picker);
+  const selected = screen.getByLabelText("Select microphone Insta360 Link");
+  selected.focus();
+  fireEvent.keyDown(selected, { key: "ArrowDown" });
+  const other = screen.getByLabelText("Select microphone Default microphone");
+  expect(other).toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(other, { key: "Escape" });
+  expect(picker).toHaveFocus();
+  expect(screen.queryByLabelText("Select microphone Insta360 Link")).toBeNull();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(picker);
+  fireEvent.keyDown(screen.getByLabelText("Select microphone Default microphone"), { key: "Enter" });
+  await waitFor(() => expect(picker).toHaveAttribute("aria-expanded", "false"));
+  expect(settingsPuts()).toEqual([{ micDevice: "default" }]);
+  expect(picker).toHaveFocus();
+});
+
+it("lets people choose a spoken language directly without guessing English or changing the interface", async () => {
+  await mountLoaded({ language: "auto" }, "language");
+  expect(screen.queryByRole("switch", { name: "Auto-detect language" })).toBeNull();
+  const detect = screen.getByRole("radio", { name: "Auto-detect" });
+  const german = screen.getByRole("radio", { name: "German" });
+  expect(detect).toBeChecked();
+  detect.focus();
+  fireEvent.keyDown(detect, { key: "ArrowRight" });
+  expect(german).toHaveFocus();
+  expect(detect).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  await act(async () => fireEvent.keyDown(german, { key: "Enter" }));
+  expect(german).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "de" }]);
+  expect(screen.getByRole("radio", { name: "Switch interface to English" })).toHaveAttribute("aria-checked", "true");
+  await act(async () => fireEvent.click(detect));
+  expect(detect).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "de" }, { language: "auto" }]);
+});
+
+it("preserves an existing language outside the short list and restores it when a save fails", async () => {
+  await mountLoaded({ language: "pt-BR" }, "language");
+  const existing = screen.getByRole("radio", { name: "pt-BR" });
+  expect(existing).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  await act(async () => fireEvent.click(screen.getByRole("radio", { name: "French" })));
+  expect(screen.getByRole("radio", { name: "pt-BR" })).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "fr" }]);
+});
+
+it("cancels the voice sample if settings change during download", async () => {
+  await mountLoaded({ voiceprintLibraryOptIn: true });
+  const requests = vi.mocked(fetchWithTimeout);
+  const original = requests.getMockImplementation()!;
+  const audio = vi.fn();
+  vi.stubGlobal("Audio", audio);
+  let requestSignal: AbortSignal | null | undefined;
+  let finish!: (value: Response) => void;
+  requests.mockImplementation(async (url, ...args) => {
+    if (String(url).endsWith("/api/meetings/speaker-profiles")) {
+      return Response.json({
+        items: [
+          { id: "voice-1", displayName: "Example", isNamed: true, sampleCount: 1, preview: { url: "/sample-test" } },
+        ],
+      });
+    }
+    if (String(url).endsWith("/sample-test")) {
+      requestSignal = args[0]?.signal;
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    }
+    return original(url, ...args);
+  });
+  navigate("meetings");
+  fireEvent.click(await screen.findByRole("button", { name: "Play voice sample for Example" }));
+  await waitFor(() => expect(requestSignal).toBeTruthy());
+  navigate("language");
+  expect(requestSignal?.aborted).toBe(true);
+  await act(async () => finish(new Response("test")));
+  expect(audio).not.toHaveBeenCalled();
+});
+
+it("only asks for meeting, ONNX and local cleanup resources when their panel opens", async () => {
+  await mountLoaded();
+  const requests = () =>
+    vi.mocked(fetchWithTimeout).mock.calls.map(([url]) => new URL(String(url), "http://local").pathname);
+  const meetings = [
+    "/api/meeting-profiles",
+    "/api/meetings/speaker-model",
+    "/api/meetings/speaker-profiles",
+    "/api/calendar/outlook/status",
+    "/api/meetings/diarization-component",
+  ];
+  const models = ["/api/onnx/models", "/api/local-polishing/models"];
+  expect(requests().filter((path) => [...meetings, ...models].includes(path))).toEqual([]);
+  navigate("meetings");
+  await waitFor(() => expect(requests()).toEqual(expect.arrayContaining(meetings)));
+  expect(requests().filter((path) => models.includes(path))).toEqual([]);
+  navigate("providers");
+  await waitFor(() => expect(requests()).toContain(models[0]));
+  expect(requests()).not.toContain(models[1]);
+  navigate("cleanup");
+  await waitFor(() => expect(requests()).toContain(models[1]));
+});
+
+it("does not mistake an older key acknowledgement for the unsaved draft", async () => {
+  await mountLoaded({}, "apiKeys");
+  fireEvent.click(document.querySelector('[data-credential-id="Mistral"]')!);
+  const field = await screen.findByLabelText("Credential");
+  const finish = deferNextResponse();
+  fireEvent.change(field, { target: { value: "first-stub" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+  fireEvent.change(field, { target: { value: "second-stub" } });
+  await act(async () => finish(Response.json({})));
+  expect(field).toHaveValue("second-stub");
+  expect(screen.queryByRole("button", { name: "Saved" })).toBeNull();
+  fireEvent.keyDown(field, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  navigate("providers");
+  expect(screen.getByTitle(/^Mistral Batch:/)).toHaveAttribute("aria-haspopup", "dialog");
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("keeps the filtered model visible and focused after a credential dialog, and masks it on reopen", async () => {
+  await mountLoaded({}, "providers");
+  const search = screen.getByRole("searchbox", { name: "Filter providers and models" });
+  fireEvent.change(search, { target: { value: "mistral" } });
+  expect(screen.queryByTitle(/^OpenAI Batch:/)).not.toBeInTheDocument();
+  const model = screen.getByTitle(/^Mistral Batch:/);
+  model.focus();
+  fireEvent.click(model);
+  const field = await screen.findByLabelText("Credential");
+  fireEvent.click(screen.getByRole("button", { name: "Show credential" }));
+  expect(field).toHaveAttribute("type", "text");
+  fireEvent.keyDown(field, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(model).toHaveFocus());
+  expect(search).toHaveValue("mistral");
+  fireEvent.click(model);
+  expect(await screen.findByLabelText("Credential")).toHaveAttribute("type", "password");
+});
+
+it("finds German settings by simple spelling without ever searching credentials, vocabulary, or prompts", async () => {
+  await mountLoaded(
+    {
+      postProcessingPrompt: "user template ${output}",
+      customVocab: "private-vocabulary",
+      summarizationPrompt: "private-prompt",
+      apiKeys: { mistral: "private-credential" },
+    },
+    "language",
+  );
+  fireEvent.click(screen.getByRole("radio", { name: "Switch interface to German" }));
+  const search = await screen.findByRole("combobox", { name: "Einstellungen suchen" });
+  search.focus();
+  for (const name of ["private-prompt", "private-vocabulary", "private-credential"]) {
+    fireEvent.change(search, { target: { value: name } });
+    expect(screen.queryByRole("option", { selected: false, name: /private/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Keine passenden Einstellungen");
+  }
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(search).toHaveValue("");
+  fireEvent.change(search, { target: { value: "schluessel Soniox" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(document.querySelector('[data-credential-id="Soniox"]')).toHaveFocus();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  fireEvent.change(search, { target: { value: "Termin" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(document.getElementById("setting-outlook")).toHaveFocus();
+  expect(settingsPuts()).toHaveLength(0);
 });
 
 function cleanupPromptField(locale: "de" | "en"): HTMLTextAreaElement {
@@ -211,8 +573,18 @@ function typeInto(field: HTMLTextAreaElement | HTMLInputElement, text: string): 
 
 const typedPhrase = "Scriber, Pipecat, MAI-2";
 
+it("associates the cloud cleanup menus with their distinct visible labels", async () => {
+  await mountLoaded({ postProcessingEnabled: true, postProcessingEngine: "cloud" }, "cleanup");
+  for (const name of ["Post-processing model", "Fallback model (OpenRouter)"]) {
+    const trigger = screen.getByRole("combobox", { name });
+    expect(screen.getByLabelText(name)).toBe(trigger);
+    expect(screen.getByRole("button", { name: `Help with ${name}` })).toBeVisible();
+  }
+  expect(settingsPuts()).toEqual([]);
+});
+
 it("typing custom vocabulary renders only its field and autosaves the final text once", async () => {
-  await mountLoaded({ customVocab: "Saved" });
+  await mountLoaded({ customVocab: "Saved" }, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
   expect(field.value).toBe("Saved");
   vi.mocked(InfoTooltip).mockClear();
@@ -233,7 +605,7 @@ it("typing custom vocabulary renders only its field and autosaves the final text
 });
 
 it("custom vocabulary blur saves the newest text before the debounce without a duplicate later", async () => {
-  await mountLoaded();
+  await mountLoaded({}, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
 
   const finalValue = typeInto(field, typedPhrase);
@@ -247,20 +619,24 @@ it("custom vocabulary blur saves the newest text before the debounce without a d
 });
 
 it("prompt fields keep keystrokes local and persist the newest text on blur and reset", async () => {
-  await mountLoaded({ summarizationPrompt: "Old summary prompt", postProcessingPrompt: "Old cleanup ${output}" });
+  await mountLoaded(
+    { summarizationPrompt: "Old summary prompt", postProcessingPrompt: "Old cleanup ${output}" },
+    "summarization",
+  );
   const summaryPrompt = screen.getByPlaceholderText<HTMLTextAreaElement>(
     "Summarize the key points, decisions, and action items. Keep it concise and structured.",
   );
-  const cleanupPrompt = cleanupPromptField("en");
   expect(summaryPrompt.value).toBe("Old summary prompt");
+  vi.mocked(InfoTooltip).mockClear();
+  summaryPrompt.focus();
+  const summaryValue = typeInto(summaryPrompt, ` ${typedPhrase}`);
+  expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
+  navigate("cleanup");
+  const cleanupPrompt = cleanupPromptField("en");
   expect(cleanupPrompt.value).toBe("Old cleanup ${output}");
   vi.mocked(InfoTooltip).mockClear();
-
-  const summaryValue = typeInto(summaryPrompt, ` ${typedPhrase}`);
   const cleanupValue = typeInto(cleanupPrompt, ` ${typedPhrase}`);
-
   expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
-  fireEvent.blur(summaryPrompt);
   fireEvent.blur(cleanupPrompt);
   await waitFor(() =>
     expect(settingsPuts()).toEqual([{ summarizationPrompt: summaryValue }, { postProcessingPrompt: cleanupValue }]),
@@ -275,7 +651,7 @@ it("prompt fields keep keystrokes local and persist the newest text on blur and 
 
 it("replaces a stored default cleanup prompt from another interface language once loaded", async () => {
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
-  await mountLoaded({ postProcessingPrompt: defaultPostProcessingPrompt("en") });
+  await mountLoaded({ postProcessingPrompt: defaultPostProcessingPrompt("en") }, "cleanup");
 
   const germanDefault = defaultPostProcessingPrompt("de");
   await waitFor(() => expect(settingsPuts()).toEqual([{ postProcessingPrompt: germanDefault }]));
@@ -283,7 +659,7 @@ it("replaces a stored default cleanup prompt from another interface language onc
 });
 
 it("custom OpenRouter model input updates its own action and saves the canonical code", async () => {
-  await mountLoaded({ apiKeys: { openai: "saved-key", openrouter: "saved-router-key" } });
+  await mountLoaded({ apiKeys: { openai: "saved-key", openrouter: "saved-router-key" } }, "summarization");
   const field = document.querySelector<HTMLInputElement>("#summary-custom-openrouter-model")!;
   const form = field.closest("form")!;
   const useButton = () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
@@ -305,6 +681,118 @@ it("custom OpenRouter model input updates its own action and saves the canonical
   expect(field.value).toBe("author/model");
   await waitFor(() => expect(settingsPuts()).toEqual([{ summarizationModel: "author/model" }]));
 });
+
+function deferNextResponse() {
+  let finish!: (response: Response) => void;
+  vi.mocked(fetchWithTimeout).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  return finish;
+}
+
+it("updates only the voice sample dialog during recording and resets it after a successful retry", async () => {
+  await mountLoaded({ voiceprintLibraryOptIn: true }, "meetings");
+  const add = screen.getByText("Add voice").closest("button")!;
+  await waitFor(() => expect(add).toBeEnabled());
+  fireEvent.click(add);
+  const name = await screen.findByLabelText("Person's name");
+  fireEvent.change(name, { target: { value: "Alex" } });
+  await screen.findByText("0 microphone choices found.");
+  const finish = deferNextResponse();
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  fireEvent.click(screen.getByText("Record 8-second sample"));
+  await screen.findByText("Starting the microphone");
+  vi.mocked(InfoTooltip).mockClear();
+  act(() => vi.advanceTimersByTime(900));
+  expect(screen.getByText("Listening to Alex")).toBeInTheDocument();
+  act(() => vi.advanceTimersByTime(8100));
+  expect(screen.getByText("Creating the voice profile")).toBeInTheDocument();
+  expect(screen.getByText("Saving voice")).toBeDisabled();
+  expect(InfoTooltip).not.toHaveBeenCalled();
+  await act(async () => {
+    finish(new Response("failed", { status: 500 }));
+  });
+  vi.useRealTimers();
+  const retry = await screen.findByText("Try sample again");
+  const succeed = deferNextResponse();
+  fireEvent.click(retry);
+  await screen.findByText("Starting the microphone");
+  await act(async () => {
+    succeed(Response.json({ profile: { displayName: "Alex" } }));
+  });
+  await screen.findByText("Alex is ready");
+  fireEvent.click(screen.getByText("Done"));
+  fireEvent.click(add);
+  expect(await screen.findByLabelText("Person's name")).toHaveValue("");
+  expect(screen.getByText("Record 8-second sample").closest("button")).toBeDisabled();
+});
+
+it("preserves text entered while a failed reset is pending", async () => {
+  await mountLoaded({ postProcessingPrompt: "Prior cleanup ${output}" }, "cleanup");
+  const field = cleanupPromptField("en");
+  const finish = deferNextResponse();
+  fireEvent.click(screen.getByRole("button", { name: "Reset prompt" }));
+  await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+  const edited = typeInto(field, " New instructions");
+  await act(async () => {
+    finish(new Response("failed", { status: 500 }));
+  });
+  expect(field.value).toBe(edited);
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("restores the saved caption preference if both queued changes fail", async () => {
+  await mountLoaded({ youtubePreferCaptions: true }, "summarization");
+  const toggle = screen.getByRole("switch", { name: "Use YouTube captions before audio transcription" });
+  const finishFirst = deferNextResponse();
+  const finishSecond = deferNextResponse();
+  fireEvent.click(toggle);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(settingsPuts()).toEqual([{ youtubePreferCaptions: false }]));
+  await act(async () => {
+    finishFirst(new Response("failed", { status: 500 }));
+  });
+  expect(settingsPuts()).toEqual([{ youtubePreferCaptions: false }, { youtubePreferCaptions: true }]);
+  await act(async () => {
+    finishSecond(new Response("failed", { status: 500 }));
+  });
+  expect(toggle).toHaveAttribute("aria-checked", "true");
+});
+
+it.each([false, true])(
+  "keeps the newest provider choice while saves queue and restores the last confirmed model (first save succeeds %s)",
+  async (firstSucceeds) => {
+    await mountLoaded({ defaultSttService: "deepgram" }, "providers");
+    const initial = screen
+      .getAllByTitle(/^Deepgram:/)
+      .find((button) => button.getAttribute("aria-checked") === "true")!;
+    const realtime = screen.getByTitle(/^OpenAI Realtime:/);
+    const batch = screen.getByTitle(/^OpenAI Batch:/);
+    const finishFirst = deferNextResponse();
+    const finishSecond = deferNextResponse();
+    fireEvent.click(realtime);
+    fireEvent.click(batch);
+    await waitFor(() => expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }]));
+    expect(batch).toHaveAttribute("aria-checked", "true");
+    await act(async () => {
+      finishFirst(
+        firstSucceeds ? Response.json({ defaultSttService: "openai" }) : new Response("failed", { status: 500 }),
+      );
+    });
+    expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }, { defaultSttService: "openai_async" }]);
+    expect(batch).toHaveAttribute("aria-checked", "true");
+    await act(async () => {
+      finishSecond(new Response("failed", { status: 500 }));
+    });
+    expect(firstSucceeds ? realtime : initial).toHaveAttribute("aria-checked", "true");
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+  },
+);
 
 it("ignores a late microphone error after leaving settings", async () => {
   const view = mount();
@@ -330,6 +818,76 @@ it("dragging the bar-count slider updates only its control and saves once on com
   await waitFor(() => expect(settingsPuts()).toEqual([{ visualizerBarCount: 65 }]));
 });
 
+it("compares animated samples without saving until the chosen style is applied", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "bars" });
+  const button = (name: string) => screen.getByRole("button", { name });
+  const trigger = button("Preview");
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Recording indicator" });
+  expect(dialog).toHaveTextContent("Simulated signal without microphone access.");
+  fireEvent.keyDown(dialog, { key: "ArrowRight" });
+  expect(dialog).toHaveTextContent("Blue Wave");
+  fireEvent.click(button("Freeze"));
+  fireEvent.click(button("Replay"));
+  fireEvent.click(button("Next style"));
+  expect(dialog).toHaveTextContent("Energy wave");
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(settingsPuts()).toEqual([]);
+
+  fireEvent.click(trigger);
+  expect(await screen.findByRole("dialog")).toHaveTextContent("Bars");
+  fireEvent.click(button("Previous style"));
+  fireEvent.click(button("Next style"));
+  fireEvent.click(button("Next style"));
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(button("Use style"));
+  await waitFor(() => expect(settingsPuts()).toEqual([{ overlayVisualizerStyle: "blue_wave" }]));
+  expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
+});
+
+it("restores Blue Wave from settings and keeps it distinct from Blue flame", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "blue_wave" });
+  expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("radio", { name: "Blue flame" })).toHaveAttribute("aria-checked", "false");
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("keeps the most recent overlay style and rolls a failed save back to the last success", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "bars" });
+  const first = deferNextResponse();
+  const energy = screen.getByRole("radio", { name: "Energy wave" });
+  const flame = screen.getByRole("radio", { name: "Blue flame" });
+  fireEvent.click(energy);
+  await waitFor(() => expect(settingsPuts()).toEqual([{ overlayVisualizerStyle: "energy_wave" }]));
+  fireEvent.click(flame);
+  expect(flame).toHaveAttribute("aria-checked", "true");
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  await act(async () => first(Response.json({ overlayVisualizerStyle: "energy_wave" })));
+  await waitFor(() =>
+    expect(settingsPuts()).toEqual([
+      { overlayVisualizerStyle: "energy_wave" },
+      { overlayVisualizerStyle: "blue_flame" },
+    ]),
+  );
+  expect(energy).toHaveAttribute("aria-checked", "true");
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("retains the saved bar count across settings section switches", async () => {
+  await mountLoaded({ visualizerBarCount: 45 });
+  const slider = screen.getByLabelText("Visualizer bar count");
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json({ visualizerBarCount: 68 }));
+  fireEvent.change(slider, { target: { value: "68" } });
+  await act(async () => fireEvent.blur(slider));
+  expect(settingsPuts()).toEqual([{ visualizerBarCount: 68 }]);
+  navigate("language");
+  expect(screen.queryByLabelText("Visualizer bar count")).toBeNull();
+  navigate("transcription");
+  expect(screen.getByLabelText("Visualizer bar count")).toHaveValue("68");
+});
+
 it("rolls a failed bar-count commit back to the last saved count", async () => {
   await mountLoaded({ visualizerBarCount: 70 });
   const slider = screen.getByLabelText("Visualizer bar count");
@@ -344,13 +902,7 @@ it("rolls a failed bar-count commit back to the last saved count", async () => {
 it("does not replace a newer slider draft when an earlier save fails", async () => {
   await mountLoaded({ visualizerBarCount: 45 });
   const slider = screen.getByLabelText("Visualizer bar count");
-  let finish!: (response: Response) => void;
-  vi.mocked(fetchWithTimeout).mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-  );
+  const finish = deferNextResponse();
   fireEvent.change(slider, { target: { value: "60" } });
   fireEvent.blur(slider);
   await waitFor(() => expect(settingsPuts()).toHaveLength(1));
@@ -367,13 +919,7 @@ it("does not replace a newer slider draft when an earlier save fails", async () 
 it("persists a return to the saved slider value behind an outstanding commit", async () => {
   await mountLoaded({ visualizerBarCount: 45 });
   const slider = screen.getByLabelText("Visualizer bar count");
-  let finish!: (response: Response) => void;
-  vi.mocked(fetchWithTimeout).mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-  );
+  const finish = deferNextResponse();
   fireEvent.change(slider, { target: { value: "60" } });
   fireEvent.blur(slider);
   await waitFor(() => expect(settingsPuts()).toHaveLength(1));
@@ -396,7 +942,7 @@ function updateTileValue(label: string): HTMLElement {
 
 it("labels the installed version tile and offers install only when an update is available", async () => {
   localStorage.removeItem(DESKTOP_UPDATE_CACHE_KEY);
-  await mountLoaded();
+  await mountLoaded({}, "updates");
   expect(screen.getByText("Installed")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Check for updates" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Install and restart" })).not.toBeInTheDocument();
@@ -418,7 +964,7 @@ it("shows install for an available update with relative check times and full-dat
     }),
   );
   onTestFinished(() => localStorage.removeItem(DESKTOP_UPDATE_CACHE_KEY));
-  await mountLoaded();
+  await mountLoaded({}, "updates");
   expect(screen.getByRole("button", { name: "Install and restart" })).toBeEnabled();
   const lastCheck = updateTileValue("Last check");
   expect(lastCheck.textContent).toMatch(/^Today, /);

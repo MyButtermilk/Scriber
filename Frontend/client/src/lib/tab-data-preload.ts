@@ -1,17 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
-import {
-  fetchTranscriptHistoryPage,
-  TRANSCRIPT_HISTORY_PAGE_SIZE,
-  transcriptHistoryQueryKey,
-  type TranscriptHistoryPage,
-  type TranscriptHistoryType,
-} from "@/hooks/use-transcript-history-query";
+import { transcriptHistoryOptions, type TranscriptHistoryType } from "@/hooks/use-transcript-history-query";
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
-import type { MeetingsResponse } from "@/lib/api-types";
-import { ACTIVE_MEETING_QUERY_PATH } from "@/lib/meeting-cache";
-import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { activeMeetingQuery } from "@/lib/active-meeting-query";
 
 const PRIMARY_HISTORY_TYPES = ["mic", "youtube", "file"] as const satisfies readonly TranscriptHistoryType[];
 
@@ -38,7 +29,7 @@ async function warmPrimaryTabData(queryClient: QueryClient, isCancelled: () => b
   // slow device or Meeting response block every primary tab's history cache.
   await Promise.all([
     warmSettings(queryClient, isCancelled),
-    warmActiveMeeting(queryClient, isCancelled),
+    queryClient.prefetchQuery(activeMeetingQuery(queryClient)),
     warmTranscriptHistories(queryClient, isCancelled),
   ]);
 }
@@ -55,53 +46,11 @@ async function warmSettings(queryClient: QueryClient, isCancelled: () => boolean
   }
 }
 
-async function warmActiveMeeting(queryClient: QueryClient, isCancelled: () => boolean) {
-  if (!isCancelled()) {
-    await queryClient
-      .prefetchQuery({
-        queryKey: ["/api/meetings"],
-        queryFn: async ({ signal }) => {
-          const response = await fetchWithTimeout(
-            apiUrl(ACTIVE_MEETING_QUERY_PATH),
-            {
-              credentials: "include",
-              signal,
-            },
-            10_000,
-          );
-          if (!response.ok) throw new Error("Failed to preload meetings");
-          return response.json() as Promise<MeetingsResponse>;
-        },
-        staleTime: 10_000,
-      })
-      .catch(() => undefined);
-  }
-}
-
 async function warmTranscriptHistories(queryClient: QueryClient, isCancelled: () => boolean) {
   for (const type of PRIMARY_HISTORY_TYPES) {
     if (isCancelled()) return;
     await queryClient
-      .prefetchInfiniteQuery({
-        queryKey: transcriptHistoryQueryKey(type, ""),
-        queryFn: async ({ pageParam, signal }) =>
-          fetchTranscriptHistoryPage<TranscriptHistoryItem>({
-            type,
-            q: "",
-            offset: typeof pageParam === "number" ? pageParam : 0,
-            pageSize: TRANSCRIPT_HISTORY_PAGE_SIZE,
-            signal,
-          }),
-        initialPageParam: 0,
-        getNextPageParam: (lastPage: TranscriptHistoryPage<TranscriptHistoryItem>) => {
-          const nextOffset = lastPage.offset + lastPage.items.length;
-          if (!lastPage.hasMore || nextOffset <= lastPage.offset) {
-            return undefined;
-          }
-          return nextOffset;
-        },
-        staleTime: Infinity,
-      })
+      .prefetchInfiniteQuery(transcriptHistoryOptions<TranscriptHistoryItem>({ type, q: "" }))
       .catch(() => undefined);
     await nextFrame();
   }

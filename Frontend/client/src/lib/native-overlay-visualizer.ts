@@ -1,5 +1,6 @@
 export const OVERLAY_RMS_NOISE_FLOOR = 0.00003;
 export const OVERLAY_RMS_DISPLAY_SCALE = 90;
+export const OVERLAY_SETTLED_LEVEL = 0.002;
 export const ENERGY_WAVE_FOCUS = 0.46;
 export const ENERGY_WAVE_STRAND_COUNT = 9;
 export const ENERGY_WAVE_SAMPLE_COUNT = 96;
@@ -15,25 +16,56 @@ export function clampUnit(value: unknown): number {
 export function overlayVisualizerLevelFromRms(rms: unknown): number {
   const level = clampUnit(rms);
   if (level <= OVERLAY_RMS_NOISE_FLOOR) return 0;
-  return Math.min(1, Math.pow((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE, 0.72));
+  const target = Math.pow((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE, 0.72);
+  // A subpixel signal must not keep scheduling a perfectly flat wave.
+  return target <= OVERLAY_SETTLED_LEVEL ? 0 : Math.min(1, target);
 }
 
-export function advanceVisualizerEnvelope(current: number, target: number, deltaMs: number): number {
-  const safeCurrent = clampUnit(current);
-  const safeTarget = clampUnit(target);
-  const safeDeltaMs = Math.min(100, Math.max(0, Number(deltaMs) || 0));
-  const timeConstantMs = safeTarget > safeCurrent ? 65 : 380;
-  const blend = 1 - Math.exp(-safeDeltaMs / timeConstantMs);
-  return clampUnit(safeCurrent + (safeTarget - safeCurrent) * blend);
+/** Coalesce levels before scheduling a frame, including repeats below the
+ * noise floor. Input updates never render the React tree. */
+export function createOverlayMeter(initialRms = 0) {
+  let level = overlayVisualizerLevelFromRms(initialRms);
+  const listeners = new Set<() => void>();
+  return {
+    get level() {
+      return level;
+    },
+    setRms(rms: unknown) {
+      const next = overlayVisualizerLevelFromRms(rms);
+      if (next === level) return;
+      level = next;
+      for (const notify of listeners) notify();
+    },
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => listeners.delete(notify);
+    },
+  };
 }
 
-export function advanceReducedMotionEnvelope(current: number, target: number, deltaMs: number): number {
-  const safeCurrent = clampUnit(current);
-  const safeTarget = clampUnit(target);
-  const safeDeltaMs = Math.min(150, Math.max(0, Number(deltaMs) || 0));
-  const timeConstantMs = safeTarget > safeCurrent ? 320 : 620;
-  const blend = 1 - Math.exp(-safeDeltaMs / timeConstantMs);
-  return clampUnit(safeCurrent + (safeTarget - safeCurrent) * blend);
+export type OverlayMeter = ReturnType<typeof createOverlayMeter>;
+
+function advanceEnvelope(
+  current: number,
+  target: number,
+  deltaMs: number,
+  attack: number,
+  release: number,
+  maxDelta: number,
+) {
+  const level = clampUnit(current);
+  const difference = clampUnit(target) - level;
+  const elapsed = Math.min(maxDelta, Math.max(0, Number(deltaMs) || 0));
+  const blend = 1 - Math.exp(-elapsed / (difference > 0 ? attack : release));
+  return clampUnit(level + difference * blend);
+}
+
+export function advanceVisualizerEnvelope(current: number, target: number, deltaMs: number) {
+  return advanceEnvelope(current, target, deltaMs, 65, 380, 100);
+}
+
+export function advanceReducedMotionEnvelope(current: number, target: number, deltaMs: number) {
+  return advanceEnvelope(current, target, deltaMs, 320, 620, 150);
 }
 
 function smoothstep(start: number, end: number, value: number): number {
@@ -41,29 +73,20 @@ function smoothstep(start: number, end: number, value: number): number {
   return normalized * normalized * (3 - 2 * normalized);
 }
 
-function energyWaveYAt(progress: number, height: number, energy: number, phase: number, strandOffset: number): number {
-  const strandPhase = strandOffset * 0.78;
-  let y = height / 2;
-
-  if (progress <= ENERGY_WAVE_FOCUS) {
-    const approach = progress / ENERGY_WAVE_FOCUS;
-    const entrance = smoothstep(0, 0.1, approach);
-    const convergence = 1 - smoothstep(0.7, 1, approach);
-    const carrier = Math.sin(approach * TAU * (2.15 + energy * 0.55) - phase + strandPhase * (1 - approach * 0.65));
-    const amplitude = (0.7 + energy * height * 0.17) * entrance * convergence;
-    const helixSpread = strandOffset * Math.pow(Math.sin(Math.PI * approach), 1.25) * energy * height * 0.045;
-    y += carrier * amplitude + helixSpread;
-  } else {
-    const release = (progress - ENERGY_WAVE_FOCUS) / (1 - ENERGY_WAVE_FOCUS);
-    const spread = Math.pow(Math.max(0, Math.sin(Math.PI * release)), 1.3);
-    const fan = strandOffset * spread * (0.8 + energy * height * 0.34);
-    const ripple =
-      Math.sin(release * TAU * (1.15 + energy * 0.3) - phase * 0.55 + strandPhase) * spread * (0.28 + energy * 0.9);
-    y += fan + ripple;
-  }
-
-  return y;
+// The shape of the approach and release is fixed across all strands and frames.
+function waveSamples(count: number) {
+  return Array.from({ length: count }, (_, index) => {
+    const progress = index / (count - 1);
+    const approaching = progress <= ENERGY_WAVE_FOCUS;
+    const position = approaching
+      ? progress / ENERGY_WAVE_FOCUS
+      : (progress - ENERGY_WAVE_FOCUS) / (1 - ENERGY_WAVE_FOCUS);
+    const spread = Math.pow(Math.max(0, Math.sin(Math.PI * position)), approaching ? 1.25 : 1.3);
+    const amplitude = approaching ? smoothstep(0, 0.1, position) * (1 - smoothstep(0.7, 1, position)) : spread;
+    return { approaching, position, amplitude, spread };
+  });
 }
+const standardSamples = waveSamples(ENERGY_WAVE_SAMPLE_COUNT);
 
 /**
  * Writes one strand into a caller-owned buffer. The animation hot path can
@@ -93,9 +116,24 @@ export function fillEnergyWaveYCoordinates(
   const clampedStrandIndex = Math.min(safeStrands - 1, Math.max(0, Number(strandIndex) || 0));
   const strandOffset = centerStrand > 0 ? (clampedStrandIndex - centerStrand) / centerStrand : 0;
 
-  for (let index = 0; index < safeSamples; index += 1) {
-    const progress = index / (safeSamples - 1);
-    target[safeOffset + index] = energyWaveYAt(progress, safeHeight, safeEnergy, safePhase, strandOffset);
+  const samples = safeSamples === ENERGY_WAVE_SAMPLE_COUNT ? standardSamples : waveSamples(safeSamples);
+  const strandPhase = strandOffset * 0.78;
+  const amplitude = 0.7 + safeEnergy * safeHeight * 0.17;
+  const fanScale = 0.8 + safeEnergy * safeHeight * 0.34;
+  for (let index = 0; index < safeSamples; index++) {
+    const sample = samples[index];
+    const x = sample.position;
+    let offset: number;
+    if (sample.approaching) {
+      const carrier = Math.sin(x * TAU * (2.15 + safeEnergy * 0.55) - safePhase + strandPhase * (1 - x * 0.65));
+      const helix = strandOffset * sample.spread * safeEnergy * safeHeight * 0.045;
+      offset = carrier * (amplitude * sample.amplitude) + helix;
+    } else {
+      const fan = strandOffset * sample.spread * fanScale;
+      const ripple = Math.sin(x * TAU * (1.15 + safeEnergy * 0.3) - safePhase * 0.55 + strandPhase);
+      offset = fan + ripple * sample.spread * (0.28 + safeEnergy * 0.9);
+    }
+    target[safeOffset + index] = safeHeight / 2 + offset;
   }
 }
 

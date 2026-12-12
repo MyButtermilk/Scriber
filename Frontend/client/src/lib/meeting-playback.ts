@@ -20,6 +20,8 @@ export interface MeetingAudioGap {
   endedAtMs: number;
 }
 
+export const CHECKPOINT_STALE_SECONDS = 75;
+
 export interface MeetingCheckpointFreshness {
   ageSeconds: number | null;
   ageLabel: string;
@@ -113,7 +115,7 @@ export function meetingCheckpointFreshness(
   return {
     ageSeconds,
     ageLabel: paused ? "capture paused" : ageSeconds < 5 ? "just now" : `${ageSeconds} s ago`,
-    stale: !paused && ageSeconds > 75,
+    stale: !paused && ageSeconds > CHECKPOINT_STALE_SECONDS,
   };
 }
 

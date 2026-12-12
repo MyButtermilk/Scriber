@@ -34,8 +34,13 @@ Already implemented and should not be regressed:
   origins, externally observed visible-text completion, primary/secondary KPI
   helpers, and p50/p90/p95/max/variance/failure-rate aggregation for controlled
   provider replay evidence.
-- Canvas/RAF waveform drawing instead of per-frame React state.
-- Buffered transcript appends for long live sessions.
+- Use `OverlayCanvas` for frame scheduling and canvas sizing. Measure on
+  mount and resize. Keep per-frame coordinates out of React state. Preserve
+  reduced-motion rates and wake the idle visualizer on renewed activity.
+- Buffer transcript appends. Metadata reads must keep the preview bounded
+  without joining the entire transcript. Build the transcript search index
+  only for a nonempty search and reuse it while the blocks stay unchanged.
+  An omitted offset map must still produce exact UTF-16 highlights.
 - Timed file stitching retires only the sorted prefix ending strictly before
   the next part. Preserve conservative overlap evidence, speakers and warnings;
   compare changes with the frozen reference in the merge diagnostic benchmark.
@@ -79,6 +84,13 @@ Already implemented and should not be regressed:
 - Live Mic interim text, elapsed time, status and warnings stay inside the
   memoized `LiveMicStage`; history query, search and cards stay in the page.
   The stage receives only the history refresh callback for a finished session.
+  The command palette and recorder share the settings cache. Read the meter
+  bar count from this snapshot without starting a second settings request or
+  opening an audio device. The static ribbon indicates no microphone level.
+  Only the recording canvas and halo receive live input. Coalesce samples,
+  use one canvas fill per draw, and stop scheduling frames after decay.
+  Manual transcript scrolling pauses following until the user returns to
+  the bottom, jumps to the latest text, or starts a new recording.
 - The Meetings page owns each note queue, pagehide flush and autosave delay
   without subscribing to drafts; `MeetingNotesEditor` subscribes through
   `useMeetingNotesAutosaveSnapshot`. Restart the delay only when draft text or
@@ -98,7 +110,14 @@ Already implemented and should not be regressed:
   and row-local feedback; serialize raw structured JSON only when opened.
 - Paginated transcript endpoints and virtualized history lists.
 - Shared history virtualizers and the Live Mic/YouTube/File callers keep stable
-  item-key functions; scrolling must not reconstruct every loaded row's key.
+  item-key functions. Scrolling must not reconstruct every loaded row's key.
+  Bound the history viewport on narrow windows too. The transcript reader
+  retains document scrolling below 768 px. Returning from a history card
+  resolves the saved ID to a virtual row once, then lets the virtualizer
+  keep the row aligned as the items above it are measured. Keep this lookup
+  out of ordinary scroll and typing paths. The browser entry stores only
+  the card ID and vertical offset. Clearing a query clears its URL parameter
+  immediately and pending search results remain inert.
   Completed summary renderers skip unrelated UI updates but invalidate when
   content or locale changes. Intl formatter caches are bounded to 32 instances
   per kind, retain no rendered text, and reset date formatters on window focus.
@@ -108,13 +127,18 @@ Already implemented and should not be regressed:
 - Transcript history indexes include the ID tie-breaker and status for ordered,
   covering reads. Migrate only their app-owned definitions once. Punctuation
   search reuses FTS visible-summary text with a fallback for missing/mismatched
-  index rows; preserve literal substring semantics and hidden-HTML exclusion.
+  index rows. Preserve literal substring semantics and hidden-HTML exclusion.
+  Infer the total from an incomplete final page only when the offset is zero
+  or a row was returned. Empty pages past the end still need an exact count.
 - Metadata-only transcript saves compare the real indexed projection under the
   parent write transaction and skip unchanged FTS rewrites. Preserve missing/
   stale-row repair, summary-format semantics and rollback on projection errors.
 - Upload patches that change no field keep snapshot identity and do not notify
   subscribers. Preserve the server-processing transition after rounded 100%.
-  File history partitions depend on history data, not upload or copy UI state.
+  File intake owns progress updates. The queue subscribes to the unfiltered
+  file pages so Stop stays available during history searches. While the filter
+  is empty, both sections share the same query. Partition only on history
+  data changes, never on upload progress or clipboard feedback.
 - Meeting detail assembly validates existence once and reuses its SQLite
   connection for related collections instead of repeating helper lookups.
 - The native 10-ms Meeting Mic/System/AEC relay reuses decode, clean-output,
@@ -167,7 +191,10 @@ Already implemented and should not be regressed:
 - The global active-Meeting pill and idle preloader call
   `/api/meetings?limit=1`. `activeMeeting` is returned independently of the
   history page, so increasing that limit only transfers unused Meeting rows at
-  every startup and tab preload.
+  every startup and tab preload. The bar stops its timer while the matching detail
+  owns the controls. Both routes use one mutation key, including across route
+  changes. Keep the speaker confirmation count visible while its panel is
+  closed and mount the individual assignment controls only on demand.
 - Layered backend caches avoid PyInstaller when only application code changes.
   `build\tauri-sidecar-runtime-cache` contains the stable frozen Python runtime
   plus exact file-integrity metadata and the stable QuickJS wrapper quartet;

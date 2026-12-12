@@ -9,15 +9,29 @@ import type { TranscriptDetailResponse } from "@/lib/api-types";
 import TranscriptDetail from "./TranscriptDetail";
 import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext";
 import ReactMarkdown from "react-markdown";
+import { forgetTranscript } from "@/lib/transcript-cache";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { parseTranscriptContent, prepareTranscriptSearchIndex } from "@/lib/transcript-content";
+
+vi.mock("@/lib/transcript-content", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/transcript-content")>();
+  return {
+    ...actual,
+    parseTranscriptContent: vi.fn(actual.parseTranscriptContent),
+    prepareTranscriptSearchIndex: vi.fn(actual.prepareTranscriptSearchIndex),
+  };
+});
 
 vi.mock("react-markdown", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-markdown")>();
   return { ...actual, default: vi.fn(actual.default) };
 });
 
-vi.mock("@/hooks/use-transcript-auto-refresh", () => ({ useTranscriptAutoRefresh: () => ({ isWsConnected: true }) }));
-vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
+vi.mock("@/contexts/WebSocketContext", () => ({ useWebSocketContext: () => ({ isConnected: true }) }));
+const { readerSize } = vi.hoisted(() => ({ readerSize: { mobile: false } }));
+vi.mock("@/hooks/use-media-query", () => ({
+  useMediaQuery: (query: string) => (query.includes("max-width") ? readerSize.mobile : !readerSize.mobile),
+}));
 const { markPodcastTranscriptRead } = vi.hoisted(() => ({ markPodcastTranscriptRead: vi.fn(async () => {}) }));
 vi.mock("@/lib/podcast-progress", () => ({ markPodcastTranscriptRead }));
 const { saveTranscriptExport, saveTranscriptPdfExport } = vi.hoisted(() => ({
@@ -32,6 +46,7 @@ const { defaultFetch } = vi.hoisted(() => ({
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn(defaultFetch) }));
 // restoreMocks does not reset vi.fn implementations; a test override must not leak.
 beforeEach(() => {
+  readerSize.mobile = false;
   vi.mocked(fetchWithTimeout).mockImplementation(defaultFetch);
 });
 
@@ -132,6 +147,7 @@ function pressFind() {
 describe("completed transcript", () => {
   beforeEach(() => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    vi.mocked(parseTranscriptContent).mockClear();
     HTMLElement.prototype.scrollIntoView = vi.fn();
   });
 
@@ -139,9 +155,19 @@ describe("completed transcript", () => {
     const { container } = mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
     expect(await screen.findByText("Über die Brücke gehen wir.")).toBeInTheDocument();
     const headers = Array.from(container.querySelectorAll("[data-transcript-block-header]"));
-    expect(headers.map((header) => header.textContent)).toEqual(["0:00Speaker 0", "0:05Speaker 1", "2:05:04Speaker 0"]);
+    expect(headers.map((header) => Array.from(header.children, (label) => label.textContent))).toEqual([
+      ["Speaker 0", "0:00"],
+      ["Speaker 1", "0:05"],
+      ["Speaker 0", "2:05:04"],
+    ]);
+    expect(headers[2].querySelector("time")).toHaveAttribute("datetime", "PT7504S");
     expect(screen.queryByText(/\[0:00\]/)).toBeNull();
-    expect(container.querySelectorAll("[data-transcript-speaker]")[0].className).toContain("bg-blue-100");
+    const turns = container.querySelectorAll("[data-transcript-speaker-turn]");
+    const tone = (turn: Element) => turn.getAttribute("data-speaker-tone");
+    expect(tone(turns[0])).toBeTruthy();
+    expect(tone(turns[0])).toBe(tone(turns[2]));
+    expect(tone(turns[0])).not.toBe(tone(turns[1]));
+    expect(tone(container.querySelector('[data-transcript-speaker-filter="Speaker 0"]')!)).toBe(tone(turns[0]));
   });
 
   it("keeps plain transcript line breaks", async () => {
@@ -150,6 +176,85 @@ describe("completed transcript", () => {
     const paragraphs = Array.from(container.querySelectorAll(".transcript-content p"));
     expect(paragraphs.map((paragraph) => paragraph.textContent)).toEqual(["Line one\nLine two", "Next paragraph"]);
     expect(paragraphs[0].className).toContain("whitespace-pre-wrap");
+  });
+
+  it("keeps the original ready to copy without rendering or parsing it behind a saved summary", async () => {
+    const user = userEvent.setup();
+    const { container } = mountRoute(
+      { a: completed("a", canonicalContent, { summary: "## Decision" }) },
+      "/transcript/a",
+    );
+    await screen.findByRole("heading", { name: "Decision" });
+    expect(parseTranscriptContent).not.toHaveBeenCalled();
+    expect(screen.getByText("16 words")).toBeInTheDocument();
+    expect(container.querySelector("[data-transcript-block]")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Copy transcript" }));
+    expect(await navigator.clipboard.readText()).toBe(canonicalContent);
+    pressFind();
+    expect(await screen.findByRole("searchbox")).toHaveFocus();
+    expect(container.querySelectorAll("[data-transcript-block]")).toHaveLength(3);
+    expect(parseTranscriptContent).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("16 words")).toBeInTheDocument();
+  });
+
+  it("remembers a separate reading position in each document after a narrow search", async () => {
+    readerSize.mobile = true;
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Decision" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Decision" });
+    const jump = () => document.querySelector<HTMLButtonElement>(".reader-jump")!;
+    try {
+      vi.stubGlobal("scrollY", 720);
+      pressFind();
+      await screen.findByRole("searchbox");
+      vi.stubGlobal("scrollY", 1450);
+      await user.keyboard("{Escape}");
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 720 }));
+      vi.stubGlobal("scrollY", 800);
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 1450 }));
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 800 }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies rapid previous-match keys to the new search while filtering is deferred", async () => {
+    mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    fireEvent.change(input, { target: { value: "Fluss" } });
+    await screen.findByText("1 / 1");
+    act(() => {
+      fireEvent.change(input, { target: { value: "uber" } });
+      fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    });
+    expect(await screen.findByText("3 / 3")).toBeInTheDocument();
+    expect(document.querySelector("mark[aria-current]")).toHaveTextContent("uber");
+    act(() => {
+      fireEvent.change(input, { target: { value: "Uber" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(await screen.findByText("3 / 3")).toBeInTheDocument();
+  });
+
+  it("does not react to an IME confirmation as a request for the next match", async () => {
+    const user = userEvent.setup();
+    mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    await user.type(input, "uber");
+    expect(await screen.findByText("1 / 3")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(screen.getByText("1 / 3")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(input).toHaveFocus();
   });
 
   it("opens an existing summary first and collapses the transcript when a summary arrives later", async () => {
@@ -173,6 +278,71 @@ describe("completed transcript", () => {
     expect(await screen.findByRole("heading", { name: "Saved summary" })).toBeInTheDocument();
     await waitFor(() => expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true"));
     expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("preserves the active match and focus when a background summary arrives", async () => {
+    const user = userEvent.setup();
+    const record = completed("a", canonicalContent, { summaryStatus: "pending" });
+    const { client, container } = mountRoute({ a: record }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    await user.type(input, "uber{Enter}");
+    const active = () => container.querySelector('mark[data-active="true"]');
+    expect(active()).toHaveTextContent("über");
+    client.setQueryData(["/api/transcripts", "a"], {
+      ...record,
+      summary: "## Just arrived",
+      summaryStatus: "completed",
+    });
+    await screen.findByRole("button", { name: "Copy summary" });
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+    expect(active()).toHaveTextContent("über");
+    expect(input).toHaveFocus();
+  });
+
+  it("compares both documents and restores the previous panels on exit", async () => {
+    const user = userEvent.setup();
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Action points" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Action points" });
+    const compare = screen.getByRole("button", { name: "Side by side" });
+    expect(compare).toHaveAttribute("aria-pressed", "false");
+    await user.click(compare);
+    expect(compare).toHaveAttribute("aria-pressed", "true");
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true");
+    await user.click(compare);
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+    await user.click(compare);
+    await user.click(sectionTrigger(/^Summary/));
+    expect(compare).toHaveAttribute("aria-pressed", "false");
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("switches directly between the summary and original on small screens", async () => {
+    readerSize.mobile = true;
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Action points" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Action points" });
+    expect(screen.queryByRole("button", { name: "Side by side" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Transcript" }));
+    expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+    pressFind();
+    const jump = screen
+      .getAllByRole("button", { name: "Summary" })
+      .find((button) => !button.hasAttribute("aria-expanded"))!;
+    await user.click(jump);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+    expect(jump).toHaveFocus();
+    pressFind();
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
   });
 
   it("resets page state when navigating to another transcript", async () => {
@@ -202,7 +372,13 @@ describe("completed transcript", () => {
     mountRoute({ p: completed("p", "Podcast words.") }, "/transcript/p");
     await screen.findByText("Podcast words.");
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Go back" }).closest("a")).toHaveAttribute(
+      expect(screen.getByRole("link", { name: "Go back" }).closest("[data-page-accent]")).toHaveAttribute(
+        "data-page-accent",
+        "podcasts",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute(
         "href",
         `/podcasts?subscription=${encodeURIComponent("sub 1/2")}`,
       ),
@@ -212,17 +388,41 @@ describe("completed transcript", () => {
     ).toBe(true);
   });
 
+  it("retires the open reader only when its own transcript is deleted", async () => {
+    const { client, location } = mountRoute({ a: completed("a", "Private words.") }, "/transcript/a");
+    await screen.findByText("Private words.");
+    act(() => forgetTranscript(client, "other"));
+    expect(screen.getByText("Private words.")).toBeVisible();
+    act(() => {
+      forgetTranscript(client, "a");
+      forgetTranscript(client, "a");
+    });
+    expect(screen.queryByText("Private words.")).toBeNull();
+    expect(client.getQueryData(["/api/transcripts", "a"])).toBeUndefined();
+    expect(location.history?.at(-1)).toBe("/file");
+  });
+
+  it("labels direct meeting transcript links as Meetings", async () => {
+    mountRoute({ m: completed("m", "Follow up tomorrow.", { type: "meeting" }) }, "/transcript/m");
+    await screen.findByText("Follow up tomorrow.");
+    const back = screen.getByRole("link", { name: "Go back" });
+    expect(back).toHaveAttribute("href", "/meetings");
+    expect(back).toHaveTextContent("Meetings");
+    expect(back.closest("[data-page-accent]")).toHaveAttribute("data-page-accent", "meetings");
+  });
+
   it("returns from an ordinary uploaded file to File history", async () => {
     mountRoute({ f: completed("f", "Uploaded words.") }, "/transcript/f");
     await screen.findByText("Uploaded words.");
     await waitFor(() =>
       expect(vi.mocked(fetchWithTimeout).mock.calls.some(([url]) => String(url).includes("/api/podcasts/"))).toBe(true),
     );
-    expect(screen.getByRole("button", { name: "Go back" }).closest("a")).toHaveAttribute("href", "/file");
+    expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute("href", "/file");
   });
 
   it("Ctrl+F expands the transcript, focuses search, cycles matches, and Escape clears them", async () => {
     const user = userEvent.setup();
+    vi.mocked(prepareTranscriptSearchIndex).mockClear();
     const { container } = mountRoute(
       { a: completed("a", canonicalContent, { summary: "## Summary first" }) },
       "/transcript/a",
@@ -235,11 +435,13 @@ describe("completed transcript", () => {
     await waitFor(() => expect(input).toHaveFocus());
     expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
     expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true");
+    expect(prepareTranscriptSearchIndex).not.toHaveBeenCalled();
 
     await user.type(input, "UBER");
     const counter = container.querySelector("[data-transcript-find-counter]")!;
     expect(counter).toHaveAttribute("aria-live", "polite");
     await waitFor(() => expect(counter).toHaveTextContent("1 / 3"));
+    expect(prepareTranscriptSearchIndex).toHaveBeenCalledTimes(1);
     const marks = () => Array.from(container.querySelectorAll("mark"));
     expect(marks().map((mark) => mark.textContent)).toEqual(["Über", "über", "uber"]);
     expect(marks()[0]).toHaveAttribute("data-active", "true");
@@ -428,6 +630,26 @@ describe("failed transcript", () => {
     expect(vi.mocked(ReactMarkdown).mock.calls.length).toBe(0);
   });
 
+  it("keeps copy feedback separate and ignores duplicate clicks during a pending clipboard write", async () => {
+    userEvent.setup();
+    let resolveCopy!: () => void;
+    const clipboard = vi.spyOn(navigator.clipboard, "writeText").mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+    mount("Retained speech.", "", "Earlier summary");
+    const button = await screen.findByRole("button", { name: "Copy transcript" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(clipboard).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Copied!" })).toBeNull();
+    await act(async () => resolveCopy());
+    expect(screen.getByRole("button", { name: "Copied!" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy summary" })).toBeEnabled();
+  });
+
   it("updates a memoized summary when its saved content changes", async () => {
     const { client } = mount("Transcript", "", "## Original summary", "file", {
       status: "completed",
@@ -454,12 +676,14 @@ describe("failed transcript", () => {
       status: "completed",
       summaryStatus: "completed",
     });
-    await screen.findByText("Transcript text.");
+    await screen.findByText("Saved summary.");
+    expect(screen.queryByText("Transcript text.")).toBeNull();
     await waitFor(() => expect(markPodcastTranscriptRead).toHaveBeenCalledTimes(1));
 
     firstVisit.client.setQueryData<TranscriptDetailResponse>(["/api/transcripts", "failed-mic"], (current) =>
       current ? { ...current, content: "Refreshed transcript text." } : current,
     );
+    fireEvent.click(sectionTrigger(/^Transcript/));
     await screen.findByText("Refreshed transcript text.");
     expect(markPodcastTranscriptRead).toHaveBeenCalledTimes(1);
     firstVisit.unmount();

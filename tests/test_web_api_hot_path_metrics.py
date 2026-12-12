@@ -2,6 +2,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 
 from src import database
 from src.config import Config
@@ -21,12 +22,25 @@ def isolate_controller_database(tmp_path, monkeypatch):
     database._close_all_connections()
 
 
+@pytest.fixture
+def metrics_store(tmp_path):
+    return LatencyMetricsStore(db_path=tmp_path / "metrics.db")
+
+
+@pytest_asyncio.fixture
+async def ctl(metrics_store):
+    controller = ScriberWebController(asyncio.get_running_loop(), latency_metrics_store=metrics_store)
+    try:
+        yield controller
+    finally:
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=10)
+        controller.shutdown()
+        controller.close_persistence_stores()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("injection_worker", [False, True])
-async def test_hot_path_report_persisted_only_once(tmp_path, injection_worker):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_report_persisted_only_once(ctl, metrics_store, injection_worker):
     session_id = "session-hot-path"
 
     ctl._start_hot_path_tracer(session_id)
@@ -48,7 +62,6 @@ async def test_hot_path_report_persisted_only_once(tmp_path, injection_worker):
     assert len(rows) == 1
     assert rows[0].session_id == session_id
     assert rows[0].total_ms >= 0.0
-    metrics_store.close()
 
 
 def test_hot_path_late_write_after_loop_close_is_ignored():
@@ -61,9 +74,7 @@ def test_hot_path_late_write_after_loop_close_is_ignored():
 
 
 @pytest.mark.asyncio
-async def test_hot_path_disabled_diagnostics_skip_report_and_queued_write(tmp_path, monkeypatch):
-    store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(asyncio.get_running_loop(), latency_metrics_store=store)
+async def test_hot_path_disabled_diagnostics_skip_report_and_queued_write(ctl, metrics_store, monkeypatch):
     ctl._emit_workflow_event = MagicMock()
     ctl._schedule_hot_path_metric_persist("queued", {"activation_received_to_first_paste_ms": 1})
     monkeypatch.setattr(Config, "DIAGNOSTIC_LOGGING_ENABLED", False)
@@ -74,14 +85,11 @@ async def test_hot_path_disabled_diagnostics_skip_report_and_queued_write(tmp_pa
     monkeypatch.setattr(Config, "DIAGNOSTIC_LOGGING_ENABLED", True)
     assert not ctl._emit_hot_path_report_once("disabled", required_marker=None)
     ctl._emit_workflow_event.assert_not_called()
-    assert store.latest(limit=10) == []
-    store.close()
+    assert metrics_store.latest(limit=10) == []
 
 
 @pytest.mark.asyncio
-async def test_hot_path_log_separates_encoder_transport_postprocessing_and_paste(tmp_path):
-    store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(asyncio.get_running_loop(), latency_metrics_store=store)
+async def test_hot_path_log_separates_encoder_transport_postprocessing_and_paste(ctl):
     ctl._emit_workflow_event = MagicMock()
     key = "timing"
     ctl._start_hot_path_tracer(key, start_request_timestamp_ns=1)
@@ -128,14 +136,10 @@ async def test_hot_path_log_separates_encoder_transport_postprocessing_and_paste
     assert meta["stop_requested_to_first_paste_ms"] == 13
     assert not any("unlisted_marker" in field for field in meta)
     assert len(event["message"]) < 240
-    store.close()
 
 
 @pytest.mark.asyncio
-async def test_hot_path_log_is_human_readable_and_keeps_full_report_out_of_message(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_log_is_human_readable_and_keeps_full_report_out_of_message(ctl, metrics_store):
     ctl._emit_workflow_event = MagicMock()
     session_id = "af466854-long-timing-session"
 
@@ -160,16 +164,13 @@ async def test_hot_path_log_is_human_readable_and_keeps_full_report_out_of_messa
         "provider_final_received_to_first_paste_ms",
         "measurement_count",
     }
-    await ctl._wait_for_pending_metric_writes()
+    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
     persisted = metrics_store.latest(limit=1)[0]
     assert len(persisted.segments) > len(call["meta"])
 
 
 @pytest.mark.asyncio
-async def test_hot_path_audio_frame_marker_is_persisted(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_audio_frame_marker_is_persisted(ctl, metrics_store):
     session_id = "session-audio-frame"
 
     ctl._session_id = session_id
@@ -177,7 +178,7 @@ async def test_hot_path_audio_frame_marker_is_persisted(tmp_path):
     ctl._on_audio_level(0.5, session_id=session_id)
     ctl._mark_hot_path(session_id, "first_paste")
     ctl._emit_hot_path_report_once(session_id)
-    await ctl._wait_for_pending_metric_writes()
+    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
 
     rows = metrics_store.latest(limit=10)
     assert len(rows) == 1
@@ -187,10 +188,7 @@ async def test_hot_path_audio_frame_marker_is_persisted(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_hot_path_silent_audio_frame_does_not_mark_audible_audio(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_silent_audio_frame_does_not_mark_audible_audio(ctl, metrics_store):
     session_id = "session-silent-audio-frame"
 
     ctl._session_id = session_id
@@ -198,7 +196,7 @@ async def test_hot_path_silent_audio_frame_does_not_mark_audible_audio(tmp_path)
     ctl._on_audio_level(0.0, session_id=session_id)
     ctl._mark_hot_path(session_id, "first_paste")
     ctl._emit_hot_path_report_once(session_id)
-    await ctl._wait_for_pending_metric_writes()
+    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
 
     rows = metrics_store.latest(limit=10)
     assert len(rows) == 1
@@ -207,10 +205,7 @@ async def test_hot_path_silent_audio_frame_does_not_mark_audible_audio(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_hot_path_partial_report_can_be_persisted_without_text_injection(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_partial_report_can_be_persisted_without_text_injection(ctl, metrics_store):
     session_id = "session-partial-hot-path"
 
     ctl._start_hot_path_tracer(session_id)
@@ -220,7 +215,7 @@ async def test_hot_path_partial_report_can_be_persisted_without_text_injection(t
     ctl._mark_hot_path(session_id, "session_finished")
 
     assert ctl._emit_hot_path_report_once(session_id, required_marker=None) is True
-    await ctl._wait_for_pending_metric_writes()
+    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
 
     rows = metrics_store.latest(limit=10)
     assert len(rows) == 1
@@ -231,10 +226,7 @@ async def test_hot_path_partial_report_can_be_persisted_without_text_injection(t
 
 
 @pytest.mark.asyncio
-async def test_hot_path_marks_non_empty_final_transcript_only(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_marks_non_empty_final_transcript_only(ctl, metrics_store):
     ctl.broadcast = AsyncMock()
     session_id = "session-final-token"
 
@@ -243,7 +235,7 @@ async def test_hot_path_marks_non_empty_final_transcript_only(tmp_path):
     ctl._on_transcription("", True, session_id=session_id)
     ctl._mark_hot_path(session_id, "session_finished")
     assert ctl._emit_hot_path_report_once(session_id, required_marker=None) is True
-    await ctl._wait_for_pending_metric_writes()
+    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
 
     rows = metrics_store.latest(limit=10)
     assert "activation_received_to_first_final_token_ms" not in rows[0].segments
@@ -254,7 +246,7 @@ async def test_hot_path_marks_non_empty_final_transcript_only(tmp_path):
     ctl._on_transcription("hello", True, session_id=second_id)
     ctl._mark_hot_path(second_id, "session_finished")
     assert ctl._emit_hot_path_report_once(second_id, required_marker=None) is True
-    await ctl._wait_for_pending_metric_writes()
+    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
 
     rows = metrics_store.latest(limit=10)
     latest = next(row for row in rows if row.session_id == second_id)
@@ -264,10 +256,7 @@ async def test_hot_path_marks_non_empty_final_transcript_only(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_hot_path_persists_stop_to_injection_breakdown(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_persists_stop_to_injection_breakdown(ctl, metrics_store):
     session_id = "session-stop-breakdown"
 
     ctl._start_hot_path_tracer(session_id)
@@ -283,7 +272,7 @@ async def test_hot_path_persists_stop_to_injection_breakdown(tmp_path):
     ctl._mark_hot_path(session_id, "first_paste")
 
     assert ctl._emit_hot_path_report_once(session_id) is True
-    await ctl._wait_for_pending_metric_writes()
+    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
 
     rows = metrics_store.latest(limit=10)
     latest = next(row for row in rows if row.session_id == session_id)
@@ -297,12 +286,7 @@ async def test_hot_path_persists_stop_to_injection_breakdown(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_async_stop_marks_request_before_background_finalization(tmp_path):
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(
-        loop,
-        latency_metrics_store=LatencyMetricsStore(db_path=tmp_path / "metrics.db"),
-    )
+async def test_async_stop_marks_request_before_background_finalization(ctl):
     session_id = "early-stop"
     ctl._session_id = session_id
     ctl._is_listening = True
@@ -317,13 +301,11 @@ async def test_async_stop_marks_request_before_background_finalization(tmp_path)
     assert ctl.stop_listening.await_count == 0
     await asyncio.sleep(0)
     assert ctl.stop_listening.await_count == 1
+    ctl._is_listening = False
 
 
 @pytest.mark.asyncio
-async def test_hot_path_metrics_summary_exposed(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_metrics_summary_exposed(ctl, metrics_store):
 
     metrics_store.record("a", {"hotkey_received_to_first_paste_ms": 100.0})
     metrics_store.record("b", {"hotkey_received_to_first_paste_ms": 220.0})
@@ -336,10 +318,7 @@ async def test_hot_path_metrics_summary_exposed(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_post_processing_diagnostics_are_exposed_without_transcript_text(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_post_processing_diagnostics_are_exposed_without_transcript_text(ctl):
 
     ctl._record_post_processing_diagnostic(
         {
@@ -392,10 +371,7 @@ async def test_post_processing_diagnostics_are_exposed_without_transcript_text(t
 
 
 @pytest.mark.asyncio
-async def test_hot_path_metrics_can_include_active_readiness_snapshot(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_metrics_can_include_active_readiness_snapshot(ctl):
     session_id = "session-active-readiness"
 
     ctl._start_hot_path_tracer(session_id)
@@ -421,10 +397,7 @@ async def test_hot_path_metrics_can_include_active_readiness_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_hot_path_metrics_expose_request_bound_tauri_marker_only_for_its_session(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_hot_path_metrics_expose_request_bound_tauri_marker_only_for_its_session(ctl):
     marker = {
         "schemaVersion": 1,
         "marker": "hotkey_received",
@@ -454,10 +427,7 @@ async def test_hot_path_metrics_expose_request_bound_tauri_marker_only_for_its_s
 
 
 @pytest.mark.asyncio
-async def test_overlay_commands_mark_hot_path_readiness_segments(tmp_path):
-    loop = asyncio.get_running_loop()
-    metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
-    ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
+async def test_overlay_commands_mark_hot_path_readiness_segments(ctl):
     session_id = "session-overlay-readiness"
 
     ctl._start_hot_path_tracer(session_id)

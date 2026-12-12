@@ -1,4 +1,13 @@
-import React, { createContext, useContext, useEffect, useRef, useState, useCallback, useMemo } from "react";
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  useCallback,
+  useMemo,
+} from "react";
 import {
   BACKEND_SESSION_TOKEN_REQUIRED_EVENT,
   backendSessionToken,
@@ -7,7 +16,7 @@ import {
   wsUrl,
 } from "@/lib/backend";
 import type { MicrophoneDevice } from "@/lib/api-types";
-import type { LocalPolishingModelStatus, LocalPolishingVariant } from "@/lib/api-types";
+import type { LocalPolishingProgressUpdate } from "@/lib/local-polishing";
 import type { MeetingNote, MeetingSegment, MeetingSummary, MeetingTranscriptCheckpoint } from "@/lib/api-types";
 
 type BaseWsMessage = {
@@ -134,23 +143,7 @@ export type ScriberWebSocketMessage =
       message?: string;
     })
   | (BaseWsMessage & { type: "onnx_models_updated"; modelId: string })
-  | (BaseWsMessage & {
-      type: "local_polishing_model_progress";
-      variant: LocalPolishingVariant;
-      status: LocalPolishingModelStatus;
-      operationId?: string;
-      progress?: number;
-      bytesReceived?: number;
-      bytesTotal?: number;
-      etaSeconds?: number;
-      message?: string;
-      errorCode?: string;
-      installed?: boolean;
-      active?: boolean;
-      runtimeReady?: boolean;
-      runtimeError?: string;
-      code?: string;
-    })
+  | (BaseWsMessage & LocalPolishingProgressUpdate & { type: "local_polishing_model_progress" })
   | (BaseWsMessage & { type: "meeting_state"; meeting: MeetingSummary })
   | (BaseWsMessage & { type: "meeting_segment"; meetingId: string; segment: MeetingSegment })
   | (BaseWsMessage & { type: "meeting_checkpoint"; meetingId: string; checkpoint: MeetingTranscriptCheckpoint })
@@ -213,6 +206,8 @@ export type ScriberWebSocketMessage =
     });
 
 type MessageHandler = (data: ScriberWebSocketMessage) => void;
+type Meter = "audio_level" | "meeting_audio_level";
+type Subscription = Meter | "all" | "events";
 
 export function isScriberWebSocketMessage(data: unknown): data is ScriberWebSocketMessage {
   if (!data || typeof data !== "object") {
@@ -228,7 +223,7 @@ interface WebSocketContextValue {
   /** Number of reconnection attempts */
   reconnectCount: number;
   /** Subscribe to messages with a handler - returns unsubscribe function */
-  subscribe: (handler: MessageHandler) => () => void;
+  subscribe: (handler: MessageHandler, subscription?: Subscription) => () => void;
   /** Send a message through the shared connection */
   send: (data: unknown) => void;
 }
@@ -249,218 +244,159 @@ interface WebSocketProviderProps {
   maxReconnectAttempts?: number;
 }
 
-/**
- * WebSocket Provider - Singleton connection shared across the app.
- *
- * PERFORMANCE OPTIMIZATION:
- * - Single WebSocket connection instead of 5+ per page
- * - Reduces server load and network overhead
- * - Eliminates connection setup latency when switching pages
- * - 200-400ms latency reduction on page navigation
- */
-export function WebSocketProvider({
-  children,
+type BackendSocketOptions = Omit<WebSocketProviderProps, "children"> & {
+  onMessage: MessageHandler;
+  onOpen: (reconnected: boolean) => void;
+  maxReconnectDelay?: number;
+};
+
+/** One connection per WebView. A new access token supersedes every callback and timer on the old socket. */
+export function useBackendSocket({
   path = "/ws",
   enabled = true,
   autoReconnect = true,
   reconnectDelay = 1000,
+  maxReconnectDelay = 30_000,
   maxReconnectAttempts = Infinity,
-}: WebSocketProviderProps) {
+  onMessage,
+  onOpen,
+}: BackendSocketOptions) {
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const reconnectCountRef = useRef(0);
-  const shouldReconnectRef = useRef(autoReconnect);
-  const subscribersRef = useRef<Set<MessageHandler>>(new Set());
-
   const [isConnected, setIsConnected] = useState(false);
   const [reconnectCount, setReconnectCount] = useState(0);
+  const receive = useEffectEvent(onMessage);
+  const opened = useEffectEvent(onOpen);
 
-  const clearReconnectTimeout = useCallback(() => {
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
+  useEffect(() => {
+    let timer: number | undefined;
+    let attempts = 0;
+    let openedOnce = false;
+
+    function closeCurrentSocket() {
+      window.clearTimeout(timer);
+      const old = wsRef.current;
+      wsRef.current = null;
+      old?.close();
     }
-  }, []);
 
-  const closeCurrentSocket = useCallback(() => {
-    const socket = wsRef.current;
-    wsRef.current = null;
-    socket?.close();
-  }, []);
+    function retry() {
+      if (!autoReconnect || attempts >= maxReconnectAttempts) return;
+      const delay = Math.min(reconnectDelay * 1.5 ** attempts, maxReconnectDelay);
+      setReconnectCount(++attempts);
+      timer = window.setTimeout(connect, delay);
+    }
 
-  const connect = useCallback(() => {
-    clearReconnectTimeout();
-    if (!enabled) {
-      setIsConnected(false);
+    function connect() {
       closeCurrentSocket();
-      return;
-    }
-
-    if (isBackendSessionTokenRequired() && !backendSessionToken) {
       setIsConnected(false);
-      closeCurrentSocket();
-      clearReconnectTimeout();
-      return;
-    }
-
-    // Clean up existing connection
-    closeCurrentSocket();
-
-    const scheduleReconnect = () => {
-      if (!shouldReconnectRef.current || reconnectCountRef.current >= maxReconnectAttempts) {
+      if (!enabled || (isBackendSessionTokenRequired() && !backendSessionToken)) return;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl(path));
+      } catch {
+        // Constructor errors can include the authenticated URL.
+        console.debug("Backend WebSocket unavailable.");
+        retry();
         return;
       }
-      const delay = Math.min(reconnectDelay * Math.pow(1.5, reconnectCountRef.current), 30000);
-      reconnectCountRef.current++;
-      setReconnectCount(reconnectCountRef.current);
-      reconnectTimeoutRef.current = setTimeout(() => {
-        connect();
-      }, delay);
-    };
-
-    try {
-      const ws = new WebSocket(wsUrl(path));
-
-      ws.onopen = () => {
-        if (wsRef.current !== ws) {
-          ws.close();
-          return;
-        }
-        setIsConnected(true);
-        reconnectCountRef.current = 0;
-        setReconnectCount(0);
-        void reportFrontendReady({ force: true }).catch((readyError) => {
-          console.debug("Frontend readiness beacon failed after WebSocket open.", readyError);
-        });
-      };
-
-      ws.onmessage = (event) => {
-        if (wsRef.current !== ws) {
-          return;
-        }
-        try {
-          const data = JSON.parse(event.data) as unknown;
-          if (!isScriberWebSocketMessage(data)) {
-            return;
-          }
-          // Broadcast to all subscribers
-          subscribersRef.current.forEach((handler) => {
-            try {
-              handler(data);
-            } catch (e) {
-              console.error("WebSocket handler error:", e);
-            }
-          });
-        } catch {
-          // Ignore parse errors
-        }
-      };
-
-      ws.onclose = () => {
-        if (wsRef.current !== ws) {
-          return;
-        }
-        setIsConnected(false);
-        wsRef.current = null;
-
-        scheduleReconnect();
-      };
-
-      ws.onerror = () => {
-        console.debug("WebSocket transport error; automatic reconnect is pending.");
-      };
-
       wsRef.current = ws;
-    } catch (error) {
-      console.error("WebSocket connection error:", error);
-      setIsConnected(false);
-      scheduleReconnect();
+      ws.onopen = () => {
+        if (wsRef.current !== ws) return;
+        attempts = 0;
+        setReconnectCount(0);
+        setIsConnected(true);
+        opened(openedOnce);
+        openedOnce = true;
+      };
+      ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
+        let message: unknown;
+        try {
+          message = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (isScriberWebSocketMessage(message)) receive(message);
+      };
+      ws.onerror = () => {
+        if (wsRef.current !== ws) return;
+        if (autoReconnect && attempts < maxReconnectAttempts) {
+          console.debug("WebSocket transport error; automatic reconnect is pending.");
+        }
+        ws.close();
+      };
+      ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
+        setIsConnected(false);
+        retry();
+      };
     }
-  }, [path, enabled, reconnectDelay, maxReconnectAttempts, clearReconnectTimeout, closeCurrentSocket]);
+
+    function restart() {
+      attempts = 0;
+      setReconnectCount(0);
+      connect();
+    }
+    restart();
+    window.addEventListener(BACKEND_SESSION_TOKEN_REQUIRED_EVENT, restart);
+    return () => {
+      window.removeEventListener(BACKEND_SESSION_TOKEN_REQUIRED_EVENT, restart);
+      closeCurrentSocket();
+    };
+  }, [enabled, path, autoReconnect, maxReconnectAttempts, reconnectDelay, maxReconnectDelay]);
 
   const send = useCallback((data: unknown) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(typeof data === "string" ? data : JSON.stringify(data));
     }
   }, []);
+  return { isConnected, reconnectCount, send };
+}
 
-  const subscribe = useCallback((handler: MessageHandler) => {
-    subscribersRef.current.add(handler);
-    return () => {
-      subscribersRef.current.delete(handler);
-    };
-  }, []);
-
-  // Initial connection and cleanup
-  useEffect(() => {
-    shouldReconnectRef.current = autoReconnect && enabled;
-    if (!enabled) {
-      clearReconnectTimeout();
-      closeCurrentSocket();
-      setIsConnected(false);
-      return;
-    }
-
-    connect();
-
-    return () => {
-      shouldReconnectRef.current = false;
-      clearReconnectTimeout();
-      closeCurrentSocket();
-    };
-  }, [connect, enabled, autoReconnect, clearReconnectTimeout, closeCurrentSocket]);
-
-  useEffect(() => {
-    const handleAuthStateChange = () => {
-      if (!enabled) {
-        return;
-      }
-      if (isBackendSessionTokenRequired() && !backendSessionToken) {
-        shouldReconnectRef.current = false;
-        clearReconnectTimeout();
-        closeCurrentSocket();
-        setIsConnected(false);
-        shouldReconnectRef.current = autoReconnect;
-        return;
-      }
-      shouldReconnectRef.current = autoReconnect;
-      connect();
-    };
-    window.addEventListener(BACKEND_SESSION_TOKEN_REQUIRED_EVENT, handleAuthStateChange);
-    return () => window.removeEventListener(BACKEND_SESSION_TOKEN_REQUIRED_EVENT, handleAuthStateChange);
-  }, [enabled, autoReconnect, clearReconnectTimeout, closeCurrentSocket, connect]);
-
-  const value: WebSocketContextValue = useMemo(
-    () => ({
-      isConnected,
-      reconnectCount,
-      subscribe,
-      send,
-    }),
-    [isConnected, reconnectCount, subscribe, send],
+export function WebSocketProvider({ children, ...options }: WebSocketProviderProps) {
+  const [listeners] = useState(() => ({
+    events: new Set<MessageHandler>(),
+    audio_level: new Set<MessageHandler>(),
+    meeting_audio_level: new Set<MessageHandler>(),
+  }));
+  const subscribe = useCallback(
+    (handler: MessageHandler, subscription: Subscription = "all") => {
+      const groups = [listeners.events];
+      if (subscription === "all" || subscription === "audio_level") groups.push(listeners.audio_level);
+      if (subscription === "all" || subscription === "meeting_audio_level") groups.push(listeners.meeting_audio_level);
+      for (const group of groups) group.add(handler);
+      return () => {
+        for (const group of groups) group.delete(handler);
+      };
+    },
+    [listeners],
   );
 
+  const { isConnected, reconnectCount, send } = useBackendSocket({
+    ...options,
+    onOpen() {
+      void reportFrontendReady({ force: true }).catch(() => console.debug("Frontend readiness beacon failed."));
+    },
+    onMessage(message) {
+      const type = message.type;
+      const group = type === "audio_level" || type === "meeting_audio_level" ? listeners[type] : listeners.events;
+      for (const handler of group) {
+        try {
+          handler(message);
+        } catch (error) {
+          console.error("WebSocket handler error:", error);
+        }
+      }
+    },
+  });
+  const value = useMemo(
+    () => ({ isConnected, reconnectCount, subscribe, send }),
+    [isConnected, reconnectCount, subscribe, send],
+  );
   return <WebSocketContext.Provider value={value}>{children}</WebSocketContext.Provider>;
 }
 
-/**
- * Hook to access the shared WebSocket connection.
- *
- * Usage:
- * ```tsx
- * function MyComponent() {
- *     const { isConnected, subscribe, send } = useWebSocketContext();
- *
- *     useEffect(() => {
- *         return subscribe((msg) => {
- *             if (msg.type === "audio_level") {
- *                 // Handle audio level
- *             }
- *         });
- *     }, [subscribe]);
- * }
- * ```
- */
 export function useWebSocketContext(): WebSocketContextValue {
   const context = useContext(WebSocketContext);
   if (!context) {
@@ -469,29 +405,10 @@ export function useWebSocketContext(): WebSocketContextValue {
   return context;
 }
 
-/**
- * Hook for subscribing to WebSocket messages with automatic cleanup.
- *
- * PERFORMANCE: Uses the singleton WebSocket connection, eliminating
- * per-component connection overhead.
- *
- * @param onMessage - Callback for incoming messages
- */
-export function useSharedWebSocket(onMessage: MessageHandler): { isConnected: boolean; send: (data: unknown) => void } {
+/** Only subscribe to high-rate meter samples when a view actually renders them. */
+export function useSharedWebSocket(onMessage: MessageHandler, subscription: Subscription = "events") {
   const { isConnected, subscribe, send } = useWebSocketContext();
-  const onMessageRef = useRef(onMessage);
-
-  // Keep callback ref updated
-  useEffect(() => {
-    onMessageRef.current = onMessage;
-  }, [onMessage]);
-
-  // Subscribe with stable callback
-  useEffect(() => {
-    return subscribe((data) => {
-      onMessageRef.current(data);
-    });
-  }, [subscribe]);
-
+  const receive = useEffectEvent(onMessage);
+  useEffect(() => subscribe((message) => receive(message), subscription), [subscribe, subscription]);
   return { isConnected, send };
 }

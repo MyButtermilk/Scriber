@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useRef, useState, type MouseEvent } from "react";
 import { Square } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { useI18n } from "@/i18n";
@@ -18,15 +18,17 @@ export function TranscriptStopButton({
   compact?: boolean;
 }) {
   const [isStopping, setIsStopping] = useState(false);
-  const { toast } = useToast();
   const { t } = useI18n();
+  const stopping = useRef(false);
 
-  const handleStop = async () => {
-    if (isStopping) return;
+  const handleStop = async (event: MouseEvent) => {
+    event.stopPropagation();
+    if (stopping.current) return;
+    stopping.current = true;
     setIsStopping(true);
     try {
       const res = await fetchWithTimeout(
-        apiUrl(`/api/transcripts/${transcriptId}/cancel`),
+        apiUrl(`/api/transcripts/${encodeURIComponent(transcriptId)}/cancel`),
         {
           method: "POST",
           credentials: "include",
@@ -39,6 +41,7 @@ export function TranscriptStopButton({
       onStop();
     } catch {
       toast({ title: t("Error"), description: t("Failed to stop task."), variant: "destructive" });
+      stopping.current = false;
       setIsStopping(false);
     }
   };
@@ -46,11 +49,13 @@ export function TranscriptStopButton({
   return (
     <Button
       size="sm"
-      variant="destructive"
+      variant={compact ? "ghost" : "destructive"}
       onClick={handleStop}
       disabled={isStopping}
       type="button"
-      className={compact ? "h-9 gap-1.5 px-2.5" : undefined}
+      className={
+        compact ? "h-9 gap-1.5 px-2.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" : undefined
+      }
       aria-label={t("Stop")}
     >
       {isStopping ? (

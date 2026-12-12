@@ -1,87 +1,126 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
-
+import { useRef, type ReactNode } from "react";
+import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
+import { EmptyState } from "@/components/ui/empty-state";
 import { QueryErrorState } from "@/components/ui/query-error-state";
+import { VirtualTranscriptHistory, type TranscriptHistoryGroup } from "@/components/virtual-transcript-history";
+import type { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
+import type { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { useI18n } from "@/i18n";
-import type { TranscriptHistoryViewMode } from "@/hooks/use-transcript-history-panel-state";
+import type { TranscriptHistoryItem } from "@/lib/api-types";
+import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
 import { cn } from "@/lib/utils";
 
+const historySources = {
+  mic: {
+    title: "Recent recordings",
+    singular: "recording",
+    plural: "recordings",
+    search: "Search recording history",
+    clear: "Clear recording search",
+    error: "Could not load recordings",
+    retry: "Please retry loading your recording history.",
+    noMatches: "No recordings match your search",
+    empty: "No recordings yet",
+    hint: "After you dictate, you can find, copy and export your text here.",
+    listHeight: 88,
+    gridHeight: 192,
+  },
+  file: {
+    title: "Recent files",
+    singular: "file",
+    plural: "files",
+    search: "Search file transcript history",
+    clear: "Clear file search",
+    error: "Could not load file transcripts",
+    retry: "Please retry loading your file history.",
+    noMatches: "No files match your search",
+    empty: "No file transcripts yet",
+    hint: "Transcripts appear here as soon as your files are processed.",
+    listHeight: 92,
+    gridHeight: 188,
+  },
+  youtube: {
+    title: "Recent videos",
+    singular: "video",
+    plural: "videos",
+    search: "Search YouTube transcript history",
+    clear: "Clear YouTube history search",
+    error: "Could not load recent videos",
+    retry: "Please retry loading your YouTube transcript history.",
+    noMatches: "No videos match your search",
+    empty: "No videos transcribed",
+    hint: "Find a video above, then choose Transcribe to save its text here.",
+    listHeight: 116,
+    gridHeight: 284,
+  },
+} as const;
+
 interface TranscriptHistoryPanelProps {
-  children: ReactNode;
-  className?: string;
-  emptyState: ReactNode;
-  errorDescription: string;
-  errorTitle: string;
-  isEmpty: boolean;
-  isError: boolean;
-  isLoading: boolean;
-  noMatchesState: ReactNode;
-  onRetry: () => void;
-  searchTerm: string;
-  viewMode: TranscriptHistoryViewMode;
+  source: keyof typeof historySources;
+  filters: ReturnType<typeof useTranscriptHistoryPanelState>;
+  query: ReturnType<typeof useTranscriptHistoryQuery<TranscriptHistoryItem>>;
+  items?: TranscriptHistoryItem[];
+  renderItem: (item: TranscriptHistoryItem) => ReactNode;
+  getItemGroup?: (item: TranscriptHistoryItem) => TranscriptHistoryGroup;
+}
+
+function revealPageError(error: HTMLDivElement | null) {
+  const viewport = error?.closest("[data-app-scroll-container]");
+  if (!error || !viewport) return;
+  // Prefetch may fail while the user is still several rows away. Only bring
+  // Retry into view if the error is replacing the visible loading footer.
+  const frame = requestAnimationFrame(() => {
+    const bottom = viewport.getBoundingClientRect().bottom;
+    const rect = error.getBoundingClientRect();
+    const nearEnd = Math.min(120, viewport.clientHeight / 4);
+    if (rect.top <= bottom + nearEnd && rect.bottom > bottom) {
+      error.scrollIntoView({ block: "nearest", behavior: "instant" });
+    }
+  });
+  return () => cancelAnimationFrame(frame);
 }
 
 export function TranscriptHistoryPanel({
-  children,
-  className,
-  emptyState,
-  errorDescription,
-  errorTitle,
-  isEmpty,
-  isError,
-  isLoading,
-  noMatchesState,
-  onRetry,
-  searchTerm,
-  viewMode,
+  source,
+  filters,
+  query,
+  items = query.items,
+  renderItem,
+  getItemGroup,
 }: TranscriptHistoryPanelProps) {
   const { t } = useI18n();
-  const revealRef = useRef<HTMLDivElement>(null);
-  const skeletonRef = useRef<HTMLDivElement>(null);
-
-  useLayoutEffect(() => {
-    const reveal = revealRef.current;
-    const skeleton = skeletonRef.current;
-    if (!reveal || !skeleton) return;
-
-    if (isLoading) {
-      reveal.classList.add("is-resetting");
-      reveal.classList.remove("is-revealed");
-      skeleton.classList.remove("is-pulsing");
-      void skeleton.offsetWidth;
-      reveal.classList.remove("is-resetting");
-      skeleton.classList.add("is-pulsing");
-      return;
-    }
-    reveal.classList.add("is-revealed");
-  }, [isLoading]);
-
-  const content = isLoading ? null : isError ? (
-    <QueryErrorState title={errorTitle} description={errorDescription} onRetry={onRetry} />
-  ) : isEmpty ? (
-    searchTerm ? (
-      noMatchesState
-    ) : (
-      emptyState
-    )
-  ) : (
-    children
-  );
+  const searchRef = useRef<HTMLInputElement>(null);
+  const labels = historySources[source];
+  const { viewMode, debouncedSearch, searchPending } = filters;
+  // Files in the processing queue are not repeated in the saved history.
+  const total = Math.max(0, query.total - (query.items.length - items.length));
+  const updating = searchPending || query.isPlaceholderData;
+  const showResults = items.length > 0 || (query.hasNextPage && !query.isError);
+  const showControls = Boolean(showResults || filters.searchValue || updating || query.isLoading);
 
   return (
-    <div
-      ref={revealRef}
-      className={cn("t-skel transcript-history-reveal min-w-0", viewMode === "grid" && "is-grid", className)}
-      aria-busy={isLoading}
-    >
-      <div
-        ref={skeletonRef}
-        className="t-skel-skeleton is-pulsing"
-        role={isLoading ? "status" : undefined}
-        aria-label={isLoading ? t("Loading transcripts") : undefined}
-        aria-hidden={isLoading ? undefined : true}
-      >
-        <div className={cn("transcript-history-skeleton", viewMode === "grid" && "is-grid")}>
-          {Array.from({ length: viewMode === "grid" ? 4 : 3 }, (_, index) => (
+    <>
+      <TranscriptionHistoryToolbar
+        title={t(labels.title)}
+        total={total}
+        itemLabel={t(total === 1 ? labels.singular : labels.plural)}
+        searchRef={searchRef}
+        showControls={showControls}
+        searchValue={filters.searchValue}
+        onSearchChange={filters.setSearchValue}
+        searchAriaLabel={t(labels.search)}
+        clearSearchLabel={t(labels.clear)}
+        viewMode={viewMode}
+        onViewModeChange={filters.setViewMode}
+      />
+      {query.isLoading ? (
+        <div
+          className={cn("transcript-history-skeleton", viewMode === "grid" && "is-grid")}
+          role="status"
+          aria-label={t("Loading transcripts")}
+          aria-busy="true"
+        >
+          {Array.from({ length: 3 }, (_, index) => (
             <div className="transcript-history-skeleton-item" key={index}>
               <span className="transcript-history-skeleton-mark" />
               <span className="transcript-history-skeleton-lines">
@@ -91,10 +130,52 @@ export function TranscriptHistoryPanel({
             </div>
           ))}
         </div>
-      </div>
-      <div className="t-skel-content" aria-hidden={isLoading} inert={isLoading}>
-        {content}
-      </div>
-    </div>
+      ) : (
+        <div className="transcript-history-reveal min-w-0" aria-busy={updating} inert={updating}>
+          {query.isError && !query.isFetchNextPageError && (
+            <QueryErrorState
+              title={t(labels.error)}
+              description={t(labels.retry)}
+              onRetry={() => void query.refetch()}
+            />
+          )}
+          {showResults && (
+            <VirtualTranscriptHistory
+              items={items}
+              viewMode={viewMode}
+              getItemKey={transcriptHistoryItemKey}
+              getItemGroup={getItemGroup}
+              estimateListRowHeight={labels.listHeight}
+              estimateGridRowHeight={labels.gridHeight}
+              hasMore={query.hasNextPage && !query.isError}
+              isLoadingMore={query.isFetchingNextPage}
+              onLoadMore={query.fetchNextPage}
+              renderItem={renderItem}
+            />
+          )}
+          {query.isFetchNextPageError && (
+            <QueryErrorState
+              ref={revealPageError}
+              title={t("Could not load older transcripts")}
+              description={t("Your loaded transcripts are still available.")}
+              onRetry={() => void query.fetchNextPage()}
+            />
+          )}
+          {!query.isError &&
+            !showResults &&
+            (debouncedSearch ? (
+              <EmptyState
+                title={t(labels.noMatches)}
+                onReset={() => {
+                  filters.setSearchValue("");
+                  searchRef.current?.focus();
+                }}
+              />
+            ) : (
+              <EmptyState title={t(labels.empty)} description={t(labels.hint)} />
+            ))}
+        </div>
+      )}
+    </>
   );
 }

@@ -175,6 +175,7 @@ fn blocking_backend_and_hotkey_commands_never_run_on_the_main_ui_thread() {
     assert!(super::tray_action_blocks_on_backend("restart_backend"));
     assert!(super::tray_action_blocks_on_backend(" toggle_live "));
     assert!(super::tray_action_blocks_on_backend("start_live"));
+    assert!(super::tray_action_blocks_on_backend("stop_live"));
     assert!(!super::tray_action_blocks_on_backend("hide"));
 }
 
@@ -2115,6 +2116,50 @@ fn shell_menu_item_filter_accepts_only_owned_items() {
 }
 
 #[test]
+fn classic_menu_and_tray_panel_open_the_same_workspaces() {
+    use super::win32_tray_panel_render::{build_layout, TrayPanelModel, TrayPanelView};
+
+    let panel = build_layout(&TrayPanelModel::default(), TrayPanelView::Main, 480.0);
+    for section in ["meetings", "file", "youtube", "podcasts", "settings"] {
+        let action = format!("open_{section}");
+        let page = super::TRAY_PAGES.iter().find(|page| page.action == action).unwrap();
+        assert_eq!(page.path, format!("/{section}"));
+        assert_eq!(page.menu_id, format!("scriber-open-{section}"));
+        assert!(is_shell_menu_item(page.menu_id));
+        assert!(!is_shell_menu_item(&action));
+        assert_eq!(panel.action(panel.target_for(&action)), Some(action.as_str()));
+    }
+    assert!(!is_shell_menu_item("scriber-open-unknown"));
+}
+
+#[test]
+fn tray_previews_stay_plain_and_only_current_available_text_can_be_copied() {
+    let payload = serde_json::json!({"items":[
+        {"id":"../unsafe","status":"completed","preview":"ignored"},
+        {"id":"waiting","status":"processing","preview":"ignored"},
+        {"id":"one","type":"mic","status":"completed","preview":"  Tea\n\t&\u{202e} Coffee\u{0}  ","duration":"00:12","contentAvailable":true},
+        {"id":"one","status":"completed","preview":"duplicate"},
+        {"id":"empty","status":"completed","contentAvailable":false,"title":"Do not substitute a title"},
+        {"id":"missing","status":"completed","contentUnavailable":true,"contentAvailable":true,"preview":"Stale cached text"},
+        {"id":"long","type":"youtube","status":"completed","preview":"🎤".repeat(90),"contentAvailable":true}
+    ]});
+    let items = super::recent_menu_entries(&payload, true).unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].id, "one");
+    assert_eq!(items[0].label, "Tea & Coffee");
+    assert_eq!(items[0].detail, "Mikrofon  ·  00:12");
+    assert!(items[0].available);
+    assert!(!items[1].available);
+    assert_eq!(items[1].label, "Leeres Transkript");
+    assert!(!items[2].available);
+    assert_eq!(items[2].label, "Transkript nicht verfügbar");
+    assert_eq!(items[3].label.chars().count(), 72);
+    assert!(items[3].label.ends_with('…'));
+    assert!(super::recent_menu_entries(&serde_json::json!({}), false).is_none());
+    assert_eq!(super::UPDATES_SETTINGS_PATH, "/settings#settings-updates");
+}
+
+#[test]
 fn recent_transcript_ids_filter_invalid_ids_status_and_limit() {
     let mut items = vec![
         serde_json::json!({
@@ -2330,6 +2375,67 @@ fn ico_frame_parser_rejects_out_of_bounds_resource_data() {
 
     let error = ico_resource_bits_for_size(&ico, 32).expect_err("invalid resource range");
     assert!(error.contains("outside the ICO resource"));
+}
+
+#[test]
+fn tray_mic_actions_never_reinterpret_a_stop_as_a_start() {
+    use super::TrayMicCommand;
+    for (action, path) in [
+        ("start_live", "/api/live-mic/start"),
+        (" stop_live ", "/api/live-mic/stop-request"),
+        ("toggle_live", "/api/live-mic/toggle"),
+    ] {
+        assert_eq!(TrayMicCommand::from_action(action).unwrap().path(), path);
+    }
+    assert!(TrayMicCommand::from_action("open_meetings").is_none());
+    assert!(super::is_shell_menu_item(super::MENU_ITEM_STOP_LIVE));
+}
+
+#[test]
+fn meeting_and_mic_status_clear_only_their_own_activity() {
+    use super::TrayMeetingState;
+    let mut state = TrayStatusInner::default();
+    state.apply_recording_status(true, Some("meeting-recording"));
+    state.apply_recording_status(false, Some("idle"));
+    let meeting = TrayStatus::from(&state);
+    assert!(!meeting.recording_active);
+    assert_eq!(meeting.meeting_state, Some(TrayMeetingState::Recording));
+    assert_eq!(tray_icon_kind(&meeting), TrayIconKind::Recording);
+    assert_eq!(
+        tray_tooltip(&meeting, UiLocale::De),
+        "Scriber zeichnet das Meeting auf"
+    );
+    let payload = serde_json::to_value(&meeting).unwrap();
+    assert_eq!(payload["meetingState"], "recording");
+    assert_eq!(payload["recordingActive"], false);
+
+    state.apply_recording_status(true, Some("meeting-paused"));
+    state.apply_recording_status(false, Some("meeting-unknown"));
+    let paused = TrayStatus::from(&state);
+    assert_eq!(tray_icon_kind(&paused), TrayIconKind::Normal);
+    assert_eq!(tray_tooltip(&paused, UiLocale::En), "Scriber · Meeting paused");
+
+    state.apply_recording_status(true, Some("recording"));
+    state.apply_recording_status(false, Some("meeting-finalizing"));
+    assert_eq!(state.meeting_state, Some(TrayMeetingState::Processing));
+    state.apply_recording_status(false, Some("meeting-idle"));
+    assert_eq!(state.meeting_state, None);
+    assert!(state.recording_active);
+    assert_eq!(state.recording_mode, "recording");
+}
+
+#[test]
+fn a_hidden_overlay_does_not_remove_the_stop_retry() {
+    let mut state = TrayStatusInner::default();
+    state.apply_recording_status(true, Some("cleanup"));
+    state.apply_overlay_status(false, "idle");
+    assert_eq!(state.recording_mode, "cleanup");
+    assert!(state.recording_active);
+
+    state.apply_recording_status(false, Some("idle"));
+    assert!(!state.recording_active);
+    state.apply_overlay_status(true, "recording");
+    assert_eq!(state.recording_mode, "recording");
 }
 
 #[test]

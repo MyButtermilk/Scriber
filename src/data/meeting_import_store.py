@@ -4,9 +4,7 @@ import json
 import re
 import sqlite3
 import threading
-import weakref
 from collections.abc import Iterable
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -15,7 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from src.runtime.paths import database_path
-from src.runtime.sqlite_guard import GuardedConnection
+from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
 
 
 # Keep the established ``str(member)`` representation; SQLite stores ``.value``.
@@ -265,7 +263,7 @@ class MeetingImportRecord:
         }
 
 
-class MeetingImportStore:
+class MeetingImportStore(ThreadLocalSQLiteStore):
     """Durable state machine for two-phase Meeting recording imports.
 
     Paths stored here are always relative to ``SCRIBER_DATA_DIR``. The first
@@ -275,69 +273,9 @@ class MeetingImportStore:
     """
 
     def __init__(self, db_path: Path | None = None):
-        self._db_path = db_path or database_path()
+        super().__init__(db_path or database_path(), foreign_keys=True, explicit_transactions=True)
         self._lock = threading.RLock()
-        self._thread_local = threading.local()
-        self._connections: list[sqlite3.Connection] = []
-        self._connections_lock = threading.Lock()
-        self._connection_generation = 0
-        self._connection_finalizer = weakref.finalize(
-            self,
-            self._close_connection_list,
-            self._connections,
-            self._connections_lock,
-        )
         self.init_schema()
-
-    @staticmethod
-    def _close_connection_list(
-        connections: list[sqlite3.Connection],
-        connections_lock: threading.Lock | None = None,
-    ) -> None:
-        if connections_lock is None:
-            pending = list(connections)
-            connections.clear()
-        else:
-            with connections_lock:
-                pending = list(connections)
-                connections.clear()
-        for connection in pending:
-            with suppress(Exception):
-                connection.close()
-
-    def _connect(self) -> sqlite3.Connection:
-        connection = getattr(self._thread_local, "conn", None)
-        if (
-            connection is None
-            or getattr(self._thread_local, "connection_generation", -1) != self._connection_generation
-        ):
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(
-                self._db_path,
-                timeout=30.0,
-                check_same_thread=False,
-                isolation_level=None,
-                factory=GuardedConnection,
-            )
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
-            connection.execute("PRAGMA foreign_keys=ON")
-            connection.execute("PRAGMA cache_size=-512")
-            self._thread_local.conn = connection
-            self._thread_local.connection_generation = self._connection_generation
-            with self._connections_lock:
-                self._connections.append(connection)
-        return connection
-
-    def close(self) -> None:
-        with self._connections_lock:
-            connections = list(self._connections)
-            self._connections.clear()
-            self._connection_generation += 1
-        self._close_connection_list(connections)
-        self._thread_local.conn = None
-        self._thread_local.connection_generation = self._connection_generation
 
     def init_schema(self) -> None:
         statuses = ",".join(f"'{status.value}'" for status in MeetingImportStatus)

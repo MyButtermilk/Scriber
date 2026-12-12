@@ -1,4 +1,4 @@
-import type { OverlayVisualizerStyle, SettingsResponse } from "@/lib/api-types";
+import { OVERLAY_VISUALIZER_STYLES, type OverlayVisualizerStyle, type SettingsResponse } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 
@@ -20,8 +20,12 @@ export function normalizeVisualizerBarCount(value: unknown, fallback = DEFAULT_V
   return Math.max(MIN_VISUALIZER_BAR_COUNT, Math.min(MAX_VISUALIZER_BAR_COUNT, Math.round(numeric)));
 }
 
+export function isOverlayVisualizerStyle(value: unknown): value is OverlayVisualizerStyle {
+  return OVERLAY_VISUALIZER_STYLES.some((style) => value === style);
+}
+
 export function normalizeOverlayVisualizerStyle(value: unknown): OverlayVisualizerStyle {
-  return value === "energy_wave" || value === "blue_flame" ? value : DEFAULT_OVERLAY_VISUALIZER_STYLE;
+  return isOverlayVisualizerStyle(value) ? value : DEFAULT_OVERLAY_VISUALIZER_STYLE;
 }
 
 export async function loadVisualizerSettings(signal?: AbortSignal): Promise<VisualizerSettings> {
@@ -34,8 +38,4 @@ export async function loadVisualizerSettings(signal?: AbortSignal): Promise<Visu
     barCount: normalizeVisualizerBarCount(settings.visualizerBarCount),
     overlayStyle: normalizeOverlayVisualizerStyle(settings.overlayVisualizerStyle),
   };
-}
-
-export async function loadVisualizerBarCount(signal?: AbortSignal): Promise<number> {
-  return (await loadVisualizerSettings(signal)).barCount;
 }

@@ -363,6 +363,15 @@ interface TimedLine {
   rest: string;
 }
 
+interface TimedSpeech {
+  startSeconds: number;
+  startLabel: string;
+  speaker?: string;
+  text: string;
+}
+
+type TranscriptSource = { timed: false; lines: string[] } | { timed: true; lines: (string | TimedSpeech)[] };
+
 interface SegmentSpan {
   index: number;
   offset: number;
@@ -646,7 +655,7 @@ function unionStems(sentences: readonly SentenceUnit[], from: number, to: number
 }
 
 function segmentRunIntoBlocks(
-  segments: readonly { startSeconds: number; startLabel: string; text: string }[],
+  segments: readonly TimedSpeech[],
   speaker: string | undefined,
   continuedTurn: boolean,
 ): TranscriptBlock[] {
@@ -859,11 +868,17 @@ function segmentRunIntoBlocks(
   });
 }
 
-function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): TranscriptBlock[] {
+/** Read just the source lines and labels. Sentence reflow is deferred until the original is displayed. */
+export function prepareTranscriptSource(text: string): TranscriptSource {
+  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
+  const lines = normalized.trim() ? normalized.split("\n") : [];
+  if (!normalized.includes("[")) return { timed: false, lines };
+  const timed = lines.map(parseTimedLine);
   // Named labels are accepted when the whole transcript is diarized or the
   // name recurs. A lone "Here is the thing: ..." in an undiarized transcript
   // therefore stays ordinary text. Generic "Speaker N" labels always count.
   const timedLines = timed.filter((entry): entry is TimedLine => entry !== null);
+  if (!timedLines.length) return { timed: false, lines };
   const everyLineLabelled = timedLines.every((entry) => entry.candidateSpeaker !== null);
   const labelCounts = new Map<string, number>();
   for (const entry of timedLines) {
@@ -873,12 +888,37 @@ function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): T
   }
   const acceptsLabel = (label: string) =>
     GENERIC_SPEAKER.test(label) || everyLineLabelled || (labelCounts.get(label) ?? 0) >= 2;
+  return {
+    timed: true,
+    lines: timed.map((entry, index) => {
+      if (!entry) return lines[index];
+      const { startSeconds, startLabel, candidateSpeaker } = entry;
+      const speaker = candidateSpeaker && acceptsLabel(candidateSpeaker) ? candidateSpeaker : undefined;
+      return { startSeconds, startLabel, speaker, text: speaker ? entry.candidateText : entry.rest };
+    }),
+  };
+}
 
+export function countWords(text: string): number {
+  return text.match(/\S+/g)?.length ?? 0;
+}
+
+export function countTranscriptWords(source: TranscriptSource): number {
+  let total = 0;
+  for (const line of source.lines) {
+    if (typeof line !== "string") total += countWords(line.text);
+    else if (!source.timed) total += countWords(LEGACY_SPEAKER_LINE.exec(line)?.[2] ?? line);
+    else total += countWords(line);
+  }
+  return total;
+}
+
+function parseCanonicalLines(lines: (string | TimedSpeech)[]): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   let pendingRun: {
     speaker: string | undefined;
     continuedTurn: boolean;
-    segments: Array<{ startSeconds: number; startLabel: string; text: string }>;
+    segments: TimedSpeech[];
   } | null = null;
   let current: TranscriptBlock | null = null;
   // A blank line ends merging, so explicit paragraphs survive. Untimed lines
@@ -896,9 +936,8 @@ function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): T
     pendingRun = null;
   };
 
-  lines.forEach((line, index) => {
-    const entry = timed[index];
-    if (!entry) {
+  lines.forEach((line) => {
+    if (typeof line === "string") {
       flushPendingRun();
       if (!line.trim()) {
         mergeable = false;
@@ -914,31 +953,14 @@ function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): T
       return;
     }
 
-    const speaker = entry.candidateSpeaker && acceptsLabel(entry.candidateSpeaker) ? entry.candidateSpeaker : undefined;
-    const text = speaker ? entry.candidateText : entry.rest;
-    const samePendingRun = pendingRun !== null && mergeable && pendingRun.speaker === speaker;
-
-    if (samePendingRun && pendingRun) {
-      pendingRun.segments.push({
-        startSeconds: entry.startSeconds,
-        startLabel: entry.startLabel,
-        text,
-      });
+    const { speaker } = line;
+    if (pendingRun && mergeable && pendingRun.speaker === speaker) {
+      pendingRun.segments.push(line);
     } else {
       flushPendingRun();
       const continuedTurn =
         current !== null && mergeable && current.startLabel !== undefined && current.speaker === speaker;
-      pendingRun = {
-        speaker,
-        continuedTurn,
-        segments: [
-          {
-            startSeconds: entry.startSeconds,
-            startLabel: entry.startLabel,
-            text,
-          },
-        ],
-      };
+      pendingRun = { speaker, continuedTurn, segments: [line] };
     }
     mergeable = true;
   });
@@ -977,13 +999,10 @@ function parseParagraphs(lines: string[]): TranscriptBlock[] {
 }
 
 /** Parse stored transcript text into display blocks without losing words or line breaks. */
-export function parseTranscriptContent(text: string): TranscriptBlock[] {
-  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
-  if (!normalized.trim()) return [];
-  const lines = normalized.split("\n");
-  const timed = lines.map(parseTimedLine);
-  if (timed.some((entry) => entry !== null)) return parseCanonicalLines(lines, timed);
-  return parseParagraphs(lines);
+export function parseTranscriptContent(input: string | TranscriptSource | null | undefined): TranscriptBlock[] {
+  if (!input) return [];
+  const source = typeof input === "string" ? prepareTranscriptSource(input) : input;
+  return source.timed ? parseCanonicalLines(source.lines) : parseParagraphs(source.lines);
 }
 
 /** The number in a generic `Speaker N` label, or null for a named speaker. */
@@ -1024,42 +1043,36 @@ export function speakerColorIndex(speaker: string | number | undefined | null, c
   return ((key % size) + size) % size;
 }
 
-/** Case- and accent-insensitive form of one character (`ü` → `u`, `ß` → `ss`). */
-function foldCharacter(character: string): string {
-  return character.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/ß/g, "ss");
-}
-
+/** Fold in bulk, preserving the per-character sigma used by the search index. */
 export function foldSearchText(value: string): string {
-  let result = "";
-  for (const character of value) result += foldCharacter(character);
-  return result;
+  return value.normalize("NFD").replace(/\p{M}/gu, "").replaceAll("Σ", "σ").toLowerCase().replaceAll("ß", "ss");
 }
 
 export interface FoldedText {
   folded: string;
-  /** Original start offset for each folded UTF-16 unit. */
-  starts: number[];
-  /** Original exclusive end offset for each folded UTF-16 unit. */
-  ends: number[];
+  /** Only needed if a match cannot use the original UTF-16 offsets directly. */
+  starts?: Uint32Array;
+  ends?: Uint32Array;
 }
 
 function foldWithOffsets(value: string): FoldedText {
-  let folded = "";
-  const starts: number[] = [];
-  const ends: number[] = [];
+  const folded = foldSearchText(value);
+  // Expansions and combining marks can cancel out in the total length.
+  // Supplementary characters must stay intact even for a partial match.
+  if (folded.length === value.length && !/\p{M}|[\u{10000}-\u{10ffff}]/u.test(value)) return { folded };
+
+  const starts = new Uint32Array(folded.length);
+  const ends = new Uint32Array(folded.length);
   let offset = 0;
+  let position = 0;
   for (const character of value) {
     const end = offset + character.length;
-    const piece = foldCharacter(character);
-    if (piece) {
-      folded += piece;
-      for (let index = 0; index < piece.length; index += 1) {
-        starts.push(offset);
-        ends.push(end);
-      }
-    } else if (ends.length) {
-      // A combining mark belongs to the previous visible character.
-      ends[ends.length - 1] = end;
+    const width = character.charCodeAt(0) < 128 ? 1 : foldSearchText(character).length;
+    if (!width && position) ends[position - 1] = end; // Attach a combining mark to the preceding character.
+    for (let index = 0; index < width; index++) {
+      starts[position] = offset;
+      ends[position] = end;
+      position++;
     }
     offset = end;
   }
@@ -1082,8 +1095,8 @@ export function findPreparedTranscriptMatches(index: readonly FoldedText[], quer
     while (from <= folded.length - needle.length) {
       const position = folded.indexOf(needle, from);
       if (position < 0) break;
-      const start = starts[position];
-      const end = ends[position + needle.length - 1];
+      const start = starts?.[position] ?? position;
+      const end = ends?.[position + needle.length - 1] ?? position + needle.length;
       // One original character can fold to several units (ß → ss).
       if (start >= lastEnd) {
         matches.push({ blockIndex, start, end });
@@ -1100,9 +1113,7 @@ export function findTranscriptMatches(blocks: readonly TranscriptBlock[], query:
   return findPreparedTranscriptMatches(prepareTranscriptSearchIndex(blocks), query);
 }
 
-/** Wrap-around step through `total` matches. */
-export function cycleMatchIndex(current: number, total: number, direction: 1 | -1): number {
-  if (total <= 0) return -1;
-  if (current < 0 || current >= total) return direction === 1 ? 0 : total - 1;
-  return (((current + direction) % total) + total) % total;
+/** Resolve all keys pressed since the last query edit against its actual result count. */
+export function wrappedMatchIndex(steps: number, total: number): number {
+  return total > 0 ? ((steps % total) + total) % total : -1;
 }

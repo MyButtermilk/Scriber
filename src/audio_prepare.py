@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO
 from uuid import uuid4
 
 from src.core.provider_audio_formats import (
@@ -278,7 +278,7 @@ def probe_audio_input_file(
     duration_ms: int | None = None
     if isinstance(format_info, Mapping):
         try:
-            duration = float(format_info.get("duration"))
+            duration = float(format_info.get("duration") or 0)
         except TypeError, ValueError:
             duration = 0.0
         if math.isfinite(duration) and duration > 0:
@@ -535,7 +535,7 @@ async def prepare_provider_audio_file(
 
 @asynccontextmanager
 async def prepare_provider_wav_stream(
-    wav_source: BinaryIO,
+    wav_source: IO[bytes],
     *,
     provider: str,
     model: str,

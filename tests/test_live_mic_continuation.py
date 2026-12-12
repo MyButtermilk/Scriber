@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
@@ -1021,6 +1021,94 @@ async def test_push_to_talk_release_before_delayed_press_cannot_start_capture(co
         assert pressed.status == 200
         assert not continuation.pipelines
         assert web_api._audio_admission_owner(ctl).current is None
+
+
+@pytest.mark.asyncio
+async def test_delayed_overlay_stop_does_not_cancel_a_queued_successor(continuation):
+    ctl = continuation.controller
+    first, record = await continuation.start("Eins.")
+    first.native_gate.clear()
+    finalizer = continuation.stop()
+    await asyncio.wait_for(first.stop_started.wait(), 2)
+
+    command = LiveMicStartCommand(post_process=True, tauri_hotkey_marker=None, provider_replay_activation=False)
+    await ctl.start_live_mic(command)
+    assert ctl.get_state()["micStartPending"] is True
+    late = ctl.request_live_mic_stop(expected_session_id=record.id)
+    assert late.status == 202
+    assert late.payload["alreadyFinalizing"]
+    assert ctl.get_state()["micStartPending"] is True
+
+    continuation.pipeline_created.clear()
+    first.native_gate.set()
+    await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+    successor = continuation.pipelines[-1]
+    assert successor is not first
+    successor.provider_gate.set()
+    await asyncio.wait_for(successor.ready.wait(), 2)
+    first.provider_gate.set()
+    await finalizer
+
+
+@pytest.mark.asyncio
+async def test_scoped_stop_rechecks_ownership_after_waiting_for_capture(continuation, monkeypatch):
+    ctl = continuation.controller
+    first, record = await continuation.start("Eins.")
+    first.provider_gate.set()
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    continuation.cleanup_gates.append(release)
+    finalize = ctl._stop_listening_session
+
+    async def delayed_finalizer(stop_owner, *, expected_session_id):
+        if expected_session_id:
+            waiting.set()
+            await release.wait()
+        return await finalize(stop_owner, expected_session_id=expected_session_id)
+
+    monkeypatch.setattr(ctl, "_stop_listening_session", delayed_finalizer)
+    outcome = ctl.request_live_mic_stop(expected_session_id=record.id)
+    assert outcome.payload["stopScheduled"]
+    delayed = ctl._background_stop_task
+    continuation.stop_tasks.append(delayed)
+    await asyncio.wait_for(waiting.wait(), 2)
+
+    # A different control finishes the first capture before the scheduled
+    # overlay finalizer actually gets to run.
+    await asyncio.wait_for(ctl.stop_listening(), 2)
+    second, successor = await continuation.start("Zwei.")
+    second.provider_gate.set()
+    release.set()
+    await asyncio.wait_for(delayed, 2)
+    assert ctl._session_id == successor.id
+    assert ctl._is_listening
+    assert not second.stop_started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_delayed_overlay_stop_cannot_stop_a_new_dictation(continuation):
+    ctl = continuation.controller
+    app = web.Application()
+    register_live_mic_routes(app, control=ctl, replay=MagicMock(pending_activation=False))
+    first, old_record = await continuation.start("Vorher.")
+    first.provider_gate.set()
+    await asyncio.wait_for(continuation.stop(), 2)
+    second, current_record = await continuation.start("Nachher.")
+    second.provider_gate.set()
+    async with TestClient(TestServer(app)) as client:
+        stale = await client.post("/api/live-mic/stop-request", json={"expectedSessionId": old_record.id})
+        assert stale.status == 409
+        assert ctl._is_listening
+        assert ctl._session_id == current_record.id
+        assert not second.stop_started.is_set()
+
+        # The Windows shell formats the same UUID with hyphens.
+        current = await client.post(
+            "/api/live-mic/stop-request", json={"expectedSessionId": str(UUID(current_record.id))}
+        )
+        assert current.status == 202
+        assert (await current.json())["stopAccepted"]
+        await asyncio.wait_for(second.stop_started.wait(), 2)
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -30,7 +30,6 @@ export function FileTranscriptRetryButton({
   resumeAvailable?: boolean;
 }) {
   const { t } = useI18n();
-  const { toast } = useToast();
   const client = useQueryClient();
   const [, setLocation] = useLocation();
   const busy = useRef(false);
@@ -182,11 +181,7 @@ export function FileTranscriptRetryButton({
         type="button"
         variant="outline"
         size="sm"
-        className={
-          compact
-            ? "h-7 min-w-0 max-w-full gap-1 rounded-full px-2.5 text-ui-micro"
-            : "min-w-0 max-w-full gap-1.5 rounded-full"
-        }
+        className={compact ? "min-w-0 max-w-full gap-1 px-2.5 text-ui-micro" : "min-w-0 max-w-full gap-1.5"}
         onClick={retry}
         disabled={state !== "idle"}
         aria-busy={state === "pending"}

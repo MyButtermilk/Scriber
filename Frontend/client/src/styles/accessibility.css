@@ -1,0 +1,110 @@
+/* Windows contrast themes replace fills and shadows. Keep state visible independently of focus. */
+@media (forced-colors: active) {
+  :is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px dashed CanvasText !important;
+    outline-offset: 2px;
+  }
+
+  :is(
+    [aria-current],
+    [aria-pressed="true"],
+    [aria-checked="true"][role="radio"],
+    [role="option"][aria-selected="true"],
+    [role="tab"][aria-selected="true"],
+    .ui-selection-toggle[data-state="on"]
+  ) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .neu-nav-active,
+  .settings-nav a[aria-current],
+  .segmented-control > button[aria-pressed="true"],
+  .ui-selection-toggle[data-state="on"],
+  .t-check[aria-checked="true"],
+  .recorder-trigger:enabled .recorder-disc,
+  .meeting-start-bar button:enabled,
+  mark {
+    forced-color-adjust: none;
+    color: HighlightText !important;
+    background: Highlight !important;
+    box-shadow: none;
+  }
+
+  .neu-nav-active > :is(svg, span) {
+    color: inherit;
+    background: transparent;
+  }
+
+  /* Chromium maps every custom highlight to Highlight in contrast mode.
+     Keep document text on the user's own canvas and distinguish the hits. */
+  .transcript-detail-page[data-searching] .transcript-content p {
+    forced-color-adjust: none;
+    color: CanvasText;
+    background-color: Canvas;
+  }
+  .transcript-find-match:not([data-active]) {
+    background: Canvas !important;
+    color: CanvasText !important;
+    text-decoration: underline dotted;
+  }
+  .transcript-content ::highlight(scriber-transcript-hits) {
+    background-color: Canvas;
+    color: CanvasText;
+    text-decoration: underline dotted;
+  }
+  .transcript-content ::highlight(scriber-transcript-current) {
+    background-color: Highlight;
+    color: HighlightText;
+    text-decoration: underline;
+  }
+
+  .impact-echo-switch {
+    forced-color-adjust: none;
+    color: ButtonText;
+    background: Canvas;
+  }
+  .impact-echo-switch::before {
+    border: 2px solid currentColor;
+    background: Canvas;
+  }
+  .impact-echo-switch[data-state="checked"]::before {
+    background: Highlight;
+  }
+  .impact-echo-switch__thumb {
+    color: inherit;
+    background: currentColor;
+    box-shadow: none;
+  }
+  .impact-echo-switch[data-state="checked"] .impact-echo-switch__thumb {
+    background: HighlightText;
+    color: Highlight;
+  }
+  .impact-echo-switch:disabled {
+    color: GrayText;
+    opacity: 1;
+  }
+  .impact-echo-switch:disabled::before {
+    background: Canvas;
+  }
+  .impact-echo-switch:disabled[data-state="checked"] .impact-echo-switch__thumb {
+    color: Canvas;
+    background: GrayText;
+  }
+
+  .t-check {
+    border: 1px solid ButtonText;
+  }
+  .recorder-status::before {
+    background: CanvasText;
+  }
+  .recorder-ribbon,
+  .recorder-halo,
+  .segmented-control::before {
+    display: none;
+  }
+  .meetings-page .meeting-start-bar {
+    background: Canvas;
+    border-bottom: 1px solid CanvasText;
+  }
+}

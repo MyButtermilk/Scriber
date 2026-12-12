@@ -13,7 +13,7 @@ import tempfile
 import time
 import wave
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 # Repository imports intentionally follow the sys.path bootstrap above.
+from scripts.frontend_accessibility import (  # noqa: E402
+    inspect_accessibility,
+    inspect_keyboard,
+    press_key,
+    text_contrast,
+)
 from scripts.measure_history_scroll_baseline import (  # noqa: E402
     CdpClient,
     connect_to_browser,
@@ -31,27 +37,25 @@ from scripts.measure_history_scroll_baseline import (  # noqa: E402
     resolve_browser_path,
     start_browser,
     start_vite,
+    terminate_process as terminate_process_parent,
     transcript_item,
     wait_http,
-)
-from scripts.measure_history_scroll_baseline import (  # noqa: E402
-    terminate_process as terminate_process_parent,
 )
 
 ROUTE_EXPECTATIONS: dict[str, list[str]] = {
     "/": ["Live Transcription", "Recent Recordings"],
     "/youtube": ["YouTube transcription", "Recent videos"],
     "/file": ["File transcription", "Recent files"],
+    "/podcasts": ["Podcasts", "Your subscriptions", "Der Markt am alten Hafen"],
     "/meetings": ["Meeting workspace", "Meetings", "Start meeting"],
     "/debug": [
         "Debug Console",
         "ui-debug-sample.log",
         "Debug console sample error",
-        "Clear logs",
-        "Auto scroll",
-        "Newest first",
+        "Support bundle",
+        "All levels",
     ],
-    "/settings": ["Settings", "Speech-to-text provider", "API keys"],
+    "/settings": ["Settings", "Microphone input", "Recording control"],
     "/transcript/mic-00001": ["Synthetic Recording 00002", "Summary", "Transcript"],
     "/transcript/file-00001": ["Synthetic File 00002", "Summary", "Transcript"],
     "/transcript/youtube-processing-smoke": [
@@ -72,13 +76,25 @@ ROUTE_EXPECTATIONS: dict[str, list[str]] = {
     ],
 }
 
-FAST_TAB_SWITCH_SEQUENCE = ["/youtube", "/file", "/meetings", "/settings", "/", "/youtube", "/meetings", "/file", "/"]
+FAST_TAB_SWITCH_SEQUENCE = [
+    "/youtube",
+    "/file",
+    "/podcasts",
+    "/meetings",
+    "/settings",
+    "/",
+    "/youtube",
+    "/meetings",
+    "/file",
+    "/",
+]
 
 PRIMARY_TAB_SHELLS = [
     ("/", "live-mic"),
     ("/meetings", "meetings"),
     ("/youtube", "youtube"),
     ("/file", "file"),
+    ("/podcasts", "podcasts"),
     ("/debug", "console"),
     ("/settings", "settings"),
 ]
@@ -108,15 +124,21 @@ def terminate_process_tree(process: Any) -> None:
     terminate_process_parent(process)
 
 
+PODCAST_TRANSCRIPT_ID = "c" * 32
+
+
 class FrontendSmokeBackend:
     def __init__(self, *, port: int, item_count: int) -> None:
         self.port = port
         self.item_count = item_count
+        self.layout_examples = False
         self.runner: web.AppRunner | None = None
         self.request_log: list[dict[str, Any]] = []
         self.settings = self._default_settings()
         self.websockets: set[web.WebSocketResponse] = set()
         self.session_token_required = False
+        self.health_ready = True
+        self.fail_older_recordings = False
         self.session_token = "smoke-session-token"
         self.transcript_detail_counts: dict[str, int] = {}
         self.transcript_exports: list[dict[str, str]] = []
@@ -126,6 +148,9 @@ class FrontendSmokeBackend:
         self.cancel_counts: dict[str, int] = {}
         self.settings_patches: list[dict[str, Any]] = []
         self.settings_get_count = 0
+        self.podcast_streams: list[str] = []
+        self.podcast_progress: list[dict[str, Any]] = []
+        self.podcast_reads: list[str] = []
         self.live_mic_state: dict[str, Any] = {
             "apiVersion": "1",
             "type": "state",
@@ -140,11 +165,15 @@ class FrontendSmokeBackend:
             "micStartPending": False,
         }
         self.live_mic_controls: list[str] = []
+        self.live_mic_stop_targets: list[str | None] = []
+        self.live_mic_stop_received = asyncio.Event()
+        self.live_mic_state_reads = 0
         self.runtime_logs_deleted = False
         self.support_bundle_count = 0
         self.file_uploads: list[dict[str, Any]] = []
         self.file_preparation_gate: asyncio.Event | None = None
         self.runtime_logs_count = 0
+        self.diagnostic_requests = 0
         self.youtube_search_requests: list[str] = []
         self.youtube_transcribe_requests: list[dict[str, Any]] = []
         self.autostart_enabled = False
@@ -236,6 +265,12 @@ class FrontendSmokeBackend:
         app = web.Application(middlewares=[cors_middleware])
         app.router.add_get("/api/health", self.health)
         app.router.add_get("/api/settings", self.get_settings)
+        app.router.add_get("/api/podcasts", self.podcasts)
+        app.router.add_get("/api/podcasts/subscriptions/{id}/episodes", self.podcast_episodes)
+        app.router.add_get("/api/podcasts/episodes/{id}/audio", self.podcast_audio)
+        app.router.add_patch("/api/podcasts/episodes/{id}", self.podcast_mark)
+        app.router.add_get("/api/podcasts/transcripts/{id}", self.podcast_for_transcript)
+        app.router.add_post("/api/podcasts/transcripts/{id}/read", self.podcast_read)
         app.router.add_put("/api/settings", self.put_settings)
         app.router.add_get("/api/state", self.live_mic_get_state)
         app.router.add_post("/api/live-mic/start", self.live_mic_start)
@@ -247,6 +282,7 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/runtime", self.runtime)
         app.router.add_post("/api/runtime/frontend-ready", self.frontend_ready)
         app.router.add_get("/api/onnx/models", self.local_models)
+        app.router.add_get("/api/local-polishing/models", self.local_models)
         app.router.add_get("/api/meetings", self.meetings)
         app.router.add_get("/api/meeting-imports", self.list_meeting_imports)
         app.router.add_post("/api/meeting-imports", self.create_meeting_import)
@@ -286,8 +322,9 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/meetings/{meeting_id}/deliveries", self.meeting_delivery_list)
         app.router.add_post("/api/meetings/{meeting_id}/deliveries", self.meeting_delivery)
         app.router.add_put("/api/meetings/{meeting_id}/notes", self.meeting_note)
+        app.router.add_post("/api/meetings/{meeting_id}/notes", self.meeting_note)
         app.router.add_patch("/api/meetings/{meeting_id}/action-items/{item_id}", self.meeting_action_item)
-        app.router.add_patch("/api/meetings/{meeting_id}/speakers/{speaker_id}", self.meeting_speaker)
+        app.router.add_patch("/api/meetings/{meeting_id}/speakers/{speaker_id}/attendee", self.meeting_speaker)
         app.router.add_patch("/api/meetings/{meeting_id}/segments/{segment_id}", self.meeting_segment_edit)
         app.router.add_post("/api/meetings/{meeting_id}/segments/{segment_id}/undo", self.meeting_segment_undo)
         app.router.add_get("/api/meetings/{meeting_id}/export/{format}", self.meeting_export)
@@ -304,10 +341,12 @@ class FrontendSmokeBackend:
         app.router.add_post("/api/youtube/transcribe", self.youtube_transcribe)
         app.router.add_post("/api/file/transcribe", self.file_transcribe)
         app.router.add_get("/api/runtime/logs", self.runtime_logs)
+        app.router.add_get("/api/runtime/post-processing-diagnostics", self.post_processing_diagnostics)
         app.router.add_delete("/api/runtime/logs", self.delete_runtime_logs)
         app.router.add_post("/api/runtime/support-bundle", self.support_bundle)
         app.router.add_get("/api/transcripts", self.transcripts)
         app.router.add_get("/api/transcripts/{transcript_id}/export/{format}", self.transcript_export)
+        app.router.add_get("/api/transcripts/recent", self.recent_transcripts)
         app.router.add_get("/api/transcripts/{transcript_id}", self.transcript_detail)
         app.router.add_delete("/api/transcripts/{transcript_id}", self.delete_transcript)
         app.router.add_post("/api/transcripts/{transcript_id}/cancel", self.ok_response)
@@ -384,7 +423,7 @@ class FrontendSmokeBackend:
         return web.json_response(
             {
                 "ok": True,
-                "ready": True,
+                "ready": self.health_ready,
                 "apiVersion": "1",
                 "runtimeMode": "frontend-browser-smoke",
                 "workerVersion": "0.1.0",
@@ -405,6 +444,98 @@ class FrontendSmokeBackend:
     async def frontend_ready(self, request: web.Request) -> web.Response:
         return web.json_response({"apiVersion": "1", "ready": True})
 
+    async def podcasts(self, request: web.Request) -> web.Response:
+        shows = (("Stadt im Wandel", "Studio West"), ("Zwischen den Zeilen", "Mira Vogt"), ("Weitblick", "Radio Nord"))
+        subscriptions = [
+            {
+                "id": f"{index:032x}",
+                "title": title,
+                "author": author,
+                "description": "Geschichten aus dem Viertel und Gespräche mit seinen Bewohnern.",
+                "feedUrl": f"https://example.invalid/{index}/feed",
+                "hasArtwork": False,
+                "autoProcess": index == 1,
+                "lastCheckedAt": self.processing_started_at,
+                "error": "",
+                "episodeCount": 3,
+                "completedCount": 1,
+                "newCount": 0,
+                "unreadCount": 1,
+                "attentionCount": 1,
+            }
+            for index, (title, author) in enumerate(shows, 1)
+            if self.item_count
+        ]
+        return web.json_response(
+            {
+                "subscriptions": subscriptions,
+                "newCount": 0,
+                "unreadCount": len(subscriptions),
+                "attentionCount": len(subscriptions),
+                "activeCount": 0,
+                "refreshIntervalMinutes": 60,
+                "cacheLimitBytes": 0,
+                "running": True,
+                "refreshing": False,
+            }
+        )
+
+    async def podcast_episodes(self, request: web.Request) -> web.Response:
+        titles = ("Der Markt am alten Hafen", "Wie Innenhöfe im Sommer kühl bleiben", "Ein Bahnhof wird zum Kulturhaus")
+        items = [
+            {
+                "id": f"{int(request.match_info['id'], 16) * 10 + index:032x}",
+                "title": title,
+                "description": "Gespräche mit den Menschen, die das Viertel verändern.",
+                "publishedAt": f"2026-11-{24 - 7 * index}T09:00:00Z",
+                "durationSeconds": 1359 + index * 235,
+                "status": "completed" if index == 0 else "available",
+                "transcriptId": PODCAST_TRANSCRIPT_ID if not index else "",
+                "downloadedBytes": 0,
+                "error": "",
+                "isNew": False,
+                "readAt": "",
+                "playedAt": "",
+                "isUnread": index == 0,
+            }
+            for index, title in enumerate(titles)
+            if not index or request.query.get("view") != "unread"
+        ]
+        return web.json_response({"items": items, "total": len(items)})
+
+    async def podcast_for_transcript(self, request: web.Request) -> web.Response:
+        episode = None
+        if request.match_info["id"] == PODCAST_TRANSCRIPT_ID:
+            episode = {"id": f"{10:032x}", "subscriptionId": f"{1:032x}", "status": "completed"}
+        return web.json_response({"episode": episode})
+
+    async def podcast_read(self, request: web.Request) -> web.Response:
+        self.podcast_reads.append(request.match_info["id"])
+        return web.json_response({"updated": request.match_info["id"] == PODCAST_TRANSCRIPT_ID})
+
+    async def podcast_audio(self, request: web.Request) -> web.Response:
+        self.podcast_streams.append(request.match_info["id"])
+        output = io.BytesIO()
+        with wave.open(output, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(8_000)
+            writer.writeframes(bytes(8_000 * 2 * 75))
+        data = output.getvalue()
+        if int(request.match_info["id"], 16) == 11:
+            return web.Response(body=data, content_type="audio/wav")
+        headers = {"Accept-Ranges": "bytes"}
+        start = request.http_range.start
+        if start is not None:
+            end = min(len(data), request.http_range.stop or len(data))
+            headers["Content-Range"] = f"bytes {start}-{end - 1}/{len(data)}"
+            return web.Response(body=data[start:end], headers=headers, status=206, content_type="audio/wav")
+        return web.Response(body=data, headers=headers, content_type="audio/wav")
+
+    async def podcast_mark(self, request: web.Request) -> web.Response:
+        self.podcast_progress.append({"id": request.match_info["id"], "body": await request.json()})
+        return web.json_response({"ok": True})
+
     async def get_settings(self, request: web.Request) -> web.Response:
         self.settings_get_count += 1
         return web.json_response(self.settings)
@@ -413,7 +544,9 @@ class FrontendSmokeBackend:
         patch = await request.json()
         if isinstance(patch, dict):
             self.settings_patches.append(patch)
-            self.settings.update(patch)
+            # Match the partial credential updates supported by the real settings API.
+            keys = {**self.settings["apiKeys"], **patch.get("apiKeys", {})}
+            self.settings.update(patch, apiKeys=keys)
         return web.json_response(self.settings)
 
     async def autostart(self, request: web.Request) -> web.Response:
@@ -436,6 +569,8 @@ class FrontendSmokeBackend:
         )
 
     async def local_models(self, request: web.Request) -> web.Response:
+        if request.path == "/api/local-polishing/models":
+            return web.json_response({"available": False, "message": "catalog_not_materialized", "models": []})
         return web.json_response(
             {
                 "available": False,
@@ -515,6 +650,27 @@ class FrontendSmokeBackend:
 
     async def meetings(self, request: web.Request) -> web.Response:
         items = [self._meeting_summary()] if self.meeting else []
+        if self.layout_examples and self.item_count and not items:
+            now = datetime.now(UTC)
+            items = [
+                {
+                    "id": f"example-{index}",
+                    "title": title,
+                    "state": state,
+                    "origin": "imported" if index == 2 else "captured",
+                    "createdAt": (now - timedelta(hours=4 + index * 16)).isoformat(),
+                }
+                for index, (title, state) in enumerate(
+                    [
+                        ("Abstimmung zum neuen Büro", "ready"),
+                        ("Wochenplanung im Team", "ready"),
+                        ("Interview zur Ausstellung", "analyzing"),
+                        ("Projektbesprechung – Zeitplan und Aufgaben", "ready"),
+                        ("Freigabe der Entwurfsplanung", "analysis_failed"),
+                        ("Jour fixe", "ready"),
+                    ]
+                )
+            ]
         active = (
             self._meeting_summary()
             if self.meeting
@@ -737,6 +893,185 @@ class FrontendSmokeBackend:
         self._reconnect_cycle_task = asyncio.create_task(self.broadcast_meeting_reconnect_cycle(self.meeting["id"]))
         return web.json_response(self._meeting_summary())
 
+    @staticmethod
+    def _finalize_test_meeting(meeting: dict[str, Any]) -> None:
+        meeting["state"] = "ready"
+        meeting["endedAt"] = datetime.now(UTC).isoformat()
+        meeting["audioAssets"] = [
+            {
+                "id": f"asset-{kind}",
+                "meetingId": meeting["id"],
+                "kind": kind,
+                "relativePath": f"final/{kind}.opus",
+                "codec": "opus",
+                "sampleRate": 16000,
+                "channels": 1,
+                "durationMs": 10000,
+                "byteSize": 32000,
+                "sha256": "a" * 64,
+                "trackManifestVersion": 2,
+                "trackManifest": [
+                    {
+                        "source": source,
+                        "codec": "opus",
+                        "sampleRate": 16000,
+                        "channels": 1,
+                        "sampleCount": 160000,
+                        "durationMs": 10000,
+                        "timelineOriginMs": 0,
+                        "pcmSha256": "b" * 64,
+                        "equalityVerified": True,
+                    }
+                ],
+                "equalityVerified": True,
+                "createdAt": datetime.now(UTC).isoformat(),
+            }
+            for kind, source in (
+                ("playback_mix", "mixed"),
+                ("playback_microphone", "microphone"),
+                ("playback_system", "system"),
+            )
+        ]
+        meeting["segments"] = [
+            {
+                "id": "seg-smoke-001",
+                "meetingId": meeting["id"],
+                "revision": "canonical",
+                "source": "microphone",
+                "speakerId": "speaker-smoke-1",
+                "speakerLabel": "Alex",
+                "startMs": 0,
+                "endMs": 4200,
+                "durationMs": 4200,
+                "text": "We decided to launch the meeting workspace on Friday.",
+                "confidence": 0.98,
+                "isFinal": True,
+                "sequence": 1,
+                "editVersion": 0,
+                "editedAt": None,
+                "createdAt": datetime.now(UTC).isoformat(),
+            },
+            {
+                "id": "seg-smoke-002",
+                "meetingId": meeting["id"],
+                "revision": "canonical",
+                "source": "system",
+                "speakerId": "speaker-smoke-2",
+                "speakerLabel": "Morgan",
+                "startMs": 5000,
+                "endMs": 8200,
+                "durationMs": 3200,
+                "text": "Customer approval remains open before release.",
+                "confidence": 0.96,
+                "isFinal": True,
+                "sequence": 2,
+                "editVersion": 0,
+                "editedAt": None,
+                "createdAt": datetime.now(UTC).isoformat(),
+            },
+        ]
+        meeting["speakers"] = [
+            {
+                "id": "speaker-smoke-1",
+                "meetingId": meeting["id"],
+                "label": "Speaker 1",
+                "displayName": "Alex",
+                "sourceHint": "microphone",
+                "profileId": None,
+                "confidence": 0.98,
+                "createdAt": meeting["createdAt"],
+                "updatedAt": datetime.now(UTC).isoformat(),
+            },
+            {
+                "id": "speaker-smoke-2",
+                "meetingId": meeting["id"],
+                "label": "Speaker 2",
+                "displayName": "Morgan",
+                "sourceHint": "system",
+                "profileId": "profile-smoke-b",
+                "confidence": 0.96,
+                "createdAt": meeting["createdAt"],
+                "updatedAt": datetime.now(UTC).isoformat(),
+            },
+        ]
+
+    def _example_meeting(self, meeting_id: str) -> dict[str, Any]:
+        meeting = self._synthetic_meeting("Abstimmung zum neuen Büro und zur Ausstellung im Frühjahr")
+        meeting["id"] = meeting_id
+        self._finalize_test_meeting(meeting)
+        meeting["transcriptionMode"] = "live_final"
+        meeting["segments"][0]["text"] = "Wir können die fertigen Entwürfe am Freitag vorstellen."
+        meeting["segments"][1]["text"] = "Das passt. Ich reserviere den Raum für 10 Uhr und schicke die Einladung."
+        if meeting_id in {"example-speakers", "example-people"}:
+            meeting["captureMetadata"]["calendarEvent"] = None
+            speakers = meeting["speakers"]
+            speakers[0]["profileId"] = "profile-smoke-a"
+            speakers.append(
+                {
+                    **speakers[1],
+                    "id": "speaker-smoke-3",
+                    "label": "Speaker 3",
+                    "profileId": None,
+                    "displayName": "Konferenzraum Verwaltung und Gebäudetechnik",
+                    "participantLinkSource": "custom_name",
+                    "displayNameSource": "manual",
+                }
+            )
+            if meeting_id == "example-people":
+                meeting["captureMetadata"]["calendarEvent"] = {
+                    "subject": "Büroplanung",
+                    "organizer": {"name": "Marlene Schuster", "participantId": "host", "address": "host@example.com"},
+                    "participants": [
+                        {"name": "Grace Hopper", "participantId": "guest", "address": "person@example.com"},
+                        {
+                            "name": "Julia Weber-Hoffmann von der Planungsgruppe",
+                            "participantId": "optional",
+                            "address": "julia.weber-hoffmann@example.com",
+                            "type": "optional",
+                        },
+                        {"name": "Room", "participantId": "room", "address": "room@example.com", "type": "resource"},
+                    ],
+                    "start_at": meeting["startedAt"],
+                    "end_at": meeting["endedAt"],
+                }
+        if meeting_id == "example-long":
+            base = meeting["segments"]
+            meeting["segments"] = [
+                {
+                    **base[i % 2],
+                    "id": f"paragraph-{i}",
+                    "sequence": i + 1,
+                    "startMs": i * 6_000,
+                    "endMs": i * 6_000 + base[i % 2]["durationMs"],
+                    "text": f"{i + 1}. " + base[i % 2]["text"],
+                }
+                for i in range(260)
+            ]
+            now = datetime.now(UTC).isoformat()
+            meeting["transcriptCheckpoints"] = [
+                {
+                    "id": "save-52",
+                    "meetingId": meeting_id,
+                    "sequence": 52,
+                    "cutoffMs": 1_560_000,
+                    "segmentCount": 260,
+                    "sources": ["microphone", "mic_clean", "system"],
+                    "frontiers": {},
+                    "commitOrdinal": 52,
+                    "snapshotSha256": "a" * 64,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+            ]
+        if meeting_id in {"example-live", "example-long"}:
+            meeting["state"] = "recording"
+            meeting["startedAt"] = (datetime.now(UTC) - timedelta(minutes=26, seconds=17)).isoformat()
+            meeting["endedAt"] = None
+            meeting["audioAssets"] = []
+            for segment in meeting["segments"]:
+                segment["revision"] = "live"
+        return meeting
+
     async def meeting_detail(self, request: web.Request) -> web.Response:
         if not self.meeting or request.match_info["meeting_id"] != self.meeting["id"]:
             return web.json_response({"message": "Meeting not found"}, status=404)
@@ -782,105 +1117,7 @@ class FrontendSmokeBackend:
             self.meeting["errorCode"] = ""
             self.meeting["errorMessage"] = ""
         elif action == "stop":
-            self.meeting["state"] = "ready"
-            self.meeting["endedAt"] = datetime.now(UTC).isoformat()
-            self.meeting["audioAssets"] = [
-                {
-                    "id": f"asset-{kind}",
-                    "meetingId": self.meeting["id"],
-                    "kind": kind,
-                    "relativePath": f"final/{kind}.opus",
-                    "codec": "opus",
-                    "sampleRate": 16000,
-                    "channels": 1,
-                    "durationMs": 10000,
-                    "byteSize": 32000,
-                    "sha256": "a" * 64,
-                    "trackManifestVersion": 2,
-                    "trackManifest": [
-                        {
-                            "source": source,
-                            "codec": "opus",
-                            "sampleRate": 16000,
-                            "channels": 1,
-                            "sampleCount": 160000,
-                            "durationMs": 10000,
-                            "timelineOriginMs": 0,
-                            "pcmSha256": "b" * 64,
-                            "equalityVerified": True,
-                        }
-                    ],
-                    "equalityVerified": True,
-                    "createdAt": datetime.now(UTC).isoformat(),
-                }
-                for kind, source in (
-                    ("playback_mix", "mixed"),
-                    ("playback_microphone", "microphone"),
-                    ("playback_system", "system"),
-                )
-            ]
-            self.meeting["segments"] = [
-                {
-                    "id": "seg-smoke-001",
-                    "meetingId": self.meeting["id"],
-                    "revision": "canonical",
-                    "source": "microphone",
-                    "speakerId": "speaker-smoke-1",
-                    "speakerLabel": "Alex",
-                    "startMs": 0,
-                    "endMs": 4200,
-                    "durationMs": 4200,
-                    "text": "We decided to launch the meeting workspace on Friday.",
-                    "confidence": 0.98,
-                    "isFinal": True,
-                    "sequence": 1,
-                    "editVersion": 0,
-                    "editedAt": None,
-                    "createdAt": datetime.now(UTC).isoformat(),
-                },
-                {
-                    "id": "seg-smoke-002",
-                    "meetingId": self.meeting["id"],
-                    "revision": "canonical",
-                    "source": "system",
-                    "speakerId": "speaker-smoke-2",
-                    "speakerLabel": "Morgan",
-                    "startMs": 5000,
-                    "endMs": 8200,
-                    "durationMs": 3200,
-                    "text": "Customer approval remains open before release.",
-                    "confidence": 0.96,
-                    "isFinal": True,
-                    "sequence": 2,
-                    "editVersion": 0,
-                    "editedAt": None,
-                    "createdAt": datetime.now(UTC).isoformat(),
-                },
-            ]
-            self.meeting["speakers"] = [
-                {
-                    "id": "speaker-smoke-1",
-                    "meetingId": self.meeting["id"],
-                    "label": "Speaker 1",
-                    "displayName": "Alex",
-                    "sourceHint": "microphone",
-                    "profileId": None,
-                    "confidence": 0.98,
-                    "createdAt": self.meeting["createdAt"],
-                    "updatedAt": datetime.now(UTC).isoformat(),
-                },
-                {
-                    "id": "speaker-smoke-2",
-                    "meetingId": self.meeting["id"],
-                    "label": "Speaker 2",
-                    "displayName": "Morgan",
-                    "sourceHint": "system",
-                    "profileId": None,
-                    "confidence": 0.96,
-                    "createdAt": self.meeting["createdAt"],
-                    "updatedAt": datetime.now(UTC).isoformat(),
-                },
-            ]
+            self._finalize_test_meeting(self.meeting)
         elif action == "analyze":
             analysis = {
                 "executiveSummary": "The team approved a Friday launch.",
@@ -1019,17 +1256,18 @@ class FrontendSmokeBackend:
 
     async def meeting_note(self, request: web.Request) -> web.Response:
         payload = await request.json()
+        bookmark = request.method == "POST"
         note = {
-            "id": str(payload.get("id") or "workspace"),
+            "id": "bookmark-smoke" if bookmark else "workspace",
             "meetingId": request.match_info["meeting_id"],
             "body": str(payload.get("body") or ""),
-            "atMs": None,
+            "atMs": payload.get("atMs") if bookmark else None,
             "createdAt": datetime.now(UTC).isoformat(),
             "updatedAt": datetime.now(UTC).isoformat(),
         }
         assert self.meeting is not None
-        self.meeting["notes"] = [note]
-        self.meeting_requests.append("note")
+        self.meeting["notes"] = [item for item in self.meeting["notes"] if item["id"] != note["id"]] + [note]
+        self.meeting_requests.append("bookmark" if bookmark else "note")
         return web.json_response({"apiVersion": "1", **note})
 
     async def meeting_action_item(self, request: web.Request) -> web.Response:
@@ -1046,9 +1284,28 @@ class FrontendSmokeBackend:
         payload = await request.json()
         assert self.meeting is not None
         speaker = next(value for value in self.meeting["speakers"] if value["id"] == request.match_info["speaker_id"])
-        speaker["displayName"] = str(payload.get("displayName") or speaker["displayName"])
+        if payload.get("confirmed") is not True or set(payload) != {"confirmed", "displayName"}:
+            return web.json_response({"message": "Expected a confirmed local label"}, status=400)
+        name = " ".join(payload["displayName"].split())
+        speaker.update(displayName=name, displayNameSource="manual", participantLinkSource="custom_name")
+        for segment in self.meeting["segments"]:
+            if segment["speakerId"] == speaker["id"]:
+                segment["speakerLabel"] = name
         self.meeting_requests.append("speaker")
-        return web.json_response({"apiVersion": "1", "success": True})
+        return web.json_response(
+            {
+                "apiVersion": "1",
+                "requiresConfirmation": False,
+                "assignment": {
+                    "speakerId": speaker["id"],
+                    "displayName": name,
+                    "customDisplayName": name,
+                    "source": "custom_name",
+                    "confirmedAttendee": None,
+                    "confirmedAt": datetime.now(UTC).isoformat(),
+                },
+            }
+        )
 
     async def meeting_speaker_assignments(self, request: web.Request) -> web.Response:
         if not self.meeting or request.match_info["meeting_id"] != self.meeting["id"]:
@@ -1059,24 +1316,46 @@ class FrontendSmokeBackend:
                 "speakerLabel": speaker["label"],
                 "currentDisplayName": speaker["displayName"],
                 "sourceHint": speaker["sourceHint"],
-                "profileId": None,
+                "profileId": speaker["profileId"],
                 "profileDisplayName": None,
                 "profileIsNamed": False,
                 "profileMatch": None,
                 "suggestions": [],
                 "confirmedAttendee": None,
-                "confirmedCustomName": None,
-                "participantLinkSource": "",
+                "confirmedCustomName": speaker["displayName"]
+                if speaker.get("participantLinkSource") == "custom_name"
+                else None,
+                "participantLinkSource": speaker.get("participantLinkSource", ""),
             }
             for speaker in self.meeting["speakers"]
         ]
+        calendar_event = self.meeting["captureMetadata"].get("calendarEvent")
+        if self.meeting["id"] in {"example-people", "example-speakers"}:
+            for index in range(2):
+                profile = self.speaker_profiles[index]
+                items[index].update(profileDisplayName=profile["displayName"], profileIsNamed=profile["isNamed"])
+            items[1]["profileMatch"] = {
+                "profileId": "profile-smoke-b",
+                "displayName": "Grace Hopper",
+                "confidence": 0.92,
+                "evidenceCount": 4,
+            }
+            if calendar_event:
+                items[1]["suggestions"] = [
+                    {
+                        "attendee": calendar_event["participants"][0],
+                        "source": "voice_profile",
+                        "confidence": 0.92,
+                        "reason": "",
+                    }
+                ]
         return web.json_response(
             {
                 "apiVersion": "1",
-                "calendarEvent": self.meeting["captureMetadata"].get("calendarEvent"),
+                "calendarEvent": calendar_event,
                 "items": items,
                 "requiresConfirmation": True,
-                "llmSuggestionAvailable": False,
+                "llmSuggestionAvailable": self.meeting["id"] == "example-people",
                 "llmModel": "synthetic",
             }
         )
@@ -1184,7 +1463,7 @@ class FrontendSmokeBackend:
                             "totalPerMeetingHour": 0.44,
                             "estimateKind": "published-list-price",
                             "sources": [{"label": "Soniox pricing", "url": "https://soniox.com/pricing"}],
-                            "assumption": "Two captured audio tracks with live preview and a final pass.",
+                            "assumption": "Estimate for a typical meeting hour with separate microphone and system-audio tracks. Provider prices can change.",
                         },
                         "fiveHourSupported": True,
                         "fiveHourReason": "Bounded WebM/Opus upload derivative.",
@@ -1545,6 +1824,19 @@ class FrontendSmokeBackend:
             }
         )
 
+    async def post_processing_diagnostics(self, request: web.Request) -> web.Response:
+        self.diagnostic_requests += 1
+        latest = {
+            "status": "success",
+            "model": "offline-demo",
+            "durationMs": 127,
+            "rawChars": 214,
+            "processedChars": 195,
+            "promptChars": 91,
+            "maxOutputTokens": 2048,
+        }
+        return web.json_response({"apiVersion": "1", "items": [latest], "latest": latest, "count": 1, "limit": 8})
+
     async def delete_runtime_logs(self, request: web.Request) -> web.Response:
         self.runtime_logs_deleted = True
         return web.json_response(
@@ -1571,6 +1863,8 @@ class FrontendSmokeBackend:
         offset = max(0, int(request.query.get("offset", "0") or "0"))
         limit = max(1, min(100, int(request.query.get("limit", "50") or "50")))
         query = (request.query.get("q", "") or "").strip().lower()
+        if self.fail_older_recordings and transcript_type == "mic" and offset:
+            return web.json_response({"message": "Synthetic history interruption"}, status=503)
 
         indexes: list[int] = [
             index
@@ -1583,10 +1877,21 @@ class FrontendSmokeBackend:
         total = len(indexes)
         page_indexes = indexes[offset : offset + limit]
         items = [transcript_item(transcript_type, index) for index in page_indexes]
-        if transcript_type == "file" and not query and offset == 0:
+        if self.layout_examples:
+            now = datetime.fromisoformat(self.processing_started_at)
+            for item, index in zip(items, page_indexes, strict=True):
+                item["createdAt"] = (now - timedelta(minutes=19 + index * 137)).isoformat()
+                if index < len(LAYOUT_EXAMPLES.get(transcript_type, ())):
+                    item["title"] = LAYOUT_EXAMPLES[transcript_type][index]
+                    item.pop("preview", None)
+                    if transcript_type == "file":
+                        item["channel"] = f"{(index + 2) * 7}.4MB"
+                    if transcript_type == "youtube":
+                        item["channelTitle"] = item["channel"] = "Atelier für Gestaltung"
+        if self.item_count and transcript_type == "file" and not query and offset == 0:
             processing_item = {
                 "id": "file-processing-smoke",
-                "title": "Synthetic File Processing",
+                "title": "Besprechung am See.m4a" if self.layout_examples else "Synthetic File Processing",
                 "date": "Today, 12:50",
                 "duration": "",
                 "status": "processing",
@@ -1621,6 +1926,8 @@ class FrontendSmokeBackend:
         transcript_id = request.match_info["transcript_id"]
         count = self.transcript_detail_counts.get(transcript_id, 0) + 1
         self.transcript_detail_counts[transcript_id] = count
+        if transcript_id in self.deleted_transcript_ids:
+            return web.json_response({"message": "Transcript not found"}, status=404)
         if transcript_id == "youtube-processing-smoke":
             created_at = "2026-06-01T12:00:00Z"
             if count == 1:
@@ -1786,7 +2093,7 @@ class FrontendSmokeBackend:
                     "processingStartedAt": self.processing_started_at,
                 }
             )
-        if transcript_id == "file-00001":
+        if transcript_id in ("file-00001", "file-long", PODCAST_TRANSCRIPT_ID):
             item = transcript_item("file", 1)
             item.update(
                 {
@@ -1849,6 +2156,28 @@ class FrontendSmokeBackend:
                     "updatedAt": "2026-06-01T12:05:00Z",
                 }
             )
+            if transcript_id == PODCAST_TRANSCRIPT_ID:
+                item.update(id=transcript_id, title="Der Markt am alten Hafen")
+            elif transcript_id == "file-long":
+                lines = (
+                    "Der Überblick für die Planung ist fertig. Wir müssen noch die nächsten Gespräche mit den Firmen vereinbaren.",
+                    "Die Flächen im Erdgeschoss sind vermessen. An der südlichen Seite ist genug Platz für die vorgesehenen Sitzplätze.",
+                    "Ich habe die neue Zeichnung mitgebracht und kann euch nachher zeigen, wo wir mehr Tageslicht brauchen.",
+                    "Dann schauen wir uns bitte auch den Platz neben dem Aufzug an. Ist dort inzwischen alles geklärt?",
+                    "Die Elektriker haben uns heute früh angerufen. Der Termin am Donnerstag steht und wir können die Räume öffnen.",
+                    "Wir brauchen die Zugänge spätestens am Mittwoch. Wer ist vor Ort und kann die Lieferung annehmen?",
+                    "Ich spreche vorher mit der Verwaltung. Wir lassen die Materialien direkt am Eingang abstellen.",
+                    "Jetzt haben wir die wichtigsten Punkte besprochen. Gibt es aus der letzten Runde noch offene Fragen?",
+                )
+                item.update(
+                    id=transcript_id,
+                    title="Projektgespräch zum Umbau und zur Einrichtung des neuen Standorts an der alten Stadtmauer",
+                    content="\n".join(
+                        f"[{(index * 8) // 60}:{index * 8 % 60:02d}] Speaker {index % 4}: {lines[index % len(lines)]}"
+                        for index in range(720)
+                    ),
+                    duration="1:36:00",
+                )
             return web.json_response(item)
         kind = transcript_id.split("-", maxsplit=1)[0] if "-" in transcript_id else "mic"
         index = 1
@@ -1881,6 +2210,34 @@ class FrontendSmokeBackend:
             headers={"Content-Disposition": (f'attachment; filename="Synthetic transcript.{export_format}"')},
         )
 
+    async def recent_transcripts(self, request: web.Request) -> web.Response:
+        previews = [
+            "Der nächste Termin ist am Donnerstag.",
+            "Projektplanung für das laufende Quartal und die nächsten Wochen",
+            "Memo zur Besichtigung",
+            "Vorbereitung der Präsentation",
+            "Rückmeldung zum Entwurf",
+            "Eine Frage zu den Terminen",
+            "Interview mit dem Entwicklerteam",
+            "",
+        ]
+        return web.json_response(
+            {
+                "items": [
+                    {
+                        "id": f"recent-{n}",
+                        "status": "completed",
+                        "type": ("mic", "file", "youtube")[n % 3],
+                        "contentAvailable": bool(preview),
+                        "preview": preview,
+                        "date": "2026-06-02 12:04",
+                        "duration": "01:12",
+                    }
+                    for n, preview in enumerate(previews)
+                ]
+            }
+        )
+
     async def delete_transcript(self, request: web.Request) -> web.Response:
         transcript_id = request.match_info["transcript_id"]
         self.deleted_transcript_ids.add(transcript_id)
@@ -1907,6 +2264,7 @@ class FrontendSmokeBackend:
         return web.json_response({"success": True})
 
     async def live_mic_get_state(self, request: web.Request) -> web.Response:
+        self.live_mic_state_reads += 1
         return web.json_response(self.live_mic_state)
 
     async def live_mic_start(self, request: web.Request) -> web.Response:
@@ -1917,6 +2275,11 @@ class FrontendSmokeBackend:
 
     async def live_mic_stop(self, request: web.Request) -> web.Response:
         self.live_mic_controls.append("stop")
+        payload = await request.json() if request.can_read_body else {}
+        self.live_mic_stop_targets.append(payload.get("expectedSessionId"))
+        self.live_mic_stop_received.set()
+        if self.live_mic_state["listening"]:
+            self.live_mic_state.update(listening=False, recordingState="finalizing", transcribing=True)
         self.live_mic_state["micStartPending"] = False
         await self.broadcast_event(self.live_mic_state)
         return web.json_response({"apiVersion": "1", "stopAccepted": True})
@@ -1981,7 +2344,9 @@ class FrontendSmokeBackend:
                 "compressionThresholdBytes": 50 * 1024 * 1024,
                 "compressionThresholdLabel": "50MB",
                 "providerLabel": "Soniox",
+                "audioMaxBytes": 2 * 1024**3,
                 "audioMaxLabel": "2GB",
+                "rawAudioIngestMaxBytes": 2 * 1024**3,
                 "rawAudioIngestMaxLabel": "2GB",
                 "videoMaxBytes": None,
                 "videoMaxLabel": None,
@@ -2041,7 +2406,7 @@ async def wait_for_route_ready(
   const normalizedText = text.toLocaleLowerCase();
   const smoke = window.__scriberSmoke || {{}};
   const missing = expected.filter((item) => !normalizedText.includes(String(item).toLocaleLowerCase()));
-  const hasOfflineBanner = text.includes("Backend Not Available");
+  const hasOfflineBanner = !!document.querySelector('[data-connection-state]');
   const hasQueryError = /Could not load|Failed to load|Please retry loading/.test(text);
   const historyRoot = document.querySelector('[data-history-virtualized="true"]');
   const result = {{
@@ -2175,7 +2540,35 @@ async def exercise_interface_locale_switch(
 """,
     )
 
-    await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/settings"}, timeout=10)
+    await cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": 390, "height": 604, "deviceScaleFactor": 1.25, "mobile": False},
+    )
+    await click_visible_target(
+        cdp,
+        label="spoken language shortcut",
+        selector='.recorder-preference[href="/settings#setting-language"]',
+        timeout_sec=timeout_sec,
+    )
+    shortcut = await wait_for_interaction_state(
+        cdp,
+        label="spoken language shortcut focuses a visible control",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const target = document.querySelector('#setting-language');
+  const label = target?.querySelector('input:checked + label');
+  if (!label) return {ok:false};
+  const {x,y,width,height} = label.getBoundingClientRect();
+  const inView = label.contains(document.elementFromPoint(x+width/2, y+height/2));
+  return {
+    ok: target === document.activeElement && inView && location.hash === '#setting-language' && !scrollY,
+    inView, focused: document.activeElement?.id, top:y, bottom:y+height, outerScroll:scrollY
+  };
+})()
+""",
+    )
+    await cdp.call("Page.reload", timeout=10)
     persisted = await wait_for_interaction_state(
         cdp,
         label="German interface locale persistence",
@@ -2185,6 +2578,8 @@ async def exercise_interface_locale_switch(
   const text = document.body ? document.body.innerText : '';
   return {
     ok: document.readyState === 'complete'
+      && performance.getEntriesByType("navigation")[0]?.type === "reload"
+      && document.activeElement?.id === 'setting-language'
       && document.documentElement?.lang === 'de'
       && window.localStorage.getItem('scriber-ui-locale') === 'de'
       && text.includes('Einstellungen')
@@ -2197,10 +2592,11 @@ async def exercise_interface_locale_switch(
 })()
 """,
     )
+    await cdp.call("Emulation.clearDeviceMetricsOverride", timeout=5)
     await click_visible_target(
         cdp,
         label="switch interface back to English",
-        selector='button[aria-label="Oberfläche auf Englisch umstellen"]',
+        selector='#setting-interface button[aria-label="Oberfläche auf Englisch umstellen"]',
         timeout_sec=timeout_sec,
     )
     restored = await wait_for_interaction_state(
@@ -2233,6 +2629,7 @@ async def exercise_interface_locale_switch(
         "initialLocale": "en",
         "german": german,
         "persistedAfterNavigation": persisted,
+        "spokenLanguageShortcut": shortcut,
         "restored": restored,
     }
 
@@ -2726,12 +3123,72 @@ async def exercise_summary_reading_track(cdp: CdpClient, *, timeout_sec: float) 
         "ok": all(item.get("ok") for item in (initial, wheel, navigation, transcript, restored_page))
         and viewport_restored,
         "viewport": SUMMARY_READING_TRACK_VIEWPORT,
-        "state": {**initial, "wheel": wheel, "navigation": navigation, "transcript": transcript},
+        "state": {
+            **initial,
+            "wheel": wheel,
+            "navigation": navigation,
+            "transcript": transcript,
+        },
         "originalViewport": original_viewport,
         "restoredViewport": restored_viewport,
         "viewportRestored": viewport_restored,
         "pageRestored": bool(restored_page.get("ok")),
     }
+
+
+async def exercise_summary_comparison(
+    cdp: CdpClient, *, timeout_sec: float, screenshot_dir: Path | None
+) -> dict[str, Any]:
+    # Use the restored notebook viewport. Both documents need real, independent
+    # scroll surfaces and the previous accordion choice must survive the round trip.
+    await click_visible_target(
+        cdp, label="compare-documents", selector="button.reader-compare", timeout_sec=timeout_sec
+    )
+    comparison = await wait_for_interaction_state(
+        cdp,
+        label="summary-comparison",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const regions = [...document.querySelectorAll('.transcript-detail-accordion > [data-state="open"] > .t-acc-presence')];
+  const [left, right] = regions.map(node => node.getBoundingClientRect());
+  if (!left || !right) return {ok:false, panels:regions.length};
+  const topDelta = Math.abs(left.top - right.top);
+  const gap = right.left - left.right;
+  const outer = document.querySelector('[data-app-scroll-container]');
+  const styles = regions.map(node => {
+    const content = getComputedStyle(node.querySelector('.reader-content'));
+    return {overflow: getComputedStyle(node).overflowY, filter: content.filter,
+      opacity: content.opacity, overflowX: node.scrollWidth - node.clientWidth};
+  });
+  const independent = styles.every(item => item.overflow === 'auto' && item.overflowX <= 1);
+  const readable = styles.every(item => item.filter === 'none' && item.opacity === '1');
+  return {topDelta, gap, styles, independent, readable, width: left.width, height: left.height,
+    ok: topDelta <= 1 && gap >= 10 && independent && readable && left.width > 330 && right.width > 330
+      && right.right <= innerWidth && left.height > 250 && Math.abs(left.height - right.height) <= 1
+      && outer.scrollHeight - outer.clientHeight <= 1
+      && !!regions[1].querySelector('.transcript-content') && !!regions[0].querySelector('.summary-document')};
+})()
+""",
+    )
+    if screenshot_dir:
+        comparison["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=screenshot_dir, label="transcript-comparison", reset_scroll=False
+        )
+    await click_visible_target(
+        cdp, label="leave-comparison", selector='button.reader-compare[aria-pressed="true"]', timeout_sec=timeout_sec
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="summary-restored",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => ({ok: !!document.querySelector('button.reader-compare[aria-pressed="false"]') &&
+             !!document.querySelector('.transcript-summary-panel[data-state="open"]') &&
+             !!document.querySelector('.transcript-detail-accordion > [data-state="closed"]:not(.transcript-summary-panel)')}))()
+""",
+    )
+    return {"name": "summary-comparison", **comparison}
 
 
 async def exercise_dark_boot_shell(
@@ -2758,20 +3215,21 @@ async def exercise_dark_boot_shell(
 (() => {
   if (!document.body) return { ok: false, reason: 'body-not-ready' };
   const shell = document.querySelector('.boot-shell');
-  const darkLogo = document.querySelector('.boot-logo-dark');
-  const lightLogo = document.querySelector('.boot-logo-light');
-  const darkLogoStyle = darkLogo ? getComputedStyle(darkLogo) : null;
-  const lightLogoStyle = lightLogo ? getComputedStyle(lightLogo) : null;
+  const logos = [...document.querySelectorAll('.boot-mark img')];
+  const [logo] = logos;
+  const logoVisible = logos.length === 1 && logo.checkVisibility({opacityProperty: true, visibilityProperty: true});
+  const logoLoaded = !!logo?.complete && logo.naturalWidth > 0;
+  const darkFilter = logo && getComputedStyle(logo).filter.includes('invert(1)');
   const background = getComputedStyle(document.body).backgroundColor;
   const foreground = shell ? getComputedStyle(shell).color : '';
   const darkClass = document.documentElement.classList.contains('dark');
   return {
-    ok: !!shell && darkClass && darkLogoStyle?.display !== 'none' && lightLogoStyle?.display === 'none'
-      && darkLogo?.complete && Number(darkLogo?.naturalWidth || 0) > 0,
+    ok: !!shell && darkClass && logoVisible && logoLoaded && darkFilter
+      && background === 'rgb(7, 17, 29)' && foreground === 'rgb(229, 229, 223)',
     darkClass,
-    darkLogoVisible: darkLogoStyle?.display !== 'none',
-    lightLogoHidden: lightLogoStyle?.display === 'none',
-    darkLogoLoaded: !!darkLogo?.complete && Number(darkLogo?.naturalWidth || 0) > 0,
+    logoVisible,
+    logoLoaded,
+    darkFilter,
     background,
     foreground,
   };
@@ -2810,7 +3268,7 @@ async def wait_for_fast_tab_ready(
     ready: window.location.pathname === {json.dumps(route)}
       && document.readyState === 'complete'
       && missing.length === 0
-      && !bodyText.includes('Backend Not Available')
+      && !document.querySelector('[data-connection-state]')
       && !/Could not load|Failed to load|Please retry loading/.test(bodyText),
     route: window.location.pathname,
     missing,
@@ -2950,6 +3408,279 @@ async def exercise_fast_tab_switch(
         "routes": FAST_TAB_SWITCH_SEQUENCE,
         "transitions": transitions,
         "screenshot": screenshot_path,
+    }
+
+
+async def exercise_podcast_player(
+    cdp: CdpClient, *, backend: FrontendSmokeBackend, timeout_sec: float, screenshot_dir: Path | None
+) -> dict[str, Any]:
+    """Exercise a real, silent stream with pointer and keyboard controls."""
+    if backend.podcast_streams or backend.podcast_progress:
+        raise RuntimeError("The podcast page requested audio or marked progress before Listen")
+
+    async def click(label: str) -> None:
+        await click_visible_target(cdp, label=label, selector=f'button[aria-label="{label}"]', timeout_sec=timeout_sec)
+
+    await click("Listen")
+    await wait_for_interaction_state(
+        cdp,
+        label="podcast-playing",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const el = document.querySelector('.podcast-player audio');
+          return {ok: el?.duration === 75 && !el.paused && el.currentTime > 0.02, error: el?.error?.message};
+        })()""",
+    )
+    await click("Pause playback")
+    await click("Forward 30 seconds")
+    await click("Back 15 seconds")
+    await cdp.evaluate(
+        """(() => {
+          const el = document.querySelector('audio');
+          window.__podcastStream = el;
+          window.__scriberSmoke.pausedAt = el.currentTime;
+          document.querySelector('[aria-label="Playback position"]').focus();
+        })()""",
+        timeout=5,
+    )
+    await press_key(cdp, "ArrowRight", 39)
+    await click_visible_button(cdp, label="Still open (1)", timeout_sec=timeout_sec)
+    state = await wait_for_interaction_state(
+        cdp,
+        label="podcast-filter-preserves-stream",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const audio = document.querySelector('audio');
+          const stream = window.__podcastStream;
+          const {pausedAt} = window.__scriberSmoke;
+          return {
+            ok: audio === stream && audio.paused && pausedAt >= 15 && pausedAt < 25 &&
+              audio.currentTime > pausedAt && document.querySelectorAll('.podcast-episode').length === 1,
+            pausedAt, position: audio?.currentTime, sameStream: audio === stream, paused: audio?.paused,
+            seekable: audio?.seekable.length ? audio.seekable.end(audio.seekable.length-1) : 0,
+            rows: document.querySelectorAll('.podcast-episode').length
+          };
+        })()""",
+    )
+    # Drag across the stream without spending a range request on every pixel.
+    track = await cdp.evaluate(
+        """(() => {
+          const slider = document.querySelector('[aria-label="Playback position"]');
+          const {x,y,width,height} = slider.getBoundingClientRect();
+          window.__scriberSmoke.seeks = 0;
+          window.__podcastStream.addEventListener('seeking', () => window.__scriberSmoke.seeks++);
+          return {x,y:y+height/2,width};
+        })()""",
+        timeout=5,
+    )
+
+    async def drag(event_type: str, fraction: float) -> None:
+        await cdp.call(
+            "Input.dispatchMouseEvent",
+            {
+                "type": event_type,
+                "button": "left",
+                "buttons": 0 if event_type == "mouseReleased" else 1,
+                "clickCount": 1 if event_type != "mouseMoved" else 0,
+                "x": track["x"] + fraction * track["width"],
+                "y": track["y"],
+            },
+            timeout=5,
+        )
+
+    await drag("mousePressed", 0.25)
+    for target in (0.32, 0.46, 0.53, 0.67):
+        await drag("mouseMoved", target)
+    preview = await cdp.evaluate(
+        """(() => ({
+          value: document.querySelector('[aria-label="Playback position"]').valueAsNumber,
+          position: window.__podcastStream.currentTime, seeks: window.__scriberSmoke.seeks
+        }))()""",
+        timeout=5,
+    )
+    await drag("mouseReleased", 0.67)
+    if preview["seeks"] or preview["position"] != state["position"] or not 47 <= preview["value"] <= 53:
+        raise RuntimeError(f"Podcast scrub did not preview locally: {preview}")
+    scrub = await wait_for_interaction_state(
+        cdp,
+        label="podcast-seek-on-release",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const position = window.__podcastStream.currentTime, seeks = window.__scriberSmoke.seeks;
+          return {ok:position >= 47 && position <= 53 && seeks === 1, position, seeks};
+        })()""",
+    )
+    await click("Mute")
+    await cdp.evaluate("""document.querySelector('[aria-label="Playback speed"]').focus()""", timeout=5)
+    await press_key(cdp, "ArrowDown", 40)
+    await wait_for_interaction_state(
+        cdp,
+        label="podcast-sound-settings",
+        timeout_sec=timeout_sec,
+        expression="""({ok:window.__podcastStream.muted && window.__podcastStream.playbackRate === 1.25})""",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="podcast-player")
+    await click("Play audio")
+    await click_visible_target(
+        cdp, label="podcast-read-along", selector=".podcast-episode a", text="Open transcript", timeout_sec=timeout_sec
+    )
+    reading = await wait_for_interaction_state(
+        cdp,
+        label="podcast-continues-in-reader",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const stream = window.__podcastStream;
+          const same = document.querySelector('.podcast-player audio') === stream;
+          const origin = document.querySelector('.reader-origin a')?.textContent;
+          return {ok: same && origin === 'Podcasts' && !stream.paused && stream.muted &&
+              stream.playbackRate === 1.25 && stream.currentTime > 47,
+              same, origin, paused:stream.paused, position:stream.currentTime};
+        })()""",
+    )
+    await click("Pause playback")
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="podcast-reader")
+    # The desktop reader scrolls within the workspace, a narrow reader scrolls
+    # the document. The player must remain operable without moving the text.
+    await cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": 320, "height": 640, "deviceScaleFactor": 1, "mobile": False},
+        timeout=5,
+    )
+    sizes = []
+    try:
+        await wait_for_interaction_state(
+            cdp,
+            label="podcast-reader-narrow",
+            timeout_sec=timeout_sec,
+            expression="({ok:!!document.querySelector('.reader-mobile-title') && document.documentElement.scrollHeight > 1600})",
+        )
+        await cdp.evaluate("window.scrollTo(0, 750)")
+        for compact in (False, True):
+            dock = await wait_for_interaction_state(
+                cdp,
+                label="podcast-mini" if compact else "podcast-full",
+                timeout_sec=timeout_sec,
+                expression=f"""(() => {{
+                  const panel = document.querySelector('.podcast-player[data-compact={str(compact).lower()}]');
+                  if (!panel) return {{ok:false}};
+                  const rect=panel.getBoundingClientRect();
+                  const resize=panel.querySelector('[aria-expanded]').getBoundingClientRect();
+                  const blocked=[...document.querySelectorAll('.reader-toolbar button, .reader-origin a, .podcast-player button, .podcast-player input, .podcast-player select')]
+                    .filter(n=>n.getClientRects().length && n.offsetWidth)
+                    .filter(n=>{{const r=n.getBoundingClientRect();return !n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));}})
+                    .map(n=>n.ariaLabel||n.textContent);
+                  const timeline=panel.querySelector('.audio-track input').getBoundingClientRect().width;
+                  const root=document.documentElement;
+                  const same=window.__podcastStream === panel.querySelector('audio');
+                  return {{ok:!blocked.length && rect.bottom===innerHeight && timeline>60 &&
+                        root.scrollWidth<=root.clientWidth && window.scrollY===750 && same,
+                     blocked, timeline, width:innerWidth, client:root.clientWidth, layout:root.scrollWidth,
+                     same, y:window.scrollY, bottom:rect.bottom, height:rect.height,
+                     xButton:resize.x+resize.width/2, yButton:resize.y+resize.height/2}};
+                }})()""",
+            )
+            sizes.append(dock)
+            if screenshot_dir:
+                await capture_page_screenshot(
+                    cdp,
+                    output_dir=screenshot_dir,
+                    label="podcast-reader-compact" if compact else "podcast-reader-320",
+                    reset_scroll=False,
+                )
+            await click_page_coordinates(cdp, x=dock["xButton"], y=dock["yButton"])
+        if sizes[1]["height"] >= sizes[0]["height"] * 0.6:
+            raise RuntimeError(f"Podcast mini player did not free reading space: {sizes}")
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride", {}, timeout=5)
+    await click_visible_target(cdp, label="podcast-back", selector=".reader-origin a", timeout_sec=timeout_sec)
+    returned = await wait_for_interaction_state(
+        cdp,
+        label="podcast-back-to-episode",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const stream=window.__podcastStream;
+          const same=document.querySelector('.podcast-player audio')===stream;
+          const filter=document.querySelector('.episode-filter [aria-pressed=true]')?.textContent;
+          const focused=document.activeElement.matches('.podcast-episode a');
+          return {ok:same && stream.paused && focused && filter?.includes('Still open'),
+              same, filter, focused, paused:stream.paused, position:stream.currentTime};
+        })()""",
+    )
+    if backend.podcast_reads != [PODCAST_TRANSCRIPT_ID]:
+        raise RuntimeError(f"Unexpected transcript read marks: {backend.podcast_reads}")
+    try:
+        for width in (320, 390, 720):
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": width, "height": 730, "deviceScaleFactor": 1, "mobile": False},
+                timeout=5,
+            )
+            await wait_for_interaction_state(
+                cdp,
+                label=f"podcast-player-{width}",
+                timeout_sec=timeout_sec,
+                expression="""(() => {
+                  const panel = document.querySelector('.podcast-player');
+                  const rect = panel.getBoundingClientRect();
+                  const controls = panel.querySelectorAll('button, input, select');
+                  const visible = [...controls].every(node => {
+                    const {top, left, right, bottom, width} = node.getBoundingClientRect();
+                    return top >= 0 && bottom <= innerHeight && left >= 0 && right <= innerWidth && width > 0;
+                  });
+                  return {ok: visible && panel.scrollWidth <= panel.clientWidth + 1 &&
+                    rect.bottom <= innerHeight && window.__podcastStream === panel.querySelector('audio'),
+                    width: innerWidth, visible, playerWidth: rect.width, playerBottom: rect.bottom};
+                })()""",
+            )
+            if screenshot_dir:
+                await capture_page_screenshot(cdp, output_dir=screenshot_dir, label=f"podcast-player-{width}")
+        await click("Close player")
+        await wait_for_interaction_state(
+            cdp,
+            label="podcast-closed",
+            timeout_sec=timeout_sec,
+            expression="({ok: !document.querySelector('audio') && window.__podcastStream.paused})",
+        )
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride", {}, timeout=5)
+    await click_visible_button(cdp, label="All episodes", timeout_sec=timeout_sec)
+    await click_visible_target(
+        cdp,
+        label="podcast-progressive",
+        selector=".podcast-episode:nth-of-type(2) .episode-play",
+        timeout_sec=timeout_sec,
+    )
+    progressive = await wait_for_interaction_state(
+        cdp,
+        label="podcast-stream-limits",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const el = document.querySelector('.podcast-player audio');
+          const forward = document.querySelector('[aria-label="Forward 30 seconds"]');
+          const end = el?.seekable.length ? el.seekable.end(el.seekable.length-1) : 0;
+          return {ok: el?.currentTime > 0.1 && !el.paused &&
+            el.muted && el.playbackRate === 1.25 && (end >= el.currentTime + 30 || forward?.disabled),
+            end, disabled: forward?.disabled, muted:el?.muted, speed:el?.playbackRate};
+        })()""",
+    )
+    await click("Close player")
+    expected = [f"{number:032x}" for number in (10, 11)]
+    if backend.podcast_streams != expected or backend.podcast_progress != [
+        {"id": episode_id, "body": {"played": True}} for episode_id in expected
+    ]:
+        raise RuntimeError(f"Unexpected podcast events: {backend.podcast_streams} / {backend.podcast_progress}")
+    return {
+        "name": "podcast-playback",
+        "ok": True,
+        "reading": reading,
+        "returned": returned,
+        "playerSizes": sizes,
+        "state": state,
+        "preview": preview,
+        "scrub": scrub,
+        "progressive": progressive,
     }
 
 
@@ -3179,6 +3910,80 @@ async def exercise_meeting_end_to_end(
             await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-live-recovered")
         )
 
+    # At any scroll position only one set of controls should be on screen.
+    # Switch tabs without reloading: this also exercises shared query ownership.
+    inline_controls = r"""
+(() => {
+  const scroller = document.querySelector('[data-app-scroll-container]');
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  const visible = (name) => {
+    const button = document.querySelector('[data-testid="meeting-detail-' + name + '"]');
+    if (!button) return false;
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  };
+  return {
+    ok: visible('stop') && visible('pause') && !document.querySelector('[data-testid="active-meeting-pill"]'),
+    scrollTop: scroller?.scrollTop,
+    pause: visible('pause'),
+    stop: visible('stop'),
+  };
+})()
+"""
+    await cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": 390, "height": 520, "mobile": False, "deviceScaleFactor": 1},
+    )
+    try:
+        scrolled_controls = await wait_for_interaction_state(
+            cdp,
+            label="meeting-scrolled-controls",
+            timeout_sec=timeout_sec,
+            expression=inline_controls,
+        )
+        if scrolled_controls["scrollTop"] < 100:
+            raise RuntimeError(f"Mobile meeting controls were not exercised after a scroll: {scrolled_controls}")
+        if screenshot_dir is not None:
+            screenshots.append(
+                await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-mobile-sticky")
+            )
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride", {}, timeout=5)
+    await click_visible_target(
+        cdp, label="meeting-go-to-file", selector='aside a[href="/file"]', timeout_sec=timeout_sec
+    )
+    compact_controls = await wait_for_interaction_state(
+        cdp,
+        label="meeting-compact-controls",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const bar = document.querySelector('[data-testid="active-meeting-pill"]');
+  const stop = bar?.querySelector('[data-testid="active-meeting-stop"]');
+  const pause = bar?.querySelector('[data-testid="active-meeting-pause"]');
+  return {
+    ok: location.pathname === '/file' && bar?.dataset.state === 'recording' && !!stop && !!pause
+      && !document.querySelector('[data-testid="meeting-detail-stop"]'),
+    active: bar?.dataset.state,
+  };
+})()
+""",
+    )
+    if screenshot_dir is not None:
+        screenshots.append(
+            await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-compact-controls")
+        )
+    await click_visible_target(
+        cdp,
+        label="meeting-back-to-workspace",
+        selector='[data-testid="active-meeting-pill"] button[aria-label^="Open active meeting"]',
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp, label="meeting-restored-controls", timeout_sec=timeout_sec, expression=inline_controls
+    )
+    await cdp.evaluate("document.querySelector('[data-app-scroll-container]').scrollTop = 0", timeout=5)
+
     assert backend.meeting is not None
     backend.meeting["state"] = "interrupted"
     backend.meeting["errorCode"] = "process_interrupted"
@@ -3200,6 +4005,15 @@ async def exercise_meeting_end_to_end(
     await wait_button("Pause")
     await click_button("Stop")
     await wait_text("meeting-finalized", "We decided to launch the meeting workspace on Friday.")
+    await wait_for_interaction_state(
+        cdp,
+        label="meeting-collapsed-speakers",
+        timeout_sec=timeout_sec,
+        expression=r"""(() => {
+          const panel = document.querySelector('[data-testid="meeting-speaker-assignments"]');
+          return {ok: !!panel && !panel.open && !panel.querySelector('[data-speaker-assignment-id]')};
+        })()""",
+    )
     playback_route = await wait_for_interaction_state(
         cdp,
         label="meeting-full-mix-playback-route",
@@ -3272,8 +4086,10 @@ async def exercise_meeting_end_to_end(
 (() => {
   const body = document.body?.innerText || '';
   const hasError = body.includes('Imports could not be loaded.');
-  const hasInbox = body.includes('Imports') && body.includes('Continues after you restart Scriber');
-  return { ok: hasInbox && !hasError, hasInbox, hasError };
+  const inbox = document.querySelector('[data-testid="meeting-import-inbox"]');
+  const hasInbox = !!inbox && inbox.innerText.includes('Durable interview') && inbox.innerText.includes('Canceled');
+  const falseResume = !!inbox?.innerText.includes('Continues after you restart Scriber');
+  return { ok: hasInbox && !hasError && !falseResume, hasInbox, hasError, falseResume };
 })()
 """,
         timeout=5,
@@ -3408,7 +4224,97 @@ async def exercise_meeting_end_to_end(
 })()
 """,
     )
-    await cdp.evaluate("document.querySelector('audio')?.pause()", timeout=5)
+    sample_button = '[data-speaker-assignment-id="speaker-smoke-2"] button[data-playing]'
+    await click_visible_target(
+        cdp,
+        label="stop-meeting-sample",
+        selector=sample_button,
+        text="Stop sample",
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="sample-paused",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.querySelector('audio')?.paused && !document.querySelector('button[data-playing=true]')})",
+    )
+    await click_visible_target(
+        cdp,
+        label="replay-meeting-sample",
+        selector=sample_button,
+        text="Play sample",
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="sample-restarted",
+        timeout_sec=timeout_sec,
+        expression="({ok:!document.querySelector('audio')?.paused && !!document.querySelector('button[data-playing=true]')})",
+    )
+    await cdp.evaluate("document.querySelector('.meeting-playback .audio-track input').focus()")
+    await press_key(cdp, "ArrowLeft", 37)
+    manual = await wait_for_interaction_state(
+        cdp,
+        label="manual-playback-clears-sample-boundary",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const mix=document.querySelector('audio');
+          const active=!!document.querySelector('button[data-playing=true]');
+          return {ok:!active && !mix.paused && !mix.seeking, active, paused:mix.paused, at:mix.currentTime};
+        })()""",
+    )
+    await click_visible_target(
+        cdp,
+        label="speaker-sample-list",
+        selector="[data-testid='meeting-speaker-toggle']",
+        timeout_sec=timeout_sec,
+    )
+    await click_visible_target(
+        cdp,
+        label="saved-profile-sample",
+        selector="button[data-playing]",
+        text="Saved sample",
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="saved-profile-exclusive",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.querySelector('audio')?.paused && !!document.querySelector('button[data-playing=true]')})",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-samples", reset_scroll=False)
+    await click_visible_target(
+        cdp, label="resume-meeting-mix", selector=".meeting-playback .audio-toggle", timeout_sec=timeout_sec
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="mix-resumed-without-sample",
+        timeout_sec=timeout_sec,
+        expression="({ok:!document.querySelector('audio')?.paused && !document.querySelector('button[data-playing=true]')})",
+    )
+    await click_visible_target(
+        cdp, label="pause-meeting-mix", selector=".meeting-playback .audio-toggle", timeout_sec=timeout_sec
+    )
+    await cdp.evaluate("document.querySelector('.meeting-playback audio').currentTime = 3.5")
+    await wait_for_interaction_state(
+        cdp,
+        label="meeting-bookmark-position",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const button = document.querySelector('[data-testid="meeting-review-bookmark"]');
+            return {ok: button?.innerText.includes('0:03'), text: button?.innerText};
+        })()""",
+    )
+    await click_visible_target(
+        cdp, label="create-bookmark", selector="[data-testid='meeting-review-bookmark']", timeout_sec=timeout_sec
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="meeting-bookmark-stored",
+        timeout_sec=timeout_sec,
+        expression="""({ok:!!document.querySelector('button[aria-label="Play note at 0:03"]')})""",
+    )
     await click_visible_button(
         cdp,
         label="Edit",
@@ -3465,22 +4371,56 @@ async def exercise_meeting_end_to_end(
 })()
 """,
     )
-    speaker_changed = await cdp.evaluate(
-        r"""
-(() => {
-  const input = document.querySelector('[data-testid="meeting-speaker-name-speaker-smoke-1"]');
-  if (!input) return { ok: false, reason: 'missing speaker rename control' };
-  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  valueSetter.call(input, 'Alex Morgan');
-  input.dispatchEvent(new Event('input', { bubbles: true }));
-  input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
-  return { ok: true };
-})()
-""",
-        timeout=5,
+    # The source name and the durable voice are deliberately different.
+    # Losing focus must never confirm either change.
+    local_name = "meeting-speaker-name-speaker-smoke-2"
+    profile_writes = backend.meeting_requests.count("speaker-profile-rename")
+    local_writes = backend.meeting_requests.count("speaker")
+    await click_visible_target(
+        cdp, label="edit-local-speaker", selector=f'[data-testid="edit-{local_name}"]', timeout_sec=timeout_sec
     )
-    if not speaker_changed or not speaker_changed.get("ok"):
-        raise RuntimeError(f"Could not rename meeting speaker: {speaker_changed}")
+    await wait_for_interaction_state(
+        cdp,
+        label="local-name-selected",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const field = document.activeElement;
+      return {{ok: field?.dataset.testid === '{local_name}' && field.selectionStart === 0 && field.selectionEnd === field.value.length}};
+    }})()""",
+    )
+    await cdp.call("Input.insertText", {"text": "Project   room"}, timeout=5)
+    await press_key(cdp, "Tab", 9)
+    await wait_for_interaction_state(
+        cdp,
+        label="local-name-before-save",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const field = document.querySelector('[data-testid="{local_name}"]');
+      return {{ok: field?.value === 'Project   room' && document.activeElement !== field}};
+    }})()""",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-name-edit", reset_scroll=False)
+    if backend.meeting_requests.count("speaker") != local_writes:
+        raise RuntimeError("Meeting name was saved on blur")
+    await click_visible_target(
+        cdp, label="save-meeting-only-name", selector=".meeting-name-form button[type=submit]", timeout_sec=timeout_sec
+    )
+    local_assignment = await wait_for_interaction_state(
+        cdp,
+        label="speaker-alias-and-voice",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const button = document.querySelector('[data-testid="edit-{local_name}"]');
+      const profile = document.querySelector('[data-testid="edit-meeting-voice-name-profile-smoke-b"]');
+      const transcript = document.querySelector('button[data-speaker-id="speaker-smoke-2"]');
+      return {{ok: button?.innerText.trim() === 'Project room' && profile?.innerText.trim() === 'Grace Hopper'
+        && transcript?.innerText.trim() === 'Project room', stableVoice:profile?.innerText.trim() === 'Grace Hopper',
+        nameUpdated: transcript?.innerText.trim() === 'Project room', focusReturned:document.activeElement === button}};
+    }})()""",
+    )
+    local_assignment["writes"] = backend.meeting_requests.count("speaker") - local_writes
+    local_assignment["profileWrites"] = backend.meeting_requests.count("speaker-profile-rename") - profile_writes
 
     await click_button("Notes")
     note_changed = await cdp.evaluate(
@@ -3509,6 +4449,33 @@ async def exercise_meeting_end_to_end(
         )
         raise RuntimeError(f"Meeting edits did not reach backend: {backend.meeting_requests}; browser={state}")
 
+    await cdp.evaluate("document.querySelector('.meeting-playback audio').currentTime = 0")
+    await click_visible_target(
+        cdp,
+        label="play-meeting-note",
+        selector='.meeting-note-list button[aria-label="Play note at 0:03"]',
+        timeout_sec=timeout_sec,
+    )
+    note_playback = await wait_for_interaction_state(
+        cdp,
+        label="meeting-note-playback",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const mix = document.querySelector('.meeting-playback audio');
+          const editor = document.querySelector('[data-testid="meeting-workspace-note"]');
+          return {
+            ok: !mix.paused && !mix.seeking && mix.currentTime >= 3.48 && mix.currentTime < 4.5
+                && editor?.value === 'Customer approval is still required.',
+            seconds: mix.currentTime,
+            bookmarks: document.querySelectorAll('.meeting-note-list button').length,
+          };
+        })()""",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-notes", reset_scroll=False)
+    await click_visible_target(
+        cdp, label="pause-after-note", selector=".meeting-playback .audio-toggle", timeout_sec=timeout_sec
+    )
     await click_button("Ask meeting")
     chat_prepared = await cdp.evaluate(
         r"""
@@ -3820,7 +4787,7 @@ async def exercise_meeting_end_to_end(
     await wait_text("meeting-delete-complete", "Your first meeting will appear here")
 
     # fmt: off
-    expected_requests = ["dismiss-detection", "device-test", "start", "resume", "pause", "resume", "stop", "analyze", "action-item", "segment-edit", "segment-undo", "speaker", "note", "chat", "webhook", "delete"]
+    expected_requests = ["dismiss-detection", "device-test", "start", "resume", "pause", "resume", "stop", "analyze", "action-item", "speaker-profile-preview", "bookmark", "segment-edit", "segment-undo", "speaker", "note", "chat", "webhook", "delete"]
     # fmt: on
     start_payload_ok = (
         backend.meeting_start_payload.get("microphoneNativeEndpointIdHash") == "a" * 32
@@ -3833,6 +4800,8 @@ async def exercise_meeting_end_to_end(
         and backend.meeting_exports == ["json", "md", "pdf", "docx"]
         and backend.meeting_email_exports == ["md"]
         and start_payload_ok
+        and bool(scrolled_controls and scrolled_controls.get("ok"))
+        and bool(compact_controls and compact_controls.get("ok"))
         and reconnected_after_crash
         and bool(playback_route and playback_route.get("ok"))
         and bool(audio_playback and audio_playback.get("ok"))
@@ -3840,10 +4809,14 @@ async def exercise_meeting_end_to_end(
         and bool(transcript_seek and transcript_seek.get("ok"))
         and bool(speaker_focus_clicked and speaker_focus_clicked.get("ok"))
         and bool(speaker_assignment_focus and speaker_assignment_focus.get("ok"))
+        and local_assignment["writes"] == 1
+        and local_assignment["profileWrites"] == 0
+        and local_assignment["focusReturned"]
         and bool(speaker_sample_clicked and speaker_sample_clicked.get("ok"))
         and bool(speaker_sample_playback and speaker_sample_playback.get("ok"))
         and bool(transcript_correction and transcript_correction.get("ok"))
         and bool(transcript_undo and transcript_undo.get("ok"))
+        and note_playback["bookmarks"] == 1
         and bool(import_dialog and import_dialog.get("ok"))
         and bool(durable_import_state and durable_import_state.get("ok"))
         and bool(import_inbox_state and import_inbox_state.get("ok"))
@@ -3856,6 +4829,8 @@ async def exercise_meeting_end_to_end(
         "emailExports": list(backend.meeting_email_exports),
         "startPayloadOk": start_payload_ok,
         "startPayload": dict(backend.meeting_start_payload),
+        "scrolledControls": scrolled_controls,
+        "compactControls": compact_controls,
         "backendCrashRecovery": {
             "ok": reconnected_after_crash,
             "disconnectedSocketCount": len(disconnected_sockets),
@@ -3866,9 +4841,12 @@ async def exercise_meeting_end_to_end(
         "transcriptSearch": transcript_search,
         "transcriptSeek": transcript_seek,
         "speakerAssignmentFocus": speaker_assignment_focus,
+        "localAssignment": local_assignment,
         "speakerSamplePlayback": speaker_sample_playback,
+        "manualPlayback": manual,
         "transcriptCorrection": transcript_correction,
         "transcriptUndo": transcript_undo,
+        "notePlayback": note_playback,
         "meetingImportDialog": import_dialog,
         "durableMeetingImport": durable_import_state,
         "meetingImportInboxRecovery": import_inbox_state,
@@ -3893,6 +4871,7 @@ async def wait_for_settings_patches(
             and any(patch.get("language") == "de" for patch in patches)
             and any(patch.get("defaultSttService") == "mistral_async" for patch in patches)
             and any(patch.get("overlayVisualizerStyle") == "energy_wave" for patch in patches)
+            and [patch["visualizerBarCount"] for patch in patches if "visualizerBarCount" in patch] == [46]
             and any(patch.get("customVocab") == "Scriber, Gemini 3.5, Quality Loop" for patch in patches)
             and any(
                 patch.get("summarizationPrompt") == "Bitte fasse Entscheidungen und offene Risiken knapp zusammen."
@@ -4160,48 +5139,29 @@ async def exercise_settings_favorite_mic(
     backend: FrontendSmokeBackend,
     timeout_sec: float,
 ) -> dict[str, Any]:
+    await click_visible_target(
+        cdp, label="Choose microphone", selector='button[aria-label="Select input device"]', timeout_sec=timeout_sec
+    )
+    await click_visible_target(
+        cdp,
+        label="Favorite USB microphone",
+        timeout_sec=timeout_sec,
+        selector='input[aria-label="Set USB Smoke Microphone as favorite"] + label',
+    )
     state = await wait_for_interaction_state(
         cdp,
         label="settings-favorite-mic",
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const trigger = document.querySelector('button[aria-label="Select input device"]');
-  if (!trigger) return { ok: false, reason: 'missing input device dropdown trigger' };
-  if (trigger.getAttribute('aria-expanded') !== 'true') {
-    trigger.scrollIntoView({ block: 'center', inline: 'center' });
-    trigger.click();
-    return { ok: false, waitingForDropdown: true };
-  }
-  const text = document.body ? document.body.innerText : '';
-  const removeInput = document.querySelector('input[aria-label="Remove USB Smoke Microphone from favorites"]');
-  if (removeInput) {
-    return {
-      ok: true,
-      hasRemoveFavoriteInput: true,
-      hasFavoriteToast: text.includes('Favorite set'),
-      hasFavoriteStatus: text.includes('Favorite mic will be used automatically when connected')
-    };
-  }
-  const favoriteInput = document.querySelector('input[aria-label="Set USB Smoke Microphone as favorite"]');
-  if (!favoriteInput) {
-    return {
-      ok: false,
-      reason: 'missing favorite input',
-      expanded: trigger.getAttribute('aria-expanded'),
-      bodyText: (document.body?.innerText || '').slice(0, 800)
-    };
-  }
-  if (!window.__scriberSmokeFavoriteMicClicked) {
-    window.__scriberSmokeFavoriteMicClicked = true;
-    favoriteInput.click();
-    return { ok: false, waitingForFavoriteSave: true };
-  }
+  const remove = document.querySelector('input[aria-label="Remove USB Smoke Microphone from favorites"]');
+  const status = document.querySelector('.settings-favorite');
+  const text = document.body?.innerText || '';
   return {
-    ok: !!removeInput,
-    hasRemoveFavoriteInput: !!removeInput,
+    ok: remove?.checked && !!status && text.includes('Favorite set'),
+    hasRemoveFavoriteInput: !!remove,
     hasFavoriteToast: text.includes('Favorite set'),
-    hasFavoriteStatus: text.includes('Favorite mic will be used automatically when connected')
+    hasFavoriteStatus: !!status
   };
 })()
 """,
@@ -4220,6 +5180,31 @@ async def exercise_meeting_settings(
     backend: FrontendSmokeBackend,
     timeout_sec: float,
 ) -> dict[str, Any]:
+    async def choose(label: str, option: str) -> None:
+        await click_visible_target(
+            cdp,
+            label=label,
+            selector=f'button[aria-label="{label}"]',
+            timeout_sec=timeout_sec,
+        )
+        await click_visible_target(
+            cdp, label=option, selector='[role="option"]', text=option, exact_text=False, timeout_sec=timeout_sec
+        )
+
+    await choose("Final meeting transcription model", "AssemblyAI")
+    await choose("Meeting summary model", "Gemini 3.5 Flash")
+    for label in (
+        "Keep meeting live sentences together across short pauses",
+        "Clean up meeting audio",
+        "Automatically analyze completed meetings",
+    ):
+        await click_visible_target(
+            cdp,
+            label=label,
+            selector=f'[role="switch"][aria-label="{label}"][aria-checked=true]',
+            timeout_sec=timeout_sec,
+        )
+    await choose("Default meeting audio retention", "30 days")
     state = await wait_for_interaction_state(
         cdp,
         label="meeting-settings",
@@ -4236,52 +5221,6 @@ async def exercise_meeting_settings(
   const autoAnalyze = section.querySelector('[role="switch"][aria-label="Automatically analyze completed meetings"]');
   if (!finalTrigger || !analysisTrigger || !retentionTrigger || !smartTurn || !aec || !autoAnalyze) {
     return { ok: false, reason: 'missing meeting pipeline control' };
-  }
-
-  const stage = Number(window.__scriberMeetingSettingsStage || 0);
-  if (stage === 0) {
-    finalTrigger.click();
-    window.__scriberMeetingSettingsStage = 1;
-    return { ok: false, waiting: 'final-options' };
-  }
-  if (stage === 1) {
-    const option = Array.from(document.querySelectorAll('[role="option"]'))
-      .find((node) => (node.textContent || '').includes('AssemblyAI'));
-    if (!option) return { ok: false, waiting: 'assemblyai-option' };
-    option.click();
-    window.__scriberMeetingSettingsStage = 2;
-    return { ok: false, waiting: 'final-save' };
-  }
-  if (stage === 2) {
-    if (!(finalTrigger.textContent || '').includes('AssemblyAI')) return { ok: false, waiting: 'assemblyai-selection' };
-    analysisTrigger.click();
-    window.__scriberMeetingSettingsStage = 3;
-    return { ok: false, waiting: 'analysis-options' };
-  }
-  if (stage === 3) {
-    const option = Array.from(document.querySelectorAll('[role="option"]'))
-      .find((node) => (node.textContent || '').trim() === 'Gemini 3.5 Flash');
-    if (!option) return { ok: false, waiting: 'gemini-option' };
-    option.click();
-    window.__scriberMeetingSettingsStage = 4;
-    return { ok: false, waiting: 'analysis-save' };
-  }
-  if (stage === 4) {
-    if (!(analysisTrigger.textContent || '').includes('Gemini 3.5 Flash')) return { ok: false, waiting: 'gemini-selection' };
-    for (const control of [smartTurn, aec, autoAnalyze]) {
-      if (control.getAttribute('aria-checked') === 'true') control.click();
-    }
-    retentionTrigger.click();
-    window.__scriberMeetingSettingsStage = 5;
-    return { ok: false, waiting: 'retention-options' };
-  }
-  if (stage === 5) {
-    const option = Array.from(document.querySelectorAll('[role="option"]'))
-      .find((node) => (node.textContent || '').trim() === '30 days');
-    if (!option) return { ok: false, waiting: 'retention-option' };
-    option.click();
-    window.__scriberMeetingSettingsStage = 6;
-    return { ok: false, waiting: 'retention-save' };
   }
 
   const text = section.textContent || '';
@@ -4398,10 +5337,14 @@ async def exercise_meeting_identity_settings(
     return { ok: false, waiting: 'profile-editor' };
   }
   if (stage === 5) {
-    const input = section.querySelector('input[aria-label="Name saved speaker Speaker a1b2c3"]');
-    const save = Array.from(section.querySelectorAll('button')).find((node) => (node.textContent || '').trim() === 'Save');
+    const input = section.querySelector('[data-testid="meeting-voice-name-profile-smoke-a"]');
+    const save = input?.closest('form')?.querySelector('button[type="submit"]');
     if (!input || !save) return { ok: false, waiting: 'profile-editor-controls' };
-    setNativeValue(input, 'Ada Lovelace');
+    if (input.value !== 'Ada Lovelace') {
+      setNativeValue(input, 'Ada Lovelace');
+      return {ok:false,waiting:'profile-draft'};
+    }
+    if (save.disabled) return {ok:false,waiting:'profile-ready'};
     save.click();
     window.__scriberMeetingIdentityStage = 6;
     return { ok: false, waiting: 'profile-rename' };
@@ -4649,16 +5592,380 @@ async def exercise_live_mic_consecutive_recordings(
         timeout_sec=timeout_sec,
         expression="(() => { const button = document.getElementById('live-mic-toggle-button'); const text = document.querySelector('[data-testid=\"live-mic-transcript-output\"]')?.textContent || ''; return { ok: button?.getAttribute('aria-label') === 'Stop recording' && text.includes('The next dictation stays visible.') && !text.includes('Previous dictation.'), text }; })()",
     )
+    await backend.broadcast_event(
+        {
+            "apiVersion": "1",
+            "type": "session_finished",
+            "sessionId": "smoke-next-mic",
+            "session": {
+                "id": "smoke-next-mic",
+                "status": "completed",
+                "content": "Final words from the next recording.",
+            },
+        }
+    )
     backend.live_mic_state = original_state
     await backend.broadcast_event(original_state)
+    await backend.broadcast_event(
+        {
+            "apiVersion": "1",
+            "type": "session_finished",
+            "sessionId": "smoke-previous-mic",
+            "session": {"id": "smoke-previous-mic", "content": "Older final result."},
+        }
+    )
+    latest = await wait_for_interaction_state(
+        cdp,
+        label="live-mic-latest-saved-result",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const output = document.getElementById('live-dictation-text');
+          const link = document.querySelector('.recorder-document a[aria-label="Open transcript"]');
+          return {ok: link?.pathname === '/transcript/smoke-next-mic'
+            && output?.textContent === 'Final words from the next recording.', target:link?.pathname};
+        })()""",
+    )
+    await backend.broadcast_event(
+        {
+            "apiVersion": "1",
+            "type": "history_updated",
+            "transcriptType": "mic",
+            "transcriptId": "smoke-next-mic",
+            "reason": "deleted",
+        }
+    )
+    cleared = await wait_for_interaction_state(
+        cdp,
+        label="live-mic-deleted-in-another-window",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const output = document.getElementById('live-dictation-text');
+          const actions = document.querySelectorAll('.recorder-document [aria-label="Open transcript"], .recorder-document [aria-label="Copy visible text"]');
+          return {ok: !!output && !output.textContent.includes('Final words') && !actions.length, actions:actions.length};
+        })()""",
+    )
     return {
         "name": "live-mic-consecutive-recordings",
         "ok": True,
         "queued": queued,
         "overlapping": overlapping,
+        "latest": latest,
+        "cleared": cleared,
         "controls": list(backend.live_mic_controls),
         "screenshot": screenshot,
     }
+
+
+async def exercise_dictation_navigation(
+    cdp: CdpClient, *, backend: FrontendSmokeBackend, timeout_sec: float, screenshot_dir: Path | None
+) -> dict[str, Any]:
+    """Exercise a long synthetic live dictation without access to the user's microphone."""
+    original_state = dict(backend.live_mic_state)
+    session_id = "smoke-long-dictation"
+    results: dict[str, Any] = {"name": "dictation-navigation"}
+
+    async def check(name: str, expression: str) -> None:
+        results[name] = await wait_for_interaction_state(
+            cdp, label=f"dictation-{name}", timeout_sec=timeout_sec, expression=expression
+        )
+
+    async def click(selector: str) -> None:
+        await click_visible_target(cdp, label=selector, selector=selector, timeout_sec=timeout_sec)
+
+    async def picture(label: str) -> None:
+        if screenshot_dir:
+            await capture_page_screenshot(
+                cdp, output_dir=screenshot_dir, label=f"dictation-{label}", reset_scroll=False
+            )
+
+    async def size(width: int, height: int) -> None:
+        await cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+        )
+
+    async def peak_halo(width: int) -> None:
+        await size(width, 760)
+        # Observe the real animation, including the loudest legal input. No microphone access.
+        readings = []
+        for _ in range(24):
+            await backend.broadcast_event(
+                {"apiVersion": "1", "type": "audio_level", "sessionId": session_id, "rms": 0.02}
+            )
+            readings.append(
+                await cdp.evaluate(r"""
+new Promise(resolve=>requestAnimationFrame(()=>{
+    const disc=document.querySelector('#live-mic-toggle-button .recorder-disc');
+    const inner=disc.getBoundingClientRect();
+    const ring=disc.querySelector('.recorder-halo').getBoundingClientRect();
+    const label=disc.nextElementSibling.getBoundingClientRect();
+    const centerError=Math.max(Math.abs(ring.width-ring.height), Math.abs(inner.width-inner.height),
+      Math.abs(inner.x+inner.width/2-ring.x-ring.width/2), Math.abs(inner.y+inner.height/2-ring.y-ring.height/2));
+    resolve({centerError,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom});
+}))
+""")
+            )
+        peak = max(readings, key=lambda row: row["ringRadius"])
+        results[f"halo{width}"] = peak
+        await picture(f"peak-{width}")
+        if peak["centerError"] > 0.1 or peak["clearance"] < 2 or peak["ringRadius"] <= peak["radius"] + 16:
+            raise RuntimeError(f"Dictation halo is not centered, responsive or clear of the action label: {peak}")
+        await backend.broadcast_event({"apiVersion": "1", "type": "audio_level", "sessionId": session_id, "rms": 0})
+
+    content = "\n".join(f"Section {i}. Let's review the drawings with the client on Friday." for i in range(1, 66))
+    backend.live_mic_controls.clear()
+    backend.live_mic_state.update(
+        sessionId=session_id,
+        listening=True,
+        recordingState="recording",
+        current={"id": session_id, "content": content},
+        status="Listening",
+        micStartPending=False,
+    )
+    try:
+        await size(1280, 760)
+        await backend.broadcast_event(backend.live_mic_state)
+        await check(
+            "following",
+            """(() => {
+            const node = document.querySelector('#live-dictation-text');
+            return {ok: node?.textContent.includes('Section 65.') && node.scrollTop > 1000
+                && node.scrollHeight - node.clientHeight - node.scrollTop < 3};
+        })()""",
+        )
+        await peak_halo(390)
+        await peak_halo(1280)
+        await cdp.evaluate("document.querySelector('#live-dictation-text').scrollTop = 90")
+        await check("reading", """({ok:document.body.innerText.includes('Jump to latest text')})""")
+        await backend.broadcast_event(
+            {
+                "apiVersion": "1",
+                "type": "transcript",
+                "sessionId": session_id,
+                "text": "The latest figures",
+                "isFinal": False,
+            }
+        )
+        await check(
+            "manualPosition",
+            """(() => {
+            const node = document.querySelector('#live-dictation-text');
+            const jump = document.querySelector('.recorder-follow');
+            return {ok: node.textContent.includes('The latest figures') && node.scrollTop === 90
+              && jump?.getBoundingClientRect().bottom <= node.getBoundingClientRect().top,
+                scrollTop:node.scrollTop};
+        })()""",
+        )
+        await picture("reading")
+        await click_visible_button(cdp, label="Jump to latest text", timeout_sec=timeout_sec)
+        await check(
+            "jump",
+            """(() => {
+            const node = document.querySelector('#live-dictation-text');
+            return {ok: document.activeElement === node && node.scrollHeight - node.scrollTop - node.clientHeight < 3};
+        })()""",
+        )
+        for width, height in ((1280, 760), (390, 560)):
+            await size(width, height)
+            await cdp.evaluate("document.querySelector('[data-app-scroll-container]').scrollTop = 1250")
+            await check(
+                f"scrolled{width}",
+                """(() => {
+                const node = document.querySelector('.recorder-stop');
+                if (!node) return {ok:false};
+                const rect = node.getBoundingClientRect();
+                const target = document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2);
+                return {ok:node.contains(target) && document.querySelector('#live-mic-toggle-button').getBoundingClientRect().bottom < 0
+                    && (innerWidth >= 768 || (node.closest('header') && rect.bottom <= document.querySelector('main').getBoundingClientRect().top)),
+                    y:rect.y, height:rect.height, target:target?.tagName};
+            })()""",
+            )
+            await picture(f"scroll-{width}")
+        await size(1280, 760)
+        await click('aside a[href="/file"]')
+        await check(
+            "file",
+            """({ok:!!document.querySelector('.active-dictation button:enabled')
+            && location.pathname === '/file' && !document.body.innerText.includes("Section 65.")})""",
+        )
+        await picture("file")
+        reads = backend.live_mic_state_reads
+        await press_key(cdp, "k", 75, modifiers=2)
+        await check(
+            "palette",
+            """({ok:!!document.querySelector('[role=dialog] [cmdk-input]')
+            && document.querySelector('[role=dialog]').innerText.includes('Stop recording')})""",
+        )
+        await press_key(cdp, "Escape", 27)
+        await check("closed", """({ok:!document.querySelector('[role=dialog]')})""")
+        results["paletteExtraReads"] = backend.live_mic_state_reads - reads
+        if results["paletteExtraReads"]:
+            raise RuntimeError("The palette fetched another full recording snapshot.")
+        await click(".active-dictation a")
+        await check(
+            "return",
+            """(() => {
+            const control = document.querySelector('#live-mic-toggle-button');
+            return {ok:control?.getAttribute('aria-label') === 'Stop recording'
+              && document.querySelector('#live-dictation-text').textContent.includes('Section 65.')
+              && !document.querySelector('.active-dictation')};
+        })()""",
+        )
+        await click('aside a[href="/file"]')
+        await click('[data-history-id="file-00001"] .history-card')
+        await size(390, 560)
+        # The toolbar can mount before the separately loaded transcript.
+        # Wait for the long document before performing the one scroll action.
+        await check(
+            "reader",
+            """(() => {
+            const range = document.scrollingElement.scrollHeight-innerHeight;
+            return {ok:!!document.querySelector('.transcript-detail-header-sticky') && range > 500, range};
+        })()""",
+        )
+        await cdp.evaluate("window.scrollTo(0,document.documentElement.scrollHeight)")
+        await check(
+            "readerControls",
+            """(() => {
+            const stop = document.querySelector('.active-dictation button');
+            const toolbar = document.querySelector('.transcript-detail-header-sticky');
+            const hit = node => {
+                const rect = node.getBoundingClientRect();
+                return node.contains(document.elementFromPoint(rect.x + rect.width/2,rect.y+rect.height/2));
+            };
+            return {ok:scrollY > 500 && hit(stop) && hit(toolbar) &&
+                toolbar.getBoundingClientRect().top >= stop.getBoundingClientRect().bottom,
+                scrollY,stopBottom:stop.getBoundingClientRect().bottom, toolbarTop:toolbar.getBoundingClientRect().top};
+        })()""",
+        )
+        await picture("reader")
+        await click(".active-dictation button")
+        await check("stopped", """({ok: !document.querySelector('.active-dictation')})""")
+        if backend.live_mic_controls != ["stop"]:
+            raise RuntimeError(f"Unexpected recording controls: {backend.live_mic_controls}")
+        results["controls"] = list(backend.live_mic_controls)
+        results["ok"] = True
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride")
+        backend.live_mic_state = original_state
+        await backend.broadcast_event(original_state)
+    await click('aside a[href="/"]')
+    return results
+
+
+async def select_settings_section(cdp: CdpClient, section: str, *, timeout_sec: float) -> None:
+    selector = f'[data-settings-nav-section="{section}"]'
+    if await cdp.evaluate("Boolean(document.querySelector('.settings-nav select')?.offsetWidth)", timeout=5):
+        await cdp.evaluate(
+            f"""(() => {{
+              const select = document.querySelector('.settings-nav select');
+              select.value = {json.dumps(section)};
+              select.dispatchEvent(new Event('change', {{bubbles:true}}));
+            }})()""",
+            timeout=5,
+        )
+    else:
+        await click_visible_target(cdp, label=section, selector=selector, timeout_sec=timeout_sec)
+    await wait_for_interaction_state(
+        cdp,
+        label=f"settings-section-{section}",
+        expression=f"""(() => {{
+          const current = document.querySelector({json.dumps(selector)});
+          const panels = [...document.querySelectorAll('.settings-section')].filter(node => node.offsetWidth);
+          return {{
+            ok: current?.getAttribute('aria-current') === 'location'
+              && current.hash === location.hash
+              && panels.length === 1 && panels[0].id === location.hash.slice(1)
+              && document.querySelector('.settings-nav select')?.value === {json.dumps(section)},
+            active: location.hash, panels: panels.map(node => node.id)
+          }};
+        }})()""",
+        timeout_sec=timeout_sec,
+    )
+
+
+async def exercise_settings_choices(cdp: CdpClient, *, timeout_sec: float) -> dict[str, Any]:
+    async def open_section(section: str) -> None:
+        await select_settings_section(cdp, section, timeout_sec=timeout_sec)
+
+    async def click(selector: str, text: str | None = None) -> None:
+        await click_visible_target(cdp, label=text or selector, selector=selector, text=text, timeout_sec=timeout_sec)
+
+    await open_section("providers")
+    await click('input[aria-label="Filter providers and models"]')
+    await cdp.call("Input.insertText", {"text": "mistral"}, timeout=5)
+    await click('button[role=radio][title^="Mistral Batch:"]')
+    provider = await wait_for_interaction_state(
+        cdp,
+        label="settings-filtered-transcription-provider",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const selected = document.querySelector('.model-option[aria-checked=true]');
+          const options = [...document.querySelectorAll('.model-option')];
+          return {
+            ok: selected?.title.startsWith('Mistral Batch:') && options.length > 0
+              && options.every(node => node.title.toLowerCase().includes('mistral')),
+            selected: selected?.title, options: options.length
+          };
+        })()""",
+    )
+    await open_section("language")
+    await click("#setting-language label", "German")
+    await press_key(cdp, "ArrowRight", 39)
+    language = await wait_for_interaction_state(
+        cdp,
+        label="settings-language-choice",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const group = document.querySelector('#setting-language');
+          const selected = group?.querySelector('input:checked')?.value;
+          const focused = group?.querySelector('input:focus')?.value;
+          return {ok: selected === 'de' && focused === 'en' && !group.querySelector('[role=switch]'),
+            selected, focused };
+        })()""",
+    )
+    await open_section("summarization")
+    await click('button[role=radio][title^="Gemini 3.5 Flash:"]')
+    await click('[role="switch"][aria-label="Auto-summarize"]')
+    models = await wait_for_interaction_state(
+        cdp,
+        label="settings-summary-models",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const choice = title => document.querySelector('button[role=radio][title^="' + title + ':"]');
+          return {
+            ok: choice('Gemini 3.5 Flash')?.getAttribute('aria-checked') === 'true'
+              && !!choice('MiniMax M3 Nitro') && !!choice('GLM 5.3 Flash Nitro')
+              && document.querySelector('[aria-label="Auto-summarize"][role="switch"]')?.getAttribute('aria-checked') === 'true',
+            selected: document.querySelector('button[role=radio][aria-checked=true]')?.title
+          };
+        })()""",
+    )
+    await open_section("transcription")
+    await click('#setting-overlay button[role="radio"]', "Energy wave")
+    await cdp.evaluate(
+        """document.querySelector('#setting-overlay [role=slider][aria-label="Visualizer bars"]').focus()""",
+        timeout=5,
+    )
+    await press_key(cdp, "ArrowRight", 39)
+    await open_section("language")
+    await open_section("transcription")
+    visualizer = await wait_for_interaction_state(
+        cdp,
+        label="settings-overlay",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const active = document.querySelector('#setting-overlay [role=radio][aria-checked=true]')?.textContent.trim();
+          const bars = document.querySelector('#setting-overlay [role=slider]')?.getAttribute('aria-valuenow');
+          const samples = [...document.querySelectorAll('#setting-overlay canvas[data-render-profile="static-sample"]')];
+          const visible = samples.filter(canvas => {
+            const ctx = canvas.getContext("2d");
+            return ctx.getImageData(0, 0, canvas.width, canvas.height).data.some(channel => channel > 0);
+          }).length;
+          return {ok: active === "Energy wave" && bars === "46" && visible === 4, active, bars, visible};
+        })()""",
+    )
+    return {"ok": True, "provider": provider, "language": language, "summaries": models, "visualizer": visualizer}
 
 
 async def exercise_settings_interactions(
@@ -4678,6 +5985,7 @@ async def exercise_settings_interactions(
         timeout_sec=timeout_sec,
     )
 
+    await select_settings_section(cdp, "apiKeys", timeout_sec=timeout_sec)
     mistral_credential = await save_settings_credential(
         cdp,
         credential_id="Mistral",
@@ -4697,92 +6005,8 @@ async def exercise_settings_interactions(
         timeout_sec=timeout_sec,
     )
 
-    state = await wait_for_interaction_state(
-        cdp,
-        label="settings-interactions",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const setNativeValue = (node, value) => {
-    const prototype = node instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
-    setter?.call(node, value);
-    node.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
-    node.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-  const findChoice = (label) => Array.from(document.querySelectorAll('button[role="radio"]'))
-    .find((node) => (node.getAttribute('title') || '').startsWith(`${label}:`));
-  const clickChoice = (label) => {
-    const node = findChoice(label);
-    if (!node) return false;
-    node.click();
-    return true;
-  };
-  const findRadioByText = (label) => Array.from(document.querySelectorAll('button[role="radio"]'))
-    .find((node) => (node.textContent || '').trim() === label);
-  const findSwitchInSetting = (label) => {
-    const labelNode = Array.from(document.querySelectorAll('label'))
-      .find((node) => (node.textContent || '').trim() === label);
-    const row = labelNode?.parentElement?.parentElement;
-    return row?.querySelector('[role="switch"]');
-  };
-  const clickSwitchInSetting = (label) => {
-    const control = findSwitchInSetting(label);
-    if (!control) return false;
-    if (control.getAttribute('aria-checked') !== 'true') {
-      control.click();
-    }
-    return true;
-  };
-  const findTextArea = (placeholderIncludes) => Array.from(document.querySelectorAll('textarea'))
-      .find((item) => (item.getAttribute('placeholder') || '').includes(placeholderIncludes));
-  const customVocabularyArea = findTextArea('Enter terms, one per line');
-  const summaryPromptArea = findTextArea('Summarize the key points');
-
-  const actions = {
-    transcription: !!findChoice('Mistral Batch'),
-    language: !!document.querySelector('input[aria-label="Select German as default transcription language"]'),
-    summarizationModel: !!findChoice('Gemini 3.5 Flash'),
-    openRouterSummaryModels: !!findChoice('MiniMax M3 Nitro') && !!findChoice('GLM 5.3 Flash Nitro'),
-    autoSummarize: !!findSwitchInSetting('Auto-summarize'),
-    overlayVisualizer: !!findRadioByText('Energy wave'),
-    customVocabulary: !!customVocabularyArea,
-    summaryPrompt: !!summaryPromptArea,
-    geminiKey: !!document.querySelector('[data-credential-id="Gemini"]'),
-    openRouterKey: !!document.querySelector('[data-credential-id="OpenRouter"]')
-  };
-  if (!window.__scriberSmokeSettingsControlsClicked) {
-    window.__scriberSmokeSettingsControlsClicked = true;
-    clickChoice('Mistral Batch');
-    document.querySelector('input[aria-label="Select German as default transcription language"]')?.click();
-    clickChoice('Gemini 3.5 Flash');
-    clickSwitchInSetting('Auto-summarize');
-    findRadioByText('Energy wave')?.click();
-    return { ok: false, waitingForControlSaves: true, actions };
-  }
-
-  const text = document.body ? document.body.innerText : '';
-  const energyWaveSelected = findRadioByText('Energy wave')?.getAttribute('aria-checked') === 'true';
-  return {
-    ok: Object.values(actions).every(Boolean)
-      && energyWaveSelected
-      && text.includes('Mistral Batch')
-      && text.includes('German')
-      && text.includes('Gemini 3.5 Flash')
-      && text.includes('MiniMax M3 Nitro')
-      && text.includes('GLM 5.3 Flash Nitro'),
-    actions,
-    hasMistralAsync: text.includes('Mistral Batch'),
-    hasGerman: text.includes('German'),
-    hasGemini35: text.includes('Gemini 3.5 Flash'),
-    hasOpenRouterSummaries: text.includes('MiniMax M3 Nitro') && text.includes('GLM 5.3 Flash Nitro'),
-    energyWaveSelected
-  };
-})()
-""",
-    )
+    state = await exercise_settings_choices(cdp, timeout_sec=timeout_sec)
+    await select_settings_section(cdp, "meetings", timeout_sec=timeout_sec)
     meeting_settings = await exercise_meeting_settings(
         cdp,
         backend=backend,
@@ -4793,18 +6017,22 @@ async def exercise_settings_interactions(
         backend=backend,
         timeout_sec=timeout_sec,
     )
+    await select_settings_section(cdp, "apiKeys", timeout_sec=timeout_sec)
     help_links = await exercise_settings_help_links(cdp, timeout_sec=timeout_sec)
+    await select_settings_section(cdp, "transcription", timeout_sec=timeout_sec)
     favorite_mic = await exercise_settings_favorite_mic(
         cdp,
         backend=backend,
         timeout_sec=timeout_sec,
     )
+    await select_settings_section(cdp, "cleanup", timeout_sec=timeout_sec)
     custom_vocabulary = await fill_settings_textarea(
         cdp,
         placeholder_includes="Enter terms, one per line",
         value="Scriber, Gemini 3.5, Quality Loop",
         timeout_sec=timeout_sec,
     )
+    await select_settings_section(cdp, "summarization", timeout_sec=timeout_sec)
     summary_prompt = await fill_settings_textarea(
         cdp,
         placeholder_includes="Summarize the key points",
@@ -4894,13 +6122,7 @@ async def exercise_settings_desktop_controls(
   const text = document.body ? document.body.innerText : '';
   const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const isVisible = (node) => !!(node && (node.offsetWidth || node.offsetHeight || node.getClientRects().length));
-  const settingLineFor = (label) => {
-    const labelNode = Array.from(document.querySelectorAll('label'))
-      .filter(isVisible)
-      .find((node) => normalize(node.textContent).toLowerCase() === label.toLowerCase());
-    return labelNode?.closest('div.grid') || null;
-  };
-  const hotkeyRow = settingLineFor('Global hotkey');
+  const hotkeyRow = document.querySelector('#setting-hotkey');
   const hotkeyButton = hotkeyRow?.querySelector('button');
   hotkeyButton?.scrollIntoView({ block: 'center', inline: 'center' });
   const rect = hotkeyButton?.getBoundingClientRect();
@@ -4940,14 +6162,7 @@ async def exercise_settings_desktop_controls(
   const text = document.body ? document.body.innerText : '';
   const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const isVisible = (node) => !!(node && (node.offsetWidth || node.offsetHeight || node.getClientRects().length));
-  const settingLineFor = (label) => {
-    const labelNode = Array.from(document.querySelectorAll('label'))
-      .filter(isVisible)
-      .find((node) => normalize(node.textContent).toLowerCase() === label.toLowerCase());
-    return labelNode?.closest('div.grid') || null;
-  };
-  const hotkeyRow = settingLineFor('Global hotkey');
-  const autostartRow = settingLineFor('Start with Windows');
+  const hotkeyRow = document.querySelector('#setting-hotkey');
   const hotkeyButton = hotkeyRow?.querySelector('button');
   const hotkeyRect = hotkeyButton?.getBoundingClientRect();
   const hotkeyCenter = hotkeyRect
@@ -4956,7 +6171,6 @@ async def exercise_settings_desktop_controls(
   const elementAtHotkeyCenter = hotkeyCenter
     ? document.elementFromPoint(hotkeyCenter.x, hotkeyCenter.y)
     : null;
-  const autostartSwitch = autostartRow?.querySelector('[role="switch"]');
   const pushHoldCard = Array.from(document.querySelectorAll('button'))
     .filter(isVisible)
     .find((node) => normalize(node.textContent) === 'Push-to-talk');
@@ -4965,9 +6179,7 @@ async def exercise_settings_desktop_controls(
     .find((node) => normalize(node.textContent) === 'Save');
   const controls = {
     hotkeyButton: !!hotkeyButton,
-    autostartSwitch: !!autostartSwitch,
     pushHoldCard: !!pushHoldCard,
-    autostartVisible: !!autostartRow,
   };
   if (!Object.values(controls).every(Boolean)) {
     return { ok: false, reason: 'missing settings desktop controls', controls, text: text.slice(0, 1000) };
@@ -5035,6 +6247,21 @@ async def exercise_settings_desktop_controls(
   if (!pushHoldSelected) {
     return { ok: false, step: 'waiting-for-push-hold-selection', controls, pushHoldClass: pushHoldCard.getAttribute('class') };
   }
+  return {ok: text.includes('Ctrl + Alt + H'), controls, hotkeyVisible:text.includes('Ctrl + Alt + H'),pushHoldSelected};
+})()
+""",
+    )
+    await select_settings_section(cdp, "updates", timeout_sec=timeout_sec)
+    updates = await wait_for_interaction_state(
+        cdp,
+        label="settings-app-and-updates",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const text = document.body?.innerText || "";
+  const autostartSwitch = document.querySelector('button[role="switch"][aria-label="Start with Windows"]');
+  const controls = {autostartVisible: !!autostartSwitch?.offsetWidth};
+  if (!controls.autostartVisible) return {ok:false, controls};
   if (autostartSwitch.getAttribute('aria-checked') !== 'true') {
     if (!window.__scriberSmokeAutostartClicked) {
       window.__scriberSmokeAutostartClicked = true;
@@ -5043,25 +6270,9 @@ async def exercise_settings_desktop_controls(
     }
     return { ok: false, step: 'waiting-for-autostart-enabled', controls, checked: autostartSwitch.getAttribute('aria-checked') };
   }
-  const desktopUpdateHeading = Array.from(document.querySelectorAll('h2'))
-    .find((node) => normalize(node.textContent).includes('Update app'));
-  const desktopUpdateTrigger = null;
   const desktopUpdateButton = Array.from(document.querySelectorAll('button'))
-    .find((node) => normalize(node.textContent).includes('Check for updates'));
-  if (!desktopUpdateButton) {
-    desktopUpdateTrigger?.scrollIntoView({ block: 'center', inline: 'center' });
-    if (desktopUpdateTrigger && !window.__scriberSmokeDesktopUpdatesOpened) {
-      window.__scriberSmokeDesktopUpdatesOpened = true;
-      desktopUpdateTrigger.click();
-    }
-    return {
-      ok: false,
-      step: 'waiting-for-desktop-update-button',
-      controls,
-      hasDesktopUpdateHeading: !!desktopUpdateHeading,
-      hasDesktopUpdateTrigger: !!desktopUpdateTrigger,
-    };
-  }
+    .find((node) => node.textContent.includes('Check for updates'));
+  if (!desktopUpdateButton) return {ok: false, step:"waiting-for-desktop-update-button", controls};
   if (!window.__scriberSmokeDesktopUpdateClicked) {
     window.__scriberSmokeDesktopUpdateClicked = true;
     window.__scriberSmokeDesktopUpdateStartedAt = performance.now();
@@ -5084,8 +6295,6 @@ async def exercise_settings_desktop_controls(
   return {
     ok: true,
     controls,
-    hotkeyVisible: text.includes('Ctrl + Alt + H'),
-    pushHoldSelected,
     autostartChecked: autostartSwitch.getAttribute('aria-checked') === 'true',
     desktopUpdate: {
       unavailable: true,
@@ -5105,8 +6314,46 @@ async def exercise_settings_desktop_controls(
         "name": "settings-desktop-controls",
         "ok": True,
         "state": state,
+        "updates": updates,
         "effects": effects,
     }
+
+
+async def exercise_history_delete(cdp: CdpClient, *, timeout_sec: float) -> dict[str, Any]:
+    """Arm and confirm the same synthetic row, then observe removal and feedback."""
+    return await wait_for_interaction_state(
+        cdp,
+        label="history-delete",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const kind = { '/': 'Recording', '/youtube': 'Video', '/file': 'File' }[location.pathname];
+  if (!kind) return { ok: false, reason: 'unexpected history route' };
+  const title = `Synthetic ${kind} 00002`;
+  const label = `Delete transcript ${title}`;
+  const steps = window.__scriberSmokeHistoryDeletes ??= {};
+  if (!steps[kind]) {
+    const button = document.querySelector(`button[aria-label="${label}"]`);
+    if (!button || button.disabled) return { ok: false, reason: 'missing delete target', title };
+    button.click();
+    steps[kind] = 'armed';
+    return { ok: false, waitingForConfirmation: true };
+  }
+  if (steps[kind] === 'armed') {
+    const confirm = document.querySelector(`button[data-confirming="true"][aria-label="Confirm deletion: ${label}"]`);
+    if (!confirm) return { ok: false, reason: 'missing confirmation', title };
+    confirm.click();
+    steps[kind] = 'confirmed';
+    return { ok: false, waitingForDelete: true };
+  }
+  const text = document.body?.innerText || '';
+  const hasDeletedToast = text.includes('Deleted') && text.includes('Transcript removed successfully.');
+  const cards = Array.from(document.querySelectorAll('.perf-scroll-item'));
+  const targetRemoved = !cards.some(card => card.innerText.includes(title));
+  return { ok: hasDeletedToast && targetRemoved, hasDeletedToast, targetRemoved, visibleCards: cards.length };
+})()
+""",
+    )
 
 
 async def exercise_youtube_history_interactions(cdp: CdpClient, *, timeout_sec: float) -> dict[str, Any]:
@@ -5249,29 +6496,7 @@ async def exercise_youtube_history_interactions(cdp: CdpClient, *, timeout_sec: 
 """,
     )
 
-    delete_state = await wait_for_interaction_state(
-        cdp,
-        label="youtube-history-delete",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const button = document.querySelector('button[aria-label="Delete transcript Synthetic Video 00002"]');
-  if (!button && !window.__scriberSmokeYoutubeDeleteClicked) {
-    return { ok: false, reason: 'missing YouTube delete button' };
-  }
-  if (button && !window.__scriberSmokeYoutubeDeleteClicked) {
-    window.__scriberSmokeYoutubeDeleteClicked = true;
-    button.click();
-    return { ok: false, waitingForDelete: true };
-  }
-  const text = document.body ? document.body.innerText : '';
-  return {
-    ok: text.includes('Transcript removed successfully.'),
-    hasDeletedToast: text.includes('Transcript removed successfully.')
-  };
-})()
-""",
-    )
+    delete_state = await exercise_history_delete(cdp, timeout_sec=timeout_sec)
 
     clear_search_state = await wait_for_interaction_state(
         cdp,
@@ -5424,6 +6649,7 @@ async def exercise_youtube_start_transcription(
     frontend_base_url: str,
     backend: FrontendSmokeBackend,
     timeout_sec: float,
+    screenshot_dir: Path | None,
 ) -> dict[str, Any]:
     backend.youtube_search_requests.clear()
     backend.youtube_transcribe_requests.clear()
@@ -5463,8 +6689,13 @@ async def exercise_youtube_start_transcription(
 (() => {
   const text = document.body ? document.body.innerText : '';
   const card = document.querySelector('[aria-label="Start transcription for Synthetic YouTube Result"]');
+  const source = card?.closest('article')?.querySelector('a');
+  const sourceSeparate = card?.tagName === 'BUTTON'
+    && source?.href === 'https://www.youtube.com/watch?v=video-smoke-1'
+    && source.target === '_blank' && source.relList.contains('noopener') && source.relList.contains('noreferrer');
   return {
-    ok: !!card && text.includes('Synthetic YouTube Result') && text.includes('Transcribe'),
+    ok: sourceSeparate && text.includes('Synthetic YouTube Result') && text.includes('Transcribe'),
+    sourceSeparate,
     hasCard: !!card,
     hasTitle: text.includes('Synthetic YouTube Result'),
     hasTranscribeBadge: text.includes('Transcribe')
@@ -5476,6 +6707,24 @@ async def exercise_youtube_start_transcription(
         raise RuntimeError(
             f"YouTube search double click issued {len(backend.youtube_search_requests)} backend requests instead of one"
         )
+
+    # Exercise the actual link without navigating to a public website in this isolated test.
+    await cdp.evaluate(
+        """
+(() => {
+  const source = document.querySelector('[aria-label="Open Synthetic YouTube Result on YouTube"]');
+  source.addEventListener('click', event => event.preventDefault(), { once: true });
+  source.click();
+  source.closest('article').querySelector('h3').click();
+})()
+""",
+        timeout=5,
+    )
+    if screenshot_dir is not None:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="youtube-search")
+    await asyncio.sleep(0.1)
+    if backend.youtube_transcribe_requests:
+        raise RuntimeError("YouTube preview initiated a transcription without an explicit request")
 
     start_clicked = await cdp.evaluate(
         r"""
@@ -5548,18 +6797,23 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
         expression=r"""
 (() => {
   const root = document.querySelector('[data-history-virtualized="true"]');
-  const text = document.body ? document.body.innerText : '';
+  const button = document.querySelector('button[aria-label="Upload limits"]');
+  const summary = document.getElementById('file-upload-limits')?.innerText || '';
+  if (!button || !summary.includes('Audio up to 2 GB')) return { ok: false, summary };
+  const details = document.getElementById(button.getAttribute('aria-describedby'))?.innerText;
+  if (!details) {
+    button.focus();
+    return { ok: false, waitingForTooltip: true };
+  }
+  const hasUploadLimitHint = details.includes('Soniox processes files in the app up to 2 GB');
+  const hasVideoLimitHint = details.includes('Video: only the extracted audio counts towards the transcription limit.');
+  const visibleCards = document.querySelectorAll('.perf-scroll-item').length;
+  const hasFirstFile = document.body.innerText.includes('Synthetic File 00001');
+  const ok = !!root && visibleCards > 0 && hasFirstFile && hasUploadLimitHint && hasVideoLimitHint;
+  if (ok) button.blur();
   return {
-    ok: !!root
-      && document.querySelectorAll('.perf-scroll-item').length > 0
-      && text.includes('Synthetic File 00001')
-      && text.includes('Soniox processes files in the app up to 2GB')
-      && text.includes('video: the limit applies after audio extraction'),
-    view: root?.getAttribute('data-history-view') || '',
-    visibleCards: document.querySelectorAll('.perf-scroll-item').length,
-    hasUploadLimitHint: text.includes('Soniox processes files in the app up to 2GB'),
-    hasVideoLimitHint: text.includes('video: the limit applies after audio extraction'),
-    hasFirstFile: text.includes('Synthetic File 00001')
+    ok, view: root?.getAttribute('data-history-view') || '',
+    visibleCards, hasUploadLimitHint, hasVideoLimitHint, hasFirstFile
   };
 })()
 """,
@@ -5682,8 +6936,7 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const input = Array.from(document.querySelectorAll('input'))
-    .find((node) => (node.getAttribute('placeholder') || '').includes('Search files'));
+  const input = document.querySelector('input[aria-label="Search file transcript history"]');
   if (!input) return { ok: false, reason: 'missing file search input' };
   if (input.value !== '00002') {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -5693,8 +6946,10 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
   }
   const text = document.body ? document.body.innerText : '';
   const query = new URLSearchParams(window.location.search).get('q') || '';
+  const queueVisible = !!document.querySelector('button[aria-label="View transcript Synthetic File Processing"]');
   return {
-    ok: query === '00002'
+    queueVisible,
+    ok: query === '00002' && queueVisible
       && text.includes('Synthetic File 00002')
       && !text.includes('Synthetic File 00001'),
     query,
@@ -5767,29 +7022,7 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
 """,
     )
 
-    delete_state = await wait_for_interaction_state(
-        cdp,
-        label="file-history-delete",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const button = document.querySelector('button[aria-label="Delete transcript Synthetic File 00002"]');
-  if (!button && !window.__scriberSmokeFileDeleteClicked) {
-    return { ok: false, reason: 'missing file delete button' };
-  }
-  if (button && !window.__scriberSmokeFileDeleteClicked) {
-    window.__scriberSmokeFileDeleteClicked = true;
-    button.click();
-    return { ok: false, waitingForDelete: true };
-  }
-  const text = document.body ? document.body.innerText : '';
-  return {
-    ok: text.includes('Transcript removed successfully.'),
-    hasDeletedToast: text.includes('Transcript removed successfully.')
-  };
-})()
-""",
-    )
+    delete_state = await exercise_history_delete(cdp, timeout_sec=timeout_sec)
 
     clear_search_state = await wait_for_interaction_state(
         cdp,
@@ -5797,8 +7030,7 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const input = Array.from(document.querySelectorAll('input'))
-    .find((node) => (node.getAttribute('placeholder') || '').includes('Search files'));
+  const input = document.querySelector('input[aria-label="Search file transcript history"]');
   if (!input) return { ok: false, reason: 'missing file history search input' };
   if (input.value !== '') {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -6097,8 +7329,12 @@ async def exercise_debug_console_interaction(
     *,
     backend: FrontendSmokeBackend,
     timeout_sec: float,
+    screenshot_dir: Path | None,
 ) -> dict[str, Any]:
     backend.support_bundle_count = 0
+    await click_visible_target(
+        cdp, label="show-log-settings", selector='button.debug-options[aria-expanded="false"]', timeout_sec=timeout_sec
+    )
     initial = await cdp.evaluate(
         r"""
 (() => {
@@ -6109,7 +7345,9 @@ async def exercise_debug_console_interaction(
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   return {
-    ok: text.includes('Debug console sample error'),
+    ok: text.includes('Debug console sample error') && text.includes('Clear logs')
+      && text.includes('Auto scroll') && text.includes('Newest first')
+      && dateInput?.value === today && newestSwitch?.getAttribute('aria-checked') === 'true',
     sticky: stickyRoot ? getComputedStyle(stickyRoot).position === 'sticky' : false,
     dateFilterToday: dateInput ? dateInput.value === today : false,
     newestFirst: newestSwitch ? newestSwitch.getAttribute('aria-checked') === 'true' : false,
@@ -6227,6 +7465,49 @@ async def exercise_debug_console_interaction(
 """,
     )
 
+    await click_visible_target(
+        cdp, label="hide-log-settings", selector='button.debug-options[aria-expanded="true"]', timeout_sec=timeout_sec
+    )
+    if backend.diagnostic_requests != 0:
+        raise RuntimeError("The closed diagnostic dialog requested post-processing details")
+    await click_visible_target(cdp, label="show-log-timings", selector="button.debug-timings", timeout_sec=timeout_sec)
+    timings = await wait_for_interaction_state(
+        cdp,
+        label="log-timings",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const panel = document.querySelector('.diagnostic-dialog');
+  return {ok: !!panel && panel.innerText.includes('offline-demo') && panel.innerText.includes('127 ms')
+    && panel.scrollWidth <= panel.clientWidth + 1
+    && panel.querySelectorAll('.diagnostic-samples dd').length === 3};
+})()
+""",
+    )
+    timings["requests"] = backend.diagnostic_requests
+    if screenshot_dir:
+        timings["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=screenshot_dir, label="log-timings", reset_scroll=False
+        )
+    await click_visible_target(
+        cdp, label="close-log-timings", selector=".diagnostic-dialog > button", text="Close", timeout_sec=timeout_sec
+    )
+    await click_visible_target(
+        cdp, label="filter-log-error", selector='button[data-level="error"]', timeout_sec=timeout_sec
+    )
+    errors = await wait_for_interaction_state(
+        cdp,
+        label="only-log-errors",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => ({ok: document.querySelectorAll('.debug-log-row').length === 1
+  && !!document.querySelector('.debug-log-row[data-level="error"]')}))()
+""",
+    )
+    await click_visible_target(
+        cdp, label="reset-log-level", selector='button[data-level="error"]', timeout_sec=timeout_sec
+    )
+
     filter_state = await wait_for_interaction_state(
         cdp,
         label="debug-refresh-controls-filter",
@@ -6243,10 +7524,10 @@ async def exercise_debug_console_interaction(
   }
   const text = document.body ? document.body.innerText : '';
   return {
-    ok: /1\s+VISIBLE\s+of 3 logs/i.test(text)
+    ok: /1 of 3 logs visible/i.test(text)
       && text.includes('Debug console sample warning')
       && !text.includes('Debug console sample error'),
-    hasOneEntry: /1\s+VISIBLE\s+of 3 logs/i.test(text),
+    hasOneEntry: /1 of 3 logs visible/i.test(text),
     hasWarningLog: text.includes('Debug console sample warning'),
     errorHidden: !text.includes('Debug console sample error')
   };
@@ -6434,7 +7715,7 @@ async def exercise_debug_console_interaction(
         r"""
 (() => {
   const button = Array.from(document.querySelectorAll('button'))
-    .find((node) => (node.textContent || '').includes('Clear view'));
+    .find((node) => node.getAttribute('aria-label') === 'Clear view');
   if (!button) return { ok: false, reason: 'missing clear button' };
   button.click();
   return { ok: true };
@@ -6461,8 +7742,25 @@ async def exercise_debug_console_interaction(
 })()
 """,
     )
+    await click_visible_target(
+        cdp, label="restore-log-view", selector=".debug-log-tools button", text="Restore view", timeout_sec=timeout_sec
+    )
+    restored = await wait_for_interaction_state(
+        cdp,
+        label="all-logs-restored",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => ({ok: document.querySelectorAll('.debug-log-row').length === 3
+  && !!document.querySelector('.debug-log-row[data-level="error"]')}))()
+""",
+    )
+    if backend.runtime_logs_deleted:
+        raise RuntimeError("View-only action erased the underlying log files")
     return {
         "name": "debug-console-actions",
+        "timings": timings,
+        "errorFilter": errors,
+        "restored": restored,
         "ok": True,
         "initial": initial,
         "refreshControls": refresh_controls,
@@ -7141,6 +8439,81 @@ async def exercise_rapid_theme_change(
     }
 
 
+async def exercise_history_return(cdp: CdpClient, *, timeout_sec: float, filtered: bool) -> dict[str, Any]:
+    """Reopen a filtered result or a row several virtual screens down and go back."""
+    suffix = "filtered" if filtered else "scrolled"
+    await wait_for_interaction_state(
+        cdp,
+        label=f"history-open-{suffix}",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const scroller = document.querySelector('[data-app-scroll-container]');
+  if (!scroller) return { ok: false };
+  const filtered = new URLSearchParams(location.search).has('q');
+  if (!filtered && scroller.scrollTop < 3000) {
+    scroller.scrollTop = 3200;
+    return { ok: false, waitingForScroll: true };
+  }
+  const top = scroller.getBoundingClientRect().top;
+  const card = Array.from(scroller.querySelectorAll('[data-history-id]')).find((node) => {
+    const rect = node.getBoundingClientRect();
+    return rect.top >= top + 120 && rect.bottom < scroller.getBoundingClientRect().bottom;
+  });
+  const button = card?.querySelector("h3 button");
+  if (!button || card.closest("[inert]")) return { ok: false };
+  window.__scriberReturnTarget = {
+    id: card.dataset.historyId,
+    top: card.getBoundingClientRect().top - top
+  };
+  button.focus({ preventScroll: true });
+  button.click();
+  return { ok: true };
+})()
+""",
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label=f"history-go-back-{suffix}",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const back = document.querySelector('a[aria-label="Go back"]');
+  if (!back || location.pathname !== "/transcript/" + window.__scriberReturnTarget.id) return { ok: false };
+  back.click();
+  return { ok: true };
+})()
+""",
+    )
+    return await wait_for_interaction_state(
+        cdp,
+        label=f"history-restored-{suffix}",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const expected = window.__scriberReturnTarget;
+  const card = document.activeElement?.closest('[data-history-id]');
+  const scroller = document.querySelector('[data-app-scroll-container]');
+  const search = document.querySelector('input[aria-label="Search recording history"]');
+  const view = card?.closest('[data-history-view]')?.dataset.historyView;
+  const delta = scroller && card
+    ? Math.abs(card.getBoundingClientRect().top - scroller.getBoundingClientRect().top - expected.top)
+    : null;
+  if (delta !== null && !expected.measured) {
+    requestAnimationFrame(() => { expected.measured = true; });
+    return { ok: false, waitingForMeasurement: true };
+  }
+  return {
+    ok: location.pathname === '/' && card?.dataset.historyId === expected.id && view === 'list'
+      && search?.value === EXPECTED_QUERY && delta !== null && delta <= 3,
+    view, delta, scrollTop: scroller?.scrollTop, focusedId: card?.dataset.historyId,
+    query: search?.value, expected, route: location.pathname
+  };
+})()
+""".replace("EXPECTED_QUERY", json.dumps("00002" if filtered else "")),
+    )
+
+
 async def exercise_history_interactions(
     cdp: CdpClient,
     *,
@@ -7227,14 +8600,15 @@ async def exercise_history_interactions(
 """,
     )
 
+    scrolled_return = await exercise_history_return(cdp, timeout_sec=timeout_sec, filtered=False)
+
     search_state = await wait_for_interaction_state(
         cdp,
         label="history-search",
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const input = Array.from(document.querySelectorAll('input'))
-    .find((node) => (node.getAttribute('placeholder') || '').includes('Search recordings'));
+  const input = document.querySelector('input[aria-label="Search recording history"]');
   if (!input) return { ok: false, reason: 'missing recording search input' };
   if (input.value !== '00002') {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -7318,6 +8692,8 @@ async def exercise_history_interactions(
 """,
     )
 
+    filtered_return = await exercise_history_return(cdp, timeout_sec=timeout_sec, filtered=True)
+
     grid_clicked = await cdp.evaluate(
         r"""
 (() => {
@@ -7347,37 +8723,7 @@ async def exercise_history_interactions(
 """,
     )
 
-    delete_state = await wait_for_interaction_state(
-        cdp,
-        label="history-delete",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const text = document.body ? document.body.innerText : '';
-  if (!window.__scriberSmokeHistoryDeleteClicked) {
-    const button = document.querySelector('button[aria-label="Delete transcript Synthetic Recording 00002"]');
-    if (!button || !text.includes('Synthetic Recording 00002')) {
-      return {
-        ok: false,
-        reason: 'missing visible delete target',
-        hasDeleteButton: !!button,
-        hasDeleteTarget: text.includes('Synthetic Recording 00002')
-      };
-    }
-    window.__scriberSmokeHistoryDeleteClicked = true;
-    button.click();
-    return { ok: false, waitingForDelete: true };
-  }
-  return {
-    ok: text.includes('Deleted')
-      && !text.includes('Synthetic Recording 00002'),
-    hasDeletedToast: text.includes('Deleted'),
-    targetRemoved: !text.includes('Synthetic Recording 00002'),
-    visibleCards: document.querySelectorAll('.perf-scroll-item').length
-  };
-})()
-""",
-    )
+    delete_state = await exercise_history_delete(cdp, timeout_sec=timeout_sec)
     delete_state["backend"] = {
         "deletedTranscriptIds": sorted(backend.deleted_transcript_ids),
         "targetDeleted": "mic-00001" in backend.deleted_transcript_ids,
@@ -7387,6 +8733,17 @@ async def exercise_history_interactions(
         raise RuntimeError(f"Unexpected backend delete state: {delete_state['backend']}")
 
     await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/transcript/mic-00001"}, timeout=10)
+    delete_state["reopened"] = await wait_for_interaction_state(
+        cdp,
+        label="deleted-recording-not-readable",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const text = document.body?.innerText || '';
+          return {ok: location.pathname === '/transcript/mic-00001' && text.includes('Could not load transcript')
+            && !text.includes('Synthetic summary for browser smoke.') && !text.includes('Synthetic Recording 00002')};
+        })()""",
+    )
+    await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/transcript/mic-00002"}, timeout=10)
     detail_state = await wait_for_interaction_state(
         cdp,
         label="history-detail-nav",
@@ -7395,11 +8752,11 @@ async def exercise_history_interactions(
 (() => {
   const text = document.body ? document.body.innerText : '';
   return {
-    ok: window.location.pathname === '/transcript/mic-00001'
-      && text.includes('Synthetic Recording 00002')
+    ok: window.location.pathname === '/transcript/mic-00002'
+      && text.includes('Synthetic Recording 00003')
       && text.includes('Synthetic summary for browser smoke.'),
     route: window.location.pathname,
-    hasTitle: text.includes('Synthetic Recording 00002'),
+    hasTitle: text.includes('Synthetic Recording 00003'),
     hasSummary: text.includes('Synthetic summary for browser smoke.')
   };
 })()
@@ -7413,6 +8770,8 @@ async def exercise_history_interactions(
         "reconnect": reconnect_state,
         "listView": list_state,
         "search": search_state,
+        "scrolledReturn": scrolled_return,
+        "filteredReturn": filtered_return,
         "copy": clipboard_state,
         "gridView": grid_state,
         "delete": delete_state,
@@ -7425,6 +8784,7 @@ async def exercise_command_palette(
     *,
     frontend_base_url: str,
     timeout_sec: float,
+    screenshot_dir: Path | None = None,
 ) -> dict[str, Any]:
     await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/"}, timeout=10)
     await wait_for_route_ready(
@@ -7458,6 +8818,8 @@ async def exercise_command_palette(
   const text = dialog ? dialog.innerText : '';
   return {
     ok: !!dialog
+      && dialog.querySelector('[cmdk-input]') === document.activeElement
+      && dialog.querySelector('[cmdk-item][aria-selected="true"]')?.dataset.value?.startsWith('nav:')
       && text.includes('Actions')
       && text.includes('Navigation')
       && text.includes('Start recording')
@@ -7468,6 +8830,9 @@ async def exercise_command_palette(
 })()
 """,
     )
+
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="command-palette")
 
     debug_clicked = await cdp.evaluate(
         r"""
@@ -7597,6 +8962,7 @@ async def exercise_mobile_navigation(
     *,
     frontend_base_url: str,
     timeout_sec: float,
+    screenshot_dir: Path | None = None,
 ) -> dict[str, Any]:
     await cdp.call(
         "Emulation.setDeviceMetricsOverride",
@@ -7667,15 +9033,27 @@ async def exercise_mobile_navigation(
   const links = Array.from((dialog || document).querySelectorAll('a'))
     .map((link) => (link.textContent || '').trim())
     .filter(Boolean);
+  const resting = Array.from(dialog?.querySelectorAll('nav a:not([aria-current], :hover)') || []);
+  const ink = new Set(resting.flatMap(link => [
+    getComputedStyle(link).color, getComputedStyle(link.querySelector('svg')).stroke,
+    ...Array.from(link.querySelectorAll('span'), label=>getComputedStyle(label).color),
+  ]));
+  const neutral = resting.length >= 5 && ink.size === 1;
   return {
-    ok: !!dialog
-      && ['Live Mic', 'YouTube', 'File', 'Console', 'Settings'].every((label) => links.includes(label)),
+    ok: !!dialog && neutral
+      && Math.abs(dialog.getBoundingClientRect().left) < 0.5
+      && dialog.getBoundingClientRect().right <= innerWidth
+      && ['Live Mic', 'Meetings', 'YouTube', 'File', 'Console', 'Settings'].every((label) => links.includes(label)),
     hasDialog: !!dialog,
+    neutral,
     links
   };
 })()
 """,
     )
+
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="mobile-navigation")
 
     settings_clicked = await cdp.evaluate(
         r"""
@@ -7704,8 +9082,9 @@ async def exercise_mobile_navigation(
   return {
     ok: window.location.pathname === '/settings'
       && text.includes('Settings')
-      && text.includes('Speech-to-text provider')
-      && text.includes('API keys')
+      && text.includes('Microphone input')
+      && document.querySelector('.settings-nav select')?.offsetWidth > 0
+      && document.querySelector('.settings-nav option[value=apiKeys]')?.textContent === 'API keys'
       && !dialog,
     route: window.location.pathname,
     sheetClosed: !dialog
@@ -7714,6 +9093,81 @@ async def exercise_mobile_navigation(
 """,
     )
 
+    await select_settings_section(cdp, "language", timeout_sec=timeout_sec)
+    await press_key(cdp, "f", 70, modifiers=2)
+    await wait_for_interaction_state(
+        cdp,
+        label="settings-search-focused",
+        timeout_sec=timeout_sec,
+        expression="""({ok: document.activeElement?.getAttribute("aria-label") === 'Search settings'})""",
+    )
+    await cdp.call("Input.insertText", {"text": "custom vocabulary"}, timeout=5)
+    await wait_for_interaction_state(
+        cdp,
+        label="settings-search-match",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const selected = document.querySelector('.settings-results [aria-selected=true]');
+          const input = document.activeElement;
+          return {ok: selected?.textContent.includes("Custom vocabulary")
+            && input.getAttribute('aria-activedescendant') === selected.id};
+        })()""",
+    )
+    await press_key(cdp, "Enter", 13)
+    settings_state["search"] = await wait_for_interaction_state(
+        cdp,
+        label="settings-search-activated",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const target = document.activeElement;
+          const viewport = document.querySelector('[data-app-scroll-container]');
+          return {ok: target?.id === 'setting-vocabulary' && location.hash === '#settings-cleanup'
+            && !document.querySelector('.settings-results')
+            && viewport.scrollWidth <= viewport.clientWidth + 1 && window.scrollY === 0,
+            anchor: target?.id, route: location.hash, outerScroll: window.scrollY};
+        })()""",
+    )
+
+    await cdp.evaluate("""(() => {
+        const node = document.getElementById('cleanup-model');
+        node.scrollIntoView({block: 'center', behavior: 'instant'});
+        node.focus({preventScroll: true});
+    })()""")
+    await press_key(cdp, "ArrowDown", 40)
+    picker = await wait_for_interaction_state(
+        cdp,
+        label="mobile-model-choices",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const list = document.querySelector('[role=listbox]');
+            if (!list) return {ok:false};
+            const rect = list.getBoundingClientRect();
+            const focus = document.activeElement;
+            const option = focus?.getBoundingClientRect();
+            const inView = rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+            return {ok: inView && list.contains(focus) && focus.matches('[role=option]')
+              && focus.contains(document.elementFromPoint(option.x + option.width/2, option.y + option.height/2)),
+              width: Math.round(rect.width), inView, options: list.querySelectorAll('[role=option]').length};
+        })()""",
+    )
+    if screenshot_dir:
+        picker["screenshot"] = await capture_page_screenshot(
+            cdp,
+            output_dir=screenshot_dir,
+            label="settings-mobile-picker",
+            reset_scroll=False,
+        )
+    await press_key(cdp, "Escape", 27)
+    settings_state["picker"] = {
+        **picker,
+        **await wait_for_interaction_state(
+            cdp,
+            label="mobile-model-dismissed",
+            timeout_sec=timeout_sec,
+            expression="""({ok: !document.querySelector('[role=listbox]') && document.activeElement?.id === 'cleanup-model',
+            focus: document.activeElement?.id})""",
+        ),
+    }
     reopen_sheet = await cdp.evaluate(
         r"""
 (() => {
@@ -7799,7 +9253,6 @@ async def exercise_mobile_route_layouts(
     for route in routes:
         await cdp.call("Page.navigate", {"url": f"{frontend_base_url}{route}"}, timeout=10)
         excluded_expected_text = {
-            "/debug": {"Copy visible", "Clear logs", "Support bundle"},
             "/transcript/mic-no-summary-smoke": {"Summarize"},
             "/transcript/mic-summary-failed-smoke": {"Summary generation failed", "Retry Summary"},
         }.get(route, set())
@@ -7859,8 +9312,12 @@ async def exercise_mobile_route_layouts(
   const scrollWidth = Math.max(doc.scrollWidth || 0, body?.scrollWidth || 0);
   const overflowX = Math.max(0, scrollWidth - window.innerWidth);
   const mainTextLength = (main?.innerText || '').trim().length;
+  const historyRoot = main.querySelector('[data-history-virtualized="true"]');
+  const historyViewport = historyRoot?.closest('[data-app-scroll-container]');
+  const mountedCards = historyRoot?.querySelectorAll('.perf-scroll-item').length ?? 0;
   return {{
     ok: overflowX <= 2
+      && (!historyRoot || (historyViewport?.clientHeight <= innerHeight && mountedCards <= 32))
       && mainTextLength > 0
       && (!desktopSidebar || sidebarStyle.display === 'none' || route.startsWith('/transcript/'))
       && tooSmallControls.length === 0,
@@ -7869,6 +9326,7 @@ async def exercise_mobile_route_layouts(
     scrollWidth,
     overflowX,
     mainTextLength,
+    mountedCards,
     desktopSidebarDisplay: sidebarStyle ? sidebarStyle.display : '',
     visibleControlCount: visibleControls.length,
     tooSmallControls
@@ -8098,7 +9556,8 @@ async def exercise_desktop_page_shell_layouts(
         ),
         default=999_999.0,
     )
-    page_intros_aligned = len(intro_measurements) == 5 and all(
+    expected_intros = {route for route, _shell in PRIMARY_TAB_SHELLS if route != "/debug"}
+    page_intros_aligned = {item["route"] for item in intro_measurements} == expected_intros and all(
         item.get("introMatchesContent") is True for item in intro_measurements
     )
     live = next((item for item in measured if item.get("route") == "/"), None)
@@ -8161,8 +9620,9 @@ async def inspect_token_required_browser_state(
   const websocketErrors = (smoke.consoleErrors || [])
     .filter((message) => String(message).includes('WebSocket error'));
   return {
-    ok: text.includes('Backend Not Available') && text.includes('desktop session token') && websocketErrors.length <= 2,
-    hasOfflineBanner: text.includes('Backend Not Available'),
+    ok: !!document.querySelector('[data-connection-state="session"]') && !document.querySelector('main')
+      && text.includes('Open Scriber on your desktop') && text.includes('desktop session token') && websocketErrors.length === 0,
+    hasOfflineBanner: !!document.querySelector('[data-connection-state="session"]'),
     hasTokenMessage: text.includes('desktop session token'),
     websocketErrorCount: websocketErrors.length,
     consoleErrors: smoke.consoleErrors || []
@@ -8173,11 +9633,1465 @@ async def inspect_token_required_browser_state(
     return {"name": "token-required-browser-state", "ok": True, "state": state}
 
 
+LAYOUT_EXAMPLES = {
+    "mic": (
+        "Vielen Dank für das Gespräch. Im Anhang finden Sie die besprochenen Grundrisse für den zweiten Bauabschnitt.",
+        "Für Freitag bitte die neuen Angebote und die Kostenübersicht mitbringen.",
+        "Notiz zur Ortsbesichtigung am Marktplatz. Der Eingang zum Innenhof bleibt während des Umbaus geöffnet.",
+        "Bitte bestätigen Sie den Termin am Dienstag um zehn Uhr.",
+        "Die nächste Projektbesprechung findet im Konferenzraum am Hafen statt.",
+        "Entwurf für die Einladung zur Eröffnung im September",
+    ),
+    "file": (
+        "Rundgang durch die Altstadt.m4a",
+        "Entwurfsvorstellung.mp4",
+        "Interview mit Lea Brandt.wav",
+        "Notizen.mp3",
+    ),
+    "youtube": (
+        "Wie eine Stadt ans Wasser zurückkehrt",
+        "Werkstattbesuch im Norden",
+        "Ein Haus aus Holz",
+        "Form und Farbe",
+    ),
+}
+LAYOUT_PAGES = {
+    **dict.fromkeys(ROUTE_EXPECTATIONS, "main h1"),
+    "/settings": "main #settings-transcription",
+    **{
+        f"/settings#settings-{section}": f"main #settings-{section}"
+        for section in (
+            "transcription",
+            "providers",
+            "cleanup",
+            "meetings",
+            "summaries",
+            "api-keys",
+            "language",
+            "updates",
+        )
+    },
+    "/transcript/file-long": "main [data-summary-scroll] .summary-document",
+    "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
+    "/meetings/example-0": "main [data-testid='meeting-detail-title']",
+    "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
+    "/meetings/example-long": "main [data-testid='meeting-detail-stop']",
+    "/meetings/example-speakers": "main [data-testid='meeting-speaker-assignments']",
+    "/meetings/example-people": "main [data-testid='meeting-speaker-assignments']",
+}
+LAYOUT_HEIGHTS = {320: 720, 390: 844, 768: 900, 960: 640, 1024: 768, 1280: 860, 1440: 960, 1920: 1080}
+
+
+async def inspect_window_layouts(
+    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
+) -> dict[str, Any]:
+    """Exercise the real window entry points, with simulated Tauri status and no native side effects."""
+    locale, theme = args.layout.split("-")
+    output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
+    samples: list[dict[str, Any]] = []
+    await cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+            "source": f"""
+localStorage.setItem('scriber-theme', '{theme}');
+localStorage.setItem('scriber-ui-locale', '{locale}');
+"""
+            + r"""
+const windowFlags = new URLSearchParams(location.search);
+if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
+  const handlers = new Map(), listeners = new Map();
+  const status = {recordingActive:false, recordingMode:'idle', updateAvailable:false, updateInstalling:false};
+  const calls = [];
+  window.__nativeFixture = {
+    calls,
+    send(name, payload) {
+      const callback=handlers.get(listeners.get(name));
+      if (!callback) throw new Error('Missing fixture listener: '+name);
+      callback({event:name, payload});
+    }
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener: () => {}};
+  window.__TAURI_INTERNALS__ = {
+    transformCallback(callback) {const id=handlers.size+1; handlers.set(id,callback); return id;},
+    unregisterCallback(id) { handlers.delete(id); },
+    async invoke(command, args) {
+      switch (command) {
+        case 'get_backend_access': return {baseUrl: __BACKEND__, sessionToken:''};
+        case 'plugin:app|version': return '0.5.156';
+        case 'plugin:event|listen': listeners.set(args.event,args.handler); return args.handler;
+        case 'plugin:event|unlisten': listeners.delete(args.event); return;
+        case 'global_hotkey_status': return {hotkey:'Ctrl+Space', meetingHotkey:'Ctrl+Shift+F9'};
+        case 'tray_status': return status;
+        case 'set_tray_recording_state': return status;
+        case 'native_overlay_renderer_ready':
+          return {revision:1, mode:'recording', visible:true, ownerId:'61b1a206-56f6-456e-a709-ddbd4aacd221'};
+        case 'tray_action':
+          calls.push(args.action);
+          if(args.action==='open_settings') throw new Error('Tray action failed.');
+          return;
+        case 'hide_tray_panel': return;
+        default: throw new Error('No native commands in the browser fixture');
+      }
+    },
+  };
+}
+""".replace("__BACKEND__", json.dumps(backend.base_url))
+        },
+    )
+
+    async def size(width: int, height: int, scale: float = 1) -> None:
+        await cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": False},
+        )
+
+    async def arrive(route: str, ready: str) -> None:
+        await cdp.call("Page.navigate", {"url": base_url + route})
+        await wait_for_interaction_state(
+            cdp,
+            label=route,
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""
+(() => ({{ok: location.pathname+location.search==={json.dumps(route)} && document.readyState==='complete'
+        && !!document.querySelector({json.dumps(ready)}), title:document.title}}))()
+""",
+        )
+
+    async def move_pointer(x: int, y: int) -> None:
+        await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+
+    if args.overlay_samples:
+        # Fixed speech envelopes and phases make tiny shape changes comparable across runs.
+        await move_pointer(1, 1)
+        for scale in (1, 1.25, 1.5, 1.75, 2, 3):
+            await size(732, 216, scale)
+            await arrive(
+                "/?overlay=1&overlayMode=recording&overlayStyle=blue_wave&overlayRms=0", ".native-recording-pill canvas"
+            )
+            state = await cdp.evaluate(r"""
+(async () => {
+  const {createBlueWave} = await import('/src/lib/blue-wave-paint.ts');
+  const example = document.querySelector('.native-recording-pill').parentElement;
+  const stop = example.querySelector('button');
+  const box = stop.getBoundingClientRect();
+  const icon = stop.querySelector('.native-stop-icon').getBoundingClientRect();
+  const mic = example.querySelector('svg circle:first-child');
+  const cap = mic.getBoundingClientRect();
+  const rim = parseFloat(getComputedStyle(mic).strokeWidth)/2;
+  const outer = parseFloat(getComputedStyle(stop).borderTopLeftRadius);
+  const lensRadius = cap.width/2+rim;
+  const micGap = cap.left-box.left-rim;
+  const stopRadius = icon.width/2;
+  const stopGap = icon.left-box.left;
+  const centered = [icon,cap].every(b=>Math.abs(b.width-b.height)<0.1
+    && Math.abs(b.x+b.width/2-box.x-outer)<0.1 && Math.abs(b.y+b.height/2-box.y-outer)<0.1);
+  const radii = {outer,lensRadius,micGap,stopRadius,stopGap};
+  const clickable = [22,106,200].every(x=>stop.contains(document.elementFromPoint(box.x+x,box.y+22)));
+  const board = document.createElement('div');
+  board.style.cssText = 'position:fixed;inset:0;display:grid;grid-template-columns:repeat(3,1fr);z-index:10';
+  const poses = [[0.9,1370],[0.98,100],[0.92,680],[1,1900],[0.82,3400],[0.74,4100],[0.46,0],[0.24,2000],[0,3000]];
+  const scale = devicePixelRatio;
+  const bounds = [];
+  for (const [level, now] of poses) {
+    const cell = document.createElement('div');
+    cell.style.cssText = 'display:grid;place-items:center;background:'+['#ecf1f6','#171b24','#96b2d8'][bounds.length%3];
+    board.append(cell);
+    const copy = example.cloneNode(true);
+    copy.querySelector('button').remove();
+    cell.append(copy);
+    const canvas = copy.querySelector('canvas'), ctx = canvas.getContext('2d');
+    const width = 212, height = 44;
+    canvas.width = width*scale;
+    canvas.height = height*scale;
+    ctx.setTransform(scale,0,0,scale,0,0);
+    const draw = createBlueWave({ctx,width,height,pixelRatio:scale});
+    draw(level,now,16,false);
+    const {data} = ctx.getImageData(0,0,canvas.width,canvas.height);
+    let top = canvas.height, bottom = -1, outsideBlue = 0;
+    for (let i=3;i<data.length;i+=4) {
+      if (data[i]<32) continue;
+      // Keep saturated blues at or below 225 degrees, even along the fading tail.
+      const red=data[i-3], green=data[i-2], blue=data[i-1];
+      if (data[i]>=96 && blue-red>32 && 4*(green-red)<blue-red) outsideBlue++;
+      const y = Math.floor(i/4/canvas.width);
+      top=Math.min(y,top);
+      bottom=Math.max(y,bottom);
+    }
+    bounds.push({level,now,top:top/scale,bottom:(bottom+1)/scale,outsideBlue});
+  }
+  document.body.append(board);
+  // Time the real renderer, including pixel transport. Wall-clock samples are
+  // evidence only, not a threshold tied to a particular test machine.
+  const canvas = document.createElement('canvas');
+  canvas.width = 212*scale;
+  canvas.height = 44*scale;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(scale,0,0,scale,0,0);
+  const draw = createBlueWave({ctx,width:212,height:44,pixelRatio:scale});
+  const times=[];
+  for (let batch=0;batch<13;batch++) {
+    const start=performance.now();
+    for(let i=0;i<16;i++){
+      const frame=batch*16+i;
+      ctx.clearRect(0,0,212,44);
+      draw(0.65+0.35*Math.cos(frame*0.1),frame*(1000/60),16,false);
+    }
+    if(batch>1) times.push((performance.now()-start)/16);
+  }
+  times.sort((a,b)=>a-b);
+  const {pageErrors,unhandledRejections} = window.__scriberSmoke;
+  return {scale,bounds,radii,centered,clickable,pageErrors,unhandledRejections,medianDrawMs:times[5],slowDrawMs:times[9]};
+})()
+""")
+            quiet = state["bounds"][-1]
+            state["ok"] = (
+                state["scale"] == scale
+                and state["centered"]
+                and state["radii"] == {"outer": 22, "lensRadius": 14, "micGap": 8, "stopRadius": 15, "stopGap": 7}
+                and state["clickable"]
+                and not state["pageErrors"]
+                and not state["unhandledRejections"]
+                and all(
+                    0 < pose["top"] < 22 < pose["bottom"] < 44 and not pose["outsideBlue"] for pose in state["bounds"]
+                )
+                and state["bounds"][0]["bottom"] - state["bounds"][0]["top"] > 25
+                and abs(quiet["top"] + quiet["bottom"] - 44) < 0.1
+                and quiet["bottom"] - quiet["top"] <= 1.21 + 2 / scale
+            )
+            state["screenshot"] = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"blue-wave-{scale}x-{args.layout}", reset_scroll=False
+            )
+            samples.append(state)
+        return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
+
+    async def tray_view(name: str, count: int) -> None:
+        await move_pointer(1, 1)
+        for height in (668, 560, 480):
+            await size(386, height)
+            state = await cdp.evaluate(r"""
+(async()=>{
+  await document.fonts.ready;
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const buttons = [...document.querySelectorAll('.tray-panel button')];
+  const body = document.querySelector('.tray-panel-body');
+  const labelOverflow = [...document.querySelectorAll('.tray-panel-actions .tray-action-label, .tray-panel-footer .tray-action-label, kbd')]
+    .filter(label => label.scrollWidth > label.clientWidth + 1);
+  const pane = document.querySelector('.tray-panel-surface');
+  const edge = pane.querySelector('.tray-panel-error') ?? pane.querySelector('.tray-panel-footer button:last-child');
+  const panel = getComputedStyle(pane);
+  const surface = panel.backgroundColor;
+  const accents = buttons.filter(node=>node.dataset.pageAccent).map(node=>{
+    const row=getComputedStyle(node), icon=node.querySelector('svg');
+    return {section:node.dataset.pageAccent, enabled:!node.disabled, text:row.color,
+      icon:icon && getComputedStyle(icon).color,
+      background:row.backgroundColor==='rgba(0, 0, 0, 0)' ? surface : row.backgroundColor};
+  });
+  let aligned=true;
+  if (edge) {
+    const outer=pane.getBoundingClientRect(), inner=edge.getBoundingClientRect();
+    const inset=parseFloat(panel.borderRadius)-parseFloat(getComputedStyle(edge).borderRadius);
+    aligned=Math.abs(outer.bottom-inner.bottom-inset)<0.25 && Math.abs(outer.right-inner.right-inset)<0.25;
+  }
+  const [red,green,blue] = surface.match(/[\d.]+/g).map(Number);
+  const clipped = buttons.filter(button=>{
+    const box = button.getBoundingClientRect();
+    const center = document.elementFromPoint(box.left+box.width/2, box.top+box.height/2);
+    return box.top < 0 || box.left < 0 || box.bottom>innerHeight || box.right>innerWidth ||
+      box.height<24 || box.width<24 || (!button.disabled && !button.contains(center));
+  });
+  const {pageErrors,unhandledRejections}=window.__scriberSmoke;
+  return {aligned, accents, count:buttons.length, width:innerWidth,height:innerHeight,
+    labelOverflow:labelOverflow.map(item=>item.innerText),darkSurface:(red+green+blue)/3<128,
+    installerEnabled:!!document.querySelector('.tray-panel-update:enabled'),
+    theme:document.documentElement.classList.contains('dark')?'dark':'light',locale:document.documentElement.lang,
+    clipped:clipped.map(item=>item.innerText.slice(0,40)),bodyOverflow:body.scrollHeight-body.clientHeight,
+    minHeight:Math.min(...buttons.map(button=>button.getBoundingClientRect().height)),pageErrors,unhandledRejections};
+})()
+""")
+            state["ok"] = (
+                state["count"] == count
+                and state["aligned"]
+                and state["height"] == height
+                and state["theme"] == theme
+                and state["locale"] == locale
+                and not state["clipped"]
+                and not state["labelOverflow"]
+                and not state["installerEnabled"]
+                and state["darkSurface"] == (theme == "dark")
+                and state["bodyOverflow"] <= 1
+                and not state["pageErrors"]
+                and not state["unhandledRejections"]
+            )
+            rows = state["accents"]
+            sections = [] if name == "recent" else ["voice", "meetings", "file", "youtube", "podcasts"]
+            state["ok"] = state["ok"] and [row["section"] for row in rows] == sections
+            for row in rows:
+                if row["enabled"]:
+                    label = text_contrast(row["text"], row["background"], 1) or 0
+                    icon = text_contrast(row["icon"] or "", row["background"], 1) or 0
+                    row.update(labelContrast=round(label, 2), iconContrast=round(icon, 2))
+                    state["ok"] = state["ok"] and label >= 4.5 and icon >= 3
+            state["screenshot"] = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"tray-{name}-{height}-{args.layout}", reset_scroll=False
+            )
+            samples.append({"route": f"tray-{name}", **state})
+
+    await size(386, 668)
+    await arrive("/?tray=1", ".tray-panel-actions button:not(:disabled)")
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-shortcut",
+        timeout_sec=args.page_timeout_sec,
+        expression="""(() => ({ok:document.querySelector('.tray-panel-actions')?.innerText.includes('F9')}))()""",
+    )
+    await tray_view("main", 12)
+    await cdp.evaluate(
+        """window.__nativeFixture.send('scriber-tray-status',{recordingActive:false,recordingMode:'idle',meetingState:'paused',updateAvailable:true,updateVersion:'0.5.157'})"""
+    )
+    paused = "Pausiert" if locale == "de" else "Paused"
+    open_meeting = "Meeting öffnen" if locale == "de" else "Open meeting"
+    blocked = "Diktat nach dem Meeting" if locale == "de" else "Dictation after meeting"
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-meeting",
+        timeout_sec=args.page_timeout_sec,
+        expression=f"""(() => {{
+          const buttons=document.querySelectorAll('.tray-panel-actions button');
+          return {{ok:document.querySelector('.tray-state')?.textContent === {json.dumps(paused)} &&
+            buttons[0]?.disabled && buttons[0].textContent.includes({json.dumps(blocked)}) && !buttons[1].disabled &&
+            buttons[1]?.textContent.includes({json.dumps(open_meeting)})}};
+        }})()""",
+    )
+    await tray_view("meeting", 13)
+    await cdp.evaluate(
+        """window.__nativeFixture.send('scriber-tray-status',{recordingActive:true,recordingMode:'recording',updateAvailable:true,updateVersion:'0.5.157'})"""
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-update",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.tray-panel-update')})""",
+    )
+    await tray_view("update", 13)
+    await click_visible_target(
+        cdp,
+        label="tray-action-error",
+        selector=".tray-panel-actions button",
+        text="Einstellungen" if locale == "de" else "Settings",
+        timeout_sec=args.page_timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-error",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.tray-panel-error')})""",
+    )
+    await tray_view("error", 13)
+    await click_visible_target(
+        cdp,
+        label="tray-history",
+        selector=".tray-panel-actions button",
+        text="Letzte Transkripte" if locale == "de" else "Recent Transcripts",
+        exact_text=False,
+        timeout_sec=args.page_timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-recent",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:document.querySelectorAll('.tray-recent-row').length===8, body:document.body.innerText.slice(0,180)})""",
+    )
+    await tray_view("recent", 10)
+    for key, code, target in (
+        ("ArrowUp", 38, ".tray-recent-row:enabled"),
+        ("ArrowLeft", 37, ".tray-recent-open"),
+        ("Home", 36, ".tray-panel-actions button:first-child"),
+        ("End", 35, ".tray-panel-footer button:last-child"),
+        ("ArrowDown", 40, ".tray-panel-actions button:first-child"),
+    ):
+        await press_key(cdp, key, code)
+        await wait_for_interaction_state(
+            cdp,
+            label="tray-keyboard-" + key,
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""({{ok:document.activeElement?.matches({json.dumps(target)})
+                && window.__nativeFixture.calls.join() === 'open_settings', focused:document.activeElement?.className}})""",
+        )
+
+    # Use the same entry point as the settings panel. Browsing samples must
+    # not persist a selection or require a real microphone.
+    trigger = '#setting-overlay button[aria-haspopup="dialog"]'
+    for width in args.widths:
+        await size(width, LAYOUT_HEIGHTS[width])
+        await arrive("/settings", trigger)
+        await click_visible_target(cdp, label="overlay-preview", selector=trigger, timeout_sec=args.page_timeout_sec)
+        await wait_for_interaction_state(
+            cdp,
+            label="preview-ready",
+            timeout_sec=args.page_timeout_sec,
+            expression="({ok:!!document.activeElement?.closest('[role=dialog]')?.querySelector('.overlay-demo canvas')})",
+        )
+        await press_key(cdp, "ArrowRight", 39)
+        state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  await new Promise(resolve=>setTimeout(resolve,560));
+  const dialog=document.querySelector('[role=dialog]');
+  const sample=dialog.querySelector('.overlay-sample');
+  const box=sample.getBoundingClientRect();
+  const canvas=sample.querySelector('canvas');
+  const offset=pill=>{
+    const cap=pill.getBoundingClientRect(), dot=pill.querySelector('svg circle:first-child')?.getBoundingClientRect();
+    if (!dot) return null;
+    return Math.max(Math.abs(dot.x+dot.width/2-cap.x-cap.height/2),Math.abs(dot.y+dot.height/2-cap.y-cap.height/2));
+  };
+  const still=document.querySelector('#setting-overlay canvas[data-visualizer-style=blue-wave]').parentElement;
+  const clipped=Array.from(dialog.querySelectorAll('button')).filter(button=>{
+    const b=button.getBoundingClientRect();
+    return b.top<0 || b.bottom>innerHeight || b.left<0 || b.right>innerWidth ||
+      !button.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
+  });
+  const image=canvas.toDataURL();
+  await new Promise(resolve=>setTimeout(resolve,200));
+  const {pageErrors,unhandledRejections}=window.__scriberSmoke;
+  return {width:innerWidth,style:canvas.dataset.visualizerStyle,animated:image!==canvas.toDataURL(),
+    previewWidth:box.width,previewHeight:box.height,stillOffset:offset(still),demoOffset:offset(sample),
+    overflow:dialog.scrollWidth-dialog.clientWidth,clipped:clipped.length,pageErrors,unhandledRejections};
+})()
+""")
+        state["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=output, label=f"overlay-preview-{width}-{args.layout}", reset_scroll=False
+        )
+        await press_key(cdp, "Escape", 27)
+        await wait_for_interaction_state(
+            cdp,
+            label="preview-restored",
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""({{ok:document.activeElement?.matches({json.dumps(trigger)}) &&
+               !!document.querySelector('#setting-overlay [role=radio][aria-checked=true] canvas[data-render-profile=static-sample]:not([data-visualizer-style])')}})""",
+        )
+        state["ok"] = (
+            state["style"] == "blue-wave"
+            and state["animated"]
+            and abs(state["previewWidth"] - 212) < 1
+            and abs(state["previewHeight"] - 44) < 1
+            and all(value is not None and value < 1 for value in (state["stillOffset"], state["demoOffset"]))
+            and state["overflow"] <= 1
+            and not state["clipped"]
+            and not state["pageErrors"]
+            and not state["unhandledRejections"]
+        )
+        samples.append({"route": "overlay-preview", **state})
+
+    await size(244, 72, 2)
+    for mode, style, rms in (
+        ("initializing", "bars", None),
+        ("recording", "bars", None),
+        ("recording", "energy_wave", None),
+        ("recording", "blue_flame", None),
+        ("recording", "blue_wave", None),
+        ("recording", "blue_wave", 0),
+        ("recording", "blue_wave", 0.003),
+        ("initializing", "blue_wave", None),
+        ("transcribing", "blue_wave", None),
+        ("transcribing", "bars", None),
+        ("error", "bars", None),
+    ):
+        await move_pointer(1, 1)
+        level_query = "" if rms is None else f"&overlayRms={rms}"
+        sample_name = style if rms is None else f"{style}-rms-{rms}"
+        await arrive(f"/?overlay=1&overlayMode={mode}&overlayStyle={style}{level_query}", ".native-recording-pill")
+        idle_shot = None
+        if mode == "recording":
+            await cdp.evaluate("document.fonts.ready.then(() => new Promise(resolve => setTimeout(resolve, 300)))")
+            idle_shot = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"overlay-idle-{sample_name}-{args.layout}", reset_scroll=False
+            )
+        await move_pointer(47, 39)
+        state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  await new Promise(resolve=>setTimeout(resolve,240));
+  const pill=document.querySelector('.native-recording-pill'),stop=pill.querySelector('button');
+  const {left,top,width,height}=pill.getBoundingClientRect();
+  const targets=[left+22, left+width/2, left+width-10].map(x=>document.elementFromPoint(x,top+height/2));
+  const icon=pill.querySelector('.native-stop-icon')?.getBoundingClientRect();
+  const concentric=!icon || (icon.width===30 && icon.height===30 &&
+      icon.left+15===left+height/2 && icon.top+15===top+height/2);
+  const canvas=pill.querySelector('canvas[data-visualizer-style=blue-wave]');
+  const frame=canvas?.toDataURL();
+  if (canvas) await new Promise(resolve=>setTimeout(resolve,240));
+  const moving=frame!==canvas?.toDataURL();
+  const clipped=[...pill.querySelectorAll('[role="status"] span')].filter(s=>s.scrollWidth-s.clientWidth>1);
+  const hiddenAnimations=pill.getAnimations({subtree:true}).filter(animation=>animation.effect?.target?.closest('[aria-hidden=true].opacity-0'));
+  const {pageErrors,unhandledRejections}=window.__scriberSmoke;
+  return {left,top,width,height,locale:document.documentElement.lang,style:pill.dataset.visualizerStyle,
+    concentric,moving,stopClickable:!!stop && targets.every(target=>stop.contains(target)),stopTabbable:stop?.tabIndex===0,hiddenAnimations:hiddenAnimations.length,
+    clipped:clipped.length,pageErrors,unhandledRejections};
+})()
+""")
+        state["ok"] = (
+            state["width"] == 212
+            and state["height"] == 44
+            and state["locale"] == locale
+            and state["style"] == style
+            and state["concentric"]
+            and state["moving"] == (mode == "recording" and style == "blue_wave" and rms != 0)
+            and state["stopClickable"] == (mode == "recording")
+            and not state["hiddenAnimations"]
+            and state["stopTabbable"] == (mode == "recording")
+            and not state["clipped"]
+            and not state["pageErrors"]
+            and not state["unhandledRejections"]
+        )
+        state["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=output, label=f"overlay-{mode}-{sample_name}-{args.layout}", reset_scroll=False
+        )
+        if idle_shot:
+            state["idleScreenshot"] = idle_shot
+        samples.append({"route": f"overlay-{mode}", **state})
+
+    # A missing native transition must never schedule another request. Exercise
+    # the real POST against the fixture, including the shell's hyphenated UUID.
+    owner = "61b1a206-56f6-456e-a709-ddbd4aacd221"
+    backend.settings["overlayVisualizerStyle"] = "blue_wave"
+    await arrive("/?overlay=1&shellFixture=1", ".native-recording-pill[data-visualizer-style=blue_wave] button")
+    await click_page_coordinates(cdp, x=38, y=36)
+    await click_page_coordinates(cdp, x=38, y=36)
+    await asyncio.wait_for(backend.live_mic_stop_received.wait(), timeout=args.page_timeout_sec)
+    for busy in (True, False):
+        name = "stopping" if busy else "stop-retry"
+        icon = ".native-dictation-progress" if busy else ".native-stop-icon"
+        feedback = await wait_for_interaction_state(
+            cdp,
+            label=name,
+            timeout_sec=max(8, args.page_timeout_sec),
+            expression=f"""(() => {{
+              const pill=document.querySelector('.native-recording-pill'), status=pill?.querySelector('[role=status]');
+              const icon=pill?.querySelector('{icon}')?.getBoundingClientRect();
+              if (!icon || !status) return {{ok:false}};
+              const rect=pill.getBoundingClientRect(), button=pill.querySelector('button');
+              return {{ok:button.getAttribute('aria-disabled')==='{str(busy).lower()}',
+                centerOffset:Math.hypot(icon.left+icon.width/2-rect.left-22, icon.top+icon.height/2-rect.top-22),
+                clipped:status.scrollWidth>status.clientWidth+1, label:status.textContent,
+                hasCanvas:!!pill.querySelector('canvas'), hit:button.contains(document.elementFromPoint(38,36))}};
+            }})()""",
+        )
+        feedback["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=output, label=f"overlay-{name}-{args.layout}", reset_scroll=False
+        )
+        # Rotation can round the transformed DOMRect by a fraction of a layout unit.
+        feedback["ok"] = (
+            feedback["centerOffset"] < 0.001
+            and feedback["hit"]
+            and feedback["label"]
+            and not feedback["clipped"]
+            and not feedback["hasCanvas"]
+            and backend.live_mic_stop_targets == [owner]
+        )
+        samples.append({"route": f"overlay-{name}", **feedback})
+    # The pending state is optimistic. Only the server can confirm receipt.
+    backend.live_mic_stop_received.clear()
+    await click_page_coordinates(cdp, x=132, y=34)
+    await asyncio.wait_for(backend.live_mic_stop_received.wait(), timeout=args.page_timeout_sec)
+    await wait_for_interaction_state(
+        cdp,
+        label="explicit-stop-retry",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.native-recording-stop[aria-disabled=true]')})""",
+    )
+    await cdp.evaluate("""window.__nativeFixture.send('scriber-overlay-state',
+       {revision: 2, mode: 'transcribing', visible:true})""")
+    await wait_for_interaction_state(
+        cdp,
+        label="overlay-transcribing",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.native-recording-pill[data-mode=transcribing]') &&
+           !document.querySelector('.native-recording-stop')})""",
+    )
+    samples.append({"route": "overlay-stop-confirmed", "ok": backend.live_mic_stop_targets == [owner, owner]})
+    return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
+
+
+async def inspect_connection_states(
+    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
+) -> dict[str, Any]:
+    """Exercise the rendered app and its real health probes without unavailable external services."""
+    locale, theme = args.layout.split("-")
+    output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
+    await cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+            "source": f"localStorage.setItem('scriber-theme', '{theme}'); localStorage.setItem('scriber-ui-locale', '{locale}');"
+        },
+    )
+    samples = []
+
+    async def size(width: int) -> None:
+        await cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": width,
+                "height": LAYOUT_HEIGHTS[width],
+                "mobile": False,
+                "deviceScaleFactor": 1,
+            },
+        )
+
+    async def check(label: str, condition: str) -> None:
+        await wait_for_interaction_state(
+            cdp,
+            label=label,
+            timeout_sec=max(15, args.page_timeout_sec),
+            expression="(() => { const field=document.querySelector('[data-transcript-find-bar] input');"
+            + "const phase=document.querySelector('[data-connection-state]')?.dataset.connectionState;"
+            + "return {ok:Boolean("
+            + condition
+            + "), phase, route:location.pathname, focused:document.activeElement?.tagName,"
+            + "retryTop:document.querySelector('main .query-error')?.getBoundingClientRect().top,"
+            + "retryBottom:document.querySelector('main .query-error button')?.getBoundingClientRect().bottom,"
+            + "height:innerHeight}; })()",
+        )
+
+    async def capture(label: str, width: int) -> None:
+        result = await cdp.evaluate("""(async () => {
+          await document.fonts.ready;
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const state = document.querySelector('[data-connection-state]') || document.querySelector('.workspace-message');
+          const overflow = Math.max(document.documentElement.scrollWidth - innerWidth, state.scrollWidth - state.clientWidth);
+          const controls = [...state.querySelectorAll('button,a')];
+          const clipped = controls.some(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width < 1 || rect.left < 0 || rect.right > innerWidth || rect.bottom > innerHeight;
+          });
+          const {pageErrors, unhandledRejections} = window.__scriberSmoke;
+          return {ok: !clipped && !overflow && !pageErrors.length && !unhandledRejections.length,
+            width: innerWidth, overflow, clipped, pageErrors, unhandledRejections};
+        })()""")
+        result["screenshot"] = await capture_page_screenshot(
+            cdp,
+            output_dir=output,
+            label=f"{label}-{width}-{args.layout}",
+            reset_scroll=False,
+        )
+        result["state"] = label
+        samples.append(result)
+
+    backend.health_ready = False
+    await size(args.widths[0])
+    await cdp.call("Page.navigate", {"url": base_url + "/transcript/file-00001"})
+    await check("starting", "phase === 'starting' && !document.querySelector('main')")
+    await capture("starting", args.widths[0])
+    await check("startup-recovery", "phase === 'unavailable' && document.querySelector('.connection-screen button')")
+    if backend.websockets or backend.request_log or backend.transcript_detail_counts:
+        raise RuntimeError("The workspace started requesting transcripts or a socket during startup")
+    for width in args.widths:
+        await size(width)
+        await capture("unavailable", width)
+    await size(args.widths[0])
+    backend.health_ready = True
+    await click_visible_target(
+        cdp, label="Retry", selector=".connection-screen button", timeout_sec=args.page_timeout_sec
+    )
+    await check("recovered", "!phase && document.querySelector('[data-transcript-find-toggle]')")
+    await click_visible_target(
+        cdp, label="Find", selector="[data-transcript-find-toggle]", timeout_sec=args.page_timeout_sec
+    )
+    await check("reader-focus", "field && field === document.activeElement")
+    await cdp.call("Input.insertText", {"text": "recording"})
+    await cdp.evaluate("""(() => {
+        const input = document.activeElement;
+        window.__readerInput = input;
+        input.setSelectionRange(2, 6);
+    })()""")
+    backend.health_ready = False
+    await cdp.evaluate("window.dispatchEvent(new Event('focus'))")
+    same_field = (
+        "field && field === window.__readerInput && field === document.activeElement "
+        "&& field.value === 'recording' && field.selectionStart === 2 && field.selectionEnd === 6"
+    )
+    await check("offline-reader", "phase === 'reconnecting' && " + same_field)
+    await capture("reconnecting", args.widths[0])
+    backend.health_ready = True
+    await cdp.evaluate("window.dispatchEvent(new Event('focus'))")
+    await check("reconnected-reader", "!phase && " + same_field)
+    if backend.item_count > 100:
+        backend.fail_older_recordings = True
+        await cdp.call("Page.navigate", {"url": base_url + "/?view=list"})
+        await check("recent-recordings", "document.querySelector('[data-history-id=mic-00000]')")
+        await cdp.evaluate("""(() => {
+          const viewport = document.querySelector('[data-app-scroll-container]');
+          viewport.scrollTo({top: viewport.scrollHeight, behavior:'instant'});
+        })()""")
+        await check(
+            "older-recordings-failed",
+            "document.querySelector('[data-history-id=mic-00099]') && document.querySelector('main .query-error button')",
+        )
+        await check(
+            "page-retry-in-view",
+            "document.querySelector('main .query-error button').getBoundingClientRect().bottom <= innerHeight",
+        )
+        await capture_page_screenshot(cdp, output_dir=output, label="older-unavailable", reset_scroll=False)
+        backend.fail_older_recordings = False
+        await click_visible_target(
+            cdp, label="Retry older recordings", selector="main .query-error button", timeout_sec=args.page_timeout_sec
+        )
+        await check(
+            "older-recordings-recovered",
+            "!document.querySelector('main .query-error') && document.querySelector('[data-history-id=mic-00100]')",
+        )
+        await click_visible_target(
+            cdp,
+            label="Search recordings",
+            selector="main .transcript-history-search input",
+            timeout_sec=args.page_timeout_sec,
+        )
+        await cdp.call("Input.insertText", {"text": "NoMatchingRecording" * 10})
+        await check("no-recording-matches", "document.querySelector('[data-history-empty=filtered] button')")
+        await capture_page_screenshot(cdp, output_dir=output, label="no-matches", reset_scroll=False)
+        await click_visible_target(
+            cdp,
+            label="Reset filter",
+            selector="[data-history-empty=filtered] button",
+            timeout_sec=args.page_timeout_sec,
+        )
+        await check(
+            "filter-reset",
+            "document.activeElement.matches('.transcript-history-search input') "
+            "&& !document.activeElement.value && document.querySelector('[data-history-id=mic-00000]') "
+            "&& !new URLSearchParams(location.search).has('q')",
+        )
+    await cdp.call("Page.navigate", {"url": base_url + "/missing-page"})
+    await check("missing-route", "document.querySelector('.workspace-message a')")
+    await capture("missing", args.widths[0])
+    backend.session_token_required = True
+    await cdp.call("Page.navigate", {"url": base_url + "/"})
+    await check("session-required", "phase === 'session' && !document.querySelector('main')")
+    for width in args.widths:
+        await size(width)
+        await capture("session", width)
+    return {
+        "ok": all(item["ok"] for item in samples),
+        "samples": samples,
+        "selectionPreserved": True,
+        "noEarlyWorkspaceRequests": True,
+        "historyRetryAndReset": backend.item_count > 100,
+    }
+
+
+async def exercise_choice_panel(
+    cdp: CdpClient, output: Path, label: str, *, selector: str, timeout_sec: float
+) -> dict[str, Any]:
+    """Keyboard-only open and close, including Radix menus outside the page's DOM."""
+    trigger = f"document.querySelector({json.dumps(selector)})"
+    await cdp.evaluate(f"""(() => {{
+      const button={trigger};
+      button.scrollIntoView({{block:'center',behavior:'instant'}});
+      button.focus({{preventScroll:true}});
+    }})()""")
+    await press_key(cdp, "ArrowDown", 40)
+    await wait_for_interaction_state(
+        cdp,
+        label="open-options",
+        timeout_sec=timeout_sec,
+        expression="({ok:!!document.activeElement?.closest('.option-row')})",
+    )
+    result = await cdp.evaluate(r"""(async () => {
+      const row=document.activeElement.closest('.option-row'), panel=row.closest('.option-panel');
+      await Promise.all(panel.getAnimations().map(a=>a.finished));
+      const rect=panel.getBoundingClientRect(), item=row.getBoundingClientRect();
+      const bounds=rect.left>=0 && rect.right<=innerWidth+1 && rect.top>=0 && rect.bottom<=innerHeight+1;
+      const radius=node=>parseFloat(getComputedStyle(node).borderTopLeftRadius);
+      const inset=item.left-rect.left, outer=radius(panel), inner=radius(row);
+      const accent=node=>getComputedStyle(node).getPropertyValue('--primary').trim();
+      const accentMatched=accent(panel)===accent(document.querySelector('main [data-page-accent]'));
+      const visible=row.contains(document.elementFromPoint(item.x+item.width/2,item.y+item.height/2));
+      const fits=panel.scrollWidth<=panel.clientWidth+1 && [...panel.querySelectorAll('.option-row')].every(node=>
+        node.clientHeight>=36 && node.scrollWidth<=node.clientWidth+1);
+      return {bounds,accentMatched,visible,fits,inset,outer,inner,
+        ok:bounds && accentMatched && visible && fits && inner>0 && Math.abs(outer-inner-inset)<0.25};
+    })()""")
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await press_key(cdp, "Escape", 27)
+    await wait_for_interaction_state(
+        cdp,
+        label="close-options",
+        timeout_sec=timeout_sec,
+        expression=f"({{ok: !document.querySelector('.option-panel') && document.activeElement === {trigger}}})",
+    )
+    return result
+
+
+async def exercise_speaker_confirmation(
+    cdp: CdpClient, output: Path, label: str, *, suggestions: bool, timeout_sec: float
+) -> dict[str, Any]:
+    """Keyboard preview and cancellation. Never submit the paid or permanent action."""
+    if suggestions:
+        trigger = ".meeting-assignment-info button"
+    else:
+        await click_visible_target(
+            cdp, label="expand-voice-merge", selector=".meeting-merge-voices summary", timeout_sec=timeout_sec
+        )
+        await wait_for_interaction_state(
+            cdp,
+            label="choose-two-voices",
+            timeout_sec=timeout_sec,
+            expression="({ok:document.querySelectorAll('.meeting-merge-fields select').length===2})",
+        )
+        for index in (0, 1):
+            await cdp.evaluate(f"document.querySelectorAll('.meeting-merge-fields select')[{index}].focus()")
+            await press_key(cdp, "ArrowDown", 40)
+        trigger = ".meeting-merge-voices > button"
+    await wait_for_interaction_state(
+        cdp,
+        label="available-review",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const button = document.querySelector({json.dumps(trigger)});
+      if(button && !button.disabled) button.focus();
+      return {{ok:button && document.activeElement===button}};
+    }})()""",
+    )
+    await press_key(cdp, "Enter", 13)
+    await wait_for_interaction_state(
+        cdp,
+        label="guard-voice-dialog",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const modal=document.querySelector('[role=alertdialog]');
+          return {ok:modal?.querySelector('button')===document.activeElement,visible:!!modal,
+              active:document.activeElement?.tagName, dialogFocused:modal?.contains(document.activeElement),
+              expanded:document.activeElement?.getAttribute('aria-expanded')};
+        })()""",
+    )
+    result = await cdp.evaluate(r"""(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve=>setTimeout(resolve,300));
+      const dialog=document.querySelector('[role=alertdialog]');
+      const buttons=[...dialog.querySelectorAll('button')];
+      const rect=dialog.getBoundingClientRect();
+      const bounds=rect.left>=0 && rect.right<=innerWidth+1 && rect.top>=0 && rect.bottom<=innerHeight+1;
+      const visible=buttons.every(button=>{
+        const r=button.getBoundingClientRect();
+        return r.height>=32 && r.left>=rect.left && r.right<=rect.right+1 && button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      });
+      const copy=dialog.innerText;
+      const review=copy.includes('synthetic') ? !copy.includes('@') :
+        copy.includes('Speaker a1b2c3') && copy.includes('Grace Hopper') &&
+        copy.indexOf('Grace Hopper')<copy.indexOf('Speaker a1b2c3');
+      const panel=document.querySelector('main [data-page-shell]');
+      const palette=node=>['--primary','--ring','--action','--accent'].map(token=>getComputedStyle(node).getPropertyValue(token).trim());
+      const origin=palette(panel);
+      const current=palette(dialog);
+      const accentMatched=origin.every((value,index)=>value && value===current[index]);
+      return {bounds,visible,review,accentMatched,cancelFocused:document.activeElement===buttons[0],overflow:dialog.scrollWidth-dialog.clientWidth};
+    })()""")
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await press_key(cdp, "Escape", 27)
+    await wait_for_interaction_state(
+        cdp,
+        label="dismiss-voice-review",
+        timeout_sec=timeout_sec,
+        expression=f"""({{
+      ok: !document.querySelector('[role=alertdialog]') && document.activeElement === document.querySelector({json.dumps(trigger)})
+    }})""",
+    )
+    if not suggestions:
+        await click_visible_target(
+            cdp, label="collapse-voice-merge", selector=".meeting-merge-voices summary", timeout_sec=timeout_sec
+        )
+    result["ok"] = (
+        result["bounds"]
+        and result["visible"]
+        and result["review"]
+        and result["accentMatched"]
+        and result["cancelFocused"]
+        and result["overflow"] <= 1
+    )
+    return result
+
+
+async def exercise_long_reader(cdp: CdpClient, output: Path, label: str, timeout_sec: float) -> dict[str, Any]:
+    """Read partway into a summary, look up two terms, and return to the same section."""
+    before = await cdp.evaluate(r"""(() => {
+        const mobile=matchMedia('(max-width:767px)').matches;
+        const summary=mobile ? document.scrollingElement : document.querySelector('[data-summary-scroll]');
+        summary.scrollTop=720;
+        return {mobile, hiddenBlocks:document.querySelectorAll('[data-transcript-block]').length,
+                nodes:document.querySelectorAll('*').length,top:summary.scrollTop};
+    })()""")
+    await press_key(cdp, "f", 70, modifiers=2)
+    await wait_for_interaction_state(
+        cdp,
+        label="focus-reader-search",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.activeElement?.matches('[data-transcript-find-bar] input')})",
+    )
+    await cdp.evaluate("window.__readerStart=performance.now()")
+    await cdp.call("Input.insertText", {"text": "e"})
+    hit_sample = r"""(async expected => {
+        const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+        const count=document.querySelector('[data-transcript-find-counter]');
+        const counter=()=>count.textContent.replace(/[, .]/g,'');
+        while (counter()!==expected+'/9900' && performance.now()-window.__readerStart<5000) await frame();
+        await frame();
+        await frame();
+        const durationMs=Math.round(performance.now()-window.__readerStart);
+        delete window.__readerStart;
+        const painted=CSS.highlights?.get('scriber-transcript-hits');
+        const valid=!painted || [...painted].every(range=>range.startContainer.isConnected &&
+           range.startContainer.data.slice(range.startOffset,range.endOffset).toLowerCase()==='e');
+        const current=CSS.highlights?.get('scriber-transcript-current')?.values().next().value;
+        const rect=current?.getBoundingClientRect();
+        const target=painted && [...painted][expected-1];
+        const active=!!rect && !!target && current.toString().toLowerCase()==='e' &&
+          target.startContainer===current.startContainer && target.startOffset===current.startOffset &&
+          current.startContainer.parentElement?.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));
+        return {active,y:rect?.top,painted:painted?.size??0,valid,durationMs, count:count.textContent, marks:document.querySelectorAll('.transcript-content mark').length,
+            blocks:document.querySelectorAll('[data-transcript-block]').length, nodes:document.querySelectorAll('*').length};
+    })"""
+    common = await cdp.evaluate(hit_sample + "(1)")
+    await cdp.evaluate("window.__readerStart=performance.now()")
+    await press_key(cdp, "Enter", 13, modifiers=8)
+    wrapped = await cdp.evaluate(hit_sample + "(9900)")
+    await capture_page_screenshot(cdp, output_dir=output, label=label + "-end", reset_scroll=False)
+    await press_key(cdp, "Enter", 13)
+    await cdp.evaluate("window.__readerStart=performance.now()")
+    for _ in range(18):
+        await press_key(cdp, "Enter", 13)
+    stepped = await cdp.evaluate(hit_sample + "(19)")
+    await press_key(cdp, "a", 65, modifiers=2)
+    await cdp.call("Input.insertText", {"text": "uberblick"})
+    # Press the key immediately. The next match belongs to the new search
+    # even if its filtered result count has not reached the screen yet.
+    await press_key(cdp, "Enter", 13, modifiers=8)
+    last = await cdp.evaluate(r"""(async () => {
+        const start=performance.now();
+        const sample=()=>{
+          const mark=document.querySelector('.transcript-content mark[data-active=true]');
+          const count=document.querySelector('[data-transcript-find-counter]');
+          const rect=mark?.getBoundingClientRect();
+          const pane=mark?.closest('.t-acc-presence').getBoundingClientRect();
+          const header=document.querySelector('.transcript-detail-header-sticky').getBoundingClientRect();
+          const visible=!!rect && mark.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));
+          return {ok:visible && mark.textContent==='Überblick' && count?.innerText.replace(/\s/g,'')==='90/90',visible,count:count?.innerText,
+            pane:pane && Math.round(Math.min(innerHeight,pane.bottom)-Math.max(header.bottom,pane.top)),
+            y:rect?.top,focused:document.activeElement?.type==='search',scrollY};
+        };
+        while (!sample().ok && performance.now()-start<2500) await new Promise(resolve=>requestAnimationFrame(resolve));
+        await new Promise(resolve=>setTimeout(resolve,300));
+        return sample();
+    })()""")
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await press_key(cdp, "Escape", 27)
+    await wait_for_interaction_state(
+        cdp,
+        label="close-reader-search",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.activeElement?.matches('[data-transcript-find-toggle]')})",
+    )
+    if before["mobile"]:
+        await click_visible_target(cdp, label="back-to-summary", selector="button.reader-jump", timeout_sec=timeout_sec)
+    after = await cdp.evaluate(r"""(async () => {
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const summary=matchMedia('(max-width:767px)').matches ? document.scrollingElement : document.querySelector('[data-summary-scroll]');
+        return {current:CSS.highlights?.has("scriber-transcript-current"),painted:CSS.highlights?.get("scriber-transcript-hits")?.size??0,top:summary.scrollTop,marks:document.querySelectorAll('.transcript-content mark').length};
+    })()""")
+    return {
+        "ok": before["top"] > 0
+        and abs(after["top"] - before["top"]) <= 1
+        and not before["hiddenBlocks"]
+        and all(
+            sample["valid"]
+            and sample["active"]
+            and sample["painted"] == 9900
+            and not sample["marks"]
+            and sample["blocks"] == 720
+            for sample in (common, wrapped, stepped)
+        )
+        and common["count"].startswith("1 /")
+        and wrapped["count"].replace(",", "").replace(".", "").startswith("9900 /")
+        and stepped["count"].startswith("19 /")
+        and not after["current"]
+        and not after["painted"]
+        and not after["marks"]
+        and last["pane"] >= 190
+        and last["ok"]
+        and last["focused"],
+        "before": before,
+        "common": common,
+        "wrapped": wrapped,
+        "stepped": stepped,
+        "last": last,
+        "after": after,
+    }
+
+
+async def exercise_live_meeting_scroll(
+    cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float
+) -> dict[str, Any]:
+    """Append a real socket message while a reader has scrolled into the previous turn."""
+    before = await cdp.evaluate("""(async () => {
+        const node = document.querySelector('.meeting-transcript-scroll');
+        node.scrollTop -= 190;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return {offset: node.scrollTop, distance: node.scrollHeight - node.clientHeight - node.scrollTop};
+    })()""")
+    if not backend.meeting or before["distance"] < 100:
+        return {"ok": False, "before": before}
+    segment = {
+        **backend.meeting["segments"][0],
+        "id": "paragraph-260",
+        "sequence": 261,
+        "startMs": 1_560_000,
+        "endMs": 1_564_200,
+        "text": "Den Raum habe ich reserviert.",
+    }
+    await backend.broadcast_event(
+        {"apiVersion": "1", "type": "meeting_segment", "meetingId": backend.meeting["id"], "segment": segment}
+    )
+    after = await wait_for_interaction_state(
+        cdp,
+        label="meeting-live-reading",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            return {ok: !!node.querySelector('[data-index="260"]'), offset: node.scrollTop,
+                jump: !!node.parentElement.querySelector(':scope > button')};
+        })()""",
+    )
+    if not after["jump"]:
+        return {"ok": False, "before": before, "after": after}
+    await click_visible_target(
+        cdp,
+        label="meeting-jump-to-latest",
+        selector=".meeting-transcript-scroll + button",
+        timeout_sec=timeout_sec,
+    )
+    end = await wait_for_interaction_state(
+        cdp,
+        label="meeting-last-turn",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            const missing = node.scrollHeight - node.scrollTop - node.clientHeight;
+            return {ok: missing < 2 && node.innerText.includes('Den Raum habe ich reserviert.'), missing};
+        })()""",
+    )
+    await press_key(cdp, "f", 70, modifiers=2)
+    await wait_for_interaction_state(
+        cdp,
+        label="live-search-focused",
+        timeout_sec=timeout_sec,
+        expression="""({ok:document.activeElement?.dataset.testid === 'meeting-review-search'})""",
+    )
+    await cdp.call("Input.insertText", {"text": "Freitag"}, timeout=5)
+    await press_key(cdp, "Enter", 13)
+    match = await wait_for_interaction_state(
+        cdp,
+        label="meeting-live-first-match",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            const total = document.querySelector('[data-testid="meeting-review-match-count"]');
+            return {ok:node?.scrollTop < 2 && !!node?.querySelector('[data-index="0"] mark') &&
+              total?.innerText.includes('130'), label:total?.innerText, offset:node?.scrollTop};
+        })()""",
+    )
+    await press_key(cdp, "Escape", 27)
+    resumed = await wait_for_interaction_state(
+        cdp,
+        label="meeting-live-search-back-to-end",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            const missing = node?.scrollHeight - node?.scrollTop - node?.clientHeight;
+            return {ok: missing < 2 && !!node?.querySelector('[data-index="260"]')
+              && document.activeElement?.value === '', missing, offset:node?.scrollTop,
+              jump: !!node?.parentElement.querySelector(':scope > button'),
+              focus:document.activeElement?.dataset.testid, label:document.querySelector('[data-testid="meeting-review-match-count"]')?.innerText};
+        })()""",
+    )
+    return {
+        "ok": abs(after["offset"] - before["offset"]) < 2,
+        "before": before,
+        "after": after,
+        "end": end,
+        "match": match,
+        "resumed": resumed,
+    }
+
+
+async def exercise_navigation_hover(cdp: CdpClient, output: Path, label: str) -> dict[str, Any]:
+    """The selected section stays colored when the pointer previews a different one."""
+    sample = r"""(async () => {
+      const current=document.querySelector('aside nav [aria-current]');
+      const target=document.querySelector('aside nav [data-page-accent="podcasts"]');
+      const box=target.getBoundingClientRect();
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+      await Promise.allSettled(target.getAnimations({subtree:true}).map(a=>a.finished));
+      const colors=link=>[getComputedStyle(link).color,getComputedStyle(link.querySelector('svg')).stroke,
+         getComputedStyle(link).backgroundColor];
+      const badge=target.querySelector('span[aria-description]');
+      return { x:box.x+box.width/2, y:box.y+box.height/2, hovered:target.matches(':hover'),
+               active:colors(current), target:colors(target), badge:badge && getComputedStyle(badge).backgroundColor };
+    })()"""
+    before = await cdp.evaluate(sample)
+    await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": before["x"], "y": before["y"]})
+    during = await cdp.evaluate(sample)
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 1, "y": 1})
+    after = await cdp.evaluate(sample)
+    return {
+        "ok": not before["hovered"]
+        and during["hovered"]
+        and before == after
+        and before["active"] == during["active"]
+        and all(a != b for a, b in zip(before["target"], during["target"], strict=True))
+        and (not before["badge"] or before["badge"] != during["badge"]),
+        "idle": before["target"],
+        "hover": during["target"],
+        "badgeIdle": before["badge"],
+        "badgeHover": during["badge"],
+    }
+
+
+async def inspect_layouts(
+    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
+) -> dict[str, Any]:
+    """Reproduce responsive layouts with synthetic records in an isolated Chrome profile."""
+    locale, theme = args.layout.split("-")
+    if args.accessibility:
+        features = [{"name": "prefers-reduced-motion", "value": "reduce"}]
+        if args.accessibility == "contrast":
+            features.extend(
+                [
+                    {"name": "forced-colors", "value": "active"},
+                    {"name": "prefers-color-scheme", "value": theme},
+                ]
+            )
+        await cdp.call("Emulation.setEmulatedMedia", {"features": features})
+    await cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+            "source": f"localStorage.setItem('scriber-theme', '{theme}'); localStorage.setItem('scriber-ui-locale', '{locale}');"
+        },
+    )
+    output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
+    samples = []
+    for route in args.routes:
+        # Seed the detail before the shell's compact active-meeting read. A
+        # previous route must never provide a second, unrelated recording.
+        backend.meeting = (
+            backend._example_meeting(route.removeprefix("/meetings/"))
+            if route.startswith("/meetings/example-")
+            else None
+        )
+        slug = route.strip("/").replace("/", "-").replace("#settings-", "-") or "live"
+        # A hash change alone keeps the previous document's focus and scroll position.
+        # Load each settings sample from a fresh page, as for all other workspaces.
+        path, _, fragment = route.partition("#")
+        url = f"{path}?sample={fragment}#{fragment}" if fragment else path
+        await cdp.call("Page.navigate", {"url": base_url + url})
+        await wait_for_interaction_state(
+            cdp,
+            label=route,
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""(() => ({{
+              ok: location.pathname + location.hash === {json.dumps(route)} && document.readyState === 'complete'
+                && !!document.querySelector({json.dumps(LAYOUT_PAGES[route])}),
+              text: document.body?.innerText.slice(0, 180)
+            }}))()""",
+        )
+        speaker_panel = route in {"/meetings/example-speakers", "/meetings/example-people"}
+        for width_index, width in enumerate(args.widths):
+            last_width = width_index == len(args.widths) - 1
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": width,
+                    "height": LAYOUT_HEIGHTS[width],
+                    "mobile": False,
+                    "deviceScaleFactor": 1,
+                },
+            )
+            if speaker_panel and width_index == 0:
+                # The first Tab on a fresh page precedes the click used to open
+                # a disclosure. Checking that Tab afterwards tests a different path.
+                if args.accessibility and not args.layout_end:
+                    initial_focus = await inspect_keyboard(cdp)
+                await click_visible_target(
+                    cdp,
+                    label="review-speaker-assignments",
+                    selector="[data-testid='meeting-speaker-assignments'] > summary",
+                    timeout_sec=args.page_timeout_sec,
+                )
+                await wait_for_interaction_state(
+                    cdp,
+                    label="speaker-assignment-list",
+                    timeout_sec=args.page_timeout_sec,
+                    expression="({ok:document.querySelectorAll('[data-speaker-assignment-id]').length === 3})",
+                )
+            if speaker_panel and not args.layout_end:
+                await cdp.evaluate(r"""(async () => {
+                  await document.fonts.ready;
+                  const list = document.querySelector('[data-testid="meeting-speaker-assignments"]');
+                  list.scrollIntoView({block:'start',behavior:'instant'});
+                  const bar = document.querySelector('main [data-page-intro]');
+                  if(getComputedStyle(bar).position === 'sticky') {
+                    document.querySelector('[data-app-scroll-container]').scrollBy({top:-bar.getBoundingClientRect().height,behavior:'instant'});
+                  }
+                })()""")
+            if args.layout_end:
+                await cdp.evaluate(r"""(async () => {
+                  await document.fonts.ready;
+                  const viewport = document.querySelector('[data-app-scroll-container]');
+                  const target = viewport.scrollHeight > viewport.clientHeight ? viewport : document.scrollingElement;
+                  target.scrollTo({ top: target.scrollHeight, behavior: 'instant' });
+                })()""")
+            state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  await new Promise(resolve => setTimeout(resolve, 420));
+  const root = document.documentElement;
+  const viewport = document.querySelector('[data-app-scroll-container]');
+  const header = document.querySelector('main [data-page-intro]');
+  const firstItem = document.querySelector('main .perf-scroll-item');
+  const overflow = Math.max(root.scrollWidth - innerWidth, viewport.scrollWidth - viewport.clientWidth);
+  const { pageErrors, unhandledRejections } = window.__scriberSmoke;
+  const controls = Array.from(document.querySelectorAll('main button, main a, main input, main select'));
+  const clipped = controls.filter(node => {
+    const box = node.getBoundingClientRect();
+    return box.width > 2 && box.height > 2 && box.top < innerHeight && box.bottom > 0
+      && (box.right > innerWidth + 2 || box.left < -2);
+  });
+  // Navigation stays mounted when the sidebar collapses. Compare the actual
+  // selection with the visible page, including a reader reached by a deep link.
+  const page = document.querySelector('main [data-page-accent]');
+  const links = Array.from(document.querySelectorAll('aside nav [data-page-accent]'));
+  const selected = links.filter(link => link.hasAttribute('aria-current'));
+  const accent = node => getComputedStyle(node).getPropertyValue('--primary').trim();
+  const active = selected[0];
+  const selection = active && getComputedStyle(active);
+  const glyph = active?.querySelector('svg');
+  const resting = links.filter(link => !link.matches('[aria-current], :hover'));
+  const ink = new Set(resting.flatMap(link => {
+    const glyph = link.querySelector('svg');
+    return [getComputedStyle(link).color, getComputedStyle(glyph).stroke,
+      ...Array.from(link.querySelectorAll('span'), label=>getComputedStyle(label).color)];
+  }));
+  const palette = {
+    page: page?.dataset.pageAccent, section: active?.dataset.pageAccent,
+    text: selection?.color, background: selection?.backgroundColor,
+    glyph: glyph && getComputedStyle(glyph).stroke,
+    neutral: ink.size === 1 && resting.length >= 5,
+    distinct: new Set(links.filter(link => !['settings', 'debug'].includes(link.dataset.pageAccent)).map(accent)).size,
+    matched: selected.length===1 && !!page && active.dataset.pageAccent===page.dataset.pageAccent
+      && accent(page)===accent(active),
+  };
+  const halo = document.querySelector('.recorder-halo');
+  let micRadii = null;
+  if (halo && halo.getBoundingClientRect().width) {
+    const ring = halo.getBoundingClientRect(), disc = halo.parentElement.getBoundingClientRect();
+    const gaps = [disc.left-ring.left, disc.top-ring.top, ring.right-disc.right, ring.bottom-disc.bottom];
+    micRadii = {inner:disc.width/2,outer:ring.width/2,padding:gaps[0],
+      concentric: gaps.every(gap=>Math.abs(gap-gaps[0])<0.1) && ring.height===ring.width && disc.height===disc.width
+        && getComputedStyle(halo).borderRadius==='50%' && getComputedStyle(halo.parentElement).borderRadius==='50%'};
+  }
+  // Check pairs which intentionally share a corner. DOMRect includes the
+  // outer border, so a one-pixel stroke must be part of the measured inset.
+  let nestedCorners=0;
+  const cornerErrors=[];
+  function checkCorner(frame, child) {
+    const outer=frame.getBoundingClientRect(), inner=child.getBoundingClientRect();
+    if (!outer.width || !inner.width || !inner.height) return;
+    const r = node=>parseFloat(getComputedStyle(node).borderTopLeftRadius);
+    const delta = r(frame)-r(child);
+    const x=Math.min(inner.left-outer.left,outer.right-inner.right);
+    const y=Math.min(inner.top-outer.top,outer.bottom-inner.bottom);
+    nestedCorners++;
+    if (Math.abs(delta-x)>0.25 || Math.abs(delta-y)>0.25) {
+      cornerErrors.push({child:child.className.slice(0,40),outer:r(frame),inner:r(child),x,y});
+    }
+  }
+  for(const item of document.querySelectorAll(
+    '.segmented-control > button, .transcript-history-search input, .youtube-field button, '+
+    '.video-duration, .podcast-subscription .podcast-cover, .meeting-open, .meeting-match-count button, .model-option'
+  )) checkCorner(item.parentElement, item);
+  for(const card of document.querySelectorAll('[data-view="grid"] > .history-card')) {
+    const art=card.querySelector('.video-frame, .file-history-icon');
+    if(art) checkCorner(card,art);
+  }
+  for(const controls of document.querySelectorAll('.transcription-history-controls')) {
+    const search=controls.querySelector('.transcript-history-search');
+    const toggle=controls.querySelector('.transcription-view-toggle');
+    if(search && toggle && Math.abs(search.offsetHeight-toggle.offsetHeight)>1) {
+      cornerErrors.push({controlHeights:[search.offsetHeight,toggle.offsetHeight]});
+    }
+  }
+  const transcript = document.querySelector('.meeting-transcript-scroll');
+  const liveTranscript = transcript && document.querySelector('[data-testid="meeting-detail-stop"]') && {
+    top: transcript.getBoundingClientRect().top,
+    height: transcript.clientHeight,
+    visible: Math.min(transcript.getBoundingClientRect().bottom, innerHeight) - transcript.getBoundingClientRect().top,
+    secondBar: !!document.querySelector('.active-meeting-bar'),
+    canJump: !!transcript.parentElement.querySelector(":scope > button"),
+    last: transcript.querySelector('[data-index]:last-child')?.dataset.index,
+    missing: Math.max(0, transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight),
+    lastTextBottom: transcript.querySelector('[data-index]:last-child .meeting-segment-body')?.getBoundingClientRect().bottom,
+    mounted: transcript.querySelectorAll('.meeting-segment-body').length,
+    sticky: document.querySelector('[data-testid="meeting-detail-actions"]').offsetHeight,
+  };
+  return {
+    palette, micRadii, nestedCorners, cornerErrors, liveTranscript,
+    width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
+    introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
+    mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
+    emptyLibrary: !!document.querySelector('main [data-history-empty="new"], main [data-empty-library]')
+      && !document.querySelector('main .transcript-history-search, main .transcription-view-toggle'),
+    viewportHeight: viewport.clientHeight, pageHeight: root.scrollHeight,
+    clippedText: controls.filter(node => {
+      const box = node.getBoundingClientRect();
+      return box.width > 2 && box.height > 2 && box.top < innerHeight && box.bottom > 0
+        && node.scrollWidth - node.clientWidth > 3 && node.offsetWidth >= 40
+        && node.tagName === 'BUTTON' && !node.classList.contains('truncate');
+    }).map(n => (n.ariaLabel || n.innerText || '').slice(0, 64)),
+    clipped: clipped.map(n => (n.ariaLabel || n.innerText || '').slice(0, 64)),
+    pageErrors, unhandledRejections,
+  };
+})()
+""")
+            state["ok"] = (
+                state["width"] == width
+                and state["theme"] == theme
+                and state["locale"] == locale
+                and state["overflow"] <= 2
+                and not state["clipped"]
+                and not state["clippedText"]
+                and not state["cornerErrors"]
+                and not state["pageErrors"]
+                and not state["unhandledRejections"]
+            )
+            palette = state["palette"]
+            state["ok"] = state["ok"] and palette["matched"] and palette["distinct"] == 5
+            if args.accessibility != "contrast":
+                state["ok"] = state["ok"] and palette["neutral"]
+            if palette["matched"]:
+                ratio = text_contrast(palette["text"], palette["background"], 1)
+                glyph_ratio = text_contrast(palette.get("glyph", ""), palette["background"], 1)
+                palette["contrast"] = round(ratio, 2) if ratio else None
+                palette["glyphContrast"] = round(glyph_ratio, 2) if glyph_ratio else None
+                state["ok"] = state["ok"] and (ratio or 0) >= 4.5 and (glyph_ratio or 0) >= 3
+            if route == "/meetings/example-long" and not args.layout_end:
+                live = state["liveTranscript"]
+                state["ok"] = (
+                    state["ok"]
+                    and bool(live)
+                    and live["visible"] >= 160
+                    and live["missing"] < 2
+                    and live["last"] == "259"
+                    and live["lastTextBottom"] <= state["height"] - 3
+                    and not live["canJump"]
+                    and not live["secondBar"]
+                    and 0 < live["mounted"] < 40
+                )
+            if speaker_panel and not args.layout_end:
+                positions = await cdp.evaluate(r"""(() => {
+                  const rows = [...document.querySelectorAll('[data-speaker-assignment-id]')];
+                  const top = rows[0], second = rows[1], last=rows[2];
+                  const pick = node=>node.querySelector('[data-speaker-assignment-trigger]');
+                  const identities=rows.map(row=>pick(row)).map(el=>el.tagName);
+                  const clipped=[...document.querySelectorAll('[data-speaker-assignment-id] [role=combobox]>span, [data-speaker-assignment-id] strong')]
+                    .filter(el=>el.scrollWidth>el.clientWidth+1 || el.scrollHeight>el.clientHeight+1);
+                  const bottom = node => Math.round(node.querySelector('button[type=submit]').getBoundingClientRect().bottom);
+                  return {identities,clipped:clipped.length,firstActionBottom:bottom(top),secondActionBottom:bottom(second),
+                    separateClearAction:!last.querySelector('button[type=submit]') && !!last.querySelector('.meeting-assignment-clear')};
+                })()""")
+                state["speakerReview"] = positions
+                has_people = route.endswith("-people")
+                state["ok"] = (
+                    state["ok"]
+                    and not positions["clipped"]
+                    and positions["separateClearAction"]
+                    and positions["identities"] == ["BUTTON" if has_people else "INPUT"] * 3
+                    and positions["firstActionBottom"] <= state["height"]
+                    and (has_people or positions["secondActionBottom"] <= state["height"])
+                )
+            if radii := state["micRadii"]:
+                state["ok"] = (
+                    state["ok"]
+                    and radii["concentric"]
+                    and radii["padding"] == 16
+                    and radii["inner"] + radii["padding"] == radii["outer"]
+                )
+            state["screenshot"] = await capture_page_screenshot(
+                cdp,
+                output_dir=output,
+                label=f"{slug}-{width}-{args.layout}",
+                reset_scroll=not (args.layout_end or speaker_panel),
+            )
+            if not args.items and route in {"/", "/file", "/youtube", "/meetings", "/podcasts"}:
+                state["ok"] = state["ok"] and state["emptyLibrary"] and not state["mountedHistoryCards"]
+            if args.accessibility:
+                report = await inspect_accessibility(cdp)
+                state["accessibility"] = report
+                state["ok"] = (
+                    state["ok"]
+                    and report["controls"] > 0
+                    and not report["unnamed"]
+                    and report["textSamples"] > 0
+                    and not report["contrast"]
+                    and not report["animations"]
+                    and report["reducedMotion"]
+                    and report["forcedColors"] == (args.accessibility == "contrast")
+                )
+                if last_width and not args.layout_end:
+                    state["keyboard"] = initial_focus if speaker_panel else await inspect_keyboard(cdp)
+                    state["ok"] = state["ok"] and state["keyboard"]["ok"]
+            if speaker_panel and (width_index == 0 or last_width) and not args.layout_end:
+                state["speakerConfirmation"] = await exercise_speaker_confirmation(
+                    cdp,
+                    output,
+                    f"{slug}-review-{width}-{args.layout}",
+                    suggestions=route.endswith("-people"),
+                    timeout_sec=args.page_timeout_sec,
+                )
+                state["ok"] = state["ok"] and state["speakerConfirmation"]["ok"]
+                state["options"] = await exercise_choice_panel(
+                    cdp,
+                    output,
+                    f"{slug}-options-{width}-{args.layout}",
+                    selector=(
+                        "[data-speaker-assignment-trigger]"
+                        if route.endswith("-people")
+                        else ".meeting-detail-actions [aria-haspopup=menu]"
+                    ),
+                    timeout_sec=args.page_timeout_sec,
+                )
+                state["ok"] = state["ok"] and state["options"]["ok"]
+            if route == "/" and width in {960, 1280} and not args.layout_end and args.accessibility != "contrast":
+                state["navigationHover"] = await exercise_navigation_hover(
+                    cdp, output, f"{slug}-hover-{width}-{args.layout}"
+                )
+                state["ok"] = state["ok"] and state["navigationHover"]["ok"]
+            if route == "/transcript/file-long" and last_width and not args.layout_end:
+                state["reader"] = await exercise_long_reader(
+                    cdp, output, f"{slug}-find-{width}-{args.layout}", args.page_timeout_sec
+                )
+                state["ok"] = state["ok"] and state["reader"]["ok"]
+            if route == "/meetings/example-long" and last_width and not (args.accessibility or args.layout_end):
+                state["liveReading"] = await exercise_live_meeting_scroll(cdp, backend, args.page_timeout_sec)
+                state["ok"] = state["ok"] and state["liveReading"]["ok"]
+            samples.append({"route": route, **state})
+    return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
+
+
 async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
     backend_port = find_free_port()
     frontend_port = find_free_port()
     debug_port = find_free_port()
     backend = FrontendSmokeBackend(port=backend_port, item_count=args.items)
+    backend.layout_examples = bool(args.layout)
     vite = None
     browser = None
     cdp: CdpClient | None = None
@@ -8198,6 +11112,12 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
             await install_page_error_capture(cdp)
 
             frontend_base_url = f"http://127.0.0.1:{frontend_port}"
+            if args.connection_states:
+                return await inspect_connection_states(cdp, args, frontend_base_url, backend)
+            if args.auxiliary_windows:
+                return await inspect_window_layouts(cdp, args, frontend_base_url, backend)
+            if args.layout:
+                return await inspect_layouts(cdp, args, frontend_base_url, backend)
             screenshot_dir = Path(args.evidence_dir).resolve() if args.evidence_dir else None
             dark_boot_check = await exercise_dark_boot_shell(
                 cdp,
@@ -8233,6 +11153,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     "/meetings": "meetings",
                     "/youtube": "youtube-transcription",
                     "/file": "file-transcription",
+                    "/podcasts": "podcasts",
                     "/debug": "debug-console",
                     "/settings": "settings",
                     "/transcript/file-00001": "transcript-detail",
@@ -8269,6 +11190,11 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                         )
                     )
                     interaction_checks.append(
+                        await exercise_dictation_navigation(
+                            cdp, backend=backend, timeout_sec=args.page_timeout_sec, screenshot_dir=screenshot_dir
+                        )
+                    )
+                    interaction_checks.append(
                         await exercise_history_interactions(
                             cdp,
                             backend=backend,
@@ -8286,6 +11212,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     interaction_checks.append(
                         await exercise_youtube_start_transcription(
                             cdp,
+                            screenshot_dir=screenshot_dir,
                             frontend_base_url=frontend_base_url,
                             backend=backend,
                             timeout_sec=args.page_timeout_sec,
@@ -8319,10 +11246,17 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                             screenshot_dir=Path(args.evidence_dir).resolve() if args.evidence_dir else None,
                         )
                     )
+                elif route == "/podcasts":
+                    interaction_checks.append(
+                        await exercise_podcast_player(
+                            cdp, backend=backend, timeout_sec=args.page_timeout_sec, screenshot_dir=screenshot_dir
+                        )
+                    )
                 elif route == "/debug":
                     interaction_checks.append(
                         await exercise_debug_console_interaction(
                             cdp,
+                            screenshot_dir=screenshot_dir,
                             backend=backend,
                             timeout_sec=args.page_timeout_sec,
                         )
@@ -8360,15 +11294,23 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     interaction_checks.append(
                         await exercise_summary_reading_track(cdp, timeout_sec=args.page_timeout_sec)
                     )
+                    interaction_checks.append(
+                        await exercise_summary_comparison(
+                            cdp, timeout_sec=args.page_timeout_sec, screenshot_dir=screenshot_dir
+                        )
+                    )
                 if interaction_checks:
                     scenario["interactionChecks"] = interaction_checks
                     scenario["ok"] = bool(scenario["ok"]) and all(item.get("ok") for item in interaction_checks)
                 scenarios.append(scenario)
+                # Independent scenarios use the same synthetic IDs for search, reading and export.
+                backend.deleted_transcript_ids.clear()
 
             command_palette_check = await exercise_command_palette(
                 cdp,
                 frontend_base_url=frontend_base_url,
                 timeout_sec=args.page_timeout_sec,
+                screenshot_dir=screenshot_dir,
             )
 
             transcript_detail_actions_check = await exercise_transcript_detail_actions(
@@ -8413,6 +11355,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 cdp,
                 frontend_base_url=frontend_base_url,
                 timeout_sec=args.page_timeout_sec,
+                screenshot_dir=screenshot_dir,
             )
 
             mobile_route_layouts_check = await exercise_mobile_route_layouts(
@@ -8545,8 +11488,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Smoke test Scriber React routes in a real browser with a synthetic backend."
     )
-    parser.add_argument("--routes", default=",".join(ROUTE_EXPECTATIONS))
-    parser.add_argument("--items", type=int, default=120)
+    parser.add_argument("--routes")
+    parser.add_argument(
+        "--layout",
+        choices=("de-light", "de-dark", "en-light", "en-dark"),
+        help="Measure localized route layouts and save PNGs instead of exercising interactions.",
+    )
+    parser.add_argument(
+        "--accessibility",
+        choices=("standard", "contrast"),
+        help="Inspect control names and AA text contrast with reduced motion and optional system colors. Requires --layout.",
+    )
+    parser.add_argument(
+        "--connection-states",
+        action="store_true",
+        help="Simulate startup delay, disconnect and session loss. Requires --layout.",
+    )
+    windows = parser.add_mutually_exclusive_group()
+    windows.add_argument(
+        "--overlay-samples",
+        action="store_true",
+        help="Inspect fixed Blue Wave levels and phases at 100% through 300% desktop scale. Requires --layout.",
+    )
+    windows.add_argument(
+        "--auxiliary-windows",
+        action="store_true",
+        help="Measure WebView tray and recording overlay layouts with synthetic events. Requires --layout.",
+    )
+    parser.add_argument(
+        "--layout-end",
+        action="store_true",
+        help="Inspect controls at the bottom of long pages instead of the initial viewport.",
+    )
+    parser.add_argument("--widths", nargs="+", type=int, choices=sorted(LAYOUT_HEIGHTS), default=[1280, 960, 390])
+    parser.add_argument("--items", type=int, default=120, help="History items, or 0 for an empty --layout workspace.")
     parser.add_argument("--browser", default="")
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--startup-timeout-sec", type=float, default=30.0)
@@ -8557,18 +11532,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-tab-max-ms", type=float, default=2000.0)
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
-    args.routes = parse_routes(args.routes)
-    args.items = max(1, int(args.items))
+    args.auxiliary_windows = args.auxiliary_windows or args.overlay_samples
+    if args.accessibility and (not args.layout or args.auxiliary_windows or args.connection_states):
+        parser.error("--accessibility requires a workspace layout")
+    if args.connection_states and (not args.layout or args.auxiliary_windows or args.routes):
+        parser.error("--connection-states requires --layout and has its own scenarios")
+    if args.layout_end and (not args.layout or args.auxiliary_windows or args.connection_states):
+        parser.error("--layout-end requires a workspace layout")
+    if args.auxiliary_windows and (not args.layout or args.routes):
+        parser.error("--auxiliary-windows requires --layout and has its own scenarios")
+    if args.layout:
+        args.routes = (
+            parse_routes(args.routes)
+            if args.routes
+            else [
+                "/",
+                "/meetings",
+                "/file",
+                "/youtube",
+                "/podcasts",
+                "/settings",
+                *(["/transcript/file-00001"] if args.items else []),
+                "/debug",
+            ]
+        )
+        if any(route not in LAYOUT_PAGES for route in args.routes):
+            parser.error("Unknown layout route")
+        if args.validate_only or args.fast_tab_switch:
+            parser.error("Layout inspection is a separate browser run")
+    else:
+        args.routes = parse_routes(args.routes or "")
+    if args.items < 0 or (args.items == 0 and (not args.layout or args.connection_states or args.auxiliary_windows)):
+        parser.error("Use --items 0 only for empty workspace layouts")
+    if not args.items and any(route.startswith(("/transcript/", "/meetings/")) for route in args.routes):
+        parser.error("An empty workspace has no detail pages")
     return args
 
 
 def write_result(result: dict[str, Any], output_path: str) -> None:
-    output = json.dumps(result, indent=2, ensure_ascii=False)
     if output_path:
         path = Path(output_path).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(output + "\n", encoding="utf-8")
-    print(output)
+        path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # A redirected Windows console can use cp1252, even for a German test.
+    # Keep readable UTF-8 evidence on disk and use JSON escapes on stdout.
+    print(json.dumps(result, indent=2))
 
 
 def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:
@@ -8599,7 +11607,7 @@ def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:
     dark_boot_check = {
         "name": "dark-boot-shell",
         "ok": True,
-        "state": {"darkClass": True, "darkLogoVisible": True, "lightLogoHidden": True},
+        "state": {"darkClass": True, "logoVisible": True, "logoLoaded": True, "darkFilter": True},
         "screenshot": None,
         "validateOnly": True,
     }
@@ -8628,6 +11636,8 @@ def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:
                 {"name": "file-drag-drop", "ok": True},
             ]
             if route == "/file"
+            else [{"name": "podcast-playback", "ok": True}]
+            if route == "/podcasts"
             else [{"name": "meeting-end-to-end", "ok": True}]
             if route == "/meetings"
             else [{"name": "debug-console-actions", "ok": True}]
@@ -8648,7 +11658,8 @@ def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:
                     "originalViewport": {"viewportWidth": 1280, "viewportHeight": 900, "devicePixelRatio": 1},
                     "restoredViewport": {"viewportWidth": 1280, "viewportHeight": 900, "devicePixelRatio": 1},
                     "viewportRestored": True,
-                }
+                },
+                {"name": "summary-comparison", "ok": True},
             ]
             if route == "/transcript/file-00001"
             else [],

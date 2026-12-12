@@ -15,8 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from aiohttp import ClientSession as ClientSession
-from aiohttp import ClientTimeout, web
+from aiohttp import ClientSession as ClientSession, ClientTimeout, web
 from loguru import logger
 
 from src import database as db
@@ -38,74 +37,86 @@ from src.api.live_mic_routes import LiveMicStartCommand, PushToTalkCommand
 from src.api.meeting_import_routes import cleanup_terminal_upload_staging
 from src.api.runtime_routes import APP_SHUTDOWN_EVENT as APP_SHUTDOWN_EVENT
 from src.api.transcript_routes import CancellationPersistenceUnavailable as CancellationPersistenceUnavailable
-from src.audio_devices import collect_native_capture_endpoint_inventory as collect_native_capture_endpoint_inventory
-from src.audio_devices import list_unique_input_microphones as list_unique_input_microphones
+from src.audio_devices import (
+    collect_native_capture_endpoint_inventory as collect_native_capture_endpoint_inventory,
+    list_unique_input_microphones as list_unique_input_microphones,
+)
 from src.audio_prepare import prepare_provider_audio_file as prepare_provider_audio_file
 from src.config import Config
 from src.core.hot_path_tracer import HotPathTracer
 from src.core.provider_audio_formats import SPEECHMATICS_BATCH_DEFAULT_BASE_URL as SPEECHMATICS_BATCH_DEFAULT_BASE_URL
-from src.core.provider_capabilities import meeting_max_duration_seconds as meeting_max_duration_seconds
-from src.core.provider_capabilities import supports_direct_file_upload as supports_direct_file_upload
+from src.core.provider_capabilities import (
+    meeting_max_duration_seconds as meeting_max_duration_seconds,
+    supports_direct_file_upload as supports_direct_file_upload,
+)
 from src.core.provider_circuit_breaker import ProviderCircuitBreaker
 from src.core.rest_contracts import REST_API_VERSION
-from src.core.state_machine import RecordingState as RecordingState
-from src.core.state_machine import RecordingStateMachine
-from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionStore
-from src.data.audio_admission_store import AudioAdmissionConflict as AudioAdmissionConflict
-from src.data.job_store import JobStore
-from src.data.job_store import JobType as JobType
+from src.core.state_machine import RecordingState as RecordingState, RecordingStateMachine
+from src.data.audio_admission_store import (
+    AudioAdmissionClaim,
+    AudioAdmissionConflict as AudioAdmissionConflict,
+    AudioAdmissionStore,
+)
+from src.data.job_store import JobStore, JobType as JobType
 from src.data.latency_metrics_store import LatencyMetricsStore
 from src.data.meeting_import_store import MeetingImportStore
-from src.data.meeting_store import MeetingNotFound as MeetingNotFound
-from src.data.meeting_store import MeetingStore
-from src.data.transcript_artifact_store import ArtifactConflict as ArtifactConflict
-from src.data.transcript_artifact_store import AttemptState as AttemptState
-from src.data.transcript_artifact_store import TranscriptArtifactStore
-from src.desktop_notification import request_live_mic_error_notification as request_live_mic_error_notification
+from src.data.meeting_store import MeetingNotFound as MeetingNotFound, MeetingStore
+from src.data.transcript_artifact_store import (
+    ArtifactConflict as ArtifactConflict,
+    AttemptState as AttemptState,
+    TranscriptArtifactStore,
+)
 from src.desktop_notification import (
+    request_live_mic_error_notification as request_live_mic_error_notification,
     request_post_processing_fallback_notification as request_post_processing_fallback_notification,
 )
-from src.device_monitor import DeviceMonitor
-from src.device_monitor import devices_contain_name as devices_contain_name
+from src.device_monitor import DeviceMonitor, devices_contain_name as devices_contain_name
 from src.local_polishing import LocalPolishing
-from src.meeting_capture import MeetingAudioRecorder
-from src.meeting_capture import MeetingDeviceLevelProbe as MeetingDeviceLevelProbe
+from src.meeting_capture import MeetingAudioRecorder, MeetingDeviceLevelProbe as MeetingDeviceLevelProbe
 from src.mic_prewarm import RustAudioPrewarmManager
-from src.native_overlay import get_overlay as get_overlay
-from src.native_overlay import hide_recording_overlay as hide_recording_overlay
-from src.native_overlay import show_error_overlay as show_error_overlay
-from src.native_overlay import show_initializing_overlay as show_initializing_overlay
-from src.native_overlay import show_recording_overlay as show_recording_overlay
-from src.native_overlay import show_transcribing_overlay as show_transcribing_overlay
-from src.native_overlay import update_overlay_audio as update_overlay_audio
+from src.native_overlay import (
+    get_overlay as get_overlay,
+    hide_recording_overlay as hide_recording_overlay,
+    show_error_overlay as show_error_overlay,
+    show_initializing_overlay as show_initializing_overlay,
+    show_recording_overlay as show_recording_overlay,
+    show_transcribing_overlay as show_transcribing_overlay,
+    update_overlay_audio as update_overlay_audio,
+)
 from src.outlook_calendar import OutlookCalendarService
 from src.runtime.audio_admission import AudioAdmissionOwner as AudioAdmissionOwner
-from src.runtime.cancellation import await_with_delayed_cancellation
-from src.runtime.cancellation import remove_tree_if_exists as remove_tree_if_exists
+from src.runtime.cancellation import await_with_delayed_cancellation, remove_tree_if_exists as remove_tree_if_exists
 from src.runtime.env_values import env_float, env_int
-from src.runtime.media_tools import find_media_tool as find_media_tool
-from src.runtime.media_tools import require_media_tool as require_media_tool
-from src.runtime.paths import data_dir, downloads_dir
-from src.runtime.paths import is_frozen as is_frozen
-from src.runtime.paths import logs_dir as logs_dir
-from src.runtime.paths import repo_root as repo_root
+from src.runtime.media_tools import find_media_tool as find_media_tool, require_media_tool as require_media_tool
+from src.runtime.paths import (
+    data_dir,
+    downloads_dir,
+    is_frozen as is_frozen,
+    logs_dir as logs_dir,
+    repo_root as repo_root,
+)
 from src.runtime.provider_dependencies import import_provider_runtime_module as import_provider_runtime_module
 from src.runtime.provider_http import ProviderHttpTransport
-from src.runtime.provider_replay import ProviderReplayExecution, ProviderReplayRegistry
-from src.runtime.provider_replay import ProviderReplayRuntimeGate as ProviderReplayRuntimeGate
-from src.runtime.provider_replay import prewarm_azure_mai_replay_validation as prewarm_azure_mai_replay_validation
+from src.runtime.provider_replay import (
+    ProviderReplayExecution,
+    ProviderReplayRegistry,
+    ProviderReplayRuntimeGate as ProviderReplayRuntimeGate,
+    prewarm_azure_mai_replay_validation as prewarm_azure_mai_replay_validation,
+)
 from src.runtime.provider_router import ProviderRouter
 from src.runtime.retry_scheduler import RetryScheduler
-from src.runtime.shell_ipc import available as shell_ipc_available
-from src.runtime.shell_ipc import call_shell_ipc
+from src.runtime.shell_ipc import available as shell_ipc_available, call_shell_ipc
 from src.runtime.task_supervisor import AsyncTaskSupervisor
-from src.speaker_diarization import SherpaOnnxDiarizer
-from src.speaker_diarization import diarization_component_installed as diarization_component_installed
-from src.speaker_enrollment import VoiceEnrollmentCapture as VoiceEnrollmentCapture
-from src.speaker_enrollment import voice_reference_wav as voice_reference_wav
+from src.speaker_diarization import (
+    SherpaOnnxDiarizer,
+    diarization_component_installed as diarization_component_installed,
+)
+from src.speaker_enrollment import (
+    VoiceEnrollmentCapture as VoiceEnrollmentCapture,
+    voice_reference_wav as voice_reference_wav,
+)
 from src.speaker_intelligence import WeSpeakerModel
-from src.transcript_artifacts import FrozenTranscriptionRoute
-from src.transcript_artifacts import provider_batch_model as provider_batch_model
+from src.transcript_artifacts import FrozenTranscriptionRoute, provider_batch_model as provider_batch_model
 from src.version import app_version as app_version
 from src.web_api_app import (
     create_app as create_app,
@@ -114,203 +125,69 @@ from src.web_api_device_prewarm import _WebApiDevicePrewarmMixin
 from src.web_api_file_media import _WebApiFileMediaMixin
 from src.web_api_helpers import (
     _arm_force_process_exit_after_shutdown as _arm_force_process_exit_after_shutdown,
-)
-from src.web_api_helpers import (
     _audio_diagnostics_have_pipecat_vad_silence as _audio_diagnostics_have_pipecat_vad_silence,
-)
-from src.web_api_helpers import (
     _audio_diagnostics_indicate_silence as _audio_diagnostics_indicate_silence,
-)
-from src.web_api_helpers import (
     _audio_engine_feature_flags as _audio_engine_feature_flags,
-)
-from src.web_api_helpers import (
     _await_cleanup_barrier as _await_cleanup_barrier,
-)
-from src.web_api_helpers import (
     _backend_loop_exception_handler as _backend_loop_exception_handler,
-)
-from src.web_api_helpers import (
     _bounded_hint_string as _bounded_hint_string,
-)
-from src.web_api_helpers import (
     _build_file_upload_limits as _build_file_upload_limits,
-)
-from src.web_api_helpers import (
     _capture_provider_replay_injection_target as _capture_provider_replay_injection_target,
-)
-from src.web_api_helpers import (
     _configured_file_upload_provider as _configured_file_upload_provider,
-)
-from src.web_api_helpers import (
     _DocumentExportGate as _DocumentExportGate,
-)
-from src.web_api_helpers import (
     _env_flag_enabled as _env_flag_enabled,
-)
-from src.web_api_helpers import (
     _env_flag_override as _env_flag_override,
-)
-from src.web_api_helpers import (
     _force_process_exit_after_shutdown_timeout_seconds as _force_process_exit_after_shutdown_timeout_seconds,
-)
-from src.web_api_helpers import (
     _format_date_label as _format_date_label,
-)
-from src.web_api_helpers import (
     _format_duration as _format_duration,
-)
-from src.web_api_helpers import (
     _frontend_dist_candidates as _frontend_dist_candidates,
-)
-from src.web_api_helpers import (
     _frontend_dist_dir as _frontend_dist_dir,
-)
-from src.web_api_helpers import (
     _frontend_file_for_request as _frontend_file_for_request,
-)
-from src.web_api_helpers import (
     _hotkey_to_display as _hotkey_to_display,
-)
-from src.web_api_helpers import (
     _input_warning_actions_for_code as _input_warning_actions_for_code,
-)
-from src.web_api_helpers import (
     _is_expected_windows_proactor_disconnect as _is_expected_windows_proactor_disconnect,
-)
-from src.web_api_helpers import (
     _live_pipeline_uses_async_finalization as _live_pipeline_uses_async_finalization,
-)
-from src.web_api_helpers import (
     _meeting_device_test_max_duration_ms as _meeting_device_test_max_duration_ms,
-)
-from src.web_api_helpers import (
     _meeting_live_preview_enabled as _meeting_live_preview_enabled,
-)
-from src.web_api_helpers import (
     _meeting_llm_model_ready as _meeting_llm_model_ready,
-)
-from src.web_api_helpers import (
     _meeting_stt_cost_estimate as _meeting_stt_cost_estimate,
-)
-from src.web_api_helpers import (
     _meeting_transcription_mode as _meeting_transcription_mode,
-)
-from src.web_api_helpers import (
     _MeetingArtifactDocumentRenderer as _MeetingArtifactDocumentRenderer,
-)
-from src.web_api_helpers import (
     _native_device_event_feature_flags as _native_device_event_feature_flags,
-)
-from src.web_api_helpers import (
     _normalize_hotkey_for_backend as _normalize_hotkey_for_backend,
-)
-from src.web_api_helpers import (
     _normalize_input_warning_actions as _normalize_input_warning_actions,
-)
-from src.web_api_helpers import (
     _normalize_microphone_refresh_hint as _normalize_microphone_refresh_hint,
-)
-from src.web_api_helpers import (
     _normalize_upload_provider as _normalize_upload_provider,
-)
-from src.web_api_helpers import (
     _payload_bool as _payload_bool,
-)
-from src.web_api_helpers import (
     _pipeline_stop_timeout_error as _pipeline_stop_timeout_error,
-)
-from src.web_api_helpers import (
-    _preview_from_words as _preview_from_words,
-)
-from src.web_api_helpers import (
-    _preview_words as _preview_words,
-)
-from src.web_api_helpers import (
     _prewarm_models_on_startup as _prewarm_models_on_startup,
-)
-from src.web_api_helpers import (
     _prewarm_stt_on_startup as _prewarm_stt_on_startup,
-)
-from src.web_api_helpers import (
     _probe_media_duration_seconds as _probe_media_duration_seconds,
-)
-from src.web_api_helpers import (
     _provider_readiness_error as _provider_readiness_error,
-)
-from src.web_api_helpers import (
     _raise_empty_transcript as _raise_empty_transcript,
-)
-from src.web_api_helpers import (
     _render_transcript_export as _render_transcript_export,
-)
-from src.web_api_helpers import (
     _render_transcript_export_async as _render_transcript_export_async,
-)
-from src.web_api_helpers import (
     _request_requires_session_token as _request_requires_session_token,
-)
-from src.web_api_helpers import (
     _resolved_artifact_duration_label as _resolved_artifact_duration_label,
-)
-from src.web_api_helpers import (
     _resolved_media_duration_seconds as _resolved_media_duration_seconds,
-)
-from src.web_api_helpers import (
     _runtime_feature_flags as _runtime_feature_flags,
-)
-from src.web_api_helpers import (
     _rust_audio_fallback_circuit_diagnostics as _rust_audio_fallback_circuit_diagnostics,
-)
-from src.web_api_helpers import (
     _rust_audio_probe_requested as _rust_audio_probe_requested,
-)
-from src.web_api_helpers import (
     _safe_work_directory_component as _safe_work_directory_component,
-)
-from src.web_api_helpers import (
     _service_label as _service_label,
-)
-from src.web_api_helpers import (
     _should_force_process_exit_after_shutdown as _should_force_process_exit_after_shutdown,
-)
-from src.web_api_helpers import (
     _TranscriptDocumentRenderer as _TranscriptDocumentRenderer,
-)
-from src.web_api_helpers import (
     _TranscriptionValidationError as _TranscriptionValidationError,
-)
-from src.web_api_helpers import (
     _validate_default_stt_service as _validate_default_stt_service,
-)
-from src.web_api_helpers import (
     _validate_local_provider_ready as _validate_local_provider_ready,
-)
-from src.web_api_helpers import (
     _validate_mode as _validate_mode,
-)
-from src.web_api_helpers import (
     _validate_onnx_selection as _validate_onnx_selection,
-)
-from src.web_api_helpers import (
     _validate_post_processing_fallback_model as _validate_post_processing_fallback_model,
-)
-from src.web_api_helpers import (
     _validate_provider_media_duration as _validate_provider_media_duration,
-)
-from src.web_api_helpers import (
     _validate_provider_ready as _validate_provider_ready,
-)
-from src.web_api_helpers import (
     _validate_settings_text_lengths as _validate_settings_text_lengths,
-)
-from src.web_api_helpers import (
     _validate_soniox_mode as _validate_soniox_mode,
-)
-from src.web_api_helpers import (
     _validate_soniox_region as _validate_soniox_region,
-)
-from src.web_api_helpers import (
     _validate_summarization_model as _validate_summarization_model,
 )
 from src.web_api_jobs_recovery import _WebApiJobsRecoveryMixin
@@ -320,218 +197,82 @@ from src.web_api_live_mic_start import _WebApiLiveMicStartMixin
 from src.web_api_meeting_capture import _WebApiMeetingCaptureMixin
 from src.web_api_meeting_helpers import (
     _MEETING_NATIVE_CAPTURE_SOURCES as _MEETING_NATIVE_CAPTURE_SOURCES,
-)
-from src.web_api_meeting_helpers import (
     _adopt_meeting_live_preview as _adopt_meeting_live_preview,
-)
-from src.web_api_meeting_helpers import (
     _cleanup_and_release_meeting_capture_barrier as _cleanup_and_release_meeting_capture_barrier,
-)
-from src.web_api_meeting_helpers import (
     _cleanup_meeting_capture_ownership as _cleanup_meeting_capture_ownership,
-)
-from src.web_api_meeting_helpers import (
     _cleanup_meeting_capture_ownership_barrier as _cleanup_meeting_capture_ownership_barrier,
-)
-from src.web_api_meeting_helpers import (
     _live_mic_admission_conflict_info as _live_mic_admission_conflict_info,
-)
-from src.web_api_meeting_helpers import (
     _live_mic_audio_conflict as _live_mic_audio_conflict,
-)
-from src.web_api_meeting_helpers import (
     _lossless_meeting_track_ends as _lossless_meeting_track_ends,
-)
-from src.web_api_meeting_helpers import (
     _mark_meeting_capture_durable_if_owned as _mark_meeting_capture_durable_if_owned,
-)
-from src.web_api_meeting_helpers import (
     _meeting_audio_asset_is_present as _meeting_audio_asset_is_present,
-)
-from src.web_api_meeting_helpers import (
     _meeting_audio_loss_handler as _meeting_audio_loss_handler,
-)
-from src.web_api_meeting_helpers import (
     _meeting_capture_ownership_registry as _meeting_capture_ownership_registry,
-)
-from src.web_api_meeting_helpers import (
     _meeting_live_preview_metadata as _meeting_live_preview_metadata,
-)
-from src.web_api_meeting_helpers import (
     _meeting_native_stop_snapshot as _meeting_native_stop_snapshot,
-)
-from src.web_api_meeting_helpers import (
     _meeting_playback_asset_is_present as _meeting_playback_asset_is_present,
-)
-from src.web_api_meeting_helpers import (
     _meeting_processing_components as _meeting_processing_components,
-)
-from src.web_api_meeting_helpers import (
     _meeting_recorder_stop_failure as _meeting_recorder_stop_failure,
-)
-from src.web_api_meeting_helpers import (
     _meeting_reprocessing_capabilities as _meeting_reprocessing_capabilities,
-)
-from src.web_api_meeting_helpers import (
     _meeting_retranscription_audio as _meeting_retranscription_audio,
-)
-from src.web_api_meeting_helpers import (
     _meeting_smart_turn_session_evidence as _meeting_smart_turn_session_evidence,
-)
-from src.web_api_meeting_helpers import (
     _MeetingCaptureCleanupIncomplete as _MeetingCaptureCleanupIncomplete,
-)
-from src.web_api_meeting_helpers import (
     _MeetingCaptureOwnership as _MeetingCaptureOwnership,
-)
-from src.web_api_meeting_helpers import (
     _MeetingCaptureSetupError as _MeetingCaptureSetupError,
-)
-from src.web_api_meeting_helpers import (
     _MeetingProcessingReservation as _MeetingProcessingReservation,
-)
-from src.web_api_meeting_helpers import (
     _merge_meeting_live_processing_aggregate as _merge_meeting_live_processing_aggregate,
-)
-from src.web_api_meeting_helpers import (
     _nonnegative_processing_count as _nonnegative_processing_count,
-)
-from src.web_api_meeting_helpers import (
     _pipeline_native_audio_stop_confirmation as _pipeline_native_audio_stop_confirmation,
-)
-from src.web_api_meeting_helpers import (
     _settle_meeting_capture_after_audio_loss as _settle_meeting_capture_after_audio_loss,
-)
-from src.web_api_meeting_helpers import (
     _speaker_library_runtime_status as _speaker_library_runtime_status,
-)
-from src.web_api_meeting_helpers import (
     _start_meeting_live_preview_best_effort as _start_meeting_live_preview_best_effort,
-)
-from src.web_api_meeting_helpers import (
     _validated_meeting_native_capture_payload as _validated_meeting_native_capture_payload,
-)
-from src.web_api_meeting_helpers import (
     _VoiceCaptureRuntimeAdapter as _VoiceCaptureRuntimeAdapter,
-)
-from src.web_api_meeting_helpers import (
     _wait_for_voice_enrollment as _wait_for_voice_enrollment,
 )
 from src.web_api_meeting_ops import _WebApiMeetingOpsMixin
 from src.web_api_meeting_session import _WebApiMeetingSessionMixin
 from src.web_api_models import (
     _AUDIO_ADMISSION_HEARTBEAT_SECONDS as _AUDIO_ADMISSION_HEARTBEAT_SECONDS,
-)
-from src.web_api_models import (
     _AUDIO_ADMISSION_TTL_SECONDS as _AUDIO_ADMISSION_TTL_SECONDS,
-)
-from src.web_api_models import (
     _MEETING_STOP_RESPONSE_TIMEOUT_SECONDS as _MEETING_STOP_RESPONSE_TIMEOUT_SECONDS,
-)
-from src.web_api_models import (
     _SAFE_PERSISTED_MEETING_ANALYSIS_ERROR_CODES as _SAFE_PERSISTED_MEETING_ANALYSIS_ERROR_CODES,
-)
-from src.web_api_models import (
     ProviderResultReconciliationRequired as ProviderResultReconciliationRequired,
-)
-from src.web_api_models import (
     TranscriptPersistenceError as TranscriptPersistenceError,
-)
-from src.web_api_models import (
     TranscriptRecord as TranscriptRecord,
-)
-from src.web_api_models import (
     _active_meeting_audio_conflict as _active_meeting_audio_conflict,
-)
-from src.web_api_models import (
     _audio_admission_lock as _audio_admission_lock,
-)
-from src.web_api_models import (
     _audio_admission_owner as _audio_admission_owner,
-)
-from src.web_api_models import (
     _BackgroundCleanupOutcome as _BackgroundCleanupOutcome,
-)
-from src.web_api_models import (
     _BackgroundJobEnqueueResult as _BackgroundJobEnqueueResult,
-)
-from src.web_api_models import (
     _claim_persistent_audio as _claim_persistent_audio,
-)
-from src.web_api_models import (
     _ControllerVoiceEnrollmentAdmission as _ControllerVoiceEnrollmentAdmission,
-)
-from src.web_api_models import (
     _foreign_persistent_audio_claim as _foreign_persistent_audio_claim,
-)
-from src.web_api_models import (
     _LiveMicStartAborted as _LiveMicStartAborted,
-)
-from src.web_api_models import (
     _meeting_analysis_failure_details as _meeting_analysis_failure_details,
-)
-from src.web_api_models import (
     _meeting_analysis_fallback_status as _meeting_analysis_fallback_status,
-)
-from src.web_api_models import (
     _meeting_audio_claim as _meeting_audio_claim,
-)
-from src.web_api_models import (
     _persisted_meeting_analysis_failure_details as _persisted_meeting_analysis_failure_details,
-)
-from src.web_api_models import (
     _persistent_audio_admission as _persistent_audio_admission,
-)
-from src.web_api_models import (
     _release_persistent_audio as _release_persistent_audio,
-)
-from src.web_api_models import (
     _retry_error_after_provider_result as _retry_error_after_provider_result,
-)
-from src.web_api_models import (
     _retry_meeting_stop_store_operation as _retry_meeting_stop_store_operation,
-)
-from src.web_api_models import (
     _transfer_persistent_audio_claim as _transfer_persistent_audio_claim,
-)
-from src.web_api_models import (
     _voice_enrollment_admission as _voice_enrollment_admission,
 )
 from src.web_api_runtime_diagnostics import _WebApiRuntimeDiagnosticsMixin
 from src.web_api_server import (
     _PROVIDER_REPLAY_ROUTE_PREFIX as _PROVIDER_REPLAY_ROUTE_PREFIX,
-)
-from src.web_api_server import (
     _background_init as _background_init,
-)
-from src.web_api_server import (
     _group_meeting_audio_endpoints as _group_meeting_audio_endpoints,
-)
-from src.web_api_server import (
     _LiveMicReplayAdapter as _LiveMicReplayAdapter,
-)
-from src.web_api_server import (
     _prewarm_stt_service as _prewarm_stt_service,
-)
-from src.web_api_server import (
     _provider_replay_audio_preparation_snapshot as _provider_replay_audio_preparation_snapshot,
-)
-from src.web_api_server import (
     _safe_meeting_audio_inventory_reason as _safe_meeting_audio_inventory_reason,
-)
-from src.web_api_server import (
     _unexpected_api_error_payload as _unexpected_api_error_payload,
-)
-from src.web_api_server import (
     cors_middleware as cors_middleware,
-)
-from src.web_api_server import (
     main as main,
-)
-from src.web_api_server import (
     run_server as run_server,
-)
-from src.web_api_server import (
     session_token_middleware as session_token_middleware,
 )
 from src.web_api_settings_transcripts import _WebApiSettingsTranscriptsMixin
@@ -539,14 +280,15 @@ from src.web_api_shutdown import _WebApiShutdownMixin
 from src.web_api_ws_polishing import _WebApiWsPolishingMixin
 from src.web_api_youtube import _WebApiYoutubeMixin
 from src.youtube_api import UNSUPPORTED_YOUTUBE_URL_MESSAGE as UNSUPPORTED_YOUTUBE_URL_MESSAGE
-from src.youtube_download import download_youtube_audio as download_youtube_audio
-from src.youtube_download import download_youtube_transcript as download_youtube_transcript
+from src.youtube_download import (
+    download_youtube_audio as download_youtube_audio,
+    download_youtube_transcript as download_youtube_transcript,
+)
 
 TranscriptStatus = Literal["completed", "processing", "failed", "recording", "stopped"]
 TranscriptType = Literal["mic", "youtube", "file", "meeting"]
 SummaryStatus = Literal["idle", "pending", "completed", "failed"]
 TranscriptDeleteStatus = Literal["deleted", "not_found", "busy", "persistence_error"]
-_TRANSCRIPT_PREVIEW_WORDS = 16
 _TRANSCRIPT_PERSIST_RETRY_DELAYS = (0.0, 0.05, 0.2)
 _TRANSCRIPT_ARTIFACT_LEASE_TTL_SECONDS = 90.0
 _TRANSCRIPT_ARTIFACT_LEASE_HEARTBEAT_SECONDS = 30.0
@@ -580,11 +322,7 @@ def _load_scriber_pipeline_runtime() -> Any:
         if ScriberPipeline is None:
             from src.pipeline import (
                 ScriberPipeline as pipeline_class,
-            )
-            from src.pipeline import (
                 _AnalyzerCache,
-            )
-            from src.pipeline import (
                 invalidate_mic_device_resolution_cache as invalidate_cache,
             )
 

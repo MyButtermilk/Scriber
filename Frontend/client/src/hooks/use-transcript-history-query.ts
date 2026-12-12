@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
+import { infiniteQueryOptions, keepPreviousData, useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { responseErrorMessage } from "@/lib/request-errors";
@@ -47,48 +47,58 @@ export async function fetchTranscriptHistoryPage<TItem>({
   return (await res.json()) as TranscriptHistoryPage<TItem>;
 }
 
-interface UseTranscriptHistoryQueryOptions {
+interface TranscriptHistoryOptions {
   type: TranscriptHistoryType;
   q: string;
   pageSize?: number;
 }
 
-export function useTranscriptHistoryQuery<TItem>({
-  type,
-  q,
-  pageSize = TRANSCRIPT_HISTORY_PAGE_SIZE,
-}: UseTranscriptHistoryQueryOptions) {
-  const query = useInfiniteQuery<TranscriptHistoryPage<TItem>, Error>({
+// The preloader and visible tab must use identical keys and pagination rules.
+export function transcriptHistoryOptions<TItem>({ type, q, pageSize }: TranscriptHistoryOptions) {
+  return infiniteQueryOptions({
     queryKey: transcriptHistoryQueryKey(type, q),
-    queryFn: async ({ pageParam, signal }) => {
-      const offset = typeof pageParam === "number" ? pageParam : 0;
-      return fetchTranscriptHistoryPage<TItem>({ type, q, offset, pageSize, signal });
-    },
+    queryFn: ({ pageParam, signal }) =>
+      fetchTranscriptHistoryPage<TItem>({ type, q, offset: pageParam, pageSize, signal }),
     initialPageParam: 0,
-    getNextPageParam: (lastPage) => {
-      const nextOffset = lastPage.offset + lastPage.items.length;
-      if (!lastPage.hasMore || nextOffset <= lastPage.offset) {
-        return undefined;
-      }
-      return nextOffset;
-    },
+    getNextPageParam: (last: TranscriptHistoryPage<TItem>) =>
+      last.hasMore && last.items.length ? last.offset + last.items.length : undefined,
     staleTime: Infinity,
     refetchOnWindowFocus: false,
-    placeholderData: (previous) => previous,
   });
+}
 
-  const { items, total } = useMemo(
-    () => ({
-      items: query.data?.pages.flatMap((page) => page.items) ?? [],
-      total: query.data?.pages[0]?.total ?? 0,
-    }),
-    [query.data],
-  );
-
+export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptions) {
+  // Read only the fields used by the tabs so background status changes don't
+  // subscribe the whole page to every property of the query observer.
+  const {
+    data,
+    isLoading,
+    isPlaceholderData,
+    isError,
+    isFetchNextPageError,
+    refetch,
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
+    ...transcriptHistoryOptions<TItem>(options),
+    placeholderData: keepPreviousData,
+  });
+  const items = useMemo(() => {
+    const pages = data?.pages ?? [];
+    return pages.length === 1 ? pages[0].items : pages.flatMap((page) => page.items);
+  }, [data]);
   return {
-    ...query,
     items,
-    total,
+    total: data?.pages[0]?.total ?? 0,
+    isLoading,
+    isPlaceholderData,
+    isError,
+    isFetchNextPageError,
+    refetch,
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
   };
 }
 

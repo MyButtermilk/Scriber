@@ -97,15 +97,31 @@
   single-instance show actions must reveal that same WebView again; do not leave
   a headless tray process whose main window no longer exists. Explicit tray
   Quit and app exit still use the bounded graceful backend/audio cleanup path.
-- The custom tray WebView keeps all action targets visible without a scroll
-  container. Create it from an async command or background event task because
-  synchronous WebView2 creation can deadlock Windows IPC. Serialize competing
-  show requests. Rows share
-  the available height; supplementary descriptions collapse before actions.
-  The native window fits the monitor work area in logical pixels, including
-  high-DPI displays. Verify normal, update, error, and recent-history views
-  at 668, 560, and 480 logical pixels high when changing this layout. It refreshes
-  recent transcripts on every native show
+- The installed Windows app draws its tray panel in `win32_tray_panel.rs`
+  and `win32_tray_panel_render.rs`. Its 344 logical pixel card and the Win32
+  layered recording overlay work while the main WebView is closed. Fit the
+  panel to the selected monitor's work area at its DPI, preserving the top
+  action and footer when an update arrives. Keyboard selection follows the
+  action across refreshes. Mouse activation requires the same enabled target
+  on press and release. A copy completion and its dismissal timer belong to
+  the particular opening and selection. Empty and unavailable transcripts are
+  disabled, and a failed recent-history request offers a retry. The native
+  update action opens the Updates section without installing anything.
+  The classic menu and both panels expose Meetings, File, YouTube, Podcasts
+  and Settings. Keep the menu IDs, action IDs and destination paths together
+  in `TRAY_PAGES`. Opening a workspace does not start recording or submit a
+  transcription. During a meeting, its action opens the current session and
+  dictation stays unavailable while it owns audio.
+- The separate tray WebView fallback keeps all actions visible without a scroll
+  container. Create it asynchronously and serialize competing show requests.
+  Rows share available height and supplementary descriptions collapse first.
+  Use `scripts\project-python.cmd scripts\smoke_frontend_browser.py --layout de-dark --auxiliary-windows`
+  for idle, meeting, update, error and recent views at 386 × 668, 560 and 480 logical
+  pixels. This check simulates Tauri events in Chrome. It covers the fallback
+  only. Arrow keys, Home and End skip disabled targets. Entering history and
+  returning restore focus. Invalidate delayed hides on navigation or reopening
+  and serialize live toggles while a command or its dismissal is pending.
+  The WebView refreshes recent transcripts on every native show
   through `scriber-tray-opened`, and after installing its listener on first
   startup. Abort and generation guards prevent older requests from replacing
   newer history. The Transcript routes' `/recent` and `/{id}/copy` reads use
@@ -155,7 +171,8 @@
   checks and user-facing update UX. Keep update checks non-blocking, cached,
   about weekly by default, and suppress automatic prompts while recording or
   transcription is active. Do not add a Python backend updater cron or ping.
-  Tray and main-window installs share `desktop-updates.ts` and the native
+  The WebView tray disables installation during dictation and transcription.
+  WebView tray and main-window installs share `desktop-updates.ts` and the native
   cross-window installation gate. Both checked-in and generated updater configs
   use quiet installation; cancellation/failure releases the gate for retry.
   Keep the installing phase process-local: Windows exits before the installer
@@ -293,7 +310,13 @@
 
 ## REST and WebSocket Contracts
 
-- WebSocket events are versioned with `apiVersion`.
+- WebSocket events are versioned with `apiVersion`. The app and recording
+  overlay each own their connection. Ignore stale callbacks after a token
+  change. Only the app reports frontend readiness.
+- `useSharedWebSocket` delivers lifecycle events by default. Meter consumers
+  opt into `audio_level` or `meeting_audio_level`. The low-level `subscribe`
+  API still receives both by default. Refresh cached histories and details
+  after reconnect so missed changes do not leave a stale transcript.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
 - `/api/health`, `/api/runtime`, and frontend-ready payloads are versioned and
   validated through `src/core/rest_contracts.py`.
@@ -367,6 +390,16 @@
   their 90-second ceiling. A 90-second ceiling for whole-recording uploads
   cancelled long dictations and discarded them. Stop-path failure logs carry
   exception types only.
+- A Stop click in a recording overlay carrying a session owner sends that UUID
+  as `expectedSessionId` (lowercase hexadecimal or hyphenated). A malformed
+  value or combination with `pushToTalk` returns 400. A changed owner returns
+  409 before any side effects. Recheck ownership after waiting for the capture
+  lock. A scoped Stop must preserve queued successors, including when its
+  original recording is already finalizing. An ordinary unscoped Stop may
+  still cancel a queued start. The Win32 capsule and WebView both suppress a
+  duplicate click while waiting. A transport failure or four seconds without
+  a lifecycle event after acceptance offers an explicit retry. Reconcile
+  completion and retry feedback only against the same visible recording.
 - Meeting segments treat `startMs`, `endMs`, and `durationMs` as one contract.
   `durationMs` must equal `endMs - startMs` in REST and `meeting_segment`
   events; transcript and citation controls must preserve timestamp seeking.

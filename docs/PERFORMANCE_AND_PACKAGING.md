@@ -115,6 +115,65 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### History, live capture and transcript review (2026-12-12)
+
+Compared the application at `e98a1105` with the refactored working tree on
+one Windows host using Python 3.14.9 and Node 26.15.0. Both revisions ran
+the same synthetic workloads with the same dependencies. Timings are local
+medians. They exclude provider latency, recognition accuracy, screen painting
+and physical microphone or camera behavior.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Append 18,000 text segments with 600 metadata reads | 156.13 ms | 64.40 ms |
+| Peak Python allocations traced through the final join | 5.871 MiB | 4.322 MiB |
+| Build a search index for 12,000 transcript blocks | 159.50 ms | 27.06 ms |
+| Run six searches on the prepared index | 28.23 ms | 9.21 ms |
+| Stored UTF-16 offset entries | 1,780,000 | 956,000 |
+| Find one matching transcript in a 10,000-row history | 4.74 ms | 3.22 ms |
+| Read a 50-row page from the same history | 1.05 ms | 1.06 ms |
+| Find a literal percent sign in a 1,600-row history | 10.96 ms | 9.51 ms |
+| Compute energy-wave coordinates for 1,200 frames | 69.19 ms | 23.75 ms |
+| Compute flame coordinates for 1,200 frames | 179.85 ms | 159.11 ms |
+
+The table uses the final Python run. An earlier run during the refactor
+measured 164.33 to 57.06 ms for appends and 4.64 to 3.19 ms for a history
+search. Peak traced allocations fell by 26% in both runs. All 16 buffer
+trials returned the same preview and character count.
+
+Use A for the original application and B for the revised application. Run
+the same benchmark files against both versions. From the repository root,
+use `scripts\project-python.cmd` for the Python commands below.
+
+- Run `scripts/check_transcript_buffer_growth.py --segments 18000 --segment-chars 96 --metadata-read-interval 30`
+  in ABBA ABBA order. All eight runs produced 1,763,998 characters. Metadata
+  reads exposed no transcript content.
+- Run `scripts/diagnostics/benchmark_transcript_history.py --records 2000 10000 --iterations 20`
+  in BAAB order. Compare the production path named `optimized` across
+  revisions. The list times are effectively unchanged.
+- Run `scripts/diagnostics/benchmark_history_reads.py --rows 1600 --iterations 5`
+  in ABBA order. Compare `punctuationSearch.after` across revisions. The
+  harness checks IDs and totals against the literal substring predicate.
+- From `Frontend`, run `npm run benchmark:transcript-search` and
+  `npm run benchmark:overlay-geometry` in ABBA ABBA order. Each process
+  discards one warmup and reports the median of five passes. The searches
+  found the same 14,000 matches and correctly highlighted `Straße`.
+  SHA-256 digests of the Float32 coordinates matched across all runs for
+  both the wave and the flame. Flame timings overlap across processes.
+
+Behavioral tests also count work independently of wall time. One selection
+of two synthetic input devices now uses one enumeration and two format
+checks, down from two enumerations and six checks. In a burst of 60 Live
+Mic levels, 60 Meeting levels and one state event, an ordinary page receives
+only the state event. Both meter consumers still receive their own samples.
+
+The Chrome smoke test (`scripts/smoke_frontend_browser.py --fast-tab-switch`)
+passed 27 interaction checks across 11 routes with synthetic data. Nine tab
+changes took 31.4–277.1 ms to reach the ready state. No sample showed a blank
+page or a loading screen. A separate run of `scripts/smoke_real_file_upload_browser.py`
+verified recovery and two independent uploads through the Python backend.
+It held the worker at the queue so no external provider received audio.
+
 ### Frontend verification toolchain (2026-10-18)
 
 The current frontend verification path uses Bun 1.4.3 for both type projects
@@ -1194,35 +1253,22 @@ Live mic:
   they therefore do not establish an activation-to-visible-text speedup.
 - Audio-level UI work is throttled to about 60 Hz.
 - Live waveform uses Canvas/RAF instead of per-frame React state.
-- The recording overlay is prepared hidden so the first hotkey has immediate
-  visual feedback. WebSocket audio levels remain the primary 60 Hz path; a
-  coalesced 20 Hz native event fallback keeps the waveform responsive while the
-  WebView connects or recovers without blocking the audio reader.
-- The selectable overlay energy wave keeps its blue shading in a static,
-  full-pill CSS gradient and draws only the animated strands on a transparent
-  Canvas. The installed transparent WebView uses the standard alpha-composited
-  2D context rather than the `desynchronized` hint because WebView2 can promote
-  that low-latency path into an opaque rectangular compositor surface. The
-  Canvas repeats the static pill background and rounded clip, while an isolated
-  static rounded sibling owns the capsule-shaped shadow; neither adds per-frame
-  filters, layout, or allocations. The renderer reuses typed arrays for a fixed
-  9-by-96 strand/sample field, uses two stroke passes with a
-  one-physical-pixel core, caps DPR at 3, and draws at most 60 FPS in normal
-  operation. Reduced motion keeps its separately throttled, phase-frozen path.
-  The wave spans the full pill from its left edge; on fine-pointer devices the
-  stop control is revealed with a CSS-only opacity transition on pill hover or
-  keyboard focus, without changing Canvas geometry or creating React animation
-  state.
-- The classic black bar variant shares the same pill wrapper and static
-  capsule shadow. Its Canvas path also runs at most 60 FPS, caps DPR at 3,
-  reuses typed buffers, and reads colors from a module-level palette so the
-  draw loop performs no geometry reads, context lookup, or color-string
-  interpolation. It fills the same full-pill layer as the energy wave, so the
-  bars begin at the far-left edge and the hover-only stop can overlay them
-  without reserving an empty slot. On fine-pointer devices both selectable
-  variants keep the stop control hidden until pill hover or keyboard focus.
-- Overlay and live mic visualizers keep per-frame audio updates out of React
-  state; no animation frame is represented by a React render.
+- Prepare the recording overlay hidden. On Windows, the layered window caches
+  the capsule, mask, recording light and status text for the current state and
+  DPI. Only the signal, progress arc and hover transition animate. Once quiet,
+  the render thread waits for an input or state change. Reduced motion uses a
+  fixed phase. Keep pixel rendering allocation-free after initialization.
+- The WebView fallback uses WebSocket levels with a native event fallback
+  during connection loss. Keep the static background and shadow isolated
+  from the alpha-composited canvas. The overlay meter notifies a single
+  pending frame on level changes. Hold the last frame at silence and at
+  steady input in reduced motion. A device scale change also wakes the canvas.
+  Cap normal drawing at 60 FPS, reduced motion at 10 FPS and DPR at 3.
+- Classic bars reuse a color table and typed buffers. Energy wave and Blue
+  flame reuse 96 samples per strand. Blue Wave evaluates three 81-point
+  curves at every DPI and draws ribbons between them. The 212 × 44 capsule
+  reserves its left cap for the recording light in this style. Keep drawing
+  independent of React rendering, per-frame allocations and layout reads.
 
 Backend/WebSocket:
 

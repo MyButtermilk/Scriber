@@ -1251,7 +1251,21 @@ class _WebApiWsPolishingMixin:
         record: TranscriptRecord | None = None,
         reason: str = "",
     ) -> None:
-        """Broadcast history updates with global throttling to avoid refetch storms."""
+        """Coalesce progress updates, but identify each committed deletion immediately."""
+        if reason == "deleted" and record is not None:
+            # Frontends must retire the matching preview and any pending copy.
+            # Do not let an unrelated progress update erase the ID or stall its flush.
+            pending = self._history_broadcast_pending_payload
+            if pending and pending.get("transcriptId") == record.id:
+                self._history_broadcast_pending_payload = None
+                if self._history_broadcast_handle is not None:
+                    self._history_broadcast_handle.cancel()
+                    self._history_broadcast_handle = None
+            await self.broadcast(
+                history_updated_event(transcript_id=record.id, transcript_type=record.type, reason=reason)
+            )
+            return
+
         now = _wa().time.monotonic()
         payload = self._history_update_payload_for_record(record, reason=reason)
         if not force and now - self._history_broadcast_last < self._history_broadcast_interval:

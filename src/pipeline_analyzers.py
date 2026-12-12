@@ -9,8 +9,7 @@ import os
 import re
 import sys
 import threading
-from threading import Thread as _RealThread
-from threading import Timer as _RealTimer
+from threading import Thread as _RealThread, Timer as _RealTimer
 from typing import Any
 
 from loguru import logger

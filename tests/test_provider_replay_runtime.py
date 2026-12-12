@@ -1453,9 +1453,11 @@ async def test_invalid_manual_stop_environment_hides_private_routes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", [None, SESSION_ID])
 async def test_visible_stop_request_attests_ready_manual_replay_before_scheduling(
     monkeypatch,
     tmp_path,
+    target,
 ):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "secret")
@@ -1489,8 +1491,9 @@ async def test_visible_stop_request_attests_ready_manual_replay_before_schedulin
     ctl._is_listening = True
     stop_calls = 0
 
-    def schedule_stop():
+    def schedule_stop(*, expected_session_id):
         nonlocal stop_calls
+        assert expected_session_id == target
         stop_calls += 1
         status = registry.status(run_id=RUN_ID, sample_id=sample["sampleId"])
         assert status["manualStopRequested"] is True
@@ -1508,6 +1511,7 @@ async def test_visible_stop_request_attests_ready_manual_replay_before_schedulin
         response = await client.post(
             "/api/live-mic/stop-request",
             headers={"X-Scriber-Token": "secret"},
+            json={"expectedSessionId": target} if target else None,
         )
         assert response.status == 202
         assert stop_calls == 1

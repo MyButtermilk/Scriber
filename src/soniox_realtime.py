@@ -17,10 +17,8 @@ from contextlib import suppress
 from loguru import logger
 from pipecat.services.soniox.stt import (
     SonioxContextObject,
-    _prepare_language_hints,
-)
-from pipecat.services.soniox.stt import (
     SonioxSTTService as PipecatSonioxSTTService,
+    _prepare_language_hints,
 )
 from pipecat.utils.types import assert_given
 from websockets.protocol import State

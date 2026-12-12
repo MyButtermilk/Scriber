@@ -1,7 +1,8 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Info } from "lucide-react";
 
+import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { cn } from "@/lib/utils";
 
 type InfoTooltipProps = {
@@ -14,6 +15,7 @@ type InfoTooltipProps = {
 /** Secondary guidance stays discoverable by mouse, keyboard, and touch. */
 export function InfoTooltip({ label, children, className, compact = false }: InfoTooltipProps) {
   const id = useId();
+  const accent = useContext(PageAccentContext);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -111,6 +113,7 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
             ref={panelRef}
             id={id}
             role="tooltip"
+            data-page-accent={accent}
             className="info-tooltip-panel"
             data-side={position.below ? "bottom" : "top"}
             style={{ left: position.left, top: position.top, width: position.width }}

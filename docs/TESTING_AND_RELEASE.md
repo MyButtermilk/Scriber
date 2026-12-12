@@ -551,6 +551,16 @@ Frontend browser smoke:
 scripts\project-python.cmd scripts\smoke_frontend_browser.py --output tmp\frontend-browser-smoke.json --fast-tab-switch
 ```
 
+Use `--layout` for screenshots with generated records and an isolated browser
+profile. The auxiliary run checks the WebView tray, the four style previews,
+keyboard navigation, the Stop target and Blue Wave at three input levels.
+It never opens an audio device. Use Windows Quality Gates for the separate
+native pixel renderer and IPC tests.
+
+```powershell
+scripts\project-python.cmd scripts\smoke_frontend_browser.py --layout de-dark --widths 1280 390 320 --auxiliary-windows --output tmp\overlay-de.json
+```
+
 Real-browser File-ingest smoke against production backend composition:
 
 ```powershell

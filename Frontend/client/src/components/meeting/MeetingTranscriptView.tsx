@@ -1,6 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ChevronDown, Pencil, Undo2, X } from "lucide-react";
+import { ChevronDown, Pencil, Play, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
@@ -56,85 +56,78 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
   beginEdit: (segment: DisplayMeetingSegment) => void;
   cancelEdit: () => void;
   saving: boolean;
-  onSave: (segment: DisplayMeetingSegment, text: string) => void;
+  onSave: (segment: DisplayMeetingSegment, text: string, onSaved: () => void) => void;
   onUndo: (segment: DisplayMeetingSegment) => void;
 }) {
   const { t, formatNumber } = useI18n();
+  const start = formatOffset(segment.startMs);
+  const end = formatOffset(segment.endMs);
+  const duration = formatNumber(segment.durationMs / 1000, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const save = () => {
+    if (draft.trim() && !saving) onSave(segment, draft.trim(), cancelEdit);
+  };
   return (
     <div
       aria-current={active ? "true" : undefined}
-      className={`group grid w-full grid-cols-[112px_minmax(0,1fr)] gap-3 rounded-xl border-l-2 px-3 py-3 outline-none transition-colors duration-[var(--duration-quick)] motion-reduce:transition-none sm:grid-cols-[128px_minmax(0,1fr)] ${active ? "border-primary bg-primary/[0.07] shadow-[inset_0_1px_0_hsl(var(--background)/0.45)]" : "border-transparent hover:bg-muted/50 focus-within:bg-muted/35"}`}
+      className="meeting-segment"
       tabIndex={canEdit ? 0 : -1}
       onKeyDown={(event) => {
-        if (canEdit && event.key.toLocaleLowerCase() === "e" && event.target === event.currentTarget) {
+        if (
+          canEdit &&
+          !editing &&
+          !saving &&
+          !event.nativeEvent.isComposing &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          event.key.toLocaleLowerCase() === "e" &&
+          event.target === event.currentTarget
+        ) {
           event.preventDefault();
           beginEdit(segment);
         }
       }}
     >
-      <button
-        type="button"
-        onClick={() => onPlay(segment.startMs)}
-        disabled={!hasPlayableAudio}
-        className="self-start rounded-lg text-left text-ui-micro tabular-nums outline-none enabled:active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-default"
-        title={
-          hasPlayableAudio
-            ? t("Play {{start}} to {{end}}", {
-                start: formatOffset(segment.startMs),
-                end: formatOffset(segment.endMs),
-              })
-            : t("Saved audio is unavailable")
-        }
-        aria-label={t("Play transcript segment from {{start}} to {{end}}", {
-          start: formatOffset(segment.startMs),
-          end: formatOffset(segment.endMs),
-        })}
-      >
-        <span className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 font-mono">
-          <span className="font-sans text-muted-foreground">{t("Start")}</span>
-          <span className="text-right font-medium text-primary">{formatOffset(segment.startMs)}</span>
-          <span className="font-sans text-muted-foreground">{t("End")}</span>
-          <span className="text-right font-medium text-primary">{formatOffset(segment.endMs)}</span>
-          <span className="font-sans text-muted-foreground">{t("Duration")}</span>
-          <span className="text-right text-muted-foreground">
-            {formatNumber(segment.durationMs / 1000, {
-              minimumFractionDigits: 1,
-              maximumFractionDigits: 1,
-            })}{" "}
-            s
+      <div className="meeting-segment-header">
+        <button
+          type="button"
+          className="meeting-stamp"
+          onClick={() => onPlay(segment.startMs)}
+          disabled={!hasPlayableAudio}
+          title={
+            (hasPlayableAudio ? t("Play {{start}} to {{end}}", { start, end }) : `${start} – ${end}`) +
+            " · " +
+            duration +
+            " s"
+          }
+          aria-label={
+            hasPlayableAudio
+              ? t("Play transcript segment from {{start}} to {{end}}", { start, end })
+              : `${start} – ${end} · ${duration} s`
+          }
+        >
+          {hasPlayableAudio && <Play fill="currentColor" aria-hidden="true" />}
+          <span>{start}</span>
+          <span className="meeting-stamp-end">
+            – {end} · {duration} s
           </span>
-        </span>
-        {segment.alignmentQuality === "estimated" && (
-          <span
-            className="mt-1 block font-sans text-ui-micro font-medium uppercase tracking-wide text-amber-700 dark:text-amber-300"
-            title={t("Exact word timing was not available, so this time was estimated.")}
-          >
-            {t("Estimated timing")}
-          </span>
-        )}
-      </button>
-      <div className="min-w-0">
-        <div className="flex min-w-0 items-center gap-2">
+        </button>
+        <div className="meeting-speaker">
           {canAssignSpeakers && segment.speakerId ? (
             <button
               type="button"
               onClick={() => onAssignSpeaker(segment.speakerId!)}
               data-testid={`meeting-transcript-speaker-${segment.id}`}
               data-speaker-id={segment.speakerId}
-              className="group/speaker inline-flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-xs font-semibold text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary"
+              className="meeting-speaker-name"
               title={t("Assign a speaker name to {{speaker}}", { speaker: segment.label })}
               aria-label={t("Assign a speaker name to {{speaker}}", { speaker: segment.label })}
             >
               <span className="truncate">{highlightTranscriptMatch(segment.label, search)}</span>
-              <Pencil
-                className="h-3 w-3 shrink-0 opacity-50 transition-opacity group-hover/speaker:opacity-80 group-focus-visible/speaker:opacity-80 motion-reduce:transition-none"
-                aria-hidden="true"
-              />
+              <Pencil className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
             </button>
           ) : (
-            <span className="truncate text-xs font-semibold text-muted-foreground">
-              {highlightTranscriptMatch(segment.label, search)}
-            </span>
+            <span className="meeting-speaker-name">{highlightTranscriptMatch(segment.label, search)}</span>
           )}
           {segment.editVersion > 0 && (
             <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-ui-micro">
@@ -142,84 +135,97 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
             </Badge>
           )}
         </div>
-        {editing ? (
-          <div className="mt-2 space-y-2">
-            <Textarea
-              data-testid={`meeting-segment-edit-input-${segment.id}`}
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              rows={3}
-              autoFocus
-              aria-label={t("Edit transcript for {{speaker}} at {{time}}", {
-                speaker: segment.label,
-                time: formatOffset(segment.startMs),
-              })}
-              className="text-sm leading-6"
-              onKeyDown={(event) => {
-                if (event.key === "Escape") cancelEdit();
-                if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && draft.trim()) {
-                  onSave(segment, draft.trim());
-                  cancelEdit();
-                }
-              }}
-            />
-            <div className="flex flex-wrap items-center gap-2">
+        {canEdit && !editing && (
+          <div className="meeting-edit-buttons">
+            <Button
+              data-testid={`meeting-segment-edit-${segment.id}`}
+              type="button"
+              size="icon"
+              variant="ghost"
+              title={t("Edit") + " · E"}
+              disabled={saving}
+              onClick={() => beginEdit(segment)}
+            >
+              <Pencil aria-hidden="true" />
+              <span className="sr-only">{t("Edit")}</span>
+            </Button>
+            {segment.editVersion > 0 && (
               <Button
-                data-testid={`meeting-segment-edit-save-${segment.id}`}
+                data-testid={`meeting-segment-undo-${segment.id}`}
                 type="button"
-                size="sm"
-                className="h-8 active:scale-[0.97]"
-                disabled={!draft.trim() || saving}
-                onClick={() => {
-                  onSave(segment, draft.trim());
-                  cancelEdit();
-                }}
+                size="icon"
+                variant="ghost"
+                title={t("Undo latest")}
+                disabled={saving}
+                onClick={() => onUndo(segment)}
               >
-                {saving && <WavePhysicsLoader className="mr-1.5" size="inline" />}
-                {t("Save correction")}
+                <Undo2 aria-hidden="true" />
+                <span className="sr-only">{t("Undo latest")}</span>
               </Button>
-              <Button type="button" size="sm" variant="ghost" className="h-8 active:scale-[0.97]" onClick={cancelEdit}>
-                <X className="mr-1.5 h-3.5 w-3.5" />
-                {t("Cancel")}
-              </Button>
-              <span className="text-ui-micro text-muted-foreground">{t("Ctrl+Enter saves · Esc cancels")}</span>
-            </div>
-          </div>
-        ) : (
-          <>
-            <p className="mt-1 text-sm leading-6">{highlightTranscriptMatch(segment.text, search)}</p>
-            {canEdit && (
-              <div className="mt-2 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-                <Button
-                  data-testid={`meeting-segment-edit-${segment.id}`}
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-7 px-2 text-[11px] active:scale-[0.97]"
-                  onClick={() => beginEdit(segment)}
-                >
-                  <Pencil className="mr-1.5 h-3 w-3" />
-                  {t("Edit")}
-                </Button>
-                {segment.editVersion > 0 && (
-                  <Button
-                    data-testid={`meeting-segment-undo-${segment.id}`}
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-7 px-2 text-[11px] active:scale-[0.97]"
-                    disabled={saving}
-                    onClick={() => onUndo(segment)}
-                  >
-                    <Undo2 className="mr-1.5 h-3 w-3" />
-                    {t("Undo latest")}
-                  </Button>
-                )}
-              </div>
             )}
-          </>
+          </div>
         )}
       </div>
+      {segment.alignmentQuality === "estimated" && (
+        <span
+          className="mt-1 block font-sans text-ui-micro font-medium text-warning"
+          title={t("Exact word timing was not available, so this time was estimated.")}
+        >
+          {t("Estimated timing")}
+        </span>
+      )}
+      {editing ? (
+        <div className="mt-2 space-y-2">
+          <Textarea
+            data-testid={`meeting-segment-edit-input-${segment.id}`}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            rows={3}
+            autoFocus
+            readOnly={saving}
+            aria-label={t("Edit transcript for {{speaker}} at {{time}}", {
+              speaker: segment.label,
+              time: formatOffset(segment.startMs),
+            })}
+            className="text-sm leading-6"
+            onKeyDown={(event) => {
+              if (saving || event.nativeEvent.isComposing) return;
+              if (event.key === "Escape") cancelEdit();
+              if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                event.preventDefault();
+                save();
+              }
+            }}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              data-testid={`meeting-segment-edit-save-${segment.id}`}
+              type="button"
+              size="sm"
+              className="h-8 active:scale-[0.97]"
+              disabled={!draft.trim() || saving}
+              onClick={save}
+            >
+              {saving && <WavePhysicsLoader className="mr-1.5" size="inline" />}
+              {t("Save correction")}
+            </Button>
+            <Button
+              disabled={saving}
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 active:scale-[0.97]"
+              onClick={cancelEdit}
+            >
+              <X className="mr-1.5 h-3.5 w-3.5" />
+              {t("Cancel")}
+            </Button>
+            <span className="text-ui-micro text-muted-foreground">{t("Ctrl+Enter saves · Esc cancels")}</span>
+          </div>
+        </div>
+      ) : (
+        <p className="meeting-segment-body">{highlightTranscriptMatch(segment.text, search)}</p>
+      )}
     </div>
   );
 });
@@ -228,7 +234,9 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   segments,
   search,
   activeSegmentId,
-  focusSegmentId,
+  focusTarget,
+  onResumeLive,
+  filtering,
   followPlayback,
   onFollowPlaybackChange,
   hasPlayableAudio,
@@ -244,7 +252,9 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   segments: DisplayMeetingSegment[];
   search: string;
   activeSegmentId: string | null;
-  focusSegmentId: string | null;
+  focusTarget: { id: string } | null;
+  onResumeLive: () => void;
+  filtering: boolean;
   followPlayback: boolean;
   onFollowPlaybackChange: (follow: boolean) => void;
   hasPlayableAudio: boolean;
@@ -254,13 +264,14 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   onAssignSpeaker: (speakerId: string) => void;
   canEdit: boolean;
   savingSegmentId: string;
-  onSave: (segment: DisplayMeetingSegment, text: string) => void;
+  onSave: (segment: DisplayMeetingSegment, text: string, onSaved: () => void) => void;
   onUndo: (segment: DisplayMeetingSegment) => void;
 }) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement>(null);
   const programmaticScrollRef = useRef(false);
   const [followLatest, setFollowLatest] = useState(true);
+  const alignedEnd = useRef(0);
   const [editingId, setEditingId] = useState("");
   const [draft, setDraft] = useState("");
   const beginEdit = useCallback((segment: DisplayMeetingSegment) => {
@@ -271,7 +282,10 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     setEditingId("");
     setDraft("");
   }, []);
-  const segmentIndexes = useMemo(() => new Map(segments.map((segment, index) => [segment.id, index])), [segments]);
+  const segmentIndexes = useMemo(
+    () => (hasPlayableAudio ? new Map(segments.map((segment, index) => [segment.id, index])) : null),
+    [hasPlayableAudio, segments],
+  );
   const getItemKey = useCallback((index: number) => segments[index]?.id ?? index, [segments]);
   const virtualizer = useVirtualizer({
     count: segments.length,
@@ -280,16 +294,37 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     overscan: 8,
     getItemKey,
   });
-  const scrollToLatest = useCallback(() => {
-    if (segments.length === 0) return;
-    virtualizer.scrollToIndex(segments.length - 1, { align: "end" });
+  const listHeight = virtualizer.getTotalSize();
+  const followLive = isLive && followLatest && !filtering;
+  // Row heights and the viewport can change independently. A small resize
+  // doesn't necessarily change the virtual range or cause another render.
+  useLayoutEffect(() => {
     const viewport = scrollRef.current;
-    if (viewport) viewport.scrollTop = viewport.scrollHeight;
-  }, [segments.length, virtualizer]);
+    const rows = viewport?.firstElementChild;
+    if (!followLive || !viewport || !rows) return;
+    // Do not also compensate for row resizes above the viewport. That
+    // adjustment can look like a manual scroll when the text rewraps.
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+    const align = () => {
+      alignedEnd.current = viewport.scrollHeight - viewport.clientHeight;
+      viewport.scrollTop = alignedEnd.current;
+    };
+    // Supersede any pending jump to a search result when leaving search.
+    virtualizer.scrollToEnd();
+    const observer = new ResizeObserver(align);
+    observer.observe(viewport);
+    observer.observe(rows);
+    return () => {
+      observer.disconnect();
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+    };
+  }, [followLive, virtualizer]);
   const scrollToSegment = useCallback(
     (segmentId: string) => {
-      const index = segmentIndexes.get(segmentId);
-      if (index === undefined) return;
+      const index = segmentIndexes
+        ? segmentIndexes.get(segmentId)
+        : segments.findIndex((segment) => segment.id === segmentId);
+      if (index === undefined || index < 0) return;
       programmaticScrollRef.current = true;
       virtualizer.scrollToIndex(index, { align: "center" });
       window.requestAnimationFrame(() => {
@@ -298,44 +333,46 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
         });
       });
     },
-    [segmentIndexes, virtualizer],
+    [segments, segmentIndexes, virtualizer],
   );
   useEffect(() => {
-    if (!isLive) setFollowLatest(true);
-  }, [isLive]);
+    if (!isLive || filtering) setFollowLatest(true);
+  }, [isLive, filtering]);
+  const lastJump = useRef<typeof focusTarget>(null);
+  useLayoutEffect(() => {
+    // Fulfil the command against the list it was issued for, once. New
+    // speech, filtering and measurement can all replace the index lookup.
+    if (!focusTarget || lastJump.current === focusTarget) return;
+    lastJump.current = focusTarget;
+    if (isLive && !filtering) setFollowLatest(false);
+    scrollToSegment(focusTarget.id);
+  }, [focusTarget, filtering, isLive, scrollToSegment]);
   useEffect(() => {
-    if (!isLive || !followLatest || search.trim() || editingId || segments.length === 0) return;
-    let settledFrame = 0;
-    const layoutFrame = window.requestAnimationFrame(() => {
-      scrollToLatest();
-      settledFrame = window.requestAnimationFrame(scrollToLatest);
-    });
-    return () => {
-      window.cancelAnimationFrame(layoutFrame);
-      if (settledFrame) window.cancelAnimationFrame(settledFrame);
-    };
-  }, [editingId, followLatest, isLive, scrollToLatest, search, segments]);
-  useEffect(() => {
-    if (focusSegmentId) scrollToSegment(focusSegmentId);
-  }, [focusSegmentId, scrollToSegment]);
-  useEffect(() => {
-    if (!isLive && followPlayback && activeSegmentId) scrollToSegment(activeSegmentId);
-  }, [activeSegmentId, followPlayback, isLive, scrollToSegment]);
+    if (!editingId && !isLive && followPlayback && activeSegmentId) scrollToSegment(activeSegmentId);
+  }, [activeSegmentId, editingId, followPlayback, isLive, scrollToSegment]);
   return (
-    <div className="relative">
+    <div className="meeting-transcript-frame relative">
       <div
         ref={scrollRef}
-        className="max-h-[520px] overflow-y-auto pr-2"
+        className="meeting-transcript-scroll"
         aria-label={t("Meeting transcript segments")}
-        onScroll={(event) => {
+        onScrollCapture={(event) => {
           if (!isLive && followPlayback && !programmaticScrollRef.current) onFollowPlaybackChange(false);
-          if (!isLive || search.trim()) return;
+          if (!isLive || filtering) return;
           const element = event.currentTarget;
-          const atLatest = element.scrollHeight - element.clientHeight - element.scrollTop <= 40;
-          setFollowLatest((current) => (current === atLatest ? current : atLatest));
+          // A resize can clamp the scroll position before ResizeObserver
+          // runs. Only a change within the aligned range is a manual scroll.
+          const end = element.scrollHeight - element.clientHeight;
+          const atLatest = end - element.scrollTop <= 40;
+          if (!followLatest && atLatest) {
+            onResumeLive();
+            setFollowLatest(true);
+          } else if (followLatest && !atLatest && end === alignedEnd.current) {
+            setFollowLatest(false);
+          }
         }}
       >
-        <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+        <div className="relative w-full" style={{ height: listHeight }}>
           {virtualizer.getVirtualItems().map((virtualRow) => {
             const segment = segments[virtualRow.index];
             if (!segment) return null;
@@ -358,7 +395,7 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
                   onPlay={onPlay}
                   canAssignSpeakers={canAssignSpeakers}
                   onAssignSpeaker={onAssignSpeaker}
-                  canEdit={canEdit}
+                  canEdit={canEdit && (!editingId || editingId === segment.id)}
                   editing={editingId === segment.id}
                   draft={editingId === segment.id ? draft : ""}
                   setDraft={setDraft}
@@ -373,14 +410,14 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
           })}
         </div>
       </div>
-      {isLive && !search.trim() && !followLatest && (
+      {isLive && !filtering && !followLatest && (
         <Button
           type="button"
           size="sm"
           className="absolute bottom-3 right-4 h-8 rounded-full px-3 text-[11px] shadow-lg active:scale-[0.97]"
           onClick={() => {
+            onResumeLive();
             setFollowLatest(true);
-            scrollToLatest();
           }}
         >
           <ChevronDown className="mr-1.5 h-3.5 w-3.5" />
@@ -390,4 +427,3 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     </div>
   );
 });
-

@@ -28,6 +28,12 @@ _TRACK_SCRATCH = re.compile(
 )
 
 
+def full_reprocess_metadata(meeting: Mapping[str, Any]) -> dict[str, Any]:
+    """Only explicit full reprocessing may override the original transcription route."""
+    metadata = meeting.get("captureMetadata")
+    return metadata if isinstance(metadata, dict) and metadata.get("reprocessKind") == "full_transcript" else {}
+
+
 def retained_mix_source(asset: Mapping[str, Any]) -> str | None:
     """Return the input represented by the one timeline-aligned mono stream."""
     manifest = asset.get("trackManifest")

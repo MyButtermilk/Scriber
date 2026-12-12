@@ -1,23 +1,15 @@
 import { isTauriRuntime } from "@/lib/backend";
-import {
-  USD_TO_EUR_FOR_ESTIMATES,
-  formatCurrency,
-  formatEstimatedEuroFromUsd,
-  isSettingsSectionKey,
-  type SettingsSectionKey,
-} from "@/lib/settings-presentation";
+import { USD_TO_EUR_FOR_ESTIMATES, formatCurrency, formatEstimatedEuroFromUsd } from "@/lib/settings-presentation";
 import {
   GEMINI_ASYNC_TRANSCRIPTION_OPTION,
   GEMINI_CREDENTIAL_REQUIREMENT,
   GEMINI_MEETING_FINAL_STT_OPTION,
   GEMINI_REALTIME_TRANSCRIPTION_OPTION,
-  geminiFrontendModelForService,
 } from "@/lib/gemini-transcription-settings";
 import {
   META_CREDENTIAL_REQUIREMENT,
   META_MEETING_FINAL_STT_OPTION,
   META_TRANSCRIPTION_OPTIONS,
-  metaFrontendModelForService,
 } from "@/lib/meta-transcription-settings";
 import { getCurrentLocale, translateNow, useI18n } from "@/i18n";
 import type { SettingsResponse } from "@/lib/api-types";
@@ -26,46 +18,16 @@ export type Translate = ReturnType<typeof useI18n>["t"];
 export type FormatRelativeDate = ReturnType<typeof useI18n>["formatRelativeDate"];
 export type FormatFullDateTime = ReturnType<typeof useI18n>["formatFullDateTime"];
 
-export const LANGUAGE_OPTIONS = [
-  { value: "auto", label: "Auto-detect" },
-  { value: "de", label: "German" },
-  { value: "en", label: "English" },
-  { value: "es", label: "Spanish" },
-  { value: "fr", label: "French" },
-  { value: "it", label: "Italian" },
-] as const;
+export {
+  LANGUAGE_OPTIONS,
+  TRANSCRIPTION_MODEL_OPTIONS,
+  serviceToTranscriptionModel,
+  transcriptionSettingsPatch,
+} from "@/lib/transcription-options";
 
 export const VOICE_ENROLLMENT_DURATION_MS = 8_000;
 export const DEFAULT_VOICE_ENROLLMENT_DEVICE = "windows-default";
-export const SETTINGS_SECTION_IDS: Readonly<Record<SettingsSectionKey, string>> = {
-  transcription: "settings-transcription",
-  meetings: "settings-meetings",
-  providers: "settings-providers",
-  apiKeys: "settings-api-keys",
-  summarization: "settings-summaries",
-  updates: "settings-updates",
-  language: "settings-language",
-};
-
-export type ScrollSnapshot = {
-  windowX: number;
-  windowY: number;
-  documentLeft: number | null;
-  documentTop: number | null;
-};
-
-export function captureScrollSnapshot(): ScrollSnapshot | null {
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return null;
-  }
-  const scrollingElement = document.scrollingElement as HTMLElement | null;
-  return {
-    windowX: window.scrollX,
-    windowY: window.scrollY,
-    documentLeft: scrollingElement ? scrollingElement.scrollLeft : null,
-    documentTop: scrollingElement ? scrollingElement.scrollTop : null,
-  };
-}
+export type CredentialStatus = "saved" | "saving" | "draft";
 
 export type SettingsTimestamp = { label: string; title?: string };
 
@@ -111,57 +73,6 @@ export function localizedSettingsError(error: unknown, fallback: string, locale:
 export function localizedSettingsErrorNow(error: unknown, fallback: string): string {
   return localizedSettingsError(error, fallback, getCurrentLocale(), translateNow);
 }
-
-export function restoreScrollSnapshot(snapshot: ScrollSnapshot) {
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return;
-  }
-  const scrollingElement = document.scrollingElement as HTMLElement | null;
-  if (scrollingElement && snapshot.documentTop !== null && snapshot.documentLeft !== null) {
-    scrollingElement.scrollTo({
-      top: snapshot.documentTop,
-      left: snapshot.documentLeft,
-      behavior: "auto",
-    });
-  }
-  window.scrollTo({ top: snapshot.windowY, left: snapshot.windowX, behavior: "auto" });
-}
-
-export const TRANSCRIPTION_MODEL_OPTIONS = [
-  { value: "onnx_local", label: "Local (ONNX) - No API Key" },
-  { value: "soniox-realtime", label: "Soniox STT Streaming" },
-  { value: "soniox-async", label: "Soniox Async" },
-  { value: "modulate-realtime", label: "Modulate.AI Multilingual Realtime" },
-  { value: "modulate-async", label: "Modulate.AI Multilingual Batch" },
-  ...META_TRANSCRIPTION_OPTIONS.map(({ value, label }) => ({ value, label })),
-  {
-    value: GEMINI_REALTIME_TRANSCRIPTION_OPTION.value,
-    label: GEMINI_REALTIME_TRANSCRIPTION_OPTION.label,
-  },
-  {
-    value: GEMINI_ASYNC_TRANSCRIPTION_OPTION.value,
-    label: GEMINI_ASYNC_TRANSCRIPTION_OPTION.label,
-  },
-  { value: "mistral-realtime", label: "Mistral Segmented (Voxtral 3)" },
-  { value: "mistral-async", label: "Mistral Async (Voxtral 3)" },
-  { value: "smallest-realtime", label: "Smallest AI STT Streaming (Pulse)" },
-  { value: "smallest-async", label: "Smallest AI Async (Pulse)" },
-  { value: "assemblyai-realtime", label: "AssemblyAI STT-3.7 Realtime" },
-  { value: "assemblyai", label: "AssemblyAI STT-3.7 Async" },
-  { value: "deepgram", label: "Deepgram STT Streaming" },
-  { value: "deepgram-async", label: "Deepgram Async" },
-  { value: "openai", label: "OpenAI Realtime" },
-  { value: "openai-async", label: "OpenAI Async" },
-  { value: "openrouter_stt", label: "Microsoft MAI · OpenRouter" },
-  { value: "azure_mai", label: "Microsoft MAI · Azure direct" },
-  { value: "gladia", label: "Gladia STT Streaming" },
-  { value: "gladia-async", label: "Gladia Async" },
-  { value: "groq", label: "Groq Segmented" },
-  { value: "speechmatics", label: "Speechmatics STT Streaming" },
-  { value: "speechmatics-async", label: "Speechmatics Batch" },
-  { value: "elevenlabs", label: "ElevenLabs Live" },
-  { value: "google", label: "Google Cloud STT Streaming" },
-] as const;
 
 // Multilingual transcription base rates from https://www.modulate.ai/api-pricing.
 // Optional redaction, deepfake, emotion, accent, and other enrichment charges are excluded.
@@ -487,7 +398,10 @@ export function isCanonicalCustomOpenRouterModelCode(value: string): boolean {
   return !value.startsWith("cerebras/") && CANONICAL_OPENROUTER_MODEL_RE.test(value);
 }
 
-export function selectedCustomOpenRouterModelCode(value: string, builtInOptions: readonly SummarizationModelOption[]): string {
+export function selectedCustomOpenRouterModelCode(
+  value: string,
+  builtInOptions: readonly SummarizationModelOption[],
+): string {
   const canonical = canonicalCustomOpenRouterModelCode(value);
   if (!isCanonicalCustomOpenRouterModelCode(canonical)) return "";
   const isBuiltIn = builtInOptions.some((option) => option.value.toLowerCase() === value.trim().toLowerCase());
@@ -561,7 +475,9 @@ export function hasValue(value: string | undefined): boolean {
   return Boolean((value || "").trim());
 }
 
-export function uniqueCredentialRequirements(requirements: Array<CredentialRequirement | null>): CredentialRequirement[] {
+export function uniqueCredentialRequirements(
+  requirements: Array<CredentialRequirement | null>,
+): CredentialRequirement[] {
   const seen = new Set<string>();
   const unique: CredentialRequirement[] = [];
   for (const requirement of requirements) {
@@ -936,7 +852,10 @@ export function compareMetricAscending(a: number, b: number): number {
   return a < b ? -1 : 1;
 }
 
-export function sortProviderOptionsByErrorRate(options: ProviderModelOption[], localeTag: string): ProviderModelOption[] {
+export function sortProviderOptionsByErrorRate(
+  options: ProviderModelOption[],
+  localeTag: string,
+): ProviderModelOption[] {
   return [...options].sort((a, b) => {
     const errorDelta = compareMetricAscending(providerErrorRate(a), providerErrorRate(b));
     if (errorDelta !== 0) return errorDelta;
@@ -948,59 +867,9 @@ export function sortProviderOptionsByErrorRate(options: ProviderModelOption[], l
   });
 }
 
-
-export function settingsStickyOffset(): number {
-  const intro = document.querySelector<HTMLElement>(".settings-page [data-page-intro]");
-  const condensedHeight = Number(intro?.dataset.condensedHeight);
-  const height =
-    Number.isFinite(condensedHeight) && condensedHeight > 0
-      ? condensedHeight
-      : (intro?.getBoundingClientRect().height ?? 0);
-  return Math.ceil(height) + 16;
-}
-
-export function revealRequestedSettingsSection(section: string) {
-  if (!isSettingsSectionKey(section)) {
-    return;
-  }
-  const targetId = SETTINGS_SECTION_IDS[section];
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  window.requestAnimationFrame(() => {
-    const target = document.getElementById(targetId);
-    if (!target) {
-      return;
-    }
-    const stickyOffset = settingsStickyOffset();
-    target.style.scrollMarginTop = `${stickyOffset}px`;
-    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    const behavior: ScrollBehavior = reduceMotion ? "auto" : "smooth";
-    // Scroll only the app viewport. scrollIntoView() also scrolls overflow-hidden
-    // layout ancestors when the last sections cannot reach the top, which shifts
-    // the whole window frame and hides the sticky section nav.
-    const viewport = target.closest<HTMLElement>(".app-scroll-viewport");
-    if (viewport && typeof viewport.scrollTo === "function") {
-      const offsetTop =
-        target.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop - stickyOffset;
-      const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
-      viewport.scrollTo({ top: Math.min(Math.max(0, offsetTop), maxTop), behavior });
-    } else {
-      target.scrollIntoView({ block: "start", behavior });
-    }
-    target.classList.add("settings-section-attention");
-    window.setTimeout(() => {
-      target.classList.remove("settings-section-attention");
-    }, 1400);
-  });
-}
-
-
 export function maskedSecret(value: string): string {
   return hasValue(value) ? "************" : "";
 }
-
 
 export type ApiKeyFieldName = keyof NonNullable<SettingsResponse["apiKeys"]>;
 
@@ -1017,6 +886,8 @@ export interface ApiCredentialSpec {
   extraApiKeyField?: ApiKeyFieldName;
   extraDefault?: string;
 }
+
+export const credentialAnchor = (id: string) => "credential-" + encodeURIComponent(id);
 
 export const API_CREDENTIAL_SPECS: readonly ApiCredentialSpec[] = [
   {
@@ -1188,34 +1059,6 @@ export const API_CREDENTIAL_SPECS: readonly ApiCredentialSpec[] = [
 export const API_CREDENTIAL_SPEC_BY_ID: Readonly<Record<string, ApiCredentialSpec>> = Object.fromEntries(
   API_CREDENTIAL_SPECS.map((spec) => [spec.credentialId, spec]),
 );
-
-export function serviceToTranscriptionModel(service: string, sonioxMode: string): string {
-  if (service === "soniox" || service === "soniox_async") {
-    return sonioxMode === "async" || service === "soniox_async" ? "soniox-async" : "soniox-realtime";
-  }
-  if (service === "modulate" || service === "modulate_async") {
-    return service === "modulate_async" ? "modulate-async" : "modulate-realtime";
-  }
-  const metaModel = metaFrontendModelForService(service);
-  if (metaModel) return metaModel;
-  if (service === "mistral" || service === "mistral_async") {
-    return service === "mistral_async" ? "mistral-async" : "mistral-realtime";
-  }
-  if (service === "smallest" || service === "smallest_async") {
-    return service === "smallest_async" ? "smallest-async" : "smallest-realtime";
-  }
-  if (service === "assemblyai_realtime") return "assemblyai-realtime";
-  const geminiModel = geminiFrontendModelForService(service);
-  if (geminiModel) return geminiModel;
-  const directAsyncMap: Record<string, string> = {
-    deepgram_async: "deepgram-async",
-    gladia_async: "gladia-async",
-    openai_async: "openai-async",
-    speechmatics_async: "speechmatics-async",
-    nemo_local: "onnx_local",
-  };
-  return directAsyncMap[service] || service || "soniox-realtime";
-}
 
 const TRANSCRIPTION_CREDENTIAL_MAP: Readonly<Record<string, CredentialRequirement>> = {
   "meta-realtime": META_CREDENTIAL_REQUIREMENT,

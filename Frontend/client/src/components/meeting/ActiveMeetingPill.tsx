@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { CirclePause, CirclePlay, Headphones, Mic2, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useI18n } from "@/i18n";
-import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { apiRequest } from "@/lib/queryClient";
+import { activeMeetingQuery } from "@/lib/active-meeting-query";
+import { useMeetingControl } from "./useMeetingControl";
 import {
-  ACTIVE_MEETING_QUERY_PATH,
   applyMeetingSummaryEvent,
   isActiveMeetingState,
   isMeetingWebSocketReconnect,
@@ -19,18 +17,9 @@ import {
 import { meetingControlVisibility, meetingTimerNowMs } from "@/lib/meeting-controls";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
 import { calculateMeetingElapsedMs, formatMeetingOffset } from "@/lib/meeting-playback";
-import type { MeetingState, MeetingsResponse } from "@/lib/api-types";
+import type { MeetingState } from "@/lib/api-types";
 
-const VISIBLE_STATES = new Set<MeetingState>([
-  "starting",
-  "recording",
-  "paused",
-  "stopping",
-  "finalizing",
-  "analyzing",
-]);
-
-export function ActiveMeetingPill() {
+export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) {
   const { t } = useI18n();
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
@@ -41,20 +30,9 @@ export function ActiveMeetingPill() {
   const wsHasConnectedRef = useRef(false);
   const wsWasConnectedRef = useRef(false);
   const [liveIssue, setLiveIssue] = useState<"" | "reconnecting" | "degraded">("");
-  const meetingsQuery = useQuery<MeetingsResponse>({
-    queryKey: ["/api/meetings"],
-    queryFn: async ({ signal }) => {
-      const response = await fetchWithTimeout(
-        apiUrl(ACTIVE_MEETING_QUERY_PATH),
-        { credentials: "include", signal },
-        15_000,
-      );
-      if (!response.ok) throw new Error(`Meeting status failed (${response.status})`);
-      return response.json() as Promise<MeetingsResponse>;
-    },
-    staleTime: 10_000,
-  });
+  const meetingsQuery = useQuery(activeMeetingQuery(queryClient));
   const meeting = meetingsQuery.data?.activeMeeting;
+  const handledInline = !!meeting && meeting.id === inlineMeeting;
 
   useEffect(() => {
     const meetingId = meeting?.id ?? null;
@@ -76,12 +54,12 @@ export function ActiveMeetingPill() {
   }, [meeting?.id, meeting?.state]);
 
   useEffect(() => {
-    if (meeting?.state !== "recording") return;
+    if (handledInline || meeting?.state !== "recording") return;
     const initial = Date.now();
     setNow(initial);
     const handle = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(handle);
-  }, [meeting?.id, meeting?.state]);
+  }, [handledInline, meeting?.id, meeting?.state]);
 
   const handleMessage = useCallback(
     (message: ScriberWebSocketMessage) => {
@@ -89,7 +67,6 @@ export function ActiveMeetingPill() {
         applyMeetingSummaryEvent(queryClient, message.meeting);
         if (!isActiveMeetingState(message.meeting.state)) {
           void refreshMeetingDetail(queryClient, message.meeting.id);
-          setLiveIssue("");
         }
         return;
       }
@@ -102,7 +79,7 @@ export function ActiveMeetingPill() {
     },
     [meeting, queryClient],
   );
-  const { isConnected } = useSharedWebSocket(handleMessage);
+  const { isConnected } = useSharedWebSocket(handleMessage, "meeting_audio_level");
 
   useEffect(() => {
     if (isMeetingWebSocketReconnect(wsHasConnectedRef.current, wsWasConnectedRef.current, isConnected)) {
@@ -115,19 +92,8 @@ export function ActiveMeetingPill() {
     wsWasConnectedRef.current = isConnected;
   }, [isConnected, queryClient]);
 
-  const controlMutation = useMutation({
-    mutationFn: async (action: "pause" | "resume" | "stop") => {
-      if (!meeting) throw new Error("No active Meeting is available");
-      const response = await apiRequest("POST", `/api/meetings/${meeting.id}/${action}`);
-      return response.json() as Promise<MeetingsResponse["items"][number]>;
-    },
-    onSuccess: (updated, action) => {
-      applyMeetingSummaryEvent(queryClient, updated);
-      if (action === "stop") void refreshMeetingDetail(queryClient, updated.id);
-    },
-  });
-
-  if (!meeting || !VISIBLE_STATES.has(meeting.state)) return null;
+  const controlMutation = useMeetingControl();
+  if (!meeting || handledInline || !isActiveMeetingState(meeting.state)) return null;
   const staleSource =
     meeting.state === "recording" &&
     (now - lastFrameAtRef.current.microphone > 5_000 || now - lastFrameAtRef.current.system > 5_000);
@@ -161,20 +127,19 @@ export function ActiveMeetingPill() {
 
   return (
     <div
-      className="border-b border-border/55 bg-sidebar px-3 py-2"
+      className="active-meeting-bar shrink-0"
+      data-page-accent="meetings"
       role="region"
       aria-label={t("Active meeting")}
       data-testid="active-meeting-pill"
       data-state={meeting.state}
       data-meeting-id={meeting.id}
     >
-      <div
-        className={`mx-auto flex min-h-11 max-w-4xl items-center gap-3 rounded-xl border px-3 py-2 shadow-sm ${needsAttention ? "border-amber-300/70 bg-amber-500/10" : "border-border/70 bg-card/90"}`}
-      >
+      <div className="active-meeting-controls" data-attention={needsAttention || undefined}>
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left outline-none focus-visible:ring-2 focus-visible:ring-primary active:scale-[0.99]"
-          onClick={() => setLocation(`/meetings/${meeting.id}`)}
+          onClick={() => setLocation(`/meetings/${encodeURIComponent(meeting.id)}`)}
           aria-label={t("Open active meeting {{title}}", { title: displayTitle })}
         >
           <span
@@ -183,10 +148,7 @@ export function ActiveMeetingPill() {
           />
           <span className="min-w-0 flex-1">
             <span className="block truncate text-sm font-semibold">{displayTitle}</span>
-            <span
-              className="mt-0.5 flex items-center gap-2 truncate text-[11px] text-muted-foreground"
-              aria-live="polite"
-            >
+            <span className="active-meeting-message" aria-live="polite">
               <span>{status}</span>
               {!processing && meeting.state !== "starting" && (
                 <>
@@ -213,7 +175,8 @@ export function ActiveMeetingPill() {
                 variant="ghost"
                 className="h-9 w-9 active:scale-[0.97]"
                 disabled={controlMutation.isPending}
-                onClick={() => controlMutation.mutate("pause")}
+                onClick={() => controlMutation.mutate({ id: meeting.id, action: "pause" })}
+                title={t("Pause active meeting")}
                 aria-label={t("Pause active meeting")}
                 data-testid="active-meeting-pause"
               >
@@ -227,7 +190,8 @@ export function ActiveMeetingPill() {
                 variant="ghost"
                 className="h-9 w-9 active:scale-[0.97]"
                 disabled={controlMutation.isPending}
-                onClick={() => controlMutation.mutate("resume")}
+                onClick={() => controlMutation.mutate({ id: meeting.id, action: "resume" })}
+                title={t("Resume active meeting")}
                 aria-label={t("Resume active meeting")}
                 data-testid="active-meeting-resume"
               >
@@ -241,7 +205,8 @@ export function ActiveMeetingPill() {
                 variant="ghost"
                 className="h-9 w-9 text-destructive hover:text-destructive active:scale-[0.97]"
                 disabled={controlMutation.isPending}
-                onClick={() => controlMutation.mutate("stop")}
+                onClick={() => controlMutation.mutate({ id: meeting.id, action: "stop" })}
+                title={t("Stop active meeting")}
                 aria-label={t("Stop active meeting")}
                 data-testid="active-meeting-stop"
               >

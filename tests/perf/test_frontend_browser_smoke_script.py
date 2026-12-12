@@ -12,6 +12,18 @@ from scripts import smoke_frontend_browser
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_layout_evidence_preserves_unicode_on_a_windows_console(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = {"labels": ["↑ ↓", "↵", "Tür schließen", "🎙️"]}
+    path = tmp_path / "layout.json"
+    smoke_frontend_browser.write_result(report, str(path))
+
+    assert json.loads(capsys.readouterr().out.encode("ascii")) == report
+    assert "↑ ↓" in path.read_text(encoding="utf-8")
+    assert json.loads(path.read_text(encoding="utf-8")) == report
+
+
 @pytest.mark.parametrize("fast_tab_switch", [False, True])
 def test_frontend_browser_smoke_validate_only_writes_requested_plan(tmp_path: Path, fast_tab_switch: bool) -> None:
     output_path = tmp_path / "nested" / "frontend-browser-smoke.json"
@@ -49,6 +61,83 @@ def test_frontend_browser_smoke_validate_only_writes_requested_plan(tmp_path: Pa
         assert payload["fastTabSwitchCheck"]["validateOnly"] is True
     else:
         assert payload["fastTabSwitchCheck"] is None
+
+
+def test_layout_smoke_covers_every_workspace_and_only_navigates_known_routes():
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark"])
+    assert set(args.routes) == {
+        "/",
+        "/file",
+        "/youtube",
+        "/podcasts",
+        "/settings",
+        "/meetings",
+        "/debug",
+        "/transcript/file-00001",
+    }
+    assert args.widths == [1280, 960, 390]
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "en-light", "--routes", "//example.invalid"])
+
+
+def test_empty_library_layout_omits_detail_and_interaction_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark", "--items", "0"])
+    assert args.items == 0
+    assert set(args.routes) == {"/", "/file", "/youtube", "/meetings", "/podcasts", "/settings", "/debug"}
+    for extra in (
+        [],
+        ["--layout", "en-light", "--routes", "/meetings/example-0"],
+        ["--layout", "de-dark", "--connection-states"],
+    ):
+        with pytest.raises(SystemExit):
+            smoke_frontend_browser.parse_args(["--items", "0", *extra])
+
+
+def test_accessibility_checks_are_scoped_to_workspace_samples() -> None:
+    parse = smoke_frontend_browser.parse_args
+    for mode in ("standard", "contrast"):
+        args = parse(["--layout", "en-dark", "--accessibility", mode])
+        assert args.accessibility == mode
+    for extra in ([], ["--layout", "de-dark", "--connection-states"], ["--layout", "en-light", "--auxiliary-windows"]):
+        with pytest.raises(SystemExit):
+            parse(["--accessibility", "contrast", *extra])
+
+
+def test_layout_end_only_applies_to_workspace_layouts() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-light", "--routes", "/settings", "--layout-end"])
+    assert args.layout_end and args.routes == ["/settings"]
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout-end"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-light", "--layout-end", "--auxiliary-windows"])
+
+
+def test_connection_states_are_isolated_from_other_browser_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark", "--connection-states"])
+    assert args.connection_states
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--connection-states"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-light", "--connection-states", "--auxiliary-windows"])
+
+
+def test_overlay_samples_use_the_isolated_recording_window() -> None:
+    parse = smoke_frontend_browser.parse_args
+    args = parse(["--layout", "en-light", "--overlay-samples"])
+    assert args.auxiliary_windows and args.overlay_samples
+    for extra in ([], ["--layout", "de-dark", "--routes", "/"], ["--layout", "en-light", "--connection-states"]):
+        with pytest.raises(SystemExit):
+            parse([*extra, "--overlay-samples"])
+
+
+def test_auxiliary_windows_use_their_own_layout_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "en-dark", "--auxiliary-windows"])
+    assert args.auxiliary_windows is True
+    assert args.layout == "en-dark"
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--auxiliary-windows"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-dark", "--auxiliary-windows", "--routes", "/"])
 
 
 class _SummaryReadingTrackCdp:

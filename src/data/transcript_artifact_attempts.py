@@ -298,6 +298,19 @@ class _TranscriptArtifactAttemptsMixin:
             purged_at=str(row["purged_at"] or ""),
         )
 
+    @staticmethod
+    def _attempt_row(conn: sqlite3.Connection, attempt_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+        return row
+
+    def _require_snapshot(self, conn: sqlite3.Connection, attempt_id: str, phase: str) -> RouteSnapshot:
+        row = conn.execute("SELECT * FROM transcription_route_snapshots WHERE attempt_id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            raise ArtifactConflict(f"A frozen route snapshot is required before {phase}.")
+        return self._snapshot_from_row(row)
+
     def create_attempt(
         self,
         *,
@@ -309,8 +322,7 @@ class _TranscriptArtifactAttemptsMixin:
         transcript_id = _safe_scalar(transcript_id, field_name="transcript_id")
         workload = _safe_scalar(workload, field_name="workload")
         attempt_id = _safe_scalar(attempt_id or uuid4().hex, field_name="attempt_id")
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
             if existing is not None:
@@ -321,7 +333,6 @@ class _TranscriptArtifactAttemptsMixin:
                     expected_head_generation
                 ):
                     raise ArtifactConflict("Attempt id is already bound to a different head generation.")
-                conn.commit()
                 return record
             if conn.execute("SELECT 1 FROM transcripts WHERE id = ?", (transcript_id,)).fetchone() is None:
                 raise ArtifactNotFound(f"Transcript {transcript_id!r} does not exist.")
@@ -343,12 +354,12 @@ class _TranscriptArtifactAttemptsMixin:
                 ).fetchone()["n"]
             )
             now = _now_iso()
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO transcription_attempts
                     (id, transcript_id, attempt_number, workload, state, state_version,
                      expected_head_generation, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?) RETURNING *
                 """,
                 (
                     attempt_id,
@@ -360,23 +371,15 @@ class _TranscriptArtifactAttemptsMixin:
                     now,
                     now,
                 ),
-            )
-            row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            conn.commit()
+            ).fetchone()
             return self._attempt_from_row(row)
-        except Exception:
-            conn.rollback()
-            raise
 
     def get_attempt(self, attempt_id: str) -> AttemptRecord | None:
         row = self._connect().execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
         return self._attempt_from_row(row) if row else None
 
     def require_attempt(self, attempt_id: str) -> AttemptRecord:
-        record = self.get_attempt(attempt_id)
-        if record is None:
-            raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
-        return record
+        return self._attempt_from_row(self._attempt_row(self._connect(), attempt_id))
 
     @staticmethod
     def _require_lease(row: sqlite3.Row, lease_owner: str, *, now: datetime) -> None:
@@ -401,14 +404,11 @@ class _TranscriptArtifactAttemptsMixin:
         owner = _safe_scalar(owner, field_name="lease owner")
         if ttl_seconds <= 0 or ttl_seconds > 86_400:
             raise ValueError("ttl_seconds must be greater than zero and at most one day.")
-        conn = self._connect()
         now = _now()
         expires_at = (now + timedelta(seconds=float(ttl_seconds))).isoformat()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            row = self._attempt_row(conn, attempt_id)
             current = self._attempt_from_row(row)
             if current.state in TERMINAL_ATTEMPT_STATES:
                 raise ArtifactConflict("Terminal attempts cannot be leased.")
@@ -422,23 +422,18 @@ class _TranscriptArtifactAttemptsMixin:
                 and current_expiry > now
             ):
                 raise ArtifactConflict("Attempt lease is owned by another worker.")
-            cursor = conn.execute(
+            persisted = conn.execute(
                 """
                 UPDATE transcription_attempts
                 SET lease_owner = ?, lease_expires_at = ?, state_version = state_version + 1,
                     updated_at = ?
-                WHERE id = ? AND state_version = ?
+                WHERE id = ? AND state_version = ? RETURNING *
                 """,
                 (owner, expires_at, now.isoformat(), attempt_id, expected_version),
-            )
-            if cursor.rowcount != 1:
+            ).fetchone()
+            if persisted is None:
                 raise ArtifactConflict("Attempt lease CAS lost.")
-            persisted = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            conn.commit()
             return self._attempt_from_row(persisted)
-        except Exception:
-            conn.rollback()
-            raise
 
     def renew_attempt_lease(
         self,
@@ -457,14 +452,11 @@ class _TranscriptArtifactAttemptsMixin:
         owner = _safe_scalar(owner, field_name="lease owner")
         if ttl_seconds <= 0 or ttl_seconds > 86_400:
             raise ValueError("ttl_seconds must be greater than zero and at most one day.")
-        conn = self._connect()
         now = _now()
         expires_at = (now + timedelta(seconds=float(ttl_seconds))).isoformat()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            row = self._attempt_row(conn, attempt_id)
             current = self._attempt_from_row(row)
             if current.state in TERMINAL_ATTEMPT_STATES:
                 raise ArtifactConflict("Terminal attempts cannot renew a lease.")
@@ -473,22 +465,17 @@ class _TranscriptArtifactAttemptsMixin:
             current_expiry = _parse_iso(current.lease_expires_at)
             if current_expiry is None or current_expiry <= now:
                 raise ArtifactConflict("Expired attempt leases must be reacquired.")
-            cursor = conn.execute(
+            persisted = conn.execute(
                 """
                 UPDATE transcription_attempts
                 SET lease_expires_at = ?, updated_at = ?
-                WHERE id = ? AND state_version = ? AND lease_owner = ?
+                WHERE id = ? AND state_version = ? AND lease_owner = ? RETURNING *
                 """,
                 (expires_at, now.isoformat(), attempt_id, expected_version, owner),
-            )
-            if cursor.rowcount != 1:
+            ).fetchone()
+            if persisted is None:
                 raise ArtifactConflict("Attempt lease renewal CAS lost.")
-            persisted = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            conn.commit()
             return self._attempt_from_row(persisted)
-        except Exception:
-            conn.rollback()
-            raise
 
     def release_attempt_lease(
         self,
@@ -499,35 +486,27 @@ class _TranscriptArtifactAttemptsMixin:
     ) -> AttemptRecord:
         """Relinquish a live or expired lease without changing workflow state."""
         owner = _safe_scalar(owner, field_name="lease owner")
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            row = self._attempt_row(conn, attempt_id)
             current = self._attempt_from_row(row)
             if current.state in TERMINAL_ATTEMPT_STATES:
                 raise ArtifactConflict("Terminal attempt leases are already released.")
             if current.state_version != expected_version or current.lease_owner != owner:
                 raise ArtifactConflict("Attempt lease release CAS lost.")
             now = _now_iso()
-            cursor = conn.execute(
+            persisted = conn.execute(
                 """
                 UPDATE transcription_attempts
                 SET lease_owner = '', lease_expires_at = '',
                     state_version = state_version + 1, updated_at = ?
-                WHERE id = ? AND state_version = ? AND lease_owner = ?
+                WHERE id = ? AND state_version = ? AND lease_owner = ? RETURNING *
                 """,
                 (now, attempt_id, expected_version, owner),
-            )
-            if cursor.rowcount != 1:
+            ).fetchone()
+            if persisted is None:
                 raise ArtifactConflict("Attempt lease release CAS lost.")
-            persisted = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            conn.commit()
             return self._attempt_from_row(persisted)
-        except Exception:
-            conn.rollback()
-            raise
 
     def claim_recovery_bundle(
         self,
@@ -570,35 +549,26 @@ class _TranscriptArtifactAttemptsMixin:
             raise InvalidAttemptTransition(
                 f"Attempt cannot transition from {expected_state.value} to {new_state.value}."
             )
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            row = self._attempt_row(conn, attempt_id)
             current = self._attempt_from_row(row)
             if current.state != expected_state or current.state_version != expected_version:
                 raise ArtifactConflict("Attempt state/version CAS lost.")
             self._require_lease(row, lease_owner, now=_now())
             if expected_state == AttemptState.SOURCE_READY and new_state == AttemptState.TRANSCRIBING:
-                snapshot_row = conn.execute(
-                    "SELECT * FROM transcription_route_snapshots WHERE attempt_id = ?",
-                    (attempt_id,),
-                ).fetchone()
-                if snapshot_row is None:
-                    raise ArtifactConflict("A frozen route snapshot is required before transcribing.")
-                self._snapshot_from_row(snapshot_row)
+                self._require_snapshot(conn, attempt_id, "transcribing")
             now = _now_iso()
             finished_at = now if new_state in TERMINAL_ATTEMPT_STATES else ""
             clear_lease = new_state in TERMINAL_ATTEMPT_STATES
-            cursor = conn.execute(
+            persisted = conn.execute(
                 """
                 UPDATE transcription_attempts
                 SET state = ?, state_version = state_version + 1,
                     error_code = ?, error_message = ?, updated_at = ?, finished_at = ?,
                     lease_owner = CASE WHEN ? THEN '' ELSE lease_owner END,
                     lease_expires_at = CASE WHEN ? THEN '' ELSE lease_expires_at END
-                WHERE id = ? AND state = ? AND state_version = ?
+                WHERE id = ? AND state = ? AND state_version = ? RETURNING *
                 """,
                 (
                     new_state.value,
@@ -612,15 +582,10 @@ class _TranscriptArtifactAttemptsMixin:
                     expected_state.value,
                     expected_version,
                 ),
-            )
-            if cursor.rowcount != 1:
+            ).fetchone()
+            if persisted is None:
                 raise ArtifactConflict("Attempt state/version CAS lost.")
-            persisted = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            conn.commit()
             return self._attempt_from_row(persisted)
-        except Exception:
-            conn.rollback()
-            raise
 
     def persist_route_snapshot(
         self,
@@ -651,12 +616,9 @@ class _TranscriptArtifactAttemptsMixin:
         _validate_safe_persisted_json(fields, field_name="route_snapshot")
         digest = _sha256_text(_canonical_json(fields))
         snapshot_id = _safe_scalar(snapshot_id or uuid4().hex, field_name="snapshot_id")
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            attempt_row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if attempt_row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            attempt_row = self._attempt_row(conn, attempt_id)
             attempt = self._attempt_from_row(attempt_row)
             if attempt.workload != fields["workload"]:
                 raise ArtifactConflict("Route workload differs from the frozen attempt workload.")
@@ -667,7 +629,6 @@ class _TranscriptArtifactAttemptsMixin:
                 snapshot = self._snapshot_from_row(existing)
                 if snapshot.snapshot_sha256 != digest:
                     raise ArtifactConflict("Route snapshot is immutable.")
-                conn.commit()
                 return snapshot
             if attempt.state not in {
                 AttemptState.QUEUED,
@@ -676,14 +637,14 @@ class _TranscriptArtifactAttemptsMixin:
             }:
                 raise ArtifactConflict("Route snapshot must be frozen before the attempt starts transcribing.")
             now = _now_iso()
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO transcription_route_snapshots
                     (id, attempt_id, transcript_id, workload, source_track, provider, model,
                      transport, language, response_shape, timestamp_mode, diarization_mode,
                      parser_id, parser_version, request_options_json,
                      local_worker_manifest_json, snapshot_sha256, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
                 """,
                 (
                     snapshot_id,
@@ -705,13 +666,8 @@ class _TranscriptArtifactAttemptsMixin:
                     digest,
                     now,
                 ),
-            )
-            row = conn.execute("SELECT * FROM transcription_route_snapshots WHERE id = ?", (snapshot_id,)).fetchone()
-            conn.commit()
+            ).fetchone()
             return self._snapshot_from_row(row)
-        except Exception:
-            conn.rollback()
-            raise
 
     def get_route_snapshot(self, attempt_id: str) -> RouteSnapshot | None:
         row = (
@@ -742,19 +698,11 @@ class _TranscriptArtifactAttemptsMixin:
             "evidence": safe_evidence,
         }
         result_id = _safe_scalar(result_id or uuid4().hex, field_name="result_id")
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            attempt_row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if attempt_row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            attempt_row = self._attempt_row(conn, attempt_id)
             attempt = self._attempt_from_row(attempt_row)
-            snapshot_row = conn.execute(
-                "SELECT * FROM transcription_route_snapshots WHERE attempt_id = ?", (attempt_id,)
-            ).fetchone()
-            if snapshot_row is None:
-                raise ArtifactConflict("A frozen route snapshot is required before provider work.")
-            snapshot = self._snapshot_from_row(snapshot_row)
+            snapshot = self._require_snapshot(conn, attempt_id, "provider work")
             bound_payload = {
                 **payload,
                 "routeSnapshotSha256": snapshot.snapshot_sha256,
@@ -781,7 +729,6 @@ class _TranscriptArtifactAttemptsMixin:
                     AttemptState.SUPERSEDED,
                 }:
                     raise ArtifactConflict("Stage result exists in an invalid attempt state.")
-                conn.commit()
                 return stage, attempt
             if attempt.state != AttemptState.TRANSCRIBING or attempt.state_version != expected_version:
                 raise ArtifactConflict("Attempt is not the expected transcribing generation.")
@@ -811,11 +758,11 @@ class _TranscriptArtifactAttemptsMixin:
                     now,
                 ),
             )
-            cursor = conn.execute(
+            persisted_attempt = conn.execute(
                 """
                 UPDATE transcription_attempts
                 SET state = ?, state_version = state_version + 1, updated_at = ?
-                WHERE id = ? AND state = ? AND state_version = ?
+                WHERE id = ? AND state = ? AND state_version = ? RETURNING *
                 """,
                 (
                     AttemptState.PROVIDER_RESULT_READY.value,
@@ -824,19 +771,22 @@ class _TranscriptArtifactAttemptsMixin:
                     AttemptState.TRANSCRIBING.value,
                     expected_version,
                 ),
-            )
-            if cursor.rowcount != 1:
-                raise ArtifactConflict("Attempt state/version CAS lost while saving stage result.")
-            stage_row = conn.execute("SELECT * FROM transcription_stage_results WHERE id = ?", (result_id,)).fetchone()
-            persisted_attempt = conn.execute(
-                "SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)
             ).fetchone()
+            if persisted_attempt is None:
+                raise ArtifactConflict("Attempt state/version CAS lost while saving stage result.")
             self._fault("after_stage_result_insert", conn)
-            conn.commit()
-            return self._stage_from_row(stage_row), self._attempt_from_row(persisted_attempt)
-        except Exception:
-            conn.rollback()
-            raise
+            # These values already passed the same normalization as a disk read.
+            stage = NormalizedStageResult(
+                id=result_id,
+                attempt_id=attempt_id,
+                route_snapshot_id=snapshot.id,
+                transcript_text=normalized_text,
+                units=validated_units,
+                evidence=safe_evidence,
+                result_sha256=digest,
+                created_at=now,
+            )
+            return stage, self._attempt_from_row(persisted_attempt)
 
     def get_stage_result(self, attempt_id: str) -> NormalizedStageResult | None:
         row = (
@@ -867,20 +817,11 @@ class _TranscriptArtifactAttemptsMixin:
         if not normalized_text:
             raise ValueError("Track stage results require transcript text.")
         result_id = _safe_scalar(result_id or uuid4().hex, field_name="result_id")
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            attempt_row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if attempt_row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            attempt_row = self._attempt_row(conn, attempt_id)
             attempt = self._attempt_from_row(attempt_row)
-            snapshot_row = conn.execute(
-                "SELECT * FROM transcription_route_snapshots WHERE attempt_id = ?",
-                (attempt_id,),
-            ).fetchone()
-            if snapshot_row is None:
-                raise ArtifactConflict("A frozen route snapshot is required before track work.")
-            snapshot = self._snapshot_from_row(snapshot_row)
+            snapshot = self._require_snapshot(conn, attempt_id, "track work")
             payload = {
                 "sourceTrack": source_track,
                 "transcriptText": normalized_text,
@@ -905,7 +846,6 @@ class _TranscriptArtifactAttemptsMixin:
                 if stage.result_sha256 != digest:
                     raise ArtifactConflict("Track stage result is immutable.")
                 self._verify_track_stage_result(stage, snapshot)
-                conn.commit()
                 return stage
             if attempt.state != AttemptState.TRANSCRIBING or attempt.state_version != expected_version:
                 raise ArtifactConflict("Attempt is not the expected transcribing generation.")
@@ -923,7 +863,7 @@ class _TranscriptArtifactAttemptsMixin:
                     snapshot.id,
                     source_track,
                     normalized_text,
-                    _canonical_json([self._unit_json(unit) for unit in validated_units]),
+                    _canonical_json(payload["units"]),
                     _canonical_json(safe_evidence),
                     digest,
                     _now_iso(),
@@ -933,11 +873,7 @@ class _TranscriptArtifactAttemptsMixin:
                 "SELECT * FROM transcription_track_stage_results WHERE id = ?",
                 (result_id,),
             ).fetchone()
-            conn.commit()
             return self._track_stage_from_row(row)
-        except Exception:
-            conn.rollback()
-            raise
 
     def list_track_stage_results(self, attempt_id: str) -> tuple[TrackStageResult, ...]:
         snapshot = self.get_route_snapshot(attempt_id)
@@ -980,20 +916,11 @@ class _TranscriptArtifactAttemptsMixin:
             raise ValueError("Track derivation units must be non-empty and match source_track.")
         safe_evidence = _validate_safe_persisted_json(dict(evidence or {}), field_name="track_derivation.evidence")
         result_id = _safe_scalar(result_id or uuid4().hex, field_name="result_id")
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            attempt_row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if attempt_row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            attempt_row = self._attempt_row(conn, attempt_id)
             attempt = self._attempt_from_row(attempt_row)
-            snapshot_row = conn.execute(
-                "SELECT * FROM transcription_route_snapshots WHERE attempt_id = ?",
-                (attempt_id,),
-            ).fetchone()
-            if snapshot_row is None:
-                raise ArtifactConflict("A frozen route snapshot is required before derived work.")
-            snapshot = self._snapshot_from_row(snapshot_row)
+            snapshot = self._require_snapshot(conn, attempt_id, "derived work")
             parent_row = conn.execute(
                 "SELECT * FROM transcription_track_stage_results WHERE id = ? AND attempt_id = ?",
                 (parent_stage_result_id, attempt_id),
@@ -1026,7 +953,6 @@ class _TranscriptArtifactAttemptsMixin:
                 if derivation.result_sha256 != digest:
                     raise ArtifactConflict("Track derivation is immutable.")
                 self._verify_track_derivation(derivation, snapshot, parent)
-                conn.commit()
                 return derivation
             if attempt.state != AttemptState.TRANSCRIBING or attempt.state_version != expected_version:
                 raise ArtifactConflict("Attempt is not the expected transcribing generation.")
@@ -1046,18 +972,14 @@ class _TranscriptArtifactAttemptsMixin:
                     parent.id,
                     source_track,
                     derivation_kind,
-                    _canonical_json([self._unit_json(unit) for unit in validated_units]),
+                    _canonical_json(payload["units"]),
                     _canonical_json(safe_evidence),
                     digest,
                     _now_iso(),
                 ),
             )
             row = conn.execute("SELECT * FROM transcription_track_derivations WHERE id = ?", (result_id,)).fetchone()
-            conn.commit()
             return self._track_derivation_from_row(row)
-        except Exception:
-            conn.rollback()
-            raise
 
     def list_track_derivations(self, attempt_id: str) -> tuple[TrackDerivationResult, ...]:
         snapshot = self.get_route_snapshot(attempt_id)
@@ -1123,11 +1045,7 @@ class _TranscriptArtifactAttemptsMixin:
         return None
 
     def get_recovery_bundle(self, attempt_id: str) -> RecoveryBundle:
-        conn = self._connect()
-        attempt_row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-        if attempt_row is None:
-            raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
-        attempt = self._attempt_from_row(attempt_row)
+        attempt = self.require_attempt(attempt_id)
         if attempt.state not in {
             AttemptState.PROVIDER_RESULT_READY,
             AttemptState.DIARIZING,

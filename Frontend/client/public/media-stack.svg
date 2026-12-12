@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="176" height="132" viewBox="0 0 176 132" fill="none">
+  <defs>
+    <linearGradient id="film" x1="20" y1="8" x2="105" y2="100" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#327d92"/>
+      <stop offset="1" stop-color="#132f4d"/>
+    </linearGradient>
+    <linearGradient id="audio" x1="70" y1="37" x2="138" y2="119" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e2fff7"/>
+      <stop offset="1" stop-color="#67ded0"/>
+    </linearGradient>
+  </defs>
+  <g stroke="#48a99d">
+    <circle cx="83" cy="67" r="59" stroke-opacity=".23"/>
+    <circle cx="83" cy="67" r="48" stroke-dasharray="2 5" stroke-opacity=".54"/>
+  </g>
+  <circle cx="43" cy="24" r="3" fill="#ef996c"/>
+  <circle cx="146" cy="78" r="4" fill="#357e8d"/>
+  <g transform="rotate(-13 64 62)">
+    <rect x="22" y="27" width="86" height="66" rx="11" fill="#102741" fill-opacity=".09"/>
+    <rect x="22" y="23" width="86" height="66" rx="11" fill="url(#film)" stroke="#74a6b0" stroke-width=".75"/>
+    <path d="M25 67 49 48 69 67 82 56 105 74V78Q105 86 98 86H33Q25 86 25 78Z" fill="#79c2d0" fill-opacity=".26"/>
+    <circle cx="86" cy="39" r="7" fill="#f3c786"/>
+    <circle cx="59" cy="54" r="15" fill="#092d42" fill-opacity=".58" stroke="white" stroke-opacity=".5"/>
+    <path d="M56 48 65 54 56 60Z" stroke="white" stroke-width="2" fill="white" stroke-linejoin="round"/>
+  </g>
+  <g transform="rotate(12 109 83)">
+    <path d="M65 64a11 11 0 0 1 11-11h55l21 21v29a11 11 0 0 1-11 11H76a11 11 0 0 1-11-11Z" fill="#082d40" fill-opacity=".11"/>
+    <path d="M65 60a11 11 0 0 1 11-11h55l21 21v29a11 11 0 0 1-11 11H76a11 11 0 0 1-11-11Z" fill="url(#audio)" stroke="#389889" stroke-width=".9"/>
+    <path d="M131 49V63Q131 70 138 70H152" fill="#40aa9e" stroke="#389889" stroke-width=".9"/>
+    <path d="M77 80v3m6-6v10m6-14v17m6-24v31m6-25v20m6-15v10m6-21v31m6-23v15m6-11v8m6-12v15m6-9v3" stroke="#0f6966" stroke-width="3" stroke-linecap="round"/>
+  </g>
+  <path d="M143 19v13m-6-6h12M22 97v9m-4-4h8" stroke="#3baa9d" stroke-width="2" stroke-linecap="round"/>
+</svg>

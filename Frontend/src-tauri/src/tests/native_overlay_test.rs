@@ -11,7 +11,7 @@ fn overlay_position_centers_above_work_area_bottom() {
         OVERLAY_HEIGHT,
         OVERLAY_BOTTOM_MARGIN,
     );
-    assert_eq!((x, y), (833.0, 950.0));
+    assert_eq!((x, y), (838.0, 956.0));
 }
 
 #[test]
@@ -314,6 +314,14 @@ fn overlay_prepare_and_show_persist_visualizer_style_and_bar_count() {
     .unwrap();
     assert_eq!(energy["visualizerStyle"], "energy_wave");
     assert_eq!(energy["visualizerBarCount"], 128);
+
+    let wave = prepare_overlay(&json!({
+        "mode": "initializing",
+        "visualizerStyle": " Blue_Wave ",
+    }))
+    .unwrap();
+    assert_eq!(wave["visualizerStyle"], "blue_wave");
+    assert_eq!(wave["visualizerBarCount"], 128);
 
     assert!(prepare_overlay(&json!({
         "mode": "initializing",

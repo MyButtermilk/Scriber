@@ -23,10 +23,10 @@ export const podcastTranslations: TranslationCatalog = {
   "1 episode in progress": "1 Folge in Verarbeitung",
   "The podcast download could not be removed safely.": "Der Podcast-Download konnte nicht sicher entfernt werden.",
   "How podcast subscriptions work": "So funktionieren Podcast-Abos",
-  "New episodes are checked every 30 minutes while Scriber is running. Up to three episodes are transcribed and summarized at the same time.":
-    "Solange Scriber läuft, werden alle 30 Minuten neue Folgen gesucht. Bis zu drei Folgen werden gleichzeitig transkribiert und zusammengefasst.",
-  "A new subscription starts with the latest episode. Older episodes are available on demand. Your configured transcription and summary providers apply; their normal usage charges may apply.":
-    "Ein neues Abo beginnt mit der neuesten Folge. Ältere Folgen lassen sich einzeln abrufen. Deine eingestellten Anbieter für Transkription und Zusammenfassung werden verwendet; dabei können deren übliche Nutzungskosten anfallen.",
+  "Scriber checks for new episodes every {{minutes}} minutes while running. Up to three episodes can be processed at once.":
+    "Solange Scriber läuft, sucht die App alle {{minutes}} Minuten nach neuen Folgen. Bis zu drei Folgen können gleichzeitig verarbeitet werden.",
+  "Automatic transcription starts with the latest episode. You can transcribe older episodes individually. Your providers' normal usage charges may apply.":
+    "Die automatische Transkription beginnt mit der neuesten Folge. Ältere Folgen kannst du einzeln transkribieren. Dabei können die üblichen Kosten deiner Anbieter anfallen.",
   "Search uses Apple's public podcast directory without an API key. Audio comes directly from the publisher's public RSS feed. Downloads are limited to 256 MB per episode and 2 GB in total.":
     "Die Suche nutzt Apples öffentliches Podcast-Verzeichnis ohne API-Schlüssel. Audio stammt direkt aus dem öffentlichen RSS-Feed des Anbieters. Downloads sind auf 256 MB je Folge und insgesamt 2 GB begrenzt.",
   "Podcast action failed": "Podcast-Aktion fehlgeschlagen",
@@ -40,6 +40,8 @@ export const podcastTranslations: TranslationCatalog = {
   "Retry episode": "Folge erneut versuchen",
   "Download & transcribe": "Herunterladen & transkribieren",
   "Close player": "Player schließen",
+  "Minimize player": "Player verkleinern",
+  "Expand player": "Player vergrößern",
   Listen: "Anhören",
   "Episode options": "Optionen zur Folge",
   "Remove download": "Download entfernen",
@@ -48,7 +50,17 @@ export const podcastTranslations: TranslationCatalog = {
     "Abonniere Gespräche, die dich interessieren. Neue Folgen werden zu durchsuchbaren Transkripten und kompakten Zusammenfassungen.",
   "Check for episodes": "Neue Folgen suchen",
   "Find a podcast": "Podcast finden",
-  "Find a podcast by title or creator…": "Podcast nach Titel oder Autor suchen…",
+  "Title or creator…": "Titel oder Autor…",
+  "Transcribe new episodes automatically": "Neue Folgen automatisch transkribieren",
+  "Starts with the latest episode. Provider charges may apply.":
+    "Ab der neuesten Folge. Beim Anbieter können Kosten entstehen.",
+  "You decide which episodes to transcribe.": "Du entscheidest, welche Folgen du transkribierst.",
+  "Show subscriptions": "Abos anzeigen",
+  "Hide subscriptions": "Abos ausblenden",
+  "Podcast description": "Über den Podcast",
+  "Show description": "Beschreibung anzeigen",
+  "Hide description": "Beschreibung ausblenden",
+  "Go to player": "Zum Player",
   "Add RSS feed": "RSS-Feed hinzufügen",
   "Podcast RSS feed URL": "URL des Podcast-RSS-Feeds",
   Subscribe: "Abonnieren",
@@ -59,10 +71,11 @@ export const podcastTranslations: TranslationCatalog = {
     "Keine Podcasts gefunden. Versuche einen anderen Titel oder füge einen öffentlichen RSS-Feed hinzu.",
   "Your podcast library could not be loaded.": "Deine Podcast-Bibliothek konnte nicht geladen werden.",
   "Loading podcasts…": "Podcasts werden geladen…",
-  "Your next good listen starts here": "Dein nächster guter Podcast beginnt hier",
-  "Search for a podcast or paste its RSS feed. Subscribe once and let new episodes arrive with a transcript and summary.":
-    "Suche einen Podcast oder füge seinen RSS-Feed ein. Einmal abonnieren – neue Folgen kommen mit Transkript und Zusammenfassung.",
-  "No extra podcast account or API key needed": "Kein zusätzliches Podcast-Konto oder API-Schlüssel nötig",
+  "Listen to podcasts and read along": "Podcasts hören und nachlesen",
+  "Search by title or creator, or add a public RSS feed.":
+    "Suche nach Titel oder Autor oder füge einen öffentlichen RSS-Feed hinzu.",
+  "When you subscribe, choose whether to transcribe new episodes automatically. Your provider may charge for transcription and summaries.":
+    "Beim Abonnieren wählst du, ob Scriber neue Folgen automatisch transkribiert. Je nach Anbieter können für Transkripte und Zusammenfassungen Kosten anfallen.",
   "Your subscriptions": "Deine Abos",
   "{{count}} episodes in progress": "{{count}} Folgen in Verarbeitung",
   "Up to date. Checking while Scriber is running.": "Aktuell. Neue Folgen werden geprüft, solange Scriber läuft.",

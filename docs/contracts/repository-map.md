@@ -344,6 +344,11 @@
   Sidebar attention counts deduplicate their overlap; their description exposes
   both counts. Keep read and played indicators independent, and never treat
   merely displaying the episode list as consuming a ready episode.
+  Listening starts on demand. Record playback on the media element's
+  `playing` event. A filter, page change or directory lookup keeps the stream
+  alive for that podcast. The active row can remain on its original unread
+  page while the player is open. Changing podcasts closes the player.
+  Both directory and RSS subscriptions pass the chosen `autoProcess` value.
 
 - `browser-extension/chrome/`: loadable Manifest V3 extension for the
   user-initiated YouTube-to-Scriber handoff. It extracts only the current public
@@ -383,13 +388,25 @@
   second `scriber://` request is consumed even when the running app is already
   on `/youtube`, and it must retain a new request while an earlier start is in
   flight.
+- Meeting setup, device tests and transcription options live in
+  `MeetingNewSetupPanel`, `MeetingAudioSetup` and `MeetingSetupOptions`.
+  Searching the saved list filters loaded pages only. Keep the older-page
+  action available with a filter, including for zero matching rows. During
+  capture, use All meetings to reach the library. Keep pause, resume and stop
+  on the sticky detail header while a matching capture is open. The compact
+  control bar handles other routes, loading and detail errors. Both surfaces
+  use the same pending mutation and update the same active-meeting cache.
 - Meeting review keeps its timeline math and deterministic search/filter rules
-  in `Frontend/client/src/lib/meeting-review-timeline.ts`; do not duplicate them
-  in row rendering or transport code. `MeetingReviewToolbar` owns the visible
-  review controls, while `Meetings.tsx` remains the audio element and durable
-  note hand-off owner. Playback may follow the active virtual row only while
-  Follow is enabled; a manual review scroll must turn Follow off rather than
-  fight the user. Keep live Latest-text following as a separate behavior.
+  in `Frontend/client/src/lib/meeting-review-timeline.ts`.
+  `MeetingReviewToolbar` owns the search and review controls,
+  `MeetingDetailWorkspace` mounts the shared player, and the page controller
+  owns its ref, playback mapping and durable note hand-off. Follow the active
+  virtual row only while Follow is enabled. Manual review scrolling turns it
+  off. Live Latest-text following has separate state. The live view exposes
+  transcript and notes, with playback and generated outputs after capture.
+  Opening a speaker from a transcript row expands the assignment panel and
+  focuses the corresponding selector. A failed correction leaves its draft
+  editable. Only a successful save or explicit cancellation closes the editor.
 - Meeting note teardown saves compare the current draft with the newest
   effective write generation. Matching older saved or in-flight text must not
   skip a newer write needed to preserve a user revert; discard superseded
@@ -397,31 +414,27 @@
 - `Frontend/client/src/contexts/WebSocketContext.tsx`: shared WebSocket.
 - `Frontend/client/src/lib/backend.ts`: backend URL and Tauri token bridge.
 - `Frontend/client/src/lib/api-types.ts`: shared REST-facing TS types.
-- `Frontend/client/src/components/NativeRecordingOverlay.tsx` owns recording
-  overlay state, settings, the static full-pill CSS gradient, and the classic
-  full-pill bar renderer. All three selectable styles begin at the far-left pill
-  edge, draw at most 60 FPS on their normal paths, cap DPR at 3, and keep their
-  per-frame buffers out of React state;
-  `MicrophoneEnergyField.tsx` owns the allocation-bounded transparent Canvas
-  renderer. Its normal path is capped at 60 FPS and DPR 3, samples 96 points per
-  strand, and keeps the core stroke one physical pixel wide. The energy wave
-  spans the full pill from its left edge. In the transparent Tauri window the
-  Canvas must use the normal alpha-composited 2D context, paint the same static
-  pill background itself, and keep its own rounded clip; WebView2 may otherwise
-  promote the low-latency `desynchronized` path into an opaque rectangular
-  layer. Keep the drop shadow on a static, isolated, pill-shaped sibling behind
-  the clipped surface so its spread and fade cannot become box-shaped. The stop
-  control stays in the DOM for all three styles but is visually hidden only for
-  fine-pointer hover devices, then revealed by pill hover or keyboard focus;
-  the default remains visible for touch-only devices. Do not add an
-  `any-pointer: coarse` override:
-  hybrid Windows devices can report both coarse and fine pointers. Keep this
-  interaction CSS-only, keep per-frame RMS out of React state, and preserve the
-  listener-before-`native_overlay_renderer_ready` handshake described above.
-  `MicrophoneBlueFlame.tsx` and `blue-flame-visualizer.ts` own `blue_flame`:
-  16 fine strands with 96 samples each and one reused Float32 buffer, bounded
-  frame rate/DPR, reduced-motion behavior, normal alpha composition, and the
-  same static pill background, rounded clip, shadow, and stop interaction.
+- The Windows layered window in `Frontend/src-tauri/src/win32_overlay.rs`
+  and the fallback in `Frontend/client/src/components/NativeRecordingOverlay.tsx`
+  center a 212 × 44 capsule inside a 244 × 72 logical window. Only a recording
+  accepts Stop. The full capsule is the target. Exclude the shadow from Stop,
+  clear presses on a state change and keep the 30-pixel control concentric
+  with the left cap. Show it on hover or keyboard focus, by default for touch
+  and throughout Stop feedback. A failed Stop requires an explicit retry.
+- `win32_overlay_render.rs` draws Windows frames using a cached background.
+  WebView windows and settings samples share `RecordingVisualizer.tsx` and
+  `OverlayCanvas.tsx`. Keep normal alpha composition, the rounded clip and
+  a static, isolated, capsule-shaped shadow. A desynchronized canvas can
+  become an opaque rectangle in WebView2. Keep the listener-before-ready
+  handshake above and the fine-pointer hover rule on hybrid displays.
+- Keep existing style identifiers and the `bars` default. The classic bars,
+  `energy_wave` (9 strands) and `blue_flame` (16 strands) span the capsule,
+  fading only under the Stop control. The two strand renderers reuse
+  96 samples per strand. `blue_wave` reserves the left cap for a recording
+  light. Its three filled curves use 81 points each, with shared numerical
+  examples in the Rust and TypeScript tests. The style selector displays
+  static samples. Preview plays a finite synthetic signal locally, without
+  audio capture, IPC or persistence until the user applies a selection.
   `ui/info-tooltip.tsx` owns neutral supplementary information with hover,
   keyboard focus, tap, and Escape support. Contributor data-sharing information
   stays directly adjacent to its model choice as well as in its tooltip.

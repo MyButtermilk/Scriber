@@ -100,19 +100,33 @@ async def _exercise_file_recovery(
               const pending = cards.find(card => card.textContent.includes({json.dumps(pending_title)}));
               const failed = cards.find(card => card.textContent.includes({json.dumps(failed_title)}));
               const summary = cards.find(card => card.textContent.includes({json.dumps(summary_title)}));
-              const icon = pending?.querySelector('.file-history-icon')?.getBoundingClientRect();
-              const expectedIconSize = 3 * parseFloat(getComputedStyle(document.documentElement).fontSize);
-              const badge = pending?.querySelector('[title]')?.getBoundingClientRect();
-              const card = pending?.getBoundingClientRect();
+              const artwork = pending?.querySelector('.file-history-icon');
+              if (!artwork) return {{ok: false}};
+              const icon = artwork.getBoundingClientRect();
+              const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+              const expectedIconSize = 3 * rem;
+              const status = pending?.querySelector('.file-history-state');
+              const badge = status?.getBoundingClientRect();
+              const card = pending.getBoundingClientRect();
+              // The icon and status now share one inset on every edge. Check the
+              // nested radii against the measured gap, including the card border.
+              const radius = node => parseFloat(getComputedStyle(node).borderTopLeftRadius);
+              const radiusGap = radius(pending) - radius(artwork);
+              const insets = [icon.left - card.left, icon.top - card.top, badge?.left - card.left,
+                  card.right - badge?.right, card.bottom - badge?.bottom];
               return {{
                 ok: icon?.width === expectedIconSize && icon?.height === expectedIconSize
-                  && badge?.left >= icon?.right + 10 && badge?.right <= card?.right - 15
+                  && badge?.top >= icon.bottom + 10 && Math.abs(radiusGap - 0.75 * rem) < 0.25
+                  && insets.every(gap => Math.abs(gap - radiusGap) < 0.25)
+                  && !!status?.innerText.trim() && status.scrollWidth <= status.clientWidth + 1
                   && !!failed?.querySelector('[data-transcript-retry]:enabled')
                   && !!summary?.querySelector('button[title] .lucide-rotate-ccw')
                   && cards.every(card => card.scrollWidth <= card.clientWidth + 1)
                   && document.documentElement.scrollWidth <= innerWidth + 1,
                 width: innerWidth, iconWidth: icon?.width, iconHeight: icon?.height,
-                summaryLabel: pending?.querySelector('[title]')?.textContent?.trim(),
+                insets, radiusGap,
+                gap: badge?.top - icon?.bottom, statusOverflow: status?.scrollWidth - status?.clientWidth,
+                summaryLabel: status?.textContent?.trim(),
                 horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1
               }};
             }})()""",
@@ -126,8 +140,7 @@ async def _exercise_file_recovery(
                   pending?.scrollIntoView({{block: 'center', behavior: 'instant'}});
                 }})()"""
             )
-            # The finite history entry animation must settle before visual QA.
-            await asyncio.sleep(0.35)
+            await cdp.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
             screenshots.append(
                 await capture_page_screenshot(
                     cdp,
@@ -504,7 +517,7 @@ def main() -> int:
     output_path = Path(args.output).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(f"{output}\n", encoding="utf-8")
-    print(output)
+    print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1
 
 

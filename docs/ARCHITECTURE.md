@@ -1503,9 +1503,9 @@ tests.
 
 Key modules:
 
-- `Frontend/client/src/App.tsx`: Wouter routes. Live Mic, Meetings, YouTube,
-  File, and Settings are eager because they are primary desktop tabs; Debug
-  Console, transcript detail, and not-found remain lazy.
+- `Frontend/client/src/App.tsx` loads the primary Wouter routes for Live Mic,
+  Meetings, YouTube, File, Podcasts and Settings eagerly. Debug Console,
+  transcript detail and not-found load on demand.
 - `Frontend/client/src/pages/LiveMic.tsx`: live recording UI, canvas waveform,
   durable elapsed-time presentation, retained last-transcript preview, and
   transcript-excerpt history cards.
@@ -1517,10 +1517,17 @@ Key modules:
   active-segment, search/filter, wrap, and marker-position policy;
   `MeetingReviewToolbar` owns the matching controls without taking audio or
   persistence ownership from the page/controller boundaries.
-- `Frontend/client/src/pages/Youtube.tsx`: YouTube search, URL workflow,
-  explicit loading/empty/start states, recent videos, and thumbnail display.
-- `Frontend/client/src/pages/FileTranscribe.tsx`: file upload and drag/drop,
-  inline rejection feedback, provider-aware limits, and processing queue.
+- `Frontend/client/src/pages/Youtube.tsx` separates opening a source from
+  starting a job. The paste control reads the clipboard only on request.
+  `lib/youtube-source.ts` validates links in results, history and detail.
+- `Frontend/client/src/pages/FileTranscribe.tsx` owns file selection and drop,
+  rejection feedback and provider-aware limits. The processing queue follows
+  the unfiltered query so a history search keeps active jobs in reach.
+- `Frontend/client/src/pages/Podcasts.tsx` keeps a single player for the
+  selected subscription. Directory input, RSS entry and filtering cannot
+  replace its stream. Only an explicit Listen action mounts the media.
+  `components/audio-player.tsx` uses browser media events for the timeline
+  and limits seeking to the ranges made available by the audio source.
 - `Frontend/client/src/components/transcription-history-toolbar.tsx`: shared
   count, search, and list/grid controls for Live Mic, YouTube, and File history.
 - `Frontend/client/src/pages/DebugConsole.tsx`: token-protected log viewer,
@@ -1573,16 +1580,17 @@ work. Installed builds check the configured Tauri updater endpoint in the
 background after startup and then about once per week, cache the result in
 local storage, and suppress update prompts while recording or transcription is
 active. Users can install, defer for a day, skip the current version, or open
-release notes from Settings. The custom tray panel mirrors actionable update
-state in a single blue update banner and exposes a direct install-and-restart
-action when an update is available. The header omits its idle status during
-updates to avoid a duplicate indicator, but still shows active recording.
-It also shows the installed app version,
-links directly to the Meeting workspace, and displays the effective registered
-Meeting shortcut, including a Windows registration fallback when necessary.
-Both entry points call the same updater guest API and acquire a native
-cross-window installation gate. Its owner is released after cancellation or
-failure; a successful installation keeps it through restart. Both checked-in
+release notes from Settings. The Windows tray opens the Updates section via
+`/settings#settings-updates`. The user chooses installation in the main window.
+The WebView fallback offers installation directly. It keeps an available update
+below the recording controls and disables it until dictation has finished.
+Both tray surfaces show the installed version, link to Meetings and display the
+registered shortcuts, including the effective Windows fallback. A selection
+in an already mounted Settings page uses the same section navigation as the
+sidebar and saves the focused field before changing sections.
+WebView installation paths share the updater guest API and the native
+cross-window installation gate. Cancellation and failure release ownership.
+A successful installation holds the gate through restart. Both checked-in
 and generated updater configurations select quiet NSIS installation.
 Unsigned/dev builds keep the updater plugin wired but are expected to report
 that release updater configuration is missing.
@@ -1654,18 +1662,16 @@ configuration.
   add only a bounded blue or red lower-right badge, generated together with
   their raw RGBA runtime pairs by `scripts/generate_tray_state_icons.py`. The
   WebView brand mark remains theme-aware and unboxed on light surfaces.
-- Render the recording overlay as a non-taskbar, non-focusable window; on
-  Windows it is shown without activation so hotkey recordings do not flash the
-  main taskbar icon while the user is working in another app. Prepare, show,
-  and hide mutations are dispatched to Tauri's UI thread through a bounded
-  result channel. Show and hide always go through Tauri's window API so its
-  deferred WebView state cannot race a raw Win32 `ShowWindow` call; Windows
-  `IsWindowVisible` remains the independent physical postcondition. The shell
-  disables cursor hit testing before hide, verifies the OS-visible state before
-  publishing the hidden renderer event, and exposes both requested and native
-  visibility through `overlayStatus`. Terminal backend WebSocket messages must
-  not independently blank the Tauri renderer before that native transition
-  completes. High-frequency audio-level updates remain off the blocking path.
+- Keep the recording overlay off the taskbar and leave the foreground
+  application focused. Windows owns a native layered window on a dedicated
+  message thread. Show it without activation, acknowledge physical visibility
+  through `IsWindowVisible` and keep level updates off the blocking path.
+  An actionable Stop press must begin and end inside the capsule in recording
+  mode. Hide and mode changes invalidate pending presses.
+- On WebView platforms the shell dispatches prepare, show and hide through
+  Tauri's window API and checks the physical state before publishing the
+  renderer event. Both paths expose requested and native visibility through
+  `overlayStatus`. Terminal WebSocket messages cannot confirm a native hide.
   Private shell IPC acknowledges every complete response before pipe
   reclamation, contains worker panics, and retains rollback semantics only for
   successful audio lifecycle starts.

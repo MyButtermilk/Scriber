@@ -1,21 +1,22 @@
 //! Pure-Rust HiDPI pixel renderer for the native Win32 recording overlay pill.
 //!
-//! Implements all three Scriber visualizer styles (`bars`, `energy_wave`,
-//! `blue_flame`) with pre-rendered static capsule backdrops, precomputed
-//! capsule alpha masks, 2x horizontal subpixel supersampling with crisp
-//! 1-physical-pixel retina filament cores, hover-only stop button fade, and
-//! zero per-frame heap allocations.
+//! Classic bars, Energy wave, Blue flame and Blue Wave share a cached
+//! backdrop and capsule mask. Drawing an animation frame never allocates.
 
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
 use std::f32::consts::{PI, TAU};
 
+pub const LOGICAL_PILL_WIDTH: f32 = 244.0;
+pub const LOGICAL_PILL_HEIGHT: f32 = 72.0;
+pub const LOGICAL_BOTTOM_MARGIN: f32 = 12.0;
 pub const DEFAULT_VISUALIZER_BAR_COUNT: usize = 45;
 pub const MIN_VISUALIZER_BAR_COUNT: usize = 16;
 pub const MAX_VISUALIZER_BAR_COUNT: usize = 128;
 
 const OVERLAY_RMS_NOISE_FLOOR: f32 = 0.00003;
 const OVERLAY_RMS_DISPLAY_SCALE: f32 = 90.0;
+const OVERLAY_SETTLED_LEVEL: f32 = 0.002;
 const ENERGY_WAVE_FOCUS: f32 = 0.46;
 const ENERGY_WAVE_STRAND_COUNT: usize = 9;
 const BLUE_FLAME_STRAND_COUNT: usize = 16;
@@ -26,23 +27,30 @@ pub enum VisualizerStyle {
     #[default]
     Bars,
     EnergyWave,
+    BlueWave,
     BlueFlame,
 }
 
 impl VisualizerStyle {
     pub fn parse(raw: &str) -> Self {
+        Self::try_parse(raw).unwrap_or_default()
+    }
+
+    pub fn try_parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "energy_wave" => Self::EnergyWave,
-            "blue_flame" => Self::BlueFlame,
-            _ => Self::Bars,
+            "bars" => Some(Self::Bars),
+            "blue_wave" => Some(Self::BlueWave),
+            "energy_wave" => Some(Self::EnergyWave),
+            "blue_flame" => Some(Self::BlueFlame),
+            _ => None,
         }
     }
 
-    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bars => "bars",
             Self::EnergyWave => "energy_wave",
+            Self::BlueWave => "blue_wave",
             Self::BlueFlame => "blue_flame",
         }
     }
@@ -61,9 +69,12 @@ pub fn overlay_visualizer_level_from_rms(rms: f32) -> f32 {
     if level <= OVERLAY_RMS_NOISE_FLOOR {
         return 0.0;
     }
-    ((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE)
-        .powf(0.72)
-        .clamp(0.0, 1.0)
+    let target = ((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE).powf(0.72);
+    if target <= OVERLAY_SETTLED_LEVEL {
+        0.0
+    } else {
+        target.min(1.0)
+    }
 }
 
 /// Match `advanceVisualizerEnvelope` from `native-overlay-visualizer.ts`
@@ -93,9 +104,187 @@ pub fn advance_visualizer_envelope(current: f32, target: f32, delta_ms: f32) -> 
     (safe_current + (safe_target - safe_current) * blend).clamp(0.0, 1.0)
 }
 
+/// Only localized, fixed copy may be drawn above other applications.
+/// The level and the animation clock can change on every frame, the text cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayContent {
+    #[default]
+    Hidden,
+    Recording,
+    Stopping(&'static str),
+    StopRetry(&'static str),
+    Preparing(&'static str),
+    Transcribing(&'static str),
+    Error(&'static str),
+}
+
+impl OverlayContent {
+    pub fn from_status(mode: &str, category: Option<&str>, locale: crate::UiLocale) -> Self {
+        let local = |en, de| {
+            if locale == crate::UiLocale::De {
+                de
+            } else {
+                en
+            }
+        };
+        match mode {
+            "recording" => Self::Recording,
+            "initializing" => Self::Preparing(local("Preparing…", "In Vorbereitung…")),
+            "transcribing" => Self::Transcribing(local("Transcribing…", "Transkription läuft…")),
+            "error" => Self::Error(match category.unwrap_or_default() {
+                "transient_network" => local("No connection", "Keine Verbindung"),
+                "transient_provider" => local("Service unavailable", "Dienst nicht verfügbar"),
+                "auth_invalid" => local("Check API key", "API-Schlüssel prüfen"),
+                "auth_expired" => local("Check plan or credits", "Abo/Guthaben prüfen"),
+                "provider_limit" => local("Limit reached", "Limit erreicht"),
+                "device_unavailable" => local("Check microphone", "Mikrofon prüfen"),
+                "device_permission" => local("Mic access blocked", "Mikrofonzugriff blockiert"),
+                "config_invalid" => local("Check settings", "Einstellungen prüfen"),
+                "audio_invalid" => local("Check audio", "Audio prüfen"),
+                _ => local("Dictation failed", "Diktat fehlgeschlagen"),
+            }),
+            _ => Self::Hidden,
+        }
+    }
+
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Hidden | Self::Recording => None,
+            Self::Preparing(label)
+            | Self::Transcribing(label)
+            | Self::Stopping(label)
+            | Self::StopRetry(label)
+            | Self::Error(label) => Some(label),
+        }
+    }
+
+    pub fn can_stop(self) -> bool {
+        matches!(self, Self::Recording | Self::StopRetry(_))
+    }
+
+    pub fn hit_stop(self, width: i32, height: i32, x: i32, y: i32) -> bool {
+        self.can_stop() && point_inside_pill(width, height, x, y)
+    }
+}
+
+/// A press belongs to the exact recording drawn under the pointer. Neither a
+/// late HTTP reply nor a mouse-up over a successor may stop the next capture.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub struct OverlayView {
+    pub content: OverlayContent,
+    pub owner: Option<uuid::Uuid>,
+    german: bool,
+    revision: u64,
+}
+
+impl OverlayView {
+    pub fn sync(
+        &mut self,
+        content: OverlayContent,
+        owner: Option<uuid::Uuid>,
+        locale: crate::UiLocale,
+    ) {
+        // A repeated "recording" snapshot is not a stop acknowledgement.
+        if content == OverlayContent::Recording
+            && owner.is_some()
+            && self.owner == owner
+            && matches!(
+                self.content,
+                OverlayContent::Stopping(_) | OverlayContent::StopRetry(_)
+            )
+        {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.owner = owner;
+        self.content = content;
+        self.german = locale == crate::UiLocale::De;
+    }
+
+    pub fn begin_stop(&mut self, displayed: Self) -> Option<Self> {
+        if *self != displayed || !self.content.can_stop() {
+            return None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.content = OverlayContent::Stopping(if self.german {
+            "Wird beendet …"
+        } else {
+            "Stopping…"
+        });
+        Some(*self)
+    }
+
+    pub fn offer_retry(&mut self, pending: Self) -> bool {
+        if *self != pending || !matches!(self.content, OverlayContent::Stopping(_)) {
+            return false;
+        }
+        self.content = OverlayContent::StopRetry(if self.german {
+            "Erneut stoppen"
+        } else {
+            "Try stopping again"
+        });
+        true
+    }
+}
+
+/// Logical text bounds converted to physical pixels. Keep text and the
+/// progress emblem disjoint, even on a fractional DPI desktop.
+pub fn status_label_bounds(width: i32) -> [i32; 4] {
+    let scale = width as f32 / LOGICAL_PILL_WIDTH;
+    // The full-size retry circle ends at x=53, leaving a 3 px gutter.
+    [56.0, 21.0, 220.0, 48.0].map(|v| (v * scale).round() as i32)
+}
+
+/// The overlay thread owns the animation state. Audio input only sets a target.
+#[derive(Debug, Default)]
+pub struct OverlayMotion {
+    pub envelope: f32,
+    pub hover: f32,
+}
+
+impl OverlayMotion {
+    /// Return whether another animation frame is needed without fresh input.
+    pub fn advance(
+        &mut self,
+        content: OverlayContent,
+        level: f32,
+        hovered: bool,
+        reduced: bool,
+        dt_ms: f32,
+    ) -> bool {
+        if content != OverlayContent::Recording {
+            *self = Self::default();
+            return !reduced
+                && matches!(
+                    content,
+                    OverlayContent::Preparing(_)
+                        | OverlayContent::Transcribing(_)
+                        | OverlayContent::Stopping(_)
+                );
+        }
+        let target_hover = if hovered { 1.0_f32 } else { 0.0 };
+        if reduced {
+            self.hover = target_hover;
+            self.envelope = level;
+            return false;
+        }
+        self.envelope = advance_visualizer_envelope(self.envelope, level, dt_ms);
+        if level == 0.0 && self.envelope <= OVERLAY_SETTLED_LEVEL {
+            self.envelope = 0.0;
+        }
+        let step = (dt_ms / 110.0).clamp(0.0, 1.0);
+        self.hover = if hovered {
+            (self.hover + step).min(1.0)
+        } else {
+            (self.hover - step).max(0.0)
+        };
+        level > 0.0 || self.envelope > 0.0 || self.hover != target_hover
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-pub struct RenderFrameParams<'a> {
-    pub mode: &'a str,
+pub struct RenderFrameParams {
+    pub content: OverlayContent,
     pub style: VisualizerStyle,
     pub bar_count: usize,
     pub phase: f32,
@@ -107,7 +296,6 @@ pub struct RenderFrameParams<'a> {
 #[derive(Clone, Copy)]
 struct PillGeometry {
     scale: f32,
-    pad_x: f32,
     pill_w: f32,
     pill_h: f32,
     cx: f32,
@@ -123,7 +311,7 @@ impl PillGeometry {
     fn from_dims(width: i32, height: i32) -> Self {
         let w = width as f32;
         let h = height as f32;
-        let scale = (w / 244.0).clamp(0.75, 3.5);
+        let scale = (w / LOGICAL_PILL_WIDTH).clamp(0.75, 3.5);
         let pad_x = 16.0_f32 * scale;
         let pad_y = 14.0_f32 * scale;
         let pill_w = (w - pad_x * 2.0).max(40.0 * scale);
@@ -134,7 +322,6 @@ impl PillGeometry {
         let half_h = pill_h * 0.5;
         Self {
             scale,
-            pad_x,
             pill_w,
             pill_h,
             cx,
@@ -145,6 +332,17 @@ impl PillGeometry {
             pill_left: cx - half_w,
             pill_top: cy - half_h,
         }
+    }
+
+    fn emblem_center_x(&self) -> f32 {
+        self.pill_left + self.radius
+    }
+
+    /// Keep a full-width trace until the stop control is shown. Fade the
+    /// signal at its edge without moving the peaks under the mouse pointer.
+    fn signal_alpha(&self, x: f32, hover: f32) -> f32 {
+        let local_x = (x - self.pill_left) / self.scale;
+        1.0 - hover * ((57.0 - local_x) / 18.0).clamp(0.0, 1.0)
     }
 
     #[inline]
@@ -267,6 +465,93 @@ fn mask_at(mask: Option<&[u8]>, g: &PillGeometry, width: i32, x: i32, y: i32) ->
     }
 }
 
+type Rgb = [f32; 3];
+
+/// Match the sRGB hex values in the WebView palette.
+#[inline]
+fn rgb(hex: u32) -> Rgb {
+    let [_, r, g, b] = hex.to_be_bytes();
+    [r as f32, g as f32, b as f32]
+}
+
+#[inline]
+fn mix(left: Rgb, right: Rgb, t: f32) -> Rgb {
+    std::array::from_fn(|i| lerp_f32(left[i], right[i], t))
+}
+
+#[inline]
+fn gradient(x: f32, middle: f32, start: Rgb, center: Rgb, end: Rgb) -> Rgb {
+    if x < middle {
+        mix(start, center, x / middle)
+    } else {
+        mix(center, end, (x - middle) / (1.0 - middle))
+    }
+}
+
+fn pill_color(style: VisualizerStyle, x: f32, y: f32) -> Rgb {
+    match style {
+        VisualizerStyle::Bars => mix(rgb(0x101e2d), rgb(0x233344), 1.0 - (x - 0.5).abs() * 2.0),
+        VisualizerStyle::BlueWave => {
+            let gx = (x - 0.59) / 0.53;
+            let gy = (y - 0.50) / 0.82;
+            let radius = (gx * gx + gy * gy).sqrt().min(1.0);
+            let base = gradient(radius, 0.65, rgb(0x072949), rgb(0x041c32), rgb(0x051321));
+            let sky = 0.15 * (1.0 - y / 0.38).max(0.0);
+            let shade = 0.33 * ((y - 0.81) / 0.19).max(0.0);
+            mix(mix(base, rgb(0x88c8fa), sky), rgb(0x020b15), shade)
+        }
+        VisualizerStyle::EnergyWave => {
+            let base = if x < 0.28 {
+                mix([7., 19., 31.], [10., 28., 45.], x / 0.28)
+            } else if x < 0.62 {
+                mix([10., 28., 45.], [13., 38., 59.], (x - 0.28) / 0.34)
+            } else {
+                mix([13., 38., 59.], [7., 21., 34.], (x - 0.62) / 0.38)
+            };
+            let gx = (x - 0.66) / 0.36;
+            let gy = (y - 0.50) / 0.88;
+            let glow = (1.0 - (gx * gx + gy * gy).sqrt()).max(0.0);
+            mix(base, [40., 91., 132.], glow * glow * 0.56)
+        }
+        VisualizerStyle::BlueFlame => gradient(
+            x * 0.92 + y * 0.08,
+            0.58,
+            [4., 12., 24.],
+            [8., 26., 48.],
+            [6., 16., 33.],
+        ),
+    }
+}
+
+// Match the lens, microphone and coral recording light in MicrophoneBlueWave.
+// These are part of the static backdrop, outside the per-frame animation.
+fn recording_light(base: Rgb, g: &PillGeometry, px: f32, py: f32) -> Rgb {
+    let x = (px - g.emblem_center_x()) / g.scale;
+    let y = (py - g.cy) / g.scale;
+    let coverage = |sdf: f32| (0.5 - sdf * g.scale).clamp(0.0, 1.0);
+    let distance = (x * x + y * y).sqrt();
+    let lens = mix(base, rgb(0x65a8d7), 0.11 * coverage(distance - 13.5));
+    let rim = coverage((distance - 13.5).abs() - 0.5);
+    let lens = mix(lens, rgb(0xa3dcfb), 0.26 * rim);
+
+    // Three rounded paths: the U-shaped pickup, its short stem and the mic.
+    let vertical = |top: f32, bottom: f32, radius: f32| {
+        let dy = y - y.clamp(top, bottom);
+        coverage((x * x + dy * dy).sqrt() - radius)
+    };
+    let arc = if y >= -1.0 {
+        ((x * x + (y + 1.0).powi(2)).sqrt() - 6.0).abs()
+    } else {
+        ((x.abs() - 6.0).powi(2) + (y + 1.0).powi(2)).sqrt()
+    };
+    let stand = coverage(arc - 0.8).max(vertical(5.0, 7.5, 0.8));
+    let mic = mix(lens, rgb(0x9fdaff), stand);
+    let mic = mix(mic, rgb(0xe1f4ff), vertical(-5.0, -1.0, 3.0));
+    let dot = ((x - 8.0).powi(2) + (y + 8.0).powi(2)).sqrt();
+    let ring = mix(mic, rgb(0x092035), coverage(dot - 4.0));
+    mix(ring, rgb(0xff736e), coverage(dot - 3.0))
+}
+
 /// Pre-render the static pill backdrop (drop shadow, style-matched gradient,
 /// and 1px specular rim) for a given style or error state.
 pub fn render_pill_background_for_style(
@@ -274,9 +559,11 @@ pub fn render_pill_background_for_style(
     width: i32,
     height: i32,
     style: VisualizerStyle,
-    is_error: bool,
+    content: OverlayContent,
 ) {
     let g = PillGeometry::from_dims(width, height);
+    let is_error = matches!(content, OverlayContent::Error(_));
+    let show_light = style == VisualizerStyle::BlueWave && content == OverlayContent::Recording;
     let shadow_max = 15.0 * g.scale;
     let shadow_blur = 13.0 * g.scale;
     let shadow_offset_y = 4.0 * g.scale;
@@ -316,90 +603,36 @@ pub fn render_pill_background_for_style(
             let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
             if fill_cov > 0.0 {
                 let norm_x = ((px - g.pill_left) / g.pill_w).clamp(0.0, 1.0);
-                let (mut bg_r, mut bg_g, mut bg_b) = if is_error {
-                    let mid = 1.0 - (norm_x - 0.5).abs() * 2.0;
-                    (
-                        lerp_f32(42.0, 59.0, mid),
-                        lerp_f32(10.0, 13.0, mid),
-                        lerp_f32(14.0, 20.0, mid),
+                let base = if is_error {
+                    gradient(
+                        norm_x,
+                        0.5,
+                        [42., 10., 14.],
+                        [59., 13., 20.],
+                        [38., 8., 12.],
                     )
                 } else {
-                    match style {
-                        VisualizerStyle::Bars => {
-                            let mid = 1.0 - (norm_x - 0.5).abs() * 2.0;
-                            (
-                                lerp_f32(4.0, 9.0, mid),
-                                lerp_f32(7.0, 14.0, mid),
-                                lerp_f32(12.0, 23.0, mid),
-                            )
-                        }
-                        VisualizerStyle::EnergyWave => {
-                            let (r, g_c, b) = if norm_x < 0.28 {
-                                let t = norm_x / 0.28;
-                                (
-                                    lerp_f32(7.0, 10.0, t),
-                                    lerp_f32(19.0, 28.0, t),
-                                    lerp_f32(31.0, 45.0, t),
-                                )
-                            } else if norm_x < 0.62 {
-                                let t = (norm_x - 0.28) / 0.34;
-                                (
-                                    lerp_f32(10.0, 13.0, t),
-                                    lerp_f32(28.0, 38.0, t),
-                                    lerp_f32(45.0, 59.0, t),
-                                )
-                            } else {
-                                let t = (norm_x - 0.62) / 0.38;
-                                (
-                                    lerp_f32(13.0, 7.0, t),
-                                    lerp_f32(38.0, 21.0, t),
-                                    lerp_f32(59.0, 34.0, t),
-                                )
-                            };
-                            let gx = (norm_x - 0.66) / 0.36;
-                            let gy = (norm_y - 0.50) / 0.88;
-                            let glow = (1.0 - (gx * gx + gy * gy).sqrt()).clamp(0.0, 1.0);
-                            let glow_a = glow * glow * 0.56;
-                            (
-                                lerp_f32(r, 40.0, glow_a),
-                                lerp_f32(g_c, 91.0, glow_a),
-                                lerp_f32(b, 132.0, glow_a),
-                            )
-                        }
-                        VisualizerStyle::BlueFlame => {
-                            let diag = (norm_x * 0.92 + norm_y * 0.08).clamp(0.0, 1.0);
-                            if diag < 0.58 {
-                                let t = diag / 0.58;
-                                (
-                                    lerp_f32(4.0, 8.0, t),
-                                    lerp_f32(12.0, 26.0, t),
-                                    lerp_f32(24.0, 48.0, t),
-                                )
-                            } else {
-                                let t = (diag - 0.58) / 0.42;
-                                (
-                                    lerp_f32(8.0, 6.0, t),
-                                    lerp_f32(26.0, 16.0, t),
-                                    lerp_f32(48.0, 33.0, t),
-                                )
-                            }
-                        }
-                    }
+                    pill_color(style, norm_x, norm_y)
                 };
-
                 let rim =
                     (1.0 - ((sdf + 0.75 * rim_width).abs() / rim_width)).clamp(0.0, 1.0) * fill_cov;
-                let (rim_r, rim_g, rim_b, rim_a) = if is_error {
-                    (248.0_f32, 113.0_f32, 113.0_f32, 0.38 * rim)
+                let color = if is_error {
+                    mix(base, [248., 113., 113.], 0.38 * rim)
+                } else if style == VisualizerStyle::BlueWave {
+                    let glass = mix(base, rgb(0x75b8ed), 0.15 * rim);
+                    let top = (1.0 - 4.0 * norm_y).max(0.0);
+                    let bottom = (4.0 * norm_y - 3.0).max(0.0);
+                    mix(glass, rgb(0xc3e2ff), (0.22 * top + 0.10 * bottom) * rim)
                 } else {
-                    let top_boost = 0.09 + 0.09 * (1.0 - norm_y);
-                    (255.0_f32, 255.0_f32, 255.0_f32, top_boost * rim)
+                    mix(base, [255.; 3], (0.18 - 0.09 * norm_y) * rim)
                 };
-                bg_r = lerp_f32(bg_r, rim_r, rim_a);
-                bg_g = lerp_f32(bg_g, rim_g, rim_a);
-                bg_b = lerp_f32(bg_b, rim_b, rim_a);
+                let [bg_r, bg_g, bg_b] = if show_light && px < g.pill_left + g.pill_h {
+                    recording_light(color, &g, px, py)
+                } else {
+                    color
+                };
 
-                let body_a = 0.97 * fill_cov;
+                let body_a = fill_cov;
                 let inv = 1.0 - body_a;
                 let final_a = (body_a + out_a * inv).clamp(0.0, 1.0);
                 let premul_r = bg_r * body_a + out_r * out_a * inv;
@@ -420,12 +653,6 @@ pub fn render_pill_background_for_style(
             }
         }
     }
-}
-
-/// Backward-compatible helper using `EnergyWave` backdrop.
-#[allow(dead_code)]
-pub fn render_pill_background(buf: &mut [u8], width: i32, height: i32, is_error: bool) {
-    render_pill_background_for_style(buf, width, height, VisualizerStyle::EnergyWave, is_error);
 }
 
 #[inline]
@@ -552,14 +779,10 @@ fn render_energy_wave_field(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    let pulse = 0.5 + 0.5 * (frame.phase * 4.0).sin();
-    let (energy, wave_phase) = match frame.mode {
-        "recording" => (frame.envelope.max(0.08), frame.phase * 8.2),
-        "transcribing" => (0.36 + 0.14 * pulse, frame.phase * 10.5),
-        _ => (0.14 + 0.08 * pulse, frame.phase * 4.2),
-    };
+    let energy = frame.envelope.max(0.08);
+    let wave_phase = frame.phase * 8.2;
 
     let plot_h = g.pill_h * 0.72;
     let plot_y = g.cy - plot_h * 0.5;
@@ -606,10 +829,14 @@ fn render_energy_wave_field(
 
             let px = x as f32 + 0.5;
             let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+            let signal = g.signal_alpha(px, frame.stop_hover_alpha);
+            if signal == 0.0 {
+                continue;
+            }
             let (cr, cg, cb, ca) = energy_wave_color(p);
 
             for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y);
+                let m = mask_at(mask, g, width, x, y) * signal;
                 if m <= 0.002 {
                     continue;
                 }
@@ -732,14 +959,10 @@ fn render_blue_flame_field(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    let pulse = 0.5 + 0.5 * (frame.phase * 4.0).sin();
-    let (energy, flame_phase) = match frame.mode {
-        "recording" => (frame.envelope.max(0.12), frame.phase * 1.8),
-        "transcribing" => (0.46 + 0.14 * pulse, frame.phase * 2.4),
-        _ => (0.22 + 0.08 * pulse, frame.phase * 1.1),
-    };
+    let energy = frame.envelope.max(0.12);
+    let flame_phase = frame.phase * 1.8;
 
     let x0 = (g.pill_left.floor() as i32).max(0);
     let x1 = ((g.pill_left + g.pill_w).ceil() as i32).min(width - 1);
@@ -777,6 +1000,10 @@ fn render_blue_flame_field(
 
             let px = x as f32 + 0.5;
             let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+            let signal = g.signal_alpha(px, frame.stop_hover_alpha);
+            if signal == 0.0 {
+                continue;
+            }
             let (br, bg, bb) = blue_flame_blue_color(p);
             let (cr, cg, cb) = if is_cyan {
                 blue_flame_cyan_color(p)
@@ -785,7 +1012,7 @@ fn render_blue_flame_field(
             };
 
             for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y);
+                let m = mask_at(mask, g, width, x, y) * signal;
                 if m <= 0.002 {
                     continue;
                 }
@@ -807,91 +1034,206 @@ fn render_blue_flame_field(
     }
 }
 
+const BLUE_WAVE_POINTS: usize = 81;
+
+/// The same four contours as blue-wave-visualizer.ts. The amount of
+/// trigonometry is fixed, even on high DPI monitors.
+fn blue_wave_points(height: f32, level: f32, seconds: f32) -> [[f32; 4]; BLUE_WAVE_POINTS] {
+    let mid = height * 0.5;
+    if level <= OVERLAY_SETTLED_LEVEL {
+        return [[mid; 4]; BLUE_WAVE_POINTS];
+    }
+    let amplitude = height * 0.395 * level;
+    std::array::from_fn(|i| {
+        let x = PI * i as f32 / (BLUE_WAVE_POINTS - 1) as f32;
+        let window = x.sin();
+        let spread = amplitude * window * (1.46 - 0.46 * window);
+        let roll = (2.44 * x + 1.04 * seconds).sin();
+        let crest = 4.4 * x - 2.22 * seconds + 0.43 * roll - 0.18;
+        let turn = 2.88 * x - 1.37 * seconds + 0.22 * roll;
+        let (sin_turn, cos_turn) = turn.sin_cos();
+        [
+            mid - spread * (0.93 * crest.sin() + 0.07 * (2.0 * crest + roll).cos()),
+            mid - spread * (0.82 * (crest + 1.66 - 0.83 * cos_turn).sin() - 0.1 * roll),
+            mid + spread * (0.85 * (crest + 0.29 + 0.78 * sin_turn).sin() + 0.08 * roll),
+            mid + spread
+                * (0.73 * (crest - 1.47 + 0.66 * (2.16 * x + 1.08 * seconds).cos()).sin()
+                    - 0.14 * roll),
+        ]
+    })
+}
+
+#[derive(Clone, Copy)]
+struct WaveEdge {
+    y: f32,
+    half_weight: f32,
+}
+
+impl WaveEdge {
+    fn stroke(self, thickness: f32) -> (f32, f32) {
+        let radius = thickness * self.half_weight;
+        (self.y - radius, self.y + radius)
+    }
+
+    fn to(self, other: Self) -> (f32, f32) {
+        (self.y.min(other.y), self.y.max(other.y))
+    }
+}
+
+fn render_blue_wave_field(
+    buf: &mut [u8],
+    mask: Option<&[u8]>,
+    width: i32,
+    height: i32,
+    g: &PillGeometry,
+    frame: &RenderFrameParams,
+) {
+    // The light and stop button share the left cap. Never move a crest when
+    // the pointer enters the pill.
+    let left = g.pill_left + g.pill_h;
+    let span = g.pill_w - g.pill_h - 12.0 * g.scale;
+    if span <= 0.0 {
+        return;
+    }
+    let level = if frame.envelope <= OVERLAY_SETTLED_LEVEL {
+        0.0
+    } else {
+        frame.envelope
+    };
+    let samples = blue_wave_points(g.pill_h, level, frame.phase);
+    let per_pixel = (BLUE_WAVE_POINTS - 1) as f32 / span;
+    let start = (left.floor() as i32).max(0);
+    let end = ((left + span).ceil() as i32).min(width);
+    for x in start..end {
+        let p = ((x as f32 + 0.5 - left) / span).clamp(0.0, 1.0);
+        let position = p * (BLUE_WAVE_POINTS - 1) as f32;
+        let index = (position as usize).min(BLUE_WAVE_POINTS - 2);
+        let a = samples[index];
+        let b = samples[index + 1];
+        // Rasterize the same strokes as blue-wave-paint.ts. The slope correction
+        // keeps the apparent weight constant on both a bend and a horizontal tip.
+        let fraction = position - index as f32;
+        let edge = |layer: usize, t: f32| {
+            let from = lerp_f32(a[layer], a[layer + 1], t);
+            let to = lerp_f32(b[layer], b[layer + 1], t);
+            let slope = (to - from) * per_pixel;
+            WaveEdge {
+                y: g.pill_top + lerp_f32(from, to, fraction),
+                half_weight: 0.5 * g.scale * (1.0 + slope * slope).sqrt(),
+            }
+        };
+        let fade = (p.min(1.0 - p) / 0.13).min(1.0);
+        let ramp = |left, center, right| {
+            let t = ((p - 0.13) / 0.74).clamp(0.0, 1.0);
+            gradient(t, 0.5, rgb(left), rgb(center), rgb(right))
+        };
+        let mut paint = |(top, bottom): (f32, f32), [r, green, blue]: Rgb, alpha: f32| {
+            for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(height) {
+                let coverage = bottom.min(y as f32 + 1.0) - top.max(y as f32);
+                let opacity = alpha * fade * coverage * mask_at(mask, g, width, x, y);
+                let offset = ((y * width + x) * 4) as usize;
+                blend_over_premul(buf, offset, r, green, blue, opacity);
+            }
+        };
+        let front = edge(0, 0.0);
+        let crest = ramp(0x61caff, 0xc4faff, 0xa4ffff);
+        if level == 0.0 {
+            paint(front.stroke(1.21), crest, 0.59);
+            continue;
+        }
+        let light = |line: WaveEdge| {
+            let rise = ((line.y - g.cy) / g.half_h).abs();
+            if rise < 0.34 {
+                0.19 * (rise / 0.34)
+            } else {
+                0.19 + 0.81 * ((rise - 0.34) / 0.66)
+            }
+        };
+        let thread = |i: f32| i * (0.6 + 0.05 * i) / 8.0;
+        let rear = ramp(0x2383de, 0x2d80f2, 0x389ce8);
+        let depth = ramp(0x07386b, 0x0d4da3, 0x073d75);
+        let back = edge(2, 0.0);
+        paint(back.stroke(8.0), depth, 0.09 * level);
+        paint(back.stroke(4.2), depth, 0.28 * level);
+        paint(back.stroke(2.5), rear, 0.18 * level);
+        paint(back.to(edge(2, 1.0)), depth, 0.44 * level);
+        paint(back.to(edge(2, 0.23)), rear, 0.21 * level);
+        for i in 1..=8 {
+            let t = i as f32;
+            paint(
+                edge(2, thread(t)).stroke(0.5),
+                rear,
+                (0.72 - 0.04 * t) * level,
+            );
+        }
+        paint(back.stroke(1.01), rear, 0.81 * level);
+        paint(back.stroke(0.91), rgb(0xdffeff), 0.66 * light(back) * level);
+
+        let aqua = ramp(0x2484ef, 0x03d1f6, 0x20d1e4);
+        let water = ramp(0x063c7a, 0x004473, 0x054a6a);
+        let blue = ramp(0x0f5abc, 0x009aec, 0x1186c9);
+        let seam = edge(0, 1.0);
+        paint(seam.stroke(0.85), aqua, 0.88 * level);
+        paint(front.to(seam), water, 0.59 * level);
+        paint(edge(0, 0.84).to(seam), blue, 0.29 * level);
+        paint(front.to(edge(0, 0.38)), blue, 0.26 * level);
+        paint(front.to(edge(0, 0.17)), aqua, 0.33 * level);
+        for i in 1..8 {
+            let t = i as f32;
+            paint(
+                edge(0, thread(t)).stroke(0.52),
+                crest,
+                (0.8 - 0.045 * t) * level,
+            );
+        }
+        paint(front.stroke(10.0), blue, 0.065 * level);
+        paint(front.stroke(7.0), blue, 0.105 * level);
+        paint(front.stroke(4.2), aqua, 0.14 * level);
+        paint(front.stroke(3.0), aqua, 0.21 * level);
+        paint(front.stroke(1.9), aqua, 0.38 * level);
+        paint(front.stroke(1.21), crest, 0.59 + 0.41 * level);
+        paint(front.stroke(1.01), rgb(0xdffeff), light(front) * level);
+    }
+}
+
 fn render_bars_visualizer(
     buf: &mut [u8],
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    let mode = frame.mode;
     let phase = frame.phase;
     let envelope = frame.envelope;
     let count = clamp_bar_count(frame.bar_count);
-    // Span cleanly across the full pill width in initializing and recording modes.
-    // Only error and transcribing reserve left space for their status emblem.
-    let (bars_left, bars_span) = if mode != "error" && mode != "transcribing" {
-        (
-            g.pad_x + 16.0 * g.scale,
-            (g.pill_w - 32.0 * g.scale).max(60.0 * g.scale),
-        )
-    } else {
-        (
-            g.pad_x + 42.0 * g.scale,
-            (g.pill_w - 54.0 * g.scale).max(60.0 * g.scale),
-        )
-    };
+    let bars_left = g.pill_left + 16.0 * g.scale;
+    let bars_span = (g.pill_w - 32.0 * g.scale).max(60.0 * g.scale);
     let bar_step = bars_span / (count as f32);
     let bar_half_w = (bar_step * 0.36).clamp(0.55 * g.scale, 2.0 * g.scale);
     let bar_radius = bar_half_w.min(2.0 * g.scale);
     let max_half_h = (g.pill_h * 0.36).min(14.5 * g.scale);
 
     for idx in 0..count {
+        let bar_cx = bars_left + (idx as f32 + 0.5) * bar_step;
+        let signal = g.signal_alpha(bar_cx, frame.stop_hover_alpha);
+        if signal == 0.0 {
+            continue;
+        }
         let norm = idx as f32 / (count - 1).max(1) as f32;
         let center_dist = (norm - 0.5).abs() * 2.0;
         let weight = (1.0 - center_dist * center_dist * 0.60).clamp(0.30, 1.0);
 
-        let (amp, alpha) = match mode {
-            "recording" => {
-                let h1 = (phase * 8.6 + idx as f32 * 0.48).sin();
-                let h2 = (phase * 4.7 - idx as f32 * 0.81).cos();
-                let h3 = (phase * 13.1 + idx as f32 * 1.17).sin();
-                let harmonic = 0.5 + 0.5 * (h1 * 0.55 + h2 * 0.30 + h3 * 0.15);
-                let a = (0.10 + envelope * 0.90 * (0.38 + 0.62 * harmonic)) * weight;
-                (a, 0.86 + 0.14 * a)
-            }
-            "transcribing" => {
-                let wave = 0.5 + 0.5 * (phase * 5.6 - idx as f32 * 0.38).sin();
-                let a = (0.18 + wave * 0.66) * weight;
-                (a, 0.64 + 0.36 * wave)
-            }
-            "error" => (0.20 * weight, 0.72),
-            _ => {
-                let breath = 0.5 + 0.5 * (phase * 3.2 + idx as f32 * 0.32).sin();
-                let a = (0.14 + breath * 0.36) * weight;
-                (a, 0.58 + 0.36 * breath)
-            }
-        };
+        let h1 = (phase * 8.6 + idx as f32 * 0.48).sin();
+        let h2 = (phase * 4.7 - idx as f32 * 0.81).cos();
+        let h3 = (phase * 13.1 + idx as f32 * 1.17).sin();
+        let harmonic = 0.5 + 0.5 * (h1 * 0.55 + h2 * 0.30 + h3 * 0.15);
+        let amp = (0.10 + envelope * 0.90 * (0.38 + 0.62 * harmonic)) * weight;
+        let alpha = (0.86 + 0.14 * amp) * signal;
 
         let min_half_h = 2.0 * g.scale;
         let half_h = (min_half_h + amp * (max_half_h - min_half_h)).max(bar_half_w);
-        let (br, bg, bb) = match mode {
-            "error" => (251.0_f32, 113.0_f32, 133.0_f32),
-            "transcribing" => (
-                lerp_f32(129.0, 191.0, amp),
-                lerp_f32(140.0, 219.0, amp),
-                lerp_f32(248.0, 254.0, amp),
-            ),
-            _ => {
-                if amp < 0.45 {
-                    let t = amp / 0.45;
-                    (
-                        lerp_f32(30.0, 59.0, t),
-                        lerp_f32(58.0, 130.0, t),
-                        lerp_f32(138.0, 246.0, t),
-                    )
-                } else {
-                    let t = (amp - 0.45) / 0.55;
-                    (
-                        lerp_f32(59.0, 147.0, t),
-                        lerp_f32(130.0, 197.0, t),
-                        lerp_f32(246.0, 253.0, t),
-                    )
-                }
-            }
-        };
+        let [br, bg, bb] = gradient(amp, 0.45, rgb(0xde802d), rgb(0xffad33), rgb(0xffe5a9));
 
-        let bar_cx = bars_left + (idx as f32 + 0.5) * bar_step;
         let x0 = ((bar_cx - bar_half_w - 1.2).floor() as i32).max(0);
         let x1 = ((bar_cx + bar_half_w + 1.2).ceil() as i32).min(width - 1);
         let y0 = ((g.cy - half_h - 1.2).floor() as i32).max(0);
@@ -918,23 +1260,25 @@ fn render_left_emblem(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    let hover_a = frame.stop_hover_alpha.clamp(0.0, 1.0);
-    if !matches!(frame.mode, "recording" | "transcribing" | "error") {
-        return;
-    }
-    if frame.mode == "recording" && hover_a <= 0.005 {
+    let hover_a = if matches!(frame.content, OverlayContent::StopRetry(_)) {
+        1.0
+    } else {
+        frame.stop_hover_alpha.clamp(0.0, 1.0)
+    };
+    if frame.content == OverlayContent::Hidden
+        || (frame.content == OverlayContent::Recording && hover_a <= 0.005)
+    {
         return;
     }
 
     let phase = frame.phase;
-    let pulse = 0.5 + 0.5 * (phase * 4.0).sin();
-    let emblem_cx = g.pad_x + 21.0 * g.scale;
+    let emblem_cx = g.emblem_center_x();
     let emblem_cy = g.cy;
     // Smooth scale-in pop for hover-only stop button
     let ease = hover_a * hover_a * (3.0 - 2.0 * hover_a);
-    let stop_scale = if frame.mode == "recording" {
+    let stop_scale = if frame.content == OverlayContent::Recording {
         0.86 + 0.14 * ease
     } else {
         1.0
@@ -945,7 +1289,6 @@ fn render_left_emblem(
     let bx1 = ((emblem_cx + emblem_r + pad_box).ceil() as i32).min(width - 1);
     let by0 = ((emblem_cy - emblem_r - pad_box).floor() as i32).max(0);
     let by1 = ((emblem_cy + emblem_r + pad_box).ceil() as i32).min(height - 1);
-    let is_energy = frame.style == VisualizerStyle::EnergyWave;
 
     for y in by0..=by1 {
         let py = y as f32 + 0.5;
@@ -956,14 +1299,11 @@ fn render_left_emblem(
             let dist = (dx * dx + dy * dy).sqrt();
             let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
 
-            match frame.mode {
-                "recording" => {
+            match frame.content {
+                OverlayContent::Recording | OverlayContent::StopRetry(_) => {
                     let btn_cov = (emblem_r + 0.5 - dist).clamp(0.0, 1.0);
                     if btn_cov > 0.0 {
-                        let r = lerp_f32(231.0, 240.0, pulse * 0.35);
-                        let g_c = lerp_f32(76.0, 82.0, pulse * 0.35);
-                        let b = lerp_f32(60.0, 66.0, pulse * 0.35);
-                        blend_over_premul(buf, offset, r, g_c, b, 0.96 * ease * btn_cov);
+                        blend_over_premul(buf, offset, 217.0, 56.0, 80.0, ease * btn_cov);
                         let ring_w = (0.9 * g.scale).max(1.0);
                         let ring = (1.0 - ((dist - (emblem_r - 0.5 * ring_w)).abs() / ring_w))
                             .clamp(0.0, 1.0);
@@ -979,28 +1319,31 @@ fn render_left_emblem(
                         emblem_cy,
                         sq_half,
                         sq_half,
-                        1.9 * g.scale * stop_scale,
+                        2.25 * g.scale * stop_scale,
                     );
                     let sq_cov = (0.5 - sq_sdf).clamp(0.0, 1.0);
                     if sq_cov > 0.0 {
                         blend_over_premul(buf, offset, 255.0, 255.0, 255.0, 0.98 * ease * sq_cov);
                     }
                 }
-                "transcribing" => {
+                OverlayContent::Preparing(_)
+                | OverlayContent::Transcribing(_)
+                | OverlayContent::Stopping(_) => {
                     let ring_dist = (dist - 8.5 * g.scale).abs();
                     let ring_cov = (1.6 * g.scale - ring_dist).clamp(0.0, 1.0);
                     if ring_cov > 0.0 {
                         let angle = dy.atan2(dx) - phase * 5.2;
                         let arc = (0.5 + 0.5 * angle.cos()).powf(1.6);
-                        let (rr, rg, rb) = if is_energy {
-                            (255.0, 238.0, 200.0)
-                        } else {
-                            (147.0, 197.0, 253.0)
+                        let (rr, rg, rb) = match frame.style {
+                            VisualizerStyle::Bars => (255.0, 202.0, 116.0),
+                            VisualizerStyle::BlueWave => (136.0, 234.0, 255.0),
+                            VisualizerStyle::EnergyWave => (255.0, 238.0, 200.0),
+                            VisualizerStyle::BlueFlame => (147.0, 197.0, 253.0),
                         };
                         blend_over_premul(buf, offset, rr, rg, rb, (0.20 + 0.80 * arc) * ring_cov);
                     }
                 }
-                "error" => {
+                OverlayContent::Error(_) => {
                     let circle_cov = (11.5 * g.scale - dist).clamp(0.0, 1.0);
                     if circle_cov > 0.0 {
                         blend_over_premul(buf, offset, 244.0, 63.0, 94.0, 0.94 * circle_cov);
@@ -1022,7 +1365,7 @@ fn render_left_emblem(
                         blend_over_premul(buf, offset, 255.0, 255.0, 255.0, glyph);
                     }
                 }
-                _ => {}
+                OverlayContent::Hidden => {}
             }
         }
     }
@@ -1035,7 +1378,7 @@ pub fn render_pill_dynamic_styled(
     mask: Option<&[u8]>,
     width: i32,
     height: i32,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
     let g = PillGeometry::from_dims(width, height);
     let clamped = RenderFrameParams {
@@ -1044,18 +1387,15 @@ pub fn render_pill_dynamic_styled(
         ..*frame
     };
 
-    if clamped.mode == "error" {
-        let error_frame = RenderFrameParams {
-            mode: "error",
-            bar_count: 21,
-            ..clamped
-        };
-        render_bars_visualizer(buf, width, height, &g, &error_frame);
-        render_left_emblem(buf, width, height, &g, &error_frame);
+    if clamped.content != OverlayContent::Recording {
+        render_left_emblem(buf, width, height, &g, &clamped);
         return;
     }
 
     match clamped.style {
+        VisualizerStyle::BlueWave => {
+            render_blue_wave_field(buf, mask, width, height, &g, &clamped);
+        }
         VisualizerStyle::EnergyWave => {
             render_energy_wave_field(buf, mask, width, height, &g, &clamped);
         }
@@ -1075,9 +1415,9 @@ pub fn render_pill_pixels_styled(
     buf: &mut [u8],
     width: i32,
     height: i32,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    render_pill_background_for_style(buf, width, height, frame.style, frame.mode == "error");
+    render_pill_background_for_style(buf, width, height, frame.style, frame.content);
     render_pill_dynamic_styled(buf, None, width, height, frame);
 }
 
@@ -1085,9 +1425,183 @@ pub fn render_pill_pixels_styled(
 mod tests {
     use super::*;
 
+    const STYLES: [VisualizerStyle; 4] = [
+        VisualizerStyle::Bars,
+        VisualizerStyle::BlueWave,
+        VisualizerStyle::EnergyWave,
+        VisualizerStyle::BlueFlame,
+    ];
+
+    #[test]
+    fn only_a_recording_is_a_stop_target() {
+        let start = OverlayContent::from_status("initializing", None, crate::UiLocale::En);
+        let recording = OverlayContent::from_status("recording", None, crate::UiLocale::En);
+        assert!(!start.hit_stop(244, 72, 122, 34));
+        assert!(recording.hit_stop(244, 72, 122, 34));
+        assert!(!recording.hit_stop(244, 72, 8, 8));
+        assert!(!OverlayContent::Hidden.hit_stop(244, 72, 122, 34));
+        assert!(!OverlayContent::Error("Error").hit_stop(244, 72, 122, 34));
+        assert!(!OverlayContent::Transcribing("Wait").hit_stop(244, 72, 122, 34));
+    }
+
+    #[test]
+    fn labels_are_localized_and_never_echo_backend_values() {
+        use crate::UiLocale::{De, En};
+        let label = |mode: &str, category: &str, locale| {
+            OverlayContent::from_status(mode, Some(category), locale).label()
+        };
+        assert_eq!(label("recording", "anything", De), None);
+        assert_eq!(label("unknown", "anything", En), None);
+        assert_eq!(label("initializing", "", De), Some("In Vorbereitung…"));
+        assert_eq!(label("transcribing", "", En), Some("Transcribing…"));
+        assert_eq!(
+            label("error", "device_unavailable", De),
+            Some("Mikrofon prüfen")
+        );
+        assert_eq!(
+            label("error", "device_permission", En),
+            Some("Mic access blocked")
+        );
+        assert_eq!(
+            label("error", "unknown sensitive payload", De),
+            Some("Diktat fehlgeschlagen")
+        );
+        assert_eq!(
+            label("error", "unknown sensitive payload", En),
+            Some("Dictation failed")
+        );
+    }
+
+    #[test]
+    fn only_a_current_stop_can_change_its_feedback_or_be_retried() {
+        let first = Some(uuid::Uuid::from_u128(1));
+        let next = Some(uuid::Uuid::from_u128(2));
+        let mut view = OverlayView::default();
+        view.sync(OverlayContent::Recording, first, crate::UiLocale::De);
+        let displayed = view;
+        let pending = view.begin_stop(displayed).unwrap();
+        assert_eq!(view.content.label(), Some("Wird beendet …"));
+        assert!(!view.content.hit_stop(244, 72, 122, 34));
+        assert!(view.begin_stop(displayed).is_none());
+        assert!(view.begin_stop(pending).is_none());
+        view.sync(OverlayContent::Recording, first, crate::UiLocale::De);
+        assert!(view.offer_retry(pending));
+        assert_eq!(view.content.label(), Some("Erneut stoppen"));
+        assert!(view.content.hit_stop(244, 72, 122, 34));
+        assert!(!view.offer_retry(pending));
+        let retry = view.begin_stop(view).unwrap();
+        assert!(!view.offer_retry(pending));
+        view.sync(
+            OverlayContent::Transcribing("Wait"),
+            first,
+            crate::UiLocale::De,
+        );
+        assert!(!view.offer_retry(retry));
+
+        view.sync(OverlayContent::Recording, next, crate::UiLocale::En);
+        assert!(view.begin_stop(displayed).is_none());
+        assert!(!view.offer_retry(retry));
+        let current = view.begin_stop(view).unwrap();
+        assert_eq!(current.owner, next);
+        assert_eq!(current.content.label(), Some("Stopping…"));
+        view.sync(OverlayContent::Hidden, None, crate::UiLocale::En);
+        assert!(!view.offer_retry(current));
+    }
+
+    #[test]
+    fn repeated_unscoped_recordings_still_invalidate_an_earlier_press() {
+        let mut view = OverlayView::default();
+        view.sync(OverlayContent::Recording, None, crate::UiLocale::En);
+        let pressed = view;
+        view.sync(OverlayContent::Recording, None, crate::UiLocale::En);
+        assert!(view.begin_stop(pressed).is_none());
+        let current = view.begin_stop(view).unwrap();
+        assert!(view.offer_retry(current));
+        assert_eq!(view.content.label(), Some("Try stopping again"));
+        let mut motion = OverlayMotion::default();
+        assert!(motion.advance(current.content, 0.5, false, false, 16.0));
+        assert!(!motion.advance(current.content, 0.5, false, true, 16.0));
+        assert!(!motion.advance(view.content, 0.5, true, false, 16.0));
+    }
+
+    #[test]
+    fn level_settles_and_reduced_motion_never_needs_a_frame_loop() {
+        let mut motion = OverlayMotion::default();
+        let recording = OverlayContent::Recording;
+        assert!(!motion.advance(recording, 0.0, false, false, 16.0));
+        assert!(motion.advance(recording, 0.8, false, false, 16.0));
+        assert!(motion.advance(recording, 0.0, false, false, 16.0));
+        for _ in 0..180 {
+            motion.advance(recording, 0.0, false, false, 16.0);
+        }
+        assert!(!motion.advance(recording, 0.0, false, false, 16.0));
+        assert_eq!(motion.envelope, 0.0);
+        assert!(motion.advance(recording, 0.0, true, false, 16.0));
+        assert!(!motion.advance(recording, 0.6, true, true, 16.0));
+        assert_eq!((motion.envelope, motion.hover), (0.6, 1.0));
+        let progress = OverlayContent::Transcribing("Transcribing…");
+        assert!(motion.advance(progress, 0.6, true, false, 16.0));
+        assert_eq!((motion.envelope, motion.hover), (0.0, 0.0));
+        assert!(!motion.advance(progress, 0.6, true, true, 16.0));
+        assert!(!motion.advance(OverlayContent::Error("Error"), 0.6, true, false, 16.0));
+    }
+
+    #[test]
+    fn animated_emblem_never_overwrites_status_text_or_the_capsule_edge() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let width = (244.0 * scale).round() as i32;
+            let height = (72.0 * scale).round() as i32;
+            let [left, top, right, bottom] = status_label_bounds(width);
+            let mut buf = vec![0_u8; (width * height * 4) as usize];
+            render_pill_background_for_style(
+                &mut buf,
+                width,
+                height,
+                VisualizerStyle::Bars,
+                OverlayContent::Preparing("Wait"),
+            );
+            let expected = buf.clone();
+            for content in [
+                OverlayContent::Preparing("Wait"),
+                OverlayContent::Transcribing("Wait"),
+                OverlayContent::Error("Error"),
+                OverlayContent::Stopping("Wait"),
+                OverlayContent::StopRetry("Retry"),
+            ] {
+                render_pill_dynamic_styled(
+                    &mut buf,
+                    None,
+                    width,
+                    height,
+                    &RenderFrameParams {
+                        content,
+                        style: VisualizerStyle::Bars,
+                        bar_count: 45,
+                        phase: 1.2,
+                        envelope: 0.9,
+                        stop_hover_alpha: 1.0,
+                    },
+                );
+                assert_ne!(buf, expected);
+                for y in top..bottom {
+                    let start = ((width * y + left) * 4) as usize;
+                    let end = ((width * y + right) * 4) as usize;
+                    assert_eq!(&expected[start..end], &buf[start..end]);
+                    assert!(buf[start..end].chunks_exact(4).all(|p| p[3] == 255));
+                }
+                buf.copy_from_slice(&expected);
+            }
+        }
+    }
+
     #[test]
     fn visualizer_style_parsing_and_bar_count_clamping() {
         assert_eq!(VisualizerStyle::parse("bars"), VisualizerStyle::Bars);
+        assert_eq!(
+            VisualizerStyle::parse(" BLUE_WAVE "),
+            VisualizerStyle::BlueWave
+        );
+        assert!(VisualizerStyle::try_parse("wave").is_none());
         assert_eq!(
             VisualizerStyle::parse("ENERGY_WAVE"),
             VisualizerStyle::EnergyWave
@@ -1106,6 +1620,7 @@ mod tests {
     fn rms_curve_and_envelope_match_frontend_behavior() {
         assert_eq!(overlay_visualizer_level_from_rms(0.0), 0.0);
         assert_eq!(overlay_visualizer_level_from_rms(0.00002), 0.0);
+        assert_eq!(overlay_visualizer_level_from_rms(0.000031), 0.0);
         let speech = overlay_visualizer_level_from_rms(0.01);
         assert!(speech > 0.7 && speech <= 1.0, "speech level was {speech}");
 
@@ -1116,15 +1631,11 @@ mod tests {
     }
 
     #[test]
-    fn all_three_styles_render_opaque_capsule_and_transparent_corners() {
-        for style in [
-            VisualizerStyle::Bars,
-            VisualizerStyle::EnergyWave,
-            VisualizerStyle::BlueFlame,
-        ] {
+    fn all_styles_render_opaque_capsule_and_transparent_corners() {
+        for style in STYLES {
             let mut buf = vec![0u8; 244 * 72 * 4];
             let frame = RenderFrameParams {
-                mode: "recording",
+                content: OverlayContent::Recording,
                 style,
                 bar_count: 45,
                 phase: 1.2,
@@ -1142,11 +1653,181 @@ mod tests {
     }
 
     #[test]
+    fn amber_bar_heights_match_the_settings_sample() {
+        // Count actual pixels on the central bar at 3x, allowing for antialiasing.
+        let mut pixels = vec![0_u8; 732 * 216 * 4];
+        for (bar_count, expected) in [(16, 23.374), (45, 19.72), (128, 16.388)] {
+            let frame = RenderFrameParams {
+                content: OverlayContent::Recording,
+                style: VisualizerStyle::Bars,
+                bar_count,
+                phase: 1.37,
+                envelope: 0.9,
+                stop_hover_alpha: 0.0,
+            };
+            render_pill_pixels_styled(&mut pixels, 732, 216, &frame);
+            let step = 540.0 / bar_count as f32;
+            let x = (96.0 + (bar_count / 2) as f32 * step + step / 2.0) as usize;
+            let height = pixels
+                .chunks_exact(732 * 4)
+                .filter(|row| {
+                    let [b, g, r] = [row[x * 4], row[x * 4 + 1], row[x * 4 + 2]];
+                    r > 140 && r > g && g > b
+                })
+                .count() as f32;
+            assert!(
+                (height - expected * 3.0).abs() <= 1.5,
+                "bars={bar_count}, height={height}"
+            );
+        }
+    }
+
+    #[test]
+    fn blue_wave_matches_webview_preview_and_flattens_when_quiet() {
+        let sample = blue_wave_points(44.0, 0.9, 1.37);
+        for (i, expected) in [
+            (0, [22.0, 22.0, 22.0, 22.0]),
+            (12, [28.3908, 22.63, 16.3193, 19.8733]),
+            (40, [23.652, 28.494, 10.0159, 34.4472]),
+            (58, [13.8104, 15.2307, 26.0899, 20.6114]),
+            (80, [22.0, 22.0, 22.0, 22.0]),
+        ] {
+            for (y, reference) in sample[i].iter().zip(expected) {
+                assert!((y - reference).abs() < 0.001);
+            }
+        }
+        let flat = [[22.0; 4]; BLUE_WAVE_POINTS];
+        assert_eq!(blue_wave_points(44.0, 0.0, 3.0), flat);
+        assert_eq!(blue_wave_points(44.0, 0.001, 8.0), flat);
+    }
+
+    #[test]
+    fn blue_wave_has_a_bright_front_and_dim_back_but_no_movement_at_silence() {
+        let mut pixels = vec![0_u8; 244 * 72 * 4];
+        let frame = RenderFrameParams {
+            content: OverlayContent::Recording,
+            style: VisualizerStyle::BlueWave,
+            bar_count: 45,
+            phase: 1.37,
+            envelope: 0.9,
+            stop_hover_alpha: 0.0,
+        };
+        render_pill_pixels_styled(&mut pixels, 244, 72, &frame);
+        // Where the ribbons separate, one column contains both a cyan
+        // highlight and a darker blue crest, well apart from each other.
+        let column = |y: usize| {
+            let at = (244 * y + 138) * 4;
+            &pixels[at..at + 3]
+        };
+        assert!((34..40).any(|y| column(y)[1] > 170 && column(y)[0] > 205));
+        assert!((20..26).any(|y| column(y)[0] > 150 && column(y)[1] < 180));
+        // Across the entire signal (including the dim tail), the darker blue
+        // must separate from the cyan by brightness, never drift into violet.
+        for pixel in pixels
+            .chunks_exact(244 * 4)
+            .flat_map(|row| row[60 * 4..216 * 4].chunks_exact(4))
+        {
+            let [b, g, r] = [pixel[0] as i32, pixel[1] as i32, pixel[2] as i32];
+            if b - r > 32 {
+                assert!(4 * (g - r) >= b - r);
+            }
+        }
+
+        let quiet = RenderFrameParams {
+            envelope: 0.0,
+            ..frame
+        };
+        render_pill_pixels_styled(&mut pixels, 244, 72, &quiet);
+        let mut later = vec![0_u8; pixels.len()];
+        render_pill_pixels_styled(
+            &mut later,
+            244,
+            72,
+            &RenderFrameParams {
+                phase: 8.0,
+                envelope: 0.001,
+                ..quiet
+            },
+        );
+        assert_eq!(pixels, later);
+    }
+
+    #[test]
+    fn blue_wave_light_and_stop_share_the_cap_without_shifting_the_signal() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let width = (LOGICAL_PILL_WIDTH * scale).round() as i32;
+            let height = (LOGICAL_PILL_HEIGHT * scale).round() as i32;
+            let render = |hover| {
+                let mut buf = vec![0_u8; (width * height * 4) as usize];
+                render_pill_pixels_styled(
+                    &mut buf,
+                    width,
+                    height,
+                    &RenderFrameParams {
+                        content: OverlayContent::Recording,
+                        style: VisualizerStyle::BlueWave,
+                        bar_count: 45,
+                        phase: 1.37,
+                        envelope: 0.9,
+                        stop_hover_alpha: hover,
+                    },
+                );
+                buf
+            };
+            let light = render(0.0);
+            let stop = render(1.0);
+            let center = ((34.5 * scale) as usize * width as usize + (38.0 * scale) as usize) * 4;
+            let dot = ((26.5 * scale) as usize * width as usize + (46.0 * scale) as usize) * 4;
+            assert!(light[dot + 2] > 240 && light[dot + 1] < 130);
+            assert!(light[center..center + 3].iter().all(|v| *v > 210));
+            assert!(stop[center..center + 3].iter().all(|v| *v > 240));
+            let stride = width as usize * 4;
+            let signal_start = (60.0 * scale) as usize * 4;
+            for (before, after) in light.chunks_exact(stride).zip(stop.chunks_exact(stride)) {
+                assert_eq!(&before[signal_start..], &after[signal_start..]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_stop_cap_stays_clear_of_full_width_traces() {
+        for style in STYLES {
+            let render = |phase| {
+                let mut buf = vec![0_u8; 244 * 72 * 4];
+                render_pill_pixels_styled(
+                    &mut buf,
+                    244,
+                    72,
+                    &RenderFrameParams {
+                        content: OverlayContent::Recording,
+                        style,
+                        bar_count: 60,
+                        phase,
+                        envelope: 1.0,
+                        stop_hover_alpha: 1.0,
+                    },
+                );
+                buf
+            };
+            let first = render(0.0);
+            let second = render(0.82);
+            assert_ne!(first, second);
+            for (a, b) in first
+                .chunks_exact(244 * 4)
+                .zip(second.chunks_exact(244 * 4))
+            {
+                // Through the far edge of the 30 px stop control.
+                assert_eq!(&a[..53 * 4], &b[..53 * 4]);
+            }
+        }
+    }
+
+    #[test]
     fn stop_button_renders_only_when_hovered_in_recording_mode() {
         let mut unhovered = vec![0u8; 244 * 72 * 4];
         let mut hovered = vec![0u8; 244 * 72 * 4];
         let base = RenderFrameParams {
-            mode: "recording",
+            content: OverlayContent::Recording,
             style: VisualizerStyle::BlueFlame,
             bar_count: 60,
             phase: 1.0,
@@ -1169,7 +1850,7 @@ mod tests {
     fn initializing_mode_draws_no_left_dot_emblem() {
         let mut init_buf = vec![0u8; 244 * 72 * 4];
         let frame = RenderFrameParams {
-            mode: "initializing",
+            content: OverlayContent::Preparing("Preparing…"),
             style: VisualizerStyle::EnergyWave,
             bar_count: 60,
             phase: 1.0,
@@ -1188,20 +1869,14 @@ mod tests {
 
     #[test]
     fn styles_produce_distinct_visual_outputs() {
-        let mut bars = vec![0u8; 244 * 72 * 4];
-        let mut energy = vec![0u8; 244 * 72 * 4];
-        let mut flame = vec![0u8; 244 * 72 * 4];
-        for (buf, style) in [
-            (&mut bars, VisualizerStyle::Bars),
-            (&mut energy, VisualizerStyle::EnergyWave),
-            (&mut flame, VisualizerStyle::BlueFlame),
-        ] {
+        let renders = STYLES.map(|style| {
+            let mut buf = vec![0u8; 244 * 72 * 4];
             render_pill_pixels_styled(
-                buf,
+                &mut buf,
                 244,
                 72,
                 &RenderFrameParams {
-                    mode: "recording",
+                    content: OverlayContent::Recording,
                     style,
                     bar_count: 60,
                     phase: 0.9,
@@ -1209,24 +1884,21 @@ mod tests {
                     stop_hover_alpha: 0.0,
                 },
             );
+            buf
+        });
+        for (i, rendered) in renders.iter().enumerate() {
+            assert!(!renders[..i].contains(rendered));
         }
-        assert_ne!(bars, energy);
-        assert_ne!(energy, flame);
-        assert_ne!(bars, flame);
     }
 
     #[test]
     fn precomputed_mask_and_split_render_stay_consistent_across_styles() {
-        for style in [
-            VisualizerStyle::Bars,
-            VisualizerStyle::EnergyWave,
-            VisualizerStyle::BlueFlame,
-        ] {
+        for style in STYLES {
             let mut full = vec![0u8; 318 * 94 * 4];
             let mut split = vec![0u8; 318 * 94 * 4];
             let mask = build_capsule_mask(318, 94);
             let frame = RenderFrameParams {
-                mode: "recording",
+                content: OverlayContent::Recording,
                 style,
                 bar_count: 60,
                 phase: 1.5,
@@ -1234,7 +1906,7 @@ mod tests {
                 stop_hover_alpha: 1.0,
             };
             render_pill_pixels_styled(&mut full, 318, 94, &frame);
-            render_pill_background_for_style(&mut split, 318, 94, style, false);
+            render_pill_background_for_style(&mut split, 318, 94, style, frame.content);
             render_pill_dynamic_styled(&mut split, Some(&mask), 318, 94, &frame);
             // Allow +/- 1 LSB rounding difference between u8 mask and f32 coverage.
             let max_diff = full

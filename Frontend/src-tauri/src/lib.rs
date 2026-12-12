@@ -13,6 +13,8 @@ mod remote_hotkey;
 mod shell_ipc;
 mod win32_overlay;
 mod win32_overlay_render;
+#[cfg(all(not(test), windows))]
+mod win32_text;
 mod win32_tray_panel;
 mod win32_tray_panel_render;
 
@@ -596,6 +598,8 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+const UPDATES_SETTINGS_PATH: &str = "/settings#settings-updates";
+
 fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
     if !is_shell_menu_item(item_id) {
         return;
@@ -610,6 +614,14 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
         return;
     }
 
+    if let Some(page) = TRAY_PAGES.iter().find(|page| page.menu_id == item_id) {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = show_main_window_path(&app, page.path);
+        });
+        return;
+    }
+
     match item_id {
         MENU_ITEM_SHOW_WINDOW => {
             let app = app.clone();
@@ -617,38 +629,25 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
                 show_main_window(&app);
             });
         }
-        MENU_ITEM_START_LIVE => {
+        MENU_ITEM_START_LIVE | MENU_ITEM_STOP_LIVE => {
+            let command = if item_id == MENU_ITEM_STOP_LIVE {
+                TrayMicCommand::Stop
+            } else {
+                TrayMicCommand::Start
+            };
             // Menu events run on the main UI thread; the supervisor check and
             // backend HTTP must not block it.
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if let Err(err) = toggle_live_recording_from_shell(&app) {
+                if let Err(err) = command.send(&app) {
                     write_shell_log(&format!("live recording tray action failed: {err}"));
                 }
-            });
-        }
-        MENU_ITEM_YOUTUBE => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/youtube");
-            });
-        }
-        MENU_ITEM_FILE => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/file");
-            });
-        }
-        MENU_ITEM_SETTINGS => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/settings");
             });
         }
         MENU_ITEM_INSTALL_UPDATE => {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/settings");
+                let _ = show_main_window_path(&app, UPDATES_SETTINGS_PATH);
                 if let Err(err) = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(&app)) {
                     write_shell_log(&format!("tray update status emit failed: {err}"));
                 }
@@ -697,13 +696,7 @@ fn request_tray_panel_from_event<R: Runtime>(app: &AppHandle<R>) {
 
 #[cfg(all(not(test), windows))]
 fn show_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let model = build_tray_panel_model(app);
-    win32_tray_panel::toggle(model)?;
-    let bg_app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        refresh_tray_recent_cache_for_app(&bg_app);
-    });
-    Ok(())
+    win32_tray_panel::toggle(build_tray_panel_model(app))
 }
 
 #[cfg(any(test, not(windows)))]
@@ -754,30 +747,21 @@ fn show_main_window_path<R: Runtime>(app: &AppHandle<R>, path: &str) -> Result<(
 }
 
 fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<(), String> {
-    match action.trim() {
-        "toggle_live" | "start_live" => toggle_live_recording_from_shell(app),
-        "open_meetings" => {
-            show_main_window_path(app, "/meetings")?;
-            hide_tray_panel_for_app(app)
-        }
-        "open_youtube" => {
-            show_main_window_path(app, "/youtube")?;
-            hide_tray_panel_for_app(app)
-        }
-        "open_file" => {
-            show_main_window_path(app, "/file")?;
-            hide_tray_panel_for_app(app)
-        }
-        "open_settings" => {
-            show_main_window_path(app, "/settings")?;
-            hide_tray_panel_for_app(app)
-        }
+    let action = action.trim();
+    if let Some(command) = TrayMicCommand::from_action(action) {
+        return command.send(app);
+    }
+    if let Some(page) = TRAY_PAGES.iter().find(|page| page.action == action) {
+        show_main_window_path(app, page.path)?;
+        return hide_tray_panel_for_app(app);
+    }
+    match action {
         "check_updates" => {
             check_for_updates_from_tray(app);
             Ok(())
         }
         "install_update" => {
-            show_main_window_path(app, "/settings")?;
+            show_main_window_path(app, UPDATES_SETTINGS_PATH)?;
             let _ = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(app));
             hide_tray_panel_for_app(app)
         }

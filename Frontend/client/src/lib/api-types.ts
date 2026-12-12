@@ -1116,22 +1116,16 @@ export interface SettingsApiKeys {
   youtubeApiKey?: string;
 }
 
-export type OverlayVisualizerStyle = "bars" | "energy_wave" | "blue_flame";
+export const OVERLAY_VISUALIZER_STYLES = ["bars", "blue_wave", "energy_wave", "blue_flame"] as const;
+export type OverlayVisualizerStyle = (typeof OVERLAY_VISUALIZER_STYLES)[number];
 
-export interface SettingsResponse {
+interface SharedSettings {
   hotkey?: string;
-  hotkeyRaw?: string;
-  mode?: "toggle" | "push_to_talk" | string;
   defaultSttService?: string;
-  sonioxMode?: "realtime" | "async" | string;
-  sonioxRegion?: "us" | "eu" | string;
-  sonioxRealtimeModel?: string;
   sonioxAsyncModel?: string;
-  transcriptionProviderModels?: Record<string, string>;
   language?: string;
   micDevice?: string;
   favoriteMic?: string;
-  favoriteMicAvailable?: boolean;
   micAlwaysOn?: boolean;
   micAutoStopEnabled?: boolean;
   micAutoStopSilenceSeconds?: number;
@@ -1148,9 +1142,7 @@ export interface SettingsResponse {
   postProcessingEngine?: PostProcessingEngine;
   localPolishingVariant?: LocalPolishingVariant;
   postProcessingHotkey?: string;
-  postProcessingHotkeyRaw?: string;
   meetingHotkey?: string;
-  meetingHotkeyRaw?: string;
   remoteDesktopHotkeys?: boolean;
   meetingTranscriptionMode?: MeetingTranscriptionMode;
   meetingFinalProvider?: string;
@@ -1170,57 +1162,28 @@ export interface SettingsResponse {
   onnxUseGpu?: boolean;
   visualizerBarCount?: number;
   overlayVisualizerStyle?: OverlayVisualizerStyle;
-  fileUploadLimits?: FileUploadLimits;
   apiKeys?: SettingsApiKeys;
 }
 
-export interface SettingsUpdatePayload {
-  hotkey?: string;
+// Reads also expose runtime capabilities and legacy service values. Writes
+// accept only the supported modes and explicitly editable fields.
+export interface SettingsResponse extends SharedSettings {
+  hotkeyRaw?: string;
+  mode?: "toggle" | "push_to_talk" | string;
+  sonioxMode?: "realtime" | "async" | string;
+  sonioxRegion?: "us" | "eu" | string;
+  sonioxRealtimeModel?: string;
+  transcriptionProviderModels?: Record<string, string>;
+  favoriteMicAvailable?: boolean;
+  postProcessingHotkeyRaw?: string;
+  meetingHotkeyRaw?: string;
+  fileUploadLimits?: FileUploadLimits;
+}
+
+export interface SettingsUpdatePayload extends SharedSettings {
   mode?: "toggle" | "push_to_talk";
-  defaultSttService?: string;
   sonioxMode?: "realtime" | "async";
   sonioxRegion?: "us" | "eu";
-  sonioxAsyncModel?: string;
-  language?: string;
-  micDevice?: string;
-  favoriteMic?: string;
-  micAlwaysOn?: boolean;
-  micAutoStopEnabled?: boolean;
-  micAutoStopSilenceSeconds?: number;
-  segmentSpeechWithVad?: boolean;
-  debug?: boolean;
-  diagnosticLoggingEnabled?: boolean;
-  customVocab?: string;
-  summarizationPrompt?: string;
-  summarizationModel?: string;
-  autoSummarize?: boolean;
-  youtubePreferCaptions?: boolean;
-  voiceprintLibraryOptIn?: boolean;
-  postProcessingEnabled?: boolean;
-  postProcessingEngine?: PostProcessingEngine;
-  localPolishingVariant?: LocalPolishingVariant;
-  postProcessingHotkey?: string;
-  meetingHotkey?: string;
-  remoteDesktopHotkeys?: boolean;
-  meetingTranscriptionMode?: MeetingTranscriptionMode;
-  meetingFinalProvider?: string;
-  meetingAnalysisModel?: string;
-  meetingSmartTurnEnabled?: boolean;
-  meetingAutoAnalyze?: boolean;
-  meetingAecEnabled?: boolean;
-  meetingAudioRetentionDays?: number;
-  speakerDiarizationFallbackEnabled?: boolean;
-  postProcessingPrompt?: string;
-  postProcessingModel?: string;
-  postProcessingFallbackModel?: string;
-  openaiSttModel?: string;
-  openaiRealtimeSttModel?: string;
-  onnxModel?: string;
-  onnxQuantization?: string;
-  onnxUseGpu?: boolean;
-  visualizerBarCount?: number;
-  overlayVisualizerStyle?: OverlayVisualizerStyle;
-  apiKeys?: SettingsApiKeys;
 }
 
 export interface DiarizationComponentStatus {

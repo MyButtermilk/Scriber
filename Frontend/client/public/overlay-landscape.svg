@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 144" fill="none">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#b9c9d4"/>
+      <stop offset=".32" stop-color="#f8ebd3"/>
+      <stop offset=".66" stop-color="#ffbb65"/>
+    </linearGradient>
+    <radialGradient id="haze">
+      <stop stop-color="#fff5ce"/>
+      <stop offset=".52" stop-color="#ffcf82" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#ffcf82" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ffc049"/>
+      <stop offset="1" stop-color="#f76720"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="1" y2=".1">
+      <stop stop-color="#864337"/>
+      <stop offset=".46" stop-color="#d8642d"/>
+      <stop offset=".7" stop-color="#f8ab46"/>
+      <stop offset="1" stop-color="#b3361f"/>
+    </linearGradient>
+    <linearGradient id="rock" x2="1" y2=".6">
+      <stop stop-color="#334654"/>
+      <stop offset="1" stop-color="#8198a5"/>
+    </linearGradient>
+    <path id="ridge" d="M-3 47C28 49 40 77 78 79S111 68 152 77Q214 92 272 113L373 150H-3Z"/>
+    <path id="lake" d="M-2 154C62 101 114 137 190 109S276 75 294 74C329 72 342 53 366 51V154Z"/>
+    <path id="coast" d="M-4 86C46 82 48 109 96 114S144 111 188 117S230 126 260 126Q310 128 364 106V148H-4Z"/>
+  </defs>
+
+  <path fill="url(#sky)" d="M0 0h360v144H0z"/>
+  <ellipse cx="273" cy="38" rx="125" ry="81" fill="url(#haze)"/>
+  <circle cx="273" cy="31" r="15" fill="url(#sun)" stroke="#fff5dd" stroke-width=".8"/>
+  <path fill="#fffdf3" opacity=".58" d="m225 28 24-1 35 1-28 .6zM45 18l48-2 61 2-34 1zm194 18 42-1.6 43 .6-36 1.6z"/>
+  <path stroke="#30414f" stroke-linecap="round" stroke-width="1.1" d="M109 29q4-1 6 2 2-4 6-4m6-4q2 0 3 2 2-3 4-3"/>
+  <path fill="#a5a7a4" d="M0 18C36 25 43 48 82 46S127 33 169 44S201 58 239 54S310 30 360 27v77H0Z"/>
+  <path stroke="#fff2cd" fill="url(#rim)" d="M62 88C131 64 160 55 210 60S270 66 302 51Q333 34 365 37V133H62Z"/>
+  <path fill="#ae2c11" opacity=".55" d="M213 91C249 67 276 80 310 57Q341 38 365 43V117Z"/>
+  <use href="#ridge" y="-3" fill="#db9941"/>
+  <use href="#ridge" fill="url(#rock)" stroke="#ffe0a6" stroke-width=".8"/>
+  <use href="#ridge" y="12" fill="#405769"/>
+  <use href="#lake" y="-5" fill="#e1d3b6"/>
+  <use href="#lake" fill="#677a82" stroke="#fff7df" stroke-width=".8"/>
+  <use href="#lake" y="9" fill="#394b58" stroke="#8195a1" stroke-width=".75"/>
+  <use href="#lake" y="16" fill="#263544" stroke="#5d778a" stroke-width=".65"/>
+  <use href="#coast" y="-3" fill="#db9941"/>
+  <use href="#coast" fill="#182939"/>
+  <use href="#coast" y="6" fill="#10202e" stroke="#30495c"/>
+  <use href="#coast" y="19" fill="#07111d" stroke="#263b4c"/>
+</svg>

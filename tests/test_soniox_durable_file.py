@@ -32,6 +32,7 @@ class SonioxSession:
         self.fail_poll = fail_poll
         self.unknown_create = unknown_create
         self.requests = []
+        self.transcript = {"text": "durable transcript", "tokens": []}
 
     def post(self, url, **kwargs):
         self.requests.append(("POST", url))
@@ -45,9 +46,7 @@ class SonioxSession:
         self.requests.append(("GET", url))
         if self.fail_poll:
             raise TimeoutError("poll interrupted")
-        return Response(
-            {"text": "durable transcript", "tokens": []} if url.endswith("/transcript") else {"status": "completed"}
-        )
+        return Response(self.transcript if url.endswith("/transcript") else {"status": "completed"})
 
     def delete(self, url, **kwargs):
         self.requests.append(("DELETE", url))
@@ -90,6 +89,45 @@ def soniox_job(tmp_path, monkeypatch):
 
     yield store, job, source, pipeline
     store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [
+        ([{"text": "unformatted"}], "Final text."),
+        ([{"speaker": 0, "text": "Hello"}, {"text": "!"}], "[Speaker 1]: Hello!"),
+    ],
+)
+async def test_soniox_publishes_the_same_final_text_on_initial_and_cached_completion(soniox_job, tokens, expected):
+    _, _, source, make_pipeline = soniox_job
+    session = SonioxSession()
+    session.transcript = {"text": "Final text.", "tokens": tokens}
+    events = []
+    for cached in (False, True):
+        events.clear()
+        pipeline = make_pipeline(session)
+        pipeline.on_transcription = lambda text, final: events.append((text, final))
+        pipeline.on_progress = events.append
+        await pipeline._transcribe_file_direct_prepared(source, content_type="audio/mpeg", capability_prepared=True)
+        assert events[-2:] == [(expected, True), "Completed"]
+        assert events.count("Completed") == 1
+        assert pipeline.last_structured_transcript_payload == session.transcript
+        if cached:
+            assert all(method == "DELETE" for method, _ in session.requests)
+        session.requests.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transcript", [{"text": "valid", "tokens": [None]}, {"tokens": [{"text": 1}]}, {}])
+async def test_soniox_invalid_tokens_are_never_checkpointed(soniox_job, transcript):
+    _, _, source, make_pipeline = soniox_job
+    session = SonioxSession()
+    session.transcript = transcript
+    pipeline = make_pipeline(session)
+    with pytest.raises(RuntimeError, match="Soniox response"):
+        await pipeline._transcribe_file_direct_prepared(source, content_type="audio/mpeg", capability_prepared=True)
+    assert await pipeline.transcription_checkpoint.lookup(1, allow_remote=True) is None
 
 
 @pytest.mark.asyncio

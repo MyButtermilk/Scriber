@@ -35,8 +35,6 @@ class _MeetingStoreSchemaMixin:
     if TYPE_CHECKING:
         _db_path: Any
 
-        def _connect(self) -> sqlite3.Connection: ...
-
         def _write_segments(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]: ...
 
         def _meeting(self, row: sqlite3.Row) -> dict[str, Any]: ...
@@ -628,6 +626,10 @@ class _MeetingStoreSchemaMixin:
                     citations_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_meeting_chat_threads_updated
+                    ON meeting_chat_threads(meeting_id,updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_meeting_chat_messages_order
+                    ON meeting_chat_messages(thread_id,created_at,id);
                 CREATE TABLE IF NOT EXISTS meeting_deliveries (
                     id TEXT PRIMARY KEY,
                     meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,

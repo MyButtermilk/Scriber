@@ -25,6 +25,22 @@ describe("AppErrorBoundary", () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
   });
 
+  it("offers a reload after retrying a persistently failing route", () => {
+    function Unavailable(): never {
+      throw new Error("private chunk path");
+    }
+    render(
+      <LocaleProvider>
+        <AppErrorBoundary variant="route">
+          <Unavailable />
+        </AppErrorBoundary>
+      </LocaleProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByRole("button", { name: "Reload Scriber" })).toBeVisible();
+    expect(screen.getByRole("alert")).not.toHaveTextContent("private chunk path");
+  });
+
   it("keeps the surrounding shell mounted and can retry a failed route", async () => {
     let shouldThrow = true;
     const navigateHome = vi.fn();

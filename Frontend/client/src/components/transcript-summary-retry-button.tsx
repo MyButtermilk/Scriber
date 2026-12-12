@@ -1,10 +1,10 @@
 import type { MouseEvent } from "react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
@@ -28,16 +28,16 @@ export function TranscriptSummaryRetryButton({
 }: TranscriptSummaryRetryButtonProps) {
   const { t } = useI18n();
   const [isRetrying, setIsRetrying] = useState(false);
-  const { toast } = useToast();
+  const busy = useRef(false);
 
   const retrySummary = async (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
-    if (isRetrying) return;
-
+    if (busy.current) return;
+    busy.current = true;
     setIsRetrying(true);
     try {
       const response = await fetchWithTimeout(
-        apiUrl(`/api/transcripts/${transcriptId}/summarize`),
+        apiUrl(`/api/transcripts/${encodeURIComponent(transcriptId)}/summarize`),
         {
           method: "POST",
           credentials: "include",
@@ -61,8 +61,9 @@ export function TranscriptSummaryRetryButton({
         duration: 5000,
       });
     } finally {
-      onComplete?.(transcriptId);
+      busy.current = false;
       setIsRetrying(false);
+      onComplete?.(transcriptId);
     }
   };
 
@@ -71,10 +72,7 @@ export function TranscriptSummaryRetryButton({
       type="button"
       variant="outline"
       size="sm"
-      className={cn(
-        "min-h-7 max-w-full min-w-0 gap-1.5 rounded-full border-red-200 bg-red-50/95 px-2.5 text-ui-micro font-semibold text-red-700 dark:border-red-800 dark:bg-red-950/75 dark:text-red-300",
-        className,
-      )}
+      className={cn("min-w-0 max-w-full gap-1.5 px-2.5 text-ui-micro", className)}
       onClick={retrySummary}
       disabled={isRetrying}
       aria-busy={isRetrying}

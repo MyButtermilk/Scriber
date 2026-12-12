@@ -1,9 +1,13 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
+import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import { queryClient } from "@/lib/queryClient";
+import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 
 const observed = vi.hoisted(() => ({
+  handlers: new Set<(message: ScriberWebSocketMessage) => void>(),
   pageRenders: 0,
   transportRenders: 0,
   checkNow: undefined as (() => Promise<boolean>) | undefined,
@@ -27,16 +31,20 @@ vi.mock("./lib/queryClient", async () => {
   const { QueryClient } = await import("@tanstack/react-query");
   return { queryClient: new QueryClient() };
 });
+vi.mock("@/lib/settings-bootstrap", () => ({ invalidateSettingsBootstrap: vi.fn() }));
 vi.mock("@/lib/tab-data-preload", () => ({ preloadPrimaryTabData: () => undefined }));
 vi.mock("@/lib/frontend-performance", () => ({
   flushFrontendPerformanceReport: vi.fn(),
   setFrontendPerformanceReportingEnabled: vi.fn(),
 }));
 vi.mock("@/hooks/use-device-change-refresh", () => ({ useDeviceChangeRefresh: vi.fn() }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: observed.toast, dismiss: observed.dismiss }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast: observed.toast, dismiss: observed.dismiss }));
 vi.mock("@/i18n", () => ({ useI18n: () => ({ t: observed.translate }) }));
 vi.mock("@/components/theme-provider", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock("@/components/layout/AppLayout", () => ({ AppLayout: ({ children }: { children: ReactNode }) => children }));
+vi.mock("@/components/layout/AppLayout", async () => {
+  const { BackendOfflineBanner } = await import("@/components/BackendOfflineBanner");
+  return { AppLayout: BackendOfflineBanner };
+});
 vi.mock("@/components/AppErrorBoundary", () => ({
   AppErrorBoundary: ({ children }: { children: ReactNode }) => children,
 }));
@@ -45,7 +53,16 @@ vi.mock("@/components/ui/toaster", () => ({ Toaster: () => null }));
 vi.mock("@/components/ui/toast", () => ({ ToastAction: () => null }));
 vi.mock("@/components/ui/wave-physics-loader", () => ({ WavePhysicsLoader: () => null }));
 vi.mock("@/contexts/WebSocketContext", () => ({
-  useSharedWebSocket: () => ({ isConnected: false }),
+  useSharedWebSocket(handler: (message: ScriberWebSocketMessage) => void) {
+    // Match subscriptions, including cleanup. A render is not a new subscriber.
+    useEffect(() => {
+      observed.handlers.add(handler);
+      return () => {
+        observed.handlers.delete(handler);
+      };
+    }, [handler]);
+    return { isConnected: false };
+  },
   WebSocketProvider: ({ children, enabled }: { children: ReactNode; enabled: boolean }) => {
     observed.transportRenders += 1;
     return (
@@ -58,12 +75,15 @@ vi.mock("@/contexts/WebSocketContext", () => ({
 vi.mock("@/components/BackendOfflineBanner", async () => {
   const { useBackendStatus } = await import("@/hooks/use-backend-status");
   return {
-    BackendOfflineBanner: function StatusObserver() {
+    BackendOfflineBanner: function StatusObserver({ children }: { children: ReactNode }) {
       const status = useBackendStatus();
       return (
-        <output data-testid="status">
-          {status.isChecking ? "checking" : `${status.isOnline}:${status.checkCount}`}
-        </output>
+        <>
+          <output data-testid="status">
+            {status.isChecking ? "checking" : `${status.isOnline}:${status.checkCount}`}
+          </output>
+          {children}
+        </>
       );
     },
   };
@@ -106,8 +126,65 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  queryClient.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+function receive(message: ScriberWebSocketMessage) {
+  act(() => observed.handlers.forEach((handler) => handler(message)));
+}
+
+it("does not start the transport before the initial health response", async () => {
+  let reply!: (response: Response) => void;
+  observed.fetch.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      reply = resolve;
+    }),
+  );
+  render(<App />);
+  await settle();
+  expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "false");
+  await act(async () => reply(health(true)));
+  expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "true");
+});
+
+it("invalidates a burst once, including global search but keeping unrelated tabs fresh", async () => {
+  render(<App />);
+  await settle();
+  const keys = [
+    ["/api/transcripts", "first"],
+    ["/api/transcripts", "second"],
+    ["/api/transcripts", { type: "file", q: "saved" }],
+    ["/api/transcripts", { limit: 6 }],
+    ["/api/transcripts", { q: "saved", limit: 20 }],
+    ["/api/transcripts", { type: "mic" }],
+    ["/api/transcripts", "third"],
+    ["/api/meetings"],
+  ];
+  for (const key of keys) queryClient.setQueryData(key, {});
+  const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+  for (const transcriptId of ["first", "second", "first"]) {
+    receive({ type: "history_updated", apiVersion: "1", transcriptType: "file", transcriptId });
+  }
+  expect(invalidate).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(250));
+  expect(invalidate).toHaveBeenCalledTimes(1);
+  const stale = () => keys.map((key) => queryClient.getQueryState(key)?.isInvalidated);
+  expect(stale()).toEqual([true, true, true, true, true, false, false, false]);
+
+  receive({ type: "history_updated", apiVersion: "1" });
+  await act(async () => vi.advanceTimersByTimeAsync(250));
+  expect(stale()).toEqual([true, true, true, true, true, true, true, false]);
+});
+
+it("drops preloaded settings when the device inventory or persisted preferences change", async () => {
+  render(<App />);
+  await settle();
+  receive({ type: "microphones_updated", apiVersion: "1", devices: [], favoriteMicRestored: false });
+  expect(invalidateSettingsBootstrap).toHaveBeenCalledTimes(1);
+  receive({ type: "settings_updated", apiVersion: "1" });
+  expect(invalidateSettingsBootstrap).toHaveBeenCalledTimes(2);
 });
 
 it("keeps the real RuntimeShell route tree stable during checks but updates connectivity transitions", async () => {

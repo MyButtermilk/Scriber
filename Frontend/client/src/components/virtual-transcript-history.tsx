@@ -6,6 +6,7 @@ import {
   calculateHistoryRowTranslateY,
   calculateHistoryScrollMargin,
 } from "@/lib/virtual-transcript-history-layout";
+import { forgetHistoryCard, readHistoryCard } from "@/lib/transcript-history-navigation";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 
@@ -51,9 +52,9 @@ type VirtualRow<TItem> =
 
 function defaultGroupHeader(group: TranscriptHistoryGroup, itemCount: number) {
   return (
-    <div className="flex items-baseline gap-2 px-1 pb-3 pt-2">
+    <div className="flex items-baseline gap-2 px-0.5 pb-2.5 pt-1.5">
       <h3 className="font-heading text-[13px] font-semibold tracking-[-0.01em] text-foreground">{group.label}</h3>
-      <span className="text-[11px] tabular-nums text-muted-foreground">{itemCount}</span>
+      <span className="text-ui-micro tabular-nums text-muted-foreground">{itemCount}</span>
     </div>
   );
 }
@@ -82,52 +83,28 @@ function VirtualTranscriptHistoryView<TItem>({
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
 
-  const gridColumns = useMemo(
-    () => (viewMode === "grid" ? calculateHistoryGridColumns(containerWidth) : 1),
-    [containerWidth, viewMode],
-  );
+  const gridColumns = viewMode === "grid" ? calculateHistoryGridColumns(containerWidth) : 1;
 
   const rows = useMemo<Array<VirtualRow<TItem>>>(() => {
-    const indexedItems = items.map((item, index) => ({ item, index }));
-    if (!getItemGroup) {
-      const result: Array<VirtualRow<TItem>> = [];
-      for (let index = 0; index < indexedItems.length; index += gridColumns) {
-        result.push({
-          kind: "items",
-          items: indexedItems.slice(index, index + gridColumns),
-        });
+    // Group and pack cards in one pass. Appending a page no longer allocates
+    // a parallel array of all loaded items and then slices it into rows.
+    const result: VirtualRow<TItem>[] = [];
+    let header: Extract<VirtualRow<TItem>, { kind: "group" }> | undefined;
+    let row: VirtualItem<TItem>[] | undefined;
+    items.forEach((item, index) => {
+      const group = getItemGroup?.(item, index);
+      if (group && group.key !== header?.group.key) {
+        header = { kind: "group", group, itemCount: 0 };
+        result.push(header);
+        row = undefined;
       }
-      return result;
-    }
-
-    const grouped: Array<{
-      group: TranscriptHistoryGroup;
-      items: VirtualItem<TItem>[];
-    }> = [];
-    for (const entry of indexedItems) {
-      const group = getItemGroup(entry.item, entry.index);
-      const current = grouped[grouped.length - 1];
-      if (!current || current.group.key !== group.key) {
-        grouped.push({ group, items: [entry] });
-      } else {
-        current.items.push(entry);
+      if (header) header.itemCount++;
+      if (!row || row.length === gridColumns) {
+        row = [];
+        result.push({ kind: "items", items: row });
       }
-    }
-
-    const result: Array<VirtualRow<TItem>> = [];
-    for (const section of grouped) {
-      result.push({
-        kind: "group",
-        group: section.group,
-        itemCount: section.items.length,
-      });
-      for (let index = 0; index < section.items.length; index += gridColumns) {
-        result.push({
-          kind: "items",
-          items: section.items.slice(index, index + gridColumns),
-        });
-      }
-    }
+      row.push({ item, index });
+    });
     return result;
   }, [getItemGroup, gridColumns, items]);
 
@@ -181,6 +158,14 @@ function VirtualTranscriptHistoryView<TItem>({
     [rows, getItemKey],
   );
 
+  const [anchor] = useState(readHistoryCard);
+  const scrollPaddingStart = useMemo(
+    () => (anchor && scrollElement ? Math.max(0, Math.min(anchor.top, scrollElement.clientHeight - 96)) : 0),
+    [anchor, scrollElement],
+  );
+  const positionRestored = useRef(false);
+  const focusRestored = useRef(false);
+
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
     getScrollElement: () => scrollElement,
@@ -189,14 +174,45 @@ function VirtualTranscriptHistoryView<TItem>({
       if (row?.kind === "group") return estimateGroupHeaderHeight;
       return viewMode === "grid" ? estimateGridRowHeight : estimateListRowHeight;
     },
-    overscan: 6,
+    // Overscan by approximate travel distance. A grid row is 2–3 times
+    // taller than an ordinary result and can contain several cards.
+    overscan: viewMode === "grid" ? 3 : 6,
     scrollMargin,
+    scrollPaddingStart,
     getItemKey: getRowKey,
   });
 
   useEffect(() => {
+    // Measured sizes belong to stable row keys. Clear them when a row
+    // can wrap differently, never just because another page arrived.
     virtualizer.measure();
-  }, [gridColumns, items.length, rows.length, viewMode, virtualizer]);
+  }, [containerWidth, viewMode, virtualizer]);
+
+  const virtualRows = virtualizer.getVirtualItems();
+
+  // Let the virtualizer keep the item aligned as it measures the rows above
+  // it. The saved row index may be stale after a resize or new recordings.
+  useLayoutEffect(() => {
+    if (!anchor || focusRestored.current || !scrollElement || !containerWidth || !virtualRows.length) return;
+    if (!positionRestored.current) {
+      positionRestored.current = true;
+      forgetHistoryCard();
+      const row = rows.findIndex(
+        (entry) =>
+          entry.kind === "items" && entry.items.some(({ item, index }) => getItemKey(item, index) === anchor.id),
+      );
+      if (row < 0) {
+        focusRestored.current = true;
+        return;
+      }
+      virtualizer.scrollToIndex(row, { align: "start" });
+    }
+    const cards = containerRef.current?.querySelectorAll<HTMLElement>("[data-history-id]") ?? [];
+    const frame = Array.from(cards).find((element) => element.dataset.historyId === anchor.id);
+    if (!frame) return;
+    focusRestored.current = true;
+    frame.querySelector<HTMLElement>("h3 button")?.focus({ preventScroll: true });
+  }, [anchor, containerWidth, getItemKey, rows, scrollElement, virtualizer, virtualRows]);
 
   const loadNextPage = useCallback(() => {
     if (!hasMore || isLoadingMore || loadInFlightRef.current) return;
@@ -241,7 +257,6 @@ function VirtualTranscriptHistoryView<TItem>({
     return () => observer.disconnect();
   }, [hasMore, loadNextPage, scrollElement]);
 
-  const virtualRows = virtualizer.getVirtualItems();
   const lastVirtualIndex = virtualRows.length ? virtualRows[virtualRows.length - 1].index : -1;
 
   useEffect(() => {
@@ -295,7 +310,7 @@ function VirtualTranscriptHistoryView<TItem>({
                 </div>
               ) : (
                 row.items.map(({ item, index }) => (
-                  <div key={getItemKey(item, index)} className="pb-4 [&>*]:!mb-0">
+                  <div key={getItemKey(item, index)} className="pb-2 [&>*]:!mb-0">
                     {renderItem(item, index)}
                   </div>
                 ))
@@ -305,14 +320,16 @@ function VirtualTranscriptHistoryView<TItem>({
         })}
       </div>
 
-      <div ref={loadMoreRef} className="flex h-12 items-center justify-center" aria-live="polite">
-        {isLoadingMore && (
-          <>
-            <WavePhysicsLoader size="inline" />
-            <span className="sr-only">{t("Loading more transcripts")}</span>
-          </>
-        )}
-      </div>
+      {hasMore && (
+        <div ref={loadMoreRef} className="flex h-12 items-center justify-center" aria-live="polite">
+          {isLoadingMore && (
+            <>
+              <WavePhysicsLoader size="inline" />
+              <span className="sr-only">{t("Loading more transcripts")}</span>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

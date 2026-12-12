@@ -51,12 +51,19 @@ async def test_text_fallback_skips_optional_local_diarizer(monkeypatch, tmp_path
 @pytest.mark.asyncio
 async def test_transcript_detail_restores_durable_fallback_notice(tmp_path):
     controller = ScriberWebController(asyncio.get_running_loop())
+    warning = {"code": "overlap_conflicting_words", "leftPartIndex": 0, "rightPartIndex": 1, "startMs": 1, "endMs": 5}
     controller._transcript_artifacts = SimpleNamespace(
-        get_head=lambda _id: SimpleNamespace(artifact_id="head"),
-        get_artifact=lambda _id: SimpleNamespace(attempt_id="attempt"),
-        get_stage_result=lambda _id: SimpleNamespace(
-            evidence={"diarizationFallback": "diarization_unavailable", "private": "not public"}
-        ),
+        get_completion_evidence=lambda _id: {
+            "diarizationFallback": "diarization_unavailable",
+            "private": "not public",
+            "chunkBoundaryWarnings": [
+                {**warning, "private": "not public"},
+                {**warning, "endMs": -1},
+                {**warning, "startMs": True},
+                {**warning, "code": []},
+                None,
+            ],
+        },
     )
     with (
         patch.object(controller, "_get_history_record", return_value=None),
@@ -64,6 +71,7 @@ async def test_transcript_detail_restores_durable_fallback_notice(tmp_path):
     ):
         detail = await controller.get_transcript("fallback")
     assert detail["diarizationFallback"] == "diarization_unavailable"
+    assert detail["chunkBoundaryWarnings"] == [warning]
     assert "private" not in detail
 
 

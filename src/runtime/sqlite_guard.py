@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import weakref
+from contextlib import suppress
+from pathlib import Path
 from typing import Any, cast
 
 from loguru import logger
@@ -114,3 +117,58 @@ class GuardedConnection(sqlite3.Connection):
             super().close()
         finally:
             self.usage_lock.release()
+
+
+def _close_connections(connections: list[sqlite3.Connection]) -> None:
+    for connection in connections:
+        with suppress(Exception):
+            connection.close()
+
+
+class ThreadLocalSQLiteStore:
+    """Keep one guarded WAL connection per worker and store, including across reopen."""
+
+    def __init__(
+        self, path: Path, *, foreign_keys: bool = False, explicit_transactions: bool = False, timeout: float = 30.0
+    ) -> None:
+        self._db_path = path
+        self._timeout = timeout
+        self._foreign_keys = foreign_keys
+        self._explicit_transactions = explicit_transactions
+        self._local = threading.local()
+        self._connections: list[sqlite3.Connection] = []
+        self._connections_lock = threading.Lock()
+        # A bound method would keep the store itself alive.
+        weakref.finalize(self, _close_connections, self._connections)
+
+    def _connect(self) -> sqlite3.Connection:
+        cached = getattr(self._local, "conn", None)
+        if cached is not None:
+            return cached
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self._db_path, timeout=self._timeout, check_same_thread=False, factory=GuardedConnection)
+        try:
+            if self._explicit_transactions:
+                conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            if self._foreign_keys:
+                conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA cache_size=-512")
+        except BaseException:
+            conn.close()
+            raise
+        with self._connections_lock:
+            self._connections.append(conn)
+            self._local.conn = conn
+        return conn
+
+    def close(self) -> None:
+        with self._connections_lock:
+            # Retire every thread's cache at once. A later call can safely
+            # reopen while an old connection is finishing a transaction.
+            self._local = threading.local()
+            pending = self._connections.copy()
+            self._connections.clear()
+        _close_connections(pending)

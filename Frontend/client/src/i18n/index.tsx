@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AppLocale, TranslationValues } from "@/i18n/types";
 import { dateFormatter, numberFormatter, resetDateFormatters } from "./formatters";
 
@@ -8,8 +8,8 @@ export const LANGUAGE_STORAGE_KEY = "scriber-ui-locale";
 
 type TranslationCatalog = Readonly<Record<string, string>>;
 
-let germanTranslations: TranslationCatalog = {};
-let germanTranslationsPromise: Promise<TranslationCatalog> | null = null;
+let germanTranslations: TranslationCatalog | undefined;
+let germanTranslationsPromise: Promise<void> | null = null;
 
 const LOCALE_TAGS: Record<AppLocale, string> = {
   de: "de-DE",
@@ -49,7 +49,7 @@ async function syncDesktopLocale(locale: AppLocale): Promise<void> {
   }
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("set_ui_locale", { locale });
+    if (locale === currentLocale) await invoke("set_ui_locale", { locale });
   } catch (error) {
     console.debug("Desktop interface locale update failed.", error);
   }
@@ -78,12 +78,16 @@ function preferredLocale(): AppLocale {
 
 let currentLocale: AppLocale = preferredLocale();
 
-async function loadLocaleCatalog(locale: AppLocale): Promise<void> {
-  if (locale !== "de" || Object.keys(germanTranslations).length > 0) {
-    return;
-  }
-  germanTranslationsPromise ??= import("@/i18n/translations/de").then((module) => module.germanTranslations);
-  germanTranslations = await germanTranslationsPromise;
+function loadLocaleCatalog(locale: AppLocale): Promise<void> {
+  if (locale !== "de" || germanTranslations) return Promise.resolve();
+  germanTranslationsPromise ??= import("@/i18n/translations/de")
+    .then((module) => {
+      germanTranslations = module.germanTranslations;
+    })
+    .finally(() => {
+      germanTranslationsPromise = null;
+    });
+  return germanTranslationsPromise;
 }
 
 // The app bootstrap awaits this for the initial locale. English starts
@@ -113,7 +117,7 @@ export function translate(locale: AppLocale, source: string, values?: Translatio
     });
   }
   const template =
-    locale === "de" && Object.prototype.hasOwnProperty.call(germanTranslations, source)
+    locale === "de" && germanTranslations && Object.prototype.hasOwnProperty.call(germanTranslations, source)
       ? germanTranslations[source]
       : source;
   return interpolate(template, values);
@@ -206,6 +210,7 @@ interface I18nContextValue {
   locale: AppLocale;
   localeTag: string;
   setLocale: (locale: AppLocale) => void;
+  localeLoadFailed: boolean;
   toggleLocale: () => void;
   t: (source: string, values?: TranslationValues) => string;
   formatDate: (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => string;
@@ -222,27 +227,35 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
     window.addEventListener("focus", resetDateFormatters);
     return () => window.removeEventListener("focus", resetDateFormatters);
   }, []);
-  const [locale, setLocaleState] = useState<AppLocale>(() => preferredLocale());
-
-  const setLocale = useCallback((nextLocale: AppLocale) => {
-    const activateLocale = () => {
+  const [locale, setLocaleState] = useState<AppLocale>(() =>
+    preferredLocale() === "de" && germanTranslations ? "de" : "en",
+  );
+  // The main, tray and overlay windows can all change language while the
+  // dictionary is loading. Only the most recent choice may publish or persist.
+  const [localeLoadFailed, setLocaleLoadFailed] = useState(false);
+  const choice = useRef<{ locale: AppLocale } | null>(null);
+  const setLocale = useCallback((nextLocale: AppLocale, persist = true) => {
+    const request = { locale: nextLocale };
+    choice.current = request;
+    setLocaleLoadFailed(false);
+    function activate() {
+      if (choice.current !== request) return;
       currentLocale = nextLocale;
       setLocaleState(nextLocale);
-      writeStoredLocale(nextLocale);
-    };
-    if (nextLocale === "de" && Object.keys(germanTranslations).length === 0) {
-      void loadLocaleCatalog(nextLocale)
-        .then(activateLocale)
-        .catch((error) => {
-          console.debug("Interface translation catalog could not be loaded.", error);
-        });
-      return;
+      if (persist) writeStoredLocale(nextLocale);
     }
-    activateLocale();
+    if (nextLocale === "de" && !germanTranslations) {
+      void loadLocaleCatalog(nextLocale).then(activate, (error) => {
+        if (choice.current !== request) return;
+        choice.current = null;
+        setLocaleLoadFailed(true);
+        console.debug("Interface translation catalog could not be loaded.", error);
+      });
+    } else activate();
   }, []);
 
   const toggleLocale = useCallback(() => {
-    setLocale(locale === "de" ? "en" : "de");
+    setLocale((choice.current?.locale ?? locale) === "de" ? "en" : "de");
   }, [locale, setLocale]);
 
   useEffect(() => {
@@ -253,21 +266,17 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === LANGUAGE_STORAGE_KEY && isAppLocale(event.newValue)) {
-        const nextLocale = event.newValue;
-        void loadLocaleCatalog(nextLocale)
-          .then(() => {
-            currentLocale = nextLocale;
-            setLocaleState(nextLocale);
-          })
-          .catch((error) => {
-            console.debug("Interface translation catalog could not be loaded.", error);
-          });
-      }
+      if (event.key === LANGUAGE_STORAGE_KEY && isAppLocale(event.newValue)) setLocale(event.newValue, false);
     };
     window.addEventListener("storage", handleStorage);
-    return () => window.removeEventListener("storage", handleStorage);
-  }, []);
+    // A second window may have changed the preference during bootstrap.
+    const latest = preferredLocale();
+    if (!choice.current && latest !== currentLocale) setLocale(latest, false);
+    return () => {
+      choice.current = null;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [setLocale]);
 
   const t = useCallback((source: string, values?: TranslationValues) => translate(locale, source, values), [locale]);
 
@@ -298,6 +307,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
     () => ({
       locale,
       localeTag: LOCALE_TAGS[locale],
+      localeLoadFailed,
       setLocale,
       toggleLocale,
       t,
@@ -314,6 +324,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       formatNumber,
       formatRelativeDate,
       locale,
+      localeLoadFailed,
       setLocale,
       t,
       toggleLocale,

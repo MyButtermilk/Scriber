@@ -1,11 +1,38 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const meetingsTranslations = {
-  "3-second local test. No audio is saved or uploaded.": "3 Sekunden lokal testen. Der Ton wird weder gespeichert noch hochgeladen.",
+  "Cancel loading sample": "Laden der Hörprobe abbrechen",
+  "Names you enter apply only to this meeting. Saved voices and email recipients stay the same.":
+    "Eingegebene Namen gelten nur hier. Stimmprofile und E-Mail-Empfänger bleiben unverändert.",
+  "Confirm a participant to use their name. Only people from the calendar event can receive an email.":
+    "Bestätige die Zuordnung zu einer Person. Als Empfänger kommen nur Teilnehmende aus dem Kalendereintrag infrage.",
+  "Request AI suggestions for speaker names?": "KI-Vorschläge für Sprechernamen anfordern?",
+  "Scriber sends short transcript excerpts and participant names to {{model}}. Outlook email addresses are not sent. Your provider may charge for this request.":
+    "Scriber sendet kurze Textauszüge und Namen von Teilnehmenden an {{model}}. Outlook-E-Mail-Adressen werden nicht übermittelt. Der Anbieter kann die Anfrage berechnen.",
+  "Every suggestion stays unconfirmed until you approve it.": "Du entscheidest über jeden Vorschlag einzeln.",
+  "Request suggestions": "Vorschläge anfordern",
+  "Unnamed voice profile": "Unbenanntes Stimmprofil",
+  "Merge permanently": "Dauerhaft zusammenführen",
+  "Choose two profiles for the same person. Scriber permanently combines their voice samples and future matches.":
+    "Wähle zwei Profile derselben Person. Scriber fasst ihre Stimmproben und künftigen Zuordnungen dauerhaft zusammen.",
+  "Participant or name…": "Person oder Name …",
+  "Person, team or room": "Person, Team oder Raum",
+  "Clear assignment": "Zuordnung lösen",
+  "Confirm removal": "Entfernen bestätigen",
+  "Renaming this profile updates existing automatic matches and future voice matches. Manual names stay the same.":
+    "Dieser Profilname gilt auch für bisherige und künftige automatische Zuordnungen. Manuell vergebene Namen bleiben erhalten.",
+  "This name replaces any participant link for this speaker in this meeting. Saved voices and email recipients stay the same.":
+    "Der Name ersetzt in diesem Meeting die bisherige Zuordnung zur Person. Stimmprofile und E-Mail-Empfänger bleiben unverändert.",
+  "Move this speaker’s samples to a new voice profile? Manual names stay the same.":
+    "Die Hörproben dieses Sprechers in ein neues Stimmprofil verschieben? Manuell vergebene Namen bleiben erhalten.",
+  "Separate voice": "Stimme trennen",
+  "Save profile name": "Profilnamen speichern",
+  "3-second local test. No audio is saved or uploaded.":
+    "3 Sekunden lokal testen. Der Ton wird weder gespeichert noch hochgeladen.",
   "Speak now. Listen for the test sound.": "Sprich jetzt und achte auf den Testton.",
   "Speak and play audio on the selected output.": "Sprich jetzt und spiele Ton über das gewählte Gerät ab.",
-  "Quiet": "Leise",
-  "No recent level": "Keine aktuellen Pegeldaten",
+  Quiet: "Leise",
+  "No recent level": "Kein Messwert",
   "Waiting for audio": "Warte auf Audio",
   "Return to recording": "Zurück zur Aufnahme",
   "Checking audio for three seconds…": "Audiotest läuft für drei Sekunden…",
@@ -140,7 +167,7 @@ export const meetingsTranslations = {
   "Download started": "Download gestartet",
   "Draft attachment": "Entwurfsanhang",
   "Due {{date}}": "Fällig am {{date}}",
-  "Duplicate speaker identity to merge": "Zusammenzuführende doppelte Sprecheridentität",
+  "Duplicate speaker identity to merge": "Doppeltes Profil",
   "Duration checked during import": "Dauer wird beim Import geprüft",
   "Echo reduction": "Echoreduzierung",
   Edit: "Bearbeiten",
@@ -187,7 +214,8 @@ export const meetingsTranslations = {
   "Finish the Live Mic recording first.": "Beende zuerst die Live-Mikrofon-Aufnahme.",
   "Finish “{{title}}” first.": "Beende zuerst „{{title}}“.",
   "Finishing the recording safely": "Aufnahme wird sicher abgeschlossen",
-  "First safety save at 0:30": "Erste Sicherung bei 0:30",
+  "First save at {{time}}": "Erste Sicherung bei {{time}}",
+  "First save not yet confirmed": "Erste Sicherung noch nicht bestätigt",
   "Folder could not be opened": "Der Ordner konnte nicht geöffnet werden",
   "For example: Project team or Berlin room": "Zum Beispiel: Projektteam oder Raum Berlin",
   "For meetings over 60 minutes, choose a transcription option that includes speaker names.":
@@ -246,6 +274,8 @@ export const meetingsTranslations = {
   "Meeting control failed": "Die Meeting-Steuerung ist fehlgeschlagen",
   "Meeting could not be deleted": "Das Meeting konnte nicht gelöscht werden",
   "Meeting could not be loaded.": "Das Meeting konnte nicht geladen werden.",
+  "The meeting could not be refreshed. You can still review the last loaded version.":
+    "Das Meeting konnte nicht aktualisiert werden. Du siehst den zuletzt geladenen Stand.",
   "Meeting could not be processed again": "Das Meeting konnte nicht erneut verarbeitet werden",
   "Meeting could not be recovered": "Das Meeting konnte nicht wiederhergestellt werden",
   "Meeting could not start": "Das Meeting konnte nicht gestartet werden",
@@ -253,6 +283,10 @@ export const meetingsTranslations = {
   "Meeting deleted": "Meeting gelöscht",
   "Meeting elapsed time {{time}}": "Verstrichene Meeting-Zeit: {{time}}",
   "Meeting history could not be loaded.": "Der Meeting-Verlauf konnte nicht geladen werden.",
+  "Filter saved meetings": "Gespeicherte Meetings filtern",
+  "Filter by title…": "Nach Titel filtern…",
+  "{{matches}} of {{loaded}} loaded meetings": "{{matches}} von {{loaded}} geladenen Meetings",
+  "Load older meetings to include them in the filter.": "Lade ältere Meetings, um auch diese zu durchsuchen.",
   "Saved meetings": "Gespeicherte Meetings",
   Meeting: "Meeting",
   "Meeting import canceled": "Meeting-Import abgebrochen",
@@ -264,7 +298,7 @@ export const meetingsTranslations = {
   "Meeting recording controls": "Steuerung der Meeting-Aufnahme",
   "Meeting recording requires the installed Windows app and its private audio sidecar. History and notes remain available.":
     "Für die Meeting-Aufnahme sind die installierte Windows-App und ihr privater Audio-Sidecar erforderlich. Verlauf und Notizen bleiben verfügbar.",
-  "Meeting sample": "Meeting-Beispiel",
+  "Meeting sample": "Meeting-Hörprobe",
   "Meeting title": "Meeting-Titel",
   "Meeting transcript segments": "Meeting-Transkriptsegmente",
   "Meeting workspace": "Meeting-Arbeitsbereich",
@@ -273,7 +307,7 @@ export const meetingsTranslations = {
   "Playback review actions": "Aktionen für die Wiedergabeprüfung",
   "Transcript filters": "Transkriptfilter",
   "Merge duplicate speaker identities": "Doppelte Sprecheridentitäten zusammenführen",
-  "Merge these speaker identities permanently?": "Diese Sprecheridentitäten dauerhaft zusammenführen?",
+  "Merge these speaker identities permanently?": "Stimmprofile dauerhaft zusammenführen?",
   "Mic and system audio are recording": "Mikrofon- und Systemaudio werden aufgenommen",
   "Microsoft needs you to sign in again. Your saved meetings remain unchanged.":
     "Microsoft verlangt eine erneute Anmeldung. Deine gespeicherten Meetings bleiben unverändert.",
@@ -323,8 +357,10 @@ export const meetingsTranslations = {
   Notes: "Notizen",
   "Notes are timestamped and retained with this meeting.":
     "Notizen erhalten Zeitstempel und werden mit diesem Meeting aufbewahrt.",
-  "Notes autosave and AI regeneration never overwrites them.":
-    "Notizen werden automatisch gespeichert und bei einer erneuten KI-Erstellung nie überschrieben.",
+  "Notes save automatically.": "Notizen werden automatisch gespeichert.",
+  "Play note at {{time}}": "Zur Notiz bei {{time}} springen und abspielen",
+  "Unsaved. Shorten this note to 48 KiB or copy the text before leaving.":
+    "Nicht gespeichert. Kürze die Notiz auf 48 KiB oder kopiere den Text, bevor du diese Ansicht verlässt.",
   "Nothing clear enough was found in the transcript.": "Im Transkript wurde nichts ausreichend Eindeutiges gefunden.",
   "Nothing was changed. Try again.": "Es wurde nichts geändert. Versuche es erneut.",
   "Only the first calendar entries for today are shown. Refresh after Outlook changes to get the latest list.":
@@ -356,7 +392,6 @@ export const meetingsTranslations = {
   "Pick the calendar event for {{account}}.": "Wähle den Kalendertermin für {{account}} aus.",
   "Pick the calendar event that belongs to this recording.":
     "Wähle den Kalendertermin aus, der zu dieser Aufnahme gehört.",
-  "Play sample": "Beispiel abspielen",
   "Play a 5 to 8 second sample from this speaker": "Eine 5 bis 8 Sekunden lange Hörprobe dieses Sprechers abspielen",
   "Play the short sample stored for this saved voice": "Das kurze Beispiel dieser gespeicherten Stimme abspielen",
   "Play transcript segment from {{start}} to {{end}}": "Transkriptsegment von {{start}} bis {{end}} abspielen",
@@ -373,8 +408,11 @@ export const meetingsTranslations = {
   "Process again": "Erneut verarbeiten",
   "Process this meeting again": "Dieses Meeting erneut verarbeiten",
   "Profile unavailable": "Profil nicht verfügbar",
-  "Protected through {{time}} · {{age}} · {{current}}/{{expected}} audio sources":
-    "Bis {{time}} gesichert · {{age}} · {{current}}/{{expected}} Audioquellen",
+  "Saved through {{time}} · {{age}}": "Gesichert bis {{time}} · {{age}}",
+  "Last confirmed save at {{time}}": "Letzte Sicherung bei {{time}}",
+  "{{tracks}} saved": "{{tracks}} gesichert",
+  "{{current}}/{{expected}} audio tracks": "{{current}}/{{expected}} Tonspuren",
+  "{{time}} · {{age}} · {{tracks}}": "{{time}} · {{age}} · {{tracks}}",
   "Raw-to-clean microphone energy while system audio was active · {{seconds}}s measured.":
     "Energieverhältnis vom unbearbeiteten zum bereinigten Mikrofon bei aktivem Systemaudio · {{seconds}} s gemessen.",
   "Ready for a long meeting": "Bereit für ein langes Meeting",
@@ -420,7 +458,7 @@ export const meetingsTranslations = {
   "Saved audio is unavailable": "Gespeichertes Audio ist nicht verfügbar",
   "Saved in {{folder}}": "In {{folder}} gespeichert",
   "the folder you chose": "den ausgewählten Ordner",
-  "Saved sample": "Gespeichertes Beispiel",
+  "Saved sample": "Stimmprobe",
   "Saved voice": "Gespeicherte Stimme",
   "Saved voice and account matches run first on this device.":
     "Gespeicherte Stimmen und Kontozuordnungen werden zuerst auf diesem Gerät geprüft.",
@@ -445,14 +483,20 @@ export const meetingsTranslations = {
     "Scriber zeigt den zuletzt gespeicherten Kalender an. Neuere Outlook-Änderungen fehlen möglicherweise.",
   "Scriber requests read-only calendar access and never receives your Microsoft password.":
     "Scriber fordert nur lesenden Kalenderzugriff an und erhält niemals dein Microsoft-Passwort.",
-  "Scriber will keep {{target}} and merge {{source}} into it. Their saved voice samples and future matches become one identity. This cannot be undone automatically.":
-    "Scriber behält {{target}} bei und führt {{source}} damit zusammen. Die gespeicherten Stimmbeispiele und zukünftigen Zuordnungen werden zu einer Identität. Dies kann nicht automatisch rückgängig gemacht werden.",
+  "Future voice matches and both sets of samples will belong to the kept profile. This cannot be undone automatically.":
+    "Das verbleibende Profil übernimmt alle Stimmproben und künftigen Zuordnungen. Das lässt sich nicht automatisch rückgängig machen.",
   "Search this meeting transcript": "Dieses Meeting-Transkript durchsuchen",
   "Search match": "Suchtreffer",
   "Open full brief": "Vollständige Zusammenfassung öffnen",
-  "Speaker names and samples": "Sprechernamen und Beispiele",
+  "Speaker names and samples": "Sprechernamen und Hörproben",
+  "{{count}} speaker": "{{count}} Sprecher",
   "{{count}} speakers": "{{count}} Sprecher",
-  "Search transcript, speaker, or phrase": "Transkript, Sprecher oder Formulierung durchsuchen",
+  "Search transcript, speaker, or phrase": "Text oder Sprecher suchen",
+  Filters: "Filter",
+  "No passages match these filters.": "Für diese Filter gibt es keine Textstellen.",
+  "save time unavailable": "Speicherzeit unbekannt",
+  "capture paused": "Aufnahme pausiert",
+  "just now": "gerade eben",
   "All speakers": "Alle Sprecher",
   "After 60 minutes": "Nach 60 Minuten",
   Bookmark: "Marke",
@@ -489,7 +533,7 @@ export const meetingsTranslations = {
   "Speak normally during the 3-second test. Scriber also plays a short sound through your speakers. Nothing is saved or uploaded.":
     "Sprich während des 3-Sekunden-Tests normal. Scriber gibt außerdem einen kurzen Ton über deine Lautsprecher wieder. Es wird nichts gespeichert oder hochgeladen.",
   "Speaker could not be separated": "Der Sprecher konnte nicht getrennt werden",
-  "Speaker identity to keep": "Beizubehaltende Sprecheridentität",
+  "Speaker identity to keep": "Profil behalten",
   "Speaker loopback": "Lautsprecher-Rückführung",
   "Speaker matches are being refreshed": "Sprecherzuordnungen werden aktualisiert",
   "Speaker matches refreshed": "Sprecherzuordnungen aktualisiert",
@@ -563,8 +607,8 @@ export const meetingsTranslations = {
   "This transcription option cannot process a recording this long. Choose another option in Meeting settings.":
     "Diese Transkriptionsoption kann eine so lange Aufnahme nicht verarbeiten. Wähle in den Meeting-Einstellungen eine andere Option aus.",
   "This transcription option has reached its time limit": "Diese Transkriptionsoption hat ihr Zeitlimit erreicht",
-  "To preserve the only saved Voice Library name, Scriber adjusted the merge direction.":
-    "Um den einzigen gespeicherten Namen aus der Stimmbibliothek zu erhalten, hat Scriber die Richtung der Zusammenführung angepasst.",
+  "The profiles changed order to keep the only saved name.":
+    "Scriber hat die Reihenfolge getauscht, damit der einzige gespeicherte Name erhalten bleibt.",
   "To · from linked Outlook event": "An · aus verknüpftem Outlook-Termin",
   "Today in Outlook": "Heute in Outlook",
   "Today's Outlook meetings": "Heutige Outlook-Meetings",
@@ -611,7 +655,7 @@ export const meetingsTranslations = {
   Update: "Aktualisieren",
   "Updates Settings too": "Aktualisiert auch die Einstellungen",
   "Use no calendar event": "Keinen Kalendertermin verwenden",
-  "Use suggestion": "Vorschlag verwenden",
+  "Use suggestion": "Übernehmen",
   Used: "Verwendet",
   "Uses the latest saved Voice Library names and participant context. Transcript wording, audio, notes, summary, and action items stay unchanged. Suggested people still require your confirmation.":
     "Verwendet die neuesten gespeicherten Namen aus der Stimmbibliothek und den Kontext der Teilnehmenden. Wortlaut des Transkripts, Audio, Notizen, Zusammenfassung und Aufgaben bleiben unverändert. Vorgeschlagene Personen müssen weiterhin von dir bestätigt werden.",
@@ -622,7 +666,7 @@ export const meetingsTranslations = {
   "Webhook delivered": "Webhook übermittelt",
   "Webhook delivery failed": "Webhook-Übermittlung fehlgeschlagen",
   "Webhook preview failed": "Webhook-Vorschau fehlgeschlagen",
-  "Weekly product sync": "Wöchentliche Produktbesprechung",
+  "Weekly product sync": "Wochenbesprechung",
   "What did we decide about the launch?": "Was haben wir zum Start beschlossen?",
   "What happens": "Was passiert",
   "What matters now": "Was jetzt wichtig ist",
@@ -639,8 +683,12 @@ export const meetingsTranslations = {
   "Your existing meeting setup is unchanged. Refresh the calendar to try again.":
     "Deine bestehende Meeting-Konfiguration bleibt unverändert. Aktualisiere den Kalender, um es erneut zu versuchen.",
   "Your first meeting will appear here.": "Dein erstes Meeting wird hier angezeigt.",
+  "Record a meeting or import existing audio to review it here.":
+    "Nimm ein Meeting auf oder importiere eine vorhandene Aufnahme.",
+  "No matching meetings in the loaded list": "Kein Treffer in den geladenen Meetings",
   "Your microphone": "Dein Mikrofon",
-  "Your notes remain separate from generated outputs.": "Deine Notizen bleiben von erzeugten Ergebnissen getrennt.",
+  "Your notes remain separate from generated outputs.":
+    "Deine Notizen bleiben erhalten, wenn du eine neue Zusammenfassung erstellst.",
   "Your recording is saved every 30 seconds and can continue for up to 5 hours. The final transcript starts after you stop.":
     "Deine Aufnahme wird alle 30 Sekunden gesichert und kann bis zu 5 Stunden dauern. Das endgültige Transkript wird nach dem Beenden erstellt.",
   "about ${{cost}} per meeting hour": "etwa {{cost}} $ pro Meetingstunde",

@@ -13,15 +13,14 @@ const { history, request, navigate, view } = vi.hoisted(() => ({
   view: { mode: "list" as "grid" | "list" },
 }));
 
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: vi.fn() }) }));
-vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
+vi.mock("@/hooks/use-toast", () => ({ toast: vi.fn() }));
+vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path, isTauriRuntime: () => false }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: request }));
 vi.mock("wouter", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wouter")>()),
   useLocation: () => ["/youtube", navigate],
 }));
 vi.mock("@/lib/queryClient", () => ({ apiRequest: vi.fn(async () => new Response("{}")) }));
-vi.mock("@/hooks/use-transcript-auto-refresh", () => ({ useTranscriptAutoRefresh: () => ({ isWsConnected: true }) }));
 vi.mock("@/hooks/use-transcript-history-panel-state", () => ({
   useTranscriptHistoryPanelState: () => ({
     debouncedSearch: "",
@@ -143,6 +142,86 @@ describe("YouTube page", () => {
     page.unmount();
     await act(async () => finish(Response.json({ content: "Late text" })));
     expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("reads a pasted link only after the user asks, without searching or transcribing", async () => {
+    const readText = vi.fn().mockResolvedValue(" https://youtu.be/abcdefghijk ");
+    vi.stubGlobal("navigator", { ...window.navigator, clipboard: { readText } });
+    mount();
+    expect(readText).not.toHaveBeenCalled();
+    const input = screen.getByLabelText("YouTube URL or search terms");
+    fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
+    await waitFor(() => expect(input).toHaveValue("https://youtu.be/abcdefghijk"));
+    expect(input).toHaveFocus();
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).toHaveValue("");
+  });
+
+  it.each(["personal clipboard text", "https://youtube.com.example.org/video", "https://user:pass@youtube.com/video"])(
+    "keeps unrelated or credentialed clipboard values out of the query (%#)",
+    async (value) => {
+      vi.stubGlobal("navigator", { ...window.navigator, clipboard: { readText: async () => value } });
+      mount();
+      fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
+      await screen.findByText("No YouTube link found on the clipboard.");
+      expect(document.body.textContent).not.toContain(value);
+      expect(screen.getByLabelText("YouTube URL or search terms")).toHaveValue("");
+      expect(request).not.toHaveBeenCalled();
+      expect(window.location.search).toBe("");
+    },
+  );
+
+  it("ignores clipboard results after typing and keeps focus after clearing", async () => {
+    let finish!: (value: string) => void;
+    const readText = () =>
+      new Promise<string>((resolve) => {
+        finish = resolve;
+      });
+    vi.stubGlobal("navigator", { ...window.navigator, clipboard: { readText } });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
+    const input = screen.getByLabelText("YouTube URL or search terms");
+    fireEvent.change(input, { target: { value: "my search" } });
+    await act(async () => finish("https://youtu.be/abcdefghijk"));
+    expect(input).toHaveValue("my search");
+    fireEvent.click(screen.getByRole("button", { name: "Clear YouTube search" }));
+    expect(input).toHaveFocus();
+  });
+
+  it("separates video playback from transcript navigation and skips untrusted sources", () => {
+    history.push(
+      video({ sourceUrl: "https://youtu.be/abcdefghijk" }),
+      video({ id: "two", title: "Unknown source", sourceUrl: "https://falseyoutube.com/watch" }),
+    );
+    mount();
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+    const link = screen.getByRole("link", { name: "Open A video on YouTube" });
+    link.addEventListener("click", (event) => event.preventDefault(), { once: true });
+    fireEvent.click(link);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "A video" }));
+    expect(navigate.mock.calls[0][0]).toBe("/transcript/video");
+  });
+
+  it("lets the user review a source before an explicit transcription start", async () => {
+    const url = "https://youtu.be/abcdefghijk";
+    request.mockResolvedValueOnce(Response.json({ items: [{ videoId: "abcdefghijk", title: "Short film", url }] }));
+    request.mockResolvedValueOnce(Response.json({ id: "created" }));
+    mount();
+    findVideo("film");
+    fireEvent.click(await screen.findByText("Short film"));
+    const link = screen.getByRole("link", { name: "Open Short film on YouTube" });
+    expect(link).toHaveAttribute("href", url);
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    link.addEventListener("click", (event) => event.preventDefault(), { once: true });
+    fireEvent.click(link);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("combobox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Start transcription for Short film" }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/transcript/created"));
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
   it("clears results together with the search field", async () => {
@@ -322,7 +401,7 @@ describe("YouTube page", () => {
     expect(find).toBeDisabled();
     fireEvent.change(screen.getByLabelText("YouTube URL or search terms"), { target: { value: "hit" } });
     expect(find).toBeEnabled();
-    expect(find).toHaveClass("ui-cta--sheen");
+    expect(find).toHaveAttribute("type", "submit");
     fireEvent.click(find);
     await waitFor(() => expect(screen.getByText("Search hit")).toBeInTheDocument());
     const published = screen.getByText(formatRelativeDateLabel("en", publishedAt, { time: false }));

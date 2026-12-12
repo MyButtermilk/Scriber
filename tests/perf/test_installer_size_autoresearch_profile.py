@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 from dataclasses import FrozenInstanceError
@@ -377,26 +376,6 @@ def make_repo(tmp_path: Path):
     return repo_root, context
 
 
-def _create_directory_reparse_point(link: Path, target: Path) -> None:
-    try:
-        os.symlink(target, link, target_is_directory=True)
-        return
-    except NotImplementedError, OSError:
-        pass
-    cmd = shutil.which("cmd.exe")
-    if not cmd:
-        pytest.skip("directory symlinks and Windows junctions are unavailable")
-    result = subprocess.run(
-        [cmd, "/d", "/c", "mklink", "/J", str(link), str(target)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if result.returncode != 0 or not link.exists():
-        pytest.skip(f"directory symlinks and junctions are unavailable: {result.stderr}")
-
-
 def test_profile_context_is_immutable_and_namespaced(tmp_path: Path) -> None:
     _repo_root, context = make_repo(tmp_path)
 
@@ -605,14 +584,12 @@ def test_fresh_init_abort_after_atomic_promotion_is_resumable(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reparse-point behavior")
-def test_fresh_init_rejects_initializing_junction_before_writing(
-    tmp_path: Path,
-) -> None:
+def test_fresh_init_rejects_initializing_junction_before_writing(tmp_path: Path, create_directory_link) -> None:
     _repo_root, context = make_repo(tmp_path)
     external = tmp_path / "external-initialization-target"
     external.mkdir()
     context.state_root.mkdir(parents=True)
-    _create_directory_reparse_point(context.state_root / ".initializing", external)
+    create_directory_link(context.state_root / ".initializing", external)
 
     with pytest.raises(state.StateError, match="reparse-point ancestor"):
         state.initialize_run(context, resume=False, now=FIXED_NOW)

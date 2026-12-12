@@ -8,17 +8,20 @@ import time
 from collections import deque
 from collections.abc import Callable
 from importlib import import_module
-from importlib.util import find_spec
 from typing import Any
 
 from loguru import logger
 
 from src.audio_devices import (
+    InputDeviceInventory,
     build_input_endpoint_mappings,
+    capture_endpoint_inventory,
     collect_native_capture_endpoint_inventory,
+    match_input_endpoint,
+    match_native_endpoint_by_label,
     normalize_device_name,
-    normalize_native_endpoint_inventory,
     resolve_input_microphone_device,
+    sounddevice_available,
 )
 from src.config import Config
 from src.runtime.audio_frame_pipe import AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_VERSION
@@ -26,12 +29,7 @@ from src.runtime.shell_ipc import LIVE_MIC_START_TIMEOUT_SECONDS, call_shell_ipc
 
 _WEBCAM_MIC = re.compile(r"\b(?:insta360\s+link\w*|web[ -]?cam(?:era)?|usb[ -]?(?:camera|kamera))\b", re.I)
 
-try:
-    HAS_SOUNDDEVICE = find_spec("sounddevice") is not None
-except Exception:
-    # Frozen importers are allowed to defer the availability decision to the
-    # first non-default/favorite microphone selection.
-    HAS_SOUNDDEVICE = True
+HAS_SOUNDDEVICE = sounddevice_available()
 sd: Any | None = None
 _SOUNDDEVICE_IMPORT_LOCK = threading.Lock()
 _SOUNDDEVICE_IMPORT_ATTEMPTED = False
@@ -43,36 +41,17 @@ def idle_mic_always_on(manager: Any) -> bool:
 
 
 def _load_sounddevice_once() -> Any | None:
-    """Load PortAudio only when resolving a non-default microphone.
-
-    The public ``sd`` and ``HAS_SOUNDDEVICE`` globals deliberately retain their
-    historical monkeypatch behavior for unit tests and embedded runtimes.
-    """
-
     global HAS_SOUNDDEVICE, _SOUNDDEVICE_IMPORT_ATTEMPTED, sd
 
-    current = sd
-    if current is not None:
-        return current if HAS_SOUNDDEVICE else None
-    if not HAS_SOUNDDEVICE:
-        return None
-
-    with _SOUNDDEVICE_IMPORT_LOCK:
-        current = sd
-        if current is not None:
-            return current if HAS_SOUNDDEVICE else None
-        if not HAS_SOUNDDEVICE or _SOUNDDEVICE_IMPORT_ATTEMPTED:
-            return None
-        _SOUNDDEVICE_IMPORT_ATTEMPTED = True
-        try:
-            current = import_module("sounddevice")
-        except Exception:
-            HAS_SOUNDDEVICE = False
-            sd = None
-            return None
-        sd = current
-        HAS_SOUNDDEVICE = True
-        return current
+    if sd is None and HAS_SOUNDDEVICE:
+        with _SOUNDDEVICE_IMPORT_LOCK:
+            if sd is None and not _SOUNDDEVICE_IMPORT_ATTEMPTED:
+                _SOUNDDEVICE_IMPORT_ATTEMPTED = True
+                try:
+                    sd = import_module("sounddevice")
+                except Exception:
+                    HAS_SOUNDDEVICE = False
+    return sd if HAS_SOUNDDEVICE else None
 
 
 _PREWARM_RECENT_EVENT_LIMIT = 40
@@ -730,13 +709,13 @@ class RustAudioPrewarmManager:
         sounddevice = _load_sounddevice_once()
         if sounddevice is None:
             return result
+        inventory = InputDeviceInventory(sounddevice, sample_rate=sample_rate, channels=channels)
         try:
             resolved = resolve_input_microphone_device(
                 sounddevice,
-                device_name=device_preference or "default",
-                favorite_name=getattr(Config, "FAVORITE_MIC", "") or "",
-                sample_rate=sample_rate,
-                channels=channels,
+                inventory=inventory,
+                device_name=requested_device,
+                favorite_name=favorite_mic,
                 logger=logger,
             )
             if resolved not in ("", None):
@@ -745,72 +724,23 @@ class RustAudioPrewarmManager:
         except Exception:
             pass
         try:
-            native_endpoints = self._collect_native_capture_endpoint_inventory()
+            native_endpoints = capture_endpoint_inventory(self._shell_call, collect_native_capture_endpoint_inventory)
             mappings = build_input_endpoint_mappings(
-                sounddevice,
-                native_endpoints=native_endpoints,
-                sample_rate=sample_rate,
-                channels=channels,
+                sounddevice, inventory=inventory, native_endpoints=native_endpoints
             )
-            raw_device = str(result["devicePreference"] or "default").strip()
-            raw_device_is_default = raw_device in {"", "default", "None"}
-            match = None
-            if not raw_device_is_default:
-                try:
-                    wanted_index = int(raw_device)
-                    match = next(
-                        (mapping for mapping in mappings if mapping.portaudio_index == wanted_index),
-                        None,
-                    )
-                except TypeError, ValueError:
-                    match = None
-            if match is None and raw_device_is_default:
-                match = next((mapping for mapping in mappings if mapping.is_default), None)
+            match = match_input_endpoint(mappings, str(result["devicePreference"] or "default").strip())
             if match is not None:
                 result["portAudioLabel"] = match.portaudio_name
                 result["nativeEndpointIdHash"] = match.native_endpoint_id_hash
             elif resolved_non_default:
-                endpoint = self._match_native_endpoint_by_label(
-                    native_endpoints,
-                    favorite_mic or device_preference,
-                )
+                endpoint = match_native_endpoint_by_label(native_endpoints, favorite_mic or device_preference)
                 if endpoint is not None:
                     result["portAudioLabel"] = favorite_mic or device_preference
                     result["nativeEndpointIdHash"] = endpoint.endpoint_id_hash
-            if default_requested and not favorite_mic and not result["nativeEndpointIdHash"]:
-                result["devicePreference"] = "default"
         except Exception:
             if default_requested and not resolved_non_default:
                 result["devicePreference"] = "default"
-            return result
         return result
-
-    @staticmethod
-    def _match_native_endpoint_by_label(
-        native_endpoints: list[dict[str, Any]],
-        label: str,
-    ) -> Any | None:
-        normalized_label = normalize_device_name(str(label or ""))
-        if not normalized_label:
-            return None
-        for endpoint in normalize_native_endpoint_inventory(native_endpoints):
-            if endpoint.normalized_name == normalized_label:
-                return endpoint
-        return None
-
-    def _collect_native_capture_endpoint_inventory(self) -> list[dict[str, Any]]:
-        try:
-            response = self._shell_call("audioEndpointInventory", {}, timeout_seconds=2.0)
-        except Exception:
-            response = None
-        if isinstance(response, dict) and response.get("success"):
-            payload = response.get("payload")
-            endpoints = payload.get("endpoints") if isinstance(payload, dict) else None
-            if isinstance(endpoints, list):
-                shell_endpoints = [item for item in endpoints if isinstance(item, dict)]
-                if shell_endpoints:
-                    return shell_endpoints
-        return collect_native_capture_endpoint_inventory()
 
     @staticmethod
     def _normalized_device_preference(value: object) -> str:

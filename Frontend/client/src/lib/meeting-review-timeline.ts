@@ -111,33 +111,64 @@ export function createReviewPlaybackLookup(segments: readonly PlaybackSegment[])
   };
 }
 
-export function matchingReviewSegmentIds(segments: readonly ReviewTimelineSegment[], search: ReviewSearch): string[] {
-  const query = search.query.trim().toLocaleLowerCase();
-  const matches: string[] = [];
-  for (const segment of segments) {
-    if (search.speakerId && segment.speakerId !== search.speakerId) continue;
-    if (search.fromMs != null && !(segment.endMs > search.fromMs)) continue;
-    if (search.toMs != null && !(segment.startMs < search.toMs)) continue;
-    if (
-      query &&
-      !segment.text.toLocaleLowerCase().includes(query) &&
-      !segment.label.toLocaleLowerCase().includes(query)
-    )
-      continue;
-    matches.push(segment.id);
-  }
-  return matches;
+/** Query snapshots are immutable. Reuse casing work until a segment or the locale changes. */
+export function createReviewFilter(locale: string) {
+  const values = new WeakMap<ReviewTimelineSegment, { text: string; label: string }>();
+  return <T extends ReviewTimelineSegment>(segments: T[], search: ReviewSearch): T[] => {
+    const query = search.query.trim().toLocaleLowerCase(locale);
+    const { speakerId, fromMs, toMs } = search;
+    if (!query && !speakerId && fromMs == null && toMs == null) return segments;
+
+    return segments.filter((segment) => {
+      if (speakerId && segment.speakerId !== speakerId) return false;
+      if (fromMs != null && !(segment.endMs > fromMs)) return false;
+      if (toMs != null && !(segment.startMs < toMs)) return false;
+      if (!query) return true;
+      let value = values.get(segment);
+      if (!value) {
+        value = { text: segment.text.toLocaleLowerCase(locale), label: segment.label.toLocaleLowerCase(locale) };
+        values.set(segment, value);
+      }
+      return value.text.includes(query) || value.label.includes(query);
+    });
+  };
 }
 
 export function nextReviewMatchId(
-  matchIds: readonly string[],
-  currentId: string | null,
+  matches: readonly Pick<ReviewTimelineSegment, "id">[],
+  currentIndex: number,
   direction: 1 | -1,
 ): string | null {
-  if (matchIds.length === 0) return null;
-  const currentIndex = currentId ? matchIds.indexOf(currentId) : -1;
-  if (currentIndex === -1) return direction === 1 ? matchIds[0] : matchIds[matchIds.length - 1];
-  return matchIds[(currentIndex + direction + matchIds.length) % matchIds.length] ?? null;
+  if (!matches.length) return null;
+  if (currentIndex < 0) return matches[direction === 1 ? 0 : matches.length - 1].id;
+  return matches[(currentIndex + direction + matches.length) % matches.length].id;
+}
+
+type SampleSegment = Pick<ReviewTimelineSegment, "id" | "startMs" | "endMs" | "speakerId" | "revision"> & {
+  durationMs: number;
+};
+
+/** Prefer final audio over live preview, then the longest valid turn. Keep the first exact tie. */
+export function indexReviewSegments<T extends SampleSegment>(segments: readonly T[], withAudio: boolean) {
+  const segmentStarts = new Map<string, number>();
+  const speakerSamples = new Map<string, T>();
+  let transcriptEndMs = 0;
+  let hasCanonicalTranscript = false;
+  for (const segment of segments) {
+    segmentStarts.set(segment.id, segment.startMs);
+    transcriptEndMs = Math.max(transcriptEndMs, segment.endMs);
+    hasCanonicalTranscript ||= segment.revision === "canonical";
+    const { speakerId } = segment;
+    if (!withAudio || !speakerId || !(segment.endMs > segment.startMs)) continue;
+    const best = speakerSamples.get(speakerId);
+    if (
+      !best ||
+      (segment.revision !== best.revision ? segment.revision === "canonical" : segment.durationMs > best.durationMs)
+    ) {
+      speakerSamples.set(speakerId, segment);
+    }
+  }
+  return { segmentStarts, speakerSamples, transcriptEndMs, hasCanonicalTranscript };
 }
 
 export function reviewTimeRangeBounds(range: ReviewTimeRange): { fromMs: number | null; toMs: number | null } {

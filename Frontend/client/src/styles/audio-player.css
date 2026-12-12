@@ -1,0 +1,231 @@
+.audio-player {
+  container: audio / inline-size;
+  min-width: 0;
+  flex: 1;
+}
+
+.audio-controls,
+.audio-track,
+.audio-volume {
+  display: flex;
+  align-items: center;
+}
+
+.audio-controls {
+  gap: 0.125rem;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--font-size-ui-micro);
+}
+
+.audio-controls button,
+.audio-speed {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  height: 2.375rem;
+  min-width: 2.375rem;
+  border-radius: 0.625rem;
+}
+
+.audio-controls button:not(.audio-toggle):enabled:hover,
+.audio-speed:hover {
+  background: hsl(var(--foreground) / 0.075);
+}
+
+.audio-controls button:disabled {
+  opacity: 0.42;
+}
+
+.audio-controls .audio-toggle {
+  border-radius: 50%;
+  color: hsl(var(--primary-foreground));
+  background: hsl(var(--primary));
+}
+
+.audio-toggle:hover {
+  filter: brightness(1.09);
+}
+
+.audio-controls svg {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+.audio-skip svg {
+  width: 1.5rem;
+  height: 1.5rem;
+  stroke-width: 1.45;
+}
+
+.audio-skip span {
+  position: absolute;
+  font-size: 0.5625rem;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.audio-track {
+  flex: 1;
+  min-width: 0;
+  gap: 0.75rem;
+  margin-inline: 0.875rem;
+  white-space: nowrap;
+}
+
+.audio-controls input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  height: 2rem;
+  accent-color: hsl(var(--primary));
+}
+
+.audio-track[data-scrubbing="true"] span:first-child {
+  color: hsl(var(--primary));
+  font-weight: 600;
+}
+
+@media (forced-colors: none) {
+  @supports selector(input::-webkit-slider-thumb) {
+    .audio-track input[type="range"] {
+      appearance: none;
+      background: transparent;
+      touch-action: pan-y;
+    }
+
+    .audio-track input::-webkit-slider-runnable-track {
+      height: 6px;
+      border-radius: 6px;
+      background: linear-gradient(
+        to right,
+        hsl(var(--primary)) var(--played),
+        hsl(var(--foreground) / 0.26) var(--played) var(--seekable),
+        hsl(var(--foreground) / 0.09) var(--seekable)
+      );
+    }
+
+    .audio-track input::-webkit-slider-thumb {
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      margin-top: -4px;
+      border-radius: 50%;
+      background: hsl(var(--primary));
+      border: 2px solid hsl(var(--card));
+      box-shadow: 0 0 0 1px hsl(var(--primary) / 0.38);
+    }
+
+    .audio-track input:disabled::-webkit-slider-thumb {
+      visibility: hidden;
+    }
+    .audio-track input:enabled:is(:hover, :focus-visible, :active)::-webkit-slider-thumb {
+      box-shadow: 0 0 0 5px hsl(var(--primary) / 0.18);
+    }
+  }
+}
+
+.audio-controls input[type="range"]:enabled,
+.audio-speed select {
+  cursor: pointer;
+}
+
+.audio-speed select {
+  appearance: none;
+  height: 100%;
+  width: 4.5rem;
+  padding-right: 1rem;
+  text-align: center;
+  border-radius: inherit;
+  font-weight: 600;
+  background: transparent;
+}
+
+.audio-speed option {
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+}
+
+.audio-speed svg {
+  pointer-events: none;
+  width: 0.875rem;
+  position: absolute;
+  right: 0.25rem;
+}
+
+.audio-volume {
+  width: 7rem;
+}
+
+@container audio (max-width: 40rem) {
+  .audio-controls {
+    flex-wrap: wrap;
+    justify-content: center;
+    column-gap: min(1.75vw, 0.875rem);
+  }
+  .audio-speed {
+    margin-left: auto;
+  }
+  .audio-track {
+    order: 1;
+    flex-basis: 100%;
+    margin-inline: 0;
+  }
+}
+
+@container audio (max-width: 23rem) {
+  .audio-controls {
+    column-gap: 0.125rem;
+  }
+  .audio-volume {
+    width: auto;
+    flex: 1;
+    max-width: 6rem;
+  }
+  .audio-volume input {
+    width: 0;
+  }
+}
+
+@container audio (max-width: 20rem) {
+  .audio-controls button {
+    min-width: 2rem;
+    height: 2.25rem;
+  }
+  .audio-speed select {
+    width: 3.75rem;
+  }
+  .audio-track {
+    gap: 0.45rem;
+  }
+}
+
+@container audio (max-width: 15.5rem) {
+  .audio-controls {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    justify-items: center;
+  }
+  .audio-controls > button,
+  .audio-speed {
+    grid-column: span 2;
+    margin-left: 0;
+  }
+  .audio-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+  .audio-volume {
+    grid-column: span 4;
+    width: 100%;
+    max-width: 9rem;
+  }
+}
+
+@media (pointer: coarse) {
+  .audio-controls button,
+  .audio-speed {
+    height: 2.75rem;
+    min-width: 2.75rem;
+  }
+}

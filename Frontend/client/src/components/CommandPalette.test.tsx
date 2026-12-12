@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
+import { LiveMicProvider } from "@/contexts/LiveMicContext";
 import { CommandPalette } from "./CommandPalette";
 
 const { start, stop, socket } = vi.hoisted(() => ({
@@ -22,7 +23,7 @@ vi.mock("@/lib/live-mic-control", () => ({
   requestLiveMicStop: stop,
   presentLiveMicControlFailure: vi.fn(),
 }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: vi.fn() }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast: vi.fn() }));
 vi.mock("@/hooks/use-backend-status", () => ({
   useBackendActions: () => ({ checkNow: () => Promise.resolve(true) }),
 }));
@@ -45,14 +46,17 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function mount(recent: TranscriptHistoryItem[] = []) {
+function mount(recent: TranscriptHistoryItem[] = [], withMeeting = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (withMeeting) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "live", state: "recording" } });
   client.setQueryData(["/api/settings"], {});
   client.setQueryData(["/api/transcripts", { limit: 8 }], { items: recent });
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
-        <CommandPalette open onOpenChange={vi.fn()} />
+        <LiveMicProvider>
+          <CommandPalette open onOpenChange={vi.fn()} />
+        </LiveMicProvider>
       </LocaleProvider>
     </QueryClientProvider>,
   );
@@ -90,6 +94,15 @@ function optionNames(): string[] {
   return screen.getAllByRole("option").map((option) => option.textContent || "");
 }
 
+it("links directly to the active meeting without offering an inadmissible start", async () => {
+  routeFetch();
+  mount([], true);
+  expect(await screen.findByText("Open meeting")).toBeInTheDocument();
+  await waitFor(() => expect(fetch).toHaveBeenCalled());
+  expect(screen.queryByText("Start recording")).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+});
+
 it("lists Podcasts in navigation and shows the preview of untitled recent transcripts", async () => {
   routeFetch();
   mount([item("a".repeat(32), "", "  Guten   Morgen, heute sprechen wir über Gezeiten.  ", "mic")]);
@@ -97,6 +110,22 @@ it("lists Podcasts in navigation and shows the preview of untitled recent transc
   expect(screen.getByText("Recent Transcripts")).toBeInTheDocument();
   expect(screen.getByText("Guten Morgen, heute sprechen wir über Gezeiten.")).toBeInTheDocument();
   expect(screen.queryByText(/Transcript #/)).toBeNull();
+});
+
+it("keeps a meeting result in Meetings and treats its identifier as a single path segment", async () => {
+  routeFetch();
+  mount([item("room 1#revision", "Studio planning", "", "meeting"), item("voice", "Ideas", "", "mic")]);
+  const result = await screen.findByRole("option", { name: /Studio planning/ });
+  expect(result).toHaveAttribute("data-page-accent", "meetings");
+  expect(screen.getByRole("option", { name: /Ideas/ })).toHaveAttribute("data-page-accent", "voice");
+  expect(screen.getByRole("option", { name: "Podcasts" })).toHaveAttribute("data-page-accent", "podcasts");
+  const original = window.location.href;
+  try {
+    fireEvent.click(result);
+    expect(window.location.pathname).toBe("/meetings/room%201%23revision");
+  } finally {
+    history.replaceState(null, "", original);
+  }
 });
 
 it("debounces server full-text search and keeps content-only matches in server order", async () => {
@@ -148,6 +177,37 @@ it("encodes the query and filters local commands while server results load", asy
 
   fireEvent.change(input, { target: { value: "podc" } });
   expect(optionNames()).toEqual(["Podcasts"]);
+});
+
+it("does not arm a recording as the default result of opening search", async () => {
+  routeFetch();
+  mount();
+  const recording = await screen.findByRole("option", { name: "Start recording" });
+  await waitFor(() =>
+    expect(screen.getAllByRole("option").some((option) => option.getAttribute("aria-selected") === "true")).toBe(true),
+  );
+  expect(recording).toHaveAttribute("aria-selected", "false");
+});
+
+it("immediately removes selectable results for an obsolete term, even during debounce", async () => {
+  const searches = routeFetch();
+  mount([item("d".repeat(32), "Last recording")]);
+  const input = screen.getByPlaceholderText("Type a command or search transcripts...");
+  fireEvent.change(input, { target: { value: "alpha" } });
+  await waitFor(() => expect(searches).toHaveLength(1), { timeout: 2_000 });
+  await act(async () => {
+    searches[0].resolve(Response.json({ items: [item("a".repeat(32), "Alpha result")] }));
+  });
+  expect(await screen.findByText("Alpha result")).toBeInTheDocument();
+  fireEvent.change(input, { target: { value: "beta" } });
+  expect(screen.queryByText("Alpha result")).toBeNull();
+  expect(screen.getByText("Searching transcripts…")).toBeInTheDocument();
+  await waitFor(() => expect(searches).toHaveLength(2), { timeout: 2_000 });
+  expect(screen.queryByText("Alpha result")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("");
+  expect(await screen.findByText("Last recording")).toBeInTheDocument();
 });
 
 it("never shows a slower response for an older query", async () => {

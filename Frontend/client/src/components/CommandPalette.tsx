@@ -1,6 +1,6 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useLocation } from "wouter";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   CommandDialog,
   CommandInput,
@@ -17,21 +17,20 @@ import {
   Settings,
   Youtube,
   FolderOpen,
-  Home,
+  CircleX,
   Terminal,
   CalendarClock,
   Radio,
   type LucideIcon,
 } from "lucide-react";
 import { apiUrl } from "@/lib/backend";
+import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { useToast } from "@/hooks/use-toast";
-import { presentLiveMicControlFailure, requestLiveMicStart, requestLiveMicStop } from "@/lib/live-mic-control";
-import { createLiveMicSessionMessageGate, createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
-import type { BackendStateResponse, SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import { micActivity, useLiveMicCommand, useMicActivity, type MicActivity } from "@/contexts/LiveMicContext";
+import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import { pageAccent, transcriptHome } from "@/lib/route-titles";
 import { foldSearchText } from "@/lib/transcript-content";
-import { useBackendActions } from "@/hooks/use-backend-status";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useI18n } from "@/i18n";
 
 interface CommandPaletteProps {
@@ -43,6 +42,7 @@ interface TranscriptPage {
   items?: TranscriptHistoryItem[];
 }
 
+const TRANSCRIPT_ICONS = { mic: Mic, file: FolderOpen, youtube: Youtube, meeting: CalendarClock };
 const SEARCH_DEBOUNCE_MS = 200;
 const RECENT_LIMIT = 8;
 const SEARCH_LIMIT = 20;
@@ -64,97 +64,36 @@ function useDebouncedValue<T>(value: T, delayMs: number): T {
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const [, setLocation] = useLocation();
-  const [isRecording, setIsRecording] = useState(false);
-  const nativeCleanupPendingRef = useRef(false);
-  const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
-  const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
-  const { toast } = useToast();
-  const { checkNow: checkBackendStatus } = useBackendActions();
+  const activity = useMicActivity();
+  const meeting = useActiveMeeting();
+  const { pending, run } = useLiveMicCommand();
+  const [snapshot, setSnapshot] = useState<MicActivity | null>(null);
+  const phase = activity ?? snapshot;
+  const isRecording = phase !== "idle" && phase !== null;
   const { formatDate: formatLocalizedDate, t } = useI18n();
 
-  // Track recording state via WebSocket
-  const handleWsMessage = useCallback(
-    (msg: ScriberWebSocketMessage) => {
-      if (!msg || typeof msg !== "object") return;
-      if (!acceptSessionMessage(msg)) return;
-      pendingSnapshotRef.current?.observe(msg);
-
-      switch (msg.type) {
-        case "state":
-        case "status":
-          if (msg.type === "state" || typeof msg.nativeCleanupPending === "boolean") {
-            nativeCleanupPendingRef.current = msg.nativeCleanupPending === true;
-          }
-          setIsRecording(
-            !!msg.listening ||
-              !!msg.micStartPending ||
-              nativeCleanupPendingRef.current ||
-              msg.recordingState === "initializing",
-          );
-          break;
-        case "session_started":
-          setIsRecording(true);
-          break;
-        case "session_finished":
-        case "transcribing":
-        case "error":
-          setIsRecording(nativeCleanupPendingRef.current);
-          break;
-      }
-    },
-    [acceptSessionMessage],
-  );
-
-  useSharedWebSocket(handleWsMessage);
-
   useEffect(() => {
-    // The palette mounts lazily while the shared socket may already be open.
+    // The socket normally knows the mode before the palette opens. Only read
+    // /api/state on a cold open, and never let it override newer socket events.
+    if (activity !== null) return;
     const controller = new AbortController();
-    const snapshotFence = createLiveMicSnapshotFence();
-    pendingSnapshotRef.current = snapshotFence;
+    const { signal } = controller;
     void (async () => {
       try {
-        const response = await fetchWithTimeout(
-          apiUrl("/api/state"),
-          { credentials: "include", signal: controller.signal },
-          5_000,
-        );
+        const response = await fetchWithTimeout(apiUrl("/api/state"), { credentials: "include", signal }, 5_000);
         if (!response.ok) return;
         const state = (await response.json()) as BackendStateResponse;
-        if (controller.signal.aborted || !snapshotFence.acceptsSnapshot(state)) return;
-        handleWsMessage({ ...state, type: "state", apiVersion: "1" });
+        if (!signal.aborted) setSnapshot(micActivity({ ...state, type: "state", apiVersion: "1" }));
       } catch {
-        // Future socket snapshots remain authoritative after a failed read.
-      } finally {
-        if (pendingSnapshotRef.current === snapshotFence) pendingSnapshotRef.current = null;
+        // Keep navigation and search available until the first socket snapshot.
       }
     })();
-    return () => {
-      controller.abort();
-      if (pendingSnapshotRef.current === snapshotFence) pendingSnapshotRef.current = null;
-    };
-  }, [handleWsMessage]);
+    return () => controller.abort();
+  }, [activity]);
 
-  // Load settings to get the configured hotkey
-  const { data: settings } = useQuery<SettingsResponse>({
-    queryKey: ["/api/settings"],
-    queryFn: async ({ signal }) => {
-      const res = await fetchWithTimeout(
-        apiUrl("/api/settings"),
-        {
-          credentials: "include",
-          signal,
-        },
-        10_000,
-      );
-      if (!res.ok) throw new Error(t("Failed to load settings"));
-      return (await res.json()) as SettingsResponse;
-    },
-    staleTime: 60000, // Cache for 1 minute
-  });
-
-  // Get display hotkey from settings
+  const settings = useRecordingSettings();
   const recordingHotkey = settings?.hotkey || settings?.hotkeyRaw || "";
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const [search, setSearch] = useState("");
   useEffect(() => {
@@ -162,40 +101,28 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   }, [open]);
   const trimmedSearch = search.trim();
   const debouncedSearch = useDebouncedValue(trimmedSearch, SEARCH_DEBOUNCE_MS);
-  // Clearing the input returns to recent transcripts immediately.
-  const serverSearch = trimmedSearch ? debouncedSearch : "";
-
-  const fetchTranscriptPage = async (path: string, signal: AbortSignal) => {
-    const res = await fetchWithTimeout(apiUrl(path), { credentials: "include", signal }, 10_000);
-    if (!res.ok) throw new Error(t("Failed to load transcripts"));
-    return (await res.json()) as TranscriptPage;
-  };
-
-  // Recent transcripts while the input is empty.
-  const recentQuery = useQuery<TranscriptPage>({
-    queryKey: ["/api/transcripts", { limit: RECENT_LIMIT }],
-    queryFn: ({ signal }) => fetchTranscriptPage(`/api/transcripts?limit=${RECENT_LIMIT}`, signal),
-    enabled: open && !serverSearch,
-    staleTime: 30_000,
+  const isSearching = trimmedSearch.length > 0;
+  const debouncing = isSearching && trimmedSearch !== debouncedSearch;
+  // Never leave an obsolete result selectable, including during the debounce.
+  const term = isSearching ? debouncedSearch : "";
+  const params = term ? { q: term, limit: SEARCH_LIMIT } : { limit: RECENT_LIMIT };
+  const query = useQuery<TranscriptPage>({
+    queryKey: ["/api/transcripts", params],
+    queryFn: async ({ signal }) => {
+      const prefix = term ? `q=${encodeURIComponent(term)}&` : "";
+      const res = await fetchWithTimeout(
+        apiUrl(`/api/transcripts?${prefix}limit=${params.limit}`),
+        { credentials: "include", signal },
+        10_000,
+      );
+      if (!res.ok) throw new Error(t("Failed to load transcripts"));
+      return (await res.json()) as TranscriptPage;
+    },
+    enabled: open && !debouncing,
+    staleTime: isSearching ? 15_000 : 30_000,
   });
-
-  // Server full-text search (title, content, channel) once typing pauses.
-  const searchQuery = useQuery<TranscriptPage>({
-    queryKey: ["/api/transcripts", { q: serverSearch, limit: SEARCH_LIMIT }],
-    queryFn: ({ signal }) =>
-      fetchTranscriptPage(`/api/transcripts?q=${encodeURIComponent(serverSearch)}&limit=${SEARCH_LIMIT}`, signal),
-    enabled: open && Boolean(serverSearch),
-    placeholderData: keepPreviousData,
-    staleTime: 15_000,
-  });
-
-  const isSearching = Boolean(trimmedSearch);
-  const transcripts = (isSearching ? searchQuery.data?.items : recentQuery.data?.items) ?? [];
-  const searchPending =
-    isSearching &&
-    (trimmedSearch !== debouncedSearch ||
-      searchQuery.isPending ||
-      (searchQuery.isPlaceholderData && searchQuery.isFetching));
+  const transcripts = debouncing ? [] : (query.data?.items ?? []);
+  const searchPending = debouncing || query.isPending;
 
   // Navigation helper
   const navigate = (path: string) => {
@@ -206,42 +133,42 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   // cmdk filtering is disabled so server-ranked transcript matches (often in
   // content only) are never hidden or reordered. The small static command
   // lists are filtered here instead.
-  const matchesSearch = (label: string, keywords: readonly string[] = []) => {
+  const searchTokens = foldSearchText(trimmedSearch).split(/\s+/);
+  const matchesSearch = (label: string, keywords: readonly string[]) => {
     if (!trimmedSearch) return true;
     const haystack = foldSearchText([label, ...keywords].join(" "));
-    return foldSearchText(trimmedSearch)
-      .split(/\s+/)
-      .every((token) => haystack.includes(token));
+    return searchTokens.every((token) => haystack.includes(token));
   };
 
   const navigationItems: Array<{ path: string; label: string; icon: LucideIcon; keywords: string[] }> = [
-    { path: "/", label: t("Live Mic"), icon: Home, keywords: ["live mic", "home", "dictation"] },
-    { path: "/youtube", label: "YouTube", icon: Youtube, keywords: ["video"] },
-    { path: "/file", label: t("File upload"), icon: FolderOpen, keywords: ["file", "upload"] },
-    { path: "/podcasts", label: t("Podcasts"), icon: Radio, keywords: ["podcast", "feed", "rss"] },
-    { path: "/meetings", label: t("Meetings"), icon: CalendarClock, keywords: ["meeting"] },
-    { path: "/debug", label: t("Debug Console"), icon: Terminal, keywords: ["debug", "logs"] },
-    { path: "/settings", label: t("Settings"), icon: Settings, keywords: ["settings", "preferences"] },
+    { path: "/", label: t("Live Mic"), icon: Mic, keywords: ["live mic", "home", "dictation", "diktat", "mikrofon"] },
+    {
+      path: meeting?.path ?? "/meetings",
+      label: meeting ? t("Open meeting") : t("Meetings"),
+      icon: CalendarClock,
+      keywords: ["meeting", "meetings", "besprechung", "teams", "zoom", "protokoll"],
+    },
+    { path: "/file", label: t("File upload"), icon: FolderOpen, keywords: ["file", "upload", "datei", "import"] },
+    { path: "/youtube", label: t("YouTube"), icon: Youtube, keywords: ["video"] },
+    { path: "/podcasts", label: t("Podcasts"), icon: Radio, keywords: ["podcast", "feed", "rss", "folge"] },
+    {
+      path: "/settings",
+      label: t("Settings"),
+      icon: Settings,
+      keywords: ["settings", "preferences", "optionen", "konfiguration"],
+    },
+    { path: "/debug", label: t("Debug Console"), icon: Terminal, keywords: ["debug", "logs", "diagnose"] },
   ];
   const visibleNavigation = navigationItems.filter((item) => matchesSearch(item.label, item.keywords));
-  const recordingLabel = isRecording ? t("Stop recording") : t("Start recording");
-  const showRecordingAction = matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
+  const recordingLabel =
+    phase === "queued" ? t("Cancel next recording") : isRecording ? t("Stop recording") : t("Start recording");
+  const showRecordingAction =
+    phase !== null &&
+    (isRecording || !meeting) &&
+    matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
 
-  // Toggle recording
   const handleToggleRecording = async () => {
-    try {
-      if (isRecording) {
-        await requestLiveMicStop();
-      } else {
-        await requestLiveMicStart();
-      }
-      onOpenChange(false);
-    } catch (error) {
-      presentLiveMicControlFailure(error, {
-        toast,
-        checkBackendStatus,
-      });
-    }
+    if (phase !== null && (await run(isRecording ? "stop" : "start"))) onOpenChange(false);
   };
 
   // Format date for display
@@ -256,18 +183,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     });
   };
 
-  // Get icon for transcript type
-  const getTranscriptIcon = (type: string) => {
-    switch (type) {
-      case "youtube":
-        return Youtube;
-      case "file":
-        return FolderOpen;
-      default:
-        return Mic;
-    }
-  };
-
   // Untitled transcripts show the start of their stored preview text.
   const getDisplayTitle = (transcript: TranscriptHistoryItem) => {
     const title = String(transcript.title || "").trim();
@@ -278,46 +193,82 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   };
 
   const showTranscriptsGroup = transcripts.length > 0;
-  const searchFailed = isSearching && !searchPending && searchQuery.isError;
+  const searchFailed = !searchPending && query.isError;
   const hasStaticItems = showRecordingAction || visibleNavigation.length > 0;
 
   return (
-    <CommandDialog open={open} onOpenChange={onOpenChange} commandProps={{ shouldFilter: false }}>
-      <CommandInput
-        value={search}
-        onValueChange={setSearch}
-        placeholder={t("Type a command or search transcripts...")}
-      />
-      <CommandList>
+    <CommandDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      commandProps={{ shouldFilter: false, loop: true, label: t("Search Scriber") }}
+    >
+      <div className="relative">
+        <CommandInput
+          ref={inputRef}
+          value={search}
+          onValueChange={setSearch}
+          aria-label={t("Search Scriber")}
+          placeholder={t("Type a command or search transcripts...")}
+          className={search ? "pr-11" : undefined}
+        />
+        {search && (
+          <button
+            type="button"
+            className="absolute right-12 top-2 grid size-10 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+            aria-label={t("Clear search")}
+            onKeyDown={(event) => event.stopPropagation()}
+            onClick={() => {
+              setSearch("");
+              inputRef.current?.focus();
+            }}
+          >
+            <CircleX className="size-4" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      <CommandList aria-busy={searchPending}>
         {!searchPending && !searchFailed && <CommandEmpty>{t("No results found.")}</CommandEmpty>}
         {searchFailed && (
-          <div role="alert" className="py-6 text-center text-sm text-destructive">
+          <div role="alert" className="flex items-center justify-center gap-3 p-3 text-sm text-destructive">
             {t("Failed to load transcripts")}
+            <button
+              type="button"
+              className="min-h-10 rounded-lg px-2 font-medium text-primary hover:bg-muted"
+              onKeyDown={(event) => event.stopPropagation()}
+              onClick={() => void query.refetch()}
+            >
+              {t("Retry")}
+            </button>
           </div>
         )}
-
-        {/* Actions */}
-        {showRecordingAction && (
-          <CommandGroup heading={t("Actions")}>
-            <CommandItem value="action:toggle-recording" onSelect={handleToggleRecording}>
-              {isRecording ? <Square className="mr-2 h-4 w-4 text-red-500" /> : <Mic className="mr-2 h-4 w-4" />}
-              <span>{recordingLabel}</span>
-              {recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}
-            </CommandItem>
-          </CommandGroup>
-        )}
-
-        {showRecordingAction && visibleNavigation.length > 0 && <CommandSeparator />}
 
         {/* Navigation */}
         {visibleNavigation.length > 0 && (
           <CommandGroup heading={t("Navigation")}>
             {visibleNavigation.map(({ path, label, icon: Icon }) => (
-              <CommandItem key={path} value={`nav:${path}`} onSelect={() => navigate(path)}>
-                <Icon className="mr-2 h-4 w-4" />
+              <CommandItem
+                key={path}
+                data-page-accent={pageAccent(path)}
+                value={`nav:${path}`}
+                onSelect={() => navigate(path)}
+              >
+                <Icon className="size-[18px] text-muted-foreground" />
                 <span>{label}</span>
               </CommandItem>
             ))}
+          </CommandGroup>
+        )}
+
+        {showRecordingAction && visibleNavigation.length > 0 && <CommandSeparator />}
+
+        {/* Actions */}
+        {showRecordingAction && (
+          <CommandGroup heading={t("Actions")}>
+            <CommandItem disabled={pending !== null} value="action:toggle-recording" onSelect={handleToggleRecording}>
+              {isRecording ? <Square className="size-[18px] text-destructive" /> : <Mic className="size-[18px]" />}
+              <span>{recordingLabel}</span>
+              {recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}
+            </CommandItem>
           </CommandGroup>
         )}
 
@@ -327,27 +278,28 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             {hasStaticItems && <CommandSeparator />}
             <CommandGroup
               heading={isSearching ? t("Transcripts") : t("Recent Transcripts")}
-              aria-busy={searchPending || undefined}
               data-command-transcripts={isSearching ? "search" : "recent"}
             >
               {transcripts.map((transcript) => {
-                const Icon = getTranscriptIcon(transcript.type);
+                const { id, type } = transcript;
+                const Icon = TRANSCRIPT_ICONS[type] ?? Mic;
+                const target = type === "meeting" ? "/meetings" : "/transcript";
                 const displayTitle = getDisplayTitle(transcript);
                 const preview = isSearching && transcript.title ? previewText(transcript.preview) : "";
 
                 return (
                   <CommandItem
-                    key={transcript.id}
-                    value={`transcript:${transcript.id}`}
-                    onSelect={() => navigate(`/transcript/${transcript.id}`)}
-                    className={searchPending ? "opacity-70" : undefined}
+                    key={id}
+                    value={`transcript:${id}`}
+                    data-page-accent={pageAccent(transcriptHome(type))}
+                    onSelect={() => navigate(`${target}/${encodeURIComponent(id)}`)}
                   >
-                    <Icon className="mr-2 h-4 w-4" />
+                    <Icon className="size-[18px] text-primary" aria-hidden="true" />
                     <span className="flex min-w-0 flex-1 flex-col">
                       <span className="truncate">{displayTitle}</span>
                       {preview && <span className="truncate text-xs text-muted-foreground">{preview}</span>}
                     </span>
-                    <span className="ml-2 shrink-0 text-xs text-muted-foreground">
+                    <span className="ml-auto hidden shrink-0 text-xs tabular-nums text-muted-foreground sm:inline">
                       {formatDate(transcript.createdAt || "")}
                     </span>
                   </CommandItem>
@@ -363,6 +315,20 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           </div>
         )}
       </CommandList>
+      <div
+        className="hidden items-center gap-4 border-t border-border bg-muted/50 px-4 py-2.5 text-xs text-muted-foreground sm:flex"
+        aria-hidden="true"
+      >
+        <span>
+          <kbd>↑ ↓</kbd> {t("Move selection")}
+        </span>
+        <span>
+          <kbd>↵</kbd> {t("Run command")}
+        </span>
+        <span className="ml-auto">
+          <kbd>Esc</kbd> {t("Close")}
+        </span>
+      </div>
     </CommandDialog>
   );
 }

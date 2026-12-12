@@ -5,7 +5,22 @@ from src.core.provider_errors import provider_user_error
 from src.runtime.provider_dependencies import (
     ProviderRuntimeDependencyError,
     import_provider_runtime_module,
+    require_provider_runtime,
 )
+
+
+@pytest.mark.parametrize(
+    "provider, expected",
+    [
+        (" AssemblyAI-Realtime ", ["pipecat.services.assemblyai.stt"]),
+        ("openrouter_stt", ["src.cloud_async_stt"]),
+        ("unknown", []),
+    ],
+)
+def test_require_provider_runtime_loads_only_the_selected_adapter(provider, expected):
+    imported = []
+    require_provider_runtime(provider, import_module=imported.append)
+    assert imported == expected
 
 
 def test_import_provider_runtime_module_wraps_missing_dependency():

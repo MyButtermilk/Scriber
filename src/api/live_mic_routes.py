@@ -136,7 +136,9 @@ class LiveMicControllerPort(Protocol):
 
     async def stop_live_mic(self) -> LiveMicOutcome: ...
 
-    def request_live_mic_stop(self, push_to_talk: PushToTalkCommand | None = None) -> LiveMicOutcome: ...
+    def request_live_mic_stop(
+        self, push_to_talk: PushToTalkCommand | None = None, *, expected_session_id: str | None = None
+    ) -> LiveMicOutcome: ...
 
 
 class LiveMicReplayPort(Protocol):
@@ -219,13 +221,30 @@ async def stop_live(request: web.Request) -> web.Response:
     return web.json_response(dict(outcome.payload), status=outcome.status)
 
 
+def _overlay_stop_target(payload: dict[str, Any]) -> str | None:
+    if "expectedSessionId" not in payload:
+        return None
+    value = payload["expectedSessionId"]
+    if "pushToTalk" in payload or not isinstance(value, str):
+        raise RESTContractError("A recording stop requires a single session UUID")
+    try:
+        owner = UUID(value)
+    except ValueError as exc:
+        raise RESTContractError("Invalid stop session UUID") from exc
+    if not owner.int or value not in (str(owner), owner.hex):
+        raise RESTContractError("Invalid stop session UUID")
+    return owner.hex
+
+
 async def request_stop_live(request: web.Request) -> web.Response:
     try:
-        marker = PushToTalkCommand.from_payload(await _read_control_payload(request))
+        payload = await _read_control_payload(request)
+        marker = PushToTalkCommand.from_payload(payload)
+        session_id = _overlay_stop_target(payload)
     except RESTContractError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     control = request.app[APP_LIVE_MIC_ROUTES].control
-    outcome = control.request_live_mic_stop(marker) if marker is not None else control.request_live_mic_stop()
+    outcome = control.request_live_mic_stop(marker, expected_session_id=session_id)
     return web.json_response(dict(outcome.payload), status=outcome.status)
 
 

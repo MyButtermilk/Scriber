@@ -21,6 +21,22 @@ export const DIAGNOSTIC_WORKFLOWS = {
 
 export type DiagnosticWorkflow = keyof typeof DIAGNOSTIC_WORKFLOWS;
 
+const WORKFLOW_PATTERNS: Array<[RegExp, DiagnosticWorkflow]> = [
+  [/podcast/, "podcasts"],
+  [/local.polish/, "local_polishing"],
+  [/voice|diariz|speaker/, "voice"],
+  [/meeting.import/, "meeting_import"],
+  [/meeting/, "meetings"],
+  [/youtube/, "youtube"],
+  [/file.transcri/, "file"],
+  [/calendar|outlook/, "calendar"],
+  [/inject|clipboard|live.mic|microphone|prewarm|hot.path/, "live_mic"],
+  [/onnx|model.install|model.download/, "models"],
+  [/device/, "devices"],
+  [/settings/, "settings"],
+  [/shell|updater|runtime|startup/, "runtime"],
+];
+
 /** Structured ownership wins; older component names keep legacy logs useful. */
 export function diagnosticWorkflow(entry: RuntimeLogEntry): DiagnosticWorkflow {
   const workflow = entry.context?.workflow;
@@ -28,52 +44,124 @@ export function diagnosticWorkflow(entry: RuntimeLogEntry): DiagnosticWorkflow {
     return workflow as DiagnosticWorkflow;
   }
   const marker = `${entry.component || ""} ${entry.context?.event || ""} ${entry.context?.stage || ""}`.toLowerCase();
-  const patterns: Array<[RegExp, DiagnosticWorkflow]> = [
-    [/podcast/, "podcasts"],
-    [/local.polish/, "local_polishing"],
-    [/voice|diariz|speaker/, "voice"],
-    [/meeting.import/, "meeting_import"],
-    [/meeting/, "meetings"],
-    [/youtube/, "youtube"],
-    [/file.transcri/, "file"],
-    [/calendar|outlook/, "calendar"],
-    [/inject|clipboard|live.mic|microphone|prewarm|hot.path/, "live_mic"],
-    [/onnx|model.install|model.download/, "models"],
-    [/device/, "devices"],
-    [/settings/, "settings"],
-    [/shell|updater|runtime|startup/, "runtime"],
-  ];
   return (
-    patterns.find(([pattern]) => pattern.test(marker))?.[1] ||
+    WORKFLOW_PATTERNS.find(([pattern]) => pattern.test(marker))?.[1] ||
     (entry.source.includes("shell") || entry.source.includes("crash") ? "runtime" : "other")
   );
 }
 
-export function indexRuntimeLogs(logs: readonly RuntimeLogEntry[]) {
-  return logs.map((entry) => ({
-    entry,
-    workflow: diagnosticWorkflow(entry),
-    search: [
-      entry.message,
-      entry.source,
-      entry.component,
-      entry.level,
-      entry.timestamp,
-      entry.timestampMs,
-      entry.context ? JSON.stringify(entry.context) : "",
-    ]
-      .join(" ")
-      .toLowerCase(),
-  }));
+function normalizeLevel(level: string) {
+  const value = (level || "INFO").toUpperCase();
+  if (value === "WARN") return "WARNING";
+  if (value === "ERR" || value === "FATAL") return value === "FATAL" ? "CRITICAL" : "ERROR";
+  return value;
 }
 
-export function workflowCounts(logs: readonly RuntimeLogEntry[]): Partial<Record<DiagnosticWorkflow, number>> {
+export function dateInputValue(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function timestampToDate(timestamp: string | null | undefined) {
+  const value = (timestamp || "").trim();
+  if (!value) return null;
+
+  const germanDate = value.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (germanDate) {
+    const [, day, month, year, hour = "0", minute = "0", second = "0"] = germanDate;
+    return new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+  }
+
+  const isoLike = value.match(/\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/);
+  if (isoLike) {
+    const normalized = isoLike[0].includes("T") ? isoLike[0] : isoLike[0].replace(" ", "T");
+    const parsed = new Date(normalized);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+
+  const timeOnly = value.match(/^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?/);
+  if (timeOnly) {
+    const today = new Date();
+    today.setHours(Number(timeOnly[1]), Number(timeOnly[2]), Number(timeOnly[3] || "0"), 0);
+    return today;
+  }
+
+  const parsedMs = Date.parse(value);
+  if (!Number.isNaN(parsedMs)) return new Date(parsedMs);
+  return null;
+}
+
+function eventTime(entry: RuntimeLogEntry) {
+  if (typeof entry.timestampMs === "number") {
+    const date = new Date(entry.timestampMs);
+    if (Number.isFinite(date.getTime())) return date;
+  }
+  return timestampToDate(entry.timestamp);
+}
+
+function logEntryKey(entry: RuntimeLogEntry, level: string) {
+  return [
+    entry.source,
+    entry.line,
+    entry.timestamp || "",
+    entry.timestampMs ?? "",
+    level,
+    entry.component || "",
+    entry.message,
+  ].join("\u001f");
+}
+
+export function indexRuntimeLogs(logs: readonly RuntimeLogEntry[]) {
+  // Occasional duplicate log lines need distinct keys. Keep other rows stable
+  // when a refresh prepends items, a search filters the list or order changes.
+  const occurrences = new Map<string, number>();
+  return logs.map((entry, index) => {
+    const time = eventTime(entry);
+    const level = normalizeLevel(entry.level);
+    const identity = logEntryKey(entry, level);
+    const occurrence = occurrences.get(identity) || 0;
+    occurrences.set(identity, occurrence + 1);
+    return {
+      entry,
+      key: occurrence ? identity + "\u001f" + occurrence : identity,
+      level,
+      date: time ? dateInputValue(time) : "",
+      timestamp: time?.getTime() ?? null,
+      sequence: index,
+      workflow: diagnosticWorkflow(entry),
+      search: [
+        entry.message,
+        entry.source,
+        entry.component,
+        entry.level,
+        level === entry.level ? "" : level,
+        entry.timestamp,
+        entry.timestampMs,
+        entry.context ? JSON.stringify(entry.context) : "",
+      ]
+        .join(" ")
+        .toLowerCase(),
+    };
+  });
+}
+
+export type IndexedLog = ReturnType<typeof indexRuntimeLogs>[number];
+
+export function workflowCounts(logs: readonly IndexedLog[]): Partial<Record<DiagnosticWorkflow, number>> {
   const counts: Partial<Record<DiagnosticWorkflow, number>> = { all: logs.length };
-  for (const entry of logs) {
-    const workflow = diagnosticWorkflow(entry);
+  for (const { workflow } of logs) {
     counts[workflow] = (counts[workflow] || 0) + 1;
   }
   return counts;
+}
+
+export function orderRuntimeLogs(logs: readonly IndexedLog[], newestFirst: boolean) {
+  const direction = newestFirst ? -1 : 1;
+  return [...logs].sort(
+    (a, b) => direction * ((a.timestamp ?? a.sequence) - (b.timestamp ?? b.sequence) || a.sequence - b.sequence),
+  );
 }
 
 export interface RuntimeLatencySample {

@@ -20,8 +20,7 @@ export const settingsTranslations = {
     "Die Browserverbindung hat zu lange gedauert. Prüfe, ob das Scriber-Add-on installiert und die YouTube-Anmeldung freigegeben ist, und versuche es erneut.",
   "Confirm the installation in Chrome, then allow YouTube sign-in once in the add-on. Future videos from inside Scriber can then connect with one click.":
     "Bestätige die Installation in Chrome und gib deine YouTube-Anmeldung einmal im Add-on frei. Danach lassen sich Videos direkt aus Scriber mit einem Klick verbinden.",
-  "Alternative: private sign-in window or sign-in file":
-    "Alternativen: privates Anmeldefenster oder Anmeldedatei",
+  "Alternative: private sign-in window or sign-in file": "Alternativen: privates Anmeldefenster oder Anmeldedatei",
   "Without the browser add-on you can try a private browser window or import a YouTube sign-in file. Note: Google may reject direct sign-in in isolated browser windows.":
     "Ohne Browser-Add-on kannst du ein privates Browserfenster oder den Import einer Anmeldedatei versuchen. Hinweis: Google lehnt die direkte Anmeldung in isolierten Browserfenstern häufig ab.",
   "Confirm the installation in Chrome, then allow YouTube sign-in in the add-on when sending a video.":
@@ -81,7 +80,7 @@ export const settingsTranslations = {
     "Remote-Desktop-Kürzel konnten nicht aktiviert werden. Verwende eine Zusatztaste mit Buchstabe, Ziffer, Funktionstaste, Leertaste, Enter, Tab oder Escape und versuche es erneut.",
   "Stop after silence": "Bei Stille stoppen",
   "Automatically stops Live Mic after you finish speaking. Applies to new recordings.":
-    "Stoppt Live Mic automatisch, wenn du nicht mehr sprichst. Gilt für neue Aufnahmen.",
+    "Beendet neue Diktate automatisch nach der gewählten Sprechpause.",
   "Silence duration": "Dauer der Stille",
   "1 second": "1 Sekunde",
   "{{seconds}} seconds": "{{seconds}} Sekunden",
@@ -95,7 +94,7 @@ export const settingsTranslations = {
   "Native speaker labels and approximate turn timestamps. Maximum 10 minutes per recording.":
     "Native Sprechertrennung und ungefähre Zeitstempel je Äußerung. Maximal 10 Minuten pro Aufnahme.",
   // Languages and shared settings states.
-  "Auto-detect": "Automatisch erkennen",
+  "Auto-detect": "Automatisch",
   German: "Deutsch",
   Spanish: "Spanisch",
   French: "Französisch",
@@ -106,6 +105,12 @@ export const settingsTranslations = {
   Default: "Standard",
   auto: "auto",
   en: "en",
+  "No microphones available.": "Keine Mikrofone verfügbar.",
+  "Mark a microphone with the star to prefer it when connected.":
+    "Mit dem Stern legst du fest, welches Mikrofon Scriber bevorzugt.",
+  "Your favorite microphone is unavailable. It stays saved for the next connection.":
+    "Dein bevorzugtes Mikrofon ist gerade nicht verfügbar. Es bleibt als Favorit gespeichert.",
+  "Clear favorite": "Favorit entfernen",
   "Loading devices...": "Geräte werden geladen ...",
   "Select a device...": "Gerät auswählen ...",
   "Device {{number}}": "Gerät {{number}}",
@@ -508,9 +513,21 @@ export const settingsTranslations = {
   "Configure capture, transcription providers, AI processing, credentials, updates, and language behavior.":
     "Konfiguriere Aufnahme, Transkriptionsanbieter, KI-Verarbeitung, Anmeldedaten, Updates und Spracheinstellungen.",
   "Settings sections": "Einstellungsbereiche",
+  "Search settings": "Einstellungen suchen",
+  "No matching settings.": "Keine passenden Einstellungen gefunden.",
+  "Vocabulary & cleanup": "Wortliste & Korrektur",
+  "Teach Scriber your terminology and choose how to polish live dictation.":
+    "Ergänze häufige Begriffe und lege fest, wie Scriber deine Diktate überarbeitet.",
+  "App & updates": "App & Updates",
+  "Automatic updates": "Automatische Updates",
+  "Filter providers and models": "Anbieter und Modelle filtern",
+  "Filter providers and models…": "Anbieter und Modelle filtern…",
+  "No providers match these filters.": "Kein Anbieter passt zu diesen Filtern.",
   Transcription: "Transkription",
   "Speech-to-text": "Spracherkennung",
   "API keys": "API-Schlüssel",
+  "Add or update access to your transcription and summary providers.":
+    "Verwalte die Zugänge für Spracherkennung und Zusammenfassungen.",
   Summarization: "Zusammenfassung",
   Updates: "Updates",
   "Control how audio is captured and how the recording hotkey behaves.":
@@ -541,29 +558,27 @@ export const settingsTranslations = {
   "Configure the main hotkey, trigger mode, and recording overlay.":
     "Konfiguriere den Haupt-Hotkey, den Auslösemodus und die Aufnahmeeinblendung.",
   "Recording mode": "Aufnahmemodus",
-  "Choose how the hotkey behaves.": "Lege fest, wie sich der Hotkey verhält.",
+  "Choose how the hotkey behaves.": "Zum Diktieren einmal drücken oder gedrückt halten.",
   Toggle: "Umschalten",
   "Push-to-talk": "Gedrückt halten",
-  "Silero voice detection": "Silero-Spracherkennung",
+  "Silero voice detection": "Pausenerkennung mit Silero",
   "Native realtime streams do not need local Silero segmentation. The provider stream or recording stop controls finalization.":
-    "Native Echtzeitstreams benötigen keine lokale Silero-Segmentierung. Der Anbieterstream oder das Aufnahmeende steuert die Finalisierung.",
+    "Für das gewählte Echtzeitmodell ist keine zusätzliche Pausenerkennung nötig.",
   "Optional. Detect pauses for segmented and async transcription. When off, Silero is not loaded and the recording is transcribed as one continuous segment.":
-    "Optional. Erkennt Pausen für segmentierte und asynchrone Transkriptionen. Wenn deaktiviert, wird Silero nicht geladen und die Aufnahme als ein zusammenhängender Abschnitt transkribiert.",
-  "Global hotkey": "Globaler Hotkey",
+    "Teilt die Aufnahme bei Sprechpausen. Ist die Option aus, wird die Aufnahme am Stück transkribiert.",
+  "Global hotkey": "Globales Tastenkürzel",
   "Shortcut to start or stop recording.": "Tastenkürzel zum Starten oder Beenden der Aufnahme.",
   "Record hotkey": "Aufnahme-Hotkey festlegen",
   "Press the key combination you want to use as a shortcut.":
     "Drücke die Tastenkombination, die du als Hotkey verwenden möchtest.",
   "Hotkey capture area": "Eingabebereich für den Hotkey",
-  "Overlay visualization": "Darstellung der Aufnahmeeinblendung",
-  "Choose how microphone activity appears in the recording overlay.":
-    "Lege fest, wie Mikrofonaktivität in der Aufnahmeeinblendung dargestellt wird.",
-  "Overlay visualization style": "Darstellungsstil der Aufnahmeeinblendung",
+  "Overlay visualization": "Aufnahmeanzeige",
+  "Overlay visualization style": "Stil der Aufnahmeanzeige",
   Bars: "Balken",
   "Energy wave": "Energiewelle",
-  "Visualizer bars": "Visualizer-Balken",
-  "Current count: {{count}}": "Aktuelle Anzahl: {{count}}",
-  "Controls Live Mic and the classic bar overlay.": "Steuert Live-Mikrofon und die klassische Balken-Einblendung.",
+  "Visualizer bars": "Anzahl der Balken",
+  "Current count: {{count}}": "Aktuell {{count}}",
+  "Controls Live Mic and the classic bar overlay.": "Gilt für das Live-Mikrofon und die Balkenanzeige.",
   "Transcript context": "Transkriptkontext",
   "Give providers and summaries the domain terms and summary behavior they need.":
     "Stelle Anbietern und Zusammenfassungen die benötigten Fachbegriffe und Vorgaben bereit.",
@@ -731,8 +746,6 @@ export const settingsTranslations = {
   "Duplicate saved speaker": "Doppelter gespeicherter Sprecher",
   "Merge duplicate…": "Duplikat wählen …",
   "Merge speakers": "Sprecher zusammenführen",
-  "Play sample": "Beispiel abspielen",
-  "Stop sample": "Probe stoppen",
   "Play voice sample for {{name}}": "Stimmprobe von {{name}} abspielen",
   "Stop voice sample for {{name}}": "Stimmprobe von {{name}} stoppen",
   "No sample yet": "Noch keine Probe",
@@ -822,7 +835,7 @@ export const settingsTranslations = {
   "Manage provider credentials without expanding the whole page.":
     "Verwalte Anmeldedaten der Anbieter, ohne die gesamte Seite aufzuklappen.",
   "Credential required before model selection.": "Vor der Modellauswahl sind Anmeldedaten erforderlich.",
-  "Key missing": "Key fehlt",
+  "Key missing": "Schlüssel fehlt",
   "below, or choose a model that already has credentials.":
     "unten oder wähle ein Modell aus, für das bereits Anmeldedaten hinterlegt sind.",
   "No cloud STT credentials are saved yet.": "Noch keine Cloud-STT-Anmeldedaten gespeichert.",
@@ -880,14 +893,11 @@ export const settingsTranslations = {
   "Remind tomorrow": "Morgen erinnern",
   "Skip version": "Version überspringen",
   "Release notes": "Versionshinweise",
-  "Auto-detect or choose a preferred transcription language.":
-    "Transkriptionssprache automatisch erkennen oder eine bevorzugte Sprache auswählen.",
-  "Auto-detect language": "Sprache automatisch erkennen",
-  "Let the provider infer spoken language.": "Der Anbieter erkennt die gesprochene Sprache.",
-  "Preferred language": "Bevorzugte Sprache",
-  "Used when auto-detect is off.": "Wird verwendet, wenn die automatische Erkennung deaktiviert ist.",
-  "Select default transcription language": "Standard-Transkriptionssprache auswählen",
-  "Select {{language}} as default transcription language": "{{language}} als Standard-Transkriptionssprache auswählen",
+  "Choose the interface and spoken languages separately.":
+    "Oberfläche und gesprochene Sprache lassen sich getrennt einstellen.",
+  "Transcription language": "Transkriptionssprache",
+  "With auto-detect, your provider identifies the spoken language.":
+    "Mit „Automatisch“ erkennt dein Anbieter die gesprochene Sprache.",
 
   // Voice enrollment and destructive confirmations.
   "Teach Scriber a voice": "Scriber eine Stimme beibringen",
@@ -944,6 +954,15 @@ export const settingsTranslations = {
   "Delete all saved voice data?": "Alle gespeicherten Stimmdaten löschen?",
   "This removes every saved speaker and the local voice-recognition download, then turns off future recognition. Existing meetings and transcripts remain available.":
     "Dadurch werden alle gespeicherten Sprecher und der lokale Download für die Stimmerkennung entfernt und die künftige Erkennung deaktiviert. Bestehende Meetings und Transkripte bleiben verfügbar.",
+  Preview: "Vorschau",
+  "Recording indicator": "Aufnahmeanzeige",
+  "Simulated signal without microphone access.": "Beispielsignal ohne Mikrofonzugriff.",
+  "Previous style": "Vorheriger Stil",
+  "Next style": "Nächster Stil",
+  "Use style": "Übernehmen",
+  Freeze: "Anhalten",
+  Replay: "Wiederholen",
+  "Blue Wave": "Blue Wave",
   "Blue flame": "Blaue Flamme",
   "App behavior": "App-Verhalten",
   "Choose startup and diagnostic preferences.": "Startverhalten und Diagnose einstellen.",

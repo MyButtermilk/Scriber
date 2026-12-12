@@ -125,7 +125,8 @@ def test_history_and_command_requests_are_abortable_and_deadlined() -> None:
     )
 
     assert "fetchWithTimeout(" in history_source
-    assert "queryFn: async ({ pageParam, signal })" in history_source
+    assert "queryFn: ({ pageParam, signal })" in history_source
+    assert "offset: pageParam, pageSize, signal" in history_source
     assert "signal?: AbortSignal" in history_source
     assert command_source.count("fetchWithTimeout(") >= 2
     assert "fetchWithTimeout(" in live_mic_control_source
@@ -159,14 +160,16 @@ def test_windows_taskbar_identity_uses_the_contrast_safe_tray_artwork() -> None:
     assert taskbar_frame.size == tray_frame.size == (32, 32)
     mean_channel_delta = sum(
         abs(taskbar_channel - tray_channel)
-        for taskbar_pixel, tray_pixel in zip(taskbar_frame.getdata(), tray_frame.getdata(), strict=True)
+        for taskbar_pixel, tray_pixel in zip(
+            taskbar_frame.get_flattened_data(), tray_frame.get_flattened_data(), strict=True
+        )
         for taskbar_channel, tray_channel in zip(taskbar_pixel, tray_pixel, strict=True)
     ) / (32 * 32 * 4)
     assert mean_channel_delta < 1.0
     assert (
         sum(
             alpha >= 220 and red >= 235 and green >= 235 and blue >= 235
-            for red, green, blue, alpha in taskbar_frame.getdata()
+            for red, green, blue, alpha in taskbar_frame.get_flattened_data()
         )
         >= 450
     )
@@ -210,7 +213,8 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 
         normal = Image.frombytes("RGBA", (size, size), (icon_dir / f"tray-normal-{size}.rgba").read_bytes())
         assert sum(
-            alpha >= 200 and red >= 225 and green >= 225 and blue >= 225 for red, green, blue, alpha in normal.getdata()
+            alpha >= 200 and red >= 225 and green >= 225 and blue >= 225
+            for red, green, blue, alpha in normal.get_flattened_data()
         ) >= round(size * size * 0.40)
 
     for state in ("normal", "update", "recording"):
@@ -235,7 +239,7 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 
         white_disc_pixels = sum(
             alpha >= 220 and red >= 235 and green >= 235 and blue >= 235
-            for red, green, blue, alpha in state_icon.getdata()
+            for red, green, blue, alpha in state_icon.get_flattened_data()
         )
         assert white_disc_pixels >= 320
 
@@ -245,17 +249,17 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
         dark_taskbar = Image.new("RGBA", (16, 16), (32, 34, 37, 255))
         composited = Image.alpha_composite(dark_taskbar, small)
         light_pixels = sum(
-            red >= 205 and green >= 205 and blue >= 205 for red, green, blue, _alpha in composited.getdata()
+            red >= 205 and green >= 205 and blue >= 205 for red, green, blue, _alpha in composited.get_flattened_data()
         )
         assert light_pixels >= 65
 
     update_blue_pixels = sum(
         alpha >= 180 and blue >= 150 and blue > red * 1.4 and blue > green * 1.1
-        for red, green, blue, alpha in icons["update"].getdata()
+        for red, green, blue, alpha in icons["update"].get_flattened_data()
     )
     recording_red_pixels = sum(
         alpha >= 180 and red >= 160 and red > green * 1.5 and red > blue * 1.5
-        for red, green, blue, alpha in icons["recording"].getdata()
+        for red, green, blue, alpha in icons["recording"].get_flattened_data()
     )
     assert update_blue_pixels >= 50
     assert recording_red_pixels >= 50
@@ -277,26 +281,30 @@ def test_settings_microphones_use_shared_api_types() -> None:
     assert "import type {" in source
     assert "MicrophoneDevice," in source
     assert "MicrophonesResponse," in source
-    assert "useState<MicrophoneDevice[]>([])" in source
+    assert "useState<MicrophoneDevice[] | null>(null)" in source
     assert "(await response.json()) as MicrophonesResponse" in source
     assert "(await res.json()) as MicrophonesResponse" in source
     assert "let microphonePayload = microphones;" in source
     assert "if (!Array.isArray(microphonePayload.devices))" in source
     assert "fetchWithTimeout(" in source
     assert 'apiUrl("/api/microphones")' in source
-    assert 'aria-label={t("Select input device")}' in source
-    assert 'aria-label={t("Select microphone {{microphone}}", { microphone: deviceLabel })}' in source
+    assert 't("Select input device")' in source
+    assert 'aria-describedby={id + "-selection"}' in source
+    assert 't("Select microphone {{microphone}}", { microphone: label })' in source
+    assert 't("No microphones available.")' in source
     assert 't("Loading devices...")' in source
-    assert "const previousDeviceId = selectedDeviceId;" in source
-    assert "setSelectedDeviceId(previousDeviceId);" in source
-    assert "const saved = await handleMicDeviceChange(deviceId);" in source
-    assert "if (!saved)" in source
+    assert "useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId)" in source
+    assert "saveMicrophone(deviceId, { micDevice: deviceId })" in source
+    assert "saved && revision === selection.current" in source
+    assert "if (!pending.current) confirmed.current = current;" in source
+    assert "select(confirmed.current);" in source
     assert 'favoriteMicRestored && typeof msg.restoredDeviceId === "string"' in source
     assert "import type { MicrophoneDevice }" in websocket_source
     assert "devices: MicrophoneDevice[]" in websocket_source
-    assert "const closeCurrentSocket = useCallback" in websocket_source
+    assert "function closeCurrentSocket()" in websocket_source
     assert "if (wsRef.current !== ws)" in websocket_source
-    assert_source_contains_tokens(websocket_source, "clearReconnectTimeout(); if (!enabled)")
+    assert_source_contains_tokens(websocket_source, "closeCurrentSocket(); setIsConnected(false); if (!enabled ||")
+    assert "window.clearTimeout(timer)" in websocket_source
     assert "import type { MicrophonesRefreshResponse }" in device_refresh_source
     assert "Promise<MicrophonesRefreshResponse | null>" in device_refresh_source
     assert "as { deviceId: string" not in source
@@ -341,21 +349,29 @@ def test_settings_provider_help_links_are_safe_external_links() -> None:
     assert "aaLanguageBenchmarkDetail(0.1, 57, localeTag, t)" in source
     assert 'provider: "OpenRouter"' in source
     assert 'apiKeyField: "openrouter"' in source
-    assert 'apiKeys[spec.apiKeyField] = apiKeyValues[provider] || "";' in source
+    assert_source_contains_tokens(
+        source, 'const apiKeys: Record<string, string> = { [spec.apiKeyField]: apiKeyValues[provider] || "" }'
+    )
+    assert "pending.get(provider) !== token" in source
 
 
 def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
-    api_types = (REPO_ROOT / "Frontend" / "client" / "src" / "lib" / "api-types.ts").read_text(encoding="utf-8")
+    frontend = REPO_ROOT / "Frontend" / "client" / "src"
+    source = (frontend / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
+    api_types = (frontend / "lib" / "api-types.ts").read_text(encoding="utf-8")
+    processing = (frontend / "lib" / "transcript-processing.ts").read_text(encoding="utf-8")
+    actions = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
 
     assert "export interface YouTubeSearchItem" in api_types
     assert "export interface YouTubeSearchResponse" in api_types
-    assert "TranscriptDetailResponse," in source
-    assert "YouTubeSearchItem," in source
-    assert "YouTubeSearchResponse," in source
+    assert "TranscriptDetailResponse," in actions
+    assert_source_contains_tokens(
+        source,
+        'import type { TranscriptHistoryItem, YouTubeSearchItem, YouTubeSearchResponse } from "@/lib/api-types";',
+    )
     assert "(await res.json()) as YouTubeSearchItem" in source
     assert "(await res.json()) as YouTubeSearchResponse" in source
-    assert "(await res.json()) as TranscriptDetailResponse" in source
+    assert "(await res.json()) as TranscriptDetailResponse" in actions
     assert "type YouTubeSearchItem = {" not in source
     assert "/api/youtube/thumbnail?url=" in source
     assert "/api/youtube/video?url=${encodeURIComponent(q)}" in source
@@ -363,12 +379,15 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert 'decoding="async"' in source
     assert 'referrerPolicy="no-referrer"' in source
     assert "URL.createObjectURL(blob)" not in source
-    assert "function isCompletedStep" in source
-    assert "function isVisiblyProcessing" in source
-    assert 'item.summaryStatus === "pending"' in source
-    assert 'type YoutubeHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";' in source
-    assert "function youtubeHistoryStatus(item: TranscriptHistoryItem): YoutubeHistoryStatus" in source
-    assert 'if (item.summaryStatus === "failed") return "summary_failed";' in source
+    assert "historyStatus = transcriptHistoryStatus(item)" in source
+    assert "function isCompletedStep" in processing
+    assert 'item.type !== "youtube" || !isCompletedStep(item.step)' in processing
+    assert 'item.summaryStatus === "pending"' in processing
+    assert (
+        'type TranscriptHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";' in processing
+    )
+    assert "function transcriptHistoryStatus(item: TranscriptHistoryItem): TranscriptHistoryStatus" in processing
+    assert 'item.summaryStatus === "failed" ? "summary_failed"' in processing
     assert 'historyStatus === "summary_failed"' in source
     assert "TranscriptSummaryRetryButton" in source
     assert "onComplete={onTranscriptChange}" in source
@@ -384,9 +403,14 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     )
     assert "isRetryingTranscription={retryingTranscriptId === item.id}" in source
     assert '? t("Summarizing…")' in source
-    assert source.count("{statusControls}") == 2
-    assert "border-red-200 bg-red-50/95" in source
-    assert "const isProcessing = isVisiblyProcessing(item);" not in source
+    # Both layouts share a single reachable set of state-dependent actions.
+    assert source.count("<TranscriptStopButton") == 1
+    assert source.count("<TranscriptSummaryRetryButton") == 1
+    assert 'historyStatus !== "ready"' in source
+    assert '<HistoryFailure item={item} summary={historyStatus === "summary_failed"}' in source
+    assert "onClick={() => onStart(item)}" in source
+    assert "disabled={pending || !link}" in source
+    assert "isVisiblyProcessing" not in source
     assert "youtubePreferCaptions" in api_types
     settings_source = _settings_sources()
     assert 'label={t("YouTube captions first")}' in settings_source
@@ -401,31 +425,47 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
 
 
 def test_history_card_actions_reject_same_render_double_clicks() -> None:
+    frontend = REPO_ROOT / "Frontend" / "client" / "src"
     page_sources = {
-        page: (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / page).read_text(encoding="utf-8")
+        page: (frontend / "pages" / page).read_text(encoding="utf-8")
         for page in ("LiveMic.tsx", "Youtube.tsx", "FileTranscribe.tsx")
     }
+    for page, kind in (("LiveMic.tsx", "mic"), ("Youtube.tsx", "youtube"), ("FileTranscribe.tsx", "file")):
+        assert f'useTranscriptHistoryActions("{kind}", viewMode)' in page_sources[page]
+        assert "{...cardProps(item)}" in page_sources[page]
+        assert "<TranscriptHistoryActions {...props}" in page_sources[page]
 
-    for page in ("Youtube.tsx", "FileTranscribe.tsx"):
-        source = page_sources[page]
-        assert "const copyRequestRef = useRef<AbortController | null>(null);" in source
-        assert "if (copyRequestRef.current) return;" in source
-        assert "copyRequestRef.current = request;" in source
-        assert "copyRequestRef.current?.abort()" in source
-        assert "copyRequestRef.current = null;" in source
-        assert source.index("await navigator.clipboard.writeText(") < source.index("setCopiedId(id)")
-        assert "window.clearTimeout(timer)" in source
+    source = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
+    # A delete can abort just one card. A late response for that card must
+    # never release the lock held by a newer copy on another card.
+    assert_source_contains_tokens(source, "if (copyRequestRef.current || deletingRef.current === id) return;")
+    assert_source_contains_tokens(source, "copyRequestRef.current = { id, controller: request };")
+    assert_source_contains_tokens(
+        source, "if (pending?.id === id) { copyRequestRef.current = null; pending.controller.abort();"
+    )
+    assert_source_contains_tokens(source, "copyRequestRef.current?.controller.abort()")
+    assert_source_contains_tokens(
+        source, "if (copyRequestRef.current?.controller === request) { copyRequestRef.current = null;"
+    )
+    assert source.index("if (request.signal.aborted) return;") < source.index("await navigator.clipboard.writeText(")
+    assert_source_contains_tokens(
+        source, "await navigator.clipboard.writeText(content); if (request.signal.aborted) return; setCopiedId(id);"
+    )
+    assert "window.clearTimeout(timer)" in source
+    assert "const deletingRef = useRef<string | null>(null);" in source
+    assert "if (deletingRef.current) return;" in source
+    assert "deletingRef.current = id;" in source
+    assert "deleted?.success === false" in source
 
-    live_source = page_sources["LiveMic.tsx"]
-    assert "const copyingRef = useRef<string | null>(null);" in live_source
-    assert "if (copyingRef.current) return;" in live_source
-    assert "copyingRef.current = id;" in live_source
-    assert "const copyResetTimerRef = useRef<number | null>(null);" in live_source
-    assert "window.clearTimeout(copyResetTimerRef.current);" in live_source
-    assert "const deletingRef = useRef<string | null>(null);" in live_source
-    assert "if (deletingRef.current) return;" in live_source
-    assert "const toggleRequestInFlightRef = useRef(false);" in live_source
-    assert "if (toggleRequestInFlightRef.current) return;" in live_source
+    commands = (frontend / "contexts" / "LiveMicContext.tsx").read_text(encoding="utf-8")
+    assert "const inFlight = useRef(false);" in commands
+    assert "if (inFlight.current) return false;" in commands
+    assert "inFlight.current = true;" in commands
+    assert "inFlight.current = false;" in commands
+    for consumer in ("pages/LiveMic.tsx", "components/CommandPalette.tsx", "components/live-mic/DictationStop.tsx"):
+        source = (frontend / consumer).read_text(encoding="utf-8")
+        assert "useLiveMicCommand()" in source
+        assert "requestLiveMicStop(" not in source
 
     youtube_source = page_sources["Youtube.tsx"]
     assert "const searchRequestRef = useRef<AbortController | null>(null);" in youtube_source
@@ -440,7 +480,7 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
 def test_youtube_async_start_only_navigates_while_the_user_is_still_on_youtube() -> None:
     source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
     start_section = source[
-        source.index("const startTranscription = useCallback(") : source.index("const deleteTranscript")
+        source.index("const startTranscription = useCallback(") : source.index("const retryYoutubeTranscription")
     ]
 
     assert "const [location, setLocation] = useLocation();" in source
@@ -448,7 +488,7 @@ def test_youtube_async_start_only_navigates_while_the_user_is_still_on_youtube()
     assert "const queuedBrowserImport =" in start_section
     assert (
         'if (currentPath === "/youtube" && !queuedBrowserImport) {\n'
-        "            setLocation(`/transcript/${rec.id}`);\n"
+        "            setLocation(`/transcript/${encodeURIComponent(rec.id.trim())}`);\n"
         "          }"
     ) in start_section
 
@@ -468,12 +508,16 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert 'parsed.searchParams.set("scriberToken", backendSessionToken);' in backend_source
     assert 'parsed.pathname === "/ws" || parsed.pathname.startsWith("/api/")' in backend_source
 
-    assert "await updateSettings({ favoriteMic: newFavorite });" in settings_source
+    assert "await updateSettings(patch);" in settings_source
+    assert "useOptimisticSetting(state, state.favoriteMic, state.setFavoriteMic)" in settings_source
+    assert "await saveFavorite(favoriteMic, { favoriteMic })" in settings_source
     assert "await updateSettings({ [field]: value });" in settings_source
     assert 'saveHotkeySetting("hotkey", hotkey,' in settings_source
-    assert 'await updateSettings({ mode: mode === "press_hold" ? "push_to_talk" : "toggle" });' in settings_source
-    assert "onSave={(count) => updateSettings({ visualizerBarCount: count })}" in settings_source
-    assert "await onSave(count);" in settings_source
+    assert 'mode: mode === "press_hold" ? "push_to_talk" : "toggle"' in settings_source
+    assert "await saveRecordingMode(mode, patch)" in settings_source
+    assert "useOptimisticSetting(state, state.visualizerBarCount, state.setVisualizerBarCount)" in settings_source
+    assert "saveBarCount(count, { visualizerBarCount: count })" in settings_source
+    assert "saveOverlayStyle(style, { overlayVisualizerStyle: style })" in settings_source
     assert "fetchWithTimeout(" in visualizer_helper_source
     assert '{ credentials: "include", signal }' in visualizer_helper_source
 
@@ -532,7 +576,7 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
     assert "meetingId: selectedId" in meetings
     assert "saveNote: saveWorkspaceMeetingNote" in meetings
     assert "applyMeetingNoteEvent(queryClient, meetingId, savedNote);" in meetings
-    assert meetings.count("<MeetingNotesEditor autosave={noteAutosave}") == 2
+    assert meetings.count("<MeetingNotesEditor autosave={ctrl.noteAutosave}") == 2
     assert "const queues = useRef(new Map<string, MeetingNotesSaveQueue>());" in note_autosave
     assert "const existing = queues.current.get(meetingId);" in note_autosave
     assert "queues.current.set(meetingId, created);" in note_autosave
@@ -560,12 +604,13 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
     # not fetch the biometric-library metadata.
     assert "const speakerProfilesQuery" in meetings
     assert "enabled: Boolean(detail?.speakers.some((speaker) => speaker.profileId))" in meetings
-    assert "onClick={() => setVoiceLibraryDeleteOpen(true)}" in settings
+    assert "onClick={() => ctrl.setVoiceLibraryDeleteOpen(true)}" in settings
     assert "Delete all saved voice data?" in settings
     assert "Delete this saved speaker?" in settings
     assert "voiceLibraryDeletePending" in settings
     assert "toggleSpeakerPreview" in settings
-    assert "apiUrl(current.preview.url)" in settings
+    assert 'fetchWithTimeout(apiUrl(preview.url), { credentials: "include", signal }' in settings
+    assert "previewRequest.current?.abort()" in settings
     assert 't("Play sample")' in settings
 
 
@@ -573,7 +618,11 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
     client = REPO_ROOT / "Frontend" / "client" / "src"
     settings = _settings_sources()
     meetings = _meetings_sources()
-    assignments = (client / "components" / "meeting" / "SpeakerAttendeeAssignments.tsx").read_text(encoding="utf-8")
+    meeting = client / "components" / "meeting"
+    assignments = (meeting / "SpeakerAttendeeAssignments.tsx").read_text(encoding="utf-8")
+    speaker = (meeting / "SpeakerAssignmentRow.tsx").read_text(encoding="utf-8")
+    confirm = (meeting / "useSpeakerAssignment.ts").read_text(encoding="utf-8")
+    editor = (meeting / "SpeakerNameControl.tsx").read_text(encoding="utf-8")
 
     assert "outlookDisconnectOpen" in settings
     assert "Disconnect Outlook?" in settings
@@ -586,23 +635,29 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
 
     assert "<SpeakerAttendeeAssignments" in meetings
     assert "speaker-assignments/suggest" in assignments
-    assert "confirmed: true" in assignments
-    assert "participantId" in assignments
-    assert "suggestionSource" in assignments
+    assert "useSpeakerAssignment(" in speaker and "useSpeakerAssignment(" in editor
+    assert "onBlur" not in editor
+    assert "confirmed: true" in confirm
+    assert "/speakers/${speakerId}/attendee" in confirm
+    assert "participantId" in confirm and "suggestionSource" in confirm
+    assert "Save profile name" in editor and "Save name" in editor
     assert 'contact.type === "resource"' in assignments
-    assert "declined invitation" in assignments
+    assert "declined invitation" in speaker
     assert "Saved voice and account matches run first on this device." in assignments
     assert "Outlook email addresses are not sent." in assignments
     assert "Every suggestion stays unconfirmed until you approve it." in assignments
-    assert "Confirmed mappings improve speaker names in the transcript." in assignments
+    assert "Only people from the calendar event can receive an email." in assignments
+    assert "provider may charge" in assignments and "Request suggestions" in assignments
 
 
 def test_meeting_workspace_guards_async_state_and_touch_delete_controls() -> None:
     meetings = _meetings_sources()
 
-    assert "min-[1100px]:pointer-events-none" in meetings
-    assert "min-[1100px]:group-hover:pointer-events-auto" in meetings
-    assert "h-11 w-11" in meetings
+    # Deletion is now directly reachable by touch, keyboard and mouse at every width.
+    assert 'className="meeting-delete h-11 w-11 ' in meetings
+    assert "disabled={OPEN_STATES.has(meeting.state)}" in meetings
+    assert "onClick={() => ctrl.setMeetingPendingDelete(meeting)}" in meetings
+    assert 'aria-label={t("Delete {{title}}", { title: displayTitle })}' in meetings
     assert 'scope: { id: "meeting-action-item-updates" }' in meetings
     assert "<div key={item.id}" in meetings
     assert "<div key={item.updatedAt}" in meetings

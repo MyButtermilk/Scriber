@@ -10,40 +10,25 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
     formatNumber,
     audioDevicesQuery,
     capabilitiesQuery,
-    activeMeeting,
-    startMutation,
-    captureEndpoints,
-    renderEndpoints,
-    microphoneEndpointHash,
-    renderEndpointHash,
-    setMicrophoneEndpointHash,
-    setRenderEndpointHash,
-    microphoneMissing,
-    renderMissing,
     audioDeviceInitialLoading,
     audioDeviceInventoryUnavailable,
-    audioDeviceStatus,
     deviceTestMutation,
     deviceTestPending,
     testRequest,
     routeKey,
-    testCurrent,
-    routeMissing,
-    canPlayTestTone,
-    setToneEnabled,
   } = ctrl;
-  const busy = deviceTestPending || startMutation.isPending;
-  const result = testCurrent ? deviceTestMutation.data : undefined;
+  const busy = deviceTestPending || ctrl.startMutation.isPending;
+  const result = ctrl.testCurrent ? deviceTestMutation.data : undefined;
   const devices = [
     {
       source: "microphone",
       id: "meeting-microphone",
       icon: Mic2,
       title: t("Microphone"),
-      endpoints: captureEndpoints,
-      value: microphoneEndpointHash,
-      setValue: setMicrophoneEndpointHash,
-      missing: microphoneMissing,
+      endpoints: ctrl.captureEndpoints,
+      value: ctrl.microphoneEndpointHash,
+      setValue: ctrl.setMicrophoneEndpointHash,
+      missing: ctrl.microphoneMissing,
       loading: t("Looking for microphones…"),
       fallback: t("Windows default microphone"),
       hint: t("Speak near the selected microphone and test again."),
@@ -53,10 +38,10 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
       id: "meeting-render",
       icon: Headphones,
       title: t("Speakers / meeting audio"),
-      endpoints: renderEndpoints,
-      value: renderEndpointHash,
-      setValue: setRenderEndpointHash,
-      missing: renderMissing,
+      endpoints: ctrl.renderEndpoints,
+      value: ctrl.renderEndpointHash,
+      setValue: ctrl.setRenderEndpointHash,
+      missing: ctrl.renderMissing,
       loading: t("Looking for speakers…"),
       fallback: t("Windows default speakers"),
       hint: t("Play audio on the selected output and test again."),
@@ -64,13 +49,21 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
   ] as const;
 
   return (
-    <section className="@container" aria-label={t("Audio devices")}>
-      <div className="grid gap-4 @[440px]:grid-cols-2">
+    <section className="meeting-devices" aria-label={t("Audio devices")}>
+      <div className="meeting-inputs">
         {devices.map(
           ({ source, id, icon: Icon, title, endpoints, value, setValue, missing, loading, fallback, hint }) => {
             const endpoint = audioDeviceInventoryUnavailable ? undefined : meetingDefault(endpoints);
             const reading = result?.sources[source];
             const status = testSignal(reading);
+            const defaultName = audioDeviceInitialLoading
+              ? loading
+              : endpoint
+                ? t("Default · {{device}}", { device: endpoint.friendlyName })
+                : fallback;
+            const fullName = !value
+              ? defaultName
+              : endpoints.find((item) => item.endpointIdHash === value)?.friendlyName;
             const percent = status === "signal" && reading ? levelPercent(reading.rms) : 0;
             return (
               <div className="min-w-0" key={source}>
@@ -87,16 +80,12 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
                     (!value && (audioDeviceInventoryUnavailable || !endpoints.length))
                   }
                   aria-invalid={missing}
+                  title={missing ? t("Selected device unavailable") : fullName}
+                  aria-describedby={source === "system" ? "meeting-devices-note" : undefined}
                   onChange={(event) => setValue(event.target.value)}
-                  className="mt-2 h-10 w-full min-w-0 truncate rounded-lg border border-input bg-background px-3 text-[13px] focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60 aria-invalid:border-amber-600"
+                  className="mt-2 h-10 w-full min-w-0 truncate rounded-lg border border-input bg-background px-3 text-[13px] focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60 aria-invalid:border-warning"
                 >
-                  <option value="">
-                    {audioDeviceInitialLoading
-                      ? loading
-                      : endpoint
-                        ? t("Default · {{device}}", { device: endpoint.friendlyName })
-                        : fallback}
-                  </option>
+                  <option value="">{defaultName}</option>
                   {missing && (
                     <option value={value} disabled>
                       {t("Selected device unavailable")}
@@ -117,13 +106,7 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
                 {result && (
                   <div className="mt-2 text-xs" role="status">
                     <div className="flex flex-wrap items-center justify-between gap-x-2">
-                      <span
-                        className={
-                          status === "signal"
-                            ? "text-emerald-700 dark:text-emerald-300"
-                            : "text-amber-700 dark:text-amber-300"
-                        }
-                      >
+                      <span className={status === "signal" ? "text-success" : "text-warning"}>
                         {status === "signal"
                           ? t("Signal received")
                           : status === "error"
@@ -153,43 +136,46 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
           },
         )}
       </div>
-      {!routeMissing &&
+      {!ctrl.routeMissing &&
         (audioDeviceInitialLoading ||
           audioDeviceInventoryUnavailable ||
-          !captureEndpoints.length ||
-          !renderEndpoints.length) && (
+          !ctrl.captureEndpoints.length ||
+          !ctrl.renderEndpoints.length) && (
           <p role="status" className="mt-2 text-xs leading-5 text-muted-foreground">
-            {audioDeviceStatus}
+            {ctrl.audioDeviceStatus}
           </p>
         )}
-      <div className="meetings-test-strip mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl px-3 py-2">
+      <p className="meeting-devices-note" id="meeting-devices-note">
+        {t("Choose the output you use in Teams. Scriber saves both audio tracks locally without accessing video.")}
+      </p>
+      <div className="meetings-test-strip">
         <Button
           type="button"
           size="sm"
-          variant="ghost"
-          className="meetings-accent-text h-auto min-h-9 whitespace-normal px-1 text-left leading-5"
+          variant="outline"
+          aria-describedby="meeting-test-hint"
           disabled={
             busy ||
-            routeMissing ||
+            ctrl.routeMissing ||
             !audioDevicesQuery.data?.available ||
             audioDeviceInventoryUnavailable ||
             !capabilitiesQuery.data?.nativeMeetingCapture ||
             capabilitiesQuery.data.liveMicBusy ||
-            Boolean(activeMeeting)
+            Boolean(ctrl.activeMeeting)
           }
           onClick={() => deviceTestMutation.mutate({ routeKey, request: testRequest })}
         >
           {deviceTestPending ? <WavePhysicsLoader size="inline" /> : <Waves />}
           {t("Test microphone and playback")}
         </Button>
-        {canPlayTestTone && (
+        {ctrl.canPlayTestTone && (
           <label className="flex items-center gap-2 text-xs">
             <input
               type="checkbox"
               className="size-4 accent-primary"
               disabled={busy}
               checked={testRequest.playTestTone}
-              onChange={(event) => setToneEnabled(event.target.checked)}
+              onChange={(event) => ctrl.setToneEnabled(event.target.checked)}
             />
             {t("Play test sound")}
           </label>
@@ -198,7 +184,9 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
           type="button"
           size="sm"
           variant="ghost"
-          className="ml-auto h-8 gap-1.5 px-2 text-xs text-muted-foreground"
+          title={t("Refresh")}
+          aria-label={t("Refresh")}
+          className="ml-auto size-11 p-0 text-muted-foreground"
           disabled={busy || audioDevicesQuery.isFetching}
           onClick={() => {
             void audioDevicesQuery.refetch();
@@ -206,10 +194,9 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
           }}
         >
           {audioDevicesQuery.isFetching ? <WavePhysicsLoader size="inline" /> : <RefreshCw />}
-          {t("Refresh")}
         </Button>
       </div>
-      <p className="mt-2 text-xs leading-5 text-muted-foreground">
+      <p id="meeting-test-hint" className="text-ui-micro leading-5 text-muted-foreground empty:hidden">
         {deviceTestPending
           ? testRequest.playTestTone
             ? t("Speak now. Listen for the test sound.")
@@ -219,7 +206,7 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
               ? t("3-second local test. No audio is saved or uploaded.")
               : t("Speak and play audio on the selected output for three seconds. Nothing is saved or uploaded."))}
       </p>
-      {testCurrent && deviceTestMutation.isError && (
+      {ctrl.testCurrent && deviceTestMutation.isError && (
         <p role="alert" className="mt-2 text-xs text-destructive">
           {t("Audio routes could not be tested")}
         </p>

@@ -205,7 +205,7 @@ it("renders bounded safe previews, disables empty content, and excludes invalid 
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
     fireEvent.click(view.getByRole("button", { name: /Recent Transcripts/ }));
     const safe = await view.findByRole("button", { name: /Hello <b>&World<\/b>/ });
-    const label = safe.querySelector("span.min-w-0 > span")?.textContent || "";
+    const label = safe.querySelector(".tray-action-label")?.textContent || "";
     expect(Array.from(label)).toHaveLength(72);
     expect(safe.querySelector("b")).toBeNull();
     expect(safe.textContent).not.toContain("\u202e");
@@ -249,6 +249,111 @@ it("serializes copy and does not hide a reopened panel when an older copy finish
     await act(async () => vi.advanceTimersByTime(700));
     expect(mocks.hide).not.toHaveBeenCalled();
     expect(view.queryByText("Copied to clipboard")).toBeNull();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps the main menu open when returning while a transcript is being copied", async () => {
+  let finish!: () => void;
+  mocks.action.mockReturnValue(
+    new Promise<void>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  mocks.fetch.mockResolvedValue(response([item("one", "First text")]));
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    await view.findByText("Ctrl+F9");
+    fireEvent.click(view.getByRole("button", { name: /Recent Transcripts/ }));
+    fireEvent.click(await view.findByRole("button", { name: /First text/ }));
+    vi.useFakeTimers();
+    fireEvent.click(view.getByRole("button", { name: "Back to tray menu" }));
+    await act(async () => finish());
+    await act(async () => vi.advanceTimersByTime(700));
+    expect(mocks.hide).not.toHaveBeenCalled();
+    expect(view.getByRole("button", { name: /Recent Transcripts/ })).toHaveFocus();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("serializes the live toggle and ignores its late dismissal after reopening", async () => {
+  let finish!: () => void;
+  mocks.action.mockReturnValue(
+    new Promise<void>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    await view.findByText("Ctrl+F9");
+    const start = view.getByRole("button", { name: /Start dictation/ });
+    fireEvent.click(start);
+    fireEvent.click(start);
+    expect(mocks.action).toHaveBeenCalledTimes(1);
+    expect(mocks.action).toHaveBeenCalledWith("start_live");
+    vi.useFakeTimers();
+    await act(async () => opened());
+    await act(async () => finish());
+    await act(async () => vi.advanceTimersByTime(200));
+    expect(mocks.hide).not.toHaveBeenCalled();
+    expect(start).toBeEnabled();
+    await act(async () => fireEvent.click(start));
+    fireEvent.click(start);
+    expect(mocks.action).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTime(200));
+    expect(mocks.hide).toHaveBeenCalledTimes(1);
+    expect(start).toBeEnabled();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("cancels the scheduled hide when switching to recent transcripts after a live toggle", async () => {
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    await view.findByText("Ctrl+F9");
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(view.getByRole("button", { name: /Start dictation/ })));
+    await act(async () => fireEvent.click(view.getByRole("button", { name: /Recent Transcripts/ })));
+    await act(async () => vi.advanceTimersByTime(200));
+    expect(mocks.hide).not.toHaveBeenCalled();
+    fireEvent.click(view.getByRole("button", { name: "Back to tray menu" }));
+    expect(view.getByRole("button", { name: /Start dictation/ })).toBeEnabled();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("navigates with arrow keys, skips disabled results and restores focus on return", async () => {
+  mocks.fetch.mockResolvedValue(response([item("one", "First text", false), item("two", "Second text")]));
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  const key = (key: string) => fireEvent.keyDown(document.activeElement ?? window, { key });
+  try {
+    await view.findByText("Ctrl+F9");
+    const recent = view.getByRole("button", { name: /Recent Transcripts/ });
+    recent.focus();
+    key("ArrowRight");
+    const second = await view.findByRole("button", { name: /Second text/ });
+    expect(view.getByRole("button", { name: "Back to tray menu" })).toHaveFocus();
+    key("ArrowUp");
+    expect(second).toHaveFocus();
+    key("ArrowLeft");
+    expect(view.getByRole("button", { name: /Recent Transcripts/ })).toHaveFocus();
+    key("Home");
+    expect(view.getByRole("button", { name: /Start dictation/ })).toHaveFocus();
+    key("End");
+    expect(view.getByRole("button", { name: /Quit Application/ })).toHaveFocus();
+    key("ArrowDown");
+    expect(view.getByRole("button", { name: /Start dictation/ })).toHaveFocus();
+    key("Escape");
+    expect(mocks.hide).toHaveBeenCalledTimes(1);
+    expect(mocks.action).not.toHaveBeenCalled();
   } finally {
     view.unmount();
   }
@@ -308,6 +413,93 @@ it("aborts pending history reads on unmount and does not leave an opened listene
   expect(mocks.hide).not.toHaveBeenCalled();
 });
 
+it("keeps background history failures out of the main view and offers an explicit retry", async () => {
+  mocks.fetch.mockRejectedValue(new Error("private diagnostic detail"));
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    await view.findByText("Ctrl+F9");
+    expect(view.queryByRole("alert")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: /Recent Transcripts/ }));
+    expect(await view.findByRole("alert")).toHaveTextContent("Could not load recent transcripts.");
+    expect(view.queryByText("No completed transcripts")).toBeNull();
+    expect(view.queryByText("private diagnostic detail")).toBeNull();
+    mocks.fetch.mockResolvedValue(response([item("one", "Restored text")]));
+    fireEvent.click(view.getByRole("button", { name: "Try again" }));
+    await view.findByRole("button", { name: /Restored text/ });
+    expect(view.queryByRole("alert")).toBeNull();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("defers installer restarts during dictation and transcription without hiding the Stop action", async () => {
+  mocks.install.mockClear();
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    await view.findByText("Ctrl+F9");
+    const install = view.getByRole("button", { name: /Install update/ });
+    for (const recordingMode of ["initializing", "recording", "transcribing", "idle"]) {
+      const recordingActive = recordingMode === "recording" || recordingMode === "initializing";
+      await act(async () =>
+        mocks.listeners.get("scriber-tray-status")?.({
+          payload: { ...mocks.ready, recordingMode, recordingActive },
+        }),
+      );
+      const phase = recordingMode === "idle" ? "ready" : recordingMode === "recording" ? "recording" : "pending";
+      expect(view.getByRole("status")).toHaveAttribute("data-phase", phase);
+      if (recordingMode === "idle") {
+        expect(install).toBeEnabled();
+      } else {
+        expect(install).toBeDisabled();
+        fireEvent.click(install);
+      }
+      if (recordingActive) expect(view.getByRole("button", { name: /Stop dictation/ })).toBeEnabled();
+    }
+    expect(mocks.install).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps meetings distinct from dictation even across pause, processing and an overlapping stop", async () => {
+  mocks.status.mockResolvedValue({ ...mocks.ready, meetingState: "recording" });
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    await view.findByRole("button", { name: /Open meeting/ });
+    const install = view.getByRole("button", { name: /Install update/ });
+    const start = view.getByRole("button", { name: /Dictation after meeting/ });
+    expect(start).toBeDisabled();
+    expect(view.getByRole("status")).toHaveTextContent("Meeting");
+    expect(install).toBeDisabled();
+    await act(async () => fireEvent.click(view.getByRole("button", { name: /Open meeting/ })));
+    expect(mocks.action.mock.calls).toEqual([["open_meetings"]]);
+
+    for (const meetingState of ["paused", "processing"] as const) {
+      await act(async () =>
+        mocks.listeners.get("scriber-tray-status")?.({
+          payload: { ...mocks.ready, meetingState },
+        }),
+      );
+      expect(install).toBeDisabled();
+      expect(view.getByRole("status")).toHaveTextContent(meetingState === "paused" ? "Paused" : "Processing");
+      expect(start).toBeDisabled();
+    }
+    await act(async () =>
+      mocks.listeners.get("scriber-tray-status")?.({
+        payload: { ...mocks.ready, meetingState: "processing", recordingActive: true, recordingMode: "recording" },
+      }),
+    );
+    expect(start.isConnected).toBe(false);
+    await act(async () => fireEvent.click(view.getByRole("button", { name: /Stop dictation/ })));
+    expect(mocks.action.mock.calls).toEqual([["open_meetings"], ["stop_live"]]);
+  } finally {
+    view.unmount();
+  }
+});
+
 it("does not query or re-register hotkeys for recording/update status bursts", async () => {
   const { default: TrayPanel } = await import("./TrayPanel");
   const view = render(<TrayPanel />);
@@ -352,7 +544,7 @@ it("subscribes once before the status read and preserves a newer event across ac
     finishStatus(mocks.ready);
     finishAccess();
   });
-  await view.findByRole("button", { name: /Stop Recording/ });
+  await view.findByRole("button", { name: /Stop dictation/ });
   expect(mocks.status).toHaveBeenCalledTimes(1);
   expect(mocks.cleanups).not.toContain("scriber-tray-status");
 });
@@ -384,7 +576,7 @@ it("falls back to a status read when listener registration fails", async () => {
   mocks.status.mockResolvedValue({ ...mocks.ready, recordingActive: true });
   const { default: TrayPanel } = await import("./TrayPanel");
   const view = render(<TrayPanel />);
-  await view.findByRole("button", { name: /Stop Recording/ });
+  await view.findByRole("button", { name: /Stop dictation/ });
   expect(mocks.status).toHaveBeenCalledTimes(1);
 });
 
@@ -468,11 +660,10 @@ it("renders the dark tray surface and white-disc mark when the shared theme reso
     expect(document.documentElement).toHaveClass("dark");
     expect(trayMark(view)?.getAttribute("src")).toBe("/favicon-dark.svg");
     const surface = view.container.querySelector(".tray-panel-surface");
-    expect(surface?.className).toContain("dark:bg-[rgba(26,29,35,0.97)]");
-    const primary = view.getByRole("button", { name: /Start Live Transcription/ });
-    expect(primary.className).toContain("dark:bg-blue-500/[0.16]");
-    expect(primary.className).toContain("dark:focus-visible:ring-offset-[#1a1d23]");
-    expect(view.getByRole("button", { name: /Quit Application/ }).className).toContain("dark:text-slate-100");
+    const primary = view.getByRole("button", { name: /Start dictation/ });
+    expect(surface).toContainElement(primary);
+    expect(primary).toHaveAttribute("data-variant", "primary");
+    expect(view.getByRole("button", { name: /Quit Application/ })).toHaveAttribute("data-variant", "default");
   } finally {
     view.unmount();
     vi.unstubAllGlobals();
@@ -518,6 +709,7 @@ it("keeps every tray action name unchanged", async () => {
       [/Meetings/, "open_meetings"],
       [/YouTube Transcription/, "open_youtube"],
       [/Transcribe File/, "open_file"],
+      [/^Podcasts$/, "open_podcasts"],
       [/Open Main Window/, "show_window"],
       [/^Settings$/, "open_settings"],
       [/Restart Backend/, "restart_backend"],

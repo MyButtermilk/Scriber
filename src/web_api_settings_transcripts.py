@@ -287,7 +287,7 @@ class _WebApiSettingsTranscriptsMixin:
             if not isinstance(payload["overlayVisualizerStyle"], str):
                 raise ValueError("Overlay visualizer style must be a string.")
             candidate_overlay_visualizer_style = payload["overlayVisualizerStyle"].strip().lower()
-            if candidate_overlay_visualizer_style not in {"bars", "energy_wave", "blue_flame"}:
+            if candidate_overlay_visualizer_style not in _wa().Config.OVERLAY_VISUALIZER_STYLES:
                 raise ValueError("Unsupported overlay visualizer style.")
             validated_overlay_visualizer_style = candidate_overlay_visualizer_style
 
@@ -595,6 +595,25 @@ class _WebApiSettingsTranscriptsMixin:
         self._schedule_settings_persist()
         return settings
 
+    async def _begin_record_summary(self, record: TranscriptRecord) -> None:
+        record.mark_summary_pending()
+        await self._save_transcript_summary_state_async(record, require_success=True)
+        await self._broadcast_history_updated(record=record, reason="summary_pending")
+
+    async def _complete_record_summary(self, record: TranscriptRecord, summary: str) -> None:
+        record.mark_summary_completed(summary)
+        await self._save_transcript_summary_state_async(record, include_summary=True, require_success=True)
+        await self._broadcast_history_updated(record=record, reason="summary_completed")
+
+    async def _fail_record_summary(
+        self, record: TranscriptRecord, error: Exception | str, *, canceled: bool = False
+    ) -> None:
+        record.mark_summary_failed(error)
+        await self._save_transcript_summary_state_async(record)
+        await self._broadcast_history_updated(
+            record=record, reason="summary_canceled" if canceled else "summary_failed"
+        )
+
     async def summarize_transcript(self, transcript_id: str) -> SummaryOutcome:
         """Run one summary for a transcript and persist every state it passes.
 
@@ -656,17 +675,13 @@ class _WebApiSettingsTranscriptsMixin:
 
         async def mark_failed(public_message: str | ValueError) -> None:
             if record is not None:
-                record.mark_summary_failed(public_message)
-                await self._save_transcript_summary_state_async(record)
-                await self._broadcast_history_updated(record=record, reason="summary_failed")
+                await self._fail_record_summary(record, public_message)
             else:
                 await persist_detached_failure(str(public_message))
 
         try:
             if record is not None:
-                record.mark_summary_pending()
-                await self._save_transcript_summary_state_async(record, require_success=True)
-                await self._broadcast_history_updated(record=record, reason="summary_pending")
+                await self._begin_record_summary(record)
             else:
                 updated = await asyncio.to_thread(
                     _wa().db.update_transcript_summary_state,
@@ -686,13 +701,7 @@ class _WebApiSettingsTranscriptsMixin:
                 )
 
             if record is not None:
-                record.mark_summary_completed(summary)
-                await self._save_transcript_summary_state_async(
-                    record,
-                    include_summary=True,
-                    require_success=True,
-                )
-                await self._broadcast_history_updated(record=record, reason="summary_completed")
+                await self._complete_record_summary(record, summary)
                 _wa().logger.info(f"Summarized transcript: {record.title} ({len(summary)} chars)")
             else:
                 updated = await asyncio.to_thread(_wa().db.update_transcript_summary, transcript_id, summary)
@@ -703,9 +712,7 @@ class _WebApiSettingsTranscriptsMixin:
             return SummaryOutcome(kind="completed", summary=summary)
         except asyncio.CancelledError:
             if record is not None:
-                record.mark_summary_failed("Summary canceled")
-                await self._save_transcript_summary_state_async(record)
-                await self._broadcast_history_updated(record=record, reason="summary_canceled")
+                await self._fail_record_summary(record, "Summary canceled", canceled=True)
             else:
                 await persist_detached_failure("Summary canceled", reason="summary_canceled")
             raise
@@ -947,21 +954,7 @@ class _WebApiSettingsTranscriptsMixin:
         offset: int = 0,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """List transcripts with optional search, filtering, and pagination.
-
-        PERFORMANCE OPTIMIZATION: Pagination reduces memory usage and response size
-        for large transcript lists (50-100ms improvement for 1000+ transcripts).
-
-        Args:
-            include_content: Whether to include full transcript content
-            query: Search query (searches title, content, channel)
-            transcript_type: Filter by type (live, youtube, file)
-            offset: Number of items to skip (for pagination)
-            limit: Maximum number of items to return (default 50, max 100)
-
-        Returns:
-            Dict with items, total count, and pagination info
-        """
+        """Render only the requested slice of active jobs, then fill it from SQLite."""
         query = str(query or "").strip()
         transcript_type = str(transcript_type or "").strip().lower()
         if len(query) > _wa()._TRANSCRIPT_SEARCH_MAX_CHARS:
@@ -973,92 +966,41 @@ class _WebApiSettingsTranscriptsMixin:
         limit = max(1, min(100, limit))
         offset = max(0, min(_wa()._TRANSCRIPT_OFFSET_MAX, offset))
 
-        query_lower = query.lower().strip() if query else ""
-        if query_lower:
-            # Use SQLite FTS for scalable search and keep unsaved active sessions visible.
-            live_candidates: list[TranscriptRecord] = []
-            # Only active task IDs can represent unsaved file/YouTube sessions.
-            # Avoid scanning the full transcript history on every search request.
-            for transcript_id in tuple(self._running_tasks):
-                rec = self._history_by_id.get(transcript_id)
-                if rec is None:
-                    continue
-                if rec.status not in ("processing", "recording"):
-                    continue
-                if transcript_type and rec.type != transcript_type:
-                    continue
-                searchable = (f"{rec.title or ''} {rec.channel or ''} {rec._preview or ''}").lower()
-                if query_lower in searchable:
-                    live_candidates.append(rec)
-
-            persisted_live_ids = await asyncio.to_thread(
-                _wa().db.existing_transcript_ids,
-                [rec.id for rec in live_candidates if rec.id],
-            )
-            live_matches = [
-                rec.to_public(include_content=include_content)
-                for rec in live_candidates
-                if not rec.id or rec.id not in persisted_live_ids
-            ]
-            live_count = len(live_matches)
-            if offset < live_count:
-                live_slice = live_matches[offset : offset + limit]
-                remaining = limit - len(live_slice)
-                db_offset = 0
-            else:
-                live_slice = []
-                remaining = limit
-                db_offset = offset - live_count
-
-            db_result = await asyncio.to_thread(
-                _wa().db.search_transcript_metadata,
-                query_lower,
-                transcript_type=transcript_type,
-                offset=db_offset,
-                limit=remaining,
-            )
-            items = live_slice + db_result.get("items", [])
-            for item in items:
-                self._include_summary_owner(item)
-            total = live_count + int(db_result.get("total", 0))
-            return {
-                "items": items,
-                "total": total,
-                "offset": offset,
-                "limit": limit,
-                "hasMore": offset + len(items) < total,
-            }
-
-        active_records = [
-            rec
-            for rec in tuple(self._history_by_id.values())
-            if rec.status in ("processing", "recording") and (not transcript_type or rec.type == transcript_type)
-        ]
-        active_records.sort(key=lambda rec: rec.created_at, reverse=True)
-        active_items = [rec.to_public(include_content=include_content) for rec in active_records]
-        active_count = len(active_items)
-
-        if offset < active_count:
-            active_slice = active_items[offset : offset + limit]
-            remaining = limit - len(active_slice)
-            db_offset = 0
-        else:
-            active_slice = []
-            remaining = limit
-            db_offset = offset - active_count
-
-        db_result = await asyncio.to_thread(
-            _wa().db.load_transcript_metadata_page,
-            transcript_type=transcript_type,
-            offset=db_offset,
-            limit=remaining,
-            include_incomplete=True,
-            exclude_ids=tuple(rec.id for rec in active_records if rec.id),
+        # Search only running jobs for text not yet indexed by SQLite. The ordinary
+        # list also shows incomplete jobs waiting for a retry without a running task.
+        query = query.lower()
+        candidates = (
+            (self._history_by_id.get(key) for key in self._running_tasks) if query else self._history_by_id.values()
         )
-        items = active_slice + list(db_result.get("items", []))
+        active = [
+            rec
+            for rec in candidates
+            if rec is not None
+            and rec.status in ("processing", "recording")
+            and (not transcript_type or rec.type == transcript_type)
+            and (not query or query in f"{rec.title or ''} {rec.channel or ''} {rec._preview or ''}".lower())
+        ]
+        if query and active:
+            persisted = await asyncio.to_thread(_wa().db.existing_transcript_ids, [rec.id for rec in active if rec.id])
+            active = [rec for rec in active if rec.id not in persisted]
+        elif not query:
+            active.sort(key=lambda rec: rec.created_at, reverse=True)
+
+        items = [rec.to_public(include_content=include_content) for rec in active[offset : offset + limit]]
+        page = {"transcript_type": transcript_type, "offset": max(0, offset - len(active)), "limit": limit - len(items)}
+        if query:
+            result = await asyncio.to_thread(_wa().db.search_transcript_metadata, query, **page)
+        else:
+            result = await asyncio.to_thread(
+                _wa().db.load_transcript_metadata_page,
+                include_incomplete=True,
+                exclude_ids=tuple(rec.id for rec in active if rec.id),
+                **page,
+            )
+        items.extend(result.get("items", []))
         for item in items:
             self._include_summary_owner(item)
-        total = active_count + int(db_result.get("total", 0))
+        total = len(active) + int(result.get("total", 0))
         return {
             "items": items,
             "total": total,
@@ -1067,63 +1009,63 @@ class _WebApiSettingsTranscriptsMixin:
             "hasMore": offset + len(items) < total,
         }
 
-    async def get_transcript(self, transcript_id: str) -> dict[str, Any] | None:
-        """Get a transcript by ID with full content.
-
-        PERFORMANCE: Uses lazy content loading. If content was not loaded on
-        startup (metadata-only mode), it's fetched from the database on demand.
-        """
+    async def _read_transcript_source(self, transcript_id: str) -> TranscriptRecord | dict[str, Any] | None:
+        """Share content reads between the public detail response and internal consumers."""
+        if self.transcript_was_deleted(transcript_id):
+            return None
         rec = self._get_history_record(transcript_id)
-        if rec:
-            if not rec._content_loaded or not rec._summary_loaded:
-                full_data = await asyncio.to_thread(_wa().db.get_transcript, transcript_id)
-                if full_data:
-                    rec.content = full_data.get("content", rec.content)
-                    rec._pending_content_segments.clear()
-                    rec.summary = full_data.get("summary", rec.summary)
-                    rec.summary_format = full_data.get("summaryFormat", rec.summary_format)
-                    rec.summary_status = full_data.get("summaryStatus", rec.summary_status)
-                    rec.summary_error = full_data.get("summaryError", rec.summary_error)
-                    rec.summary_updated_at = full_data.get("summaryUpdatedAt", rec.summary_updated_at)
-                    if not rec._preview:
-                        rec._preview = full_data.get("preview", "") or rec._preview
-                rec._content_loaded = True
-                rec._summary_loaded = True
-            result = rec.to_public(include_content=True)
-        else:
-            result = await asyncio.to_thread(_wa().db.get_transcript, transcript_id)
-        if result is not None:
-            job = await asyncio.to_thread(self._job_store.get_by_transcript_id, transcript_id)
-            result["resumeAvailable"] = False
-            if job is not None and await asyncio.to_thread(self._job_store.checkpoint_resume_available, job.id):
-                source = await asyncio.to_thread(self._job_store.checkpoint_source_path, job.id)
-                result["resumeAvailable"] = bool(source is not None and source.is_file())
-            artifact_store = getattr(self, "_transcript_artifacts", None)
-            if artifact_store is not None:
+        if rec is not None and rec._content_loaded and rec._summary_loaded:
+            return rec
+        stored = await asyncio.to_thread(_wa().db.get_transcript, transcript_id)
+        if self.transcript_was_deleted(transcript_id):
+            return None
+        # The live record may have been replaced or populated during the read.
+        rec = self._get_history_record(transcript_id)
+        if rec is None:
+            return stored
+        if stored and not rec._content_loaded:
+            rec.content = stored.get("content", rec.content)
+            rec._preview = rec._preview or stored.get("preview") or ""
+            rec._content_loaded = True
+        if stored and not rec._summary_loaded:
+            rec.summary = stored.get("summary", rec.summary)
+            rec.summary_format = stored.get("summaryFormat", rec.summary_format)
+            rec.summary_status = stored.get("summaryStatus", rec.summary_status)
+            rec.summary_error = stored.get("summaryError", rec.summary_error)
+            rec.summary_updated_at = stored.get("summaryUpdatedAt", rec.summary_updated_at)
+            rec._summary_loaded = True
+        return rec
 
-                def completion_evidence() -> tuple[str | None, list[dict[str, Any]]]:
-                    head = artifact_store.get_head(transcript_id)
-                    artifact = artifact_store.get_artifact(head.artifact_id) if head else None
-                    stage = artifact_store.get_stage_result(artifact.attempt_id) if artifact else None
-                    fallback = (
-                        "diarization_unavailable"
-                        if stage and stage.evidence.get("diarizationFallback") == "diarization_unavailable"
-                        else None
-                    )
-                    warnings = []
-                    raw_warnings = stage.evidence.get("chunkBoundaryWarnings", []) if stage else []
-                    fields = ("leftPartIndex", "rightPartIndex", "startMs", "endMs")
-                    for warning in raw_warnings if isinstance(raw_warnings, list) else []:
-                        if (
-                            isinstance(warning, dict)
-                            and warning.get("code") in {"overlap_conflicting_words", "overlap_missing_word_timestamps"}
-                            and all(type(warning.get(field)) is int and warning[field] >= 0 for field in fields)
-                        ):
-                            warnings.append({"code": warning["code"], **{field: warning[field] for field in fields}})
-                    return fallback, warnings
+    def _transcript_detail_fields(self, transcript_id: str) -> dict[str, Any]:
+        """Collect the UI-only fields in one worker, exposing only supported evidence."""
+        fields: dict[str, Any] = {"resumeAvailable": self._job_store.transcript_resume_available(transcript_id)}
+        if self._transcript_artifacts is None:
+            return fields
+        evidence = self._transcript_artifacts.get_completion_evidence(transcript_id)
+        fallback = evidence.get("diarizationFallback")
+        fields["diarizationFallback"] = fallback if fallback == "diarization_unavailable" else None
+        raw_warnings = evidence.get("chunkBoundaryWarnings")
+        indexes = ("leftPartIndex", "rightPartIndex", "startMs", "endMs")
+        warnings = []
+        for warning in raw_warnings if isinstance(raw_warnings, list) else []:
+            if (
+                isinstance(warning, dict)
+                and warning.get("code") in ("overlap_conflicting_words", "overlap_missing_word_timestamps")
+                and all(type(warning.get(key)) is int and warning[key] >= 0 for key in indexes)
+            ):
+                warnings.append({"code": warning["code"], **{key: warning[key] for key in indexes}})
+        fields["chunkBoundaryWarnings"] = warnings
+        return fields
 
-                result["diarizationFallback"], result["chunkBoundaryWarnings"] = await asyncio.to_thread(
-                    completion_evidence
-                )
-            self._include_summary_owner(result)
+    async def get_transcript(self, transcript_id: str) -> dict[str, Any] | None:
+        """Return full content with current checkpoint availability and public processing notices."""
+        source = await self._read_transcript_source(transcript_id)
+        if source is None:
+            return None
+        fields = await asyncio.to_thread(self._transcript_detail_fields, transcript_id)
+        if self.transcript_was_deleted(transcript_id):
+            return None
+        result = source.to_public(include_content=True) if isinstance(source, TranscriptRecord) else source
+        result.update(fields)
+        self._include_summary_owner(result)
         return result

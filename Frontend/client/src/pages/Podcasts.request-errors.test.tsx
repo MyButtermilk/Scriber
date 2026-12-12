@@ -3,12 +3,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY, initializeLocaleCatalog } from "@/i18n";
 import Podcasts from "./Podcasts";
+import { PodcastPlayback } from "@/components/podcasts/PodcastPlayback";
 
 const { toast } = vi.hoisted(() => {
   window.localStorage.setItem("scriber-ui-locale", "de");
   return { toast: vi.fn() };
 });
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 
 afterEach(() => vi.unstubAllGlobals());
@@ -48,7 +49,9 @@ it("shows the TLS cause and matching diagnostic reference after subscribing to a
     render(
       <QueryClientProvider client={client}>
         <LocaleProvider>
-          <Podcasts />
+          <PodcastPlayback path="/podcasts">
+            <Podcasts />
+          </PodcastPlayback>
         </LocaleProvider>
       </QueryClientProvider>,
     );

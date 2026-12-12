@@ -7,8 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend_runtime import installer_youtube_holdout_probe as probe
-from backend_runtime import launcher
+from backend_runtime import installer_youtube_holdout_probe as probe, launcher
 
 
 @pytest.fixture(autouse=True)

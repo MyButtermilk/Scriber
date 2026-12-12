@@ -91,8 +91,8 @@ function interpolateChannel(start: number, end: number, amount: number): number 
 }
 
 function colorAt(waveValue: number, dark: boolean): string {
-  const start = dark ? [63, 63, 70] : [228, 228, 231];
-  const end = dark ? [228, 228, 231] : [39, 39, 42];
+  const start = dark ? [57, 68, 77] : [225, 222, 222];
+  const end = dark ? [229, 229, 223] : [38, 48, 61];
   return `rgb(${interpolateChannel(start[0], end[0], waveValue)}, ${interpolateChannel(
     start[1],
     end[1],

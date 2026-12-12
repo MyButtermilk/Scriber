@@ -9,6 +9,7 @@ import {
   setBackendSessionTokenRequired,
 } from "@/lib/backend";
 import { REST_API_VERSION, type BackendHealthResponse } from "@/lib/api-types";
+import { withPromiseTimeout } from "@/lib/fetch-with-timeout";
 
 interface BackendStatus {
   isOnline: boolean;
@@ -44,21 +45,8 @@ const TAURI_ACCESS_TIMEOUT_MS = 3000;
 const TAURI_SUPERVISOR_TIMEOUT_MS = 5000;
 const TAURI_LISTENER_TIMEOUT_MS = 3000;
 
-function withDeadline<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timeoutId = window.setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
-    promise.then(
-      (value) => {
-        window.clearTimeout(timeoutId);
-        resolve(value);
-      },
-      (error) => {
-        window.clearTimeout(timeoutId);
-        reject(error);
-      },
-    );
-  });
-}
+export const DESKTOP_SESSION_REQUIRED =
+  "This backend requires a Scriber desktop session token. Open Scriber from the installed desktop app.";
 
 function isManagedBackendStarting(status: TauriBackendStatus): boolean {
   if (!status.managed || !status.running || status.ready) {
@@ -74,7 +62,9 @@ function isManagedBackendStarting(status: TauriBackendStatus): boolean {
 }
 
 export function BackendStatusProvider({ children }: { children: ReactNode }) {
-  const [isOnline, setIsOnline] = useState(true); // Assume online initially
+  // Don't mount the workspace, preload transcript data or open a socket
+  // until the first authoritative health and session check has succeeded.
+  const [isOnline, setIsOnline] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [hasConnected, setHasConnected] = useState(false);
   const [backendStarting, setBackendStarting] = useState(false);
@@ -91,13 +81,17 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
     try {
       if (isTauriRuntime()) {
         try {
-          await withDeadline(loadBackendBaseUrlFromTauri(), TAURI_ACCESS_TIMEOUT_MS, "Tauri backend access lookup");
+          await withPromiseTimeout(
+            loadBackendBaseUrlFromTauri(),
+            TAURI_ACCESS_TIMEOUT_MS,
+            "Tauri backend access lookup",
+          );
         } catch (accessError) {
           console.debug("Tauri backend access lookup failed; continuing with the known URL.", accessError);
         }
         try {
           const { invoke } = await import("@tauri-apps/api/core");
-          const status = await withDeadline(
+          const status = await withPromiseTimeout(
             invoke<TauriBackendStatus>("ensure_backend_running"),
             TAURI_SUPERVISOR_TIMEOUT_MS,
             "Tauri backend supervisor check",
@@ -131,17 +125,19 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 3000);
       let res: Response;
+      let health: BackendHealthResponse | null = null;
       try {
-        res = await fetch(apiUrl("/api/health"), {
-          signal: controller.signal,
-        });
+        res = await fetch(apiUrl("/api/health"), { signal: controller.signal, cache: "no-store" });
+        // Headers alone are not a completed health check. A stalled body must
+        // release the shared in-flight request too, or Retry will join it forever.
+        if (res.ok) health = (await res.json()) as BackendHealthResponse;
       } finally {
         clearTimeout(timeoutId);
       }
-
-      const health = res.ok ? ((await res.json()) as BackendHealthResponse) : null;
-      const online = health?.apiVersion === REST_API_VERSION && health.ok === true && health.ready === true;
-      setBackendStarting(false);
+      const compatible = health?.apiVersion === REST_API_VERSION;
+      const online = compatible && health?.ok === true && health.ready === true;
+      const starting = compatible && health?.ok === true && !health.ready;
+      setBackendStarting(starting);
       setBackendMessage(null);
       if (online) {
         if (!isTauriRuntime() && !backendSessionToken) {
@@ -155,9 +151,7 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
             if (authProbe.status === 401) {
               setBackendSessionTokenRequired(true);
               setIsOnline(false);
-              setError(
-                "This backend requires a Scriber desktop session token. Open Scriber from the installed desktop app.",
-              );
+              setError(DESKTOP_SESSION_REQUIRED);
               setLastChecked(new Date());
               return false;
             }
@@ -178,20 +172,23 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
       if (online) {
         setHasConnected(true);
       }
-      setError(online ? null : `Server returned ${res.status}`);
+      if (online) setError(null);
+      else if (!res.ok) setError(`Server returned ${res.status}`);
+      else if (!compatible) setError("Incompatible service version");
+      else setError(starting ? "Backend is starting" : "Connection failed");
       setLastChecked(new Date());
       return online;
     } catch (err) {
       setBackendStarting(false);
       setBackendMessage(null);
       setIsOnline(false);
-      if (err instanceof Error) {
+      if (err instanceof Error || err instanceof DOMException) {
         if (err.name === "AbortError") {
           setError("Connection timed out");
         } else if (err.message.includes("Failed to fetch") || err.message.includes("NetworkError")) {
           setError("Backend is not running");
         } else {
-          setError(err.message);
+          setError("Connection failed");
         }
       } else {
         setError("Connection failed");
@@ -253,7 +250,7 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
           }
           unlisten = stopListening;
         });
-      void withDeadline(registration, TAURI_LISTENER_TIMEOUT_MS, "Tauri backend status listener")
+      void withPromiseTimeout(registration, TAURI_LISTENER_TIMEOUT_MS, "Tauri backend status listener")
         .catch((listenerError) => {
           if (cancelled) return;
           console.debug("Backend status listener unavailable; continuing with health checks.", listenerError);

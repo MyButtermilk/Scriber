@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  cycleMatchIndex,
+  countTranscriptWords,
+  wrappedMatchIndex,
   findTranscriptMatches,
   foldSearchText,
   genericSpeakerNumber,
   parseTranscriptContent,
+  prepareTranscriptSearchIndex,
+  prepareTranscriptSource,
   speakerColorIndex,
   type TranscriptBlock,
 } from "./transcript-content";
@@ -13,6 +16,23 @@ import {
 function textOf(blocks: TranscriptBlock[]): string[] {
   return blocks.map((block) => block.text);
 }
+
+test("counts spoken text using the same label decisions as the reader", () => {
+  const cases: Array<[string, number]> = [
+    ["  \r\n ", 0],
+    ["[Speaker 0]: Good morning.\n\n[Speaker 1]: Hello!", 3],
+    ["[0:00] Speaker 0: Good morning.\nA continuation.\n[1:12:34] Speaker 1: Hello!", 5],
+    ["[0:00] Ada Meyer: Good morning.\n[0:02] Hi!\n[0:05] Ada Meyer: Welcome.", 4],
+    ["[0:00] One thing: don't forget.\n[0:01] Please.", 5],
+    ["[0:00] Good morning.\r\n[0:15] Hi!\r\n[0:17]", 3],
+    ["[0:99] Unrecognized timestamp", 3],
+  ];
+  for (const [content, expected] of cases) {
+    const source = prepareTranscriptSource(content);
+    assert.equal(countTranscriptWords(source), expected, content);
+    assert.deepEqual(parseTranscriptContent(source), parseTranscriptContent(content));
+  }
+});
 
 test("canonical diarized lines become speaker turns with their start time", () => {
   const blocks = parseTranscriptContent(
@@ -122,7 +142,8 @@ test("CRLF line endings parse like LF", () => {
 test("empty input yields no blocks", () => {
   assert.deepEqual(parseTranscriptContent(""), []);
   assert.deepEqual(parseTranscriptContent("  \n\n \r\n"), []);
-  assert.deepEqual(parseTranscriptContent(undefined as unknown as string), []);
+  assert.deepEqual(parseTranscriptContent(undefined), []);
+  assert.deepEqual(parseTranscriptContent(null), []);
 });
 
 test("untimed lines inside a canonical transcript stay on their own line", () => {
@@ -154,6 +175,25 @@ test("search maps decomposed text back to original offsets", () => {
   assert.equal(decomposed.slice(match.start, match.end), "Müller");
 });
 
+test("search skips identity offsets but preserves expansions, paired surrogates and combining marks", () => {
+  const text = "ß u\u0308 🚲 ΟΣ";
+  const [plain, mapped] = prepareTranscriptSearchIndex([{ text: "Über die Brücke" }, { text }]);
+  assert.equal(plain.starts, undefined);
+  assert.equal(plain.ends, undefined);
+  assert.equal(mapped.folded, "ss u 🚲 οσ");
+  for (const [needle, expected] of [
+    ["ss", "ß"],
+    ["ü", "u\u0308"],
+    ["🚲", "🚲"],
+    ["ΟΣ", "ΟΣ"],
+  ]) {
+    const [match] = findTranscriptMatches([{ text }], needle);
+    assert.equal(text.slice(match.start, match.end), expected);
+  }
+  // The expansion of ß exactly cancels the removed combining mark.
+  assert.deepEqual(findTranscriptMatches([{ text: "ßu\u0308" }], "u"), [{ blockIndex: 0, start: 1, end: 3 }]);
+});
+
 test("search matches never overlap and an empty query finds nothing", () => {
   assert.deepEqual(findTranscriptMatches([{ text: "aaaa" }], "aa"), [
     { blockIndex: 0, start: 0, end: 2 },
@@ -164,12 +204,13 @@ test("search matches never overlap and an empty query finds nothing", () => {
 });
 
 test("match cycling wraps around in both directions", () => {
-  assert.equal(cycleMatchIndex(0, 3, 1), 1);
-  assert.equal(cycleMatchIndex(2, 3, 1), 0);
-  assert.equal(cycleMatchIndex(0, 3, -1), 2);
-  assert.equal(cycleMatchIndex(-1, 3, 1), 0);
-  assert.equal(cycleMatchIndex(-1, 3, -1), 2);
-  assert.equal(cycleMatchIndex(0, 0, 1), -1);
+  assert.equal(wrappedMatchIndex(0, 3), 0);
+  assert.equal(wrappedMatchIndex(1, 3), 1);
+  assert.equal(wrappedMatchIndex(3, 3), 0);
+  assert.equal(wrappedMatchIndex(-1, 3), 2);
+  assert.equal(wrappedMatchIndex(-7, 3), 2);
+  assert.equal(wrappedMatchIndex(16, 3), 1);
+  assert.equal(wrappedMatchIndex(0, 0), -1);
 });
 
 test("mid-sentence timed chunk boundaries are repaired and split at logical discourse transitions", () => {

@@ -357,8 +357,18 @@ class _WebApiLiveMicControlMixin:
             )
         return LiveMicOutcome(status=200, payload=self.get_state())
 
-    def request_live_mic_stop(self, push_to_talk: PushToTalkCommand | None = None) -> LiveMicOutcome:
+    def request_live_mic_stop(
+        self, push_to_talk: PushToTalkCommand | None = None, *, expected_session_id: str | None = None
+    ) -> LiveMicOutcome:
         """Acknowledge one non-blocking Live Mic stop request."""
+
+        # An overlay click may reach us after a new capture has already
+        # started. Check ownership before touching any pending start or stop.
+        if expected_session_id is not None and expected_session_id != self._session_id:
+            return LiveMicOutcome(
+                status=409,
+                payload={"apiVersion": REST_API_VERSION, "message": "The dictation has changed."},
+            )
 
         if push_to_talk is not None:
             owner = self._push_to_talk_owner
@@ -384,9 +394,9 @@ class _WebApiLiveMicControlMixin:
         except ProviderReplayError as exc:
             if replay_execution is not None:
                 replay_execution.fail("manual_stop_missing")
-            self.request_async_stop_listening()
+            self.request_async_stop_listening(expected_session_id=expected_session_id)
             return LiveMicOutcome(status=409, payload={"message": str(exc)})
-        outcome = self.request_async_stop_listening()
+        outcome = self.request_async_stop_listening(expected_session_id=expected_session_id)
         payload = {
             "apiVersion": REST_API_VERSION,
             **outcome,
@@ -398,7 +408,7 @@ class _WebApiLiveMicControlMixin:
             payload=payload,
         )
 
-    def request_async_stop_listening(self) -> dict[str, bool]:
+    def request_async_stop_listening(self, *, expected_session_id: str | None = None) -> dict[str, bool]:
         """Schedule an explicit Live Mic stop without waiting for finalization.
 
         This path is intentionally distinct from a toggle.  A repeated stop
@@ -406,7 +416,9 @@ class _WebApiLiveMicControlMixin:
         never arm ``_pending_hotkey_toggle`` (which would start a new session
         after the current one finishes).
         """
-        self._cancel_pending_live_mic_start()
+        # A click on a particular recording cannot revoke a later start.
+        if expected_session_id is None:
+            self._cancel_pending_live_mic_start()
         if self._loop.is_closed():
             return {
                 "stopAccepted": False,
@@ -430,7 +442,7 @@ class _WebApiLiveMicControlMixin:
         # shared native-audio lock being held by an unrelated claimant. Marking
         # the generation cancelled lets capture-first cleanup finish safely but
         # prevents provider/pipeline activation after a user's stop intent.
-        start_in_progress = bool(self._live_mic_start_in_progress_generation is not None)
+        start_in_progress = expected_session_id is None and self._live_mic_start_in_progress_generation is not None
         if not self._is_listening and not start_in_progress and self._pending_live_mic_native_cleanup is None:
             return {
                 "stopAccepted": True,
@@ -446,7 +458,7 @@ class _WebApiLiveMicControlMixin:
         # observes cancellation it becomes an idempotent no-op; if activation
         # already won the race it finalizes that session normally.
         self._background_stop_task = self._loop.create_task(
-            self.stop_listening(),
+            self.stop_listening(expected_session_id=expected_session_id),
             name="live_mic_background_stop",
         )
         self._background_stop_task.add_done_callback(self._on_background_stop_done)
@@ -511,13 +523,15 @@ class _WebApiLiveMicControlMixin:
             _wa().logger.info("Ignoring duplicate live mic toggle during startup grace window.")
         return True
 
-    def _admit_live_mic_finalizer(self) -> asyncio.Future[ProviderUserError | None] | None:
+    def _admit_live_mic_finalizer(
+        self, *, expected_session_id: str | None = None
+    ) -> asyncio.Future[ProviderUserError | None] | None:
         """Register cleanup before it can wait on another capture transition."""
         stop_owner = object()
 
         async def finalize() -> ProviderUserError | None:
             try:
-                return await self._stop_listening_session(stop_owner)
+                return await self._stop_listening_session(stop_owner, expected_session_id=expected_session_id)
             finally:
                 owned = self._live_mic_finalizer_owners.pop(stop_owner, None)
                 if owned is not None:
@@ -530,10 +544,10 @@ class _WebApiLiveMicControlMixin:
             finalizer.add_done_callback(self._live_mic_finalizer_tasks.discard)
         return finalizer
 
-    async def stop_listening(self) -> ProviderUserError | None:
+    async def stop_listening(self, *, expected_session_id: str | None = None) -> ProviderUserError | None:
         # An HTTP disconnect or cancelled hotkey waiter cannot abandon audio,
         # transcript persistence, or ordered injection owned by this stop.
-        finalizer = self._admit_live_mic_finalizer()
+        finalizer = self._admit_live_mic_finalizer(expected_session_id=expected_session_id)
         if finalizer is None:
             return None
         result, pending_cancel = await await_with_delayed_cancellation(finalizer)
@@ -541,7 +555,11 @@ class _WebApiLiveMicControlMixin:
             raise pending_cancel
         return result
 
-    async def _stop_listening_session(self, stop_owner: object) -> ProviderUserError | None:
+    async def _stop_listening_session(
+        self, stop_owner: object, *, expected_session_id: str | None = None
+    ) -> ProviderUserError | None:
+        if expected_session_id is not None and expected_session_id != self._session_id:
+            return None
         if self._pending_live_mic_native_cleanup is not None:
             if await self._retry_live_mic_native_cleanup():
                 return None
@@ -550,7 +568,8 @@ class _WebApiLiveMicControlMixin:
         self._mark_live_mic_stop_requested()
         # Acquire lock for entire operation - no parallel start/stop allowed
         async with self._listening_lock:
-            if not self._is_listening:
+            # The capture can change while a finalizer waits for admission.
+            if not self._is_listening or (expected_session_id is not None and self._session_id != expected_session_id):
                 return None
 
             # Mark that we're stopping

@@ -146,8 +146,9 @@ export async function captureBenchmarkButtonActivationMarker(): Promise<Benchmar
  * Ask the backend to stop Live Mic and return as soon as finalization has been
  * scheduled. Completion is delivered by the existing state/WebSocket stream.
  */
-export function requestLiveMicStop(): Promise<Response> {
-  return requestLiveMicControl(LIVE_MIC_STOP_REQUEST_PATH, 5_000);
+export function requestLiveMicStop(expectedSessionId?: string): Promise<Response> {
+  const body = expectedSessionId === undefined ? undefined : { expectedSessionId };
+  return requestLiveMicControl(LIVE_MIC_STOP_REQUEST_PATH, 5_000, body);
 }
 
 /**

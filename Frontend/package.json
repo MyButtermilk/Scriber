@@ -25,6 +25,8 @@
     "benchmark:meeting-review": "tsx benchmarks/meeting-review.ts",
     "benchmark:meeting-display": "tsx benchmarks/meeting-display.ts",
     "benchmark:formatters": "tsx benchmarks/formatters.ts",
+    "benchmark:transcript-search": "tsx benchmarks/transcript-search.ts",
+    "benchmark:overlay-geometry": "tsx benchmarks/overlay-geometry.ts",
     "test:i18n": "tsx --test client/src/i18n/i18n.test.ts client/src/lib/meeting-error-message.test.ts client/src/lib/onnx-download-message.test.ts",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",

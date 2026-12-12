@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useUrlQueryState } from "@/hooks/use-url-query-state";
 import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
@@ -40,8 +40,7 @@ export function useTranscriptHistoryPanelState({
   defaultViewMode,
   debounceMs = 300,
 }: UseTranscriptHistoryPanelStateOptions) {
-  const initialViewModeRef = useRef<TranscriptHistoryViewMode>(readStoredViewMode(defaultViewMode));
-  const initialViewMode = initialViewModeRef.current;
+  const [initialViewMode] = useState(() => readStoredViewMode(defaultViewMode));
   const [viewMode, setViewMode] = useUrlQueryState<TranscriptHistoryViewMode>("view", initialViewMode, {
     parse: (raw) => parseTranscriptHistoryViewMode(raw, initialViewMode),
   });
@@ -50,12 +49,18 @@ export function useTranscriptHistoryPanelState({
     serialize: serializeTranscriptHistorySearch,
     syncDelayMs: 250,
   });
-  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const search = searchValue.trim();
+  const [debouncedSearch, setDebouncedSearch] = useState(search);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedSearch(searchValue), debounceMs);
+    if (search === debouncedSearch) return;
+    if (!search) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(search), debounceMs);
     return () => window.clearTimeout(timer);
-  }, [debounceMs, searchValue]);
+  }, [debounceMs, search, debouncedSearch]);
 
   useEffect(() => {
     try {
@@ -67,6 +72,7 @@ export function useTranscriptHistoryPanelState({
 
   return {
     debouncedSearch,
+    searchPending: search !== debouncedSearch,
     searchValue,
     setSearchValue,
     setViewMode,

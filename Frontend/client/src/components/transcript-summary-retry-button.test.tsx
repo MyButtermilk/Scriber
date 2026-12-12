@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { TranscriptSummaryRetryButton } from "./transcript-summary-retry-button";
@@ -6,10 +6,13 @@ import { TranscriptSummaryRetryButton } from "./transcript-summary-retry-button"
 const { request, toast } = vi.hoisted(() => ({ request: vi.fn(), toast: vi.fn() }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: request }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 
 describe("Summary retry actions", () => {
-  beforeEach(() => window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en"));
+  beforeEach(() => {
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    request.mockClear();
+  });
 
   it.each([true, false])(
     "keeps compact=%s retry accessible and refreshes the same transcript after completion",
@@ -36,7 +39,11 @@ describe("Summary retry actions", () => {
       );
       const button = screen.getByRole("button", { name: "Retry summary for Recording" });
       expect(button).toHaveTextContent(compact ? "Retry" : "Retry summary");
-      fireEvent.click(button);
+      act(() => {
+        button.click();
+        button.click();
+      });
+      expect(request).toHaveBeenCalledTimes(1);
       expect(screen.getByRole("button", { name: "Retrying summary for Recording" })).toBeDisabled();
       expect(request).toHaveBeenCalledWith(
         "/api/transcripts/record/summarize",

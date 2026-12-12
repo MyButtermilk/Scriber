@@ -166,8 +166,8 @@ function fallbackCircularThemeReveal(
   const endRadius = themeRevealRadius(origin);
   const overlay = window.document.createElement("div");
   overlay.className = THEME_REVEAL_OVERLAY_CLASS;
-  overlay.style.background = nextTheme === "dark" ? "#1a1d23" : "#e5e7eb";
-  overlay.style.boxShadow = `inset 0 0 0 1px ${nextTheme === "dark" ? "#1f2228" : "#e5e7eb"}`;
+  overlay.style.background = `hsl(var(--window-${nextTheme}))`;
+  overlay.style.boxShadow = `inset 0 0 0 1px var(--window-frame-${nextTheme})`;
   overlay.style.clipPath = `circle(0px at ${origin.x}px ${origin.y}px)`;
   overlay.style.transition = `clip-path ${THEME_TRANSITION_DURATION_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`;
   window.document.body.appendChild(overlay);

@@ -1,21 +1,8 @@
-import {
-  ArrowRight,
-  BarChart3,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  Globe,
-  Key,
-  Keyboard,
-  Save,
-  type LucideIcon,
-} from "lucide-react";
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
+import { ArrowRight, ExternalLink, Eye, EyeOff, Globe, Key, Keyboard, Save, type LucideIcon } from "lucide-react";
+import { memo, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Slider } from "@/components/ui/slider";
 import {
   Dialog,
   DialogContent,
@@ -27,27 +14,22 @@ import {
 import { SuccessCheckIcon, TransitionIcon, TransitionText } from "@/components/ui/transition-state";
 import { TransitionTooltip } from "@/components/ui/transition-tooltip";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
-import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
-import type { OverlayVisualizerStyle } from "@/lib/api-types";
-import {
-  MAX_VISUALIZER_BAR_COUNT,
-  MIN_VISUALIZER_BAR_COUNT,
-  normalizeVisualizerBarCount,
-} from "@/lib/visualizer-settings";
 import { useI18n } from "@/i18n";
 import {
   API_KEY_HELP_LINKS,
+  credentialAnchor,
   META_MUSE_SPARK_CONTRIBUTOR_MODEL,
   PROVIDER_ICON_PATHS,
+  LANGUAGE_OPTIONS,
   SONIOX_DATA_RESIDENCY_URL,
   SONIOX_REGION_SUPPORT_URL,
   hasValue,
-  localizedSettingsError,
   maskedSecret,
   openExternalHelpUrl,
   type ApiKeyHelpKey,
+  type CredentialStatus,
   type ProviderIconKey,
   type ProviderModelOption,
   type SummarizationModelOption,
@@ -74,9 +56,8 @@ export function ApiKeyLink({ helpKey, children }: { helpKey: ApiKeyHelpKey; chil
   );
 }
 
-
 export function LanguageFlag({ value, className }: { value: string; className?: string }) {
-  if (value === "auto") {
+  if (value === "auto" || !LANGUAGE_OPTIONS.some((option) => option.value === value)) {
     return (
       <span className={cn("language-flag-icon", className)} aria-hidden="true">
         <Globe className="globe-svg" />
@@ -150,8 +131,15 @@ export function LanguageFlag({ value, className }: { value: string; className?: 
   );
 }
 
-
-export function ProviderIcon({ icon, label, className }: { icon?: ProviderIconKey; label: string; className?: string }) {
+export function ProviderIcon({
+  icon,
+  label,
+  className,
+}: {
+  icon?: ProviderIconKey;
+  label: string;
+  className?: string;
+}) {
   const { t } = useI18n();
   if (!icon) {
     return null;
@@ -159,7 +147,7 @@ export function ProviderIcon({ icon, label, className }: { icon?: ProviderIconKe
   return (
     <span
       className={cn(
-        "flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white p-1 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.08)]",
+        "flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white p-1 ring-1 ring-inset ring-black/10",
         className,
       )}
     >
@@ -173,55 +161,38 @@ export function ProviderIcon({ icon, label, className }: { icon?: ProviderIconKe
   );
 }
 
-export function SectionPanel({
-  title,
-  description,
-  icon: Icon,
-  children,
-  className,
-  id,
-}: {
+type SettingGroup = {
+  id?: string;
   title: string;
-  description: string;
+  description?: string;
   icon?: LucideIcon;
   children: ReactNode;
   className?: string;
-  id?: string;
-}) {
+};
+
+export function SectionPanel({ title, description, icon: Icon, children, className, id }: SettingGroup) {
   return (
-    <section
-      id={id}
-      className={cn(
-        "settings-section min-w-0 scroll-mt-6 rounded-[20px] border border-slate-200/85 bg-white/65 p-5 shadow-[0_22px_48px_-42px_rgba(15,23,42,0.46)] dark:border-[var(--workspace-border)] dark:bg-[var(--live-core)] dark:shadow-[0_24px_54px_-42px_rgba(0,0,0,0.72)] md:p-6",
-        className,
-      )}
-    >
-      <div className="mb-5 flex min-w-0 items-start gap-3">
-        {Icon ? (
-          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center text-blue-600 dark:text-blue-300">
-            <Icon className="h-[18px] w-[18px]" strokeWidth={2.2} aria-hidden="true" />
-          </span>
-        ) : null}
-        <div className="min-w-0 flex-1">
-          <h2 className="text-[19px] !font-bold leading-6 tracking-[-0.02em] text-slate-950 dark:text-slate-50 md:text-[20px]">
-            {title}
-          </h2>
-          <p className="mt-1.5 max-w-[62ch] text-[12.5px] leading-[18px] text-slate-600 dark:text-slate-400">
-            {description}
-          </p>
+    <section id={id} aria-labelledby={id && id + "-title"} tabIndex={-1} className={cn("settings-section", className)}>
+      <header className="settings-intro">
+        {Icon && <Icon aria-hidden="true" />}
+        <div>
+          <h2 id={id && id + "-title"}>{title}</h2>
+          {description && <p>{description}</p>}
         </div>
-      </div>
+      </header>
       {children}
     </section>
   );
 }
 
 export function SettingLine({
+  id,
   label,
   description,
   children,
   className,
 }: {
+  id?: string;
   label: string;
   description?: string;
   children: ReactNode;
@@ -229,225 +200,105 @@ export function SettingLine({
 }) {
   return (
     <div
-      className={cn("grid gap-2.5 py-2.5 sm:grid-cols-[minmax(0,1fr)_minmax(150px,220px)] sm:items-center", className)}
+      id={id}
+      tabIndex={id ? -1 : undefined}
+      className={cn("settings-line", className)}
+      role="group"
+      aria-label={label}
     >
-      <div className="min-w-0">
-        <Label className="text-[13px] font-semibold leading-4 text-slate-950 dark:text-slate-100">{label}</Label>
-        {description ? (
-          <p className="mt-1 text-[12px] leading-[16px] text-slate-600 dark:text-slate-400">{description}</p>
-        ) : null}
+      <div>
+        <span className="settings-line-title">{label}</span>
+        {description && <p>{description}</p>}
       </div>
-      <div className="min-w-0 sm:justify-self-end">{children}</div>
+      <div className="settings-line-control">{children}</div>
     </div>
   );
 }
 
 export function SettingsSubsection({
+  id,
   title,
   description,
   icon: Icon,
   action,
   children,
   className,
-}: {
-  title: string;
-  description: string;
-  icon?: LucideIcon;
-  action?: ReactNode;
-  children: ReactNode;
-  className?: string;
-}) {
+}: SettingGroup & { action?: ReactNode }) {
   return (
-    <div
-      className={cn(
-        "settings-subsection rounded-[15px] border border-slate-200/90 bg-slate-50/75 px-4 py-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.72),0_12px_28px_-28px_rgba(15,23,42,0.4)] dark:border-[var(--workspace-border)] dark:bg-[var(--live-card)] dark:shadow-[inset_0_1px_0_var(--live-highlight),0_14px_30px_-28px_rgba(0,0,0,0.72)]",
-        className,
-      )}
-    >
-      <div className="mb-3.5 flex min-w-0 items-start justify-between gap-3">
-        <div className="flex min-w-0 flex-1 items-start gap-2">
-          {Icon ? (
-            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] bg-blue-50/90 text-blue-600 shadow-[inset_0_0_0_1px_rgba(37,99,235,0.09)] dark:bg-blue-950/35 dark:text-blue-300">
-              <Icon className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
-            </span>
-          ) : null}
-          <div className="min-w-0 flex-1">
-            <h3 className="text-[14.5px] !font-bold leading-5 tracking-[-0.01em] text-slate-950 dark:text-slate-100">
-              {title}
-            </h3>
-            <p className="mt-1 max-w-[62ch] text-[12px] leading-[17px] text-slate-600 dark:text-slate-400">
-              {description}
-            </p>
-          </div>
+    <div id={id} tabIndex={id ? -1 : undefined} className={cn("settings-subsection", className)}>
+      <div className="settings-subheading">
+        {Icon && <Icon aria-hidden="true" />}
+        <div>
+          <h3>{title}</h3>
+          {description && <p>{description}</p>}
         </div>
-        {action ? <div className="shrink-0">{action}</div> : null}
+        {action && <div>{action}</div>}
       </div>
       {children}
     </div>
   );
 }
 
-// The settings section nav lives inside the sticky page header, so sections
-// must clear the header's stuck (condensed) height, not its resting height.
-
-export function ProviderChoice({
+export const ModelChoice = memo(function ModelChoice({
   option,
   selected,
   onSelect,
-  disabled,
   disabledReason,
-  onCredentialAction,
 }: {
-  option: ProviderModelOption;
+  option: ProviderModelOption | SummarizationModelOption;
   selected: boolean;
-  onSelect: () => void;
-  disabled?: boolean;
+  onSelect: (value: string) => void;
   disabledReason?: string;
-  onCredentialAction?: () => void;
 }) {
   const { t } = useI18n();
+  const transcription = "model" in option;
+  const note = transcription ? option.routeNote : option.note;
+  const disabled = Boolean(disabledReason);
 
   return (
-    <div
-      className={cn(
-        "group flex min-h-[52px] w-full items-stretch rounded-lg transition-[background-color,box-shadow] duration-200",
-        selected
-          ? "neu-nav-active text-foreground"
-          : "text-slate-800 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-[var(--live-card-hover)]",
-      )}
-    >
+    <div className="model-choice" data-selected={selected}>
       <button
         type="button"
         role="radio"
         aria-checked={selected}
-        aria-haspopup={disabled && onCredentialAction ? "dialog" : undefined}
+        aria-haspopup={disabled ? "dialog" : undefined}
         aria-label={
           disabled
             ? `${option.label}. ${t("Key missing")}. ${t("Add or update the credential for this provider.")}`
             : undefined
         }
-        onClick={disabled && onCredentialAction ? onCredentialAction : onSelect}
+        onClick={() => onSelect(option.value)}
         title={`${option.label}: ${option.detail}${disabledReason ? ` - ${disabledReason}` : ""}`}
-        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none transition-transform duration-200 active:translate-y-px focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[var(--live-card)]"
+        className="model-option"
       >
         {option.icon ? (
           <ProviderIcon icon={option.icon} label={option.label} />
-        ) : (
+        ) : transcription ? (
           <span className="h-7 w-7 shrink-0" aria-hidden="true" />
-        )}
+        ) : null}
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
-          {option.model ? (
-            <span className="block truncate font-mono text-ui-micro leading-[14px] text-slate-600 dark:text-slate-300">
-              {option.model}
-            </span>
-          ) : null}
-          <span className="block truncate text-ui-micro leading-[14px] text-slate-500 dark:text-slate-400">
-            {option.detail}
-          </span>
-          {disabled ? (
-            <span className="mt-0.5 flex items-center gap-1 text-ui-micro font-medium leading-3 text-slate-500 dark:text-slate-400">
-              <Key className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <strong>{option.label}</strong>
+          {transcription && option.model && <code>{option.model}</code>}
+          <span>{option.detail}</span>
+          {disabled && (
+            <span className="model-need-key">
+              <Key className="size-3 shrink-0" aria-hidden="true" />
               {t("Key missing")}
             </span>
-          ) : null}
-        </span>
-        <span
-          className={cn(
-            "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
-            selected
-              ? "border-blue-600 bg-blue-600"
-              : "border-slate-300 bg-white dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)]",
           )}
-          aria-hidden="true"
-        >
-          {selected ? <span className="h-1.5 w-1.5 rounded-full bg-white" /> : null}
         </span>
+        <span className="model-radio" aria-hidden="true" />
       </button>
-      {option.routeNote ? (
-        <InfoTooltip label={option.label} compact className="mr-1 self-center">
-          {option.routeNote}
-        </InfoTooltip>
-      ) : null}
-    </div>
-  );
-}
-
-export function SummaryModelChoice({
-  option,
-  selected,
-  onSelect,
-  disabled,
-  disabledReason,
-  onCredentialAction,
-}: {
-  option: SummarizationModelOption;
-  selected: boolean;
-  onSelect: () => void;
-  disabled?: boolean;
-  disabledReason?: string;
-  onCredentialAction?: () => void;
-}) {
-  const { t } = useI18n();
-
-  return (
-    <div
-      className={cn(
-        "group flex min-h-[52px] w-full items-stretch rounded-lg transition-[background-color,box-shadow] duration-200",
-        selected
-          ? "neu-nav-active text-foreground"
-          : "text-slate-800 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-[var(--live-card-hover)]",
-      )}
-    >
-      <button
-        type="button"
-        role="radio"
-        aria-checked={selected}
-        aria-haspopup={disabled && onCredentialAction ? "dialog" : undefined}
-        aria-label={
-          disabled
-            ? `${option.label}. ${t("Key missing")}. ${t("Add or update the credential for this provider.")}`
-            : undefined
-        }
-        onClick={disabled && onCredentialAction ? onCredentialAction : onSelect}
-        title={`${option.label}: ${option.detail}${disabledReason ? ` - ${disabledReason}` : ""}`}
-        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-none transition-transform duration-200 active:translate-y-px focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[var(--live-card)]"
-      >
-        <ProviderIcon icon={option.icon} label={option.label} />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
-          <span className="block truncate text-ui-micro leading-[14px] text-slate-500 dark:text-slate-400">
-            {option.detail}
-          </span>
-          {disabled ? (
-            <span className="mt-0.5 flex items-center gap-1 text-ui-micro font-medium leading-3 text-slate-500 dark:text-slate-400">
-              <Key className="h-3 w-3 shrink-0" aria-hidden="true" />
-              {t("Key missing")}
-            </span>
-          ) : null}
-        </span>
-        <span
-          className={cn(
-            "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
-            selected
-              ? "border-blue-600 bg-blue-600"
-              : "border-slate-300 bg-white dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)]",
-          )}
-          aria-hidden="true"
-        >
-          {selected ? <span className="h-1.5 w-1.5 rounded-full bg-white" /> : null}
-        </span>
-      </button>
-      {option.value === META_MUSE_SPARK_CONTRIBUTOR_MODEL ? (
+      {!transcription && option.value === META_MUSE_SPARK_CONTRIBUTOR_MODEL ? (
         <MetaContributorWarning active compact />
-      ) : option.note ? (
+      ) : note ? (
         <InfoTooltip label={option.label} compact className="mr-1 self-center">
-          {option.note}
+          {note}
         </InfoTooltip>
       ) : null}
     </div>
   );
-}
+});
 
 export function MetaContributorWarning({ active, compact = false }: { active: boolean; compact?: boolean }) {
   const { t } = useI18n();
@@ -507,7 +358,7 @@ export function CustomOpenRouterModelForm({
         }}
         placeholder="author/model"
         aria-invalid={invalid}
-        className="h-9 min-w-0 flex-1 bg-white/70 font-mono text-xs dark:bg-[var(--live-well)]"
+        className="h-9 min-w-0 flex-1 bg-background/70 font-mono text-xs"
       />
       <Button type="submit" size="sm" variant="outline" disabled={!value.trim()} className="h-9 shrink-0">
         {t("Use custom model")}
@@ -539,12 +390,12 @@ export function CustomOpenRouterModelField({
     >
       <CustomOpenRouterModelForm id={id} store={store} invalid={invalid} onValueChange={onValueChange} onUse={onUse} />
       {invalid ? (
-        <p className="text-ui-micro font-medium leading-4 text-red-600 dark:text-red-300">
+        <p className="text-ui-micro font-medium leading-4 text-destructive">
           {t("Enter a canonical OpenRouter model code such as author/model.")}
         </p>
       ) : null}
       {selectedModel ? (
-        <p className="flex items-center gap-1.5 text-ui-micro font-medium leading-4 text-blue-700 dark:text-blue-300">
+        <p className="flex items-center gap-1.5 text-ui-micro font-medium leading-4 text-info">
           <ProviderIcon icon="openrouter" label="OpenRouter" className="h-5 w-5 rounded p-1" />
           {t("Active custom model: {{model}}", { model: selectedModel })}
         </p>
@@ -553,13 +404,32 @@ export function CustomOpenRouterModelField({
   );
 }
 
-export function FieldShell({ label, children, detail }: { label: string; children: ReactNode; detail?: string }) {
+export function FieldShell({
+  id,
+  controlId,
+  label,
+  children,
+  detail,
+}: {
+  id?: string;
+  controlId?: string;
+  label: string;
+  children: ReactNode;
+  detail?: string;
+}) {
+  const { t } = useI18n();
   return (
-    <div className="space-y-1.5">
+    <div id={id} tabIndex={id ? -1 : undefined} className="space-y-1.5">
       <div className="flex items-center gap-1">
-        <Label className="text-[12px] font-bold text-slate-700 dark:text-slate-300">{label}</Label>
+        {controlId ? (
+          <label htmlFor={controlId} className="settings-line-title">
+            {label}
+          </label>
+        ) : (
+          <span className="settings-line-title">{label}</span>
+        )}
         {detail ? (
-          <InfoTooltip label={label} compact>
+          <InfoTooltip label={t("Help with {{setting}}", { setting: label })} compact>
             {detail}
           </InfoTooltip>
         ) : null}
@@ -569,7 +439,9 @@ export function FieldShell({ label, children, detail }: { label: string; childre
   );
 }
 
-export type DraftTextareaProps = Omit<ComponentProps<typeof Textarea>, "value" | "defaultValue"> & { store: TextDraftStore };
+export type DraftTextareaProps = Omit<ComponentProps<typeof Textarea>, "value" | "defaultValue"> & {
+  store: TextDraftStore;
+};
 
 // Typing re-renders only this field; the page reads `store.get()` when it saves.
 export function DraftTextarea({ store, onChange, ...props }: DraftTextareaProps) {
@@ -585,82 +457,6 @@ export function DraftTextarea({ store, onChange, ...props }: DraftTextareaProps)
     />
   );
 }
-
-export function VisualizerBarCountSetting({
-  initialCount,
-  overlayStyle,
-  onSave,
-}: {
-  initialCount: number;
-  overlayStyle: OverlayVisualizerStyle;
-  onSave: (count: number) => Promise<unknown>;
-}) {
-  const { t, locale, formatNumber } = useI18n();
-  const { toast } = useToast();
-  const [visualizerBarCount, setVisualizerBarCount] = useState(initialCount);
-  const savedCountRef = useRef(initialCount);
-  const draftRevisionRef = useRef(0);
-  const pendingWritesRef = useRef(0);
-
-  useEffect(() => {
-    savedCountRef.current = initialCount;
-    draftRevisionRef.current += 1;
-    setVisualizerBarCount(initialCount);
-  }, [initialCount]);
-
-  const handleChange = (value: number[]) => {
-    draftRevisionRef.current += 1;
-    setVisualizerBarCount(normalizeVisualizerBarCount(value[0], savedCountRef.current));
-  };
-  const handleCommit = async (value: number[]) => {
-    const savedVisualizerBarCount = savedCountRef.current;
-    const count = normalizeVisualizerBarCount(value[0], savedVisualizerBarCount);
-    // Returning to the saved value must still follow an outstanding write.
-    if (count === savedVisualizerBarCount && pendingWritesRef.current === 0) return;
-    const revision = draftRevisionRef.current;
-    pendingWritesRef.current += 1;
-    try {
-      await onSave(count);
-      savedCountRef.current = count;
-    } catch (error) {
-      // A failed older commit must not move a newer drag back underneath the pointer.
-      if (revision === draftRevisionRef.current) setVisualizerBarCount(savedCountRef.current);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    } finally {
-      pendingWritesRef.current -= 1;
-    }
-  };
-
-  return (
-    <SettingLine
-      label={t("Visualizer bars")}
-      description={
-        overlayStyle === "bars"
-          ? t("Current count: {{count}}", { count: formatNumber(visualizerBarCount) })
-          : t("Controls Live Mic and the classic bar overlay.")
-      }
-    >
-      <div className="flex w-full items-center gap-2">
-        <BarChart3 className="h-4 w-4 shrink-0 text-slate-500" />
-        <Slider
-          aria-label={t("Visualizer bars")}
-          value={[visualizerBarCount]}
-          onValueChange={handleChange}
-          onValueCommit={handleCommit}
-          min={MIN_VISUALIZER_BAR_COUNT}
-          max={MAX_VISUALIZER_BAR_COUNT}
-          step={1}
-          className="min-w-[132px] flex-1"
-        />
-      </div>
-    </SettingLine>
-  );
-}
-
 
 export function SonioxRegionPicker({
   value,
@@ -699,8 +495,8 @@ export function SonioxRegionPicker({
                 className={cn(
                   "flex min-h-[64px] cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5 outline-none transition-[background-color,box-shadow,transform] duration-150 active:scale-[0.99]",
                   selected
-                    ? "bg-blue-50 text-blue-950 shadow-[inset_0_0_0_1.5px_rgba(37,99,235,0.38)] dark:bg-blue-950/35 dark:text-blue-100"
-                    : "bg-slate-50 text-slate-800 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.08)] hover:bg-slate-100/80 dark:bg-[var(--live-card)] dark:text-slate-200 dark:hover:bg-[var(--live-card-hover)]",
+                    ? "bg-primary/[0.08] text-foreground ring-1 ring-inset ring-primary/60"
+                    : "bg-muted/65 text-foreground ring-1 ring-inset ring-border hover:bg-muted",
                 )}
               >
                 <input
@@ -709,19 +505,17 @@ export function SonioxRegionPicker({
                   value={option.value}
                   checked={selected}
                   onChange={() => onValueChange(option.value)}
-                  className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                 />
                 <span className="min-w-0">
                   <span className="block text-[11.5px] font-semibold leading-4">{option.label}</span>
-                  <span className="mt-1 block text-ui-micro leading-[15px] text-slate-500 dark:text-slate-400">
-                    {option.detail}
-                  </span>
+                  <span className="mt-1 block text-ui-micro leading-[15px] text-muted-foreground">{option.detail}</span>
                 </span>
               </label>
             );
           })}
         </div>
-        <div className="text-[11px] leading-4 text-slate-600 dark:text-slate-400">
+        <div className="text-ui-micro leading-4 text-muted-foreground">
           <InfoTooltip label={t("EU access must be enabled by Soniox first")}>
             <p>
               {t(
@@ -733,7 +527,7 @@ export function SonioxRegionPicker({
             <button
               type="button"
               onClick={() => void openExternalHelpUrl(API_KEY_HELP_LINKS.soniox.href)}
-              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-slate-300 underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-input underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {t("Open Soniox API Console")}
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -741,7 +535,7 @@ export function SonioxRegionPicker({
             <button
               type="button"
               onClick={() => void openExternalHelpUrl(SONIOX_REGION_SUPPORT_URL)}
-              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-slate-300 underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-input underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {t("Email Soniox support")}
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -749,7 +543,7 @@ export function SonioxRegionPicker({
             <button
               type="button"
               onClick={() => void openExternalHelpUrl(SONIOX_DATA_RESIDENCY_URL)}
-              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-slate-300 underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-input underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {t("Read the official setup guide")}
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -771,10 +565,9 @@ export function ApiCredentialRow({
   onShowChange,
   open,
   onOpenChange,
-  preserveScrollOnClose,
-  onPreservedCloseAutoFocus,
+  onCloseAutoFocus,
   helpKey,
-  saved,
+  status,
   onSave,
   note,
   placeholder,
@@ -790,10 +583,9 @@ export function ApiCredentialRow({
   onShowChange?: (value: boolean) => void;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-  preserveScrollOnClose?: boolean;
-  onPreservedCloseAutoFocus?: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
   helpKey: ApiKeyHelpKey;
-  saved: boolean;
+  status?: CredentialStatus;
   onSave: () => void;
   note?: string;
   placeholder?: string;
@@ -801,57 +593,51 @@ export function ApiCredentialRow({
   children?: ReactNode;
 }) {
   const { t } = useI18n();
-  const hasCredential = hasValue(value);
+  const saved = status === "saved";
+  const saving = status === "saving";
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
         <button
           type="button"
+          id={credentialAnchor(credentialId)}
           data-credential-id={credentialId}
-          className="group grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5 rounded-lg px-2 py-1.5 text-left outline-none transition-colors hover:bg-slate-100/80 focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:hover:bg-[var(--live-card-hover)]"
+          className="settings-credential"
         >
           <span className="flex min-w-0 items-center gap-2">
-            <ProviderIcon icon={icon} label={provider} className="h-5.5 w-5.5 rounded-[7px] p-1" />
+            <ProviderIcon icon={icon} label={provider} />
             <span className="min-w-0">
-              <span className="block truncate text-[11.5px] font-semibold leading-[15px] text-slate-950 dark:text-slate-100">
-                {provider}
-              </span>
-              <span
-                className={cn(
-                  "block truncate font-mono text-ui-micro leading-3",
-                  hasCredential ? "text-slate-500" : "text-slate-400",
-                )}
-              >
-                {maskedSecret(value) || t("Not set")}
+              <strong className="block font-semibold">{provider}</strong>
+              <span className="block text-ui-micro text-muted-foreground">
+                {status === "draft"
+                  ? t("Unsaved changes")
+                  : saving
+                    ? t("Saving…")
+                    : hasValue(value)
+                      ? maskedSecret(value)
+                      : t("Not set")}
               </span>
             </span>
           </span>
-          <span className="inline-flex items-center gap-1 text-ui-micro font-semibold text-blue-600 group-hover:text-blue-700 dark:text-blue-400">
+          <span className="inline-flex items-center gap-1 text-ui-caption font-medium text-primary">
             {t("Open")}
             <ArrowRight className="h-3 w-3" aria-hidden="true" />
           </span>
         </button>
       </DialogTrigger>
-      <DialogContent
-        className="sm:max-w-[520px]"
-        onCloseAutoFocus={
-          preserveScrollOnClose
-            ? (event) => {
-                event.preventDefault();
-                onPreservedCloseAutoFocus?.();
-              }
-            : undefined
-        }
-      >
+      <DialogContent className="sm:max-w-[520px]" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>{provider}</DialogTitle>
           <DialogDescription>{note || t("Add or update the credential for this provider.")}</DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
           <FieldShell label={t("Credential")}>
-            <div className="flex gap-2">
-              <div className="relative flex-1">
+            <div className="flex flex-wrap gap-2">
+              <div className="relative min-w-0 flex-[1_1_11rem]">
                 <Input
+                  aria-label={t("Credential")}
+                  spellCheck={false}
+                  autoComplete="off"
                   type={inputType === "text" ? "text" : show ? "text" : "password"}
                   value={value}
                   onChange={(event) => onValueChange(event.target.value)}
@@ -867,7 +653,7 @@ export function ApiCredentialRow({
                     <button
                       type="button"
                       onClick={() => onShowChange(!show)}
-                      className="inline-flex h-8 w-8 items-center justify-center text-slate-500 transition-colors hover:text-slate-950 dark:hover:text-slate-100"
+                      className="inline-flex h-8 w-8 items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
                       aria-label={show ? t("Hide credential") : t("Show credential")}
                     >
                       {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -878,6 +664,8 @@ export function ApiCredentialRow({
               <Button
                 variant={saved ? "default" : "outline"}
                 onClick={onSave}
+                disabled={saving || saved}
+                aria-busy={saving}
                 className={cn(saved && "settings-cta-saved")}
               >
                 <TransitionIcon
@@ -886,7 +674,7 @@ export function ApiCredentialRow({
                   iconA={<Save className="h-4 w-4" />}
                   iconB={<SuccessCheckIcon visible={saved} animateOnMount={false} className="h-4 w-4" />}
                 />
-                <TransitionText value={saved ? t("Saved") : t("Save")} />
+                <TransitionText value={saved ? t("Saved") : saving ? t("Saving…") : t("Save")} />
               </Button>
             </div>
           </FieldShell>
@@ -898,7 +686,6 @@ export function ApiCredentialRow({
   );
 }
 
-
 export function HotkeyCaptureDialog({
   open,
   onOpenChange,
@@ -908,7 +695,7 @@ export function HotkeyCaptureDialog({
   description,
   captureAriaLabel,
   disabled = false,
-  triggerClassName = "h-8 w-[220px] max-w-full justify-start font-mono text-[11px]",
+  triggerClassName = "min-h-9 w-[220px] max-w-full justify-start font-mono text-ui-caption",
   onSave,
 }: {
   open: boolean;

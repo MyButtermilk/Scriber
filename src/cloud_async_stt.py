@@ -12,11 +12,11 @@ import json
 import os
 import random
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any
 from uuid import uuid4
 
 import aiohttp
@@ -36,6 +36,7 @@ from src.core.provider_errors import (
     parse_provider_json_response,
     provider_transport_error,
 )
+from src.core.provider_text import first_record, records, speaker_blocks, vocabulary_terms
 from src.gladia_stt import (
     transcribe_with_gladia_pre_recorded as transcribe_with_gladia_pre_recorded,
 )
@@ -45,6 +46,7 @@ from src.runtime.audio_spool import (
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
+from src.runtime.provider_progress import report_progress
 
 OPENROUTER_STT_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 _OPENROUTER_STT_MAX_ATTEMPTS = 3
@@ -123,13 +125,13 @@ def openrouter_audio_format(filename: str, content_type: str) -> str:
 
 
 def _build_openrouter_stt_json_body(
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     *,
     model: str,
     audio_format: str,
     language: str,
     request_word_timestamps: bool = False,
-) -> BinaryIO:
+) -> IO[bytes]:
     """Build OpenRouter's base64 JSON body with bounded memory use."""
 
     request: dict[str, Any] = {
@@ -212,13 +214,13 @@ def _build_openrouter_stt_json_body(
 
 
 def _build_openrouter_stt_mp3_body(
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     *,
     model: str,
     language: str,
     boundary: str,
     request_word_timestamps: bool = False,
-) -> BinaryIO:
+) -> IO[bytes]:
     """Spool a bounded multipart request without decoding/re-encoding MP3.
 
     Keep an independent body per attempt: aiohttp closes its upload stream,
@@ -271,40 +273,12 @@ def _build_openrouter_stt_mp3_body(
         raise
 
 
-def _report_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
-    if not on_progress:
-        return
-    try:
-        on_progress(message)
-    except Exception as exc:
-        logger.debug("Cloud STT progress callback failed: {}", type(exc).__name__)
-
-
-def _terms_from_vocab(custom_vocab: str) -> list[str]:
-    terms: list[str] = []
-    seen: set[str] = set()
-    for raw in str(custom_vocab or "").replace("\n", ",").replace(";", ",").split(","):
-        term = " ".join(raw.strip().split())
-        if not term:
-            continue
-        key = term.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        terms.append(term)
-    return terms
-
-
 def _deepgram_custom_vocab_param(model: str) -> str:
     normalized = str(model or "").strip().lower()
     return "keyterm" if normalized.startswith("nova-3") else "keywords"
 
 
-def _format_speaker_segments(segments: list[dict[str, Any]]) -> str:
-    speaker_map: dict[str, int] = {}
-    next_speaker = 1
-    blocks: list[tuple[int, list[str]]] = []
-
+def _speaker_segments(segments: Iterable[dict[str, Any]]) -> Iterator[tuple[str | None, str]]:
     for segment in segments:
         text = str(
             segment.get("text")
@@ -315,37 +289,13 @@ def _format_speaker_segments(segments: list[dict[str, Any]]) -> str:
         ).strip()
         if not text:
             continue
-        speaker_raw = None
-        for speaker_key in ("speaker", "speaker_id", "speaker_label", "attendee"):
-            value = segment.get(speaker_key)
-            if value not in (None, ""):
-                speaker_raw = value
+        for key in ("speaker", "speaker_id", "speaker_label", "attendee"):
+            speaker = segment.get(key)
+            if speaker not in (None, ""):
+                yield str(speaker).strip(), text
                 break
-        if speaker_raw in (None, ""):
-            if not blocks or blocks[-1][0] != 0:
-                blocks.append((0, [text]))
-            else:
-                blocks[-1][1].append(text)
-            continue
-
-        speaker_key = str(speaker_raw).strip()
-        speaker_num = speaker_map.get(speaker_key)
-        if speaker_num is None:
-            speaker_num = next_speaker
-            speaker_map[speaker_key] = speaker_num
-            next_speaker += 1
-        if not blocks or blocks[-1][0] != speaker_num:
-            blocks.append((speaker_num, [text]))
         else:
-            blocks[-1][1].append(text)
-
-    lines: list[str] = []
-    for speaker_num, parts in blocks:
-        text = " ".join(part.strip() for part in parts if part.strip()).strip()
-        if not text:
-            continue
-        lines.append(text if speaker_num == 0 else f"[Speaker {speaker_num}]: {text}")
-    return "\n\n".join(lines).strip()
+            yield None, text
 
 
 def deepgram_transcript_payload_to_text(
@@ -353,19 +303,17 @@ def deepgram_transcript_payload_to_text(
     *,
     prefer_speaker_labels: bool,
 ) -> str:
-    results = payload.get("results") if isinstance(payload.get("results"), dict) else {}
-    channels = results.get("channels") if isinstance(results.get("channels"), list) else []
-    if not channels:
+    results = payload.get("results")
+    if not isinstance(results, dict):
         return ""
-    alternatives = channels[0].get("alternatives") if isinstance(channels[0], dict) else []
-    if not alternatives:
-        return ""
-    alternative = alternatives[0] if isinstance(alternatives[0], dict) else {}
-    words = alternative.get("words") if isinstance(alternative.get("words"), list) else []
-    if prefer_speaker_labels and words and any("speaker" in word for word in words if isinstance(word, dict)):
-        formatted = _format_speaker_segments([word for word in words if isinstance(word, dict)])
-        if formatted:
-            return formatted
+    channel = first_record(results.get("channels"))
+    alternative = first_record(channel.get("alternatives"))
+    if prefer_speaker_labels:
+        words = alternative.get("words")
+        if any("speaker" in word for word in records(words)):
+            formatted = speaker_blocks(_speaker_segments(records(words)))
+            if formatted:
+                return formatted
     return str(alternative.get("transcript") or "").strip()
 
 
@@ -373,7 +321,7 @@ async def transcribe_with_deepgram_pre_recorded(
     *,
     session: aiohttp.ClientSession,
     api_key: str,
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     filename: str,
     content_type: str,
     model: str | None = None,
@@ -383,8 +331,8 @@ async def transcribe_with_deepgram_pre_recorded(
     on_progress: Callable[[str], None] | None = None,
     timeout_secs: float = 900.0,
 ) -> dict[str, Any]:
-    _report_progress(on_progress, "Uploading audio...")
-    _report_progress(on_progress, "Processing transcription...")
+    report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Processing transcription...")
 
     model = str(model or Config.DEEPGRAM_MODEL or "nova-3").strip() or "nova-3"
     params: list[tuple[str, str]] = [
@@ -397,7 +345,7 @@ async def transcribe_with_deepgram_pre_recorded(
     if language_code:
         params.append(("language", language_code))
     vocab_param = _deepgram_custom_vocab_param(model)
-    for term in _terms_from_vocab(custom_vocab)[:100]:
+    for term in vocabulary_terms(custom_vocab, limit=100):
         params.append((vocab_param, term))
 
     headers = {
@@ -434,13 +382,9 @@ def openai_transcript_payload_to_text(
     *,
     prefer_speaker_labels: bool,
 ) -> str:
-    for key in ("segments", "words"):
-        segments = payload.get(key)
-        segment_list = (
-            [segment for segment in segments if isinstance(segment, dict)] if isinstance(segments, list) else []
-        )
-        if prefer_speaker_labels and segment_list:
-            formatted = _format_speaker_segments(segment_list)
+    if prefer_speaker_labels:
+        for key in ("segments", "words"):
+            formatted = speaker_blocks(_speaker_segments(records(payload.get(key))))
             if formatted:
                 return formatted
     return str(payload.get("text") or "").strip()
@@ -451,29 +395,20 @@ def gemini_transcript_payload_to_text(payload: dict[str, Any]) -> str:
     if isinstance(output_text, str):
         return output_text.strip()
 
-    step_text: list[str] = []
-    steps = payload.get("steps") if isinstance(payload.get("steps"), list) else []
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        content = step.get("content") if isinstance(step.get("content"), list) else []
-        for item in content:
-            if isinstance(item, dict) and isinstance(item.get("text"), str):
-                step_text.append(item["text"])
+    step_text = [
+        item["text"]
+        for step in records(payload.get("steps"))
+        for item in records(step.get("content"))
+        if isinstance(item.get("text"), str)
+    ]
     if step_text:
         return "".join(step_text).strip()
 
-    # Compatibility with transcripts created before the dedicated Transcribe
-    # model, which used generateContent.
-    candidates = payload.get("candidates") if isinstance(payload.get("candidates"), list) else []
-    if not candidates:
+    # Older generateContent transcripts contain parts on the first candidate.
+    content = first_record(payload.get("candidates")).get("content")
+    if not isinstance(content, dict):
         return ""
-    first = candidates[0] if isinstance(candidates[0], dict) else {}
-    content = first.get("content") if isinstance(first.get("content"), dict) else {}
-    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
-    return "".join(
-        str(part.get("text") or "") for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str)
-    ).strip()
+    return "".join(item["text"] for item in records(content.get("parts")) if isinstance(item.get("text"), str)).strip()
 
 
 def _require_completed_gemini_interaction(payload: dict[str, Any]) -> dict[str, Any]:
@@ -524,7 +459,7 @@ async def _upload_gemini_file(
     *,
     session: aiohttp.ClientSession,
     api_key: str,
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     audio_size: int,
     filename: str,
     content_type: str,
@@ -656,10 +591,11 @@ async def _wait_for_gemini_file_active(
             )
             if not isinstance(parsed, dict):
                 raise RuntimeError("Gemini file status response was invalid.")
-            current = parsed.get("file") if isinstance(parsed.get("file"), dict) else parsed
+        updated_file = parsed.get("file")
+        current = updated_file if isinstance(updated_file, dict) else parsed
 
 
-def _gemini_audio_source_size(audio_source: bytes | BinaryIO) -> int:
+def _gemini_audio_source_size(audio_source: bytes | IO[bytes]) -> int:
     if isinstance(audio_source, bytes):
         return len(audio_source)
     try:
@@ -671,7 +607,7 @@ def _gemini_audio_source_size(audio_source: bytes | BinaryIO) -> int:
         return -1
 
 
-def _spool_gemini_audio_source(audio_source: BinaryIO) -> tuple[BinaryIO, int]:
+def _spool_gemini_audio_source(audio_source: IO[bytes]) -> tuple[IO[bytes], int]:
     # Ownership is transferred to the caller on success and closed locally on failure.
     spooled_source = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024)  # noqa: SIM115
     try:
@@ -689,7 +625,7 @@ async def transcribe_with_gemini_audio(
     *,
     session: aiohttp.ClientSession,
     api_key: str,
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     filename: str,
     content_type: str,
     model: str | None = None,
@@ -719,7 +655,7 @@ async def transcribe_with_gemini_audio(
         return {}
 
     mime_type = content_type or "audio/wav"
-    terms = _terms_from_vocab(custom_vocab)[:100]
+    terms = vocabulary_terms(custom_vocab, limit=100)
     mode: dict[str, Any] = {"type": "smart"}
     if diarize:
         mode = {
@@ -736,15 +672,16 @@ async def transcribe_with_gemini_audio(
     url = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
     file_name = ""
-    spooled_source: BinaryIO | None = None
+    spooled_source: IO[bytes] | None = None
     try:
-        _report_progress(on_progress, "Uploading audio...")
-        if audio_size < 0:
-            # Files API uploads require a trustworthy content length.
-            spooled_source, audio_size = await asyncio.to_thread(
-                _spool_gemini_audio_source,
-                audio_source,
+        report_progress(on_progress, "Uploading audio...")
+        if audio_size < 0 and not isinstance(audio_source, bytes):
+            # A canceled copy must still transfer ownership so finally can close its spool.
+            (spooled_source, audio_size), pending_cancel = await await_with_delayed_cancellation(
+                asyncio.to_thread(_spool_gemini_audio_source, audio_source)
             )
+            if pending_cancel is not None:
+                raise pending_cancel
             audio_source = spooled_source
             if not audio_size:
                 return {}
@@ -757,7 +694,7 @@ async def transcribe_with_gemini_audio(
             content_type=mime_type,
         )
         file_name = str(file_info.get("name") or "")
-        _report_progress(on_progress, "Processing uploaded audio...")
+        report_progress(on_progress, "Processing uploaded audio...")
         file_info = await _wait_for_gemini_file_active(
             session=session,
             api_key=api_key,
@@ -768,7 +705,7 @@ async def transcribe_with_gemini_audio(
         if not file_uri:
             raise RuntimeError("Gemini file upload response did not include a file URI.")
 
-        _report_progress(on_progress, "Processing transcription...")
+        report_progress(on_progress, "Processing transcription...")
         payload = {
             "model": model,
             "input": [
@@ -819,7 +756,7 @@ async def transcribe_with_openai_audio_transcription(
     *,
     session: aiohttp.ClientSession,
     api_key: str,
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     filename: str,
     content_type: str,
     model: str,
@@ -829,8 +766,8 @@ async def transcribe_with_openai_audio_transcription(
     on_progress: Callable[[str], None] | None = None,
     timeout_secs: float = 900.0,
 ) -> dict[str, Any]:
-    _report_progress(on_progress, "Uploading audio...")
-    _report_progress(on_progress, "Processing transcription...")
+    report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Processing transcription...")
 
     form = aiohttp.FormData()
     form.add_field("file", audio_source, filename=filename, content_type=content_type)
@@ -845,7 +782,7 @@ async def transcribe_with_openai_audio_transcription(
     language_code = provider_language_code(language)
     if language_code:
         form.add_field("language", language_code)
-    prompt = ", ".join(_terms_from_vocab(custom_vocab)[:200])
+    prompt = ", ".join(vocabulary_terms(custom_vocab, limit=200))
     if prompt:
         form.add_field("prompt", prompt)
 
@@ -892,7 +829,7 @@ async def transcribe_with_openrouter_audio_transcription(
     *,
     session: aiohttp.ClientSession,
     api_key: str,
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     filename: str,
     content_type: str,
     model: str = OPENROUTER_MAI_TRANSCRIBE_MODEL,
@@ -929,9 +866,9 @@ async def transcribe_with_openrouter_audio_transcription(
     # caller's Live Mic stop deadline may cancel this operation earlier.
     async with asyncio.timeout_at(deadline):
         for attempt in range(_OPENROUTER_STT_MAX_ATTEMPTS):
-            if attempt and source_position is not None:
+            if attempt and source_position is not None and not isinstance(audio_source, bytes):
                 await to_thread_cancellation_barrier(audio_source.seek, source_position)
-            _report_progress(on_progress, "Preparing audio...")
+            report_progress(on_progress, "Preparing audio...")
             # aiohttp owns/closes each uploaded body. Rebuild from the retained
             # audio, never reuse the first request's possibly closed file handle.
             request_content_type = "application/json"
@@ -965,8 +902,8 @@ async def transcribe_with_openrouter_audio_transcription(
                 body.seek(0, os.SEEK_END)
                 request_bytes = body.tell()
                 body.seek(0)
-                _report_progress(on_progress, "Uploading audio...")
-                _report_progress(on_progress, "Processing transcription...")
+                report_progress(on_progress, "Uploading audio...")
+                report_progress(on_progress, "Processing transcription...")
                 if before_request is not None:
                     # Local multipart spooling is still safely resumable. Place
                     # the durable acceptance fence immediately before HTTP.
@@ -1022,7 +959,7 @@ async def transcribe_with_openrouter_audio_transcription(
             logger.warning(
                 "OpenRouter STT HTTP 429: retry {}/{} after {:.2f}s", attempt + 2, _OPENROUTER_STT_MAX_ATTEMPTS, delay
             )
-            _report_progress(on_progress, "Waiting before retrying transcription...")
+            report_progress(on_progress, "Waiting before retrying transcription...")
             await asyncio.sleep(delay)
 
     raise AssertionError("OpenRouter STT attempt limit must produce a result or error")
@@ -1070,7 +1007,7 @@ async def transcribe_openrouter_file(
 
     async def transcribe(part: openrouter_audio.OpenRouterAudioPart) -> dict[str, Any]:
         def progress(message: str) -> None:
-            _report_progress(
+            report_progress(
                 on_progress,
                 f"Transcribing part {part.index} of {part.count}..." if part.count > 1 else message,
             )
@@ -1139,57 +1076,44 @@ async def transcribe_openrouter_file(
     )
 
 
+def _speechmatics_words(results: object) -> Iterator[tuple[dict[str, Any], dict[str, Any], str]]:
+    for item in records(results):
+        alternative = first_record(item.get("alternatives"))
+        text = str(alternative.get("content") or "").strip()
+        if text:
+            yield item, alternative, text
+
+
+def _speechmatics_segments(results: object) -> Iterator[tuple[str | None, str]]:
+    for item, alternative, text in _speechmatics_words(results):
+        speaker = alternative.get("speaker")
+        if speaker in (None, ""):
+            speaker = item.get("speaker")
+        yield (None if speaker in (None, "") else str(speaker).strip()), text
+
+
 def speechmatics_transcript_payload_to_text(
     payload: dict[str, Any],
     *,
     prefer_speaker_labels: bool,
 ) -> str:
-    results = payload.get("results") if isinstance(payload.get("results"), list) else []
-    if prefer_speaker_labels and results:
-        segments: list[dict[str, Any]] = []
-        for item in results:
-            if not isinstance(item, dict):
-                continue
-            alternatives = item.get("alternatives") if isinstance(item.get("alternatives"), list) else []
-            if not alternatives:
-                continue
-            alternative = alternatives[0] if isinstance(alternatives[0], dict) else {}
-            content = str(alternative.get("content") or "").strip()
-            if not content:
-                continue
-            speaker_value = alternative.get("speaker")
-            if speaker_value in (None, ""):
-                speaker_value = item.get("speaker")
-            segments.append(
-                {
-                    "text": content,
-                    "speaker": speaker_value,
-                }
-            )
-        formatted = _format_speaker_segments(segments)
+    results = payload.get("results")
+    if prefer_speaker_labels:
+        formatted = speaker_blocks(_speechmatics_segments(results))
         if formatted:
             return formatted
 
-    if isinstance(payload.get("transcript"), str):
-        return str(payload.get("transcript") or "").strip()
+    transcript = payload.get("transcript")
+    if isinstance(transcript, str):
+        return transcript.strip()
 
     words: list[str] = []
-    for item in results:
-        if not isinstance(item, dict):
-            continue
+    for item, _, text in _speechmatics_words(results):
         result_type = str(item.get("type") or "").lower()
-        if result_type not in {"word", "punctuation"}:
-            continue
-        alternatives = item.get("alternatives") if isinstance(item.get("alternatives"), list) else []
-        if not alternatives:
-            continue
-        content = str(alternatives[0].get("content") or "").strip()
-        if not content:
-            continue
         if result_type == "punctuation" and words:
-            words[-1] += content
-        else:
-            words.append(content)
+            words[-1] += text
+        elif result_type in {"word", "punctuation"}:
+            words.append(text)
     return " ".join(words).strip()
 
 
@@ -1224,7 +1148,7 @@ async def transcribe_with_speechmatics_batch(
     *,
     session: aiohttp.ClientSession,
     api_key: str,
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     filename: str,
     content_type: str,
     language: Language | str | None,
@@ -1250,7 +1174,7 @@ async def transcribe_with_speechmatics_batch(
         "language": language_code,
         "operating_point": "enhanced",
     }
-    terms = _terms_from_vocab(custom_vocab)[:1000]
+    terms = vocabulary_terms(custom_vocab, limit=1000)
     if terms:
         transcription_config["additional_vocab"] = [{"content": term} for term in terms]
     if diarize:
@@ -1258,8 +1182,8 @@ async def transcribe_with_speechmatics_batch(
     config = {"type": "transcription", "transcription_config": transcription_config}
 
     if raw_transport is not None:
-        _report_progress(on_progress, "Uploading audio...")
-        _report_progress(on_progress, "Processing transcription...")
+        report_progress(on_progress, "Uploading audio...")
+        report_progress(on_progress, "Processing transcription...")
         payload = await raw_transport(
             session=session,
             base_url=base_url,
@@ -1274,7 +1198,7 @@ async def transcribe_with_speechmatics_batch(
         )
         if not isinstance(payload, dict):
             raise RuntimeError("Speechmatics batch transport returned invalid JSON-v2")
-        _report_progress(on_progress, "Retrieving transcript...")
+        report_progress(on_progress, "Retrieving transcript...")
         if on_response_complete is not None:
             on_response_complete()
         return payload
@@ -1283,7 +1207,7 @@ async def transcribe_with_speechmatics_batch(
     form.add_field("config", json.dumps(config), content_type="application/json")
     form.add_field("data_file", audio_source, filename=filename, content_type=content_type)
 
-    _report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Uploading audio...")
     async with session.post(
         f"{base_url}/jobs/",
         data=form,
@@ -1314,7 +1238,7 @@ async def transcribe_with_speechmatics_batch(
         )
 
     try:
-        _report_progress(on_progress, "Processing transcription...")
+        report_progress(on_progress, "Processing transcription...")
         started_at = asyncio.get_running_loop().time()
         while True:
             if asyncio.get_running_loop().time() - started_at > timeout_secs:
@@ -1350,7 +1274,7 @@ async def transcribe_with_speechmatics_batch(
                 )
             await asyncio.sleep(max(0.25, poll_interval_secs))
 
-        _report_progress(on_progress, "Retrieving transcript...")
+        report_progress(on_progress, "Retrieving transcript...")
         async with session.get(
             f"{base_url}/jobs/{job_id}/transcript",
             params={"format": "json-v2"},
