@@ -68,6 +68,53 @@ def test_idle_release_waits_for_both_pipelines_and_preserves_a_replacement(monke
     assert not onnx_stt._evict_if_idle(MODEL)
 
 
+def test_reselecting_cohere_before_the_last_track_finishes_keeps_the_session(monkeypatch):
+    from src.config import Config
+    from src.meeting_finalizer import MeetingFinalizer
+
+    monkeypatch.setattr(Config, "DEFAULT_STT_SERVICE", "onnx_local")
+    monkeypatch.setattr(Config, "ONNX_MODEL", MODEL)
+    with onnx_stt.model_session(MODEL):
+        onnx_stt.release_idle_model(MODEL)
+        assert MODEL in onnx_stt._release_on_idle
+        MeetingFinalizer._release_meeting_cohere()
+        assert MODEL not in onnx_stt._release_on_idle
+
+
+@pytest.mark.asyncio
+async def test_cancelled_preload_releases_late_cache_entry_when_worker_finishes(monkeypatch):
+    started = threading.Event()
+    proceed = threading.Event()
+    evicted = threading.Event()
+    key = onnx_stt._session_key(MODEL, "q4", False)
+    cache = {}
+    monkeypatch.setattr(onnx_stt, "_model_cache", cache)
+    evict = onnx_stt._evict_if_idle
+
+    def load(*_args):
+        started.set()
+        assert proceed.wait(5)
+        cache[key] = object()
+        return True
+
+    def observe(name):
+        if evict(name):
+            evicted.set()
+
+    monkeypatch.setattr(onnx_stt, "_preload_downloaded_model", load)
+    monkeypatch.setattr(onnx_stt, "_evict_if_idle", observe)
+    future = onnx_stt.start_model_preload(MODEL)
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        future.cancel()
+        onnx_stt.release_idle_model(MODEL)
+        assert onnx_stt._model_users[MODEL]
+    finally:
+        proceed.set()
+    assert await asyncio.to_thread(evicted.wait, 5)
+    assert not cache and not onnx_stt._model_users[MODEL]
+
+
 def test_catalog_is_pinned_data_only_and_reports_the_size_of_the_required_files():
     info = onnx_stt.get_model_info(MODEL)
     assert info and info["runtime"] == "onnxruntime" and info["supports_language_param"]

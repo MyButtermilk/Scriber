@@ -577,10 +577,11 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
 
     @staticmethod
     def _release_meeting_cohere() -> None:
-        # Keep the dictation model warm when it is still the user's choice.
-        if Config.DEFAULT_STT_SERVICE != "onnx_local" or Config.ONNX_MODEL != cohere.MODEL_ID:
-            from src.onnx_stt import release_idle_model
+        from src.onnx_stt import keep_model_warm, release_idle_model
 
+        if Config.DEFAULT_STT_SERVICE == "onnx_local" and Config.ONNX_MODEL == cohere.MODEL_ID:
+            keep_model_warm(cohere.MODEL_ID)
+        else:
             release_idle_model(cohere.MODEL_ID)
 
     async def run(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
@@ -704,10 +705,11 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if recovered_stage is not None:
             canonical_units = list(recovered_stage.units)
         else:
+            pending_tracks = transcription_tracks.keys() - by_source.keys()
             if (
-                meeting["finalProvider"] == "onnx_local"
+                pending_tracks
+                and meeting["finalProvider"] == "onnx_local"
                 and execution_route.get("model") == cohere.MODEL_ID
-                and transcription_tracks.keys() - by_source.keys()
             ):
                 from src.onnx_stt import model_session
 
@@ -780,6 +782,9 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     finally:
                         if provider_derivative is not None:
                             provider_derivative.unlink(missing_ok=True)
+                    pending_tracks.remove(source)
+                    if not pending_tracks:
+                        model_scope.close()
                     text = "\n".join(parts).strip()
                     payload = getattr(pipeline, "last_structured_transcript_payload", None)
                     provider_units, evidence = stage_units_from_provider(
@@ -898,7 +903,6 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 canonical_units.extend(selected_units)
                 await progress(f"Transcribed {source} audio", 0.25 + (index + 1) * 0.25)
 
-        model_scope.close()
         if not canonical_units:
             empty_label = ", ".join(empty_sources) if empty_sources else "all available"
             raise ValueError(

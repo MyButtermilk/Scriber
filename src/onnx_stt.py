@@ -828,6 +828,12 @@ def _evict_if_idle(model_name: str) -> bool:
     return bool(removed)
 
 
+def keep_model_warm(model_name: str) -> None:
+    """Withdraw a deferred eviction when a leased model was reselected."""
+    with _model_use_lock:
+        _release_on_idle.discard(model_name)
+
+
 def release_idle_model(model_name: str) -> None:
     """Free an unused model without delaying an active file job or audio capture."""
     with _model_use_lock:
@@ -889,7 +895,14 @@ def start_model_preload(
     ``load_model`` call waits on the same lock and reuses the cached session.
     """
     loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(_executor, _preload_downloaded_model, model_name, quantization, use_vad)
+    # The worker may outlive its cancelled asyncio waiter. Reserve the cache
+    # before queueing work and return the lease only when that worker is done.
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(model_session(model_name))
+        worker = _executor.submit(_preload_downloaded_model, model_name, quantization, use_vad)
+        lease = stack.pop_all()
+    worker.add_done_callback(lambda _: lease.close())
+    future = asyncio.wrap_future(worker, loop=loop)
     future.add_done_callback(_log_model_preload_result)
     return future
 
