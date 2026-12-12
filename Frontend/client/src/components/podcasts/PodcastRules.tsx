@@ -33,6 +33,8 @@ const reasons = {
   no_match: "No title match",
   too_long: "Too long",
   unknown_duration: "Duration unknown",
+  unknown_title: "Title missing or cut short · Manual only",
+  uncertain_identity: "May be an older episode · Manual only",
 };
 
 interface PreviewItem {
@@ -85,7 +87,7 @@ function validPreview(items: PreviewItem[]) {
         typeof item.id === "string" &&
         isPodcastIdentifier(item.id) &&
         typeof item.title === "string" &&
-        (item.durationSeconds === null || Number.isInteger(item.durationSeconds)) &&
+        (item.durationSeconds === null || (Number.isSafeInteger(item.durationSeconds) && item.durationSeconds >= 0)) &&
         typeof item.reason === "string" &&
         Object.hasOwn(reasons, item.reason),
     ) &&
@@ -279,13 +281,13 @@ function RuleEditor({ subscription, disabled, close }: Props & { close: () => vo
           <p id={durationHelp} role={invalidMinutes ? "alert" : undefined}>
             {invalidMinutes
               ? t("Enter a whole number from 1 to 1440 or leave the limit empty.")
-              : t("With a limit, episodes of unknown duration can only be started manually.")}
+              : t("Feed duration does not cap costs. With a limit, start episodes with no duration manually.")}
           </p>
         </div>
       </fieldset>
       {rules && <Preview items={items} retry={() => setDraft({ ...draft })} />}
       {removingLimits && (
-        <p role="status">{t("If you save without any filters, all new episodes will be queued automatically.")}</p>
+        <p role="status">{t("Without filters, Scriber will queue new episodes it can identify reliably.")}</p>
       )}
       <p id={`${fields}-privacy`}>
         {t(

@@ -123,6 +123,40 @@ it("previews a local draft in German and saves only the rules once, even offline
   expect(request).toHaveBeenCalledTimes(2);
 });
 
+it.each([
+  [
+    "de",
+    "Titel fehlt oder ist gekürzt · Nur manuell",
+    "Eventuell ältere Folge · Nur manuell",
+    "aus dem Feed und ist kein Kostenlimit",
+  ],
+  [
+    "en",
+    "Title missing or cut short · Manual only",
+    "May be an older episode · Manual only",
+    "Feed duration does not cap costs",
+  ],
+])("explains incomplete feeds without blocking a valid draft in %s", async (locale, title, identity, costHint) => {
+  localStorage.setItem(LANGUAGE_STORAGE_KEY, locale);
+  await initializeLocaleCatalog();
+  const request = vi.fn(async () =>
+    Response.json({
+      items: [
+        { ...sample, reason: "unknown_title", durationSeconds: null },
+        { ...sample, id: "c".repeat(32), reason: "uncertain_identity", durationSeconds: 0 },
+      ],
+    }),
+  );
+  mount(request);
+  const minutes = screen.getByRole("textbox", { name: /Höchstdauer|Maximum duration/ });
+  fireEvent.change(minutes, { target: { value: "90" } });
+  expect(await screen.findByText(title)).toBeVisible();
+  expect(screen.getByText(identity)).toBeVisible();
+  expect(minutes).toHaveAccessibleDescription(expect.stringContaining(costHint));
+  expect(screen.getByRole("button", { name: /Regeln speichern|Save rules/ })).toBeEnabled();
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 it("ignores stale requests, clears only the draft and discards changes on cancel", async () => {
   const old = delayedResponse();
   const current = delayedResponse();
@@ -132,7 +166,7 @@ it("ignores stale requests, clears only the draft and discards changes on cancel
   expect(include).toHaveValue("Köln\nBonner Umland");
   await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
   fireEvent.click(screen.getByRole("button", { name: "Clear rules" }));
-  expect(screen.getByText(/all new episodes will be queued automatically/)).toBeVisible();
+  expect(screen.getByText(/will queue new episodes it can identify reliably/)).toBeVisible();
   expect(include).toHaveValue("");
   expect(screen.getByLabelText("Maximum duration in minutes")).toHaveValue("");
   expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);

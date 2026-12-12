@@ -8,9 +8,16 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
-from src.podcasts.feeds import PodcastError, PodcastFeed
+from src.podcasts.feeds import (
+    MAX_EPISODE_TITLE,
+    MAX_FEED_EPISODES,
+    FeedEpisode,
+    PodcastError,
+    PodcastFeed,
+    unsigned_enclosure,
+)
 from src.podcasts.rules import PodcastRules, title_key
 from src.runtime.paths import database_path
 from src.runtime.sqlite_guard import ensure_wal
@@ -22,6 +29,7 @@ _ACTIVE = "status IN ('queued','downloading','admitting','transcribing','summari
 _RETAINED_AUDIO = "status='completed' AND downloaded_bytes<>0"
 _UNFILTERED = PodcastRules()
 MAX_SEEN_BATCH = 200
+_RETIRED_LIMIT = 4 * MAX_FEED_EPISODES
 
 
 def now_iso() -> str:
@@ -72,7 +80,8 @@ class PodcastStore:
                     author TEXT NOT NULL, description TEXT NOT NULL, website_url TEXT NOT NULL,
                     auto_process INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
                     last_checked_at TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
-                    artwork_url TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL DEFAULT '{}'
+                    artwork_url TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL DEFAULT '{}',
+                    retired_through TEXT NOT NULL DEFAULT '', generation TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS episodes (
                     id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
@@ -83,19 +92,49 @@ class PodcastStore:
                     download_only INTEGER NOT NULL DEFAULT 0,
                     error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
                     seen_at TEXT NOT NULL DEFAULT '', read_at TEXT NOT NULL DEFAULT '',
-                    played_at TEXT NOT NULL DEFAULT '',
+                    played_at TEXT NOT NULL DEFAULT '', auto_hold TEXT NOT NULL DEFAULT '',
                     UNIQUE(subscription_id, guid), UNIQUE(subscription_id, media_url)
                 );
                 CREATE INDEX IF NOT EXISTS podcast_episode_queue ON episodes(status, discovered_at);
                 CREATE INDEX IF NOT EXISTS podcast_episode_transcript ON episodes(transcript_id);
+                CREATE TABLE IF NOT EXISTS retired_episodes (
+                    subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+                    id TEXT NOT NULL, published_at TEXT NOT NULL,
+                    PRIMARY KEY(subscription_id, id)
+                );
                 -- Cover title and transcript searches without reading descriptions
                 -- or media URLs. The old two-column index is its leading prefix.
                 CREATE INDEX IF NOT EXISTS podcast_episode_listing
                     ON episodes(subscription_id, published_at DESC, discovered_at DESC, id DESC, transcript_id, title);
                 DROP INDEX IF EXISTS podcast_episode_subscription;
             """)
+            con.execute("BEGIN IMMEDIATE")
             self._ensure_subscription_columns(con)
+            subscription_columns = {row["name"] for row in con.execute("PRAGMA table_info(subscriptions)")}
+            if "generation" not in subscription_columns:
+                con.execute("ALTER TABLE subscriptions ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
+            # A feed URL has a stable public id even after re-subscribing.
+            # In-flight network requests must belong to this particular subscription.
+            con.execute("UPDATE subscriptions SET generation=hex(randomblob(16)) WHERE generation=''")
+            if "retired_through" not in subscription_columns:
+                con.execute("ALTER TABLE subscriptions ADD COLUMN retired_through TEXT NOT NULL DEFAULT ''")
+                # The previous 200-row catalogue could already have discarded
+                # undated entries. Do not rediscover those as paid work on upgrade.
+                con.execute(
+                    """UPDATE subscriptions SET retired_through=max(created_at,last_checked_at)
+                       WHERE EXISTS (SELECT 1 FROM episodes WHERE subscription_id=subscriptions.id
+                                     LIMIT 1 OFFSET ?)""",
+                    (MAX_FEED_EPISODES - 1,),
+                )
             columns = {row["name"] for row in con.execute("PRAGMA table_info(episodes)")}
+            if "auto_hold" not in columns:
+                con.execute("ALTER TABLE episodes ADD COLUMN auto_hold TEXT NOT NULL DEFAULT ''")
+                con.execute(
+                    """UPDATE episodes SET auto_hold=CASE WHEN guid=media_url THEN 'uncertain_identity'
+                                                          ELSE 'unknown_title' END
+                       WHERE guid=media_url OR length(title)>=? OR title IN ('', 'Untitled episode')""",
+                    (MAX_EPISODE_TITLE,),
+                )
             if "download_only" not in columns:
                 con.execute("ALTER TABLE episodes ADD COLUMN download_only INTEGER NOT NULL DEFAULT 0")
             # Episodes stored before listening state existed count as seen and
@@ -146,7 +185,10 @@ class PodcastStore:
 
     def refresh_targets(self) -> list[dict[str, str]]:
         with self._connect() as con:
-            return [dict(row) for row in con.execute("SELECT id,feed_url FROM subscriptions ORDER BY created_at DESC")]
+            return [
+                dict(row)
+                for row in con.execute("SELECT id,feed_url,generation FROM subscriptions ORDER BY created_at DESC")
+            ]
 
     def subscription(self, identifier: str) -> dict[str, Any] | None:
         with self._connect() as con:
@@ -157,6 +199,7 @@ class PodcastStore:
         identifier = subscription_identifier(feed_url)
         stamp = now_iso()
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             existing = con.execute("SELECT id FROM subscriptions WHERE feed_url=?", (feed_url,)).fetchone()
             if existing:
                 return str(existing["id"])
@@ -165,8 +208,8 @@ class PodcastStore:
             con.execute(
                 """
                 INSERT INTO subscriptions
-                (id,feed_url,title,author,description,website_url,auto_process,created_at,last_checked_at,artwork_url)
-                VALUES (?,?,?,?,?,?,?,?,?,?)
+                (id,feed_url,title,author,description,website_url,auto_process,created_at,last_checked_at,artwork_url,generation)
+                VALUES (?,?,?,?,?,?,?,?,?,?,hex(randomblob(16)))
             """,
                 (
                     identifier,
@@ -182,10 +225,63 @@ class PodcastStore:
                 ),
             )
             # The back catalogue the user just subscribed to is not "new".
-            self._insert_episodes(
-                con, identifier, feed, queue_limit=1 if auto_process else 0, stamp=stamp, seen_at=stamp
-            )
+            self._insert_episodes(con, identifier, feed, auto_process=auto_process, stamp=stamp)
         return identifier
+
+    @staticmethod
+    def _signed_rotation(
+        con: sqlite3.Connection, identifier: str, episode: FeedEpisode, active_urls: set[str]
+    ) -> Literal["new", "renewed", "uncertain"]:
+        # A query may select an entirely different file. Only compare matching
+        # metadata on the exact same path, using the existing media URL index.
+        source = unsigned_enclosure(episode.media_url)
+        if source == episode.media_url:
+            return "new"
+        path = source.partition("?")[0]
+        rows = con.execute(
+            """SELECT id, guid, media_url, status, transcript_id, downloaded_bytes
+               FROM episodes WHERE subscription_id=? AND media_url>=? AND media_url<?
+                 AND title=? AND published_at=? AND duration_seconds IS ? AND guid<>?
+               LIMIT ?""",
+            (
+                identifier,
+                path + "?",
+                path + "@",
+                episode.title,
+                episode.published_at,
+                episode.duration_seconds,
+                episode.guid,
+                MAX_FEED_EPISODES + 1,
+            ),
+        ).fetchall()
+        if len(rows) > MAX_FEED_EPISODES:
+            return "uncertain"
+        candidates = [
+            row
+            for row in rows
+            if row["media_url"] not in active_urls and unsigned_enclosure(row["media_url"]) == source
+        ]
+        if not candidates:
+            return "new"
+        # Never rebind paid work, retained media, or a publisher GUID based
+        # on similarity. Only renew an unambiguous, unprocessed URL fallback.
+        renewable = [
+            row
+            for row in candidates
+            if row["guid"] == row["media_url"]
+            and row["status"] == "available"
+            and not row["transcript_id"]
+            and not row["downloaded_bytes"]
+        ]
+        if episode.guid == episode.media_url and len(renewable) == 1:
+            renewed = con.execute(
+                """UPDATE OR IGNORE episodes SET guid=?,media_url=?,description=?,extension=?,auto_hold='uncertain_identity'
+                   WHERE id=?""",
+                (episode.guid, episode.media_url, episode.description, episode.extension, renewable[0]["id"]),
+            )
+            if renewed.rowcount:
+                return "renewed"
+        return "uncertain"
 
     @staticmethod
     def _insert_episodes(
@@ -193,27 +289,54 @@ class PodcastStore:
         identifier: str,
         feed: PodcastFeed,
         *,
-        queue_limit: int,
+        auto_process: bool,
         stamp: str,
-        seen_at: str,
+        created_at: str | None = None,
+        retired_through: str = "",
         rules: PodcastRules | None = _UNFILTERED,
     ) -> RefreshResult:
         queued = 0
-        inserted = 0
-        for episode in feed.episodes:
+        discovered = 0
+        initial = created_at is None
+        active_urls = {e.media_url for e in feed.episodes}
+        for index, episode in enumerate(feed.episodes):
+            hold = ""
+            if not episode.has_guid:
+                hold = "uncertain_identity"
+            elif not episode.title_complete or len(episode.title) > MAX_EPISODE_TITLE:
+                hold = "unknown_title"
+            # A normal poll revisits the same bounded feed. Skip both the
+            # attempted insert and the metadata/index rewrites for unchanged rows.
+            if (
+                not initial
+                and con.execute(
+                    """SELECT 1 FROM episodes WHERE subscription_id=? AND guid=?
+                   AND title=? AND description=? AND media_url=? AND extension=?
+                   AND published_at=? AND duration_seconds IS ? AND auto_hold IN (?, 'uncertain_identity')""",
+                    (
+                        identifier,
+                        episode.guid,
+                        episode.title,
+                        episode.description,
+                        episode.media_url,
+                        episode.extension,
+                        episode.published_at,
+                        episode.duration_seconds,
+                        hold,
+                    ),
+                ).fetchone()
+            ):
+                continue
+            rotation = PodcastStore._signed_rotation(con, identifier, episode, active_urls)
+            if rotation == "renewed":
+                continue
+            if rotation == "uncertain":
+                hold = "uncertain_identity"
             episode_id = sha256(f"{identifier}\n{episode.guid}".encode()).hexdigest()[:32]
-            # Only a successful INSERT can queue work. Rule or feed changes
-            # never retry, cancel, or promote an existing episode.
-            eligible = (
-                queued < queue_limit
-                and rules is not None
-                and rules.reason(episode.title, episode.duration_seconds) == "match"
-            )
-            status = "queued" if eligible else "available"
             result = con.execute(
                 """
                 INSERT OR IGNORE INTO episodes
-                (id,subscription_id,guid,title,description,media_url,extension,published_at,duration_seconds,discovered_at,status,updated_at,seen_at)
+                (id,subscription_id,guid,title,description,media_url,extension,published_at,duration_seconds,discovered_at,auto_hold,updated_at,seen_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
                 (
@@ -227,21 +350,20 @@ class PodcastStore:
                     episode.published_at,
                     episode.duration_seconds,
                     stamp,
-                    status,
+                    hold,
                     stamp,
-                    seen_at,
+                    stamp,
                 ),
             )
-            inserted += result.rowcount
-            if result.rowcount and status == "queued":
-                queued += 1
             if not result.rowcount:
                 # Publishers may rotate signed enclosure URLs while keeping the
                 # stable GUID. Keep completed episodes streamable too, without
                 # changing processing state or an existing local file's suffix.
                 con.execute(
                     """UPDATE OR IGNORE episodes SET title=?,description=?,media_url=?,extension=CASE WHEN downloaded_bytes=0 THEN ? ELSE extension END,
-                    published_at=?,duration_seconds=? WHERE subscription_id=? AND guid=?
+                    published_at=?,duration_seconds=?,
+                    auto_hold=CASE WHEN auto_hold='uncertain_identity' THEN auto_hold ELSE ? END
+                    WHERE subscription_id=? AND guid=?
                     AND status IN ('available','failed','completed')""",
                     (
                         episode.title,
@@ -250,42 +372,101 @@ class PodcastStore:
                         episode.extension,
                         episode.published_at,
                         episode.duration_seconds,
+                        hold,
                         identifier,
                         episode.guid,
                     ),
                 )
-        return RefreshResult(queued=queued, discovered=inserted)
+                continue
 
-    def refresh(self, identifier: str, feed: PodcastFeed) -> RefreshResult:
+            # Only a new row may be queued. A fresh subscription is allowed
+            # its first episode, never a substitute from the back catalogue.
+            if rotation == "uncertain" or (initial and index):
+                continue
+            if created_at is not None:
+                known = con.execute(
+                    "SELECT 1 FROM retired_episodes WHERE subscription_id=? AND id=?", (identifier, episode_id)
+                ).fetchone()
+                if known or (retired_through and episode.published_at <= retired_through):
+                    con.execute("UPDATE episodes SET auto_hold='uncertain_identity' WHERE id=?", (episode_id,))
+                    continue
+                if episode.published_at and episode.published_at < created_at:
+                    continue
+                discovered += 1
+            eligible = (
+                auto_process
+                and rules is not None
+                and rules.reason(episode.title, episode.duration_seconds, hold=hold) == "match"
+            )
+            if eligible or not initial:
+                con.execute(
+                    "UPDATE episodes SET status=?,seen_at=? WHERE id=?",
+                    ("queued" if eligible else "available", stamp if initial else "", episode_id),
+                )
+                queued += int(eligible)
+        return RefreshResult(queued=queued, discovered=discovered)
+
+    @staticmethod
+    def _retire_unlisted(con: sqlite3.Connection, identifier: str, feed: PodcastFeed, stamp: str) -> None:
+        # Always keep the active feed. Date ties (especially undated feeds)
+        # must not evict today's items in favour of older, unlisted episodes.
+        count = con.execute(
+            "SELECT count(*) FROM episodes WHERE subscription_id=? AND status='available'", (identifier,)
+        ).fetchone()[0]
+        if count <= MAX_FEED_EPISODES or not feed.episodes:
+            return
+        slots = ",".join("?" for _ in feed.episodes)
+        retired = con.execute(
+            f"""DELETE FROM episodes WHERE id IN (
+                    SELECT id FROM episodes
+                    WHERE subscription_id=? AND status='available' AND transcript_id='' AND downloaded_bytes=0
+                      AND guid NOT IN ({slots}) AND media_url NOT IN ({slots})
+                    ORDER BY published_at, discovered_at, id LIMIT ?
+                ) RETURNING id,published_at""",
+            (
+                identifier,
+                *(e.guid for e in feed.episodes),
+                *(e.media_url for e in feed.episodes),
+                count - MAX_FEED_EPISODES,
+            ),
+        ).fetchall()
+        if not retired:
+            return
+        # Remember only subscription-scoped hashes and dates. Once the bounded
+        # history overflows, only newer, dated episodes can prove freshness.
+        con.executemany(
+            "INSERT OR IGNORE INTO retired_episodes(subscription_id,id,published_at) VALUES (?,?,?)",
+            ((identifier, row["id"], row["published_at"]) for row in retired),
+        )
+        expired = con.execute(
+            """DELETE FROM retired_episodes WHERE rowid IN (
+                   SELECT rowid FROM retired_episodes WHERE subscription_id=? ORDER BY rowid DESC LIMIT -1 OFFSET ?
+               ) RETURNING published_at""",
+            (identifier, _RETIRED_LIMIT),
+        ).fetchall()
+        if expired:
+            cutoff = max(stamp, *(row["published_at"] for row in expired))
+            con.execute(
+                "UPDATE subscriptions SET retired_through=max(retired_through,?) WHERE id=?", (cutoff, identifier)
+            )
+
+    def refresh(self, identifier: str, feed: PodcastFeed, *, generation: str | None = None) -> RefreshResult:
         stamp = now_iso()
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             row = con.execute("SELECT * FROM subscriptions WHERE id=?", (identifier,)).fetchone()
-            if row is None:
+            if row is None or (generation is not None and row["generation"] != generation):
                 return RefreshResult(queued=0, discovered=0)
-            # An initial index records the full bounded feed. Missing historical
-            # items newly reintroduced by a publisher never auto-queue if their date
-            # predates the subscription; undated new items remain eligible.
-            recent = PodcastFeed(
-                feed.title,
-                feed.author,
-                feed.description,
-                feed.website_url,
-                tuple(
-                    item for item in feed.episodes if not item.published_at or item.published_at >= row["created_at"]
-                ),
-            )
-            # Episodes published since the subscription are new for the user;
-            # reintroduced older items join the back catalogue as already seen.
             result = self._insert_episodes(
                 con,
                 identifier,
-                recent,
-                queue_limit=len(recent.episodes) if row["auto_process"] else 0,
+                feed,
+                auto_process=bool(row["auto_process"]),
                 rules=PodcastRules.stored(row["rules_json"]),
                 stamp=stamp,
-                seen_at="",
+                created_at=row["created_at"],
+                retired_through=row["retired_through"],
             )
-            self._insert_episodes(con, identifier, feed, queue_limit=0, stamp=stamp, seen_at=stamp)
             # A feed that stops declaring artwork keeps the last known cover.
             con.execute(
                 """UPDATE subscriptions SET title=?,author=?,description=?,website_url=?,last_checked_at=?,error='',
@@ -301,11 +482,7 @@ class PodcastStore:
                     identifier,
                 ),
             )
-            con.execute(
-                """DELETE FROM episodes WHERE subscription_id=? AND status='available' AND id NOT IN
-                (SELECT id FROM episodes WHERE subscription_id=? ORDER BY published_at DESC, discovered_at DESC LIMIT 200)""",
-                (identifier, identifier),
-            )
+            self._retire_unlisted(con, identifier, feed, stamp)
             return result
 
     def preview_rules(self, identifier: str, rules: PodcastRules) -> list[dict[str, Any]] | None:
@@ -313,8 +490,19 @@ class PodcastStore:
             return None
         uri = self.path.absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=10)) as con:
+            # A cold preview must not migrate the database or start recovery.
+            has_hold = any(row[1] == "auto_hold" for row in con.execute("PRAGMA table_info(episodes)"))
+            hold = (
+                "e.auto_hold"
+                if has_hold
+                else (
+                    f"CASE WHEN e.guid=e.media_url THEN 'uncertain_identity' "
+                    f"WHEN length(e.title)>={MAX_EPISODE_TITLE} OR e.title IN ('', 'Untitled episode') "
+                    "THEN 'unknown_title' ELSE '' END"
+                )
+            )
             rows = con.execute(
-                """SELECT e.id, e.title, e.duration_seconds
+                f"""SELECT e.id, e.title, e.duration_seconds, {hold}
                    FROM subscriptions s LEFT JOIN episodes e ON e.subscription_id=s.id
                    WHERE s.id=? ORDER BY e.published_at DESC, e.discovered_at DESC, e.id DESC LIMIT 20""",
                 (identifier,),
@@ -322,8 +510,13 @@ class PodcastStore:
         if not rows:
             return None
         return [
-            {"id": episode_id, "title": title, "durationSeconds": seconds, "reason": rules.reason(title, seconds)}
-            for episode_id, title, seconds in rows
+            {
+                "id": episode_id,
+                "title": title,
+                "durationSeconds": seconds,
+                "reason": rules.reason(title, seconds, hold=hold),
+            }
+            for episode_id, title, seconds, hold in rows
             if episode_id is not None
         ]
 
@@ -348,10 +541,11 @@ class PodcastStore:
                 )
             return bool(changed)
 
-    def refresh_failed(self, identifier: str, message: str) -> None:
+    def refresh_failed(self, identifier: str, message: str, *, generation: str) -> None:
         with self._connect() as con:
             con.execute(
-                "UPDATE subscriptions SET last_checked_at=?,error=? WHERE id=?", (now_iso(), message[:300], identifier)
+                "UPDATE subscriptions SET last_checked_at=?,error=? WHERE id=? AND generation=?",
+                (now_iso(), message[:300], identifier, generation),
             )
 
     def remove(self, identifier: str) -> bool:

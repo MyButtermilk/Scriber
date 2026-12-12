@@ -431,7 +431,7 @@ async def test_library_poll_counts_every_state_once_and_refresh_needs_only_feeds
         assert [counts[empty][key] for key in keys] == [0] * len(keys)
         assert [counts[show][key] for key in keys] == [10, 4, 2, 2, 3, 5]
         assert [library[key] for key in ("newCount", "unreadCount", "attentionCount", "activeCount")] == [2, 2, 3, 5]
-        assert all(set(row) == {"id", "feed_url"} for row in store.refresh_targets())
+        assert all(set(row) == {"id", "feed_url", "generation"} for row in store.refresh_targets())
         monkeypatch.setattr(store, "subscriptions", Mock(side_effect=AssertionError("unused badges")))
         await service._refresh()
         assert service._http.feed_calls == 2
@@ -1719,6 +1719,49 @@ async def test_remote_refresh_does_not_block_pause_or_unsubscribe_and_cannot_rev
         await asyncio.wait_for(refreshing, 10)
         assert (await service.library())["subscriptions"] == []
         assert (await service.episodes(identifier))["total"] == 0
+    finally:
+        release.set()
+        await refreshing
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_old_refresh_cannot_update_or_charge_a_new_subscription_to_the_same_url(
+    tmp_path: Path, monkeypatch, failure: bool
+) -> None:
+    # Even an identical creation timestamp must not make these the same subscription.
+    monkeypatch.setattr("src.podcasts.store.now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    feed_url = "https://example.com/feed"
+    transport = FakeTransport(_feed(2))
+    service = PodcastService(tmp_path / "podcasts", PodcastProcessor(FakeController(tmp_path)), transport=transport)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_feed(url: str) -> PodcastFeed:
+        started.set()
+        await release.wait()
+        if failure:
+            raise PodcastError("Old feed unavailable")
+        return replace(_feed(2), title="Old podcast")
+
+    identifier = await service.subscribe(feed_url, auto_process=False)
+    transport.feed = slow_feed
+    refreshing = asyncio.create_task(service._refresh())
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        assert await service.unsubscribe(identifier)
+        transport.feed = FakeTransport(_feed(7)).feed
+        assert await service.subscribe(feed_url, auto_process=False) == identifier
+        assert await service.set_subscription(identifier, auto_process=True)
+        release.set()
+        await asyncio.wait_for(refreshing, 10)
+        current = (await service.library())["subscriptions"][0]
+        assert current["error"] == "" and current["title"] == "A podcast"
+        assert current["episode_count"] == 1 and current["active_count"] == 0
+        assert (await service.episodes(identifier))["items"][0]["guid"] == "guid-7"
+        transport.feed = FakeTransport(_feed(8, 7)).feed
+        await service._refresh()
+        assert (await service.library())["activeCount"] == 1
     finally:
         release.set()
         await refreshing

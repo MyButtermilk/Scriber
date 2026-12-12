@@ -59,11 +59,13 @@ class PodcastRules:
             "maxDurationMinutes": self.max_duration_minutes,
         }
 
-    def reason(self, title: str, duration_seconds: int | None) -> str:
+    def reason(self, title: str, duration_seconds: int | None, *, hold: str = "") -> str:
         if self.include or self.exclude:
             key = title_key(title)
             if any(title_key(term) in key for term in self.exclude):
                 return "excluded"
+            if hold == "unknown_title" or not title.strip():
+                return "unknown_title"
             if self.include and not any(title_key(term) in key for term in self.include):
                 return "no_match"
         if self.max_duration_minutes is not None:
@@ -71,4 +73,5 @@ class PodcastRules:
                 return "unknown_duration"
             if duration_seconds > self.max_duration_minutes * 60:
                 return "too_long"
-        return "match"
+        # A missing/truncated title only matters if a title rule is active.
+        return "match" if hold in ("", "unknown_title") else "uncertain_identity"

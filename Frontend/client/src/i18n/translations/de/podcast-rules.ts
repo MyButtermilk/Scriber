@@ -19,8 +19,8 @@ export const podcastRulesTranslations: TranslationCatalog = {
     "Ein Begriff pro Zeile. Leer lassen für alle Titel. Groß- und Kleinschreibung ist egal. Ausschlüsse gehen vor.",
   "Maximum duration in minutes": "Höchstdauer in Minuten",
   "No limit": "Ohne Limit",
-  "With a limit, episodes of unknown duration can only be started manually.":
-    "Bei einem Limit kannst du Folgen ohne Zeitangabe nur manuell starten.",
+  "Feed duration does not cap costs. With a limit, start episodes with no duration manually.":
+    "Die Dauer stammt aus dem Feed und ist kein Kostenlimit. Bei gesetztem Limit startest du Folgen ohne Zeitangabe manuell.",
   "Use up to 12 terms per field and up to 64 characters per term.":
     "Verwende pro Feld höchstens 12 Begriffe mit jeweils bis zu 64 Zeichen.",
   "Enter a whole number from 1 to 1440 or leave the limit empty.":
@@ -34,12 +34,14 @@ export const podcastRulesTranslations: TranslationCatalog = {
   "No title match": "Kein Treffer",
   "Too long": "Zu lang",
   "Duration unknown": "Dauer unbekannt",
+  "Title missing or cut short · Manual only": "Titel fehlt oder ist gekürzt · Nur manuell",
+  "May be an older episode · Manual only": "Eventuell ältere Folge · Nur manuell",
   "Cannot load the local preview. Check that the subscription still exists and try again.":
     "Die lokale Vorschau ist nicht verfügbar. Prüfe, ob das Abo noch besteht, und versuche es erneut.",
   "Rules and previews stay on this device. Automatic processing may send audio and text to your providers and incur charges.":
     "Regeln und Vorschau bleiben auf diesem Gerät. Bei der automatischen Verarbeitung können Audio und Text an deine Anbieter gehen und Kosten entstehen.",
-  "If you save without any filters, all new episodes will be queued automatically.":
-    "Wenn du ohne Filter speicherst, merkt Scriber wieder alle neuen Folgen automatisch vor.",
+  "Without filters, Scriber will queue new episodes it can identify reliably.":
+    "Ohne Filter merkt Scriber alle eindeutig neuen Folgen automatisch vor.",
   "Clear rules": "Regeln leeren",
   "Save rules": "Regeln speichern",
   "Rules saved": "Regeln gespeichert",

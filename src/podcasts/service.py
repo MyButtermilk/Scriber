@@ -521,7 +521,9 @@ class PodcastService:
             try:
                 feed = await self._http.feed(subscription["feed_url"])
                 async with self._subscription_lock:
-                    result = await to_thread_cancellation_barrier(self._store.refresh, subscription["id"], feed)
+                    result = await to_thread_cancellation_barrier(
+                        self._store.refresh, subscription["id"], feed, generation=subscription["generation"]
+                    )
                 self._wake.set()
                 if result.discovered:
                     discovered.append(
@@ -545,7 +547,9 @@ class PodcastService:
                     if isinstance(exc, PodcastError)
                     else "The podcast feed could not be refreshed. Try again later."
                 )
-                await to_thread_cancellation_barrier(self._store.refresh_failed, subscription["id"], message)
+                await to_thread_cancellation_barrier(
+                    self._store.refresh_failed, subscription["id"], message, generation=subscription["generation"]
+                )
                 self._event(
                     "feed_refreshed",
                     outcome="failed",
