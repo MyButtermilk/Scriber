@@ -822,7 +822,9 @@ function copyHistory(...titles: string[]) {
   const page = mount(false, client);
   const copy = (index: number) => screen.getByRole("button", { name: `Copy transcript ${titles[index]}` });
   const finish = (index: number, content: string) =>
-    act(async () => requests[index].resolve(Response.json({ content })));
+    act(async () =>
+      requests[index].resolve(Response.json({ id: `history-${index + 1}`, type: "mic", status: "completed", content })),
+    );
   return { page, client, writeText, requests, copy, remove, finish };
 }
 
@@ -1008,6 +1010,10 @@ describe("Live Mic start hint", () => {
       "X",
     ]);
     expect(hint).toHaveTextContent(/^Ctrl\s*\+\s*Alt\s*\+\s*X$/);
+    expect(hint.parentElement).toHaveTextContent("In the target window");
+    expect(screen.getByRole("button", { name: "Start recording" })).toHaveAccessibleDescription(
+      /Start here to copy the text/,
+    );
     // The start instruction appears once: it is not repeated in the transcript area.
     expect(screen.queryByText(/global hotkey/)).toBeNull();
     expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Your transcript will appear here.");

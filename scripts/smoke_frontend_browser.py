@@ -44,6 +44,8 @@ from scripts.measure_history_scroll_baseline import (  # noqa: E402
 )
 
 YOUTUBE_JOB_ID = "acc309fa39cf4eb7979ec379a34f60e6"
+HELD_DICTATION_ID = "645e3254b8ac4c469ac805c262d12cf3"
+HELD_DICTATION_TEXT = "Bitte den Termin bestätigen.\n\nNachtrag zur Wohnung."
 # Use the production allowlist. The local proxy fixture returns its own SVG without a network request.
 YOUTUBE_THUMBNAIL = "https://i.ytimg.com/vi/video-smoke/hqdefault.jpg"
 ROUTE_EXPECTATIONS: dict[str, list[str]] = {
@@ -1893,6 +1895,21 @@ class FrontendSmokeBackend:
         self.transcript_detail_counts[transcript_id] = count
         if transcript_id in self.deleted_transcript_ids:
             return web.json_response({"message": "Transcript not found"}, status=404)
+        if transcript_id == HELD_DICTATION_ID:
+            return web.json_response(
+                {
+                    "id": transcript_id,
+                    "type": "mic",
+                    "status": "failed",
+                    "title": "Live Mic",
+                    "language": "de",
+                    "content": HELD_DICTATION_TEXT,
+                    "duration": "00:16",
+                    "date": "Today",
+                    "createdAt": self.processing_started_at,
+                    "step": "Provider connection lost. PRIVATE_PAYLOAD",
+                }
+            )
         if transcript_id in self.resume_ids:
             return web.json_response(
                 {
@@ -9963,6 +9980,8 @@ LAYOUT_EXAMPLES = {
 }
 LAYOUT_PAGES = {
     **dict.fromkeys(ROUTE_EXPECTATIONS, "main h1"),
+    "/#held": "main #live-mic-toggle-button:enabled",
+    "/#unverified": "main #live-mic-toggle-button:enabled",
     "/settings": "main #settings-transcription",
     "/settings#setting-cleanup": "main #setting-cleanup",
     **{
@@ -11189,6 +11208,66 @@ async def exercise_progress_motion(
     return data
 
 
+async def prepare_held_dictation(
+    cdp: CdpClient, backend: FrontendSmokeBackend, case: str, *, timeout_sec: float
+) -> None:
+    """A completed dictation can be offered from a different page without revealing its text."""
+    await cdp.evaluate("""(() => {
+        window.__heldWrites=[];
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+          writeText:async text=>{window.__heldWrites.push(text);}
+        }});
+    })()""")
+    event = {
+        "apiVersion": "1",
+        "type": "dictation_insertion_skipped",
+        "reason": "target_changed" if case == "held" else "insertion_unconfirmed",
+        "transcriptId": HELD_DICTATION_ID,
+    }
+    await backend.broadcast_event(event)
+    await backend.broadcast_event(event)
+    await wait_for_interaction_state(
+        cdp,
+        label="held-dictation",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+            const bar=document.querySelector('.held-dictation');
+            const button=bar?.querySelector('.held-actions button');
+            return {{ok: bar?.querySelector('a')?.pathname === '/transcript/{HELD_DICTATION_ID}'
+                && Boolean(button)==={json.dumps(case == "held")} && window.__heldWrites.length===0
+                && !bar?.innerText.includes('Nachtrag') && !bar?.innerText.includes('PRIVATE_PAYLOAD')}};
+        }})()""",
+    )
+
+
+async def exercise_held_dictation(
+    cdp: CdpClient, backend: FrontendSmokeBackend, case: str, *, timeout_sec: float
+) -> dict[str, Any]:
+    selector = ".held-actions button" if case == "held" else ".held-actions a"
+    before = backend.transcript_detail_counts.get(HELD_DICTATION_ID, 0)
+    await cdp.evaluate(f"document.querySelector({json.dumps(selector)}).focus()")
+    await press_key(cdp, "Enter", 13)
+    expected = (
+        f"window.__heldWrites.length === 1 && window.__heldWrites[0] === {json.dumps(HELD_DICTATION_TEXT)}"
+        if case == "held"
+        else f"window.__heldWrites.length === 0 && location.pathname === '/transcript/{HELD_DICTATION_ID}'"
+        " && document.querySelector('main')?.innerText.includes('Nachtrag')"
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="held-dictation-action",
+        timeout_sec=timeout_sec,
+        expression=f"({{ok: !document.querySelector('.held-dictation') && {expected}}})",
+    )
+    reads = backend.transcript_detail_counts.get(HELD_DICTATION_ID, 0) - before
+    return {
+        "ok": reads == 1,
+        "reads": reads,
+        "action": case,
+        "writes": await cdp.evaluate("window.__heldWrites.length"),
+    }
+
+
 async def prepare_media_help(cdp: CdpClient, case: str, *, timeout_sec: float) -> None:
     """Drive failed requests against the isolated backend. Never change host network state."""
     if case == "offline":
@@ -11343,6 +11422,9 @@ async def inspect_layouts(
         # Load each settings sample from a fresh page, as for all other workspaces.
         path, _, fragment = route.partition("#")
         url = f"{path}?sample={fragment}#{fragment}" if fragment else path
+        dictation_case = fragment if path == "/" and fragment in {"held", "unverified"} else ""
+        if dictation_case:
+            slug = f"live-{dictation_case}"
         backend.media_help_case = fragment if path in {"/file", "/youtube"} else ""
         cleanup_check = route == "/settings#setting-cleanup"
         podcast_case = fragment if path == "/podcasts" and fragment in {"rules", "library"} else ""
@@ -11374,7 +11456,9 @@ async def inspect_layouts(
                     "deviceScaleFactor": args.display_scale,
                 },
             )
-            if width_index == 0 and (speaker_panel or podcast_case or cleanup_check or backend.media_help_case):
+            if width_index == 0 and (
+                speaker_panel or dictation_case or podcast_case or cleanup_check or backend.media_help_case
+            ):
                 # The first Tab belongs to a fresh page. Once a user activates
                 # a control, the next Tab should continue from that control.
                 if args.accessibility and not args.layout_end:
@@ -11384,6 +11468,8 @@ async def inspect_layouts(
                     backend.youtube_transcribe_requests.clear()
                     backend.file_uploads.clear()
                     await prepare_media_help(cdp, backend.media_help_case, timeout_sec=args.page_timeout_sec)
+                if dictation_case:
+                    await prepare_held_dictation(cdp, backend, dictation_case, timeout_sec=args.page_timeout_sec)
                 if podcast_case:
                     await prepare_podcast_sample(cdp, podcast_case, timeout_sec=args.page_timeout_sec)
                 if cleanup_check:
@@ -11756,6 +11842,11 @@ async def inspect_layouts(
                     backend.resume_ids == ["youtube-resume"] and len(backend.youtube_transcribe_requests) == attempts
                 )
                 state["ok"] = state["ok"] and state["resumed"]
+            if dictation_case and last_width and not args.layout_end:
+                state["held"] = await exercise_held_dictation(
+                    cdp, backend, dictation_case, timeout_sec=args.page_timeout_sec
+                )
+                state["ok"] = state["ok"] and state["held"]["ok"]
             if backend.media_help_case and last_width and not args.layout_end:
                 state["recovery"] = await exercise_media_help(cdp, backend, timeout_sec=args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["recovery"]["ok"]

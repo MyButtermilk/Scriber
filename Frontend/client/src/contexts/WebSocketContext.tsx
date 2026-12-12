@@ -19,6 +19,9 @@ import type { MicrophoneDevice, TranscriptProgress } from "@/lib/api-types";
 import type { LocalPolishingProgressUpdate } from "@/lib/local-polishing";
 import type { MeetingNote, MeetingSegment, MeetingSummary, MeetingTranscriptCheckpoint } from "@/lib/api-types";
 
+export type DictationInsertionReason =
+  "target_unavailable" | "target_changed" | "method_unsupported" | "insertion_unconfirmed";
+
 type BaseWsMessage = {
   apiVersion: string;
   sessionId?: string | null;
@@ -132,6 +135,11 @@ export type ScriberWebSocketMessage =
   | (BaseWsMessage & { type: "transcribing" })
   | (BaseWsMessage & { type: "session_started"; session: TranscriptSession })
   | (BaseWsMessage & { type: "session_finished"; session: TranscriptSession })
+  | (BaseWsMessage & {
+      type: "dictation_insertion_skipped";
+      transcriptId: string;
+      reason: DictationInsertionReason;
+    })
   | (BaseWsMessage & {
       type: "microphones_updated";
       devices: MicrophoneDevice[];

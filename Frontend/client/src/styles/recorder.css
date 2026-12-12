@@ -217,6 +217,14 @@
   color: #e5e5df;
 }
 
+.recorder-shortcut {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.375rem 0.625rem;
+}
+
 .hotkey-keycaps {
   display: inline-flex;
   flex-wrap: wrap;
@@ -397,6 +405,79 @@
 
 .active-dictation .recorder-stop {
   min-height: 44px;
+}
+
+.held-dictation {
+  background: hsl(var(--card));
+  border-bottom: 1px solid hsl(var(--border));
+}
+
+.held-dictation > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 0.875rem;
+  padding: 0.625rem clamp(1rem, 3.1vw, 2.875rem);
+  margin-inline: auto;
+  max-width: 82.5rem;
+}
+
+.held-symbol {
+  width: 2.375rem;
+  height: 2.375rem;
+  padding: 0.5625rem;
+  border-radius: 0.75rem;
+  background: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
+}
+.held-message {
+  font-size: var(--font-size-ui-body-sm);
+  line-height: 1.45;
+  color: hsl(var(--muted-foreground));
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.held-message > div,
+.held-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.held-message strong {
+  font-weight: 600;
+  color: hsl(var(--foreground));
+}
+.held-message span {
+  font-size: 0.75rem;
+}
+.held-actions :is(a, button),
+.held-dictation .held-close {
+  min-height: 2.5rem;
+}
+
+@media (width < 700px) {
+  .held-dictation > div {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.5rem;
+    padding: 0.625rem 1rem;
+  }
+  .held-symbol {
+    display: none;
+  }
+  .held-close {
+    grid-row: 1;
+    grid-column: 2;
+    align-self: start;
+  }
+  .held-actions {
+    grid-column: 1/-1;
+  }
+  .held-actions :is(a, button) {
+    flex: auto;
+    min-height: 44px;
+    max-width: 100%;
+  }
 }
 
 .recorder-stop:disabled {

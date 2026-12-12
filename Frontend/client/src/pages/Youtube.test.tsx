@@ -110,8 +110,8 @@ describe("YouTube page", () => {
       vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
       history.push(video({ id: "first", title: "First" }), video({ id: "next", title: "Next" }));
       request
-        .mockResolvedValueOnce(Response.json({ content: "First text" }))
-        .mockResolvedValueOnce(Response.json({ content: "Second text" }));
+        .mockResolvedValueOnce(Response.json({ ...history[0], content: "First text" }))
+        .mockResolvedValueOnce(Response.json({ ...history[1], content: "Second text" }));
       mount();
       const first = screen.getByRole("button", { name: "Copy transcript First" });
       const next = screen.getByRole("button", { name: "Copy transcript Next" });

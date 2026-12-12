@@ -5,6 +5,7 @@ import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
+import { WebSocketProvider } from "@/contexts/WebSocketContext";
 import { AppLayout } from "./AppLayout";
 
 vi.mock("@/hooks/use-backend-status", () => ({ useBackendStatus: () => ({ isOnline: true }) }));
@@ -50,9 +51,11 @@ function renderLayout(path: string, attentionCount = 0, newCount = 0, unreadCoun
     <QueryClientProvider client={client}>
       <Router hook={location.hook}>
         <LocaleProvider>
-          <AppLayout>
-            <p>Page</p>
-          </AppLayout>
+          <WebSocketProvider enabled={false}>
+            <AppLayout>
+              <p>Page</p>
+            </AppLayout>
+          </WebSocketProvider>
         </LocaleProvider>
       </Router>
     </QueryClientProvider>,

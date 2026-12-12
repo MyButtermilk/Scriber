@@ -365,14 +365,16 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
 
     assert "export interface YouTubeSearchItem" in api_types
     assert "export interface YouTubeSearchResponse" in api_types
-    assert "TranscriptDetailResponse," in actions
+    assert "useTranscriptCopy(type)" in actions
     assert "import type { TranscriptHistoryItem, YouTubeSearchItem }" in source
     # Search responses are untrusted until each video and its source agree.
     assert "fetchJsonWithTimeout<unknown>" in source
     assert "youtubeSearchResults(response, videoId)" in source
     assert "function youtubeSearchResults(payload: unknown" in urls
     assert "youtubeVideoId(item.url) !== videoId" in urls
-    assert "(await res.json()) as TranscriptDetailResponse" in actions
+    copy = (frontend / "hooks" / "use-transcript-copy.ts").read_text(encoding="utf-8")
+    assert "fetchJsonWithTimeout<TranscriptDetailResponse>" in copy
+    assert_source_contains_tokens(copy, "data?.id !== id || data.type !== type")
     assert "type YouTubeSearchItem = {" not in source
     assert "/api/youtube/thumbnail?url=" in source
     assert "/api/youtube/video?url=${encodeURIComponent(link)}" in source
@@ -440,20 +442,23 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
     source = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
     # A delete can abort just one card. A late response for that card must
     # never release the lock held by a newer copy on another card.
-    assert_source_contains_tokens(source, "if (copyRequestRef.current || deletingRef.current === id) return;")
-    assert_source_contains_tokens(source, "copyRequestRef.current = { id, controller: request };")
+    assert_source_contains_tokens(source, "if (deletingRef.current !== id) void copy(id);")
+    assert "cancelCopy(id);" in source
+    copy = (frontend / "hooks" / "use-transcript-copy.ts").read_text(encoding="utf-8")
+    assert_source_contains_tokens(copy, "if (copyRequestRef.current) return false;")
+    assert_source_contains_tokens(copy, "copyRequestRef.current = { id, controller: request };")
     assert_source_contains_tokens(
-        source, "if (pending?.id === id) { copyRequestRef.current = null; pending.controller.abort();"
+        copy, "if (pending?.id === id) { copyRequestRef.current = null; pending.controller.abort();"
     )
-    assert_source_contains_tokens(source, "copyRequestRef.current?.controller.abort()")
+    assert_source_contains_tokens(copy, "copyRequestRef.current?.controller.abort()")
     assert_source_contains_tokens(
-        source, "if (copyRequestRef.current?.controller === request) { copyRequestRef.current = null;"
+        copy, "if (copyRequestRef.current?.controller === request) { copyRequestRef.current = null;"
     )
-    assert source.index("if (request.signal.aborted) return;") < source.index("await navigator.clipboard.writeText(")
+    assert copy.index("if (request.signal.aborted) return false;") < copy.index("await navigator.clipboard.writeText(")
     assert_source_contains_tokens(
-        source, "await navigator.clipboard.writeText(content); if (request.signal.aborted) return; setCopiedId(id);"
+        copy, "await navigator.clipboard.writeText(content); if (request.signal.aborted) return false; setCopiedId(id);"
     )
-    assert "window.clearTimeout(timer)" in source
+    assert "window.clearTimeout(timer)" in copy
     assert "const deletingRef = useRef<string | null>(null);" in source
     assert "if (deletingRef.current) return;" in source
     assert "deletingRef.current = id;" in source

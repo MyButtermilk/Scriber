@@ -614,12 +614,15 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       status: t("Ready"),
       action: t("Start recording"),
       hint: keys.length > 0 && (
-        <span data-testid="live-mic-hotkey-hint">
-          {settings?.mode === "push_to_talk" ? (
-            <HotkeySentence template={t("Hold {{hotkey}}")} keys={keys} />
-          ) : (
-            <HotkeyKeycaps keys={keys} />
-          )}
+        <span className="recorder-shortcut">
+          <span>{t("In the target window")}</span>
+          <span data-testid="live-mic-hotkey-hint">
+            {settings?.mode === "push_to_talk" ? (
+              <HotkeySentence template={t("Hold {{hotkey}}")} keys={keys} />
+            ) : (
+              <HotkeyKeycaps keys={keys} />
+            )}
+          </span>
         </span>
       ),
     };
@@ -682,6 +685,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                 disabled={controlDisabled}
                 aria-busy={controlBusy}
                 aria-label={prompt.action}
+                aria-describedby={phase === "ready" ? "dictation-insertion-tip" : undefined}
                 data-stop={canStop}
               >
                 <span className="recorder-disc">
@@ -696,6 +700,11 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
               </button>
             )}
           </div>
+          {phase === "ready" && (
+            <span id="dictation-insertion-tip" className="sr-only">
+              {t("Start here to copy the text. To insert it directly, use the shortcut in the target window.")}
+            </span>
+          )}
           <div className="recorder-hint">
             {isRecording ? (
               <canvas

@@ -37,6 +37,25 @@ export const transcriptionTranslations = {
   "Microsoft MAI Transcribe via OpenRouter reports insufficient credits or a spending limit (HTTP 429). Check the provider billing limits.":
     "Microsoft MAI Transcribe über OpenRouter meldet fehlendes Guthaben oder ein Ausgabenlimit (HTTP 429). Prüfe die Abrechnungslimits beim Anbieter.",
   "Dictation in progress": "Diktat läuft",
+  "Dictation ready": "Diktat bereit",
+  "Copy dictation": "Diktat kopieren",
+  "Open dictation": "Diktat öffnen",
+  "Review dictation": "Diktat prüfen",
+  "View text": "Text ansehen",
+  "Insertion not confirmed": "Einfügen nicht bestätigt",
+  "The active window changed. Paste your text in the intended window.":
+    "Das aktive Fenster hat gewechselt. Füge den Text im gewünschten Fenster ein.",
+  "No target window was confirmed. Paste the text where you need it.":
+    "Kein eindeutiges Zielfenster. Füge den Text dort ein, wo du ihn brauchst.",
+  "This input method cannot check the target window. Paste your text manually.":
+    "Diese Eingabemethode kann das Zielfenster nicht prüfen. Füge den Text selbst ein.",
+  "Check the original window first. It may already contain all or part of your text.":
+    "Prüfe zuerst das ursprüngliche Fenster. Der Text könnte dort schon ganz oder teilweise stehen.",
+  "In the target window": "Im Zielfenster",
+  "Start here to copy the text. To insert it directly, use the shortcut in the target window.":
+    "Starte hier zum Kopieren. Zum direkten Einfügen nutze das Tastenkürzel im Zielfenster.",
+  "Open the transcript and select the text to copy it manually.":
+    "Öffne das Transkript und markiere den Text, um ihn selbst zu kopieren.",
   "Return to Live Mic": "Zurück zum Live-Mikrofon",
   "Preparing next recording": "Nächste Aufnahme wird vorbereitet",
   "Starts as soon as the microphone is ready": "Startet, sobald das Mikrofon bereit ist",

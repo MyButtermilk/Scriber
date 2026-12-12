@@ -130,7 +130,10 @@ describe("File transcription recovery", () => {
     mount({ status: "completed" });
     const initialRows = historyInputs.at(-1);
     statusReads = 0;
-    request.mockResolvedValue({ ok: true, json: async () => ({ content: "Copied speech" }) });
+    request.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "archive-0", type: "file", status: "completed", content: "Copied speech" }),
+    });
     fireEvent.click(screen.getByRole("button", { name: "Copy transcript Archived 0" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("Copied speech"));
     expect(statusReads).toBeLessThan(10);
@@ -165,8 +168,14 @@ describe("File transcription recovery", () => {
         duration: "1:00",
       });
       mount({ id: "two", title: "Next.wav", status: "completed" });
-      request.mockResolvedValueOnce({ ok: true, json: async () => ({ content: "first" }) });
-      request.mockResolvedValueOnce({ ok: true, json: async () => ({ content: "second" }) });
+      request.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "one", type: "file", status: "completed", content: "first" }),
+      });
+      request.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "two", type: "file", status: "completed", content: "second" }),
+      });
 
       fireEvent.click(screen.getByRole("button", { name: "Copy transcript First.wav" }));
       await waitFor(() => expect(writeText).toHaveBeenCalledWith("first"));
@@ -178,6 +187,24 @@ describe("File transcription recovery", () => {
       expect(screen.getByRole("button", { name: "Copy transcript First.wav" })).toBeEnabled();
     },
   );
+
+  it("refuses to copy a stale card if the recording has resumed", async () => {
+    const writeText = vi.fn();
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const file = {
+      id: "partial",
+      type: "file",
+      title: "In progress.wav",
+      status: "processing",
+      preview: "Opening",
+      content: "Opening words",
+    } as const;
+    mount({ ...file, status: "stopped" });
+    request.mockResolvedValueOnce(Response.json(file));
+    fireEvent.click(screen.getByRole("button", { name: "Copy transcript In progress.wav" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Copy failed" })));
+    expect(writeText).not.toHaveBeenCalled();
+  });
 
   it("discards a late clipboard response after leaving the File tab", async () => {
     const writeText = vi.fn();

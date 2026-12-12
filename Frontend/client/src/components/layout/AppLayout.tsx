@@ -31,6 +31,7 @@ import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 import { BrandMark } from "@/components/BrandMark";
 import { MeetingControlsContext } from "@/contexts/MeetingControlsContext";
 import { PodcastPlayback } from "@/components/podcasts/PodcastPlayback";
+import { HeldDictationBar } from "@/components/live-mic/HeldDictation";
 import { ActiveDictationBar } from "@/components/live-mic/ActiveDictationBar";
 import { ActiveMeetingPill } from "@/components/meeting/ActiveMeetingPill";
 import { LanguageToggle } from "@/components/language-toggle";
@@ -291,6 +292,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
       <div ref={captureBars} className="sticky top-0 z-40 shrink-0">
         {currentKey !== "/" && <ActiveDictationBar />}
         <ActiveMeetingPill inlineMeeting={inlineMeeting} />
+        <HeldDictationBar />
         <CleanupConfirmation />
       </div>
 
