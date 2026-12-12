@@ -11,10 +11,8 @@ import {
   Headphones,
   Mail,
   RefreshCw,
-  Search,
   Sparkles,
   Square,
-  Waves,
   X,
 } from "lucide-react";
 import { useInlineMeetingControls } from "@/contexts/MeetingControlsContext";
@@ -36,21 +34,19 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { MeetingState } from "@/lib/api-types";
 import { MeetingNotesEditor, MeetingNoteList } from "./MeetingNotesEditor";
-import { MeetingReviewToolbar } from "./MeetingReviewToolbar";
+import { MeetingTranscriptPanel } from "./MeetingTranscriptPanel";
 import { SpeakerAttendeeAssignments } from "./SpeakerAttendeeAssignments";
-import { MeetingSpeakerNames } from "./MeetingSpeakerNames";
-import { VirtualMeetingTranscript } from "./MeetingTranscriptView";
 import {
   ActionItems,
   EvidenceList,
   MeetingChatComposer,
   MeetingCheckpointStatus,
   MeetingElapsedTime,
-  MeetingLevelMeter,
+  MeetingLevelMeters,
   MeetingWorkspaceTabs,
 } from "./MeetingWorkspaceWidgets";
 import { MeetingDetailSidebar } from "./MeetingDetailSidebar";
-import { OPEN_STATES, formatMoment, formatOffset, stateLabel, stateTone } from "./meeting-helpers";
+import { OPEN_STATES, formatMoment, stateLabel, stateTone } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
 
 export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
@@ -60,9 +56,6 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     formatFullDateTime,
     formatNumber,
     chatAnswer,
-    transcriptSearch,
-    clearReviewTarget,
-    playbackMeetingTimeMs,
     lastExport,
     retryFinalProvider,
     meetingProgress,
@@ -76,14 +69,11 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     recoveryMutation,
     segmentStarts,
     genericSpeakerNames,
-    groupedSegments,
-    visibleTranscriptSegments,
     analysis,
     hasCanonicalTranscript,
     generateAnalysis,
     hasPlayableAudio,
     latestCheckpoint,
-    playSegment,
     seekCitation,
   } = ctrl;
 
@@ -92,6 +82,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
   const capturing = detail.state === "recording" || detail.state === "paused";
   const workspaceView = capturing && ctrl.workspaceView !== "notes" ? "transcript" : ctrl.workspaceView;
   const captureClock = {
+    visible: ctrl.visible,
     startedAt: detail.startedAt,
     audioGaps: detail.audioGaps,
     paused: detail.state === "paused",
@@ -321,16 +312,12 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
 
       {capturing && (
         <div className="meetings-audio-monitor">
-          <div className="meeting-levels">
-            {(["microphone", "system"] as const).map((source) => (
-              <MeetingLevelMeter
-                key={source}
-                source={source}
-                paused={detail.state === "paused"}
-                levels={ctrl.audioLevelsRef}
-              />
-            ))}
-          </div>
+          <MeetingLevelMeters
+            key={detail.id}
+            paused={captureClock.paused}
+            visible={ctrl.visible}
+            sink={ctrl.levelSink}
+          />
           <MeetingCheckpointStatus
             {...captureClock}
             checkpoint={latestCheckpoint}
@@ -727,123 +714,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
               )}
             </div>
           ) : (
-            <>
-              {groupedSegments.length > 0 && (
-                <>
-                  <div className="sr-only">
-                    <h3>{t("Transcript")}</h3>
-                    <span>
-                      {ctrl.reviewFiltersActive
-                        ? t("{{visible}} of {{total}} parts", {
-                            visible: formatNumber(visibleTranscriptSegments.length),
-                            total: formatNumber(groupedSegments.length),
-                          })
-                        : t(groupedSegments.length === 1 ? "{{count}} part" : "{{count}} parts", {
-                            count: formatNumber(groupedSegments.length),
-                          })}
-                    </span>
-                  </div>
-                  <MeetingReviewToolbar
-                    key={detail.id}
-                    speakerPanel={detail.speakers.length ? <MeetingSpeakerNames ctrl={ctrl} /> : null}
-                    speakerCount={detail.speakers.length}
-                    hasPlayableAudio={hasPlayableAudio}
-                    searchValue={transcriptSearch}
-                    onSearchChange={(value) => {
-                      ctrl.setTranscriptSearch(value);
-                      clearReviewTarget();
-                    }}
-                    matchIndex={Math.max(ctrl.reviewMatchIndex, 0)}
-                    matchCount={visibleTranscriptSegments.length}
-                    onPreviousMatch={() => ctrl.moveReviewMatch(-1)}
-                    onNextMatch={() => ctrl.moveReviewMatch(1)}
-                    onPlayCurrentMatch={() => {
-                      const match = visibleTranscriptSegments[ctrl.reviewMatchIndex];
-                      if (!match) return;
-                      if (hasPlayableAudio) playSegment(match.startMs);
-                      else ctrl.setReviewTarget({ id: match.id });
-                    }}
-                    speakers={ctrl.reviewSpeakers}
-                    speakerId={ctrl.reviewSpeakerId}
-                    onSpeakerChange={(speakerId) => {
-                      ctrl.setReviewSpeakerId(speakerId);
-                      clearReviewTarget();
-                    }}
-                    timeRange={ctrl.reviewTimeRange}
-                    onTimeRangeChange={(range) => {
-                      ctrl.setReviewTimeRange(range);
-                      clearReviewTarget();
-                    }}
-                    followPlayback={ctrl.followPlayback}
-                    onFollowPlaybackChange={ctrl.setFollowPlayback}
-                    currentTimeLabel={formatOffset(playbackMeetingTimeMs)}
-                    canBookmark={hasPlayableAudio && !ctrl.bookmarkMutation.isPending}
-                    onBookmark={() =>
-                      ctrl.bookmarkMutation.mutate({ meetingId: detail.id, atMs: playbackMeetingTimeMs })
-                    }
-                    timelineDurationMs={ctrl.playbackMixEndMs}
-                    timelineCurrentMs={playbackMeetingTimeMs}
-                    timelineMarkers={ctrl.reviewTimelineMarkers}
-                    onSeek={playSegment}
-                  />
-                </>
-              )}
-              {groupedSegments.length === 0 && detail.speakers.length > 0 && <MeetingSpeakerNames ctrl={ctrl} />}
-              <div className="meeting-transcript-body">
-                {groupedSegments.length === 0 ? (
-                  <div className="flex min-h-44 items-center justify-center text-center text-sm text-muted-foreground">
-                    <div>
-                      <Waves className="meetings-accent-glyph mx-auto mb-3 h-7 w-7" aria-hidden="true" />
-                      <p>
-                        {detail.state === "paused"
-                          ? t("Recording paused")
-                          : detail.state === "recording"
-                            ? detail.transcriptionMode === "final_only"
-                              ? t("Recording safely. The transcript appears after you stop.")
-                              : t("Listening for speech…")
-                            : OPEN_STATES.has(detail.state)
-                              ? t("Processing…")
-                              : t("No transcript is available.")}
-                      </p>
-                    </div>
-                  </div>
-                ) : visibleTranscriptSegments.length === 0 ? (
-                  <div className="flex min-h-48 items-center justify-center rounded-2xl border border-dashed border-border text-center text-sm text-muted-foreground">
-                    <div>
-                      <Search className="mx-auto mb-3 h-6 w-6" />
-                      <p>
-                        {transcriptSearch.trim()
-                          ? t("No transcript text matches “{{query}}”.", { query: transcriptSearch.trim() })
-                          : t("No passages match these filters.")}
-                      </p>
-                    </div>
-                  </div>
-                ) : (
-                  <VirtualMeetingTranscript
-                    key={detail.id}
-                    segments={visibleTranscriptSegments}
-                    search={transcriptSearch}
-                    activeSegmentId={ctrl.activePlaybackSegmentId}
-                    focusTarget={ctrl.reviewTarget}
-                    onResumeLive={clearReviewTarget}
-                    filtering={ctrl.reviewFiltersActive}
-                    followPlayback={ctrl.followPlayback}
-                    onFollowPlaybackChange={ctrl.setFollowPlayback}
-                    hasPlayableAudio={hasPlayableAudio}
-                    isLive={capturing}
-                    onPlay={playSegment}
-                    canAssignSpeakers={!OPEN_STATES.has(detail.state)}
-                    onAssignSpeaker={ctrl.focusSpeakerAssignment}
-                    canEdit={ctrl.canEditVisibleTranscript}
-                    savingSegmentId={
-                      ctrl.segmentEditMutation.isPending ? (ctrl.segmentEditMutation.variables?.segment.id ?? "") : ""
-                    }
-                    onSave={ctrl.saveSegment}
-                    onUndo={ctrl.undoSegment}
-                  />
-                )}
-              </div>
-            </>
+            <MeetingTranscriptPanel ctrl={ctrl} detail={detail} />
           )}
         </section>
 

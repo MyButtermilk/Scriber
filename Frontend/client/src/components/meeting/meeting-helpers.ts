@@ -1,6 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
+import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { applyMeetingSummaryEvent, refreshMeetingDetail } from "@/lib/meeting-cache";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
 import { formatMeetingOffset } from "@/lib/meeting-playback";
 import type { TranslationValues } from "@/i18n";
@@ -23,6 +25,33 @@ export const TERMINAL_MEETING_STATES = new Set<MeetingState>([
   "interrupted",
   "discarded",
 ]);
+
+type StateEvent = Extract<ScriberWebSocketMessage, { type: "meeting_state" }>;
+const applied = new WeakMap<QueryClient, WeakSet<StateEvent>>();
+
+export function isMeetingContentEvent(message: ScriberWebSocketMessage) {
+  return message.type === "meeting_segment" || message.type === "meeting_checkpoint" || message.type === "meeting_note";
+}
+
+// The bar and workspace receive the same object. Refreshing twice cancels
+// the first detail read. A new message, even for the same state, stays valid.
+export function applyMeetingStateEvent(client: QueryClient, event: StateEvent) {
+  let seen = applied.get(client);
+  if (!seen) {
+    seen = new WeakSet<StateEvent>();
+    applied.set(client, seen);
+  }
+  if (seen.has(event)) return;
+  seen.add(event);
+  const { meeting } = event;
+  applyMeetingSummaryEvent(client, meeting);
+  if (meeting.state === "discarded") {
+    void client.invalidateQueries({ queryKey: ["/api/meetings", meeting.id], exact: true, refetchType: "none" });
+  } else if (TERMINAL_MEETING_STATES.has(meeting.state)) {
+    void refreshMeetingDetail(client, meeting.id);
+  }
+}
+
 export type MeetingWorkspaceView = "overview" | "transcript" | "decisions" | "actions" | "questions" | "notes" | "chat";
 export type MeetingReprocessMode = "speaker_identity" | "full_transcript";
 export type Translate = (source: string, values?: TranslationValues) => string;

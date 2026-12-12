@@ -1,4 +1,5 @@
-import { createMeetingLevels, updateMeetingLevel } from "./meeting-audio";
+import type { MeetingLevelSink } from "./meeting-audio";
+import { useMeetingVisibility } from "./useMeetingVisibility";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -16,8 +17,8 @@ import {
   applyMeetingNoteEvent,
   applyMeetingProgressEvent,
   applyMeetingSegmentEvent,
-  applyMeetingSummaryEvent,
   applyMeetingTranscriptEditedEvent,
+  deferClosedMeetingUpdate,
   isMeetingWebSocketReconnect,
   isNewMeetingSetupEnabled,
   meetingDetailRefetchInterval,
@@ -56,13 +57,30 @@ import {
   GEMINI_KEY_FALLBACK_STATUS,
   MEETING_DETAIL_STALE_TIME_MS,
   TERMINAL_MEETING_STATES,
+  applyMeetingStateEvent,
   fetchJson,
+  isMeetingContentEvent,
   localCalendarDate,
   localCalendarDayWindow,
   removeMeetingQueriesAfterRouteCommit,
   type MeetingReprocessMode,
   type MeetingWorkspaceView,
 } from "./meeting-helpers";
+
+// Live speech changes only the transcript panel. Keep its segments in the
+// original query and out of the workspace projection until review needs
+// them for playback, citations and editing. All other fields stay current.
+const noReviewSegments: MeetingDetail["segments"] = [];
+function selectWorkspace(detail: MeetingDetail | null) {
+  if (
+    detail &&
+    (detail.state === "recording" || detail.state === "paused") &&
+    !detail.audioAssets.some((asset) => asset.kind === "playback_mix")
+  ) {
+    return { ...detail, segments: noReviewSegments };
+  }
+  return detail;
+}
 
 export function useMeetingsState(selectedId: string) {
   const { t, formatDate, formatRelativeDate, formatFullDateTime, formatNumber, localeTag } = useI18n();
@@ -78,7 +96,7 @@ export function useMeetingsState(selectedId: string) {
   const [workspaceView, setWorkspaceView] = useState<MeetingWorkspaceView>("transcript");
   const chatQuestionStore = useTextDraftStore();
   const [chatAnswer, setChatAnswer] = useState<{ content: string; citations: string[] } | null>(null);
-  const audioLevelsRef = useRef(createMeetingLevels());
+  const levelSink = useRef<MeetingLevelSink | null>(null);
   const meetingImportRef = useRef<HTMLInputElement>(null);
   const meetingImportIdRef = useRef("");
   const meetingImportExplicitCancelRef = useRef(false);
@@ -133,6 +151,21 @@ export function useMeetingsState(selectedId: string) {
   const meetingWsWasConnectedRef = useRef(false);
   const fallbackNoticeToastRef = useRef("");
 
+  const deletingSelectedMeeting = Boolean(selectedId && meetingPendingDelete?.id === selectedId);
+  const detailQuery = useQuery<MeetingDetail | null>({
+    queryKey: ["/api/meetings", selectedId],
+    queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}`, signal, () => null),
+    enabled: Boolean(selectedId && !deletingSelectedMeeting),
+    select: selectWorkspace,
+    staleTime: (query) => (query.state.data === null ? 0 : MEETING_DETAIL_STALE_TIME_MS),
+    refetchInterval: (query) => meetingDetailRefetchInterval(query.state.data?.state, meetingWsConnected),
+  });
+  const detail = detailQuery.data ?? undefined;
+  const capturing = detail?.state === "recording" || detail?.state === "paused";
+  const visible = useMeetingVisibility(capturing);
+  // Capture owns the workspace. Defer the hidden library until it can
+  // render, including a cold opening where the state is still unknown.
+  const deferHistory = Boolean(selectedId && (detailQuery.isPending || capturing));
   const meetingsQuery = useInfiniteQuery<MeetingsResponse, Error>({
     queryKey: MEETING_HISTORY_QUERY_KEY,
     queryFn: ({ pageParam, signal }) => {
@@ -140,6 +173,7 @@ export function useMeetingsState(selectedId: string) {
       return fetchJson(`/api/meetings?limit=100&offset=${offset}`, signal);
     },
     initialPageParam: 0,
+    ...(deferHistory ? { enabled: false } : {}),
     getNextPageParam: (lastPage) => {
       const nextOffset = lastPage.offset + lastPage.items.length;
       return nextOffset < lastPage.total && nextOffset > lastPage.offset ? nextOffset : undefined;
@@ -149,6 +183,7 @@ export function useMeetingsState(selectedId: string) {
   const meetingImportsQuery = useQuery<MeetingImportsResponse>({
     queryKey: MEETING_IMPORTS_QUERY_KEY,
     queryFn: ({ signal }) => fetchJson("/api/meeting-imports?limit=24", signal),
+    ...(deferHistory && !meetingImportId ? { enabled: false } : {}),
     staleTime: 5_000,
     refetchInterval: meetingImportId && !meetingWsConnected ? 2_000 : false,
   });
@@ -302,7 +337,6 @@ export function useMeetingsState(selectedId: string) {
     outlookQuery.data?.nextEvent?.id,
     selectedCalendarEventId,
   ]);
-  const deletingSelectedMeeting = Boolean(selectedId && meetingPendingDelete?.id === selectedId);
   const meetingDetailPrefetch = useMemo(
     () =>
       createMeetingDetailPrefetch(
@@ -324,22 +358,14 @@ export function useMeetingsState(selectedId: string) {
     },
     [meetingDetailPrefetch, meetingPendingDelete?.id, selectedId],
   );
-  const detailQuery = useQuery<MeetingDetail | null>({
-    queryKey: ["/api/meetings", selectedId],
-    queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}`, signal, () => null),
-    enabled: Boolean(selectedId && !deletingSelectedMeeting),
-    staleTime: (query) => (query.state.data === null ? 0 : MEETING_DETAIL_STALE_TIME_MS),
-    refetchInterval: (query) => meetingDetailRefetchInterval(query.state.data?.state, meetingWsConnected),
-  });
   const deliveriesQuery = useQuery<{
     items: Array<{ id: string; target: string; status: string; attemptCount: number }>;
   }>({
     queryKey: ["/api/meetings", selectedId, "deliveries"],
     queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}/deliveries`, signal),
-    enabled: Boolean(selectedId && !deletingSelectedMeeting),
+    enabled: Boolean(selectedId && detail?.state === "ready" && !deletingSelectedMeeting),
     staleTime: 5_000,
   });
-  const detail = detailQuery.data ?? undefined;
   const analysisFailure = useMemo(
     () =>
       detail?.state === "analysis_failed"
@@ -347,15 +373,16 @@ export function useMeetingsState(selectedId: string) {
         : null,
     [detail?.errorCode, detail?.errorMessage, detail?.state, t],
   );
+  const detailState = detail?.state;
+  const persistedProgress = detail?.processingProgress;
   useEffect(() => {
-    if (!detail || !["stopping", "finalizing", "analyzing"].includes(detail.state)) {
+    if (!detailState || !["stopping", "finalizing", "analyzing"].includes(detailState)) {
       setMeetingProgress(null);
       return;
     }
-    const persistedProgress = detail.processingProgress;
     if (!persistedProgress) return;
     setMeetingProgress((current) => mergeMeetingProcessingProgress(current, persistedProgress));
-  }, [detail]);
+  }, [detailState, persistedProgress]);
   const speakerProfilesQuery = useQuery<SpeakerProfilesResponse>({
     queryKey: ["/api/meetings/speaker-profiles"],
     queryFn: ({ signal }) => fetchJson("/api/meetings/speaker-profiles", signal),
@@ -393,7 +420,6 @@ export function useMeetingsState(selectedId: string) {
     setWebhookPreview(null);
     setWebhookConfirmed(false);
     setWebhookSecret("");
-    audioLevelsRef.current = createMeetingLevels();
     setMeetingProgress(null);
     setLiveStatuses({ microphone: null, system: null });
     setSpeakerAssignmentRequest(null);
@@ -428,13 +454,12 @@ export function useMeetingsState(selectedId: string) {
         void queryClient.invalidateQueries({ queryKey: ["/api/meetings/audio-devices"], exact: true });
       }
       if (message.type === "meeting_state") {
-        applyMeetingSummaryEvent(queryClient, message.meeting);
+        applyMeetingStateEvent(queryClient, message);
         if (message.meeting.state === "discarded") {
           void queryClient.cancelQueries({ queryKey: ["/api/meetings", message.meeting.id] });
           if (message.meeting.id === selectedId) setLocation("/meetings");
           removeMeetingQueriesAfterRouteCommit(queryClient, message.meeting.id);
         } else if (TERMINAL_MEETING_STATES.has(message.meeting.state)) {
-          void queryClient.invalidateQueries({ queryKey: ["/api/meetings", message.meeting.id], exact: true });
           void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
           void queryClient.invalidateQueries({
             queryKey: ["/api/meetings", message.meeting.id, "speaker-assignments"],
@@ -450,12 +475,6 @@ export function useMeetingsState(selectedId: string) {
           !["stopping", "finalizing", "analyzing"].includes(message.meeting.state)
         ) {
           setMeetingProgress(null);
-        }
-        if (
-          message.meeting.id === selectedId &&
-          (message.meeting.state === "paused" || TERMINAL_MEETING_STATES.has(message.meeting.state))
-        ) {
-          audioLevelsRef.current = createMeetingLevels();
         }
       }
       if (
@@ -498,6 +517,10 @@ export function useMeetingsState(selectedId: string) {
           }
         }
       }
+      if (isMeetingContentEvent(message) && message.meetingId !== selectedId) {
+        deferClosedMeetingUpdate(queryClient, message.meetingId);
+        return;
+      }
       if (message.type === "meeting_segment") {
         applyMeetingSegmentEvent(queryClient, message.meetingId, message.segment);
       }
@@ -514,7 +537,7 @@ export function useMeetingsState(selectedId: string) {
       }
       if (message.type === "meeting_audio_level" && message.meetingId === selectedId) {
         if (message.source === "microphone" || message.source === "system") {
-          updateMeetingLevel(audioLevelsRef.current[message.source], message.rms, performance.now());
+          levelSink.current?.(message.source, message.rms);
         }
       }
       if (
@@ -564,7 +587,7 @@ export function useMeetingsState(selectedId: string) {
     },
     [meetingImportId, queryClient, refreshMeetingData, selectedId, setLocation, t],
   );
-  useSharedWebSocket(handleWsMessage, "meeting_audio_level");
+  useSharedWebSocket(handleWsMessage, visible && detail?.state === "recording" ? "meeting_audio_level" : "events");
 
   useEffect(() => {
     if (
@@ -622,6 +645,7 @@ export function useMeetingsState(selectedId: string) {
     setLocation,
     queryClient,
     meetingWsConnected,
+    visible,
     title,
     setTitle,
     selectedCalendarEventId,
@@ -635,7 +659,7 @@ export function useMeetingsState(selectedId: string) {
     chatQuestionStore,
     chatAnswer,
     setChatAnswer,
-    audioLevelsRef,
+    levelSink,
     meetingImportRef,
     meetingImportIdRef,
     meetingImportExplicitCancelRef,

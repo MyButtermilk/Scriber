@@ -175,6 +175,28 @@ function nextActiveMeeting(current: MeetingSummary | null, incoming: MeetingSumm
   return incoming;
 }
 
+// Outside the workspace, keep the last usable snapshot and request one
+// fresh detail when it reopens. Ignore further events and unopened IDs.
+export function deferClosedMeetingUpdate(client: QueryClient, meetingId: string): void {
+  const queryKey = ["/api/meetings", meetingId];
+  const cached = client.getQueryState(queryKey);
+  if (!cached?.data || cached.isInvalidated) return;
+  void client.invalidateQueries({ queryKey, exact: true, type: "inactive", refetchType: "none" });
+}
+
+// setQueryData treats a patch as a fresh response. A pause, title change
+// or pending note save must not erase a previously missed live update.
+function patchMeetingDetail(
+  client: QueryClient,
+  meetingId: string,
+  patch: (current: MeetingDetail | undefined) => MeetingDetail | undefined,
+) {
+  const queryKey = ["/api/meetings", meetingId];
+  const stale = client.getQueryState(queryKey)?.isInvalidated;
+  client.setQueryData<MeetingDetail>(queryKey, patch);
+  if (stale) void client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+}
+
 export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: MeetingSummary): void {
   queryClient.setQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY, (current) => {
     if (!current) {
@@ -246,7 +268,7 @@ export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: Meet
       activeMeeting: nextActiveMeeting(current.activeMeeting, meeting),
     };
   });
-  queryClient.setQueryData<MeetingDetail>(["/api/meetings", meeting.id], (current) => {
+  patchMeetingDetail(queryClient, meeting.id, (current) => {
     if (!current || isOlderMeetingSummary(meeting, current)) return current;
     return {
       ...current,
@@ -302,7 +324,7 @@ export function applyMeetingActionItem(queryClient: QueryClient, meetingId: stri
 /** Apply a returned or websocket note without refetching the complete transcript. */
 export function applyMeetingNoteEvent(queryClient: QueryClient, meetingId: string, note: MeetingNote): void {
   if (note.meetingId !== meetingId) return;
-  queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) => {
+  patchMeetingDetail(queryClient, meetingId, (current) => {
     if (!current) return current;
     const index = current.notes.findIndex((item) => item.id === note.id);
     // Writer generations are scoped to one client. Use server time across

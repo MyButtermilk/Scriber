@@ -28,15 +28,9 @@ import {
 } from "@/lib/meeting-cache";
 import { mergeMeetingImportProgress, upsertMeetingImportJob } from "@/lib/meeting-import-cache";
 import { saveWorkspaceMeetingNote, useMeetingNotesAutosave } from "@/components/meeting/useMeetingNotesAutosave";
-import {
-  createReviewPlaybackLookup,
-  createReviewFilter,
-  indexReviewSegments,
-  nextReviewMatchId,
-  reviewTimeRangeBounds,
-} from "@/lib/meeting-review-timeline";
+import { createReviewPlaybackLookup, indexReviewSegments } from "@/lib/meeting-review-timeline";
 import type { MeetingReviewTimelineMarker } from "./MeetingReviewToolbar";
-import { createMeetingSegmentProjector, type DisplayMeetingSegment } from "@/lib/meeting-segment-display";
+import type { DisplayMeetingSegment } from "@/lib/meeting-segment-display";
 import type {
   MeetingActionItem,
   MeetingDeviceTestResponse,
@@ -54,7 +48,6 @@ export function useMeetingsController(selectedId: string) {
   const {
     t,
     formatNumber,
-    localeTag,
     setLocation,
     queryClient,
     title,
@@ -73,11 +66,6 @@ export function useMeetingsController(selectedId: string) {
     speakerAssignmentRequestIdRef,
     setSpeakerAssignmentRequest,
     setMeetingPendingDelete,
-    transcriptSearch,
-    reviewSpeakerId,
-    reviewTimeRange,
-    reviewTarget,
-    setReviewTarget,
     setEmailDialogOpen,
     setReprocessDialogOpen,
     setReprocessMode,
@@ -754,12 +742,12 @@ export function useMeetingsController(selectedId: string) {
             })
           : t("Ready for a shorter meeting · review the details before a long recording.")));
   const meetingImportBusy = meetingImportMutation.isPending || Boolean(meetingImportId);
-  const liveSegments = useMemo(() => detail?.segments ?? [], [detail?.segments]);
+  const reviewSegments = useMemo(() => detail?.segments ?? [], [detail?.segments]);
   const playbackMix = detail?.audioAssets.find((asset) => asset.kind === "playback_mix") ?? null;
   const hasPlayableAudio = Boolean(playbackMix);
   const { segmentStarts, speakerSamples, transcriptEndMs, hasCanonicalTranscript } = useMemo(
-    () => indexReviewSegments(liveSegments, hasPlayableAudio),
-    [liveSegments, hasPlayableAudio],
+    () => indexReviewSegments(reviewSegments, hasPlayableAudio),
+    [reviewSegments, hasPlayableAudio],
   );
   const genericSpeakerNames = useMemo(() => {
     const names = new Map<string, string>();
@@ -768,60 +756,6 @@ export function useMeetingsController(selectedId: string) {
     });
     return names;
   }, [detail?.speakers, t]);
-  const [projectSegments] = useState(createMeetingSegmentProjector);
-  const segmentDisplayLabel = useCallback(
-    (segment: MeetingSegment) => {
-      const rawLabel =
-        (segment.speakerId ? genericSpeakerNames.get(segment.speakerId) : "") ||
-        segment.speakerLabel ||
-        (segment.source === "microphone" ? "You" : "Meeting audio");
-      return rawLabel === "You" || rawLabel === "Meeting audio" ? t(rawLabel) : rawLabel;
-    },
-    [genericSpeakerNames, t],
-  );
-  const groupedSegments = useMemo(
-    () => projectSegments(liveSegments, segmentDisplayLabel),
-    [liveSegments, projectSegments, segmentDisplayLabel],
-  );
-  const filterReview = useMemo(() => createReviewFilter(localeTag), [localeTag]);
-  const visibleTranscriptSegments = useMemo(
-    () =>
-      filterReview(groupedSegments, {
-        query: transcriptSearch,
-        speakerId: reviewSpeakerId,
-        ...reviewTimeRangeBounds(reviewTimeRange),
-      }),
-    [filterReview, groupedSegments, reviewSpeakerId, reviewTimeRange, transcriptSearch],
-  );
-  const reviewFiltersActive = visibleTranscriptSegments !== groupedSegments;
-  const reviewingLive = detail?.state === "recording" || detail?.state === "paused";
-  const reviewMatchIndex = useMemo(() => {
-    if (!visibleTranscriptSegments.length) return -1;
-    if (reviewTarget) {
-      const match = visibleTranscriptSegments.findIndex((segment) => segment.id === reviewTarget.id);
-      if (match >= 0) return match;
-    }
-    return reviewingLive && !reviewFiltersActive ? visibleTranscriptSegments.length - 1 : 0;
-  }, [reviewTarget, visibleTranscriptSegments, reviewingLive, reviewFiltersActive]);
-  const canEditVisibleTranscript = useMemo(
-    () => detail?.state === "ready" && visibleTranscriptSegments.every((segment) => segment.revision === "canonical"),
-    [detail?.state, visibleTranscriptSegments],
-  );
-  const reviewSpeakers = useMemo(() => {
-    const speakers = new Map<string, string>();
-    groupedSegments.forEach((segment) => {
-      if (segment.speakerId && !speakers.has(segment.speakerId)) speakers.set(segment.speakerId, segment.label);
-    });
-    return Array.from(speakers, ([id, label]) => ({ id, label }));
-  }, [groupedSegments]);
-  const clearReviewTarget = useCallback(() => setReviewTarget(null), [setReviewTarget]);
-  const moveReviewMatch = useCallback(
-    (direction: 1 | -1) => {
-      const nextId = nextReviewMatchId(visibleTranscriptSegments, reviewMatchIndex, direction);
-      if (nextId) setReviewTarget({ id: nextId });
-    },
-    [reviewMatchIndex, visibleTranscriptSegments, setReviewTarget],
-  );
   const analysisOutput = detail?.outputs.find((output) => output.kind === "analysis" && output.status === "completed");
   const currentAnalysisOutput = detail?.outputs.find(
     (output) =>
@@ -862,8 +796,8 @@ export function useMeetingsController(selectedId: string) {
   // Live preview has no saved playback mix. Avoid rebuilding an unused index
   // for every incoming websocket segment on that path.
   const lookupPlaybackSegment = useMemo(
-    () => (hasPlayableAudio ? createReviewPlaybackLookup(liveSegments) : () => null),
-    [hasPlayableAudio, liveSegments],
+    () => (hasPlayableAudio ? createReviewPlaybackLookup(reviewSegments) : () => null),
+    [hasPlayableAudio, reviewSegments],
   );
   const playback = useMeetingPlayback(detail?.id, detail?.audioAssets);
   const { playSegment, setPlaybackError } = playback;
@@ -898,17 +832,6 @@ export function useMeetingsController(selectedId: string) {
     }
     return markers;
   }, [analysis, detail?.actionItems, detail?.notes, hasPlayableAudio, segmentStarts, t]);
-  const reviewTimelineMarkers = useMemo(() => {
-    if (!hasPlayableAudio || !reviewFiltersActive) return savedTimelineMarkers;
-    const matches: MeetingReviewTimelineMarker[] = [];
-    const step = Math.max(1, Math.ceil(visibleTranscriptSegments.length / 120));
-    const label = t("Search match");
-    for (let i = 0; i < visibleTranscriptSegments.length; i += step) {
-      const segment = visibleTranscriptSegments[i];
-      matches.push({ id: `match-${segment.id}`, atMs: segment.startMs, kind: "match", label });
-    }
-    return matches.concat(savedTimelineMarkers);
-  }, [hasPlayableAudio, reviewFiltersActive, visibleTranscriptSegments, savedTimelineMarkers, t]);
   const canPlaySpeakerSamples =
     hasPlayableAudio && playbackMixEndMs - playbackMixOriginMs >= MEETING_SPEAKER_SAMPLE_MIN_MS;
   const playableSpeakerIds = useMemo(
@@ -1038,17 +961,8 @@ export function useMeetingsController(selectedId: string) {
     testWarning,
     meetingStartStatus,
     meetingImportBusy,
-    liveSegments,
     segmentStarts,
     genericSpeakerNames,
-    groupedSegments,
-    reviewFiltersActive,
-    visibleTranscriptSegments,
-    reviewMatchIndex,
-    canEditVisibleTranscript,
-    reviewSpeakers,
-    moveReviewMatch,
-    clearReviewTarget,
     technicalAnalysisModel,
     analysis,
     hasCanonicalTranscript,
@@ -1058,7 +972,7 @@ export function useMeetingsController(selectedId: string) {
     playNote: hasPlayableAudio && detail?.segments.length ? playSegment : undefined,
     activePlaybackSegmentId,
     playbackMixEndMs,
-    reviewTimelineMarkers,
+    savedTimelineMarkers,
     playableSpeakerIds,
     aecMetrics,
     latestCheckpoint,

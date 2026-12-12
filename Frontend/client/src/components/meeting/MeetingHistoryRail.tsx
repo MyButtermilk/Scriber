@@ -79,7 +79,7 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
         </p>
       )}
       <div className="meeting-catalog">
-        {meetingsQuery.isLoading && (
+        {meetingsQuery.isPending && (
           <div className="col-span-full flex min-h-[64px] items-center justify-center">
             <WavePhysicsLoader size="compact" label={t("Loading…")} />
           </div>
@@ -95,7 +95,7 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
             </Button>
           </div>
         )}
-        {!meetingsQuery.isLoading &&
+        {!meetingsQuery.isPending &&
           !meetingsQuery.isError &&
           !results.length &&
           (filter ? (

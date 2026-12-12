@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { CirclePause, CirclePlay, Headphones, Mic2, Square } from "lucide-react";
@@ -7,12 +7,14 @@ import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/Web
 import { useI18n } from "@/i18n";
 import { activeMeetingQuery } from "@/lib/active-meeting-query";
 import { useMeetingControl } from "./useMeetingControl";
+import { useMeetingVisibility } from "./useMeetingVisibility";
+import { applyMeetingStateEvent, isMeetingContentEvent } from "./meeting-helpers";
 import {
-  applyMeetingSummaryEvent,
+  MEETING_HISTORY_QUERY_KEY,
+  deferClosedMeetingUpdate,
   isActiveMeetingState,
   isMeetingWebSocketReconnect,
   refreshActiveMeeting,
-  refreshMeetingDetail,
 } from "@/lib/meeting-cache";
 import { meetingControlVisibility, meetingTimerNowMs } from "@/lib/meeting-controls";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
@@ -33,6 +35,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
   const meetingsQuery = useQuery(activeMeetingQuery(queryClient));
   const meeting = meetingsQuery.data?.activeMeeting;
   const handledInline = !!meeting && meeting.id === inlineMeeting;
+  const ticking = useMeetingVisibility(!handledInline && meeting?.state === "recording");
 
   useEffect(() => {
     const meetingId = meeting?.id ?? null;
@@ -53,36 +56,55 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
     previousMeetingStateRef.current = meetingState;
   }, [meeting?.id, meeting?.state]);
 
-  useEffect(() => {
-    if (handledInline || meeting?.state !== "recording") return;
+  useLayoutEffect(() => {
+    if (!ticking) return;
     const initial = Date.now();
+    // Hidden views have no level stream. Allow a full heartbeat window
+    // after returning to this bar, even if capture never paused.
+    lastFrameAtRef.current = { microphone: initial, system: initial };
     setNow(initial);
     const handle = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(handle);
-  }, [handledInline, meeting?.id, meeting?.state]);
+  }, [ticking, meeting?.id]);
 
   const handleMessage = useCallback(
     (message: ScriberWebSocketMessage) => {
       if (message.type === "meeting_state") {
-        applyMeetingSummaryEvent(queryClient, message.meeting);
-        if (!isActiveMeetingState(message.meeting.state)) {
-          void refreshMeetingDetail(queryClient, message.meeting.id);
-        }
+        applyMeetingStateEvent(queryClient, message);
+        return;
+      }
+      if (isMeetingContentEvent(message)) {
+        if (message.meetingId !== inlineMeeting) deferClosedMeetingUpdate(queryClient, message.meetingId);
         return;
       }
       if (!meeting || !("meetingId" in message) || message.meetingId !== meeting.id) return;
-      if (message.type === "meeting_audio_level" && (message.source === "microphone" || message.source === "system")) {
+      if (
+        ticking &&
+        message.type === "meeting_audio_level" &&
+        (message.source === "microphone" || message.source === "system")
+      ) {
         lastFrameAtRef.current[message.source] = Date.now();
       } else if (message.type === "meeting_live_status") {
         setLiveIssue(message.status === "recovered" ? "" : message.status);
       }
     },
-    [meeting, queryClient],
+    [inlineMeeting, meeting, queryClient, ticking],
   );
-  const { isConnected } = useSharedWebSocket(handleMessage, "meeting_audio_level");
+  const { isConnected } = useSharedWebSocket(handleMessage, "meeting_audio_presence");
 
   useEffect(() => {
     if (isMeetingWebSocketReconnect(wsHasConnectedRef.current, wsWasConnectedRef.current, isConnected)) {
+      // The meeting may have ended while its workspace was closed. Let
+      // inactive views catch up on opening, without fetching them here.
+      if (meeting?.id) {
+        for (const queryKey of [
+          MEETING_HISTORY_QUERY_KEY,
+          ["/api/meetings", meeting.id],
+          ["/api/meetings/capabilities"],
+        ]) {
+          void queryClient.invalidateQueries({ queryKey, exact: true, type: "inactive", refetchType: "none" });
+        }
+      }
       // The websocket handshake intentionally has no Meeting snapshot. Re-read
       // only the compact active-Meeting response after a genuine reconnect;
       // the initial connection already has the query bootstrap above.
@@ -90,7 +112,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
     }
     if (isConnected) wsHasConnectedRef.current = true;
     wsWasConnectedRef.current = isConnected;
-  }, [isConnected, queryClient]);
+  }, [isConnected, meeting?.id, queryClient]);
 
   const controlMutation = useMeetingControl();
   if (!meeting || handledInline || !isActiveMeetingState(meeting.state)) return null;

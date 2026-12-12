@@ -1,5 +1,11 @@
-import { memo, useEffect, useRef, useState } from "react";
-import { readMeetingLevel, type createMeetingLevels } from "./meeting-audio";
+import { memo, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  createMeetingLevels,
+  LEVEL_STALE_MS,
+  readMeetingLevel,
+  updateMeetingLevel,
+  type MeetingLevelSink,
+} from "./meeting-audio";
 import { AlertTriangle, ChevronDown, Clock3, ShieldCheck, PanelsTopLeft, Headphones, Mic2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AnimatedCheckbox } from "@/components/ui/animated-checkbox";
@@ -171,6 +177,7 @@ export function ActionItems({
 }
 
 interface CaptureClock {
+  visible: boolean;
   startedAt: string | null;
   audioGaps: MeetingDetail["audioGaps"];
   paused: boolean;
@@ -182,6 +189,7 @@ interface CaptureClock {
 
 function useCaptureClock(
   {
+    visible,
     startedAt,
     audioGaps,
     paused,
@@ -193,11 +201,12 @@ function useCaptureClock(
   refreshMs: number,
 ) {
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (paused) return;
+  useLayoutEffect(() => {
+    if (paused || !visible) return;
+    setNow(Date.now());
     const handle = window.setInterval(() => setNow(Date.now()), refreshMs);
     return () => window.clearInterval(handle);
-  }, [paused, refreshMs]);
+  }, [paused, refreshMs, visible]);
   const elapsedMs = calculateMeetingElapsedMs(
     startedAt,
     now,
@@ -305,35 +314,88 @@ export const MeetingCheckpointStatus = memo(function MeetingCheckpointStatus({
   );
 });
 
-export const MeetingLevelMeter = memo(function MeetingLevelMeter({
-  source,
+type LevelStatus = ReturnType<typeof readMeetingLevel>["status"];
+
+/** One visual sampling loop for both tracks. It sleeps after signal loss
+ * and restarts on the next sample without a render of the meeting page. */
+export const MeetingLevelMeters = memo(function MeetingLevelMeters({
+  visible,
   paused,
-  levels,
+  sink,
 }: {
-  source: "microphone" | "system";
+  visible: boolean;
   paused: boolean;
-  levels: { current: ReturnType<typeof createMeetingLevels> };
+  sink: RefObject<MeetingLevelSink | null>;
 }) {
-  const { t } = useI18n();
-  const barRef = useRef<HTMLDivElement>(null);
-  const [status, setStatus] = useState<ReturnType<typeof readMeetingLevel>["status"]>("waiting");
-  useEffect(() => {
-    if (paused) {
-      if (barRef.current) barRef.current.style.transform = "scaleX(0)";
-      setStatus("waiting");
+  const microphone = useRef<HTMLDivElement>(null);
+  const system = useRef<HTMLDivElement>(null);
+  const [micStatus, setMicStatus] = useState<LevelStatus>("waiting");
+  const [systemStatus, setSystemStatus] = useState<LevelStatus>("waiting");
+  useLayoutEffect(() => {
+    if (paused || !visible) {
+      if (microphone.current) microphone.current.style.transform = "scaleX(0)";
+      if (system.current) system.current.style.transform = "scaleX(0)";
+      setMicStatus("waiting");
+      setSystemStatus("waiting");
       return;
     }
+    const levels = createMeetingLevels();
     const started = performance.now();
+    const track = (source: keyof typeof levels, bar: HTMLDivElement, show: (status: LevelStatus) => void) => {
+      let width = 0;
+      let previous: LevelStatus = "waiting";
+      return (now: number) => {
+        const { status, percent } = readMeetingLevel(levels[source], now);
+        const next = status === "waiting" && now - started >= LEVEL_STALE_MS ? "stale" : status;
+        if (width !== percent) bar.style.transform = `scaleX(${percent / 100})`;
+        if (previous !== next) show(next);
+        width = percent;
+        previous = next;
+        return next;
+      };
+    };
+    const paintMic = track("microphone", microphone.current!, setMicStatus);
+    const paintSystem = track("system", system.current!, setSystemStatus);
+    let timer: number | undefined;
     const paint = () => {
       const now = performance.now();
-      const { status, percent } = readMeetingLevel(levels.current[source], now);
-      if (barRef.current) barRef.current.style.transform = `scaleX(${percent / 100})`;
-      setStatus(status === "waiting" && now - started >= 3000 ? "stale" : status);
+      const mic = paintMic(now);
+      const output = paintSystem(now);
+      if (mic === "stale" && output === "stale") {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
     };
-    paint();
-    const timer = window.setInterval(paint, 100);
-    return () => window.clearInterval(timer);
-  }, [levels, paused, source]);
+    timer = window.setInterval(paint, 100);
+    sink.current = (source, rms) => {
+      updateMeetingLevel(levels[source], rms, performance.now());
+      timer ??= window.setInterval(paint, 100);
+    };
+    return () => {
+      window.clearInterval(timer);
+      sink.current = null;
+    };
+  }, [paused, sink, visible]);
+  return (
+    <div className="meeting-levels">
+      <MeetingLevelMeter source="microphone" barRef={microphone} status={micStatus} paused={paused} />
+      <MeetingLevelMeter source="system" barRef={system} status={systemStatus} paused={paused} />
+    </div>
+  );
+});
+
+const MeetingLevelMeter = memo(function MeetingLevelMeter({
+  source,
+  barRef,
+  status,
+  paused,
+}: {
+  source: "microphone" | "system";
+  barRef: RefObject<HTMLDivElement | null>;
+  status: LevelStatus;
+  paused: boolean;
+}) {
+  const { t } = useI18n();
   const label = paused
     ? t("Paused")
     : status === "signal"

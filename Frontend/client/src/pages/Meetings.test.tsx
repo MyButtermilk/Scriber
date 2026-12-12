@@ -2,10 +2,12 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
+import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import type { MeetingDetail, MeetingImportJob, MeetingSegment } from "@/lib/api-types";
-import { MEETING_HISTORY_QUERY_KEY } from "@/lib/meeting-cache";
+import { MEETING_HISTORY_QUERY_KEY, MEETING_LIST_QUERY_KEY } from "@/lib/meeting-cache";
 import { MEETING_IMPORTS_QUERY_KEY } from "@/lib/meeting-import-cache";
-import { createReviewPlaybackLookup } from "@/lib/meeting-review-timeline";
+import { createReviewPlaybackLookup, indexReviewSegments } from "@/lib/meeting-review-timeline";
+import { ActiveMeetingPill } from "@/components/meeting/ActiveMeetingPill";
 import { createMeetingLevels, readMeetingLevel, updateMeetingLevel } from "@/components/meeting/meeting-audio";
 import Meetings from "./Meetings";
 
@@ -14,6 +16,10 @@ const observed = vi.hoisted(() => ({
   rowFormats: 0,
   i18nReads: 0,
   itemKeys: [] as Array<(index: number) => string | number>,
+  receive: null as ((message: ScriberWebSocketMessage) => void) | null,
+  connected: true,
+  stream: "",
+  workspaceRenders: 0,
   scrollToIndex: vi.fn(),
   apiRequest: vi.fn(),
 }));
@@ -40,8 +46,13 @@ vi.mock("@/i18n", async (importOriginal) => {
   };
 });
 vi.mock("@/contexts/WebSocketContext", () => ({
-  useWebSocketContext: () => ({ isConnected: true }),
-  useSharedWebSocket: () => ({ isConnected: true }),
+  useWebSocketContext: () => ({ isConnected: observed.connected }),
+  useSharedWebSocket: (receive: (message: ScriberWebSocketMessage) => void, stream: string) => {
+    observed.workspaceRenders++;
+    observed.receive = receive;
+    observed.stream = stream;
+    return { isConnected: observed.connected };
+  },
 }));
 vi.mock("@/lib/queryClient", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/queryClient")>()),
@@ -50,7 +61,15 @@ vi.mock("@/lib/queryClient", async (importOriginal) => ({
 vi.mock("@/components/meeting/SpeakerAttendeeAssignments", () => ({ SpeakerAttendeeAssignments: () => null }));
 vi.mock("@/lib/meeting-review-timeline", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/meeting-review-timeline")>();
-  return { ...actual, createReviewPlaybackLookup: vi.fn(actual.createReviewPlaybackLookup) };
+  return {
+    ...actual,
+    createReviewPlaybackLookup: vi.fn(actual.createReviewPlaybackLookup),
+    indexReviewSegments: vi.fn(actual.indexReviewSegments),
+  };
+});
+vi.mock("@/components/meeting/meeting-audio", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/meeting/meeting-audio")>();
+  return { ...actual, readMeetingLevel: vi.fn(actual.readMeetingLevel) };
 });
 // JSDOM has no viewport layout. Keep the real page, memo boundary, row markup,
 // effects and interactions; substitute only the virtualizer's geometry.
@@ -163,6 +182,9 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  observed.connected = true;
+  observed.receive = null;
+  vi.useRealTimers();
   client.clear();
   vi.unstubAllGlobals();
 });
@@ -324,18 +346,509 @@ it("keeps the transcript controls hidden until speech arrives and shows a paused
   await screen.findByLabelText("Search this meeting transcript");
 });
 
+function workspace(id: string) {
+  return (
+    <QueryClientProvider client={client}>
+      <LocaleProvider>
+        <Meetings params={{ id }} />
+      </LocaleProvider>
+    </QueryClientProvider>
+  );
+}
+
 function renderMeeting(detail = meeting()) {
   client.setQueryData(["/api/meetings", detail.id], detail);
   client.setQueryData(["/api/meetings", detail.id, "deliveries"], { items: [] });
-  const view = render(
-    <QueryClientProvider client={client}>
-      <LocaleProvider>
-        <Meetings params={{ id: detail.id }} />
-      </LocaleProvider>
-    </QueryClientProvider>,
-  );
+  const view = render(workspace(detail.id));
   return { ...view, audio: view.container.querySelector("audio")! };
 }
+
+function liveMeeting(count = 3) {
+  const detail = meeting();
+  detail.state = "recording";
+  detail.transcriptionMode = "live_final";
+  detail.startedAt = new Date(Date.now() - 10_000).toISOString();
+  detail.endedAt = null;
+  detail.audioAssets = [];
+  detail.segments = Array.from({ length: count }, (_, sequence) => ({
+    ...detail.segments[0],
+    id: "segment-" + sequence,
+    sequence,
+    revision: "live",
+    startMs: 1_000 * sequence,
+    endMs: 1_000 * sequence + 900,
+    text: "Live passage " + sequence,
+  }));
+  return detail;
+}
+
+function documentVisibility() {
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  return (visible: boolean) => {
+    hidden.mockReturnValue(!visible);
+    fireEvent(document, new Event("visibilitychange"));
+  };
+}
+
+function level(source: "microphone" | "system", rms: number, meetingId = "meeting-1") {
+  observed.receive!({ apiVersion: "1", type: "meeting_audio_level", source, rms, meetingId });
+}
+
+function bar(inlineMeeting = "") {
+  return (
+    <QueryClientProvider client={client}>
+      <LocaleProvider>
+        <ActiveMeetingPill inlineMeeting={inlineMeeting} />
+      </LocaleProvider>
+    </QueryClientProvider>
+  );
+}
+
+function serveMeeting(initial: MeetingDetail) {
+  const paths: string[] = [];
+  const server = { detail: initial, paths };
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input, "http://localhost");
+    const path = url.pathname + url.search;
+    paths.push(path);
+    const detail = server.detail;
+    if (path === "/api/meetings/" + detail.id) return Response.json(detail);
+    if (path === "/api/meeting-profiles") return Response.json({ profiles: [], providerCapabilities: {} });
+    if (path === "/api/meetings/capabilities") return Response.json({});
+    if (url.pathname === "/api/meetings") {
+      const activeMeeting = detail.state === "recording" ? detail : null;
+      return Response.json({ activeMeeting, items: [detail], total: 1, offset: 0, limit: 1 });
+    }
+    return Response.json({ items: [] });
+  });
+  return server;
+}
+
+it.each(["bar", "workspace"])(
+  "reads the finished meeting once with the %s receiving the event first",
+  async (first) => {
+    const live = liveMeeting();
+    const { paths } = serveMeeting(meeting());
+    client.setQueryData(MEETING_LIST_QUERY_KEY, { activeMeeting: live, items: [live], total: 1, limit: 1 });
+    render(bar(live.id));
+    const pill = observed.receive!;
+    renderMeeting(live);
+    const page = observed.receive!;
+    // The provider fans out the same socket object. It carries only the new
+    // state, so the active detail must fetch the final text before review.
+    const message = { apiVersion: "1", type: "meeting_state", meeting: { ...live, state: "ready" } } as const;
+    await act(async () => {
+      for (const receive of first === "bar" ? [pill, page] : [page, pill]) receive(message);
+    });
+    expect(await screen.findByText("Review passage 0")).toBeVisible();
+    expect(screen.queryByTestId("meeting-detail-stop")).toBeNull();
+    expect(screen.queryByTestId("active-meeting-pill")).toBeNull();
+    const detailPath = "/api/meetings/" + live.id;
+    expect(paths).toEqual([detailPath]);
+    // Two independent events are never collapsed by status or wall clock.
+    await act(async () => page({ ...message }));
+    expect(paths).toEqual([detailPath, detailPath]);
+  },
+);
+
+it.each(["bar only", "another detail with history"])(
+  "updates a closed meeting from %s and fetches on opening",
+  async (view) => {
+    const live = liveMeeting();
+    const ready = meeting();
+    ready.title = "Closed meeting finished";
+    ready.segments[0].text = "Final recording";
+    const { paths } = serveMeeting(ready);
+    const collection = { items: [live], total: 1, offset: 0, limit: 1, activeMeeting: live };
+    const key = ["/api/meetings", live.id];
+    client.setQueryData(key, live);
+    client.setQueryData([...key, "deliveries"], { items: [] });
+    client.setQueryData(MEETING_LIST_QUERY_KEY, collection);
+    client.setQueryData(MEETING_HISTORY_QUERY_KEY, { pages: [collection], pageParams: [0] });
+    render(bar());
+    const pill = observed.receive!;
+    const other = view === "bar only" ? null : renderMeeting(meeting("another"));
+    const message = {
+      apiVersion: "1",
+      type: "meeting_state",
+      meeting: { ...live, state: "ready", title: ready.title },
+    } as const;
+    await act(async () => {
+      pill(message);
+      if (other) observed.receive!(message);
+    });
+    await waitFor(() => expect(screen.queryByTestId("active-meeting-pill")).toBeNull());
+    if (other) expect(await screen.findByText(ready.title)).toBeVisible();
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(paths).toEqual([]);
+    if (other) other.rerender(workspace(live.id));
+    else render(workspace(live.id));
+    expect(await screen.findByText("Final recording")).toBeVisible();
+    expect(paths).toEqual(["/api/meetings/" + live.id]);
+  },
+);
+
+it("reconciles an unannounced finish once per active view after reconnect", async () => {
+  const live = liveMeeting();
+  const server = serveMeeting(live);
+  client.setDefaultOptions({ queries: { retry: false } });
+  const pill = render(bar(live.id));
+  const page = render(workspace(live.id));
+  await screen.findByTestId("meeting-detail-pause");
+  const connect = (connected: boolean) => {
+    observed.connected = connected;
+    pill.rerender(bar(live.id));
+    page.rerender(workspace(live.id));
+  };
+  connect(false);
+  server.paths.length = 0;
+  server.detail = meeting();
+  connect(true);
+  expect(await screen.findByText("Review passage 0")).toBeVisible();
+  expect(screen.queryByTestId("meeting-detail-stop")).toBeNull();
+  expect(server.paths.filter((path) => path === "/api/meetings/" + live.id)).toHaveLength(1);
+  expect(server.paths.filter((path) => path === "/api/meetings?limit=1")).toHaveLength(1);
+  expect(client.getQueryData(MEETING_LIST_QUERY_KEY)).toMatchObject({ activeMeeting: null });
+});
+
+it("catches up on live text received on another tab without polling a closed detail", async () => {
+  const live = liveMeeting();
+  const current = liveMeeting(4);
+  const { paths } = serveMeeting(current);
+  client.setQueryData(MEETING_LIST_QUERY_KEY, { activeMeeting: live, items: [live], total: 1, limit: 1 });
+  client.setQueryData(["/api/meetings", live.id], live);
+  render(bar());
+  act(() => {
+    observed.receive!({
+      apiVersion: "1",
+      type: "meeting_segment",
+      meetingId: live.id,
+      segment: current.segments[3],
+    });
+  });
+  expect(paths).toEqual([]);
+  render(workspace(live.id));
+  await waitFor(() => expect(screen.getByTestId("meeting-review-match-count")).toHaveTextContent("4 of 4"));
+});
+
+it("defers a long closed transcript once, including updates from a different meeting view", async () => {
+  const live = liveMeeting(3_000);
+  const current = liveMeeting(3_020);
+  const { paths } = serveMeeting(current);
+  const key = ["/api/meetings", live.id];
+  client.setQueryData(MEETING_LIST_QUERY_KEY, { activeMeeting: live, items: [live], total: 1, limit: 1 });
+  client.setQueryData(key, live);
+  render(bar());
+  const pill = observed.receive!;
+  const other = renderMeeting(meeting("another"));
+  const page = observed.receive!;
+  const updates: string[] = [];
+  const unsubscribe = client.getQueryCache().subscribe((event) => {
+    if (event.type === "updated" && event.query.queryKey[1] === live.id) updates.push(event.action.type);
+  });
+  act(() => {
+    for (const segment of current.segments.slice(3_000)) {
+      const event = { apiVersion: "1", type: "meeting_segment", meetingId: live.id, segment } as const;
+      pill(event);
+      page(event);
+    }
+  });
+  unsubscribe();
+  expect(updates).toEqual(["invalidate"]);
+  expect(client.getQueryData<MeetingDetail>(key)?.segments).toBe(live.segments);
+  expect(paths).toEqual([]);
+  other.rerender(workspace(live.id));
+  await waitFor(() => expect(screen.getByTestId("meeting-review-match-count")).toHaveTextContent("3,020 of 3,020"));
+  expect(paths).toEqual(["/api/meetings/" + live.id]);
+});
+
+it("reconciles a closed meeting on its next opening if it finished during a disconnect", async () => {
+  const live = liveMeeting();
+  const server = serveMeeting(meeting());
+  client.setDefaultOptions({ queries: { retry: false } });
+  const key = ["/api/meetings", live.id];
+  const collection = { items: [live], total: 1, offset: 0, limit: 1, activeMeeting: live };
+  client.setQueryData(key, live);
+  client.setQueryData(MEETING_LIST_QUERY_KEY, collection);
+  client.setQueryData(MEETING_HISTORY_QUERY_KEY, { pages: [collection], pageParams: [0] });
+  const pill = render(bar());
+  observed.connected = false;
+  pill.rerender(bar());
+  observed.connected = true;
+  pill.rerender(bar());
+  await waitFor(() => expect(screen.queryByTestId("active-meeting-pill")).toBeNull());
+  expect(server.paths).toEqual(["/api/meetings?limit=1"]);
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(MEETING_HISTORY_QUERY_KEY)?.isInvalidated).toBe(true);
+  render(workspace(live.id));
+  expect(await screen.findByText("Review passage 0")).toBeVisible();
+  expect(server.paths.filter((path) => path === "/api/meetings/" + live.id)).toHaveLength(1);
+});
+
+it("defers history, the import inbox and delivery records until their sections can appear", async () => {
+  const live = liveMeeting();
+  const detailPath = "/api/meetings/" + live.id;
+  const historyPath = "/api/meetings?limit=100&offset=0";
+  const later = [historyPath, "/api/meeting-imports?limit=24", detailPath + "/deliveries"];
+  const { paths } = serveMeeting(live);
+  client.setDefaultOptions({ queries: { retry: false } });
+  render(workspace(live.id));
+  expect(screen.queryByText("Your first meeting will appear here.")).toBeNull();
+  await screen.findByTestId("meeting-detail-pause");
+  expect.soft(paths.filter((path) => later.includes(path))).toEqual([]);
+  expect(paths.filter((path) => path === detailPath)).toHaveLength(1);
+  act(() => {
+    client.setQueryData(["/api/meetings", live.id], meeting());
+  });
+  await waitFor(() => expect(paths.filter((path) => later.includes(path)).sort()).toEqual(later.sort()));
+  expect(observed.stream).toBe("events");
+});
+
+it("paints only changed meter widths while both audio sources continue to report", () => {
+  vi.useFakeTimers();
+  const { container } = renderMeeting(liveMeeting());
+  const writes = vi.fn();
+  const bars = container.querySelectorAll<HTMLDivElement>(".meetings-level-bar");
+  expect(bars).toHaveLength(2);
+  for (const bar of bars) Object.defineProperty(bar.style, "transform", { configurable: true, set: writes });
+  for (let frame = 0; frame < 100; frame++) {
+    level("microphone", 0.1);
+    level("system", 0);
+    act(() => vi.advanceTimersByTime(100));
+  }
+  expect(screen.getByText("Signal received")).toBeVisible();
+  expect(screen.getByText("Quiet")).toBeVisible();
+  expect(writes.mock.calls.length).toBe(1);
+  level("microphone", 1);
+  act(() => vi.advanceTimersByTime(100));
+  expect(writes).toHaveBeenLastCalledWith("scaleX(1)");
+});
+
+it("keeps live clocks and meters asleep while hidden and grants both sources fresh time to report", () => {
+  vi.useFakeTimers();
+  const show = documentVisibility();
+  const { unmount } = renderMeeting(liveMeeting());
+  const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+  expect(observed.stream).toBe("meeting_audio_level");
+  level("microphone", 0.1);
+  level("system", 0);
+  advance(100);
+  expect(screen.getByText("Signal received")).toBeVisible();
+  expect(screen.getByText("Quiet")).toBeVisible();
+  show(false);
+  vi.mocked(readMeetingLevel).mockClear();
+  observed.i18nReads = 0;
+  for (let second = 0; second < 10; second++) advance(1_000);
+  expect.soft(vi.mocked(readMeetingLevel).mock.calls.length).toBe(0);
+  expect.soft(observed.i18nReads).toBe(0);
+  expect.soft(observed.stream).toBe("events");
+  show(true);
+  expect(screen.getByLabelText("Meeting elapsed time 0:20")).toBeVisible();
+  expect(screen.getAllByText("Waiting for audio")).toHaveLength(2);
+  advance(2_900);
+  expect(screen.queryByText("No recent level")).toBeNull();
+  level("system", 0.2);
+  level("microphone", 0.2, "other");
+  advance(100);
+  expect(screen.getByText("Signal received")).toBeVisible();
+  expect(screen.getByText("No recent level")).toBeVisible();
+  advance(3_000);
+  expect(screen.getAllByText("No recent level")).toHaveLength(2);
+  vi.mocked(readMeetingLevel).mockClear();
+  advance(10_000);
+  expect(readMeetingLevel).not.toHaveBeenCalled();
+  level("microphone", 0.1);
+  advance(100);
+  expect(screen.getByText("Signal received")).toBeVisible();
+  unmount();
+  vi.mocked(readMeetingLevel).mockClear();
+  advance(10_000);
+  expect(readMeetingLevel).not.toHaveBeenCalled();
+});
+
+it("keeps the active bar quiet while hidden and starts its warning window when visible again", () => {
+  vi.useFakeTimers();
+  const show = documentVisibility();
+  client.setQueryData(MEETING_LIST_QUERY_KEY, { activeMeeting: liveMeeting() });
+  const { rerender } = render(bar());
+  expect(observed.stream).toBe("meeting_audio_presence");
+  // The compact bar receives only one heartbeat per second per track.
+  // Long silent PCM with a flat zero level is still a healthy input.
+  const tick = (both: boolean) => {
+    level("microphone", 0);
+    level("system", 0, both ? "meeting-1" : "another-meeting");
+    act(() => vi.advanceTimersByTime(1_000));
+  };
+  for (let second = 0; second < 120; second++) tick(true);
+  expect(screen.getByText("Mic and system audio are recording")).toBeVisible();
+  for (let second = 0; second < 5; second++) tick(false);
+  expect(screen.getByText("Capture needs attention")).toBeVisible();
+  tick(true);
+  expect(screen.queryByText("Capture needs attention")).toBeNull();
+  show(false);
+  observed.i18nReads = 0;
+  for (let second = 0; second < 10; second++) act(() => vi.advanceTimersByTime(1_000));
+  expect.soft(observed.i18nReads).toBe(0);
+  show(true);
+  expect(screen.getByTestId("active-meeting-elapsed")).toHaveTextContent("2:26");
+  expect(screen.queryByText("Capture needs attention")).toBeNull();
+  act(() => vi.advanceTimersByTime(5_000));
+  expect(screen.queryByText("Capture needs attention")).toBeNull();
+  act(() => vi.advanceTimersByTime(1_000));
+  expect(screen.getByText("Capture needs attention")).toBeVisible();
+  rerender(bar("meeting-1"));
+  act(() => vi.advanceTimersByTime(10_000));
+  rerender(bar());
+  expect(screen.queryByText("Capture needs attention")).toBeNull();
+  expect(screen.getByText("Mic and system audio are recording")).toBeVisible();
+});
+
+it("releases the meters during a pause and never reuses a pre-pause signal", async () => {
+  vi.useFakeTimers();
+  const live = liveMeeting();
+  renderMeeting(live);
+  level("microphone", 0.1);
+  act(() => vi.advanceTimersByTime(100));
+  expect(screen.getByText("Signal received")).toBeVisible();
+  const update = async (detail: MeetingDetail) => {
+    await act(async () => {
+      client.setQueryData(["/api/meetings", detail.id], detail);
+      await vi.advanceTimersByTimeAsync(1);
+    });
+  };
+  await update({ ...live, state: "paused", captureMetadata: { pauseStartedAtMs: 10_100 } });
+  expect(observed.stream).toBe("events");
+  expect(screen.getByTestId("meeting-detail-resume")).toBeEnabled();
+  vi.mocked(readMeetingLevel).mockClear();
+  level("microphone", 1);
+  act(() => vi.advanceTimersByTime(10_000));
+  expect(vi.mocked(readMeetingLevel).mock.calls.length).toBe(0);
+  expect(screen.getByLabelText("Meeting elapsed time 0:10")).toBeVisible();
+  await update(live);
+  expect(screen.getAllByText("Waiting for audio")).toHaveLength(2);
+  expect(observed.stream).toBe("meeting_audio_level");
+  level("system", 0);
+  act(() => vi.advanceTimersByTime(100));
+  expect(screen.getByText("Waiting for audio")).toBeVisible();
+  expect(screen.getByText("Quiet")).toBeVisible();
+});
+
+it("keeps notes and warnings current behind an inactive transcript and restores the edited line in place", async () => {
+  vi.useFakeTimers();
+  const show = documentVisibility();
+  const detail = liveMeeting();
+  const { unmount } = renderMeeting(detail);
+  const search = screen.getByTestId("meeting-review-search");
+  fireEvent.change(search, { target: { value: "passage" } });
+  search.focus();
+  show(false);
+  const identity = { apiVersion: "1", meetingId: detail.id };
+  await act(async () => {
+    observed.receive!({
+      ...identity,
+      type: "meeting_segment",
+      segment: { ...detail.segments[0], text: "Revised passage" },
+    });
+    observed.receive!({
+      ...identity,
+      type: "meeting_live_status",
+      source: "system",
+      status: "degraded",
+      reconnectCount: 1,
+    });
+    observed.receive!({
+      ...identity,
+      type: "meeting_note",
+      note: {
+        id: "note",
+        meetingId: detail.id,
+        atMs: null,
+        body: "A new note",
+        createdAt: detail.createdAt,
+        updatedAt: detail.updatedAt,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(screen.getByText("A new note")).toBeInTheDocument();
+  expect(screen.getByText(/live text may miss words/)).toBeInTheDocument();
+  expect(screen.getByTestId("meeting-transcript-segment-segment-0")).toHaveTextContent("Live passage 0");
+  show(true);
+  expect(search).toHaveFocus();
+  expect(search).toHaveValue("passage");
+  expect(screen.getByTestId("meeting-transcript-segment-segment-0")).toHaveTextContent("Revised passage");
+  expect(screen.getByTestId("meeting-detail-stop")).toBeEnabled();
+  unmount();
+  expect(client.getQueryCache().hasListeners()).toBe(false);
+});
+
+it("skips the saved review index on a long live transcript, then builds it when review opens", async () => {
+  vi.useFakeTimers();
+  const detail = liveMeeting(3_000);
+  renderMeeting(detail);
+  vi.mocked(indexReviewSegments).mockClear();
+  observed.transcriptRenders = 0;
+  observed.workspaceRenders = 0;
+  observed.rowFormats = 0;
+  observed.i18nReads = 0;
+  for (let i = 0; i < 20; i++) {
+    const sequence = 3_000 + i;
+    await act(async () => {
+      observed.receive!({
+        apiVersion: "1",
+        type: "meeting_segment",
+        meetingId: detail.id,
+        segment: { ...detail.segments[0], id: "live-" + i, sequence, startMs: 1_000 * sequence },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+    });
+  }
+  expect(screen.getByTestId("meeting-review-match-count")).toHaveTextContent("3,020 of 3,020");
+  expect(observed.transcriptRenders).toBe(20);
+  expect(observed.workspaceRenders).toBe(0);
+  expect(observed.rowFormats).toBe(0);
+  // The transcript, its toolbar and shortcut need the new count.
+  expect(observed.i18nReads).toBeLessThanOrEqual(60);
+  expect(vi.mocked(indexReviewSegments).mock.calls.reduce((count, [segments]) => count + segments.length, 0)).toBe(0);
+  await act(async () => {
+    client.setQueryData(["/api/meetings", detail.id], meeting());
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(screen.getByText("Review passage 0")).toBeVisible();
+  expect(indexReviewSegments).toHaveBeenCalledTimes(1);
+});
+
+it.each(["notes", "hidden"])("keeps every live passage in cache without projecting it in %s", async (view) => {
+  vi.useFakeTimers();
+  const show = documentVisibility();
+  const detail = liveMeeting();
+  renderMeeting(detail);
+  if (view === "notes") fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
+  else show(false);
+  observed.transcriptRenders = 0;
+  observed.i18nReads = 0;
+  for (let i = 0; i < 20; i++) {
+    await act(async () => {
+      observed.receive!({
+        apiVersion: "1",
+        type: "meeting_segment",
+        meetingId: detail.id,
+        segment: { ...detail.segments[0], id: "new-" + i, startMs: 10_000 + i, text: "New passage " + i },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+    });
+  }
+  const cached = client.getQueryData<MeetingDetail>(["/api/meetings", detail.id])!;
+  expect(cached.segments).toHaveLength(23);
+  expect(cached.segments.at(-1)?.text).toBe("New passage 19");
+  expect.soft(observed.transcriptRenders).toBe(0);
+  expect.soft(observed.i18nReads).toBe(0);
+  if (view === "notes") fireEvent.click(screen.getByTestId("meeting-workspace-tab-transcript"));
+  else show(true);
+  expect(screen.getByTestId("meeting-review-match-count")).toHaveTextContent("23 of 23");
+  fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "New passage 19" } });
+  expect(screen.getByTestId("meeting-transcript-segment-new-19")).toHaveTextContent("New passage 19");
+});
 
 it("timeupdates within one segment do not rerender transcript rows; seeks still update and follow", () => {
   const { audio } = renderMeeting();

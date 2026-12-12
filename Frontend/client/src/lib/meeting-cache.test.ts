@@ -23,6 +23,7 @@ import {
   applyMeetingSpeakerProfileSplit,
   applySavedVoiceName,
   applyMeetingSummaryEvent,
+  deferClosedMeetingUpdate,
   isMeetingWebSocketReconnect,
   isNewMeetingSetupEnabled,
   meetingDetailRefetchInterval,
@@ -132,6 +133,44 @@ test("flat active-meeting cache and paginated history never share a data shape",
   );
   assert.equal(cachedFlat?.activeMeeting?.id, "new");
   assert.equal(client.getQueryData(MEETING_HISTORY_QUERY_KEY), undefined);
+});
+
+test("a missed live update survives pause and a pending note save until the next complete read", async () => {
+  const client = new QueryClient();
+  const key = ["/api/meetings", "live"];
+  const live = meeting("live", "recording");
+  deferClosedMeetingUpdate(client, "live");
+  assert.equal(client.getQueryState(key), undefined);
+  client.setQueryData(key, { ...live, segments: [], notes: [] });
+  deferClosedMeetingUpdate(client, "live");
+  applyMeetingSummaryEvent(client, meeting("live", "paused"));
+  applyMeetingNoteEvent(client, "live", {
+    id: "n",
+    meetingId: "live",
+    body: "A saved note",
+    createdAt: live.createdAt,
+    updatedAt: live.updatedAt,
+    atMs: null,
+  });
+  assert.equal(client.getQueryData<MeetingDetail>(key)?.state, "paused");
+  assert.equal(client.getQueryData<MeetingDetail>(key)?.notes[0].id, "n");
+  assert.equal(client.getQueryState(key)?.isInvalidated, true);
+
+  let reads = 0;
+  const observer = new QueryObserver(client, {
+    queryKey: key,
+    staleTime: Infinity,
+    queryFn: async () => ({ ...live, title: "Complete " + ++reads }),
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  await observer.getCurrentQuery().promise;
+  assert.equal(reads, 1);
+  assert.equal(client.getQueryState(key)?.isInvalidated, false);
+  deferClosedMeetingUpdate(client, "live");
+  assert.equal(client.getQueryState(key)?.isInvalidated, false);
+  await refreshMeetingDetail(client, "live");
+  assert.equal(reads, 2);
+  unsubscribe();
 });
 
 test("a delayed analysis or completion cannot replace a newer capture", () => {
