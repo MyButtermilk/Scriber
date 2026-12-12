@@ -23,6 +23,7 @@ const RECORDING_FIELDS = {
   "setting-mic": "transcription",
   "setting-provider-filter": "providers",
   "setting-language": "language",
+  "setting-cleanup": "cleanup",
 } as const satisfies Record<string, SettingsSectionKey>;
 
 export type RecordingField = keyof typeof RECORDING_FIELDS;

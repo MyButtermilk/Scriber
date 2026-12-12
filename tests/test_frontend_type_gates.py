@@ -91,23 +91,21 @@ def test_main_webview_reports_only_bounded_long_task_timings() -> None:
 
 
 def test_settings_put_commits_the_server_response_to_the_global_query_cache() -> None:
-    source = _settings_sources()
-    update_section = source[source.index("const updateSettings =") : source.index("const saveCustomVocabulary =")]
+    root = REPO_ROOT / "Frontend" / "client" / "src"
+    writer = (root / "lib" / "settings-writer.ts").read_text(encoding="utf-8")
+    assert "await writer.update(patch)" in _settings_sources()
+    assert "new WeakMap<QueryClient" in writer
+    assert "tail.then(perform)" in writer
+    assert "tail = next.then(" in writer
+    assert "enqueue(() => send(patch, changesRoute))" in writer
 
-    parsed_response = "const updatedSettings = (await res.json()) as SettingsResponse;"
-    cache_write = 'queryClient.setQueryData<SettingsResponse>(["/api/settings"], updatedSettings);'
-    bootstrap_invalidation = "invalidateSettingsBootstrap();"
-    returned_response = "return updatedSettings;"
-
-    assert parsed_response in update_section
-    assert cache_write in update_section
-    assert bootstrap_invalidation in update_section
-    assert returned_response in update_section
-    assert "settingsUpdateQueueRef.current.then(async () =>" in update_section
-    assert "settingsUpdateQueueRef.current = request.then(" in update_section
-    assert update_section.index(parsed_response) < update_section.index(cache_write)
-    assert update_section.index(cache_write) < update_section.index(bootstrap_invalidation)
-    assert update_section.index(bootstrap_invalidation) < update_section.index(returned_response)
+    send = writer[writer.index("async function send(") :]
+    assert (
+        send.index("saved = await fetchJsonWithTimeout") < send.index("remember(saved)") < send.index("return saved;")
+    )
+    remember = writer[writer.index("function remember(") : writer.index("async function checkRoute(")]
+    write = remember.index('client.setQueryData(["/api/settings"], settings)')
+    assert remember.index("client.cancelQueries(") < write < remember.index("invalidateSettingsBootstrap();")
 
 
 def test_history_and_command_requests_are_abortable_and_deadlined() -> None:

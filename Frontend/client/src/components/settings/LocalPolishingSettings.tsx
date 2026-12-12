@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
 
 interface LocalPolishingSettingsProps {
   enabled: boolean;
-  engine: PostProcessingEngine;
+  engine: PostProcessingEngine | null;
   selectedVariant: LocalPolishingVariant;
   catalog: LocalPolishingModelsResponse | null;
   loading: boolean;
@@ -113,9 +113,11 @@ export function LocalPolishingSettings({
         <div className="min-w-0">
           <p className="text-ui-caption font-semibold leading-4 text-foreground">{t("Processing engine")}</p>
           <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
-            {engine === "local"
-              ? t("Cleanup runs only on this device. A failure returns the original transcript.")
-              : t("Cleanup uses the selected cloud model and custom prompt.")}
+            {engine === null
+              ? t("Waiting for Scriber to confirm the cleanup setting.")
+              : engine === "local"
+                ? t("Cleanup runs only on this device. A failure returns the original transcript.")
+                : t("Cleanup uses the selected cloud model and custom prompt.")}
           </p>
         </div>
         <div className="segmented-control" role="group" aria-label={t("Processing engine")}>
@@ -133,7 +135,9 @@ export function LocalPolishingSettings({
             type="button"
             aria-pressed={engine === "local"}
             disabled={!enabled || (!readySelectedModel && engine !== "local")}
-            aria-describedby={!readySelectedModel && engine !== "local" ? "local-polishing-engine-hint" : undefined}
+            aria-describedby={
+              engine && !readySelectedModel && engine !== "local" ? "local-polishing-engine-hint" : undefined
+            }
             onClick={() => onEngineChange("local")}
             className="min-h-9 text-ui-caption disabled:opacity-50"
           >
@@ -142,7 +146,7 @@ export function LocalPolishingSettings({
           </button>
         </div>
       </div>
-      {!readySelectedModel && engine !== "local" ? (
+      {engine && !readySelectedModel && engine !== "local" ? (
         <p id="local-polishing-engine-hint" className="text-ui-micro leading-4 text-muted-foreground">
           {t("Install a local model, then choose Use locally.")}
         </p>
@@ -295,7 +299,12 @@ export function LocalPolishingSettings({
                           {t("Update")}
                         </Button>
                       ) : null}
-                      <Button size="sm" variant="outline" disabled={selected} onClick={() => onRemove(variant)}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={selected || engine === null}
+                        onClick={() => onRemove(variant)}
+                      >
                         <Trash2 className="h-4 w-4" />
                         {t("Remove")}
                       </Button>

@@ -2,7 +2,8 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
-import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
+import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
+import { settingsWriterFor, useCleanupState } from "@/lib/settings-writer";
 import { useTextDraftStore } from "@/lib/text-draft-store";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { responseErrorMessage } from "@/lib/request-errors";
@@ -16,7 +17,6 @@ import type {
   OnnxModelInfo,
   OnnxModelsResponse,
   OverlayVisualizerStyle,
-  PostProcessingEngine,
   SettingsResponse,
   SettingsUpdatePayload,
 } from "@/lib/api-types";
@@ -111,7 +111,7 @@ export function useSettingsState() {
   const savedCustomVocabularyRef = useRef("");
   const pendingCustomVocabularyRef = useRef<string | null>(null);
   const customVocabularySaveInFlightRef = useRef<Promise<void> | null>(null);
-  const settingsUpdateQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const writer = settingsWriterFor(queryClient);
   const summarizationPromptStore = useTextDraftStore();
   const postProcessingPromptStore = useTextDraftStore(() => defaultPostProcessingPrompt(locale));
   const [hotkey, setHotkey] = useState("Ctrl + Shift + D");
@@ -161,9 +161,10 @@ export function useSettingsState() {
   const [autoSummarize, setAutoSummarize] = useState(false);
   const [youtubePreferCaptions, setYoutubePreferCaptions] = useState(true);
   const [voiceprintLibraryOptIn, setVoiceprintLibraryOptIn] = useState(false);
-  const [postProcessingEnabled, setPostProcessingEnabled] = useState(true);
-  const [postProcessingEngine, setPostProcessingEngine] = useState<PostProcessingEngine>("cloud");
-  const [localPolishingVariant, setLocalPolishingVariant] = useState<LocalPolishingVariant>("qad_q4_0");
+  const cleanup = useCleanupState();
+  const postProcessingEnabled = cleanup.enabled;
+  const postProcessingEngine = cleanup.engine;
+  const localPolishingVariant: LocalPolishingVariant = "qad_q4_0";
   const [language, setLanguage] = useState("auto");
   const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
   const [overlayVisualizerStyle, setOverlayVisualizerStyle] = useState<OverlayVisualizerStyle>(
@@ -445,6 +446,7 @@ export function useSettingsState() {
   useEffect(() => {
     let cancelled = false;
 
+    const cleanupAtStart = writer.snapshot();
     const resources = loadSettingsBootstrapResources();
     void resources.autostart.then((autostart) => {
       if (cancelled) return;
@@ -485,6 +487,7 @@ export function useSettingsState() {
         const settings = await resources.settings;
         if (cancelled) return;
 
+        writer.bootstrap(cleanupAtStart, settings);
         const keys = settings.apiKeys || {};
         setHotkey(settings.hotkey || settings.hotkeyRaw || "Ctrl + Shift + D");
         setPostProcessingHotkey(
@@ -534,12 +537,9 @@ export function useSettingsState() {
         );
         setCustomPostProcessingModelInvalid(false);
         setPostProcessingFallbackModel(settings.postProcessingFallbackModel || DEFAULT_POST_PROCESSING_FALLBACK_MODEL);
-        setPostProcessingEngine(settings.postProcessingEngine === "local" ? "local" : "cloud");
-        setLocalPolishingVariant("qad_q4_0");
         setAutoSummarize(settings.autoSummarize === true);
         setYoutubePreferCaptions(settings.youtubePreferCaptions !== false);
         setVoiceprintLibraryOptIn(settings.voiceprintLibraryOptIn === true);
-        setPostProcessingEnabled(settings.postProcessingEnabled !== false);
         postProcessingPromptStore.set(settings.postProcessingPrompt || defaultPostProcessingPrompt(getCurrentLocale()));
         setVisualizerBarCount(normalizeVisualizerBarCount(settings.visualizerBarCount));
         setOverlayVisualizerStyle(normalizeOverlayVisualizerStyle(settings.overlayVisualizerStyle));
@@ -582,6 +582,7 @@ export function useSettingsState() {
       cancelled = true;
     };
   }, [
+    writer,
     customPostProcessingModelStore,
     customSummarizationModelStore,
     customVocabularyStore,
@@ -618,33 +619,13 @@ export function useSettingsState() {
 
   const updateSettings = useCallback(
     async (patch: SettingsUpdatePayload): Promise<SettingsResponse> => {
-      const request = settingsUpdateQueueRef.current.then(async () => {
-        const res = await fetchWithTimeout(
-          apiUrl("/api/settings"),
-          {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(patch),
-            credentials: "include",
-          },
-          15_000,
-        );
-        if (!res.ok) {
-          throw new Error(await responseErrorMessage(res));
-        }
-        const updatedSettings = (await res.json()) as SettingsResponse;
-        setTranscriptionProviderModels(updatedSettings.transcriptionProviderModels || {});
-        queryClient.setQueryData<SettingsResponse>(["/api/settings"], updatedSettings);
-        invalidateSettingsBootstrap();
-        return updatedSettings;
-      });
-      settingsUpdateQueueRef.current = request.then(
-        () => undefined,
-        () => undefined,
-      );
-      return request;
+      const updatedSettings = await writer.update(patch);
+      if (updatedSettings.transcriptionProviderModels) {
+        setTranscriptionProviderModels(updatedSettings.transcriptionProviderModels);
+      }
+      return updatedSettings;
     },
-    [queryClient],
+    [writer],
   );
 
   useEffect(() => {
@@ -1074,11 +1055,9 @@ export function useSettingsState() {
     voiceprintLibraryOptIn,
     setVoiceprintLibraryOptIn,
     postProcessingEnabled,
-    setPostProcessingEnabled,
+    cleanupPhase: cleanup.phase,
     postProcessingEngine,
-    setPostProcessingEngine,
     localPolishingVariant,
-    setLocalPolishingVariant,
     language,
     setLanguage,
     visualizerBarCount,

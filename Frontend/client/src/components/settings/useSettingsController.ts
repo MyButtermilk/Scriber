@@ -24,7 +24,8 @@ import {
   updateDesktopUpdateSettings,
 } from "@/lib/desktop-updates";
 import { normalizeOverlayVisualizerStyle } from "@/lib/visualizer-settings";
-import { LOCAL_POLISHING_MODEL_LABEL, mergeLocalPolishingProgress } from "@/lib/local-polishing";
+import { mergeLocalPolishingProgress } from "@/lib/local-polishing";
+import { CleanupConfirmationMissing } from "@/lib/settings-writer";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import {
   API_CREDENTIAL_SPEC_BY_ID,
@@ -192,10 +193,7 @@ export function useSettingsController() {
     setCustomPostProcessingModelInvalid,
     voiceprintLibraryOptIn,
     setVoiceprintLibraryOptIn,
-    postProcessingEngine,
-    setPostProcessingEngine,
     localPolishingVariant,
-    setLocalPolishingVariant,
     setAutostartEnabled,
     setAutostartAvailable,
     diagnosticLoggingEnabled,
@@ -274,8 +272,13 @@ export function useSettingsController() {
         ...(provider === "Soniox" ? { sonioxRegion } : {}),
       });
       if (finish(true)) saved(t("{{provider}} settings updated.", { provider }));
-    } catch (e) {
-      if (finish(false)) settingsError(e);
+    } catch {
+      if (finish(false))
+        toast({
+          title: t("Credential not confirmed"),
+          description: t("Your entry is still here. Check the Scriber connection, then save again."),
+          duration: 5000,
+        });
     }
   };
 
@@ -410,10 +413,12 @@ export function useSettingsController() {
     }
   };
 
-  const handlePostProcessingEngineChange = async (engine: PostProcessingEngine) => {
+  const handlePostProcessingEngineChange = async (engine: PostProcessingEngine, variant?: LocalPolishingVariant) => {
     if (engine === "local") {
-      const selected = localPolishingCatalog?.models.find((model) => model.variant === localPolishingVariant);
-      if (selected?.status !== "ready") {
+      const selected = localPolishingCatalog?.models.find(
+        (model) => model.variant === (variant ?? localPolishingVariant),
+      );
+      if (selected?.status !== "ready" || !selected.runtimeReady) {
         toast({
           title: t("Local model not ready"),
           description: t("Install a local model, then choose Use locally."),
@@ -422,21 +427,15 @@ export function useSettingsController() {
         return;
       }
     }
-    const previous = postProcessingEngine;
-    setPostProcessingEngine(engine);
     try {
-      await updateSettings({ postProcessingEngine: engine });
-      toast({
-        title: t("Saved"),
-        description:
-          engine === "local"
-            ? t("Live cleanup now runs on this device.")
-            : t("Live cleanup now uses the selected cloud model."),
-        duration: 2000,
-      });
+      await updateSettings({ postProcessingEngine: engine, ...(variant ? { localPolishingVariant: variant } : {}) });
+      saved(
+        engine === "local"
+          ? t("Live cleanup now runs on this device.")
+          : t("Live cleanup now uses the selected cloud model."),
+      );
     } catch (error) {
-      setPostProcessingEngine(previous);
-      settingsError(error);
+      if (!(error instanceof CleanupConfirmationMissing)) settingsError(error, t("Cleanup setting unchanged"));
     }
   };
 
@@ -505,28 +504,8 @@ export function useSettingsController() {
     }
   };
 
-  const handleLocalPolishingUse = async (variant: LocalPolishingVariant) => {
-    const model = localPolishingCatalog?.models.find((candidate) => candidate.variant === variant);
-    if (model?.status !== "ready") return;
-    const previousEngine = postProcessingEngine;
-    const previousVariant = localPolishingVariant;
-    setPostProcessingEngine("local");
-    setLocalPolishingVariant(variant);
-    try {
-      await updateSettings({ postProcessingEngine: "local", localPolishingVariant: variant });
-      toast({
-        title: t("Local cleanup selected"),
-        description: t("New post-processed dictations will use {{model}} on this device.", {
-          model: LOCAL_POLISHING_MODEL_LABEL,
-        }),
-        duration: 3000,
-      });
-    } catch (error) {
-      setPostProcessingEngine(previousEngine);
-      setLocalPolishingVariant(previousVariant);
-      settingsError(error);
-    }
-  };
+  const handleLocalPolishingUse = (variant: LocalPolishingVariant) =>
+    handlePostProcessingEngineChange("local", variant);
 
   const handleLocalPolishingRemove = async (variant: LocalPolishingVariant) => {
     const actionKey = `remove:${variant}`;
@@ -721,10 +700,14 @@ export function useSettingsController() {
     }
   };
 
-  const savePostProcessing = useOptimisticSetting(state, state.postProcessingEnabled, state.setPostProcessingEnabled);
   const handlePostProcessingEnabledChange = async (enabled: boolean) => {
-    const message = enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled.");
-    if (await savePostProcessing(enabled, { postProcessingEnabled: enabled }, message)) await refreshHotkeys();
+    try {
+      await updateSettings({ postProcessingEnabled: enabled });
+      saved(enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled."));
+      await refreshHotkeys();
+    } catch (error) {
+      if (!(error instanceof CleanupConfirmationMissing)) settingsError(error, t("Cleanup setting unchanged"));
+    }
   };
 
   const handleRemoteDesktopHotkeysChange = async (enabled: boolean) => {

@@ -1,3 +1,4 @@
+import { CleanupConfirmation } from "@/components/CleanupConfirmation";
 import { Link, useLocation } from "wouter";
 import {
   CalendarClock,
@@ -290,6 +291,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
       <div ref={captureBars} className="sticky top-0 z-40 shrink-0">
         {currentKey !== "/" && <ActiveDictationBar />}
         <ActiveMeetingPill inlineMeeting={inlineMeeting} />
+        <CleanupConfirmation />
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">

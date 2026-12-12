@@ -140,20 +140,29 @@ async def press_key(cdp: CdpClient, key: str, virtual_key: int, *, modifiers: in
         )
 
 
-async def inspect_keyboard(cdp: CdpClient) -> dict[str, Any]:
-    """Visit the first real focus stop and skip the navigation using browser keyboard events."""
+async def inspect_keyboard(cdp: CdpClient, *, anchor_id: str | None = None) -> dict[str, Any]:
+    """Leave a deep link, or skip the navigation on a normal page, with real keyboard events."""
     route = await cdp.evaluate("location.pathname + location.hash")
-    await press_key(cdp, "Tab", 9)
-    skip_visible = await cdp.evaluate("""(() => {
-        const node = document.activeElement;
-        const rect = node.getBoundingClientRect();
-        return node.matches('a[href="#main-content"]:focus-visible') && rect.width > 20
-            && node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-    })()""")
-    if not skip_visible:
-        return {"ok": False, "skipVisible": False}
-    await press_key(cdp, "Enter", 13)
-    main = await cdp.evaluate("document.activeElement?.id === 'main-content'")
+    if anchor_id:
+        focused = await cdp.evaluate("document.activeElement?.id")
+        if focused != anchor_id:
+            return {"ok": False, "initialFocus": focused, "expected": anchor_id}
+        entry = {"initialFocus": focused}
+    else:
+        await press_key(cdp, "Tab", 9)
+        skip_visible = await cdp.evaluate("""(() => {
+            const node = document.activeElement;
+            const rect = node.getBoundingClientRect();
+            return node.matches('a[href="#main-content"]:focus-visible') && rect.width > 20
+                && node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        })()""")
+        if not skip_visible:
+            return {"ok": False, "skipVisible": False}
+        await press_key(cdp, "Enter", 13)
+        main = await cdp.evaluate("document.activeElement?.id === 'main-content'")
+        entry = {"skipVisible": skip_visible, "main": main}
+        if not main:
+            return {"ok": False, **entry}
     await press_key(cdp, "Tab", 9)
     control = await cdp.evaluate("""(() => {
         const node = document.activeElement;
@@ -163,13 +172,16 @@ async def inspect_keyboard(cdp: CdpClient) -> dict[str, Any]:
             inMain: !!node.closest('main') && node.matches(':focus-visible'),
             visible: rect.width > 1 && rect.height > 1 && node.contains(hit),
             tag: node.tagName,
+            anchor: node.closest('main [id]:focus-within[tabindex="-1"]')?.id,
         };
     })()""")
     same_route = route == await cdp.evaluate("location.pathname + location.hash")
     return {
-        "ok": main and same_route and control["inMain"] and control["visible"],
-        "skipVisible": skip_visible,
-        "main": main,
+        "ok": same_route
+        and control["inMain"]
+        and control["visible"]
+        and (not anchor_id or control.get("anchor") == anchor_id),
+        **entry,
         "sameRoute": same_route,
         "control": control,
     }

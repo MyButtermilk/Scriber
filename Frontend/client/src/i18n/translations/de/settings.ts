@@ -331,9 +331,16 @@ export const settingsTranslations = {
   "Download canceled": "Download abgebrochen",
   "Cancellation requested": "Abbruch angefordert",
   "Cancel failed": "Abbruch fehlgeschlagen",
-  "Local cleanup selected": "Lokale Bereinigung ausgewählt",
-  "New post-processed dictations will use {{model}} on this device.":
-    "Neue nachbearbeitete Diktate verwenden {{model}} auf diesem Gerät.",
+  "Credential not confirmed": "Speichern nicht bestätigt",
+  "Your entry is still here. Check the Scriber connection, then save again.":
+    "Deine Eingabe bleibt hier erhalten. Prüfe die Verbindung zu Scriber und speichere dann erneut.",
+  "Cleanup setting unchanged": "Einstellung zur Nachbearbeitung nicht übernommen",
+  "Cleanup setting unconfirmed": "Nachbearbeitung noch ungeklärt",
+  "Cloud cleanup may be active. Wait for confirmation before using the cleanup shortcut.":
+    "Die Cloud könnte aktiv sein. Prüfe die Einstellung, bevor du mit Nachbearbeitung diktierst.",
+  "Check cleanup setting": "Einstellung prüfen",
+  "Waiting for Scriber to confirm the cleanup setting.": "Scriber prüft, wo die Nachbearbeitung läuft.",
+  "Checking…": "Prüfung läuft…",
   "Local model removed": "Lokales Modell entfernt",
   "Auto-summarize enabled.": "Automatische Zusammenfassung aktiviert.",
   "Auto-summarize disabled.": "Automatische Zusammenfassung deaktiviert.",

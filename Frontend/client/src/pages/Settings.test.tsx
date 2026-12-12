@@ -1,10 +1,10 @@
+import { CleanupConfirmation } from "@/components/CleanupConfirmation";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { getAutostartStatus } from "@/lib/backend";
 import {
   defaultPostProcessingPrompt,
@@ -45,7 +45,7 @@ vi.mock("@/components/ui/slider", () => ({
 }));
 vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: vi.fn(() => ({ isConnected: true })) }));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
-vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
+const settingsFetch = vi.fn<typeof fetch>();
 vi.mock("@/lib/backend", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/backend")>()),
   getAutostartStatus: vi.fn(),
@@ -65,6 +65,7 @@ beforeEach(() => {
   // Rendering is exercised with a real drawing harness in OverlayCanvas.test.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.stubGlobal("scrollTo", vi.fn());
+  vi.stubGlobal("fetch", settingsFetch.mockReset());
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -84,10 +85,10 @@ beforeEach(() => {
       finishAutostart = resolve;
     }),
   );
-  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+  settingsFetch.mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith("/api/settings"))
-      return Response.json({ hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" } });
+      return Response.json({ ...cloudCleanup, hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" } });
     if (path.endsWith("/api/microphones")) return microphones;
     return Response.json({ items: [], models: [], available: false, profiles: [] });
   });
@@ -111,6 +112,7 @@ function mount(initial: SettingsSectionKey | null = "transcription") {
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
+        <CleanupConfirmation />
         <Settings />
       </LocaleProvider>
     </QueryClientProvider>,
@@ -164,7 +166,7 @@ it("keeps a restored favorite when startup device discovery returns an older lis
 
 it("merges focus refreshes, discards stale results and rolls back a failed microphone selection", async () => {
   await mountLoaded();
-  const request = vi.mocked(fetchWithTimeout);
+  const request = settingsFetch;
   const original = request.getMockImplementation()!;
   let finish!: (response: Response) => void;
   const outdated = new Promise<Response>((resolve) => {
@@ -264,6 +266,7 @@ it.each([
   ["setting-mic", "settings-transcription"],
   ["setting-provider-filter", "settings-providers"],
   ["setting-language", "settings-language"],
+  ["setting-cleanup", "settings-cleanup"],
 ])("opens %s after the settings response and keeps focus there", async (target, section) => {
   const original = window.location.href;
   history.replaceState(null, "", "/settings#" + target);
@@ -286,7 +289,7 @@ it("does not focus arbitrary elements from the fragment or trigger changes", asy
 });
 
 it("reports only the primary settings error when settings and microphones both fail", async () => {
-  vi.mocked(fetchWithTimeout).mockImplementation(async (url) =>
+  settingsFetch.mockImplementation(async (url) =>
     String(url).endsWith("/api/settings")
       ? new Response("settings failed", { status: 500 })
       : String(url).endsWith("/api/microphones")
@@ -301,17 +304,21 @@ it("reports only the primary settings error when settings and microphones both f
 });
 
 function settingsPuts(): Array<Record<string, unknown>> {
-  return vi
-    .mocked(fetchWithTimeout)
-    .mock.calls.filter(([url, init]) => String(url).endsWith("/api/settings") && init?.method === "PUT")
+  return settingsFetch.mock.calls
+    .filter(([url, init]) => String(url).endsWith("/api/settings") && init?.method === "PUT")
     .map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
 }
 
 async function mountLoaded(settings: Record<string, unknown> = {}, initial: SettingsSectionKey = "transcription") {
-  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+  settingsFetch.mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith("/api/settings")) {
-      return Response.json({ hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" }, ...settings });
+      return Response.json({
+        ...cloudCleanup,
+        hotkey: "Ctrl + Alt + X",
+        apiKeys: { openai: "saved-key" },
+        ...settings,
+      });
     }
     if (path.endsWith("/api/microphones")) return Response.json({ devices: [] });
     if (path.endsWith("/api/meetings/speaker-model")) return Response.json({ installed: true });
@@ -422,7 +429,7 @@ it("preserves an existing language outside the short list and restores it when a
   const existing = screen.getByRole("radio", { name: "pt-BR" });
   expect(existing).toBeChecked();
   expect(settingsPuts()).toEqual([]);
-  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  settingsFetch.mockResolvedValueOnce(new Response("save failed", { status: 500 }));
   await act(async () => fireEvent.click(screen.getByRole("radio", { name: "French" })));
   expect(screen.getByRole("radio", { name: "pt-BR" })).toBeChecked();
   expect(settingsPuts()).toEqual([{ language: "fr" }]);
@@ -430,7 +437,7 @@ it("preserves an existing language outside the short list and restores it when a
 
 it("cancels the voice sample if settings change during download", async () => {
   await mountLoaded({ voiceprintLibraryOptIn: true });
-  const requests = vi.mocked(fetchWithTimeout);
+  const requests = settingsFetch;
   const original = requests.getMockImplementation()!;
   const audio = vi.fn();
   vi.stubGlobal("Audio", audio);
@@ -463,8 +470,7 @@ it("cancels the voice sample if settings change during download", async () => {
 
 it("only asks for meeting, ONNX and local cleanup resources when their panel opens", async () => {
   await mountLoaded();
-  const requests = () =>
-    vi.mocked(fetchWithTimeout).mock.calls.map(([url]) => new URL(String(url), "http://local").pathname);
+  const requests = () => settingsFetch.mock.calls.map(([url]) => new URL(String(url), "http://local").pathname);
   const meetings = [
     "/api/meeting-profiles",
     "/api/meetings/speaker-model",
@@ -570,6 +576,79 @@ function typeInto(field: HTMLTextAreaElement | HTMLInputElement, text: string): 
   }
   return value;
 }
+
+const localCleanup = { postProcessingEngine: "local", postProcessingEnabled: true, localPolishingVariant: "qad_q4_0" };
+const cloudCleanup = { ...localCleanup, postProcessingEngine: "cloud" };
+
+it("verifies a lost cloud switch with a read and never replays the change", async () => {
+  await mountLoaded(localCleanup, "cleanup");
+  const field = screen.getByPlaceholderText("Enter terms, one per line...");
+  fireEvent.change(field, { target: { value: "private draft" } });
+  const switchEngine = screen.getByRole("button", { name: "Cloud" });
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  const acknowledge = deferNextResponse();
+  fireEvent.click(switchEngine);
+  await waitFor(() => expect(settingsPuts()).toEqual([{ postProcessingEngine: "cloud" }]));
+  expect(switchEngine).toBeDisabled();
+  expect(screen.queryByText(/Cleanup runs only on this device/)).toBeNull();
+  expect(settingsFetch.mock.calls.at(-1)?.[1]?.method ?? "GET").toBe("GET");
+  await act(async () => acknowledge(Response.json({ ...cloudCleanup, customVocab: "server value" })));
+  expect(switchEngine).toHaveAttribute("aria-pressed", "true");
+  expect(field).toHaveValue("private draft");
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it.each(["down", "malformed"])("keeps an uncertain route visible until a successful check (%s)", async (mode) => {
+  await mountLoaded(localCleanup, "cleanup");
+  settingsFetch.mockResolvedValueOnce(Response.json({}));
+  if (mode === "down") settingsFetch.mockRejectedValueOnce(new TypeError("unreachable"));
+  else settingsFetch.mockResolvedValueOnce(Response.json({ postProcessingEngine: "local" }));
+  fireEvent.click(screen.getByRole("button", { name: "Cloud" }));
+  const check = await screen.findByRole("button", { name: "Check cleanup setting" });
+  expect(screen.getByText("Cleanup setting unconfirmed")).toBeVisible();
+  expect(screen.queryByText(/Cleanup runs only on this device/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Cloud" })).toBeDisabled();
+  expect(screen.getByRole("switch", { name: "Live post-processing" })).toBeDisabled();
+  navigate("language");
+  expect(check).toBeVisible();
+  navigate("cleanup");
+  settingsFetch.mockResolvedValueOnce(Response.json(cloudCleanup));
+  fireEvent.click(check);
+  await waitFor(() => expect(screen.queryByText("Cleanup setting unconfirmed")).toBeNull());
+  expect(screen.getByRole("button", { name: "Cloud" })).toHaveAttribute("aria-pressed", "true");
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("uses the service's actual cleanup switch after it rejects the requested change", async () => {
+  await mountLoaded(cloudCleanup, "cleanup");
+  settingsFetch.mockResolvedValueOnce(new Response("private response", { status: 500 }));
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...localCleanup, postProcessingEnabled: false }));
+  fireEvent.click(screen.getByRole("switch", { name: "Live post-processing" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Local" })).toHaveAttribute("aria-pressed", "true"));
+  expect(screen.getByRole("switch", { name: "Live post-processing" })).not.toBeChecked();
+  expect(settingsPuts()).toEqual([{ postProcessingEnabled: false }]);
+  expect(JSON.stringify(toast.mock.calls)).not.toContain("private response");
+});
+
+it.each([{}, { apiKeys: { mistral: "old-credential" } }])(
+  "leaves a key editable when its value is not acknowledged %#",
+  async (payload) => {
+    await mountLoaded({}, "apiKeys");
+    fireEvent.click(document.querySelector('[data-credential-id="Mistral"]')!);
+    const field = await screen.findByLabelText("Credential");
+    settingsFetch.mockResolvedValueOnce(Response.json(payload));
+    fireEvent.change(field, { target: { value: "new-credential" } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(field).toHaveValue("new-credential");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Credential not confirmed" }));
+    expect(JSON.stringify(toast.mock.calls)).not.toMatch(/(old|new)-credential/);
+    settingsFetch.mockResolvedValueOnce(Response.json({ apiKeys: { mistral: "new-credential" } }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(screen.getByRole("button", { name: "Saved" })).toBeDisabled();
+    expect(settingsPuts()).toHaveLength(2);
+  },
+);
 
 const typedPhrase = "Scriber, Pipecat, MAI-2";
 
@@ -684,7 +763,7 @@ it("custom OpenRouter model input updates its own action and saves the canonical
 
 function deferNextResponse() {
   let finish!: (response: Response) => void;
-  vi.mocked(fetchWithTimeout).mockReturnValueOnce(
+  settingsFetch.mockReturnValueOnce(
     new Promise((resolve) => {
       finish = resolve;
     }),
@@ -863,7 +942,7 @@ it("keeps the most recent overlay style and rolls a failed save back to the last
   await waitFor(() => expect(settingsPuts()).toEqual([{ overlayVisualizerStyle: "energy_wave" }]));
   fireEvent.click(flame);
   expect(flame).toHaveAttribute("aria-checked", "true");
-  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  settingsFetch.mockResolvedValueOnce(new Response("save failed", { status: 500 }));
   await act(async () => first(Response.json({ overlayVisualizerStyle: "energy_wave" })));
   await waitFor(() =>
     expect(settingsPuts()).toEqual([
@@ -878,7 +957,7 @@ it("keeps the most recent overlay style and rolls a failed save back to the last
 it("retains the saved bar count across settings section switches", async () => {
   await mountLoaded({ visualizerBarCount: 45 });
   const slider = screen.getByLabelText("Visualizer bar count");
-  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json({ visualizerBarCount: 68 }));
+  settingsFetch.mockResolvedValueOnce(Response.json({ visualizerBarCount: 68 }));
   fireEvent.change(slider, { target: { value: "68" } });
   await act(async () => fireEvent.blur(slider));
   expect(settingsPuts()).toEqual([{ visualizerBarCount: 68 }]);
@@ -891,7 +970,7 @@ it("retains the saved bar count across settings section switches", async () => {
 it("rolls a failed bar-count commit back to the last saved count", async () => {
   await mountLoaded({ visualizerBarCount: 70 });
   const slider = screen.getByLabelText("Visualizer bar count");
-  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  settingsFetch.mockResolvedValueOnce(new Response("save failed", { status: 500 }));
   fireEvent.change(slider, { target: { value: "80" } });
   fireEvent.blur(slider);
   await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" })));

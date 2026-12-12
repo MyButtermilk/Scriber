@@ -1,3 +1,4 @@
+import { settingsWriterFor } from "@/lib/settings-writer";
 import { Switch, Route, useLocation } from "wouter";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { DesktopActivity } from "@/components/DesktopActivity";
@@ -194,6 +195,7 @@ function QueryInvalidationBridge() {
       transcripts.queue(transcriptId, msg.transcriptType);
     }
     if (msg.type === "settings_updated" || msg.type === "microphones_updated") invalidateSettingsBootstrap();
+    if (msg.type === "settings_updated") void settingsWriterFor(client).verify();
   }, "transcript_progress");
 
   useEffect(() => transcripts.clear, [transcripts]);
@@ -203,6 +205,7 @@ function QueryInvalidationBridge() {
     if (isConnected) {
       if (connection.current === "interrupted") {
         transcripts.reconnect();
+        void settingsWriterFor(client).verify();
         invalidateSettingsBootstrap();
       }
       connection.current = "online";
@@ -210,7 +213,7 @@ function QueryInvalidationBridge() {
       connection.current = "interrupted";
       progress.disconnect();
     }
-  }, [isConnected, progress, transcripts]);
+  }, [client, isConnected, progress, transcripts]);
   return null;
 }
 

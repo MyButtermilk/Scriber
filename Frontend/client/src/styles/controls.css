@@ -20,8 +20,11 @@
   border-radius: calc(var(--radius-group) - var(--segment-gap));
 }
 
-.segmented-control::before {
+.segmented-control:has(> button:is([aria-pressed="true"], [data-state="on"]))::before {
   content: "";
+}
+
+.segmented-control::before {
   position: absolute;
   z-index: -1;
   inset: var(--segment-gap) auto var(--segment-gap) var(--segment-gap);

@@ -152,6 +152,7 @@ class FrontendSmokeBackend:
         self.resume_ids: list[str] = []
         self.settings_patches: list[dict[str, Any]] = []
         self.settings_get_count = 0
+        self.cleanup_switch_fault = False
         self.podcast_streams: list[str] = []
         self.podcast_progress: list[dict[str, Any]] = []
         self.podcast_reads: list[str] = []
@@ -548,6 +549,8 @@ class FrontendSmokeBackend:
 
     async def get_settings(self, request: web.Request) -> web.Response:
         self.settings_get_count += 1
+        if self.cleanup_switch_fault and self.settings.get("postProcessingEngine") == "cloud":
+            return web.json_response({"message": "PRIVATE_PAYLOAD"}, status=503)
         return web.json_response(self.settings)
 
     async def put_settings(self, request: web.Request) -> web.Response:
@@ -557,6 +560,8 @@ class FrontendSmokeBackend:
             # Match the partial credential updates supported by the real settings API.
             keys = {**self.settings["apiKeys"], **patch.get("apiKeys", {})}
             self.settings.update(patch, apiKeys=keys)
+            if self.cleanup_switch_fault and patch.get("postProcessingEngine"):
+                return web.json_response({})
         return web.json_response(self.settings)
 
     async def autostart(self, request: web.Request) -> web.Response:
@@ -2424,6 +2429,8 @@ class FrontendSmokeBackend:
             "summarizationModel": "gemini-flash-latest",
             "autoSummarize": False,
             "postProcessingEnabled": True,
+            "postProcessingEngine": "cloud",
+            "localPolishingVariant": "qad_q4_0",
             "postProcessingHotkey": "Ctrl + Shift + F",
             "postProcessingHotkeyRaw": "ctrl+shift+f",
             "meetingHotkey": "Ctrl + Shift + M",
@@ -9891,6 +9898,7 @@ LAYOUT_EXAMPLES = {
 LAYOUT_PAGES = {
     **dict.fromkeys(ROUTE_EXPECTATIONS, "main h1"),
     "/settings": "main #settings-transcription",
+    "/settings#setting-cleanup": "main #setting-cleanup",
     **{
         f"/settings#settings-{section}": f"main #settings-{section}"
         for section in (
@@ -11268,6 +11276,11 @@ async def inspect_layouts(
         path, _, fragment = route.partition("#")
         url = f"{path}?sample={fragment}#{fragment}" if fragment else path
         backend.media_help_case = fragment if path in {"/file", "/youtube"} else ""
+        cleanup_check = route == "/settings#setting-cleanup"
+        backend.cleanup_switch_fault = cleanup_check
+        if cleanup_check:
+            backend.settings["postProcessingEngine"] = "local"
+            backend.settings_patches.clear()
         await cdp.call("Page.navigate", {"url": base_url + url})
         await wait_for_interaction_state(
             cdp,
@@ -11292,16 +11305,36 @@ async def inspect_layouts(
                     "deviceScaleFactor": args.display_scale,
                 },
             )
-            if width_index == 0 and (speaker_panel or backend.media_help_case):
+            if width_index == 0 and (speaker_panel or cleanup_check or backend.media_help_case):
                 # The first Tab belongs to a fresh page. Once a user activates
                 # a control, the next Tab should continue from that control.
                 if args.accessibility and not args.layout_end:
-                    initial_focus = await inspect_keyboard(cdp)
+                    initial_focus = await inspect_keyboard(cdp, anchor_id="setting-cleanup" if cleanup_check else None)
                 if backend.media_help_case:
                     backend.youtube_search_requests.clear()
                     backend.youtube_transcribe_requests.clear()
                     backend.file_uploads.clear()
                     await prepare_media_help(cdp, backend.media_help_case, timeout_sec=args.page_timeout_sec)
+                if cleanup_check:
+                    await click_visible_target(
+                        cdp,
+                        label="switch-to-cloud",
+                        selector="#setting-cleanup .segmented-control button:first-child",
+                        timeout_sec=args.page_timeout_sec,
+                    )
+                    await wait_for_interaction_state(
+                        cdp,
+                        label="cleanup-unconfirmed",
+                        timeout_sec=args.page_timeout_sec,
+                        expression="""(() => {
+                          const button = document.querySelector('[data-cleanup-confirmation=unconfirmed] button');
+                          const controls = document.querySelectorAll('#setting-cleanup .segmented-control button');
+                          return {ok: button?.getBoundingClientRect().top >= 0 && controls.length === 2
+                            && getComputedStyle(controls[0].parentNode, '::before').content === 'none'
+                            && [...controls].every(node => node.disabled && node.getAttribute('aria-pressed') !== 'true')
+                            && !document.body.innerText.includes('PRIVATE_PAYLOAD')};
+                        })()""",
+                    )
             if speaker_panel and width_index == 0:
                 await click_visible_target(
                     cdp,
@@ -11651,6 +11684,29 @@ async def inspect_layouts(
             if backend.media_help_case and last_width and not args.layout_end:
                 state["recovery"] = await exercise_media_help(cdp, backend, timeout_sec=args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["recovery"]["ok"]
+            if cleanup_check and last_width and not args.layout_end:
+                reads = backend.settings_get_count
+                backend.cleanup_switch_fault = False
+                await click_visible_target(
+                    cdp,
+                    label="verify-cleanup",
+                    selector="[data-cleanup-confirmation] button",
+                    timeout_sec=args.page_timeout_sec,
+                )
+                await wait_for_interaction_state(
+                    cdp,
+                    label="cloud-confirmed",
+                    timeout_sec=args.page_timeout_sec,
+                    expression="""({
+                      ok: !document.querySelector('[data-cleanup-confirmation]') && !!document.querySelector(
+                        '#setting-cleanup .segmented-control button:first-child[aria-pressed="true"]:enabled')
+                    })""",
+                )
+                state["cleanupCheck"] = {
+                    "settingsReads": backend.settings_get_count - reads,
+                    "engineChanges": sum("postProcessingEngine" in patch for patch in backend.settings_patches),
+                }
+                state["ok"] = state["ok"] and state["cleanupCheck"] == {"settingsReads": 1, "engineChanges": 1}
             samples.append({"route": route, **state})
     return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
 

@@ -148,6 +148,7 @@ function TextSettings({ ctrl }: PanelProps) {
           <Switch
             aria-label={t("Live post-processing")}
             checked={postProcessingEnabled}
+            disabled={ctrl.cleanupPhase !== "ready"}
             onCheckedChange={ctrl.handlePostProcessingEnabledChange}
           />
         }
@@ -162,13 +163,13 @@ function TextSettings({ ctrl }: PanelProps) {
               title={t("Post-processing hotkey")}
               description={t("Press the key combination for cleaned live dictation.")}
               captureAriaLabel={t("Post-processing hotkey capture area")}
-              disabled={!postProcessingEnabled}
+              disabled={!postProcessingEnabled || ctrl.cleanupPhase !== "ready"}
               onSave={() => void ctrl.handleSavePostProcessingHotkey()}
             />
           </SettingLine>
 
           <LocalPolishingSettings
-            enabled={postProcessingEnabled}
+            enabled={postProcessingEnabled && ctrl.cleanupPhase === "ready"}
             engine={ctrl.postProcessingEngine}
             selectedVariant={ctrl.localPolishingVariant}
             catalog={ctrl.localPolishingCatalog}
