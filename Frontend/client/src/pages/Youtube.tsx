@@ -1,4 +1,14 @@
-import { Captions, CircleCheck, CirclePlus, Clock, ExternalLink, ThumbsUp, Eye, RotateCcw } from "lucide-react";
+import {
+  ArrowDown,
+  Captions,
+  CircleCheck,
+  CirclePlus,
+  Clock,
+  ExternalLink,
+  ThumbsUp,
+  Eye,
+  RotateCcw,
+} from "lucide-react";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { YoutubeSearch } from "@/components/youtube-search";
 import { YoutubeChannelFeed, YoutubeChannelLookup } from "@/components/youtube-channels";
@@ -369,7 +379,7 @@ export default function Youtube() {
     setSearchError(null);
   };
 
-  const showChannels = (source?: string) => {
+  const showChannels = (source?: string, fromResult = false) => {
     if (channelView) return;
     if (isSearching && !searchResults.length) setSubmittedQuery("");
     stopSearch();
@@ -377,7 +387,7 @@ export default function Youtube() {
     page.current?.scrollIntoView?.({ block: "start" });
     if (source) {
       channelsButton.current?.focus({ preventScroll: true });
-      channels.preview(source);
+      channels.preview(source, fromResult);
     }
   };
 
@@ -515,15 +525,19 @@ export default function Youtube() {
         </div>
       )}
       <YoutubeRecovery submission={submission} onHistory={showHistory} />
-      <MediaProcessingQueue
-        ref={queueRef}
-        items={active}
-        onView={navigateToTranscript}
-        onStop={refreshHistory}
-        artwork={queueArtwork}
-        detail={queueDetail}
-        actions={queueActions}
-      />
+      {channelView && active.length > 0 && (
+        <Button
+          className="mb-3 max-w-full"
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-controls="media-queue-list"
+          onClick={showHistory}
+        >
+          {t("Processing queue")} · {formatNumber(active.length)}
+          <ArrowDown aria-hidden="true" />
+        </Button>
+      )}
       {channelView && (
         <YoutubeChannelFeed
           channels={channels}
@@ -539,6 +553,15 @@ export default function Youtube() {
           )}
         />
       )}
+      <MediaProcessingQueue
+        ref={queueRef}
+        items={active}
+        onView={navigateToTranscript}
+        onStop={refreshHistory}
+        artwork={queueArtwork}
+        detail={queueDetail}
+        actions={queueActions}
+      />
       {showResults && searchResults.length > 0 && (
         <section className="video-results mb-7 space-y-3" aria-labelledby="video-results-heading">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -580,7 +603,7 @@ export default function Youtube() {
               pending={startPending}
               starting={startingVideoId === item.videoId}
               onStart={startTranscription}
-              onChannel={showChannels}
+              onChannel={(source) => showChannels(source, true)}
               subscribed={channels.subscriptions.some((row) => row.channelId === item.channelId)}
             />
           ))}

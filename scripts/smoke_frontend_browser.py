@@ -48,6 +48,10 @@ HELD_DICTATION_ID = "645e3254b8ac4c469ac805c262d12cf3"
 HELD_DICTATION_TEXT = "Bitte den Termin bestätigen.\n\nNachtrag zur Wohnung."
 # Use the production allowlist. The local proxy fixture returns its own SVG without a network request.
 YOUTUBE_THUMBNAIL = "https://i.ytimg.com/vi/video-smoke/hqdefault.jpg"
+CHANNEL_SEARCH = "Werkstatt am See"
+CHANNEL_ID = "UC" + "A" * 22
+SECOND_CHANNEL_ID = "UC" + "B" * 22
+SECOND_CHANNEL_HANDLE = "@Kulturküche"
 ROUTE_EXPECTATIONS: dict[str, list[str]] = {
     "/": ["Live Transcription", "Recent Recordings"],
     "/youtube": ["YouTube transcription", "Recent videos"],
@@ -130,6 +134,39 @@ def terminate_process_tree(process: Any) -> None:
     terminate_process_parent(process)
 
 
+def youtube_channel_sample(channel_id: str, publication: str = "") -> dict[str, Any]:
+    """Two distinct owners and an optional publication after the first subscription."""
+    first = channel_id == CHANNEL_ID
+    title = "Werkstatt Bodensee – Gespräche über Stadt & Verkehr" if first else "Kulturküche München"
+
+    def video(video_id: str, name: str, published: str) -> dict[str, Any]:
+        return {
+            "videoId": video_id,
+            "title": name,
+            "channelId": channel_id,
+            "channelTitle": title,
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "thumbnailUrl": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            "duration": "14:20",
+            "publishedAt": published,
+            "viewCount": 1234,
+            "likeCount": 56,
+        }
+
+    if first:
+        items = [video("lake-smoke1", "Das Hafenviertel im Wandel", "2025-03-10T12:00:00Z")]
+        if publication:
+            items.insert(0, video("lake-smoke2", "Neue Wege zwischen Stadt und See", publication))
+    else:
+        items = [video("food-smoke1", "Unterwegs auf dem Wochenmarkt", "2025-04-15T10:00:00Z")]
+    return {
+        "channelId": channel_id,
+        "title": title,
+        "url": f"https://www.youtube.com/channel/{channel_id}",
+        "items": items,
+    }
+
+
 class FrontendSmokeBackend:
     def __init__(self, *, port: int, item_count: int) -> None:
         self.port = port
@@ -178,6 +215,10 @@ class FrontendSmokeBackend:
         self.diagnostic_requests = 0
         self.youtube_search_requests: list[str] = []
         self.youtube_transcribe_requests: list[dict[str, Any]] = []
+        self.youtube_channel_requests: list[str] = []
+        self.youtube_channel_publication = ""
+        self.youtube_channel_offline = False
+        self.youtube_channel_gate: asyncio.Event | None = None
         self.autostart_enabled = False
         self.autostart_available = True
         self.autostart_requests: list[dict[str, Any]] = []
@@ -336,6 +377,7 @@ class FrontendSmokeBackend:
         app.router.add_post("/api/calendar/outlook/sync", self.outlook_sync)
         app.router.add_delete("/api/calendar/outlook", self.outlook_disconnect)
         app.router.add_get("/api/youtube/search", self.youtube_search)
+        app.router.add_post("/api/youtube/channel", self.youtube_channel)
         app.router.add_get("/api/youtube/video", self.youtube_video)
         app.router.add_get("/api/youtube/thumbnail", self.youtube_thumbnail)
         app.router.add_get("/api/youtube/session", self.ok_response)
@@ -497,8 +539,16 @@ class FrontendSmokeBackend:
             }
         )
 
+    def reset_channel_sample(self) -> None:
+        self.youtube_channel_requests.clear()
+        self.youtube_search_requests.clear()
+        self.youtube_transcribe_requests.clear()
+        self.youtube_channel_publication = ""
+
     async def youtube_search(self, request: web.Request) -> web.Response:
         self.youtube_search_requests.append(request.query.get("q", ""))
+        if request.query.get("q") == CHANNEL_SEARCH:
+            return web.json_response({"items": youtube_channel_sample(CHANNEL_ID)["items"]})
         if self.media_help_case == "offline":
             return web.json_response({"message": "YouTube API request failed"}, status=502)
         if self.media_help_case == "access":
@@ -522,6 +572,26 @@ class FrontendSmokeBackend:
                 ]
             }
         )
+
+    async def youtube_channel(self, request: web.Request) -> web.Response:
+        headers = {"Cache-Control": "no-store"}
+        try:
+            payload = await request.json() if request.content_type == "application/json" else None
+        except ValueError, RecursionError:
+            payload = None
+        source = payload["source"] if isinstance(payload, dict) and set(payload) == {"source"} else None
+        if request.query_string or source not in (CHANNEL_ID, SECOND_CHANNEL_ID, SECOND_CHANNEL_HANDLE):
+            self.youtube_channel_requests.append("invalid")
+            return web.json_response({"code": "youtube_channel_invalid"}, status=400, headers=headers)
+        self.youtube_channel_requests.append(source)
+        if self.youtube_channel_gate is not None:
+            await asyncio.wait_for(self.youtube_channel_gate.wait(), timeout=12)
+        if self.youtube_channel_offline:
+            return web.json_response(
+                {"code": "youtube_offline", "message": "PRIVATE_PAYLOAD"}, status=502, headers=headers
+            )
+        channel_id = CHANNEL_ID if source == CHANNEL_ID else SECOND_CHANNEL_ID
+        return web.json_response(youtube_channel_sample(channel_id, self.youtube_channel_publication), headers=headers)
 
     async def youtube_video(self, request: web.Request) -> web.Response:
         return web.json_response(
@@ -10100,6 +10170,7 @@ LAYOUT_PAGES = {
     "/transcript/youtube-service": "main .media-help[data-kind=providerService]",
     "/transcript/mic-failed": "main .media-help[data-kind=missingKey]",
     "/youtube#access": "main #youtube-source-search",
+    "/youtube#channels": "main #youtube-source-search",
     "/youtube#offline": "main #youtube-source-search",
     "/youtube#unconfirmed": "main #youtube-source-search",
     "/file#help": "main input[type=file]",
@@ -11362,6 +11433,221 @@ async def exercise_held_dictation(
     }
 
 
+def hidden_channel_targets(positions: dict[str, Any]) -> list[str]:
+    """Report controls outside the viewport or covered by a sticky header."""
+    return [
+        name
+        for name, rect in positions["targets"].items()
+        if not rect or not rect["hit"] or rect["top"] < -1 or rect["bottom"] > positions["height"] + 1
+    ]
+
+
+class YoutubeChannelSample:
+    """Drive local subscriptions through the rendered controls, once at each requested width."""
+
+    def __init__(
+        self, cdp: CdpClient, backend: FrontendSmokeBackend, *, timeout_sec: float, output: Path, label: str
+    ) -> None:
+        self.cdp = cdp
+        self.backend = backend
+        self.timeout_sec = timeout_sec
+        self.output = output
+        self.label = label
+        self.steps: list[str] = []
+        self.screenshots: dict[str, str] = {}
+        self.placement: dict[str, dict[str, Any]] = {}
+
+    async def click(self, selector: str) -> None:
+        await click_visible_target(self.cdp, label=selector, selector=selector, timeout_sec=self.timeout_sec)
+
+    async def expect(self, step: str, **expected: Any) -> None:
+        await wait_for_interaction_state(
+            self.cdp,
+            label=f"{self.label}-{step}",
+            timeout_sec=self.timeout_sec,
+            expression="""(() => {
+              if (!document.body || !window.__scriberSmoke) return {ok:false, ready:document.readyState};
+              const one = selector => document.querySelector(selector);
+              const all = selector => Array.from(document.querySelectorAll(selector));
+              const video = card => new URL(card.querySelector('a.video-original').href).searchParams.get('v');
+              const saved = JSON.parse(localStorage.getItem('scriber:youtube-subscriptions:v1') || '[]');
+              const cards = all('.youtube-result-card');
+              const actual = {
+                search: !!one('#youtube-source-search'),
+                channelView: !!one('.youtube-views button:last-child[aria-pressed=true]') && !!one('#youtube-channel-search'),
+                channel: one('.youtube-channel-header a')?.pathname.split('/').pop() || '',
+                preview: !!one('.youtube-channel-header > button:enabled'),
+                selected: !!one('.youtube-channel-list li button[aria-pressed=true]'),
+                subscriptions: all('.youtube-channel-list li').length,
+                saved: saved.length,
+                videos: cards.map(video),
+                fresh: cards.filter(card => card.querySelector('.youtube-new')).map(video),
+                badges: all('.youtube-channel-list .youtube-new').length,
+                filtered: !!one('.youtube-channel-actions button[aria-pressed=true]'),
+                loading: !!one('.youtube-channel-progress button:enabled'),
+                offline: !!one('.media-help[data-kind=offline] [role=alert]'),
+                empty: !!one('.youtube-channel-empty'),
+                safe: !document.body.innerText.includes('PRIVATE_PAYLOAD') && !location.href.includes('PRIVATE_PAYLOAD')
+                  && saved.every(row=>Object.keys(row).every(key=>['channelId','title','confirmedAt','seenThrough'].includes(key)))
+                  && !JSON.stringify(saved).includes('PRIVATE_PAYLOAD') && !JSON.stringify(saved).includes('https://')
+                  && !window.__scriberSmoke.pageErrors.length && !window.__scriberSmoke.unhandledRejections.length,
+              };
+              const ok = actual.safe && Object.entries(__EXPECTED__).every(([key, value]) =>
+                JSON.stringify(actual[key]) === JSON.stringify(value));
+              return {ok, ...actual};
+            })()""".replace("__EXPECTED__", json.dumps(expected)),
+        )
+        self.steps.append(step)
+
+    async def capture(self, name: str, selector: str, **targets: str) -> None:
+        # A click helper can scroll an unreachable-looking result into view.
+        # First record the actual response to the user's preceding action.
+        positions = await self.cdp.evaluate(
+            """(async () => {
+              await document.fonts.ready;
+              await new Promise(resolve=>setTimeout(resolve,420));
+              const before = document.querySelector(__SELECTOR__).getBoundingClientRect();
+              const targets = {};
+              for (const [name, selector] of Object.entries(__TARGETS__)) {
+                const node = document.querySelector(selector);
+                if (!node) { targets[name] = null; continue; }
+                const box = node.getBoundingClientRect();
+                const x = box.left + box.width/2;
+                const hit = box.width > 0 && box.height > 0 &&
+                  [box.top+5, box.top+box.height/2, box.bottom-5].every(y=>node.contains(document.elementFromPoint(x,y)));
+                targets[name] = {top:Math.round(box.top),bottom:Math.round(box.bottom),hit};
+              }
+              const controls = document.querySelectorAll('.youtube-views button,.youtube-lookup button,' +
+                '.youtube-channel-workspace button,.youtube-channel-header h2,.youtube-channel-workspace .youtube-new');
+              const clipped = [...controls].filter(node => {
+                const rect = node.getBoundingClientRect();
+                return rect.width && (rect.left < -2 || rect.right > innerWidth + 2 ||
+                  node.scrollWidth > node.clientWidth + 3 || node.scrollHeight > node.clientHeight + 3);
+              }).map(node => node.className.slice(0, 60));
+              return {initialTop: Math.round(before.top), initiallyVisible: before.top < innerHeight && before.bottom > 0,
+                height:innerHeight, targets, clipped};
+            })()""".replace("__SELECTOR__", json.dumps(selector)).replace("__TARGETS__", json.dumps(targets))
+        )
+        self.placement[name] = {**positions, "hidden": hidden_channel_targets(positions)}
+        if targets:
+            label = "entry" if name == "preview" else "feedback"
+            self.screenshots[label] = await capture_page_screenshot(
+                self.cdp, output_dir=self.output, label=f"{self.label}-{label}", reset_scroll=False
+            )
+        await self.cdp.evaluate(
+            """(async () => {
+              document.querySelector(__SELECTOR__).scrollIntoView({block:'center',behavior:'instant'});
+              await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+            })()""".replace("__SELECTOR__", json.dumps(selector))
+        )
+        self.screenshots[name] = await capture_page_screenshot(
+            self.cdp, output_dir=self.output, label=f"{self.label}-{name}", reset_scroll=False
+        )
+
+    async def prepare(self) -> None:
+        backend = self.backend
+        if await self.cdp.evaluate("!!document.querySelector('.info-tooltip-panel')"):
+            await press_key(self.cdp, "Escape", 27)
+        await self.click("#youtube-source-search")
+        await self.cdp.call("Input.insertText", {"text": CHANNEL_SEARCH})
+        await self.click(".youtube-lookup button[type=submit]")
+        await self.click(".youtube-channel-link")
+        await self.expect(
+            "preview", channelView=True, channel=CHANNEL_ID, preview=True, saved=0, videos=["lake-smoke1"]
+        )
+        await self.capture(
+            "preview",
+            ".youtube-channel-header",
+            title=".youtube-channel-header h2",
+            subscribe=".youtube-channel-header > button:enabled",
+        )
+        await self.click(".youtube-channel-header > button")
+        await self.expect("subscribe", selected=True, subscriptions=1, saved=1, fresh=[], badges=0)
+        await self.click(".youtube-views button:first-child")
+        await self.expect("video-search-retained", search=True, videos=["lake-smoke1"])
+        await self.click(".youtube-views button:last-child")
+        await self.click("#youtube-channel-search")
+        await self.cdp.call(
+            "Input.insertText", {"text": f"https://www.youtube.com/{SECOND_CHANNEL_HANDLE}/videos?si=PRIVATE_PAYLOAD"}
+        )
+        await self.click(".youtube-lookup button[type=submit]")
+        await self.expect("handle", channel=SECOND_CHANNEL_ID, preview=True, saved=1, videos=["food-smoke1"])
+        await self.click(".youtube-channel-header > button")
+        await self.expect("second-subscription", subscriptions=2, saved=2, selected=True, fresh=[])
+        await self.click(".youtube-channel-list > button:first-child")
+        await self.expect("all", selected=False, videos=["food-smoke1", "lake-smoke1"])
+        await self.click(".youtube-channel-list li:last-child button")
+        await self.expect("switch", channel=CHANNEL_ID, selected=True, videos=["lake-smoke1"])
+
+        # Use the same clock that established seenThrough. The second, explicitly
+        # requested read sees a newer publication, never a future-dated upload.
+        backend.youtube_channel_publication = await self.cdp.evaluate("new Date().toISOString()")
+        gate = backend.youtube_channel_gate = asyncio.Event()
+        try:
+            await self.click(".youtube-channel-header .youtube-channel-actions button:first-child")
+            await self.expect("refreshing", loading=True, videos=["lake-smoke1"])
+        finally:
+            gate.set()
+            backend.youtube_channel_gate = None
+        await self.expect("new", loading=False, videos=["lake-smoke2", "lake-smoke1"], fresh=["lake-smoke2"], badges=1)
+        await self.capture("feed", ".video-results > .youtube-channel-actions")
+        await self.cdp.evaluate(
+            "document.querySelector('.youtube-page').scrollIntoView({block:'start',behavior:'instant'})"
+        )
+
+    async def finish(self) -> dict[str, Any]:
+        backend = self.backend
+        filters = ".video-results > .youtube-channel-actions"
+        await self.click(filters + " button[aria-pressed=false]")
+        await self.expect("new-only", filtered=True, videos=["lake-smoke2"])
+        await self.click(filters + " button:last-child")
+        await self.expect("seen", filtered=True, empty=True, videos=[], badges=0)
+        await self.click(filters + " button[aria-pressed=true]")
+        await self.expect("all-seen", videos=["lake-smoke2", "lake-smoke1"], fresh=[])
+        backend.youtube_channel_offline = True
+        try:
+            await self.click(".youtube-channel-header .youtube-channel-actions button:first-child")
+            await self.expect("offline", offline=True, loading=False, videos=["lake-smoke2", "lake-smoke1"], saved=2)
+            await self.capture(
+                "offline", ".media-help[data-kind=offline]", help=".media-help[data-kind=offline] [role=alert]"
+            )
+        finally:
+            backend.youtube_channel_offline = False
+
+        # Reopening the library must restore the choices and seen date without
+        # issuing a single lookup until the user actually chooses a channel.
+        await self.cdp.call("Page.reload", timeout=10)
+        await self.expect("reloaded", search=True, saved=2)
+        await self.click(".youtube-views button:last-child")
+        await self.expect("local-list", subscriptions=2, videos=[], loading=False)
+        idle_reads = len(backend.youtube_channel_requests)
+        await self.click(".youtube-channel-list li:last-child button")
+        await self.expect("seen-after-reload", channel=CHANNEL_ID, videos=["lake-smoke2", "lake-smoke1"], fresh=[])
+        remove = ".youtube-channel-header .youtube-channel-actions button:last-child"
+        await self.click(remove)
+        await self.expect("remove", subscriptions=1, saved=1, videos=[])
+        await self.click(".youtube-channel-list li button")
+        await self.expect("remaining", channel=SECOND_CHANNEL_ID, videos=["food-smoke1"])
+        await self.click(remove)
+        await self.expect("remove-last", subscriptions=0, saved=0, empty=True, videos=[])
+        await self.click(".youtube-views button:first-child")
+        await self.expect("back", search=True, videos=[])
+        expected = [CHANNEL_ID, SECOND_CHANNEL_HANDLE, CHANNEL_ID, CHANNEL_ID, CHANNEL_ID, SECOND_CHANNEL_ID]
+        return {
+            "ok": idle_reads == 4
+            and backend.youtube_channel_requests == expected
+            and backend.youtube_search_requests == [CHANNEL_SEARCH]
+            and not backend.youtube_transcribe_requests
+            and not any(view["clipped"] or view["hidden"] for view in self.placement.values()),
+            "steps": self.steps,
+            "screenshots": self.screenshots,
+            "placement": self.placement,
+            "searches": len(backend.youtube_search_requests),
+            "channelReads": len(backend.youtube_channel_requests),
+            "starts": len(backend.youtube_transcribe_requests),
+        }
+
+
 async def prepare_media_help(cdp: CdpClient, case: str, *, timeout_sec: float) -> None:
     """Drive failed requests against the isolated backend. Never change host network state."""
     if case == "offline":
@@ -11519,7 +11805,11 @@ async def inspect_layouts(
         dictation_case = fragment if path == "/" and fragment in {"held", "unverified"} else ""
         if dictation_case:
             slug = f"live-{dictation_case}"
-        backend.media_help_case = fragment if path in {"/file", "/youtube"} else ""
+        channel_case = route == "/youtube#channels"
+        # Count unexpected requests during the initial page load too.
+        if channel_case:
+            backend.reset_channel_sample()
+        backend.media_help_case = fragment if path in {"/file", "/youtube"} and not channel_case else ""
         cleanup_check = route == "/settings#setting-cleanup"
         podcast_case = fragment if path == "/podcasts" and fragment in {"rules", "library", "shelf", "resume"} else ""
         backend.cleanup_switch_fault = cleanup_check
@@ -11551,7 +11841,12 @@ async def inspect_layouts(
                 },
             )
             if width_index == 0 and (
-                speaker_panel or dictation_case or podcast_case or cleanup_check or backend.media_help_case
+                speaker_panel
+                or dictation_case
+                or podcast_case
+                or channel_case
+                or cleanup_check
+                or backend.media_help_case
             ):
                 # The first Tab belongs to a fresh page. Once a user activates
                 # a control, the next Tab should continue from that control.
@@ -11586,6 +11881,16 @@ async def inspect_layouts(
                             && !document.body.innerText.includes('PRIVATE_PAYLOAD')};
                         })()""",
                     )
+            channel_sample = None
+            if channel_case:
+                channel_sample = YoutubeChannelSample(
+                    cdp,
+                    backend,
+                    timeout_sec=args.page_timeout_sec,
+                    output=output,
+                    label=f"{slug}-{width}-{args.layout}",
+                )
+                await channel_sample.prepare()
             if speaker_panel and width_index == 0:
                 await click_visible_target(
                     cdp,
@@ -11941,6 +12246,11 @@ async def inspect_layouts(
                     cdp, backend, dictation_case, timeout_sec=args.page_timeout_sec
                 )
                 state["ok"] = state["ok"] and state["held"]["ok"]
+            if channel_sample:
+                state["youtubeChannels"] = await channel_sample.finish()
+                state["ok"] = state["ok"] and state["youtubeChannels"]["ok"]
+                if not last_width:
+                    backend.reset_channel_sample()
             if backend.media_help_case and last_width and not args.layout_end:
                 state["recovery"] = await exercise_media_help(cdp, backend, timeout_sec=args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["recovery"]["ok"]

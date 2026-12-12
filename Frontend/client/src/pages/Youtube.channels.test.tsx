@@ -112,6 +112,7 @@ it("previews only a verified video owner and never backdates a subscription to a
   expect(request).toHaveBeenCalledOnce();
   fireEvent.click(owner);
   const subscribe = await screen.findByRole("button", { name: "Subscribe in Scriber" });
+  expect(screen.getByLabelText("YouTube channel")).toHaveValue("");
   expect(screen.getByRole("link", { name: "Open Current name on YouTube" })).toHaveAttribute(
     "href",
     page(first, "").url,

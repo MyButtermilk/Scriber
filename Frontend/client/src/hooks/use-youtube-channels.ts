@@ -10,7 +10,7 @@ import {
 import { useYoutubeSessionOnly, useYoutubeSubscriptions, youtubeSubscriptions } from "@/lib/youtube-channel-store";
 
 type Selection = { channelId: string; preview?: YoutubeChannel };
-type ChannelRead = { preview: string } | { refresh: string[] };
+type ChannelRead = { preview: string; fromResult: boolean } | { refresh: string[] };
 type Progress = { lookup: boolean; total: number; completed: number };
 const parallelReads = 3;
 
@@ -97,6 +97,8 @@ export function useYoutubeChannels() {
           const channel = await fetchYoutubeChannel(source, signal);
           if (signal.aborted) return;
           const { channelId, title } = channel;
+          // A result click carries a machine ID, not text typed into the field.
+          if (lookup && read.fromResult) setQuery("");
           if (subscribed(channelId)) {
             youtubeSubscriptions.updateTitle(channelId, title);
             // updateTitle reconciles other windows before applying its edit.
@@ -108,6 +110,7 @@ export function useYoutubeChannels() {
           }
         } catch (error) {
           if (signal.aborted) return;
+          if (lookup && read.fromResult) setQuery(source); // Keep the failed lookup retryable.
           const code = error instanceof YoutubeChannelError ? error.code : "youtube_api_error";
           if (sharedFailures.has(code)) stopped = true;
           // Never retain raw input or an exception as diagnostic context.
@@ -140,16 +143,16 @@ export function useYoutubeChannels() {
     if (channelId && !pages.has(channelId) && navigator.onLine !== false) void load({ refresh: [channelId] });
   }
 
-  function preview(input = query) {
+  function preview(input = query, fromResult = false) {
     const source = youtubeChannelQuery(input) ?? input.trim();
     if (!source) return;
     if (isYoutubeChannelId(source) && subscribed(source)) {
       select(source);
       return;
     }
-    setQuery(source);
+    setQuery(fromResult ? "" : source);
     if (input !== query) setSelection(null);
-    void load({ preview: source });
+    void load({ preview: source, fromResult });
   }
 
   function subscribe() {

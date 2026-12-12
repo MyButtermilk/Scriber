@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CheckCheck, CircleAlert, ExternalLink, ListVideo, Plus, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { useI18n } from "@/i18n";
 import type { YoutubeChannels } from "@/hooks/use-youtube-channels";
@@ -24,6 +24,13 @@ function nameOf(channel: YoutubeSubscription | YoutubeChannel) {
 function ChannelProblems({ channels, offline }: ChannelProps & { offline: boolean }) {
   const { t, formatNumber } = useI18n();
   const { issues, subscriptions, pages } = channels;
+  const feedback = useRef<HTMLDivElement>(null);
+  const pending = !!channels.progress;
+  // A refresh can start far below the search field. Reveal its result once,
+  // without moving focus or scrolling through every failed channel in a batch.
+  useLayoutEffect(() => {
+    if (!pending && issues.size) feedback.current?.scrollIntoView?.({ block: "nearest" });
+  }, [issues, pending]);
   const groups = new Map<string, { recovery: MediaRecovery; rows: YoutubeSubscription[] }>();
   for (const [id, code] of issues) {
     const recovery = youtubeChannelRecovery(code);
@@ -35,7 +42,7 @@ function ChannelProblems({ channels, offline }: ChannelProps & { offline: boolea
   if (offline && !groups.size) groups.set("offline", { recovery: youtubeChannelRecovery("youtube_offline"), rows: [] });
   if (!groups.size) return null;
   return (
-    <div className="mb-5 space-y-3">
+    <div ref={feedback} className="mb-5 space-y-3">
       {[...groups.values()].map(({ recovery, rows }) => (
         <MediaHelp
           key={recovery.kind}
@@ -155,12 +162,17 @@ function ChannelHeader({ channels }: ChannelProps) {
   const heading = useRef<HTMLHeadingElement>(null);
   const { selected, previewChannel, subscriptions, progress } = channels;
   const channel = selected ?? previewChannel;
+  const header = useRef<HTMLElement>(null);
+  const channelId = channel?.channelId;
+  useLayoutEffect(() => {
+    if (channelId) header.current?.scrollIntoView?.({ block: "nearest" });
+  }, [channelId]);
   if (!channel) return null;
   const title = nameOf(channel);
   const link = youtubeChannelLink(channel.channelId);
   const full = !selected && subscriptions.length >= MAX_YOUTUBE_SUBSCRIPTIONS;
   return (
-    <header className="youtube-channel-header">
+    <header ref={header} className="youtube-channel-header">
       <div className="min-w-0">
         <p role="status">{selected ? t("Subscribed") : t("Channel preview")}</p>
         <h2 ref={heading} id="youtube-channel-heading" tabIndex={-1} className="font-heading">

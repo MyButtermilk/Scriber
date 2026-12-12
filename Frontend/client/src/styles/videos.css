@@ -388,6 +388,11 @@
   margin: 0;
 }
 
+.youtube-channel-header,
+.youtube-page .media-help {
+  scroll-margin-block: 1.25rem;
+}
+
 .youtube-channel-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -559,6 +564,16 @@
 }
 
 @media (forced-colors: active) {
+  .youtube-page .video-source-icon svg {
+    forced-color-adjust: none;
+    color: CanvasText;
+  }
+
+  .youtube-page .video-source-icon svg path {
+    fill: Canvas;
+    stroke: Canvas;
+  }
+
   .youtube-channel-link,
   .youtube-channel-header a {
     color: LinkText;

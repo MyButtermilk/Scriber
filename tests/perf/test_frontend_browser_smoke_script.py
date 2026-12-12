@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from aiohttp import ClientSession
 
 from scripts import smoke_frontend_browser
 
@@ -91,6 +92,77 @@ def test_empty_library_layout_omits_detail_and_interaction_scenarios() -> None:
     ):
         with pytest.raises(SystemExit):
             smoke_frontend_browser.parse_args(["--items", "0", *extra])
+
+
+@pytest.mark.asyncio
+async def test_channel_layout_has_an_isolated_post_fixture_and_no_implicit_transcriptions() -> None:
+    smoke = smoke_frontend_browser
+    args = smoke.parse_args(
+        [
+            "--layout",
+            "de-dark",
+            "--routes",
+            "/youtube#channels",
+            "--widths",
+            "320",
+            "390",
+            "1280",
+            "--accessibility",
+            "contrast",
+        ]
+    )
+    assert args.routes == ["/youtube#channels"] and args.widths == [320, 390, 1280]
+    backend = smoke.FrontendSmokeBackend(port=smoke.find_free_port(), item_count=1)
+    await backend.start()
+    try:
+        async with ClientSession(base_url=backend.base_url) as session:
+            route = "/api/youtube/channel"
+            async with session.get("/api/youtube/search", params={"q": smoke.CHANNEL_SEARCH}) as response:
+                hit = (await response.json())["items"][0]
+            assert hit["channelId"] == smoke.CHANNEL_ID
+            async with session.post(route, json={"source": hit["channelId"]}) as response:
+                assert response.headers["Cache-Control"] == "no-store"
+                assert (await response.json())["items"] == [hit]
+            async with session.post(route, json={"source": smoke.SECOND_CHANNEL_HANDLE}) as response:
+                second = await response.json()
+            assert second["channelId"] == smoke.SECOND_CHANNEL_ID
+            assert second["items"][0]["channelId"] == second["channelId"]
+            assert second["items"][0]["videoId"] != hit["videoId"]
+            backend.youtube_channel_publication = "2026-01-02T03:04:05.000Z"
+            async with session.post(route, json={"source": smoke.CHANNEL_ID}) as response:
+                fresh, existing = (await response.json())["items"]
+            assert existing == hit and fresh["publishedAt"] == backend.youtube_channel_publication
+            assert fresh["videoId"] != existing["videoId"]
+            backend.youtube_channel_offline = True
+            async with session.post(route, json={"source": smoke.CHANNEL_ID}) as response:
+                assert response.status == 502 and (await response.json())["code"] == "youtube_offline"
+            async with session.get(route) as response:
+                assert response.status == 405
+            async with session.post(route + "?source=unknown", json={"source": smoke.CHANNEL_ID}) as response:
+                assert response.status == 400
+            assert backend.youtube_channel_requests == [
+                smoke.CHANNEL_ID,
+                smoke.SECOND_CHANNEL_HANDLE,
+                smoke.CHANNEL_ID,
+                smoke.CHANNEL_ID,
+                "invalid",
+            ]
+            assert not backend.youtube_transcribe_requests
+    finally:
+        await backend.close()
+
+
+def test_channel_preview_requires_the_full_action_and_uncovered_error_before_test_scrolling() -> None:
+    placement = {
+        "height": 844,
+        "targets": {
+            "title": {"top": 785, "bottom": 827, "hit": True},
+            "subscribe": {"top": 838, "bottom": 878, "hit": True},
+            "help": {"top": -390, "bottom": -186, "hit": False},
+            "covered": {"top": 10, "bottom": 70, "hit": False},
+        },
+    }
+    assert smoke_frontend_browser.hidden_channel_targets(placement) == ["subscribe", "help", "covered"]
 
 
 def test_accessibility_checks_are_scoped_to_workspace_samples() -> None:
