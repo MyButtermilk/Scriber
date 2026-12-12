@@ -104,6 +104,21 @@ impl TrayPanelModel {
         }
     }
 
+    pub fn status_color(&self, pal: Palette) -> Rgb {
+        if self.recording_mode == "initializing" {
+            return pal.info;
+        }
+        if self.recording_active || self.recording_mode == "cleanup" {
+            return pal.danger;
+        }
+        match self.meeting_state {
+            Some(TrayMeetingState::Recording) => pal.danger,
+            Some(TrayMeetingState::Starting | TrayMeetingState::Processing) => pal.info,
+            None if self.recording_mode == "transcribing" => pal.info,
+            _ => pal.accent,
+        }
+    }
+
     pub fn begin_recent_refresh(&mut self) -> u64 {
         self.recent_revision = self.recent_revision.wrapping_add(1);
         self.recent_state = RecentState::Loading;
@@ -161,6 +176,7 @@ pub enum RowIcon {
     Calendar,
     Video,
     File,
+    Podcast,
     Clock,
     Copy,
     Window,
@@ -182,6 +198,7 @@ pub fn icon_glyph(icon: RowIcon) -> &'static str {
         RowIcon::Calendar => "\u{E787}",
         RowIcon::Video => "\u{E768}",
         RowIcon::File => "\u{E8A5}",
+        RowIcon::Podcast => "", // The radio arcs are drawn in the panel surface.
         RowIcon::Clock => "\u{E81C}",
         RowIcon::Copy => "\u{E8C8}",
         RowIcon::Window => "\u{E8A7}",
@@ -270,6 +287,20 @@ pub struct PanelLayout {
 
 type Rgb = (u8, u8, u8);
 
+const fn rgb(hex: u32) -> Rgb {
+    let [_, r, g, b] = hex.to_be_bytes();
+    (r, g, b)
+}
+
+fn mix(foreground: Rgb, background: Rgb, amount: f32) -> Rgb {
+    let channel = |a: u8, b: u8| (a as f32 * amount + b as f32 * (1.0 - amount)).round() as u8;
+    (
+        channel(foreground.0, background.0),
+        channel(foreground.1, background.1),
+        channel(foreground.2, background.2),
+    )
+}
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -285,40 +316,70 @@ pub struct Palette {
     pub accent_bg: Rgb,
     pub danger: Rgb,
     pub danger_bg: Rgb,
+    info: Rgb,
+    start: Rgb,
+    start_ink: Rgb,
+    stop_ink: Rgb,
+    success: Rgb,
+    success_bg: Rgb,
+    meetings: Rgb,
+    file: Rgb,
+    youtube: Rgb,
+    podcasts: Rgb,
 }
 
 pub fn palette_for_theme(dark: bool) -> Palette {
     if dark {
         Palette {
             dark,
-            bg: (30, 40, 50),
-            border_rgb: (58, 72, 83),
-            divider: (50, 64, 77),
-            text_primary: (244, 249, 250),
-            text_secondary: (174, 193, 205),
-            row_hover: (45, 59, 71),
-            badge_bg: (48, 65, 78),
-            badge_fg: (207, 223, 231),
-            accent: (142, 240, 218),
-            accent_bg: (26, 71, 72),
-            danger: (255, 158, 162),
-            danger_bg: (77, 42, 52),
+            bg: rgb(0x172635),
+            border_rgb: rgb(0x39444d),
+            divider: rgb(0x2a3948),
+            text_primary: rgb(0xe5e5df),
+            text_secondary: rgb(0xadbac6),
+            row_hover: rgb(0x1a2937),
+            badge_bg: rgb(0x233240),
+            badge_fg: rgb(0xe5e5df),
+            accent: rgb(0xf5b34f),
+            accent_bg: rgb(0x392b1b),
+            danger: rgb(0xff8b88),
+            danger_bg: rgb(0x432932),
+            info: rgb(0x92c6f0),
+            start: rgb(0xdb9941),
+            start_ink: rgb(0x07111d),
+            stop_ink: rgb(0x380c13),
+            success: rgb(0x79d6ab),
+            success_bg: rgb(0x20383a),
+            meetings: rgb(0x8dc8f3),
+            file: rgb(0x79d7c6),
+            youtube: rgb(0xff8676),
+            podcasts: rgb(0xf1ba9f),
         }
     } else {
         Palette {
             dark,
-            bg: (255, 255, 255),
-            border_rgb: (206, 219, 224),
-            divider: (214, 225, 230),
-            text_primary: (25, 39, 52),
-            text_secondary: (79, 98, 115),
-            row_hover: (236, 242, 245),
-            badge_bg: (237, 243, 246),
-            badge_fg: (49, 71, 89),
-            accent: (9, 93, 88),
-            accent_bg: (220, 244, 239),
-            danger: (177, 32, 54),
-            danger_bg: (255, 234, 237),
+            bg: rgb(0xffffff),
+            border_rgb: rgb(0xcbc9c7),
+            divider: rgb(0xe1dede),
+            text_primary: rgb(0x26303d),
+            text_secondary: rgb(0x595f68),
+            row_hover: rgb(0xf1f0ee),
+            badge_bg: rgb(0xe9e7e4),
+            badge_fg: rgb(0x26303d),
+            accent: rgb(0x865000),
+            accent_bg: rgb(0xffeac5),
+            danger: rgb(0xaf253a),
+            danger_bg: rgb(0xffe7ea),
+            info: rgb(0x235f88),
+            start: rgb(0xffa518),
+            start_ink: rgb(0x26303d),
+            stop_ink: rgb(0xffffff),
+            success: rgb(0x186744),
+            success_bg: rgb(0xe8f0ec),
+            meetings: rgb(0x205c8a),
+            file: rgb(0x0e6864),
+            youtube: rgb(0xb3271d),
+            podcasts: rgb(0x814134),
         }
     }
 }
@@ -370,8 +431,12 @@ impl PanelRow {
 
     pub fn foreground(&self, hovered: bool, pal: Palette) -> Rgb {
         match self.variant {
-            RowVariant::Primary | RowVariant::DangerPrimary => (255, 255, 255),
-            RowVariant::Success | RowVariant::Update => pal.accent,
+            RowVariant::Primary if self.icon == RowIcon::Calendar => rgb(0x0c2439),
+            RowVariant::Primary => pal.start_ink,
+            RowVariant::DangerPrimary => pal.stop_ink,
+            RowVariant::Success => pal.success,
+            RowVariant::Update if hovered => pal.start_ink,
+            RowVariant::Update => pal.accent,
             RowVariant::Destructive if hovered => pal.danger,
             RowVariant::Muted => pal.text_secondary,
             _ => pal.text_primary,
@@ -379,27 +444,33 @@ impl PanelRow {
     }
 
     pub fn icon_color(&self, hovered: bool, pal: Palette) -> Rgb {
-        match self.variant {
-            RowVariant::Primary => (152, 246, 222),
-            RowVariant::Normal => pal.text_secondary,
-            _ => self.foreground(hovered, pal),
+        if self.variant != RowVariant::Normal {
+            return self.foreground(hovered, pal);
+        }
+        match self.icon {
+            RowIcon::Calendar => pal.meetings,
+            RowIcon::File => pal.file,
+            RowIcon::Video => pal.youtube,
+            RowIcon::Podcast => pal.podcasts,
+            _ => pal.text_secondary,
         }
     }
 
     fn background(&self, hovered: bool, pal: Palette) -> Option<Rgb> {
+        let action = |color| {
+            if hovered {
+                mix(pal.text_primary, color, 0.08)
+            } else {
+                color
+            }
+        };
         match self.variant {
-            RowVariant::Primary => Some(if hovered { (9, 97, 96) } else { (12, 70, 78) }),
-            RowVariant::DangerPrimary => Some(if hovered {
-                (151, 26, 48)
-            } else {
-                (178, 32, 55)
-            }),
-            RowVariant::Update if hovered => Some(if pal.dark {
-                (25, 89, 90)
-            } else {
-                (200, 235, 229)
-            }),
-            RowVariant::Update | RowVariant::Success => Some(pal.accent_bg),
+            RowVariant::Primary if self.icon == RowIcon::Calendar => Some(action(rgb(0xacdbff))),
+            RowVariant::Primary => Some(action(pal.start)),
+            RowVariant::DangerPrimary => Some(action(pal.danger)),
+            RowVariant::Update if hovered => Some(pal.start),
+            RowVariant::Update => Some(pal.accent_bg),
+            RowVariant::Success => Some(pal.success_bg),
             RowVariant::Destructive if hovered => Some(pal.danger_bg),
             _ => hovered.then_some(pal.row_hover),
         }
@@ -524,6 +595,7 @@ fn main_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
                 "YouTube transcription"
             },
         ),
+        PanelRow::new("open_podcasts", Podcast, "Podcasts"),
         recent,
         PanelRow::new(
             "show_window",
@@ -649,7 +721,7 @@ fn recent_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
 // The card fits between the tray and the top of the selected monitor, even
 // at high display scaling. Keep the primary action and footer fixed when
 // update availability changes. Only the middle rows share the remaining space.
-const MAIN_HEIGHT: f32 = 572.0;
+const MAIN_HEIGHT: f32 = 600.0;
 const MIN_CARD_HEIGHT: f32 = 422.0;
 const ROW_GAP: f32 = 2.0;
 const GROUP_GAP: f32 = 10.0;
@@ -685,11 +757,15 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView, max_height: f32
             layout.rows[0].set_rect(top, 46.0);
             let mut y = top + 46.0 + ROW_GAP;
             let middle = &mut layout.rows[1..footer_idx];
-            let step = (footer_y - y - 3.0 * GROUP_GAP) / middle.len() as f32;
+            // Tight work areas still need ten middle rows when an update is
+            // offered. Take the space from dividers, not the click targets.
+            let count = middle.len() as f32;
+            let group_gap = ((footer_y - y - count * (24.0 + ROW_GAP)) / 3.0).clamp(2.0, GROUP_GAP);
+            let step = (footer_y - y - 3.0 * group_gap) / count;
             for row in middle {
                 if matches!(row.action.as_str(), "__view_recent" | "open_settings") {
-                    layout.dividers.push(y + GROUP_GAP * 0.5);
-                    y += GROUP_GAP;
+                    layout.dividers.push(y + group_gap * 0.5);
+                    y += group_gap;
                 }
                 if step - ROW_GAP < 38.0 && row.action == "check_updates" && !row.detail.is_empty()
                 {
@@ -698,7 +774,7 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView, max_height: f32
                 row.set_rect(y, step - ROW_GAP);
                 y += step;
             }
-            layout.dividers.push(footer_y - GROUP_GAP * 0.5);
+            layout.dividers.push(footer_y - group_gap * 0.5);
         }
         TrayPanelView::Recent => {
             layout.back_rect = Some((CARD_INSET, top, 32.0, 32.0));
@@ -894,6 +970,25 @@ impl<'a> DibCanvas<'a> {
         }
     }
 
+    /// The podcast shortcut uses the same dot and two pairs of arcs as
+    /// the sidebar, including on machines without a broadcast font glyph.
+    fn draw_radio(&mut self, (cx, cy): (f32, f32), scale: f32, ink: Rgb) {
+        let span = 9.0 * scale + 1.0;
+        for y in (cy - span).floor() as i32..(cy + span).ceil() as i32 {
+            let dy = (y as f32 + 0.5 - cy).abs();
+            for x in (cx - span).floor() as i32..(cx + span).ceil() as i32 {
+                let dx = (x as f32 + 0.5 - cx).abs();
+                let radius = (dx * dx + dy * dy).sqrt();
+                let band = (radius - 4.5 * scale)
+                    .abs()
+                    .min((radius - 7.7 * scale).abs());
+                let arcs = (0.72 * scale - band).min((dx - dy) * std::f32::consts::FRAC_1_SQRT_2);
+                let dot = 1.55 * scale - radius;
+                self.blend_px(x, y, ink, 0.5 + arcs.max(dot));
+            }
+        }
+    }
+
     fn blit_app_logo(&mut self, center: (f32, f32), icon_size: f32) {
         let (cx, cy) = center;
         let icon_rgba = include_bytes!("../icons/window-icon.rgba");
@@ -1064,19 +1159,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
     let logo_center = (ox + (CARD_INSET + 19.0) * s, oy + (CARD_INSET + 20.0) * s);
     canvas.blit_app_logo(logo_center, 35.0 * s);
 
-    let status_rgb = if ctx.model.recording_mode == "initializing" {
-        if pal.dark {
-            (254, 195, 106)
-        } else {
-            (164, 86, 0)
-        }
-    } else if ctx.model.recording_active
-        || ctx.model.meeting_state == Some(TrayMeetingState::Recording)
-    {
-        pal.danger
-    } else {
-        pal.accent
-    };
+    let status_rgb = ctx.model.status_color(pal);
     let center = (
         ox + (LOGICAL_WIDTH - CARD_INSET - 101.0) * s,
         oy + (CARD_INSET + 20.0) * s,
@@ -1124,17 +1207,24 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
             canvas.fill_rounded_rect((rx, ry, rw, rh), ROW_RADIUS * s, bg, 1.0);
         }
 
+        if row.icon == RowIcon::Podcast {
+            canvas.draw_radio(
+                (rx + 21.0 * s, ry + rh * 0.5),
+                s,
+                row.icon_color(is_hovered, pal),
+            );
+        }
         if let Some((bx, by, bw, bh)) = shortcut_badge_rect(row, s) {
             let is_colored = matches!(row.variant, RowVariant::Primary | RowVariant::DangerPrimary);
             canvas.fill_rounded_rect(
                 (bx, by, bw, bh),
                 6.0 * s,
                 if is_colored {
-                    (255, 255, 255)
+                    row.foreground(is_hovered, pal)
                 } else {
                     pal.badge_bg
                 },
-                if is_colored { 0.12 } else { 1.0 },
+                if is_colored { 0.08 } else { 1.0 },
             );
         }
     }
@@ -1186,6 +1276,76 @@ mod tests {
         assert_eq!(layout.rows[0].shortcut, "Strg+Shift+D");
         assert!(layout.rows.iter().any(|r| r.action == "check_updates"));
         assert_eq!(layout.rows.last().unwrap().action, "quit");
+    }
+
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        fn linear(value: u8) -> f32 {
+            let v = f32::from(value) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let luminance = |(r, g, b)| 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn labels_shortcuts_and_icons_stay_legible_for_each_primary_action() {
+        for pal in [palette_for_theme(false), palette_for_theme(true)] {
+            for (recording_mode, expected) in [
+                ("initializing", pal.info),
+                ("transcribing", pal.info),
+                ("cleanup", pal.danger),
+                ("idle", pal.accent),
+            ] {
+                let model = TrayPanelModel {
+                    recording_mode: recording_mode.into(),
+                    recording_active: false,
+                    ..sample_model()
+                };
+                assert_eq!(model.status_color(pal), expected);
+                assert!(contrast(expected, pal.bg) >= 4.5);
+            }
+            for (recording_active, meeting_state) in [
+                (false, None),
+                (true, None),
+                (false, Some(TrayMeetingState::Paused)),
+            ] {
+                let model = TrayPanelModel {
+                    recording_active,
+                    meeting_state,
+                    update_available: true,
+                    ..sample_model()
+                };
+                assert!(contrast(model.status_color(pal), pal.bg) >= 4.5);
+                for row in main_actions(&model) {
+                    for hovered in [false, true] {
+                        let bg = row.background(hovered, pal).unwrap_or(pal.bg);
+                        let ink = row.foreground(hovered, pal);
+                        assert!(contrast(ink, bg) >= 4.5, "label: {}", row.action);
+                        assert!(
+                            contrast(row.icon_color(hovered, pal), bg) >= 3.0,
+                            "icon: {}",
+                            row.action
+                        );
+                        if !row.shortcut.is_empty() {
+                            let ratio = if matches!(
+                                row.variant,
+                                RowVariant::Primary | RowVariant::DangerPrimary
+                            ) {
+                                contrast(ink, mix(ink, bg, 0.08))
+                            } else {
+                                contrast(pal.badge_fg, pal.badge_bg)
+                            };
+                            assert!(ratio >= 4.5, "shortcut: {}", row.action);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

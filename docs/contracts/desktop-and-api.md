@@ -107,11 +107,16 @@
   the particular opening and selection. Empty and unavailable transcripts are
   disabled, and a failed recent-history request offers a retry. The native
   update action opens the Updates section without installing anything.
+  The classic menu and both panels expose Meetings, File, YouTube, Podcasts
+  and Settings. Keep the menu IDs, action IDs and destination paths together
+  in `TRAY_PAGES`. Opening a workspace does not start recording or submit a
+  transcription. During a meeting, its action opens the current session and
+  dictation stays unavailable while it owns audio.
 - The separate tray WebView fallback keeps all actions visible without a scroll
   container. Create it asynchronously and serialize competing show requests.
   Rows share available height and supplementary descriptions collapse first.
   Use `scripts\project-python.cmd scripts\smoke_frontend_browser.py --layout de-dark --auxiliary-windows`
-  for normal, update, error and recent views at 386 × 668, 560 and 480 logical
+  for idle, meeting, update, error and recent views at 386 × 668, 560 and 480 logical
   pixels. This check simulates Tauri events in Chrome. It covers the fallback
   only. Arrow keys, Home and End skip disabled targets. Entering history and
   returning restore focus. Invalidate delayed hides on navigation or reopening

@@ -7,7 +7,7 @@ const ENERGY_PILL_BACKGROUND = [
   "linear-gradient(90deg, #07131f 0%, #0a1c2d 28%, #0d263b 62%, #071522 100%)",
 ].join(", ");
 export const overlayBackground: Record<OverlayVisualizerStyle, string> = {
-  bars: "linear-gradient(90deg, #092327, #0f363b, #092327)",
+  bars: "linear-gradient(90deg, #101e2d, #233344, #101e2d)",
   blue_wave:
     "linear-gradient(180deg, #88c8fa26, #ebfcff00 38%, #ebfcff00 81%, #020b1555), radial-gradient(ellipse 53% 82% at 59% 50%, #072949, #041c32 65%, #051321)",
   energy_wave: ENERGY_PILL_BACKGROUND,
@@ -16,9 +16,9 @@ export const overlayBackground: Record<OverlayVisualizerStyle, string> = {
 
 // Match the native Windows indicator. Precompute this short ramp once so
 // the canvas and the settings preview use the same colors on every frame.
-const LOW = [54, 164, 163];
-const MID = [85, 219, 201];
-const HIGH = [180, 249, 215];
+const LOW = [222, 128, 45];
+const MID = [255, 173, 51];
+const HIGH = [255, 229, 169];
 const STEPS = 128;
 
 const palette = Array.from({ length: STEPS }, (_, index) => {

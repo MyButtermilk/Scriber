@@ -415,14 +415,12 @@ fn is_shell_menu_item(item_id: &str) -> bool {
         MENU_ITEM_SHOW_WINDOW
             | MENU_ITEM_START_LIVE
             | MENU_ITEM_STOP_LIVE
-            | MENU_ITEM_YOUTUBE
-            | MENU_ITEM_FILE
-            | MENU_ITEM_SETTINGS
             | MENU_ITEM_INSTALL_UPDATE
             | MENU_ITEM_RESTART_BACKEND
             | MENU_ITEM_REFRESH_RECENT
             | MENU_ITEM_QUIT
-    ) || item_id.starts_with(MENU_ITEM_COPY_TRANSCRIPT_PREFIX)
+    ) || TRAY_PAGES.iter().any(|page| page.menu_id == item_id)
+        || item_id.starts_with(MENU_ITEM_COPY_TRANSCRIPT_PREFIX)
 }
 
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
@@ -461,12 +459,6 @@ fn build_native_tray_menu<R: Runtime>(
     } else {
         "No recent transcripts"
     };
-    let file_label = if is_de {
-        "Datei transkribieren"
-    } else {
-        "Transcribe file"
-    };
-    let settings_label = if is_de { "Einstellungen" } else { "Settings" };
     let update_label = if is_de {
         "Update anzeigen"
     } else {
@@ -533,27 +525,15 @@ fn build_native_tray_menu<R: Runtime>(
     menu.append(&recent_submenu)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
 
-    menu.append(&MenuItem::with_id(
-        app,
-        MENU_ITEM_YOUTUBE,
-        "YouTube",
-        true,
-        None::<&str>,
-    )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        MENU_ITEM_FILE,
-        file_label,
-        true,
-        None::<&str>,
-    )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        MENU_ITEM_SETTINGS,
-        settings_label,
-        true,
-        None::<&str>,
-    )?)?;
+    for page in TRAY_PAGES {
+        menu.append(&MenuItem::with_id(
+            app,
+            page.menu_id,
+            if is_de { page.label_de } else { page.label },
+            true,
+            None::<&str>,
+        )?)?;
+    }
     if status.update_available {
         menu.append(&MenuItem::with_id(
             app,

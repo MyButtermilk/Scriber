@@ -614,6 +614,14 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
         return;
     }
 
+    if let Some(page) = TRAY_PAGES.iter().find(|page| page.menu_id == item_id) {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = show_main_window_path(&app, page.path);
+        });
+        return;
+    }
+
     match item_id {
         MENU_ITEM_SHOW_WINDOW => {
             let app = app.clone();
@@ -634,24 +642,6 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
                 if let Err(err) = command.send(&app) {
                     write_shell_log(&format!("live recording tray action failed: {err}"));
                 }
-            });
-        }
-        MENU_ITEM_YOUTUBE => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/youtube");
-            });
-        }
-        MENU_ITEM_FILE => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/file");
-            });
-        }
-        MENU_ITEM_SETTINGS => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/settings");
             });
         }
         MENU_ITEM_INSTALL_UPDATE => {
@@ -757,26 +747,15 @@ fn show_main_window_path<R: Runtime>(app: &AppHandle<R>, path: &str) -> Result<(
 }
 
 fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<(), String> {
+    let action = action.trim();
     if let Some(command) = TrayMicCommand::from_action(action) {
         return command.send(app);
     }
-    match action.trim() {
-        "open_meetings" => {
-            show_main_window_path(app, "/meetings")?;
-            hide_tray_panel_for_app(app)
-        }
-        "open_youtube" => {
-            show_main_window_path(app, "/youtube")?;
-            hide_tray_panel_for_app(app)
-        }
-        "open_file" => {
-            show_main_window_path(app, "/file")?;
-            hide_tray_panel_for_app(app)
-        }
-        "open_settings" => {
-            show_main_window_path(app, "/settings")?;
-            hide_tray_panel_for_app(app)
-        }
+    if let Some(page) = TRAY_PAGES.iter().find(|page| page.action == action) {
+        show_main_window_path(app, page.path)?;
+        return hide_tray_panel_for_app(app);
+    }
+    match action {
         "check_updates" => {
             check_for_updates_from_tray(app);
             Ok(())

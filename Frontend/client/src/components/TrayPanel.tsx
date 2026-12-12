@@ -15,6 +15,7 @@ import {
   LogOut,
   Mic,
   MonitorUp,
+  Radio,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -73,6 +74,7 @@ type TrayActionId =
   | "open_meetings"
   | "open_youtube"
   | "open_file"
+  | "open_podcasts"
   | "show_window"
   | "open_settings"
   | "restart_app"
@@ -81,6 +83,10 @@ type TrayActionId =
 
 function transcriptTypeLabel(type: TranscriptType | string | undefined, t: Translate): string {
   switch (type) {
+    case "meeting":
+      return t("Meeting");
+    case "podcast":
+      return "Podcast";
     case "youtube":
       return "YouTube";
     case "file":
@@ -120,22 +126,22 @@ function compactTranscriptDetail(
     .join(" • ");
 }
 
-function statusLabel(status: TrayStatus, ready: boolean, t: Translate): string {
-  if (status.recordingMode === "cleanup") return t("Stopping");
-  if (status.recordingMode === "initializing") return t("Starting");
-  if (status.recordingActive) return t("Recording");
+function trayIndicator(status: TrayStatus, ready: boolean, t: Translate) {
+  if (status.recordingMode === "cleanup") return { text: t("Stopping"), phase: "recording" };
+  if (status.recordingMode === "initializing") return { text: t("Starting"), phase: "pending" };
+  if (status.recordingActive) return { text: t("Recording"), phase: "recording" };
   switch (status.meetingState) {
     case "starting":
-      return t("Starting");
+      return { text: t("Starting"), phase: "pending" };
     case "recording":
-      return t("Meeting");
+      return { text: t("Meeting"), phase: "recording" };
     case "paused":
-      return t("Paused");
+      return { text: t("Paused"), phase: "paused" };
     case "processing":
-      return t("Processing");
+      return { text: t("Processing"), phase: "pending" };
   }
-  if (status.recordingMode === "transcribing") return t("Transcribing");
-  return ready ? t("Ready") : t("Starting");
+  if (status.recordingMode === "transcribing") return { text: t("Transcribing"), phase: "pending" };
+  return ready ? { text: t("Ready"), phase: "ready" } : { text: t("Starting"), phase: "pending" };
 }
 
 function TrayRow({
@@ -145,6 +151,7 @@ function TrayRow({
   shortcut,
   onClick,
   variant = "default",
+  accent,
   className,
   disabled = false,
   loading = false,
@@ -156,6 +163,7 @@ function TrayRow({
   shortcut?: string;
   onClick?: () => void;
   variant?: "default" | "primary" | "danger" | "update" | "copied";
+  accent?: "voice" | "meetings" | "file" | "youtube" | "podcasts";
   className?: string;
   disabled?: boolean;
   loading?: boolean;
@@ -168,6 +176,7 @@ function TrayRow({
       onClick={onClick}
       disabled={disabled || !onClick}
       data-variant={variant}
+      data-page-accent={accent}
       className={cn("tray-action-row", className, opensRecent && "tray-recent-open")}
       title={[label, shortcut, detail].filter(Boolean).join(" · ")}
     >
@@ -647,6 +656,7 @@ export default function TrayPanel() {
     }
   };
 
+  const indicator = trayIndicator(status, backendReady, t);
   const checkingDetail = checkingUpdates
     ? t("Checking GitHub")
     : updateCheckMessage && t(updateCheckMessage.source, updateCheckMessage.values);
@@ -667,12 +677,8 @@ export default function TrayPanel() {
           <img src={isDark ? "/favicon-dark.svg" : "/favicon.svg"} alt="" draggable={false} width="36" height="36" />
           <h1>Scriber</h1>
           {appVersion && <span className="tray-version">v{appVersion.replace(/^v/i, "")}</span>}
-          <span
-            className="tray-state"
-            data-recording={status.recordingActive || status.meetingState === "recording"}
-            role="status"
-          >
-            {statusLabel(status, backendReady, t)}
+          <span className="tray-state" data-phase={indicator.phase} role="status">
+            {indicator.text}
           </span>
         </header>
 
@@ -682,6 +688,7 @@ export default function TrayPanel() {
               <TrayRow
                 key={micAction}
                 icon={status.recordingActive ? Square : Mic}
+                accent="voice"
                 label={
                   status.recordingMode === "cleanup"
                     ? t("Retry stop")
@@ -699,13 +706,30 @@ export default function TrayPanel() {
               />
               <TrayRow
                 icon={CalendarClock}
+                accent="meetings"
                 label={status.meetingState ? t("Open meeting") : t("Meetings")}
                 variant={meetingOwnsMic ? "primary" : "default"}
                 shortcut={meetingShortcut}
                 onClick={() => void runAction("open_meetings")}
               />
-              <TrayRow icon={FileAudio} label={t("Transcribe File")} onClick={() => void runAction("open_file")} />
-              <TrayRow icon={Video} label={t("YouTube Transcription")} onClick={() => void runAction("open_youtube")} />
+              <TrayRow
+                icon={FileAudio}
+                accent="file"
+                label={t("Transcribe File")}
+                onClick={() => void runAction("open_file")}
+              />
+              <TrayRow
+                icon={Video}
+                accent="youtube"
+                label={t("YouTube Transcription")}
+                onClick={() => void runAction("open_youtube")}
+              />
+              <TrayRow
+                icon={Radio}
+                accent="podcasts"
+                label={t("Podcasts")}
+                onClick={() => void runAction("open_podcasts")}
+              />
               <hr />
               <TrayRow
                 icon={Clock3}

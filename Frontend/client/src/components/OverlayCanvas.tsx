@@ -15,7 +15,7 @@ export type VisualizerProps = VisualizerInput & {
   height: number;
 };
 
-type Draw = (level: number, now: number, deltaMs: number, reducedMotion: boolean) => void | boolean;
+type Draw = (level: number, now: number, deltaMs: number, reducedMotion: boolean) => void;
 
 export type CreateRenderer = (surface: {
   ctx: CanvasRenderingContext2D;
@@ -97,8 +97,8 @@ export default function OverlayCanvas({
       const reduced = motion.matches;
       const target = meter.level;
       const advance = reduced ? advanceReducedMotionEnvelope : advanceVisualizerEnvelope;
-      // Bars already apply their own rise and fall to each individual level.
-      envelope = bars ? target : advance(envelope, target, deltaMs);
+      // Like the native overlay, reduced-motion bars only repaint on input.
+      envelope = bars && reduced ? target : advance(envelope, target, deltaMs);
       const settled = Math.abs(envelope - target) < OVERLAY_SETTLED_LEVEL;
       if (settled) envelope = target;
       const interval = reduced ? 100 : 1000 / 60;
@@ -106,10 +106,10 @@ export default function OverlayCanvas({
       nextFrame += (Math.floor((deadline - nextFrame) / interval) + 1) * interval;
 
       ctx.clearRect(0, 0, canvas.width / pixelRatio, canvas.height / pixelRatio);
-      const barsFalling = render(envelope, now, deltaMs, reduced) === false;
+      render(envelope, now, deltaMs, reduced);
       // After silence or a steady reduced-motion frame, wait for the next
       // signal or display change instead of polling on every refresh.
-      if (!settled || (!reduced && (target > 0 || barsFalling))) schedule();
+      if (!settled || (!reduced && target > 0)) schedule();
     };
 
     resize();

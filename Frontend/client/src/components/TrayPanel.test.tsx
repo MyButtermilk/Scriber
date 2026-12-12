@@ -447,6 +447,8 @@ it("defers installer restarts during dictation and transcription without hiding 
           payload: { ...mocks.ready, recordingMode, recordingActive },
         }),
       );
+      const phase = recordingMode === "idle" ? "ready" : recordingMode === "recording" ? "recording" : "pending";
+      expect(view.getByRole("status")).toHaveAttribute("data-phase", phase);
       if (recordingMode === "idle") {
         expect(install).toBeEnabled();
       } else {
@@ -707,6 +709,7 @@ it("keeps every tray action name unchanged", async () => {
       [/Meetings/, "open_meetings"],
       [/YouTube Transcription/, "open_youtube"],
       [/Transcribe File/, "open_file"],
+      [/^Podcasts$/, "open_podcasts"],
       [/Open Main Window/, "show_window"],
       [/^Settings$/, "open_settings"],
       [/Restart Backend/, "restart_backend"],

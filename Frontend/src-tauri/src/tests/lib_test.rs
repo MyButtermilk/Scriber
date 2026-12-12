@@ -2116,6 +2116,23 @@ fn shell_menu_item_filter_accepts_only_owned_items() {
 }
 
 #[test]
+fn classic_menu_and_tray_panel_open_the_same_workspaces() {
+    use super::win32_tray_panel_render::{build_layout, TrayPanelModel, TrayPanelView};
+
+    let panel = build_layout(&TrayPanelModel::default(), TrayPanelView::Main, 480.0);
+    for section in ["meetings", "file", "youtube", "podcasts", "settings"] {
+        let action = format!("open_{section}");
+        let page = super::TRAY_PAGES.iter().find(|page| page.action == action).unwrap();
+        assert_eq!(page.path, format!("/{section}"));
+        assert_eq!(page.menu_id, format!("scriber-open-{section}"));
+        assert!(is_shell_menu_item(page.menu_id));
+        assert!(!is_shell_menu_item(&action));
+        assert_eq!(panel.action(panel.target_for(&action)), Some(action.as_str()));
+    }
+    assert!(!is_shell_menu_item("scriber-open-unknown"));
+}
+
+#[test]
 fn tray_previews_stay_plain_and_only_current_available_text_can_be_copied() {
     let payload = serde_json::json!({"items":[
         {"id":"../unsafe","status":"completed","preview":"ignored"},

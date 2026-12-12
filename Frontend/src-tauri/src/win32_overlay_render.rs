@@ -490,7 +490,7 @@ fn gradient(x: f32, middle: f32, start: Rgb, center: Rgb, end: Rgb) -> Rgb {
 
 fn pill_color(style: VisualizerStyle, x: f32, y: f32) -> Rgb {
     match style {
-        VisualizerStyle::Bars => mix([9., 35., 39.], [15., 54., 59.], 1.0 - (x - 0.5).abs() * 2.0),
+        VisualizerStyle::Bars => mix(rgb(0x101e2d), rgb(0x233344), 1.0 - (x - 0.5).abs() * 2.0),
         VisualizerStyle::BlueWave => {
             let gx = (x - 0.59) / 0.53;
             let gy = (y - 0.50) / 0.82;
@@ -1232,13 +1232,7 @@ fn render_bars_visualizer(
 
         let min_half_h = 2.0 * g.scale;
         let half_h = (min_half_h + amp * (max_half_h - min_half_h)).max(bar_half_w);
-        let [br, bg, bb] = gradient(
-            amp,
-            0.45,
-            [54., 164., 163.],
-            [85., 219., 201.],
-            [180., 249., 215.],
-        );
+        let [br, bg, bb] = gradient(amp, 0.45, rgb(0xde802d), rgb(0xffad33), rgb(0xffe5a9));
 
         let x0 = ((bar_cx - bar_half_w - 1.2).floor() as i32).max(0);
         let x1 = ((bar_cx + bar_half_w + 1.2).ceil() as i32).min(width - 1);
@@ -1341,7 +1335,7 @@ fn render_left_emblem(
                         let angle = dy.atan2(dx) - phase * 5.2;
                         let arc = (0.5 + 0.5 * angle.cos()).powf(1.6);
                         let (rr, rg, rb) = match frame.style {
-                            VisualizerStyle::Bars => (145.0, 244.0, 209.0),
+                            VisualizerStyle::Bars => (255.0, 202.0, 116.0),
                             VisualizerStyle::BlueWave => (136.0, 234.0, 255.0),
                             VisualizerStyle::EnergyWave => (255.0, 238.0, 200.0),
                             VisualizerStyle::BlueFlame => (147.0, 197.0, 253.0),
@@ -1654,6 +1648,36 @@ mod tests {
             assert!(
                 center_alpha > 200,
                 "center alpha was {center_alpha} for {style:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn amber_bar_heights_match_the_settings_sample() {
+        // Count actual pixels on the central bar at 3x, allowing for antialiasing.
+        let mut pixels = vec![0_u8; 732 * 216 * 4];
+        for (bar_count, expected) in [(16, 23.374), (45, 19.72), (128, 16.388)] {
+            let frame = RenderFrameParams {
+                content: OverlayContent::Recording,
+                style: VisualizerStyle::Bars,
+                bar_count,
+                phase: 1.37,
+                envelope: 0.9,
+                stop_hover_alpha: 0.0,
+            };
+            render_pill_pixels_styled(&mut pixels, 732, 216, &frame);
+            let step = 540.0 / bar_count as f32;
+            let x = (96.0 + (bar_count / 2) as f32 * step + step / 2.0) as usize;
+            let height = pixels
+                .chunks_exact(732 * 4)
+                .filter(|row| {
+                    let [b, g, r] = [row[x * 4], row[x * 4 + 1], row[x * 4 + 2]];
+                    r > 140 && r > g && g > b
+                })
+                .count() as f32;
+            assert!(
+                (height - expected * 3.0).abs() <= 1.5,
+                "bars={bar_count}, height={height}"
             );
         }
     }

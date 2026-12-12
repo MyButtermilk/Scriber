@@ -208,6 +208,28 @@ it("draws four static setting samples and updates only the bars when the count c
   expect(requestAnimationFrame).not.toHaveBeenCalled();
 });
 
+it.each([
+  [16, 4, 23.374],
+  [45, 2.88, 19.72],
+  [128, 1.1, 16.388],
+])("matches Win32 bar spacing, radius and signal for the %i-bar sample", (count, width, middleHeight) => {
+  const { context } = drawingHarness();
+  render(<RecordingVisualizer style="bars" preview barCount={count} />);
+  const bars = vi.mocked(context.roundRect).mock.calls;
+  expect(bars).toHaveLength(count);
+  const middle = Math.floor(count / 2);
+  expect(bars[middle][3]).toBeCloseTo(middleHeight, 2);
+  bars.forEach(([x, y, w, h, radius], index) => {
+    expect(x + w / 2).toBeCloseTo(16 + ((index + 0.5) * 180) / count);
+    expect(y + h / 2).toBeCloseTo(22);
+    expect(w).toBeCloseTo(width);
+    expect(radius).toBeCloseTo(width / 2);
+  });
+  const [red, green, blue] = String(context.fillStyle).match(/\d+/g)!.map(Number);
+  expect(red).toBeGreaterThan(green);
+  expect(green).toBeGreaterThan(blue);
+});
+
 it("draws the configured bars once per frame without catching up missed frames", () => {
   const { frame, context } = drawingHarness();
   const url = window.location.href;

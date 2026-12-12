@@ -12,7 +12,7 @@
   forced-color-adjust: none;
 }
 .native-recording-pill[data-visualizer-style="bars"] {
-  --indicator: #91f4d1;
+  --indicator: #ffca74;
 }
 .native-recording-pill[data-visualizer-style="energy_wave"] {
   --indicator: #ffeec8;

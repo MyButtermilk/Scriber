@@ -9657,6 +9657,12 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   const edge = pane.querySelector('.tray-panel-error') ?? pane.querySelector('.tray-panel-footer button:last-child');
   const panel = getComputedStyle(pane);
   const surface = panel.backgroundColor;
+  const accents = buttons.filter(node=>node.dataset.pageAccent).map(node=>{
+    const row=getComputedStyle(node), icon=node.querySelector('svg');
+    return {section:node.dataset.pageAccent, enabled:!node.disabled, text:row.color,
+      icon:icon && getComputedStyle(icon).color,
+      background:row.backgroundColor==='rgba(0, 0, 0, 0)' ? surface : row.backgroundColor};
+  });
   let aligned=true;
   if (edge) {
     const outer=pane.getBoundingClientRect(), inner=edge.getBoundingClientRect();
@@ -9671,7 +9677,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
       box.height<24 || box.width<24 || (!button.disabled && !button.contains(center));
   });
   const {pageErrors,unhandledRejections}=window.__scriberSmoke;
-  return {aligned, count:buttons.length, width:innerWidth,height:innerHeight,
+  return {aligned, accents, count:buttons.length, width:innerWidth,height:innerHeight,
     labelOverflow:labelOverflow.map(item=>item.innerText),darkSurface:(red+green+blue)/3<128,
     installerEnabled:!!document.querySelector('.tray-panel-update:enabled'),
     theme:document.documentElement.classList.contains('dark')?'dark':'light',locale:document.documentElement.lang,
@@ -9693,6 +9699,15 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
             )
+            rows = state["accents"]
+            sections = [] if name == "recent" else ["voice", "meetings", "file", "youtube", "podcasts"]
+            state["ok"] = state["ok"] and [row["section"] for row in rows] == sections
+            for row in rows:
+                if row["enabled"]:
+                    label = text_contrast(row["text"], row["background"], 1) or 0
+                    icon = text_contrast(row["icon"] or "", row["background"], 1) or 0
+                    row.update(labelContrast=round(label, 2), iconContrast=round(icon, 2))
+                    state["ok"] = state["ok"] and label >= 4.5 and icon >= 3
             state["screenshot"] = await capture_page_screenshot(
                 cdp, output_dir=output, label=f"tray-{name}-{height}-{args.layout}", reset_scroll=False
             )
@@ -9706,7 +9721,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
         timeout_sec=args.page_timeout_sec,
         expression="""(() => ({ok:document.querySelector('.tray-panel-actions')?.innerText.includes('F9')}))()""",
     )
-    await tray_view("main", 11)
+    await tray_view("main", 12)
     await cdp.evaluate(
         """window.__nativeFixture.send('scriber-tray-status',{recordingActive:false,recordingMode:'idle',meetingState:'paused',updateAvailable:true,updateVersion:'0.5.157'})"""
     )
@@ -9724,7 +9739,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             buttons[1]?.textContent.includes({json.dumps(open_meeting)})}};
         }})()""",
     )
-    await tray_view("meeting", 12)
+    await tray_view("meeting", 13)
     await cdp.evaluate(
         """window.__nativeFixture.send('scriber-tray-status',{recordingActive:true,recordingMode:'recording',updateAvailable:true,updateVersion:'0.5.157'})"""
     )
@@ -9734,7 +9749,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
         timeout_sec=args.page_timeout_sec,
         expression="""({ok:!!document.querySelector('.tray-panel-update')})""",
     )
-    await tray_view("update", 12)
+    await tray_view("update", 13)
     await click_visible_target(
         cdp,
         label="tray-action-error",
@@ -9748,7 +9763,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
         timeout_sec=args.page_timeout_sec,
         expression="""({ok:!!document.querySelector('.tray-panel-error')})""",
     )
-    await tray_view("error", 12)
+    await tray_view("error", 13)
     await click_visible_target(
         cdp,
         label="tray-history",

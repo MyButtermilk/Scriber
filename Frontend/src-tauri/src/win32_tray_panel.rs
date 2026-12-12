@@ -305,7 +305,7 @@ mod imp {
         draw_text_rect(
             mem_dc,
             f_status,
-            pal.text_primary,
+            model.status_color(pal),
             model.status_label(),
             text_rect(
                 LOGICAL_WIDTH - CARD_INSET - 90.0,
@@ -371,7 +371,7 @@ mod imp {
             let is_colored = matches!(row.variant, RowVariant::Primary | RowVariant::DangerPrimary);
             let label_color = row.foreground(is_hovered, pal);
             let detail_color = if row.variant == RowVariant::Success {
-                pal.accent
+                label_color
             } else {
                 pal.text_secondary
             };
@@ -476,7 +476,7 @@ mod imp {
                     mem_dc,
                     f_badge,
                     if is_colored {
-                        (255, 255, 255)
+                        label_color
                     } else {
                         pal.badge_fg
                     },

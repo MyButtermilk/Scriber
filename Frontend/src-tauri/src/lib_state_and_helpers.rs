@@ -173,9 +173,55 @@ const TRAY_PANEL_MARGIN: f64 = 14.0;
 const MENU_ITEM_SHOW_WINDOW: &str = "scriber-show-window";
 const MENU_ITEM_START_LIVE: &str = "scriber-start-live";
 const MENU_ITEM_STOP_LIVE: &str = "scriber-stop-live";
-const MENU_ITEM_YOUTUBE: &str = "scriber-open-youtube";
-const MENU_ITEM_FILE: &str = "scriber-open-file";
-const MENU_ITEM_SETTINGS: &str = "scriber-open-settings";
+
+// Only these destinations can be requested by tray IPC. Keep the operating
+// system's menu identifiers separate from the panel's action names.
+struct TrayPage {
+    menu_id: &'static str,
+    action: &'static str,
+    path: &'static str,
+    label: &'static str,
+    label_de: &'static str,
+}
+
+const TRAY_PAGES: &[TrayPage] = &[
+    TrayPage {
+        menu_id: "scriber-open-meetings",
+        action: "open_meetings",
+        path: "/meetings",
+        label: "Meetings",
+        label_de: "Meetings",
+    },
+    TrayPage {
+        menu_id: "scriber-open-file",
+        action: "open_file",
+        path: "/file",
+        label: "Transcribe file",
+        label_de: "Datei transkribieren",
+    },
+    TrayPage {
+        menu_id: "scriber-open-youtube",
+        action: "open_youtube",
+        path: "/youtube",
+        label: "YouTube",
+        label_de: "YouTube",
+    },
+    TrayPage {
+        menu_id: "scriber-open-podcasts",
+        action: "open_podcasts",
+        path: "/podcasts",
+        label: "Podcasts",
+        label_de: "Podcasts",
+    },
+    TrayPage {
+        menu_id: "scriber-open-settings",
+        action: "open_settings",
+        path: "/settings",
+        label: "Settings",
+        label_de: "Einstellungen",
+    },
+];
+
 const MENU_ITEM_INSTALL_UPDATE: &str = "scriber-install-update";
 const MENU_ITEM_RESTART_BACKEND: &str = "scriber-restart-backend";
 const MENU_ITEM_REFRESH_RECENT: &str = "scriber-refresh-recent";
