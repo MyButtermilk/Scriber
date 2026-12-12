@@ -17,9 +17,18 @@ function releaseIfHidden(id: string, control: Control) {
   controls.delete(id);
 }
 
+// The button can receive its first click before React subscribes to the store.
+function controlFor(id: string): Control {
+  let control = controls.get(id);
+  if (!control) {
+    control = { listeners: new Set() };
+    controls.set(id, control);
+  }
+  return control;
+}
+
 function subscribe(id: string, notify: () => void) {
-  const control = controls.get(id) ?? { listeners: new Set<() => void>() };
-  controls.set(id, control);
+  const control = controlFor(id);
   control.listeners.add(notify);
   return () => {
     control.listeners.delete(notify);
@@ -48,8 +57,8 @@ export function useTranscriptCommand(command: "stop" | "resume", transcriptId: s
   );
 
   async function run(send: () => Promise<"refreshing" | "retry" | undefined>, refresh: () => unknown) {
-    const control = controls.get(id);
-    if (!control || control.phase === "sending" || control.phase === "refreshing") return;
+    const control = controlFor(id);
+    if (control.phase === "sending" || control.phase === "refreshing") return;
     changePhase(id, control, "sending");
     let next: Phase | undefined;
     try {

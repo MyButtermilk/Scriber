@@ -110,6 +110,27 @@ describe("File transcription resume", () => {
     expect(request).toHaveBeenCalledOnce();
   });
 
+  it("accepts a click as soon as the checkpoint button mounts, before passive subscriptions", async () => {
+    request.mockResolvedValueOnce(Response.json({ success: true, id: "just-mounted" }, { status: 202 }));
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <LocaleProvider>
+          <div
+            ref={(row) => {
+              const action = row?.querySelector("button");
+              action?.click();
+              action?.click();
+            }}
+          >
+            <TranscriptResumeButton source="file" transcriptId="just-mounted" />
+          </div>
+        </LocaleProvider>
+      </QueryClientProvider>,
+    );
+    expect(request).toHaveBeenCalledOnce();
+    expect(await screen.findByRole("button", { name: "Queued" })).toBeDisabled();
+  });
+
   it("resumes the same transcript once and refreshes its durable state", async () => {
     let finish!: (response: Response) => void;
     request.mockReturnValueOnce(
