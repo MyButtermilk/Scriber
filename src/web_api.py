@@ -230,6 +230,7 @@ from src.web_api_meeting_helpers import (
     _VoiceCaptureRuntimeAdapter as _VoiceCaptureRuntimeAdapter,
     _wait_for_voice_enrollment as _wait_for_voice_enrollment,
 )
+from src.web_api_meeting_levels import MeetingLevels
 from src.web_api_meeting_ops import _WebApiMeetingOpsMixin
 from src.web_api_meeting_session import _WebApiMeetingSessionMixin
 from src.web_api_models import (
@@ -790,11 +791,10 @@ class ScriberWebController(
         local_polisher: LocalPolishing | None = None,
     ):
         self._loop = loop
-        self._clients: set[web.WebSocketResponse] = set()
-        self._clients_lock = asyncio.Lock()
+        self._clients: dict[web.WebSocketResponse, str] = {}
         self._clients_snapshot: tuple[web.WebSocketResponse, ...] = ()
-        self._clients_dirty = False
         self._client_count = 0
+        self._meeting_levels = MeetingLevels(self._clients)
         self._client_send_locks: dict[web.WebSocketResponse, asyncio.Lock] = {}
         self._audio_broadcast_task: asyncio.Task | None = None
         self._pending_audio_payload: dict[str, Any] | None = None
@@ -1099,7 +1099,6 @@ class ScriberWebController(
         self._meeting_import_upload_tasks: dict[str, asyncio.Task] = {}
         self._meeting_live_transcribers: dict[str, Any] = {}
         self._meeting_capture_watchdogs: dict[str, asyncio.Task] = {}
-        self._meeting_last_level_broadcast: dict[tuple[str, str], float] = {}
         self._meeting_detection_task: asyncio.Task | None = None
         self._meeting_detection_wake = asyncio.Event()
         self._meeting_retention_task: asyncio.Task | None = None

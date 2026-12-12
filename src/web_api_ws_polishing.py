@@ -31,6 +31,7 @@ from src.local_polishing import LocalPolishingError
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.dictation_target import DictationInsertion
 from src.runtime.provider_replay import ProviderReplayExecution
+from src.web_api_meeting_levels import MeetingLevels
 from src.web_api_models import TranscriptRecord
 
 if TYPE_CHECKING:
@@ -253,22 +254,31 @@ class _WebApiWsPolishingMixin:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _refresh_client_snapshots(self) -> None:
+        # Membership changes are synchronous on the event loop. Recorder
+        # threads only read the published snapshot, never the mutable clients.
+        self._clients_snapshot = tuple(self._clients)
+        self._client_count = len(self._clients)
+        self._meeting_levels = MeetingLevels(self._clients)
+
     async def add_client(self, ws: web.WebSocketResponse) -> None:
-        async with self._clients_lock:
-            self._clients.add(ws)
-            self._client_send_locks.setdefault(ws, asyncio.Lock())
-            self._client_count = len(self._clients)
-            self._clients_dirty = True
+        # Older WebViews never negotiate subscriptions and keep their original cadence.
+        self._clients[ws] = "legacy"
+        self._client_send_locks[ws] = asyncio.Lock()
+        self._refresh_client_snapshots()
         wake = getattr(self, "_meeting_detection_wake", None)
         if wake is not None:
             wake.set()
 
     async def remove_client(self, ws: web.WebSocketResponse) -> None:
-        async with self._clients_lock:
-            self._clients.discard(ws)
+        if self._clients.pop(ws, None) is not None:
             self._client_send_locks.pop(ws, None)
-            self._client_count = len(self._clients)
-            self._clients_dirty = True
+            self._refresh_client_snapshots()
+
+    def set_meeting_level_mode(self, ws: web.WebSocketResponse, mode: str) -> None:
+        if ws in self._clients and self._clients[ws] != mode and mode in ("meter", "presence", "off"):
+            self._clients[ws] = mode
+            self._meeting_levels = MeetingLevels(self._clients)
 
     async def send_client_text(self, ws: web.WebSocketResponse, message: str) -> bool:
         """Serialize all writes to one WebSocket and enforce a send deadline."""
@@ -293,13 +303,9 @@ class _WebApiWsPolishingMixin:
             payload_to_send = version_event_payload(payload)
             validate_event_payload(payload_to_send)
 
-        if self._clients_dirty:
-            async with self._clients_lock:
-                if self._clients_dirty:
-                    self._clients_snapshot = tuple(self._clients)
-                    self._client_count = len(self._clients)
-                    self._clients_dirty = False
         clients = self._clients_snapshot
+        if payload.get("type") == "meeting_audio_level":
+            clients = self._meeting_levels.clients(payload["meetingId"], payload["source"])
         if not clients:
             return
 
@@ -314,16 +320,14 @@ class _WebApiWsPolishingMixin:
             except Exception:
                 return ws
 
-        # Send to all clients in parallel
-        results = await asyncio.gather(*[send_safe(ws) for ws in clients], return_exceptions=True)
-        dead = [r for r in results if r is not None and isinstance(r, web.WebSocketResponse)]
-        if dead:
-            async with self._clients_lock:
-                for ws in dead:
-                    self._clients.discard(ws)
-                    self._client_send_locks.pop(ws, None)
-                self._client_count = len(self._clients)
-                self._clients_dirty = True
+        if len(clients) == 1:
+            if await send_safe(clients[0]) is not None:
+                await self.remove_client(clients[0])
+            return
+        results = await asyncio.gather(*(send_safe(ws) for ws in clients), return_exceptions=True)
+        for result in results:
+            if isinstance(result, web.WebSocketResponse):
+                await self.remove_client(result)
 
     async def _drain_audio_broadcasts(self) -> None:
         while self._pending_audio_payload is not None and not self._shutting_down:
@@ -359,6 +363,9 @@ class _WebApiWsPolishingMixin:
         if event_type == "transcript_progress":
             # Concurrent imports must not evict each other's measurements.
             event_type = f"transcript_progress:{payload['transcriptId']}"
+        elif event_type == "meeting_audio_level":
+            # Never mistake a busy second track for a missing microphone.
+            event_type = f"meeting_audio_level:{payload['meetingId']}:{payload['source']}"
         # Reinsert an updated type so dict order reflects the payload's latest
         # generation relative to other state-like event types.
         self._pending_control_payloads.pop(event_type, None)

@@ -339,7 +339,7 @@ class _WebApiShutdownMixin:
             self._transcript_broadcast_task.cancel()
             self._transcript_broadcast_task = None
         self._pending_control_payloads.clear()
-        self._meeting_last_level_broadcast.clear()
+        self._meeting_levels = _wa().MeetingLevels({})
         if self._control_broadcast_task is not None:
             self._control_broadcast_task.cancel()
             self._control_broadcast_task = None

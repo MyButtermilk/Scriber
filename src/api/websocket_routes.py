@@ -22,6 +22,8 @@ class WebSocketControllerPort(Protocol):
 
     async def send_client_text(self, ws: web.WebSocketResponse, message: str) -> bool: ...
 
+    def set_meeting_level_mode(self, ws: web.WebSocketResponse, mode: str) -> None: ...
+
     def get_state(self) -> dict[str, Any]: ...
 
 
@@ -57,6 +59,8 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
             if message.type == WSMsgType.TEXT:
                 if message.data == "ping" and not await controller.send_client_text(websocket, "pong"):
                     break
+                if message.data in ("meeting_levels:meter", "meeting_levels:presence", "meeting_levels:off"):
+                    controller.set_meeting_level_mode(websocket, message.data.removeprefix("meeting_levels:"))
             elif message.type == WSMsgType.ERROR:
                 break
     finally:

@@ -3382,7 +3382,7 @@ async def test_final_only_start_skips_live_provider_but_records_durably(monkeypa
 async def test_meeting_pcm_without_live_preview_still_emits_local_audio_level():
     controller = object.__new__(web_api.ScriberWebController)
     controller._loop = asyncio.get_running_loop()
-    controller._meeting_last_level_broadcast = {}
+    controller._meeting_levels = web_api.MeetingLevels({object(): "meter"})
     events: list[dict] = []
     controller._enqueue_control_broadcast = events.append
 
@@ -3403,15 +3403,16 @@ async def test_meeting_pcm_without_live_preview_still_emits_local_audio_level():
 
 def test_meeting_audio_level_throttle_state_is_cleared_per_meeting():
     controller = object.__new__(web_api.ScriberWebController)
-    controller._meeting_last_level_broadcast = {
-        ("meeting-a", "microphone"): 1.0,
-        ("meeting-a", "system"): 2.0,
-        ("meeting-b", "microphone"): 3.0,
-    }
+    levels = controller._meeting_levels = web_api.MeetingLevels({object(): "presence"})
+    assert levels.sample("meeting-a", "microphone", b"\0\0") == 0
+    assert levels.sample("meeting-a", "system", b"\0\0") == 0
+    assert levels.sample("meeting-b", "microphone", b"\0\0") == 0
 
     controller.clear_meeting_audio_level_state("meeting-a")
 
-    assert controller._meeting_last_level_broadcast == {("meeting-b", "microphone"): 3.0}
+    assert levels.sample("meeting-a", "microphone", b"\0\0") == 0
+    assert levels.sample("meeting-a", "system", b"\0\0") == 0
+    assert levels.sample("meeting-b", "microphone", b"\0\0") is None
 
 
 @pytest.mark.asyncio

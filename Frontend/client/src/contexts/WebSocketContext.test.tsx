@@ -133,6 +133,52 @@ describe("shared backend connection", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("requests only the visible meeting stream and restores it on reconnect", () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const show = (state: DocumentVisibilityState) => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const pill = vi.fn();
+    const meter = vi.fn();
+    const { result, unmount } = renderHook(useWebSocketContext, { wrapper: Wrapper });
+    try {
+      const first = Socket.instances[0];
+      act(() => first.open());
+      const removePill = result.current.subscribe(pill, "meeting_audio_presence");
+      first.emit("meeting_audio_level");
+      const removeMeter = result.current.subscribe(meter, "meeting_audio_level");
+      first.emit("meeting_audio_level");
+      expect(pill).toHaveBeenCalledTimes(2);
+      expect(meter).toHaveBeenCalledOnce();
+      show("hidden");
+      show("hidden");
+      first.emit("meeting_state");
+      expect(pill).toHaveBeenCalledTimes(3);
+      show("visible");
+      removeMeter();
+      expect(first.send.mock.calls.flat()).toEqual([
+        "meeting_levels:off",
+        "meeting_levels:presence",
+        "meeting_levels:meter",
+        "meeting_levels:off",
+        "meeting_levels:meter",
+        "meeting_levels:presence",
+      ]);
+      act(() => first.onclose?.());
+      act(() => vi.advanceTimersByTime(1000));
+      const second = Socket.instances[1];
+      act(() => second.open());
+      removePill();
+      expect(second.send.mock.calls.flat()).toEqual(["meeting_levels:presence", "meeting_levels:off"]);
+      unmount();
+      show("hidden");
+      expect(second.send).toHaveBeenCalledTimes(2);
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it("drops old messages during credential changes and waits for a new handshake", () => {
     backend.required = true;
     const onMessage = vi.fn();
