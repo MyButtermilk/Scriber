@@ -35,7 +35,6 @@ import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/ini
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
 import { flushFrontendPerformanceReport, setFrontendPerformanceReportingEnabled } from "@/lib/frontend-performance";
 import { ToastAction } from "@/components/ui/toast";
-import { Download } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY, SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 import {
@@ -429,12 +428,9 @@ function DesktopUpdateAutoCheckBridge() {
       toast({
         variant: "update",
         title: (
-          <span className="flex items-center gap-2">
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-[0_10px_22px_rgba(37,99,235,0.22)]">
-              <Download className="h-4 w-4" aria-hidden="true" />
-            </span>
-            <span>{t("Update ready")}</span>
-          </span>
+          <button type="button" className="font-semibold hover:underline" onClick={openUpdateSettings}>
+            {t("Update ready")}
+          </button>
         ),
         description: (
           <span>
@@ -444,7 +440,7 @@ function DesktopUpdateAutoCheckBridge() {
           </span>
         ),
         duration: 12000,
-        className: "select-none",
+        className: "cursor-pointer select-none",
         onClick: handleUpdateToastClick,
         action: (
           <ToastAction altText={t("Install update now")} onClick={(event) => void installUpdateFromToast(event)}>
@@ -453,7 +449,7 @@ function DesktopUpdateAutoCheckBridge() {
         ),
       });
     },
-    [handleUpdateToastClick, installUpdateFromToast, t],
+    [handleUpdateToastClick, installUpdateFromToast, openUpdateSettings, t],
   );
 
   const checkIfDue = useCallback(() => {

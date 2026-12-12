@@ -52,6 +52,6 @@ it("retires the old timeout when a newer notification replaces a dismissed one",
   expect(result.current.toasts[0].title).toBe("Saved");
   act(() => result.current.toasts[0].onOpenChange?.(false));
   expect(vi.getTimerCount()).toBe(1);
-  act(() => vi.runOnlyPendingTimers());
+  act(() => vi.advanceTimersByTime(450));
   expect(result.current.toasts).toHaveLength(0);
 });
