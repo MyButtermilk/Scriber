@@ -1,6 +1,14 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const meetingsTranslations = {
+  "Manage ONNX model": "ONNX-Modell verwalten",
+  "Scriber could not check the local meeting model.": "Scriber konnte das lokale Meeting-Modell nicht prüfen.",
+  "Scriber creates the final transcript on this device.":
+    "Scriber erstellt das endgültige Transkript auf diesem Gerät.",
+  "When available, live captions send microphone and system audio to Soniox. Choose “Transcript after meeting” to keep audio on this device.":
+    "Für Live-Text sendet Scriber Mikrofon- und Systemton an Soniox, sofern der Dienst verfügbar ist. Mit „Transkript nach dem Meeting“ bleibt das Audio auf diesem Gerät.",
+  "Automatic meeting briefs can send transcripts and notes to your summary provider.":
+    "Für automatische Zusammenfassungen kann Scriber Transkripte und Notizen an den Zusammenfassungsanbieter senden.",
   "Cancel loading sample": "Laden der Hörprobe abbrechen",
   "Names you enter apply only to this meeting. Saved voices and email recipients stay the same.":
     "Eingegebene Namen gelten nur hier. Stimmprofile und E-Mail-Empfänger bleiben unverändert.",

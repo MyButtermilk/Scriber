@@ -21,6 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
+import { COHERE_TRANSCRIBE_2 } from "@/lib/transcription-options";
 import { cn } from "@/lib/utils";
 import type { MeetingTranscriptionMode } from "@/lib/api-types";
 import {
@@ -59,6 +60,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
     speakerModelMutation,
     outlookMutation,
     outlookCredentialStatusUnavailable,
+    meetingProfilesQuery,
     selectedMeetingFinalOption,
     meetingCostEstimate,
     finalOnlyHourlyCost,
@@ -66,6 +68,26 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
     updateMeetingPreferences,
   } = ctrl;
   const changingVoice = useIsMutating({ mutationKey: ["/api/meetings/speaker-profiles"] }) > 0;
+  const localFinal = selectedMeetingFinalOption.value === "onnx_local";
+  const localOption = meetingProfilesQuery.data?.finalProviderOptions?.find((option) => option.id === "onnx_local");
+  const localModel = ctrl.onnxModel || localOption?.model;
+  const cohere = localModel === COHERE_TRANSCRIBE_2.id;
+  const localName = cohere
+    ? COHERE_TRANSCRIBE_2.name
+    : ctrl.onnxModels.find((model) => model.id === localModel)?.name || localModel || t("Configured local model");
+  // The provider catalog is loaded only on its own page. Check the exact
+  // selection against the meeting service, including on a fresh app start.
+  const checkingLocal = ctrl.onnxSelectionPending || meetingProfilesQuery.isFetching;
+  const localStatusKnown =
+    !meetingProfilesQuery.isError &&
+    !!localModel &&
+    localOption?.model === localModel &&
+    typeof localOption.available === "boolean";
+  const localReady = !checkingLocal && localStatusKnown && localOption?.available === true;
+  const localStatus = checkingLocal ? t("Checking…") : t("Unavailable");
+  const showLocalHelp = !checkingLocal && !localReady && (localFinal || cohere);
+  const finalAvailable = !localFinal || localReady;
+  const fiveHourSupported = localFinal ? localOption?.fiveHourSupported : selectedMeetingFinalOption.fiveHourSupported;
 
   return (
     <SectionPanel
@@ -179,24 +201,57 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 <SelectTrigger
                   className="h-9 w-[248px] max-w-full text-xs"
                   aria-label={t("Final meeting transcription model")}
+                  aria-describedby={showLocalHelp ? "meeting-local-model-hint" : undefined}
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {MEETING_FINAL_STT_OPTIONS.map((option) => {
-                    const unavailable = Boolean(
-                      ctrl.missingCredentialReason(requiredCredentialForTranscriptionModel(option.credentialModel)),
-                    );
+                    const local = option.value === "onnx_local";
+                    const unavailable = local
+                      ? !localReady
+                      : Boolean(
+                          ctrl.missingCredentialReason(requiredCredentialForTranscriptionModel(option.credentialModel)),
+                        );
                     return (
                       <SelectItem key={option.value} value={option.value} disabled={unavailable}>
                         {option.recommended ? t("Recommended: ") : ""}
-                        {t(option.label)} ({option.model})
+                        {t(option.label)} ({local ? localName : option.model})
+                        {local && unavailable ? ` · ${localStatus}` : ""}
                       </SelectItem>
                     );
                   })}
                 </SelectContent>
               </Select>
             </SettingLine>
+            {showLocalHelp && (
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <p
+                  id="meeting-local-model-hint"
+                  className="min-w-[180px] flex-1 text-ui-micro leading-4 text-muted-foreground"
+                  role="status"
+                >
+                  {!localStatusKnown
+                    ? t("Scriber could not check the local meeting model.")
+                    : localOption?.unavailableReason ===
+                        "Download Cohere Transcribe 2 in Settings before using it offline."
+                      ? t(localOption.unavailableReason)
+                      : t("Local model unavailable")}
+                </p>
+                {!localStatusKnown && (
+                  <Button size="sm" variant="outline" onClick={() => void meetingProfilesQuery.refetch()}>
+                    {t("Try again")}
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => ctrl.requestSettingsSection("providers", "setting-onnx")}
+                >
+                  {t("Manage ONNX model")}
+                </Button>
+              </div>
+            )}
             <div className="py-3">
               <div className="rounded-lg bg-muted/65 px-3 py-2.5 ring-1 ring-inset ring-border/80">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -210,29 +265,44 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     <Badge
                       variant="outline"
                       className={
-                        selectedMeetingFinalOption.fiveHourSupported
+                        finalAvailable && fiveHourSupported
                           ? "border-success/35 text-ui-micro text-success"
                           : "text-ui-micro text-muted-foreground"
                       }
                     >
-                      {selectedMeetingFinalOption.fiveHourSupported
-                        ? t("Ready for 5 hours")
-                        : t("Not for 5-hour meetings")}
+                      {!finalAvailable
+                        ? localStatus
+                        : fiveHourSupported
+                          ? t("Ready for 5 hours")
+                          : t("Not for 5-hour meetings")}
                     </Badge>
                   </div>
                 </div>
                 <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
                   {t(selectedMeetingFinalOption.detail)}
+                  {localFinal && meetingTranscriptionMode === "live_final" && (
+                    <>
+                      {" "}
+                      {t(
+                        "When available, live captions send microphone and system audio to Soniox. Choose “Transcript after meeting” to keep audio on this device.",
+                      )}
+                    </>
+                  )}
+                  {localFinal && ctrl.meetingAutoAnalyze && (
+                    <> {t("Automatic meeting briefs can send transcripts and notes to your summary provider.")}</>
+                  )}
                 </p>
-                <p className="mt-1.5 font-mono text-ui-micro text-muted-foreground">
-                  {selectedMeetingFinalOption.model}.{" "}
-                  {selectedMeetingFinalOption.nativeDiarization
-                    ? t("Includes speaker names and exact timing.")
-                    : t("Scriber can add speaker names on this device.")}{" "}
-                  {selectedMeetingFinalOption.fiveHourSupported
-                    ? t("Works with meetings up to 5 hours.")
-                    : t("Choose a 5-hour option for very long meetings.")}
-                </p>
+                {finalAvailable && (
+                  <p className="mt-1.5 font-mono text-ui-micro text-muted-foreground">
+                    {localFinal ? localName : selectedMeetingFinalOption.model}.{" "}
+                    {selectedMeetingFinalOption.nativeDiarization
+                      ? t("Includes speaker names and exact timing.")
+                      : t("Scriber can add speaker names on this device.")}{" "}
+                    {fiveHourSupported
+                      ? t("Works with meetings up to 5 hours.")
+                      : t("Choose a 5-hour option for very long meetings.")}
+                  </p>
+                )}
                 <p className="mt-1.5 text-ui-micro leading-4 text-muted-foreground">
                   {t(
                     "Remote voices and people sharing the selected microphone are separated when speaker detection is available. A single detected microphone speaker appears as You.",

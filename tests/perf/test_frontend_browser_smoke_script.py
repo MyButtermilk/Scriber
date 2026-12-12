@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -92,6 +93,47 @@ def test_empty_library_layout_omits_detail_and_interaction_scenarios() -> None:
     ):
         with pytest.raises(SystemExit):
             smoke_frontend_browser.parse_args(["--items", "0", *extra])
+
+
+@pytest.mark.asyncio
+async def test_cohere_layout_simulates_q4_verification_without_changing_provider() -> None:
+    smoke = smoke_frontend_browser
+    route = "/settings#setting-onnx"
+    assert smoke.parse_args(["--layout", "de-light", "--routes", route]).routes == [route]
+    backend = smoke.FrontendSmokeBackend(port=smoke.find_free_port(), item_count=0)
+    await backend.start()
+    try:
+        async with ClientSession(base_url=backend.base_url) as session:
+            pair = {"modelId": "cohere-transcribe-2", "quantization": "q4"}
+            async with session.post("/api/onnx/download", json=pair) as response:
+                assert response.status == 404
+            backend.reset_cohere_sample()
+            async with session.get("/api/onnx/models") as response:
+                catalog = await response.json()
+            assert catalog["quantization"] == "int8"
+            model = next(row for row in catalog["models"] if row["id"] == pair["modelId"])
+            assert not model["downloaded"] and model["supportedQuantizations"] == ["q4"]
+            assert len(model["languages"]) == 14 and not model["supportsTimestamps"]
+            async with session.ws_connect("/ws") as socket:
+                await socket.receive_json(timeout=3)  # Initial recorder state.
+                pending = asyncio.create_task(session.post("/api/onnx/download", json=pair))
+                try:
+                    verifying = await socket.receive_json(timeout=3)
+                    assert verifying["type"] == "onnx_download_progress" and verifying["progress"] == 99.9
+                    assert verifying["status"] == "downloading" and not pending.done()
+                finally:
+                    assert backend.cohere_gate is not None
+                    backend.cohere_gate.set()
+                    async with await pending as response:
+                        assert await response.json() == {"success": True, **pair}
+                assert (await socket.receive_json(timeout=3))["status"] == "ready"
+            async with session.get("/api/onnx/models") as response:
+                updated = (await response.json())["models"]
+            assert next(row for row in updated if row["id"] == pair["modelId"])["downloaded"]
+            assert backend.settings["defaultSttService"] == "soniox" and not backend.settings_patches
+            assert backend.cohere_downloads == 1
+    finally:
+        await backend.close()
 
 
 @pytest.mark.asyncio

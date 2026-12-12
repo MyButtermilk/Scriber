@@ -824,6 +824,16 @@ export function useSettingsState() {
         }
         return;
       }
+      // Local actions refresh the profile when their HTTP request settles.
+      // A download can also finish after Settings has been reopened.
+      if (
+        (msg.type === "onnx_models_updated" ||
+          (msg.type === "onnx_download_progress" && (msg.status === "ready" || msg.status === "error"))) &&
+        msg.modelId === onnxModel &&
+        !onnxModelActionInFlightRef.current.has(msg.modelId)
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["/api/meeting-profiles"] });
+      }
       if (msg.type === "onnx_download_progress") {
         if (visibleModelSection.current !== "providers") return;
         modelRead.current?.onnx.set(`${msg.modelId}:${msg.quantization || onnxQuantization}`, msg);
@@ -846,7 +856,7 @@ export function useSettingsState() {
         void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
       }
     },
-    [loadModels, onnxQuantization, queryClient, selectedDeviceId, t],
+    [loadModels, onnxModel, onnxQuantization, queryClient, selectedDeviceId, t],
   );
 
   const { isConnected } = useSharedWebSocket(handleWsMessage);

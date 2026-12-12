@@ -809,7 +809,8 @@ it("loads the matching ONNX download state when selecting a model without the pr
   fireEvent.keyDown(option, { key: "Enter" });
   await waitFor(() => expect(settingsPuts()).toEqual([change]));
   await waitFor(() => expect(modelReads()).toHaveLength(2));
-  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Use Local ONNX" })).toBeEnabled();
 });
 
 const parakeetSelection = { onnxModel: "nemo-parakeet-tdt-0.6b-v3", onnxQuantization: "int8" };
@@ -845,7 +846,9 @@ function speechCatalog(selection: typeof cohereSelection, installed: boolean) {
 
 it("finds Cohere, confirms the Q4 pair before enabling actions and requires explicit download and provider choices", async () => {
   allowSelectScrolling();
-  await mountLoaded({ ...parakeetSelection, defaultSttService: "soniox" }, "language");
+  await mountLoaded({ ...parakeetSelection, defaultSttService: "soniox", autoSummarize: true }, "language");
+  const profiles = ["/api/meeting-profiles"];
+  client.setQueryData(profiles, { profiles: [] });
   settingsFetch.mockResolvedValueOnce(speechCatalog(parakeetSelection, false));
   const search = screen.getByRole("combobox", { name: "Search settings" });
   fireEvent.change(search, { target: { value: "Cohere Q4" } });
@@ -873,6 +876,8 @@ it("finds Cohere, confirms the Q4 pair before enabling actions and requires expl
   expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
   await act(async () => refresh(speechCatalog(cohereSelection, false)));
   expect(download).toBeEnabled();
+  expect(client.getQueryState(profiles)?.isInvalidated).toBe(true);
+  client.setQueryData(profiles, { profiles: [] });
   fireEvent.click(screen.getByRole("radio", { name: /Local ONNX/ }));
   const setup = screen.getByRole("group", { name: "ONNX model" });
   expect(setup).toHaveFocus();
@@ -880,7 +885,11 @@ it("finds Cohere, confirms the Q4 pair before enabling actions and requires expl
   expect(settingsPuts()).toEqual([cohereSelection]);
   expect(screen.getByText(/separate cleanup shortcut still sends/)).toBeVisible();
   expect(screen.getByText(/No word timestamps/)).toBeVisible();
+  const sourceDetails = screen.getByText("Languages and model source");
+  fireEvent.click(sourceDetails);
   expect(screen.getByText(/ryusei-46\/cohere-transcribe-2-ONNX/)).toBeVisible();
+  expect(screen.getByText(/Vietnamese, Chinese/)).toBeVisible();
+  fireEvent.click(sourceDetails);
   const precision = screen.getByRole("combobox", { name: "Quantization" });
   expect(precision).toHaveTextContent("q4");
   fireEvent.keyDown(precision, { key: "ArrowDown" });
@@ -909,6 +918,7 @@ it("finds Cohere, confirms the Q4 pair before enabling actions and requires expl
   expect(screen.queryByRole("button", { name: "Use Local ONNX" })).toBeNull();
   await act(async () => finishDownload(Response.json({ success: true })));
   const activate = await screen.findByRole("button", { name: "Use Local ONNX" });
+  expect(client.getQueryState(profiles)?.isInvalidated).toBe(true);
   expect(downloads()).toHaveLength(1);
   expect(downloads()[0][1]?.method).toBe("POST");
   expect(JSON.parse(String(downloads()[0][1]?.body))).toEqual({
@@ -916,10 +926,17 @@ it("finds Cohere, confirms the Q4 pair before enabling actions and requires expl
     quantization: "q4",
   });
   expect(settingsPuts()).toEqual([cohereSelection]);
-  settingsFetch.mockResolvedValueOnce(Response.json({ ...cohereSelection, defaultSttService: "onnx_local" }));
-  await act(async () => fireEvent.click(activate));
+  const confirmActivation = deferNextResponse();
+  fireEvent.click(activate);
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(setup).toHaveAccessibleDescription(/Soniox STT Streaming is still selected/);
+  await act(async () => confirmActivation(Response.json({ ...cohereSelection, defaultSttService: "onnx_local" })));
+  expect(screen.getByText("Local speech recognition is active.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
   expect(settingsPuts()).toEqual([cohereSelection, { defaultSttService: "onnx_local" }]);
   expect(screen.getByText(/separate cleanup shortcut still sends/)).toBeVisible();
+  expect(screen.getByText(/Automatic summaries send file and YouTube transcripts/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Auto-summarize" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Transcription language" }));
   expect(screen.getByRole("radio", { name: "Chinese" })).toBeVisible();
 });
@@ -931,6 +948,7 @@ it("keeps the cloud provider visible if the response does not confirm local acti
   settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
   navigate("providers");
   const activate = await screen.findByRole("button", { name: "Use Local ONNX" });
+  expect(screen.queryByText(/Automatic summaries send file and YouTube transcripts/)).toBeNull();
   settingsFetch.mockResolvedValueOnce(Response.json(saved));
   await act(async () => fireEvent.click(activate));
   expect(screen.getByText(/Soniox STT Streaming is still selected/)).toBeVisible();
@@ -950,15 +968,18 @@ it("removes only the explicit Q4 installation and drops it from the ready filter
   settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
   navigate("providers");
   expect(await screen.findByText(/14 Sprachen mit automatischer Spracherkennung/)).toBeVisible();
+  fireEvent.click(screen.getByText("Sprachen und Modellquelle"));
   expect(screen.getByText(/Niederländisch, Polnisch, Portugiesisch, Vietnamesisch, Chinesisch/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Nur einsatzbereite" }));
   expect(screen.getByRole("radio", { name: /Cohere Transcribe 2/ })).toHaveAttribute("aria-checked", "true");
+  client.setQueryData(["/api/meeting-profiles"], { profiles: [] });
   settingsFetch.mockResolvedValueOnce(Response.json({ success: true }));
   settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, false));
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Löschen" })));
   const deletes = settingsFetch.mock.calls.filter(([, init]) => init?.method === "DELETE");
   expect(deletes).toHaveLength(1);
   expect(String(deletes[0][0])).toMatch(/\/api\/onnx\/models\/cohere-transcribe-2\?quantization=q4$/);
+  expect(client.getQueryState(["/api/meeting-profiles"])?.isInvalidated).toBe(true);
   expect(screen.queryByRole("radio", { name: /Cohere Transcribe 2/ })).toBeNull();
   expect(screen.getByRole("button", { name: "Herunterladen" })).toBeEnabled();
   expect(settingsPuts()).toEqual([]);

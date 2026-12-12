@@ -42,6 +42,7 @@ from scripts.measure_history_scroll_baseline import (  # noqa: E402
     transcript_item,
     wait_http,
 )
+from src import cohere_model as cohere  # noqa: E402
 
 YOUTUBE_JOB_ID = "acc309fa39cf4eb7979ec379a34f60e6"
 HELD_DICTATION_ID = "645e3254b8ac4c469ac805c262d12cf3"
@@ -190,6 +191,8 @@ class FrontendSmokeBackend:
         self.settings_patches: list[dict[str, Any]] = []
         self.settings_get_count = 0
         self.cleanup_switch_fault = False
+        self.cohere_gate: asyncio.Event | None = None
+        self.cohere_downloads = 0
         self.live_mic_state: dict[str, Any] = {
             "apiVersion": "1",
             "type": "state",
@@ -323,6 +326,7 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/runtime", self.runtime)
         app.router.add_post("/api/runtime/frontend-ready", self.frontend_ready)
         app.router.add_get("/api/onnx/models", self.local_models)
+        app.router.add_post("/api/onnx/download", self.cohere_download)
         app.router.add_get("/api/local-polishing/models", self.local_models)
         app.router.add_get("/api/meetings", self.meetings)
         app.router.add_get("/api/meeting-imports", self.list_meeting_imports)
@@ -417,6 +421,8 @@ class FrontendSmokeBackend:
         )
 
     async def close(self) -> None:
+        if self.cohere_gate:
+            self.cohere_gate.set()
         for ws in tuple(self.websockets):
             with suppress(Exception):
                 await ws.close()
@@ -526,9 +532,63 @@ class FrontendSmokeBackend:
             }
         )
 
+    def reset_cohere_sample(self) -> None:
+        from src.onnx_stt import DEFAULT_MODEL
+
+        self.settings = dict(self._default_settings(), onnxModel=DEFAULT_MODEL, onnxQuantization="int8")
+        self.settings_patches.clear()
+        self.cohere_gate = asyncio.Event()
+        self.cohere_downloads = 0
+
+    async def cohere_download(self, request: web.Request) -> web.Response:
+        gate = self.cohere_gate
+        if gate is None:
+            raise web.HTTPNotFound()
+        self.cohere_downloads += 1
+        pair = {"modelId": cohere.MODEL_ID, "quantization": cohere.QUANTIZATION}
+        if await request.json() != pair:
+            raise web.HTTPBadRequest()
+        if self.cohere_downloads != 1:
+            raise web.HTTPConflict()
+        event = {"apiVersion": "1", "type": "onnx_download_progress", **pair}
+        await self.broadcast_event(dict(event, status="downloading", progress=99.9, message="Verifying model files..."))
+        await gate.wait()
+        await self.broadcast_event(dict(event, status="ready", progress=100, message="Download complete"))
+        return web.json_response({"success": True, **pair})
+
     async def local_models(self, request: web.Request) -> web.Response:
         if request.path == "/api/local-polishing/models":
             return web.json_response({"available": False, "message": "catalog_not_materialized", "models": []})
+        if self.cohere_gate:
+            # Only read static metadata. The real status helpers touch the user's model cache.
+            from src.onnx_stt import DEFAULT_MODEL, ONNX_MODELS
+
+            models = []
+            for key, info in ONNX_MODELS.items():
+                ready = key == DEFAULT_MODEL or (key == cohere.MODEL_ID and self.cohere_gate.is_set())
+                models.append(
+                    {
+                        "id": key,
+                        "name": info["name"],
+                        "description": info["description"],
+                        "languages": info["languages"],
+                        "runtime": info.get("runtime", "onnx_asr"),
+                        "hfRepo": info["hf_repo"],
+                        "sizeMbByQuantization": info["size_mb_by_quantization"],
+                        "supportedQuantizations": info["supported_quantizations"],
+                        "supportsTimestamps": info["supports_timestamps"],
+                        "status": "ready" if ready else "not_downloaded",
+                        "downloaded": ready,
+                    }
+                )
+            return web.json_response(
+                {
+                    "available": True,
+                    "currentModel": self.settings["onnxModel"],
+                    "quantization": self.settings["onnxQuantization"],
+                    "models": models,
+                }
+            )
         return web.json_response(
             {
                 "available": False,
@@ -10146,6 +10206,7 @@ LAYOUT_PAGES = {
     "/#unverified": "main #live-mic-toggle-button:enabled",
     "/settings": "main #settings-transcription",
     "/settings#setting-cleanup": "main #setting-cleanup",
+    "/settings#setting-onnx": "main #setting-onnx #onnx-model:enabled",
     **{
         f"/settings#settings-{section}": f"main #settings-{section}"
         for section in (
@@ -11765,6 +11826,139 @@ async def exercise_media_help(cdp: CdpClient, backend: FrontendSmokeBackend, *, 
     return {"ok": counts == expected, "case": case, **counts}
 
 
+async def select_cohere(cdp: CdpClient, timeout_sec: float) -> None:
+    await click_visible_target(cdp, label="onnx-model", selector="#onnx-model", timeout_sec=timeout_sec)
+    await click_visible_button(
+        cdp, label="Cohere Transcribe 2", selector="[role=option]", exact_text=False, timeout_sec=timeout_sec
+    )
+    await click_visible_target(cdp, label="onnx-format", selector="#onnx-quantization", timeout_sec=timeout_sec)
+    await wait_for_interaction_state(
+        cdp,
+        label="cohere-only-q4",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const formats = [...document.querySelectorAll('[role=option]')].map(option => option.textContent.trim());
+          return {ok: formats.length === 1 && formats[0] === 'q4', formats};
+        })()""",
+    )
+    await press_key(cdp, "Escape", 27)
+    await cdp.evaluate("document.querySelector('#setting-onnx').scrollIntoView({block:'start',behavior:'instant'})")
+
+
+async def exercise_cohere(
+    cdp: CdpClient, backend: FrontendSmokeBackend, output: Path, label: str, *, locale: str, timeout_sec: float
+) -> dict[str, Any]:
+    """Keep the simulated installation separate from the explicit provider and spoken-language choices."""
+    gate = backend.cohere_gate
+    assert gate is not None
+    screenshots = {}
+    selection = {"onnxModel": cohere.MODEL_ID, "onnxQuantization": cohere.QUANTIZATION}
+    activate = "Lokal (ONNX) verwenden" if locale == "de" else "Use Local ONNX"
+    language = "Transkriptionssprache" if locale == "de" else "Transcription language"
+
+    async def click(text: str) -> None:
+        await click_visible_button(cdp, label=text, selector="#setting-onnx button", timeout_sec=timeout_sec)
+
+    async def expect(step: str, condition: str) -> None:
+        await wait_for_interaction_state(
+            cdp,
+            label=f"cohere-{step}",
+            timeout_sec=timeout_sec,
+            expression=f"""(() => {{
+              const text = document.querySelector('#setting-onnx')?.innerText || '';
+              const status = document.querySelector('#setting-onnx [aria-live=polite]')?.innerText;
+              const provider = document.querySelector('#settings-providers [role=radio][aria-checked=true]')?.innerText;
+              const cloud = provider?.includes('Soniox') && document.querySelector('#onnx-provider-hint')?.innerText.includes('Soniox');
+              const local = provider?.includes('Cohere Transcribe 2');
+              const details = document.querySelector('#setting-onnx details[open]');
+              const buttons = [...document.querySelectorAll('#setting-onnx button:enabled')].map(b=>b.innerText.trim());
+              const ready = buttons.includes({json.dumps(activate)});
+              const warning = /Nachbearbeitung.*Cloud|cleanup.*cloud/i.test(text);
+              const codes = [...document.querySelectorAll('.settings-languages input')].map(i=>i.value).sort();
+              const chosen = document.querySelector('.settings-languages input:checked')?.value;
+              return {{ok: {condition}, status, cloud, local, buttons, warning, codes, chosen}};
+            }})()""",
+        )
+        if step != "selected":
+            screenshots[step] = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"{label}-{step}", reset_scroll=False
+            )
+
+    await expect(
+        "selected",
+        "cloud && warning && !ready && !details && text.includes('Cohere Transcribe 2') && text.includes('14 ')"
+        " && /Keine Zeitmarken|No word timestamps/.test(text)",
+    )
+    # Measure complete words instead of imposing a particular header or badge arrangement.
+    hint = await cdp.evaluate(r"""(() => {
+      const box = document.querySelector('#onnx-provider-hint');
+      const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      let splitWords = 0;
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        for (const word of node.data.matchAll(/\p{L}+/gu)) {
+          range.setStart(node, word.index);
+          range.setEnd(node, word.index + word[0].length);
+          if (range.getClientRects().length > 1) splitWords++;
+        }
+      }
+      return {width:box.clientWidth, splitWords};
+    })()""")
+    summary = "#setting-onnx details > summary"
+    await click_visible_target(cdp, label="cohere-source", selector=summary, timeout_sec=timeout_sec)
+    await expect(
+        "details",
+        f"details?.innerText.includes({json.dumps(cohere.REPO)}) && details.querySelector('p').innerText.split(',').length === 14",
+    )
+    await click_visible_target(cdp, label="cohere-close-source", selector=summary, timeout_sec=timeout_sec)
+    explicit = backend.settings_patches == [selection] and not backend.cohere_downloads
+    try:
+        await click("Herunterladen" if locale == "de" else "Download")
+        await expect(
+            "verifying", "cloud && !details && !ready && /Wird geprüft|Verifying/.test(status) && text.includes('99%')"
+        )
+        progress = await cdp.evaluate("""(() => {
+          const bar = document.querySelector('#setting-onnx [role=progressbar]');
+          const label = [...document.querySelectorAll('#setting-onnx span')].find(n => n.innerText.trim()==='99%');
+          if (!bar?.firstElementChild || !label) return {lines:0};
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          return {
+            lines: new Set([...range.getClientRects()].map(r=>Math.round(r.top))).size,
+            forced: matchMedia('(forced-colors: active)').matches,
+            track: getComputedStyle(bar).backgroundColor,
+            fill: getComputedStyle(bar.firstElementChild).backgroundColor,
+          };
+        })()""")
+    finally:
+        gate.set()
+    await expect("installed", "cloud && warning && ready && /^(Heruntergeladen|Downloaded)$/.test(status)")
+    explicit = explicit and backend.settings_patches == [selection] and backend.cohere_downloads == 1
+    await click(activate)
+    await expect("active", f"local && warning && !ready && buttons.includes({json.dumps(language)})")
+    await click(language)
+    await click_visible_target(
+        cdp, label="spoken-german", selector=".settings-languages input[value=de] + label", timeout_sec=timeout_sec
+    )
+    codes = sorted(["auto", *cohere.LANGUAGES])
+    await expect("languages", f"chosen === 'de' && JSON.stringify(codes) === JSON.stringify({json.dumps(codes)})")
+    expected = [selection, {"defaultSttService": "onnx_local"}, {"language": "de"}]
+    readable = hint["width"] > 0 and not hint["splitWords"] and progress["lines"] == 1
+    if progress.get("forced"):
+        progress["contrast"] = text_contrast(progress["fill"], progress["track"], 1)
+        readable = readable and (progress["contrast"] or 0) >= 3
+    return {
+        "ok": readable and explicit and backend.settings_patches == expected,
+        "hint": hint,
+        "progress": progress,
+        "explicitSwitch": explicit,
+        "downloads": backend.cohere_downloads,
+        "languages": codes,
+        "screenshots": screenshots,
+    }
+
+
 async def inspect_layouts(
     cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
 ) -> dict[str, Any]:
@@ -11811,26 +12005,33 @@ async def inspect_layouts(
             backend.reset_channel_sample()
         backend.media_help_case = fragment if path in {"/file", "/youtube"} and not channel_case else ""
         cleanup_check = route == "/settings#setting-cleanup"
+        cohere_check = route == "/settings#setting-onnx"
+        previous_settings = backend.settings
         podcast_case = fragment if path == "/podcasts" and fragment in {"rules", "library", "shelf", "resume"} else ""
         backend.cleanup_switch_fault = cleanup_check
         if cleanup_check:
             backend.settings["postProcessingEngine"] = "local"
             backend.settings_patches.clear()
-        await cdp.call("Page.navigate", {"url": base_url + url})
-        await wait_for_interaction_state(
-            cdp,
-            label=route,
-            timeout_sec=args.page_timeout_sec,
-            expression=f"""(() => ({{
-              ok: location.pathname + location.hash === {json.dumps(route)} && document.readyState === 'complete'
-                && !!document.querySelector({json.dumps(LAYOUT_PAGES[route])}),
-              text: document.body?.innerText.slice(0, 180)
-            }}))()""",
-        )
         initial_focus = None
         speaker_panel = route in {"/meetings/example-speakers", "/meetings/example-people"}
         for width_index, width in enumerate(args.widths):
             last_width = width_index == len(args.widths) - 1
+            if cohere_check:
+                # Each width exercises the entire choice from a clean cloud configuration.
+                backend.reset_cohere_sample()
+                url = f"{path}?sample={fragment}-{width_index}#{fragment}"
+            if width_index == 0 or cohere_check:
+                await cdp.call("Page.navigate", {"url": base_url + url})
+                await wait_for_interaction_state(
+                    cdp,
+                    label=route,
+                    timeout_sec=args.page_timeout_sec,
+                    expression=f"""(() => ({{
+                      ok: location.pathname + location.hash === {json.dumps(route)} && document.readyState === 'complete'
+                        && !!document.querySelector({json.dumps(LAYOUT_PAGES[route])}),
+                      text: document.body?.innerText.slice(0, 180)
+                    }}))()""",
+                )
             await cdp.call(
                 "Emulation.setDeviceMetricsOverride",
                 {
@@ -11846,12 +12047,15 @@ async def inspect_layouts(
                 or podcast_case
                 or channel_case
                 or cleanup_check
+                or cohere_check
                 or backend.media_help_case
             ):
                 # The first Tab belongs to a fresh page. Once a user activates
                 # a control, the next Tab should continue from that control.
                 if args.accessibility and not args.layout_end:
-                    initial_focus = await inspect_keyboard(cdp, anchor_id="setting-cleanup" if cleanup_check else None)
+                    initial_focus = await inspect_keyboard(
+                        cdp, anchor_id=fragment if cleanup_check or cohere_check else None
+                    )
                 if backend.media_help_case:
                     backend.youtube_search_requests.clear()
                     backend.youtube_transcribe_requests.clear()
@@ -11881,6 +12085,8 @@ async def inspect_layouts(
                             && !document.body.innerText.includes('PRIVATE_PAYLOAD')};
                         })()""",
                     )
+            if cohere_check:
+                await select_cohere(cdp, args.page_timeout_sec)
             channel_sample = None
             if channel_case:
                 channel_sample = YoutubeChannelSample(
@@ -12251,6 +12457,16 @@ async def inspect_layouts(
                 state["ok"] = state["ok"] and state["youtubeChannels"]["ok"]
                 if not last_width:
                     backend.reset_channel_sample()
+            if cohere_check and not args.layout_end:
+                state["cohere"] = await exercise_cohere(
+                    cdp,
+                    backend,
+                    output,
+                    f"{slug}-{width}-{args.layout}",
+                    locale=locale,
+                    timeout_sec=args.page_timeout_sec,
+                )
+                state["ok"] = state["ok"] and state["cohere"]["ok"]
             if backend.media_help_case and last_width and not args.layout_end:
                 state["recovery"] = await exercise_media_help(cdp, backend, timeout_sec=args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["recovery"]["ok"]
@@ -12302,6 +12518,9 @@ async def inspect_layouts(
                 }
                 state["ok"] = state["ok"] and state["cleanupCheck"] == {"settingsReads": 1, "engineChanges": 1}
             samples.append({"route": route, **state})
+        if cohere_check:
+            backend.settings = previous_settings
+            backend.cohere_gate = None
     return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
 
 

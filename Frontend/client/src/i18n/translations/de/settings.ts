@@ -267,8 +267,6 @@ export const settingsTranslations = {
     "MAI-Transcribe-2.5 liefert bereinigten Text über OpenRouter. Dafür gilt derselbe Schlüssel wie für Zusammenfassungen und Cloud-Bereinigung. Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
   "Creates one multilingual final transcript for meetings up to 3 hours without Modulate enrichment signals. Scriber can add speaker names on this device.":
     "Erstellt ein mehrsprachiges finales Transkript für Meetings bis zu 3 Stunden, ohne Anreicherungssignale von Modulate anzufordern. Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
-  "Works without uploading audio. Scriber can also add speaker names on this device.":
-    "Funktioniert ohne Audio-Upload. Scriber kann auf diesem Gerät außerdem Sprechernamen ergänzen.",
   "Configured local model": "Konfiguriertes lokales Modell",
 
   // Load, save, and action feedback.
@@ -533,21 +531,25 @@ export const settingsTranslations = {
   "Summarize the key points, decisions, and action items. Keep it concise and structured.":
     "Fasse die wichtigsten Punkte, Entscheidungen und Aufgaben knapp und strukturiert zusammen.",
   "ONNX model": "ONNX-Modell",
+  "Local speech recognition is active.": "Die lokale Spracherkennung ist aktiv.",
   "ONNX Runtime": "ONNX Runtime",
   "Download a model once for offline speech recognition.":
     "Lade einmalig ein Modell für die Offline-Spracherkennung herunter.",
   "Cohere Transcribe 2 – 14 languages with automatic language detection (Q4)":
     "Cohere Transcribe 2 – 14 Sprachen mit automatischer Spracherkennung (Q4)",
+  "Languages and model source": "Sprachen und Modellquelle",
   "Unofficial export for local CPU transcription.": "Inoffizieller Export für die lokale Transkription auf der CPU.",
   "No word timestamps.": "Keine Zeitmarken für einzelne Wörter.",
   "{{provider}} is still selected. Choose Local ONNX to transcribe on this device.":
     "{{provider}} ist weiterhin ausgewählt. Wähle „Lokal (ONNX)“, um auf diesem Gerät zu transkribieren.",
   "{{provider}} is still selected. Once Cohere is installed and verified, choose Local ONNX.":
-    "{{provider}} ist weiterhin ausgewählt. Wähle „Lokal (ONNX)“, sobald Cohere installiert und geprüft ist.",
+    "{{provider}} bleibt aktiv. Wähle nach der Installation von Cohere „Lokal (ONNX)“.",
   "Cohere uses auto-detect for your current setting. Speech outside the 14 supported languages may be transcribed incorrectly.":
     "Bei dieser Einstellung erkennt Cohere die Sprache automatisch. Außerhalb der 14 unterstützten Sprachen ist die Transkription unzuverlässig.",
   "The separate cleanup shortcut still sends dictated text to the cloud.":
     "Der separate Hotkey für die Nachbearbeitung sendet den diktierten Text weiterhin in die Cloud.",
+  "Automatic summaries send file and YouTube transcripts to your summary provider.":
+    "Für automatische Zusammenfassungen erhält dein Anbieter die Transkripte von Dateien und YouTube-Videos.",
   "Use Local ONNX": "Lokal (ONNX) verwenden",
   "Local speech recognition was not confirmed.": "Die lokale Spracherkennung wurde nicht bestätigt.",
   "Loading local models...": "Lokale Modelle werden geladen ...",

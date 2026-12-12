@@ -1,5 +1,15 @@
 /* Windows contrast themes replace fills and shadows. Keep state visible independently of focus. */
 @media (forced-colors: active) {
+  .ui-progress-track {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+
+  .ui-progress-track > div {
+    background: Highlight;
+  }
+
   :is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
     outline: 2px dashed CanvasText !important;
     outline-offset: 2px;

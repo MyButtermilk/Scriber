@@ -828,7 +828,7 @@ export const MEETING_FINAL_STT_OPTIONS = [
     recommended: false,
     nativeDiarization: false,
     fiveHourSupported: true,
-    detail: "Works without uploading audio. Scriber can also add speaker names on this device.",
+    detail: "Scriber creates the final transcript on this device.",
   },
 ] as const;
 

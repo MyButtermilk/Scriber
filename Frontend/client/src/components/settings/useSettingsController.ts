@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   apiUrl,
   refreshGlobalHotkey,
@@ -105,10 +105,13 @@ function useOptimisticSetting<T>(state: SettingsState, current: T, select: (valu
     async (value: T, patch: SettingsUpdatePayload, description?: string) => {
       if (!pending.current) confirmed.current = current;
       pending.current++;
-      select(value);
+      // Never tell someone a microphone is local until the server confirms the switch.
+      const confirmFirst = patch.defaultSttService === "onnx_local";
+      if (!confirmFirst) select(value);
       try {
         await updateSettings(patch);
         confirmed.current = value;
+        if (confirmFirst && pending.current === 1) select(value);
         if (pending.current === 1 && description) toast({ title: t("Saved"), description, duration: 2000 });
         return true;
       } catch (error) {
@@ -342,10 +345,30 @@ export function useSettingsController() {
     }
   };
 
-  const handleTranscriptionModelChange = useModelSelection(state, "transcriptionModel", state.setTranscriptionModel);
+  const changeProvider = useModelSelection(state, "transcriptionModel", state.setTranscriptionModel);
+  const [activatingLocal, setActivatingLocal] = useState(false);
+  const handleTranscriptionModelChange = useCallback(
+    async (provider: string) => {
+      if (provider !== "onnx_local") return changeProvider(provider);
+      if (activatingLocal) return;
+      setActivatingLocal(true);
+      try {
+        await changeProvider(provider);
+      } finally {
+        setActivatingLocal(false);
+      }
+    },
+    [activatingLocal, changeProvider],
+  );
 
   const saveLanguage = useOptimisticSetting(state, state.language, state.setLanguage);
   const handleLanguageChange = (language: string) => saveLanguage(language, { language });
+
+  function refreshMeetingProfiles() {
+    // The local final-pass option follows the installed model, even if a
+    // download or deletion completed while its WebSocket was disconnected.
+    void queryClient.invalidateQueries({ queryKey: ["/api/meeting-profiles"] });
+  }
 
   const saveOnnxSelection = async (model: string, quantization: string) => {
     const modelChanged = model !== onnxModel;
@@ -368,6 +391,7 @@ export function useSettingsController() {
       setOnnxQuantization(onnxQuantization);
       settingsError(e);
     } finally {
+      refreshMeetingProfiles();
       state.setOnnxSelectionPending(false);
     }
   };
@@ -401,15 +425,22 @@ export function useSettingsController() {
         },
         2 * 60 * 60_000,
       );
-      toast({
-        title: t("Download finished"),
-        description: t("Model downloaded successfully."),
-        duration: 2000,
-      });
+      // The visible status badge already announces readiness. Keep the
+      // activation button unobstructed on a small screen.
+      const panel = document.getElementById("setting-onnx");
+      const bounds = panel?.getBoundingClientRect();
+      if (panel?.dataset.modelId !== modelId || !bounds || bounds.bottom <= 0 || bounds.top >= window.innerHeight) {
+        toast({
+          title: t("Download finished"),
+          description: t("Model downloaded successfully."),
+          duration: 2000,
+        });
+      }
     } catch (e) {
       modelActionError(e, t("Download failed"), true);
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
+      refreshMeetingProfiles();
       await loadModels("providers", "changed");
     }
   };
@@ -432,6 +463,7 @@ export function useSettingsController() {
       modelActionError(e, t("Delete failed"));
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
+      refreshMeetingProfiles();
       await loadModels("providers", "changed");
       state.setOnnxSelectionPending(false);
     }
@@ -1090,6 +1122,7 @@ export function useSettingsController() {
     handleSaveApiKey,
     handleMicDeviceSelectFromDropdown,
     handleSetFavoriteMic,
+    activatingLocal,
     handleTranscriptionModelChange,
     handleLanguageChange,
     handleOnnxModelChange,
