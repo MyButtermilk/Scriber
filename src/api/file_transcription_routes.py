@@ -460,8 +460,11 @@ async def transcribe_file(request: web.Request) -> web.Response:
             error_category=reason,
             meta={"status": status, "phase": phase},
         )
+        payload = {"message": message, "correlationId": correlation_id}
+        if reason == "file_provider_unavailable":
+            payload["code"] = reason
         return web.json_response(
-            {"message": message, "correlationId": correlation_id},
+            payload,
             status=status,
             headers={_CORRELATION_HEADER: correlation_id},
         )
@@ -634,6 +637,8 @@ async def transcribe_file(request: web.Request) -> web.Response:
         error_category = "request_cancelled"
         _upload_event("cancelled", "cancelled", started=phase_started, meta={"phase": phase})
         raise
+    except FileProviderUnavailable:
+        return reject("Failed to process file upload", status_code=500, reason="file_provider_unavailable")
     except ValueError as exc:
         return reject(str(exc), status_code=400, reason="invalid_upload")
     except OSError as exc:

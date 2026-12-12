@@ -362,3 +362,25 @@ test("the translator and the result see only application-authored content in bot
     }
   }
 });
+
+test("a failed check or missing provider did not enqueue a paid job", () => {
+  for (const context of [upload, start]) {
+    const duplicate = mediaRecovery({ ...context, error: { httpStatus: 503, code: "duplicate_check_unavailable" } });
+    assert.equal(duplicate.kind, "duplicateCheck");
+    assert.equal(duplicate.action, "history");
+    assert.equal(mayHaveStarted(duplicate), false);
+    assert.equal(
+      mediaRecovery({ ...context, unconfirmed: true, error: { httpStatus: 503, code: "duplicate_check_unavailable" } })
+        .kind,
+      "unconfirmed",
+    );
+  }
+  const missing = mediaRecovery({
+    ...upload,
+    error: { httpStatus: 500, code: "file_provider_unavailable", message: "Failed to process file upload" },
+  });
+  assert.equal(missing.kind, "fileProvider");
+  assert.equal(missing.action, "settings-provider");
+  assert.equal(mayHaveStarted(missing), false);
+  assert.notEqual(mediaRecovery({ ...file, error: { code: "file_provider_unavailable" } }).kind, "fileProvider");
+});

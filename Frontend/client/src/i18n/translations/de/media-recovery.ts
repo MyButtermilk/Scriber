@@ -2,6 +2,16 @@ import type { TranslationCatalog } from "@/i18n/types";
 import type { MediaRecoveryText } from "@/lib/media-recovery";
 
 export const mediaRecoveryTranslations = {
+  "History check unavailable": "Verlauf konnte nicht geprüft werden",
+  "Scriber could not check for a matching transcript. No new job was started.":
+    "Scriber konnte nicht feststellen, ob es schon ein Transkript gibt. Es wurde kein neuer Auftrag gestartet.",
+  "Check your history first. If you cannot find the recording, try again shortly.":
+    "Sieh zuerst im Verlauf nach. Wenn die Aufnahme fehlt, versuche es gleich noch einmal.",
+  "File transcription unavailable": "Datei kann gerade nicht transkribiert werden",
+  "No transcription provider is ready for this file. No new job was started.":
+    "Für diese Datei ist kein Anbieter bereit. Es wurde kein neuer Auftrag gestartet.",
+  "Choose an available provider in Settings and check its API key or local model.":
+    "Wähle in den Einstellungen einen verfügbaren Anbieter und prüfe den API-Schlüssel oder das lokale Modell.",
   "Back online": "Wieder online",
   "Your search is still here.": "Deine Suchanfrage ist noch da.",
   "Retry when you are ready.": "Du kannst die Suche jetzt erneut starten.",

@@ -38,6 +38,18 @@ interface RecoveryText {
 // Only these application-authored strings reach the translator. Error text can
 // contain credentials, paths, URLs or speech, even in persisted failure records.
 const help = {
+  duplicateCheck: {
+    title: "History check unavailable",
+    reason: "Scriber could not check for a matching transcript. No new job was started.",
+    guidance: "Check your history first. If you cannot find the recording, try again shortly.",
+    action: "history",
+  },
+  fileProvider: {
+    title: "File transcription unavailable",
+    reason: "No transcription provider is ready for this file. No new job was started.",
+    guidance: "Choose an available provider in Settings and check its API key or local model.",
+    action: "settings-provider",
+  },
   unconfirmed: {
     title: "Start not confirmed",
     reason: "The transcription may already be running.",
@@ -636,6 +648,12 @@ function classify(input: MediaRecoveryInput, failure: Record<string, unknown>): 
       (stage === "start" && name === "syntaxerror"))
   ) {
     return stage === "summary" ? "unconfirmedSummary" : "unconfirmed";
+  }
+  if (stage === "upload" || stage === "start") {
+    if (failure.code === "duplicate_check_unavailable" && [409, 503].includes(facts.responseStatus))
+      return "duplicateCheck";
+    if (stage === "upload" && failure.code === "file_provider_unavailable" && facts.responseStatus === 500)
+      return "fileProvider";
   }
   if (/provider request outcome is unknown|unresolved provider request|automatic replay was disabled/.test(text)) {
     return stage === "summary" ? "unconfirmedSummary" : "providerOutcome";

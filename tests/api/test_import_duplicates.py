@@ -283,6 +283,7 @@ async def test_checked_files_can_find_existing_text_without_an_available_provide
             response = await _upload(client, filename, body, query=query)
             assert response.status == 500
             assert await response.json() == {
+                "code": "file_provider_unavailable",
                 "message": "Failed to process file upload",
                 "correlationId": response.headers["X-Scriber-Correlation-Id"],
             }
