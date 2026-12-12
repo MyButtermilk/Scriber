@@ -474,6 +474,28 @@ async def test_skip_failed_stopped_deleting_and_empty_matches_and_select_newest_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("admission", [False, True])
+async def test_returning_first_match_releases_snapshot_before_the_next_write(backend, admission):
+    async with backend():
+        source = ImportSource("youtube", _VIDEO.encode("ascii"), check_duplicates=True)
+        video = {"type": "youtube", "sourceUrl": _URL, "title": "Video", "content": "Ready", "status": "completed"}
+        database.save_transcript({**video, "id": "older"})
+        database.save_transcript({**video, "id": "newer"})
+        with pytest.raises(DuplicateImport) as match:
+            if admission:
+                database.save_transcript({**video, "id": "copy"}, import_source=source)
+            else:
+                database.check_import_duplicate(source)
+
+        # The HTTP task may still hold the exception while other workers
+        # commit. The original worker must be able to write fresh data.
+        await asyncio.to_thread(database.save_transcript, {**video, "id": "different", "type": "file"})
+        database.save_transcript({**video, "id": "after", "type": "file"})
+        assert database.get_transcript("different")["content"] == "Ready"
+        assert match.value.metadata["id"] in {"older", "newer"}
+
+
+@pytest.mark.asyncio
 async def test_concurrent_file_preparations_only_serialize_identical_input(backend, monkeypatch):
     started = asyncio.Event()
     release = asyncio.Event()

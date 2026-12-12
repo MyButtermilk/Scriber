@@ -6,6 +6,7 @@ import atexit
 import sqlite3
 import threading
 from collections.abc import Iterable, Sequence
+from contextlib import closing
 from datetime import datetime
 from functools import partial
 from typing import Any
@@ -316,21 +317,24 @@ def _check_import_duplicate(
     )
     lookup = job_lookup or partial(import_job_active, conn)
     pending = None
-    for row in candidates:
-        if not all(isinstance(value, str) for value in row):
-            raise DuplicateCheckUnavailable()
-        metadata = dict(row)
-        step = metadata.pop("step")
-        if row["status"] != "completed":
-            active = lookup(row["id"], source.kind, row["status"])
-            if not active:
-                # Only a new Queued parent can precede its job. A later
-                # progress step without a job is an orphan, not a match.
-                if active is None and step == "Queued":
-                    pending = metadata
-                continue
-            metadata["status"] = "processing"
-        raise DuplicateImport(metadata)
+    # A match escapes in an exception. Its traceback may outlive this
+    # transaction, so release any remaining rows and the WAL snapshot here.
+    with closing(candidates):
+        for row in candidates:
+            if not all(isinstance(value, str) for value in row):
+                raise DuplicateCheckUnavailable()
+            metadata = dict(row)
+            step = metadata.pop("step")
+            if row["status"] != "completed":
+                active = lookup(row["id"], source.kind, row["status"])
+                if not active:
+                    # Only a new Queued parent can precede its job. A later
+                    # progress step without a job is an orphan, not a match.
+                    if active is None and step == "Queued":
+                        pending = metadata
+                    continue
+                metadata["status"] = "processing"
+            raise DuplicateImport(metadata)
     if pending is not None:
         raise ImportAdmissionPending(pending)
 
