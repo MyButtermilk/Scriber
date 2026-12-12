@@ -38,15 +38,12 @@ import {
 import { mergeLocalPolishingProgress, normalizeLocalPolishingModelsResponse } from "@/lib/local-polishing";
 import { getCurrentLocale, translateNow, useI18n } from "@/i18n";
 import {
-  SETTINGS_SECTION_KEYS,
-  chooseActiveSettingsSectionAtOffset,
   defaultPostProcessingPrompt,
   fixedEstimateExchangeRateLabel,
   isDefaultPostProcessingPrompt,
-  isSettingsSectionKey,
-  type SettingsSectionKey,
 } from "@/lib/settings-presentation";
-import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY, SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
+import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
+import { useSettingsNavigation } from "./useSettingsNavigation";
 import {
   API_CREDENTIAL_SPECS,
   API_CREDENTIAL_SPEC_BY_ID,
@@ -54,13 +51,10 @@ import {
   DEFAULT_POST_PROCESSING_FALLBACK_MODEL,
   DEFAULT_POST_PROCESSING_MODEL,
   DEFAULT_SUMMARIZATION_MODEL,
-  LANGUAGE_OPTIONS,
   MEETING_FINAL_STT_OPTIONS,
   MISSING_CREDENTIAL_CTA,
   POST_PROCESSING_FALLBACK_MODEL_VALUES,
-  SETTINGS_SECTION_IDS,
   TRANSCRIPTION_MODEL_OPTIONS,
-  captureScrollSnapshot,
   createPostProcessingModelOptions,
   createProviderModelOptions,
   createSummarizationModelOptions,
@@ -71,15 +65,12 @@ import {
   localizedSettingsErrorNow,
   requiredCredentialForLanguageModel,
   requiredCredentialForTranscriptionModel,
-  restoreScrollSnapshot,
-  revealRequestedSettingsSection,
   selectedCustomOpenRouterModelCode,
   serviceToTranscriptionModel,
-  settingsStickyOffset,
   sortProviderOptionsByErrorRate,
   uniqueCredentialRequirements,
   type CredentialRequirement,
-  type ScrollSnapshot,
+  type CredentialStatus,
   type SettingsTimestamp,
   type SummarizationModelOption,
 } from "./settings-catalog";
@@ -125,35 +116,6 @@ export function useSettingsState() {
   const settingsUpdateQueueRef = useRef<Promise<void>>(Promise.resolve());
   const summarizationPromptStore = useTextDraftStore();
   const postProcessingPromptStore = useTextDraftStore(() => defaultPostProcessingPrompt(locale));
-  const [activeSettingsSection, setActiveSettingsSection] = useState<SettingsSectionKey>("transcription");
-  const requestedSettingsSectionRef = useRef<SettingsSectionKey | null>(null);
-  const requestedSettingsSectionFallbackTimerRef = useRef<number | null>(null);
-
-  const requestSettingsSection = useCallback((section: SettingsSectionKey) => {
-    requestedSettingsSectionRef.current = section;
-    setActiveSettingsSection(section);
-    revealRequestedSettingsSection(section);
-    if (requestedSettingsSectionFallbackTimerRef.current !== null) {
-      window.clearTimeout(requestedSettingsSectionFallbackTimerRef.current);
-    }
-    requestedSettingsSectionFallbackTimerRef.current = window.setTimeout(() => {
-      if (requestedSettingsSectionRef.current === section) {
-        requestedSettingsSectionRef.current = null;
-        setActiveSettingsSection(section);
-      }
-      requestedSettingsSectionFallbackTimerRef.current = null;
-    }, 1800);
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (requestedSettingsSectionFallbackTimerRef.current !== null) {
-        window.clearTimeout(requestedSettingsSectionFallbackTimerRef.current);
-      }
-    },
-    [],
-  );
-
   const [hotkey, setHotkey] = useState("Ctrl + Shift + D");
   const [postProcessingHotkey, setPostProcessingHotkey] = useState("Ctrl + Shift + F");
   const [meetingHotkey, setMeetingHotkey] = useState("Ctrl + Shift + M");
@@ -177,14 +139,13 @@ export function useSettingsState() {
   const hotkeyCaptureRef = useRef<HTMLDivElement | null>(null);
   const postProcessingHotkeyCaptureRef = useRef<HTMLDivElement | null>(null);
   const meetingHotkeyCaptureRef = useRef<HTMLDivElement | null>(null);
-  const [savedKeys, setSavedKeys] = useState<Record<string, boolean>>({});
-  const savedKeyResetTimersRef = useRef<Map<string, number>>(new Map());
-  const [credentialReadyKeys, setCredentialReadyKeys] = useState<Record<string, boolean>>({});
+  const [credentialStatus, setCredentialStatus] = useState<Record<string, CredentialStatus>>({});
+  const savingCredentials = useRef(new Map<string, symbol>());
   const [credentialDialogProvider, setCredentialDialogProvider] = useState<string | null>(null);
   const [showReadyProvidersOnly, setShowReadyProvidersOnly] = useState(false);
-  const remoteCredentialDialogScrollRef = useRef<ScrollSnapshot | null>(null);
+  const credentialOrigin = useRef<HTMLElement | null>(null);
 
-  const [inputDevices, setInputDevices] = useState<MicrophoneDevice[]>([]);
+  const [inputDevices, setInputDevices] = useState<MicrophoneDevice[] | null>(null);
   // A device event or focus refresh supersedes the shared startup snapshot.
   const currentDevices = useRef<MicrophoneDevice[] | null>(null);
   const deviceRefresh = useRef<AbortController | null>(null);
@@ -218,6 +179,7 @@ export function useSettingsState() {
   const [diagnosticLoggingSaving, setDiagnosticLoggingSaving] = useState(false);
   const diagnosticLoggingSavingRef = useRef(false);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const { activeSettingsSection, requestSettingsSection } = useSettingsNavigation(settingsLoaded);
   const [settingsError, setSettingsError] = useState("");
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus>(initialDesktopUpdateStatus);
   const [desktopUpdateProgress, setDesktopUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
@@ -230,8 +192,6 @@ export function useSettingsState() {
   const [segmentSpeechWithVad, setSegmentSpeechWithVad] = useState(false);
   const [segmentSpeechWithVadSaving, setSegmentSpeechWithVadSaving] = useState(false);
   const [favoriteMic, setFavoriteMic] = useState("");
-  const [isMicDropdownOpen, setIsMicDropdownOpen] = useState(false);
-  const [isLanguageDropdownOpen, setIsLanguageDropdownOpen] = useState(false);
   const [voiceLibraryDeleteOpen, setVoiceLibraryDeleteOpen] = useState(false);
   const [voiceLibraryDeletePending, setVoiceLibraryDeletePending] = useState(false);
   const [playingSpeakerProfileId, setPlayingSpeakerProfileId] = useState("");
@@ -248,22 +208,12 @@ export function useSettingsState() {
   const [localPolishingError, setLocalPolishingError] = useState("");
   const localPolishingActionInFlightRef = useRef<Set<string>>(new Set());
 
-  const queries = useSettingsQueries();
+  const queries = useSettingsQueries(activeSettingsSection === "meetings" && settingsLoaded && !settingsError);
   const { speakerProfilesQuery, meetingProfilesQuery } = queries;
 
   useEffect(() => {
     return subscribeDesktopUpdateStatus(setDesktopUpdate);
   }, []);
-
-  useEffect(
-    () => () => {
-      savedKeyResetTimersRef.current.forEach((timer) => {
-        window.clearTimeout(timer);
-      });
-      savedKeyResetTimersRef.current.clear();
-    },
-    [],
-  );
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -283,38 +233,6 @@ export function useSettingsState() {
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    const consumeRequestedSection = () => {
-      let section: string;
-      try {
-        section = window.sessionStorage.getItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY) || "";
-        if (section) {
-          window.sessionStorage.removeItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY);
-        }
-      } catch {
-        section = "";
-      }
-      if (isSettingsSectionKey(section)) {
-        requestSettingsSection(section);
-      }
-    };
-
-    const handleSectionRequest = (event: Event) => {
-      const section = String((event as CustomEvent<{ section?: string }>).detail?.section || "");
-      if (isSettingsSectionKey(section)) {
-        requestSettingsSection(section);
-      }
-    };
-
-    consumeRequestedSection();
-    const retryTimer = window.setTimeout(consumeRequestedSection, 120);
-    window.addEventListener("scriber-open-settings-section", handleSectionRequest);
-    return () => {
-      window.clearTimeout(retryTimer);
-      window.removeEventListener("scriber-open-settings-section", handleSectionRequest);
-    };
-  }, [requestSettingsSection]);
 
   useEffect(() => {
     const openRequestedCredential = (provider: string) => {
@@ -352,100 +270,20 @@ export function useSettingsState() {
     };
   }, [requestSettingsSection]);
 
-  useEffect(() => {
-    if (!settingsLoaded || typeof IntersectionObserver === "undefined") {
-      return;
+  const returnToOrigin = useCallback((event: Event) => {
+    const trigger = credentialOrigin.current;
+    credentialOrigin.current = null;
+    if (trigger?.isConnected) {
+      event.preventDefault();
+      trigger.focus({ preventScroll: true });
     }
-
-    // The section nav sits inside the sticky PageIntro, so the activation line is
-    // the header's live bottom edge (it shrinks while condensing), not the nav's.
-    const stickyHeader =
-      document.querySelector<HTMLElement>(".settings-page [data-page-intro]") ??
-      document.querySelector<HTMLElement>(".settings-page .settings-sticky-nav");
-    const scrollContainer = document.querySelector<HTMLElement>('[data-app-scroll-container="true"]');
-    const stickyOffset = settingsStickyOffset();
-    let animationFrame: number | null = null;
-    const updateActiveSection = () => {
-      animationFrame = null;
-      const requestedSection = requestedSettingsSectionRef.current;
-      if (requestedSection) {
-        setActiveSettingsSection(requestedSection);
-        return;
-      }
-      const sectionTops = new Map<SettingsSectionKey, number>();
-      for (const section of SETTINGS_SECTION_KEYS) {
-        const element = document.getElementById(SETTINGS_SECTION_IDS[section]);
-        if (element) {
-          sectionTops.set(section, element.getBoundingClientRect().top);
-        }
-      }
-      const activationOffset = Math.ceil(stickyHeader?.getBoundingClientRect().bottom || 0) + 16;
-      setActiveSettingsSection((current) =>
-        chooseActiveSettingsSectionAtOffset(sectionTops, current, activationOffset),
-      );
-    };
-    const scheduleActiveSectionUpdate = () => {
-      if (animationFrame === null) {
-        animationFrame = window.requestAnimationFrame(updateActiveSection);
-      }
-    };
-    const finishRequestedSectionScroll = () => {
-      const requestedSection = requestedSettingsSectionRef.current;
-      if (!requestedSection) {
-        scheduleActiveSectionUpdate();
-        return;
-      }
-      requestedSettingsSectionRef.current = null;
-      if (requestedSettingsSectionFallbackTimerRef.current !== null) {
-        window.clearTimeout(requestedSettingsSectionFallbackTimerRef.current);
-        requestedSettingsSectionFallbackTimerRef.current = null;
-      }
-      setActiveSettingsSection(requestedSection);
-    };
-    const observer = new IntersectionObserver(scheduleActiveSectionUpdate, {
-      root: null,
-      rootMargin: `-${stickyOffset}px 0px -58% 0px`,
-      threshold: [0, 0.01],
-    });
-
-    for (const section of SETTINGS_SECTION_KEYS) {
-      const element = document.getElementById(SETTINGS_SECTION_IDS[section]);
-      if (element) {
-        observer.observe(element);
-      }
-    }
-    scheduleActiveSectionUpdate();
-    scrollContainer?.addEventListener("scroll", scheduleActiveSectionUpdate, { passive: true });
-    scrollContainer?.addEventListener("scrollend", finishRequestedSectionScroll);
-    window.addEventListener("resize", scheduleActiveSectionUpdate);
-    return () => {
-      observer.disconnect();
-      scrollContainer?.removeEventListener("scroll", scheduleActiveSectionUpdate);
-      scrollContainer?.removeEventListener("scrollend", finishRequestedSectionScroll);
-      window.removeEventListener("resize", scheduleActiveSectionUpdate);
-      if (animationFrame !== null) {
-        window.cancelAnimationFrame(animationFrame);
-      }
-    };
-  }, [settingsLoaded]);
-
-  const restoreRemoteCredentialDialogScroll = useCallback(() => {
-    const snapshot = remoteCredentialDialogScrollRef.current;
-    remoteCredentialDialogScrollRef.current = null;
-    if (!snapshot || typeof window === "undefined") {
-      return;
-    }
-    window.requestAnimationFrame(() => {
-      restoreScrollSnapshot(snapshot);
-      window.requestAnimationFrame(() => restoreScrollSnapshot(snapshot));
-    });
   }, []);
 
   const openCredentialDialog = useCallback((requirement: CredentialRequirement | null) => {
     if (!requirement) {
       return;
     }
-    remoteCredentialDialogScrollRef.current = captureScrollSnapshot();
+    credentialOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setCredentialDialogProvider(requirement.provider);
   }, []);
 
@@ -453,7 +291,9 @@ export function useSettingsState() {
     open: credentialDialogProvider === credentialId,
     onOpenChange: (open: boolean) => {
       if (open) {
-        remoteCredentialDialogScrollRef.current = null;
+        credentialOrigin.current = null;
+      } else {
+        setShowApiKeys((shown) => (shown[credentialId] ? { ...shown, [credentialId]: false } : shown));
       }
       setCredentialDialogProvider((current) => {
         if (open) {
@@ -462,9 +302,7 @@ export function useSettingsState() {
         return current === credentialId ? null : current;
       });
     },
-    preserveScrollOnClose:
-      credentialDialogProvider === credentialId && remoteCredentialDialogScrollRef.current !== null,
-    onPreservedCloseAutoFocus: restoreRemoteCredentialDialogScroll,
+    onCloseAutoFocus: returnToOrigin,
   });
 
   const isCredentialReady = useCallback(
@@ -472,10 +310,13 @@ export function useSettingsState() {
       if (!requirement) return true;
       const id = API_CREDENTIAL_SPEC_BY_ID[requirement.provider]?.credentialId;
       return Boolean(
-        id && credentialReadyKeys[id] && hasValue(apiKeyValues[id]) && (id !== "Azure" || hasValue(azureMaiRegion)),
+        id &&
+        credentialStatus[id] === "saved" &&
+        hasValue(apiKeyValues[id]) &&
+        (id !== "Azure" || hasValue(azureMaiRegion)),
       );
     },
-    [apiKeyValues, azureMaiRegion, credentialReadyKeys],
+    [apiKeyValues, azureMaiRegion, credentialStatus],
   );
 
   const missingCredentialReason = useCallback(
@@ -545,23 +386,39 @@ export function useSettingsState() {
   ]);
 
   const hasAnyManagedCloudSttCredential = API_CREDENTIAL_SPECS.some(
-    (spec) => spec.isCloudStt && hasValue(apiKeyValues[spec.credentialId]),
+    (spec) =>
+      spec.isCloudStt && credentialStatus[spec.credentialId] === "saved" && hasValue(apiKeyValues[spec.credentialId]),
   );
 
-  const setApiKeyValue = (credentialId: string, value: string) => {
-    setApiKeyValues((prev) => ({ ...prev, [credentialId]: value }));
-    setSavedKeys((prev) => ({ ...prev, [credentialId]: false }));
-    setCredentialReadyKeys((prev) => ({ ...prev, [credentialId]: false }));
+  function markCredentialChanged(provider: string) {
+    savingCredentials.current.delete(provider);
+    setCredentialStatus((previous) =>
+      previous[provider] === "draft" ? previous : { ...previous, [provider]: "draft" },
+    );
+  }
+
+  const setApiKeyValue = (provider: string, value: string) => {
+    markCredentialChanged(provider);
+    setApiKeyValues((prev) => ({ ...prev, [provider]: value }));
   };
+
+  function beginCredentialSave(provider: string) {
+    const pending = savingCredentials.current;
+    if (pending.has(provider)) return;
+    // Changes to the key, model or region invalidate the acknowledgement of an older save.
+    const token = Symbol();
+    pending.set(provider, token);
+    setCredentialStatus((previous) => ({ ...previous, [provider]: "saving" }));
+    return (success: boolean) => {
+      if (pending.get(provider) !== token) return false;
+      pending.delete(provider);
+      setCredentialStatus((previous) => ({ ...previous, [provider]: success ? "saved" : "draft" }));
+      return true;
+    };
+  }
 
   const setShowApiKey = (credentialId: string, show: boolean) => {
     setShowApiKeys((prev) => ({ ...prev, [credentialId]: show }));
-  };
-
-  const markCredentialChanged = (provider: string, setter: (value: string) => void) => (value: string) => {
-    setter(value);
-    setSavedKeys((prev) => ({ ...prev, [provider]: false }));
-    setCredentialReadyKeys((prev) => ({ ...prev, [provider]: false }));
   };
 
   const loadOnnxModels = useCallback(async () => {
@@ -625,13 +482,19 @@ export function useSettingsState() {
           const response = await fetchWithTimeout(apiUrl("/api/microphones"), { credentials: "include" }, 10_000);
           if (response.ok) microphonePayload = (await response.json()) as MicrophonesResponse;
         }
-        if (!cancelled && !currentDevices.current) setInputDevices(microphonePayload.devices || []);
+        if (!cancelled && !currentDevices.current) {
+          const devices = microphonePayload.devices || [];
+          currentDevices.current = devices;
+          setInputDevices(devices);
+          setSelectedDeviceId((current) => availableMicrophone(devices, current));
+        }
       })
       .catch(async (error: unknown) => {
         // A primary settings failure already has its own error presentation.
         // Device discovery must not add a duplicate or misleading settings toast.
         const settings = await resources.settings.catch(() => null);
         if (cancelled || !settings || currentDevices.current) return;
+        setInputDevices([]);
         toast({
           title: translateNow("Failed to load microphones"),
           description: localizedSettingsErrorNow(error, "The requested settings action failed."),
@@ -712,19 +575,18 @@ export function useSettingsState() {
         setFavoriteMic((current) => current || settings.favoriteMic || "");
 
         const loadedApiKeys: Record<string, string> = {};
-        const loadedCredentialReadyKeys: Record<string, boolean> = {};
+        const loadedStatus: Record<string, CredentialStatus> = {};
         for (const spec of API_CREDENTIAL_SPECS) {
           const val = String(keys[spec.apiKeyField] || "");
           loadedApiKeys[spec.credentialId] = val;
           const extraOk =
             !spec.extraApiKeyField || hasValue(String(keys[spec.extraApiKeyField] || spec.extraDefault || ""));
-          loadedCredentialReadyKeys[spec.credentialId] = hasValue(val) && extraOk;
+          if (hasValue(val) && extraOk) loadedStatus[spec.credentialId] = "saved";
         }
         setApiKeyValues(loadedApiKeys);
         setAzureMaiRegion(keys.azureMaiRegion || "northeurope");
         setAzureMaiModel(keys.azureMaiModel || DEFAULT_AZURE_MAI_MODEL);
-        setCredentialReadyKeys(loadedCredentialReadyKeys);
-        setSavedKeys(loadedCredentialReadyKeys);
+        setCredentialStatus(loadedStatus);
         // Device discovery and native autostart must not delay usable settings.
         setSettingsLoaded(true);
       } catch (e: any) {
@@ -752,16 +614,31 @@ export function useSettingsState() {
   ]);
 
   useEffect(() => {
-    if (settingsLoaded && onnxAvailable === null) {
-      loadOnnxModels();
+    if (activeSettingsSection === "providers" && settingsLoaded && !settingsError && onnxAvailable === null) {
+      void loadOnnxModels();
     }
-  }, [settingsLoaded, onnxAvailable, loadOnnxModels]);
+  }, [activeSettingsSection, settingsError, settingsLoaded, onnxAvailable, loadOnnxModels]);
 
   useEffect(() => {
-    if (settingsLoaded && localPolishingCatalog === null && !localPolishingLoading && !localPolishingError) {
+    if (
+      activeSettingsSection === "cleanup" &&
+      settingsLoaded &&
+      !settingsError &&
+      localPolishingCatalog === null &&
+      !localPolishingLoading &&
+      !localPolishingError
+    ) {
       void loadLocalPolishingModels();
     }
-  }, [loadLocalPolishingModels, localPolishingCatalog, localPolishingError, localPolishingLoading, settingsLoaded]);
+  }, [
+    activeSettingsSection,
+    settingsError,
+    loadLocalPolishingModels,
+    localPolishingCatalog,
+    localPolishingError,
+    localPolishingLoading,
+    settingsLoaded,
+  ]);
 
   const updateSettings = useCallback(
     async (patch: SettingsUpdatePayload): Promise<SettingsResponse> => {
@@ -887,10 +764,11 @@ export function useSettingsState() {
 
   useEffect(() => {
     const onFocus = async () => {
+      if (activeSettingsSection === "cleanup") void loadLocalPolishingModels();
+      if (activeSettingsSection !== "transcription") return;
       if (deviceRefresh.current) return;
       const request = new AbortController();
       deviceRefresh.current = request;
-      void loadLocalPolishingModels();
       try {
         const res = await fetchWithTimeout(
           apiUrl("/api/microphones"),
@@ -915,7 +793,7 @@ export function useSettingsState() {
       deviceRefresh.current?.abort();
       deviceRefresh.current = null;
     };
-  }, [loadLocalPolishingModels]);
+  }, [activeSettingsSection, loadLocalPolishingModels]);
 
   const handleWsMessage = useCallback(
     (msg: ScriberWebSocketMessage) => {
@@ -987,23 +865,7 @@ export function useSettingsState() {
   useSharedWebSocket(handleWsMessage);
 
   const selectedOnnxModel = onnxModels.find((m) => m.id === onnxModel) || onnxModels[0];
-  const selectedMicIndex = inputDevices.findIndex(
-    (device, index) => (device.deviceId || `device-${index}`) === selectedDeviceId,
-  );
-  const selectedMicDevice = selectedMicIndex >= 0 ? inputDevices[selectedMicIndex] : undefined;
-  const selectedMicLabel =
-    inputDevices.length === 0
-      ? t("Loading devices...")
-      : selectedMicDevice
-        ? (selectedMicDevice.deviceId || `device-${selectedMicIndex}`) === "default"
-          ? t("Default microphone")
-          : selectedMicDevice.label || t("Device {{number}}", { number: formatNumber(selectedMicIndex + 1) })
-        : selectedDeviceId === "default"
-          ? t("Default microphone")
-          : "";
   const savedSpeakerCount = speakerProfilesQuery.data?.items.length ?? 0;
-  const hasSelectedMic = Boolean(selectedMicDevice || selectedDeviceId === "default");
-  const selectedLanguage = LANGUAGE_OPTIONS.find((option) => option.value === language) || LANGUAGE_OPTIONS[0];
   const selectedTranscriptionModelOption = TRANSCRIPTION_MODEL_OPTIONS.find(
     (option) => option.value === transcriptionModel,
   );
@@ -1161,6 +1023,7 @@ export function useSettingsState() {
     summarizationPromptStore,
     postProcessingPromptStore,
     activeSettingsSection,
+    credentialDialogProvider,
     requestSettingsSection,
     hotkey,
     setHotkey,
@@ -1204,10 +1067,8 @@ export function useSettingsState() {
     hotkeyCaptureRef,
     postProcessingHotkeyCaptureRef,
     meetingHotkeyCaptureRef,
-    savedKeys,
-    setSavedKeys,
-    savedKeyResetTimersRef,
-    setCredentialReadyKeys,
+    credentialStatus,
+    beginCredentialSave,
     showReadyProvidersOnly,
     setShowReadyProvidersOnly,
     inputDevices,
@@ -1280,10 +1141,6 @@ export function useSettingsState() {
     setSegmentSpeechWithVadSaving,
     favoriteMic,
     setFavoriteMic,
-    isMicDropdownOpen,
-    setIsMicDropdownOpen,
-    isLanguageDropdownOpen,
-    setIsLanguageDropdownOpen,
     voiceLibraryDeleteOpen,
     setVoiceLibraryDeleteOpen,
     voiceLibraryDeletePending,
@@ -1329,10 +1186,7 @@ export function useSettingsState() {
     updateSettings,
     saveCustomVocabulary,
     selectedOnnxModel,
-    selectedMicLabel,
     savedSpeakerCount,
-    hasSelectedMic,
-    selectedLanguage,
     selectedProviderModelOption,
     sileroDisabledForSelectedProvider,
     supportedQuantizations,

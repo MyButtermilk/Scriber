@@ -6,7 +6,8 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { getAutostartStatus } from "@/lib/backend";
-import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
+import { defaultPostProcessingPrompt, type SettingsSectionKey } from "@/lib/settings-presentation";
+import { SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
 import {
   TRANSCRIPTION_MODEL_OPTIONS,
@@ -91,7 +92,11 @@ afterEach(() => {
   invalidateSettingsBootstrap();
 });
 
-function mount() {
+function navigate(section: SettingsSectionKey) {
+  fireEvent.click(document.querySelector('[data-settings-nav-section="' + section + '"]')!);
+}
+function mount(initial: SettingsSectionKey = "transcription") {
+  sessionStorage.setItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY, initial);
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
@@ -201,18 +206,25 @@ it("section nav scrolls only the app viewport, clamped to its range, so the layo
     </QueryClientProvider>,
   );
   const viewport = view.getByTestId("viewport");
-  const scrollTo = vi.fn();
-  viewport.scrollTo = scrollTo as unknown as typeof viewport.scrollTo;
   Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 3000 });
   Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 800 });
   await waitFor(() => expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"));
-  const language = view.container.querySelector<HTMLElement>("#settings-language")!;
-  language.getBoundingClientRect = () => ({ top: 5000 }) as DOMRect;
+  viewport.scrollTop = 500;
+  expect(view.container.querySelector("#settings-language")).toBeNull();
+  navigate("language");
+  expect(viewport.scrollTop).toBe(0);
+  expect(view.container.querySelector("#settings-transcription")).toBeNull();
+  const target = view.container.querySelector<HTMLElement>("#setting-language")!;
+  target.getBoundingClientRect = () => ({ top: 5000 }) as DOMRect;
 
-  fireEvent.click(view.container.querySelector('[data-settings-nav-section="language"]')!);
-
+  const input = screen.getByRole("combobox", { name: "Search settings" });
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "preferred language" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(target).toHaveFocus();
   expect(scrollIntoView).not.toHaveBeenCalled();
-  expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 2200 }));
+  expect(viewport.scrollTop).toBe(2200);
 });
 
 it("reports only the primary settings error when settings and microphones both fail", async () => {
@@ -226,6 +238,8 @@ it("reports only the primary settings error when settings and microphones both f
   mount();
   await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Failed to load settings" }));
+  expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  expect(screen.queryByRole("combobox", { name: "Search settings" })).not.toBeInTheDocument();
 });
 
 function settingsPuts(): Array<Record<string, unknown>> {
@@ -235,7 +249,7 @@ function settingsPuts(): Array<Record<string, unknown>> {
     .map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
 }
 
-async function mountLoaded(settings: Record<string, unknown> = {}) {
+async function mountLoaded(settings: Record<string, unknown> = {}, initial: SettingsSectionKey = "transcription") {
   vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith("/api/settings")) {
@@ -246,7 +260,7 @@ async function mountLoaded(settings: Record<string, unknown> = {}) {
     if (path.endsWith("/api/meetings/audio-devices")) return Response.json({ available: true, capture: [] });
     return Response.json({ items: [], models: [], available: false, profiles: [] });
   });
-  const view = mount();
+  const view = mount(initial);
   await waitFor(() => expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"));
   await act(async () => {
     finishAutostart({ enabled: false, available: true });
@@ -258,7 +272,7 @@ it.each([
   [undefined, "MAI-Transcribe-2.5"],
   ["MAI-Transcribe-2", "MAI-Transcribe-2"],
 ])("loads the Azure model field for saved value %s", async (savedModel, expectedModel) => {
-  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } });
+  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } }, "apiKeys");
   fireEvent.click(view.container.querySelector('[data-credential-id="Azure"]')!);
   expect(screen.getByPlaceholderText("MAI-Transcribe-2.5")).toHaveValue(expectedModel);
 });
@@ -278,7 +292,7 @@ it("keeps historical service aliases readable and preserves unfamiliar providers
 });
 
 it("opens missing credentials without saving or rebuilding unrelated provider choices", async () => {
-  await mountLoaded();
+  await mountLoaded({}, "providers");
   const missing = screen.getByTitle(/^Meta Muse Voice Transcribe Realtime:/);
   expect(missing).toHaveAttribute("aria-haspopup", "dialog");
   expect(missing).toHaveAccessibleName(/Key missing/);
@@ -290,6 +304,164 @@ it("opens missing credentials without saving or rebuilding unrelated provider ch
   expect(await screen.findByRole("dialog")).toBeInTheDocument();
   expect(settingsPuts()).toEqual([]);
   expect(routeNotes()).toHaveLength(0);
+});
+
+it("keeps a disconnected favorite private and only clears it on a deliberate action", async () => {
+  await mountLoaded({ favoriteMic: "private-device-id" });
+  expect(screen.getByText(/favorite microphone is unavailable/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Select input device")).toHaveTextContent("No microphones available.");
+  expect(document.body.innerHTML).not.toContain("private-device-id");
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Clear favorite" }));
+  await waitFor(() => expect(settingsPuts()).toEqual([{ favoriteMic: "" }]));
+  expect(screen.queryByText(/favorite microphone is unavailable/)).toBeNull();
+});
+
+it("allows arrow-key exploration without changing the saved microphone", async () => {
+  await mountLoaded();
+  restoreFavorite();
+  const picker = screen.getByLabelText("Select input device");
+  fireEvent.click(picker);
+  const selected = screen.getByLabelText("Select microphone Insta360 Link");
+  selected.focus();
+  fireEvent.keyDown(selected, { key: "ArrowDown" });
+  const other = screen.getByLabelText("Select microphone Default microphone");
+  expect(other).toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(other, { key: "Escape" });
+  expect(picker).toHaveFocus();
+  expect(screen.queryByLabelText("Select microphone Insta360 Link")).toBeNull();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(picker);
+  fireEvent.keyDown(screen.getByLabelText("Select microphone Default microphone"), { key: "Enter" });
+  await waitFor(() => expect(picker).toHaveAttribute("aria-expanded", "false"));
+  expect(settingsPuts()).toEqual([{ micDevice: "default" }]);
+  expect(picker).toHaveFocus();
+});
+
+it("cancels the voice sample if settings change during download", async () => {
+  await mountLoaded({ voiceprintLibraryOptIn: true });
+  const requests = vi.mocked(fetchWithTimeout);
+  const original = requests.getMockImplementation()!;
+  const audio = vi.fn();
+  vi.stubGlobal("Audio", audio);
+  let requestSignal: AbortSignal | null | undefined;
+  let finish!: (value: Response) => void;
+  requests.mockImplementation(async (url, ...args) => {
+    if (String(url).endsWith("/api/meetings/speaker-profiles")) {
+      return Response.json({
+        items: [
+          { id: "voice-1", displayName: "Example", isNamed: true, sampleCount: 1, preview: { url: "/sample-test" } },
+        ],
+      });
+    }
+    if (String(url).endsWith("/sample-test")) {
+      requestSignal = args[0]?.signal;
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    }
+    return original(url, ...args);
+  });
+  navigate("meetings");
+  fireEvent.click(await screen.findByRole("button", { name: "Play voice sample for Example" }));
+  await waitFor(() => expect(requestSignal).toBeTruthy());
+  navigate("language");
+  expect(requestSignal?.aborted).toBe(true);
+  await act(async () => finish(new Response("test")));
+  expect(audio).not.toHaveBeenCalled();
+});
+
+it("only asks for meeting, ONNX and local cleanup resources when their panel opens", async () => {
+  await mountLoaded();
+  const requests = () =>
+    vi.mocked(fetchWithTimeout).mock.calls.map(([url]) => new URL(String(url), "http://local").pathname);
+  const meetings = [
+    "/api/meeting-profiles",
+    "/api/meetings/speaker-model",
+    "/api/meetings/speaker-profiles",
+    "/api/calendar/outlook/status",
+    "/api/meetings/diarization-component",
+  ];
+  const models = ["/api/onnx/models", "/api/local-polishing/models"];
+  expect(requests().filter((path) => [...meetings, ...models].includes(path))).toEqual([]);
+  navigate("meetings");
+  await waitFor(() => expect(requests()).toEqual(expect.arrayContaining(meetings)));
+  expect(requests().filter((path) => models.includes(path))).toEqual([]);
+  navigate("providers");
+  await waitFor(() => expect(requests()).toContain(models[0]));
+  expect(requests()).not.toContain(models[1]);
+  navigate("cleanup");
+  await waitFor(() => expect(requests()).toContain(models[1]));
+});
+
+it("does not mistake an older key acknowledgement for the unsaved draft", async () => {
+  await mountLoaded({}, "apiKeys");
+  fireEvent.click(document.querySelector('[data-credential-id="Mistral"]')!);
+  const field = await screen.findByLabelText("Credential");
+  const finish = deferNextResponse();
+  fireEvent.change(field, { target: { value: "first-stub" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+  fireEvent.change(field, { target: { value: "second-stub" } });
+  await act(async () => finish(Response.json({})));
+  expect(field).toHaveValue("second-stub");
+  expect(screen.queryByRole("button", { name: "Saved" })).toBeNull();
+  fireEvent.keyDown(field, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  navigate("providers");
+  expect(screen.getByTitle(/^Mistral Batch:/)).toHaveAttribute("aria-haspopup", "dialog");
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("keeps the filtered model visible and focused after a credential dialog, and masks it on reopen", async () => {
+  await mountLoaded({}, "providers");
+  const search = screen.getByRole("searchbox", { name: "Filter providers and models" });
+  fireEvent.change(search, { target: { value: "mistral" } });
+  expect(screen.queryByTitle(/^OpenAI Batch:/)).not.toBeInTheDocument();
+  const model = screen.getByTitle(/^Mistral Batch:/);
+  model.focus();
+  fireEvent.click(model);
+  const field = await screen.findByLabelText("Credential");
+  fireEvent.click(screen.getByRole("button", { name: "Show credential" }));
+  expect(field).toHaveAttribute("type", "text");
+  fireEvent.keyDown(field, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(model).toHaveFocus());
+  expect(search).toHaveValue("mistral");
+  fireEvent.click(model);
+  expect(await screen.findByLabelText("Credential")).toHaveAttribute("type", "password");
+});
+
+it("finds German settings by simple spelling without ever searching credentials, vocabulary, or prompts", async () => {
+  await mountLoaded(
+    {
+      postProcessingPrompt: "user template ${output}",
+      customVocab: "private-vocabulary",
+      summarizationPrompt: "private-prompt",
+      apiKeys: { mistral: "private-credential" },
+    },
+    "language",
+  );
+  fireEvent.click(screen.getByRole("radio", { name: "Switch interface to German" }));
+  const search = await screen.findByRole("combobox", { name: "Einstellungen suchen" });
+  search.focus();
+  for (const name of ["private-prompt", "private-vocabulary", "private-credential"]) {
+    fireEvent.change(search, { target: { value: name } });
+    expect(screen.queryByRole("option", { selected: false, name: /private/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Keine passenden Einstellungen");
+  }
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(search).toHaveValue("");
+  fireEvent.change(search, { target: { value: "schluessel Soniox" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(document.querySelector('[data-credential-id="Soniox"]')).toHaveFocus();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  fireEvent.change(search, { target: { value: "Termin" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(document.getElementById("setting-outlook")).toHaveFocus();
+  expect(settingsPuts()).toHaveLength(0);
 });
 
 function cleanupPromptField(locale: "de" | "en"): HTMLTextAreaElement {
@@ -313,7 +485,7 @@ function typeInto(field: HTMLTextAreaElement | HTMLInputElement, text: string): 
 const typedPhrase = "Scriber, Pipecat, MAI-2";
 
 it("typing custom vocabulary renders only its field and autosaves the final text once", async () => {
-  await mountLoaded({ customVocab: "Saved" });
+  await mountLoaded({ customVocab: "Saved" }, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
   expect(field.value).toBe("Saved");
   vi.mocked(InfoTooltip).mockClear();
@@ -334,7 +506,7 @@ it("typing custom vocabulary renders only its field and autosaves the final text
 });
 
 it("custom vocabulary blur saves the newest text before the debounce without a duplicate later", async () => {
-  await mountLoaded();
+  await mountLoaded({}, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
 
   const finalValue = typeInto(field, typedPhrase);
@@ -348,20 +520,24 @@ it("custom vocabulary blur saves the newest text before the debounce without a d
 });
 
 it("prompt fields keep keystrokes local and persist the newest text on blur and reset", async () => {
-  await mountLoaded({ summarizationPrompt: "Old summary prompt", postProcessingPrompt: "Old cleanup ${output}" });
+  await mountLoaded(
+    { summarizationPrompt: "Old summary prompt", postProcessingPrompt: "Old cleanup ${output}" },
+    "summarization",
+  );
   const summaryPrompt = screen.getByPlaceholderText<HTMLTextAreaElement>(
     "Summarize the key points, decisions, and action items. Keep it concise and structured.",
   );
-  const cleanupPrompt = cleanupPromptField("en");
   expect(summaryPrompt.value).toBe("Old summary prompt");
+  vi.mocked(InfoTooltip).mockClear();
+  summaryPrompt.focus();
+  const summaryValue = typeInto(summaryPrompt, ` ${typedPhrase}`);
+  expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
+  navigate("cleanup");
+  const cleanupPrompt = cleanupPromptField("en");
   expect(cleanupPrompt.value).toBe("Old cleanup ${output}");
   vi.mocked(InfoTooltip).mockClear();
-
-  const summaryValue = typeInto(summaryPrompt, ` ${typedPhrase}`);
   const cleanupValue = typeInto(cleanupPrompt, ` ${typedPhrase}`);
-
   expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
-  fireEvent.blur(summaryPrompt);
   fireEvent.blur(cleanupPrompt);
   await waitFor(() =>
     expect(settingsPuts()).toEqual([{ summarizationPrompt: summaryValue }, { postProcessingPrompt: cleanupValue }]),
@@ -376,7 +552,7 @@ it("prompt fields keep keystrokes local and persist the newest text on blur and 
 
 it("replaces a stored default cleanup prompt from another interface language once loaded", async () => {
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
-  await mountLoaded({ postProcessingPrompt: defaultPostProcessingPrompt("en") });
+  await mountLoaded({ postProcessingPrompt: defaultPostProcessingPrompt("en") }, "cleanup");
 
   const germanDefault = defaultPostProcessingPrompt("de");
   await waitFor(() => expect(settingsPuts()).toEqual([{ postProcessingPrompt: germanDefault }]));
@@ -384,7 +560,7 @@ it("replaces a stored default cleanup prompt from another interface language onc
 });
 
 it("custom OpenRouter model input updates its own action and saves the canonical code", async () => {
-  await mountLoaded({ apiKeys: { openai: "saved-key", openrouter: "saved-router-key" } });
+  await mountLoaded({ apiKeys: { openai: "saved-key", openrouter: "saved-router-key" } }, "summarization");
   const field = document.querySelector<HTMLInputElement>("#summary-custom-openrouter-model")!;
   const form = field.closest("form")!;
   const useButton = () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
@@ -418,7 +594,7 @@ function deferNextResponse() {
 }
 
 it("updates only the voice sample dialog during recording and resets it after a successful retry", async () => {
-  await mountLoaded({ voiceprintLibraryOptIn: true });
+  await mountLoaded({ voiceprintLibraryOptIn: true }, "meetings");
   const add = screen.getByText("Add voice").closest("button")!;
   await waitFor(() => expect(add).toBeEnabled());
   fireEvent.click(add);
@@ -458,7 +634,7 @@ it("updates only the voice sample dialog during recording and resets it after a 
 });
 
 it("preserves text entered while a failed reset is pending", async () => {
-  await mountLoaded({ postProcessingPrompt: "Prior cleanup ${output}" });
+  await mountLoaded({ postProcessingPrompt: "Prior cleanup ${output}" }, "cleanup");
   const field = cleanupPromptField("en");
   const finish = deferNextResponse();
   fireEvent.click(screen.getByRole("button", { name: "Reset prompt" }));
@@ -472,7 +648,7 @@ it("preserves text entered while a failed reset is pending", async () => {
 });
 
 it("restores the saved caption preference if both queued changes fail", async () => {
-  await mountLoaded({ youtubePreferCaptions: true });
+  await mountLoaded({ youtubePreferCaptions: true }, "summarization");
   const toggle = screen.getByRole("switch", { name: "Use YouTube captions before audio transcription" });
   const finishFirst = deferNextResponse();
   const finishSecond = deferNextResponse();
@@ -492,7 +668,7 @@ it("restores the saved caption preference if both queued changes fail", async ()
 it.each([false, true])(
   "keeps the newest provider choice while saves queue and restores the last confirmed model (first save succeeds %s)",
   async (firstSucceeds) => {
-    await mountLoaded({ defaultSttService: "deepgram" });
+    await mountLoaded({ defaultSttService: "deepgram" }, "providers");
     const initial = screen
       .getAllByTitle(/^Deepgram:/)
       .find((button) => button.getAttribute("aria-checked") === "true")!;
@@ -597,7 +773,7 @@ function updateTileValue(label: string): HTMLElement {
 
 it("labels the installed version tile and offers install only when an update is available", async () => {
   localStorage.removeItem(DESKTOP_UPDATE_CACHE_KEY);
-  await mountLoaded();
+  await mountLoaded({}, "updates");
   expect(screen.getByText("Installed")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Check for updates" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Install and restart" })).not.toBeInTheDocument();
@@ -619,7 +795,7 @@ it("shows install for an available update with relative check times and full-dat
     }),
   );
   onTestFinished(() => localStorage.removeItem(DESKTOP_UPDATE_CACHE_KEY));
-  await mountLoaded();
+  await mountLoaded({}, "updates");
   expect(screen.getByRole("button", { name: "Install and restart" })).toBeEnabled();
   const lastCheck = updateTileValue("Last check");
   expect(lastCheck.textContent).toMatch(/^Today, /);

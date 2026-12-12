@@ -1,11 +1,5 @@
 import { isTauriRuntime } from "@/lib/backend";
-import {
-  USD_TO_EUR_FOR_ESTIMATES,
-  formatCurrency,
-  formatEstimatedEuroFromUsd,
-  isSettingsSectionKey,
-  type SettingsSectionKey,
-} from "@/lib/settings-presentation";
+import { USD_TO_EUR_FOR_ESTIMATES, formatCurrency, formatEstimatedEuroFromUsd } from "@/lib/settings-presentation";
 import {
   GEMINI_ASYNC_TRANSCRIPTION_OPTION,
   GEMINI_CREDENTIAL_REQUIREMENT,
@@ -33,35 +27,7 @@ export {
 
 export const VOICE_ENROLLMENT_DURATION_MS = 8_000;
 export const DEFAULT_VOICE_ENROLLMENT_DEVICE = "windows-default";
-export const SETTINGS_SECTION_IDS: Readonly<Record<SettingsSectionKey, string>> = {
-  transcription: "settings-transcription",
-  meetings: "settings-meetings",
-  providers: "settings-providers",
-  apiKeys: "settings-api-keys",
-  summarization: "settings-summaries",
-  updates: "settings-updates",
-  language: "settings-language",
-};
-
-export type ScrollSnapshot = {
-  windowX: number;
-  windowY: number;
-  documentLeft: number | null;
-  documentTop: number | null;
-};
-
-export function captureScrollSnapshot(): ScrollSnapshot | null {
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return null;
-  }
-  const scrollingElement = document.scrollingElement as HTMLElement | null;
-  return {
-    windowX: window.scrollX,
-    windowY: window.scrollY,
-    documentLeft: scrollingElement ? scrollingElement.scrollLeft : null,
-    documentTop: scrollingElement ? scrollingElement.scrollTop : null,
-  };
-}
+export type CredentialStatus = "saved" | "saving" | "draft";
 
 export type SettingsTimestamp = { label: string; title?: string };
 
@@ -106,21 +72,6 @@ export function localizedSettingsError(error: unknown, fallback: string, locale:
 
 export function localizedSettingsErrorNow(error: unknown, fallback: string): string {
   return localizedSettingsError(error, fallback, getCurrentLocale(), translateNow);
-}
-
-export function restoreScrollSnapshot(snapshot: ScrollSnapshot) {
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return;
-  }
-  const scrollingElement = document.scrollingElement as HTMLElement | null;
-  if (scrollingElement && snapshot.documentTop !== null && snapshot.documentLeft !== null) {
-    scrollingElement.scrollTo({
-      top: snapshot.documentTop,
-      left: snapshot.documentLeft,
-      behavior: "auto",
-    });
-  }
-  window.scrollTo({ top: snapshot.windowY, left: snapshot.windowX, behavior: "auto" });
 }
 
 // Multilingual transcription base rates from https://www.modulate.ai/api-pricing.
@@ -916,48 +867,6 @@ export function sortProviderOptionsByErrorRate(
   });
 }
 
-export function settingsStickyOffset(): number {
-  const intro = document.querySelector<HTMLElement>(".settings-page [data-page-intro]");
-  return Math.ceil(intro?.getBoundingClientRect().height ?? 0) + 16;
-}
-
-export function revealRequestedSettingsSection(section: string) {
-  if (!isSettingsSectionKey(section)) {
-    return;
-  }
-  const targetId = SETTINGS_SECTION_IDS[section];
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  window.requestAnimationFrame(() => {
-    const target = document.getElementById(targetId);
-    if (!target) {
-      return;
-    }
-    const stickyOffset = settingsStickyOffset();
-    target.style.scrollMarginTop = `${stickyOffset}px`;
-    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    const behavior: ScrollBehavior = reduceMotion ? "auto" : "smooth";
-    // Scroll only the app viewport. scrollIntoView() also scrolls overflow-hidden
-    // layout ancestors when the last sections cannot reach the top, which shifts
-    // the whole window frame and hides the sticky section nav.
-    const viewport = target.closest<HTMLElement>(".app-scroll-viewport");
-    if (viewport && typeof viewport.scrollTo === "function") {
-      const offsetTop =
-        target.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop - stickyOffset;
-      const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
-      viewport.scrollTo({ top: Math.min(Math.max(0, offsetTop), maxTop), behavior });
-    } else {
-      target.scrollIntoView({ block: "start", behavior });
-    }
-    target.classList.add("settings-section-attention");
-    window.setTimeout(() => {
-      target.classList.remove("settings-section-attention");
-    }, 1400);
-  });
-}
-
 export function maskedSecret(value: string): string {
   return hasValue(value) ? "************" : "";
 }
@@ -977,6 +886,8 @@ export interface ApiCredentialSpec {
   extraApiKeyField?: ApiKeyFieldName;
   extraDefault?: string;
 }
+
+export const credentialAnchor = (id: string) => "credential-" + encodeURIComponent(id);
 
 export const API_CREDENTIAL_SPECS: readonly ApiCredentialSpec[] = [
   {

@@ -50,7 +50,7 @@ ROUTE_EXPECTATIONS: dict[str, list[str]] = {
         "Auto scroll",
         "Newest first",
     ],
-    "/settings": ["Settings", "Speech-to-text provider", "API keys"],
+    "/settings": ["Settings", "Microphone input", "Recording control"],
     "/transcript/mic-00001": ["Synthetic Recording 00002", "Summary", "Transcript"],
     "/transcript/file-00001": ["Synthetic File 00002", "Summary", "Transcript"],
     "/transcript/youtube-processing-smoke": [
@@ -512,7 +512,9 @@ class FrontendSmokeBackend:
         patch = await request.json()
         if isinstance(patch, dict):
             self.settings_patches.append(patch)
-            self.settings.update(patch)
+            # Match the partial credential updates supported by the real settings API.
+            keys = {**self.settings["apiKeys"], **patch.get("apiKeys", {})}
+            self.settings.update(patch, apiKeys=keys)
         return web.json_response(self.settings)
 
     async def autostart(self, request: web.Request) -> web.Response:
@@ -1327,7 +1329,7 @@ class FrontendSmokeBackend:
                             "totalPerMeetingHour": 0.44,
                             "estimateKind": "published-list-price",
                             "sources": [{"label": "Soniox pricing", "url": "https://soniox.com/pricing"}],
-                            "assumption": "Two captured audio tracks with live preview and a final pass.",
+                            "assumption": "Estimate for a typical meeting hour with separate microphone and system-audio tracks. Provider prices can change.",
                         },
                         "fiveHourSupported": True,
                         "fiveHourReason": "Bounded WebM/Opus upload derivative.",
@@ -2331,7 +2333,7 @@ async def exercise_interface_locale_switch(
 """,
     )
 
-    await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/settings"}, timeout=10)
+    await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/settings#settings-language"}, timeout=10)
     persisted = await wait_for_interaction_state(
         cdp,
         label="German interface locale persistence",
@@ -2356,7 +2358,7 @@ async def exercise_interface_locale_switch(
     await click_visible_target(
         cdp,
         label="switch interface back to English",
-        selector='button[aria-label="Oberfläche auf Englisch umstellen"]',
+        selector='#setting-interface button[aria-label="Oberfläche auf Englisch umstellen"]',
         timeout_sec=timeout_sec,
     )
     restored = await wait_for_interaction_state(
@@ -4529,48 +4531,29 @@ async def exercise_settings_favorite_mic(
     backend: FrontendSmokeBackend,
     timeout_sec: float,
 ) -> dict[str, Any]:
+    await click_visible_target(
+        cdp, label="Choose microphone", selector='button[aria-label="Select input device"]', timeout_sec=timeout_sec
+    )
+    await click_visible_target(
+        cdp,
+        label="Favorite USB microphone",
+        timeout_sec=timeout_sec,
+        selector='input[aria-label="Set USB Smoke Microphone as favorite"] + label',
+    )
     state = await wait_for_interaction_state(
         cdp,
         label="settings-favorite-mic",
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const trigger = document.querySelector('button[aria-label="Select input device"]');
-  if (!trigger) return { ok: false, reason: 'missing input device dropdown trigger' };
-  if (trigger.getAttribute('aria-expanded') !== 'true') {
-    trigger.scrollIntoView({ block: 'center', inline: 'center' });
-    trigger.click();
-    return { ok: false, waitingForDropdown: true };
-  }
-  const text = document.body ? document.body.innerText : '';
-  const removeInput = document.querySelector('input[aria-label="Remove USB Smoke Microphone from favorites"]');
-  if (removeInput) {
-    return {
-      ok: true,
-      hasRemoveFavoriteInput: true,
-      hasFavoriteToast: text.includes('Favorite set'),
-      hasFavoriteStatus: text.includes('Favorite mic will be used automatically when connected')
-    };
-  }
-  const favoriteInput = document.querySelector('input[aria-label="Set USB Smoke Microphone as favorite"]');
-  if (!favoriteInput) {
-    return {
-      ok: false,
-      reason: 'missing favorite input',
-      expanded: trigger.getAttribute('aria-expanded'),
-      bodyText: (document.body?.innerText || '').slice(0, 800)
-    };
-  }
-  if (!window.__scriberSmokeFavoriteMicClicked) {
-    window.__scriberSmokeFavoriteMicClicked = true;
-    favoriteInput.click();
-    return { ok: false, waitingForFavoriteSave: true };
-  }
+  const remove = document.querySelector('input[aria-label="Remove USB Smoke Microphone from favorites"]');
+  const status = document.querySelector('.settings-favorite');
+  const text = document.body?.innerText || '';
   return {
-    ok: !!removeInput,
-    hasRemoveFavoriteInput: !!removeInput,
+    ok: remove?.checked && !!status && text.includes('Favorite set'),
+    hasRemoveFavoriteInput: !!remove,
     hasFavoriteToast: text.includes('Favorite set'),
-    hasFavoriteStatus: text.includes('Favorite mic will be used automatically when connected')
+    hasFavoriteStatus: !!status
   };
 })()
 """,
@@ -4589,6 +4572,31 @@ async def exercise_meeting_settings(
     backend: FrontendSmokeBackend,
     timeout_sec: float,
 ) -> dict[str, Any]:
+    async def choose(label: str, option: str) -> None:
+        await click_visible_target(
+            cdp,
+            label=label,
+            selector=f'button[aria-label="{label}"]',
+            timeout_sec=timeout_sec,
+        )
+        await click_visible_target(
+            cdp, label=option, selector='[role="option"]', text=option, exact_text=False, timeout_sec=timeout_sec
+        )
+
+    await choose("Final meeting transcription model", "AssemblyAI")
+    await choose("Meeting summary model", "Gemini 3.5 Flash")
+    for label in (
+        "Keep meeting live sentences together across short pauses",
+        "Clean up meeting audio",
+        "Automatically analyze completed meetings",
+    ):
+        await click_visible_target(
+            cdp,
+            label=label,
+            selector=f'[role="switch"][aria-label="{label}"][aria-checked=true]',
+            timeout_sec=timeout_sec,
+        )
+    await choose("Default meeting audio retention", "30 days")
     state = await wait_for_interaction_state(
         cdp,
         label="meeting-settings",
@@ -4605,52 +4613,6 @@ async def exercise_meeting_settings(
   const autoAnalyze = section.querySelector('[role="switch"][aria-label="Automatically analyze completed meetings"]');
   if (!finalTrigger || !analysisTrigger || !retentionTrigger || !smartTurn || !aec || !autoAnalyze) {
     return { ok: false, reason: 'missing meeting pipeline control' };
-  }
-
-  const stage = Number(window.__scriberMeetingSettingsStage || 0);
-  if (stage === 0) {
-    finalTrigger.click();
-    window.__scriberMeetingSettingsStage = 1;
-    return { ok: false, waiting: 'final-options' };
-  }
-  if (stage === 1) {
-    const option = Array.from(document.querySelectorAll('[role="option"]'))
-      .find((node) => (node.textContent || '').includes('AssemblyAI'));
-    if (!option) return { ok: false, waiting: 'assemblyai-option' };
-    option.click();
-    window.__scriberMeetingSettingsStage = 2;
-    return { ok: false, waiting: 'final-save' };
-  }
-  if (stage === 2) {
-    if (!(finalTrigger.textContent || '').includes('AssemblyAI')) return { ok: false, waiting: 'assemblyai-selection' };
-    analysisTrigger.click();
-    window.__scriberMeetingSettingsStage = 3;
-    return { ok: false, waiting: 'analysis-options' };
-  }
-  if (stage === 3) {
-    const option = Array.from(document.querySelectorAll('[role="option"]'))
-      .find((node) => (node.textContent || '').trim() === 'Gemini 3.5 Flash');
-    if (!option) return { ok: false, waiting: 'gemini-option' };
-    option.click();
-    window.__scriberMeetingSettingsStage = 4;
-    return { ok: false, waiting: 'analysis-save' };
-  }
-  if (stage === 4) {
-    if (!(analysisTrigger.textContent || '').includes('Gemini 3.5 Flash')) return { ok: false, waiting: 'gemini-selection' };
-    for (const control of [smartTurn, aec, autoAnalyze]) {
-      if (control.getAttribute('aria-checked') === 'true') control.click();
-    }
-    retentionTrigger.click();
-    window.__scriberMeetingSettingsStage = 5;
-    return { ok: false, waiting: 'retention-options' };
-  }
-  if (stage === 5) {
-    const option = Array.from(document.querySelectorAll('[role="option"]'))
-      .find((node) => (node.textContent || '').trim() === '30 days');
-    if (!option) return { ok: false, waiting: 'retention-option' };
-    option.click();
-    window.__scriberMeetingSettingsStage = 6;
-    return { ok: false, waiting: 'retention-save' };
   }
 
   const text = section.textContent || '';
@@ -5030,6 +4992,106 @@ async def exercise_live_mic_consecutive_recordings(
     }
 
 
+async def select_settings_section(cdp: CdpClient, section: str, *, timeout_sec: float) -> None:
+    selector = f'[data-settings-nav-section="{section}"]'
+    if await cdp.evaluate("Boolean(document.querySelector('.settings-nav select')?.offsetWidth)", timeout=5):
+        await cdp.evaluate(
+            f"""(() => {{
+              const select = document.querySelector('.settings-nav select');
+              select.value = {json.dumps(section)};
+              select.dispatchEvent(new Event('change', {{bubbles:true}}));
+            }})()""",
+            timeout=5,
+        )
+    else:
+        await click_visible_target(cdp, label=section, selector=selector, timeout_sec=timeout_sec)
+    await wait_for_interaction_state(
+        cdp,
+        label=f"settings-section-{section}",
+        expression=f"""(() => {{
+          const current = document.querySelector({json.dumps(selector)});
+          const panels = [...document.querySelectorAll('.settings-section')].filter(node => node.offsetWidth);
+          return {{
+            ok: current?.getAttribute('aria-current') === 'location'
+              && current.hash === location.hash
+              && panels.length === 1 && panels[0].id === location.hash.slice(1)
+              && document.querySelector('.settings-nav select')?.value === {json.dumps(section)},
+            active: location.hash, panels: panels.map(node => node.id)
+          }};
+        }})()""",
+        timeout_sec=timeout_sec,
+    )
+
+
+async def exercise_settings_choices(cdp: CdpClient, *, timeout_sec: float) -> dict[str, Any]:
+    async def open_section(section: str) -> None:
+        await select_settings_section(cdp, section, timeout_sec=timeout_sec)
+
+    async def click(selector: str, text: str | None = None) -> None:
+        await click_visible_target(cdp, label=text or selector, selector=selector, text=text, timeout_sec=timeout_sec)
+
+    await open_section("providers")
+    await click('input[aria-label="Filter providers and models"]')
+    await cdp.call("Input.insertText", {"text": "mistral"}, timeout=5)
+    await click('button[role=radio][title^="Mistral Batch:"]')
+    provider = await wait_for_interaction_state(
+        cdp,
+        label="settings-filtered-transcription-provider",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const selected = document.querySelector('.model-option[aria-checked=true]');
+          const options = [...document.querySelectorAll('.model-option')];
+          return {
+            ok: selected?.title.startsWith('Mistral Batch:') && options.length > 0
+              && options.every(node => node.title.toLowerCase().includes('mistral')),
+            selected: selected?.title, options: options.length
+          };
+        })()""",
+    )
+    await open_section("language")
+    await click('button[aria-label="Select default transcription language"]')
+    await click("#setting-language .settings-picker-row label", "German")
+    await wait_for_interaction_state(
+        cdp,
+        label="settings-language-choice",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const trigger = document.querySelector('#setting-language button');
+          return {ok: trigger?.textContent.trim()==='German' && trigger.getAttribute('aria-expanded')==='false',
+            choice: trigger?.textContent };
+        })()""",
+    )
+    await open_section("summarization")
+    await click('button[role=radio][title^="Gemini 3.5 Flash:"]')
+    await click('[role="switch"][aria-label="Auto-summarize"]')
+    models = await wait_for_interaction_state(
+        cdp,
+        label="settings-summary-models",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const choice = title => document.querySelector('button[role=radio][title^="' + title + ':"]');
+          return {
+            ok: choice('Gemini 3.5 Flash')?.getAttribute('aria-checked') === 'true'
+              && !!choice('MiniMax M3 Nitro') && !!choice('GLM 5.3 Flash Nitro')
+              && document.querySelector('[aria-label="Auto-summarize"][role="switch"]')?.getAttribute('aria-checked') === 'true',
+            selected: document.querySelector('button[role=radio][aria-checked=true]')?.title
+          };
+        })()""",
+    )
+    await open_section("transcription")
+    await click('#setting-overlay button[role="radio"]', "Energy wave")
+    visualizer = await wait_for_interaction_state(
+        cdp,
+        label="settings-overlay",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const active = document.querySelector('#setting-overlay [role=radio][aria-checked=true]')?.textContent.trim();
+          return {ok: active === "Energy wave", active};
+        })()""",
+    )
+    return {"ok": True, "provider": provider, "summaries": models, "visualizer": visualizer}
+
+
 async def exercise_settings_interactions(
     cdp: CdpClient,
     *,
@@ -5047,6 +5109,7 @@ async def exercise_settings_interactions(
         timeout_sec=timeout_sec,
     )
 
+    await select_settings_section(cdp, "apiKeys", timeout_sec=timeout_sec)
     mistral_credential = await save_settings_credential(
         cdp,
         credential_id="Mistral",
@@ -5066,92 +5129,8 @@ async def exercise_settings_interactions(
         timeout_sec=timeout_sec,
     )
 
-    state = await wait_for_interaction_state(
-        cdp,
-        label="settings-interactions",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const setNativeValue = (node, value) => {
-    const prototype = node instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
-    setter?.call(node, value);
-    node.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
-    node.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-  const findChoice = (label) => Array.from(document.querySelectorAll('button[role="radio"]'))
-    .find((node) => (node.getAttribute('title') || '').startsWith(`${label}:`));
-  const clickChoice = (label) => {
-    const node = findChoice(label);
-    if (!node) return false;
-    node.click();
-    return true;
-  };
-  const findRadioByText = (label) => Array.from(document.querySelectorAll('button[role="radio"]'))
-    .find((node) => (node.textContent || '').trim() === label);
-  const findSwitchInSetting = (label) => {
-    const labelNode = Array.from(document.querySelectorAll('label'))
-      .find((node) => (node.textContent || '').trim() === label);
-    const row = labelNode?.parentElement?.parentElement;
-    return row?.querySelector('[role="switch"]');
-  };
-  const clickSwitchInSetting = (label) => {
-    const control = findSwitchInSetting(label);
-    if (!control) return false;
-    if (control.getAttribute('aria-checked') !== 'true') {
-      control.click();
-    }
-    return true;
-  };
-  const findTextArea = (placeholderIncludes) => Array.from(document.querySelectorAll('textarea'))
-      .find((item) => (item.getAttribute('placeholder') || '').includes(placeholderIncludes));
-  const customVocabularyArea = findTextArea('Enter terms, one per line');
-  const summaryPromptArea = findTextArea('Summarize the key points');
-
-  const actions = {
-    transcription: !!findChoice('Mistral Batch'),
-    language: !!document.querySelector('input[aria-label="Select German as default transcription language"]'),
-    summarizationModel: !!findChoice('Gemini 3.5 Flash'),
-    openRouterSummaryModels: !!findChoice('MiniMax M3 Nitro') && !!findChoice('GLM 5.3 Flash Nitro'),
-    autoSummarize: !!findSwitchInSetting('Auto-summarize'),
-    overlayVisualizer: !!findRadioByText('Energy wave'),
-    customVocabulary: !!customVocabularyArea,
-    summaryPrompt: !!summaryPromptArea,
-    geminiKey: !!document.querySelector('[data-credential-id="Gemini"]'),
-    openRouterKey: !!document.querySelector('[data-credential-id="OpenRouter"]')
-  };
-  if (!window.__scriberSmokeSettingsControlsClicked) {
-    window.__scriberSmokeSettingsControlsClicked = true;
-    clickChoice('Mistral Batch');
-    document.querySelector('input[aria-label="Select German as default transcription language"]')?.click();
-    clickChoice('Gemini 3.5 Flash');
-    clickSwitchInSetting('Auto-summarize');
-    findRadioByText('Energy wave')?.click();
-    return { ok: false, waitingForControlSaves: true, actions };
-  }
-
-  const text = document.body ? document.body.innerText : '';
-  const energyWaveSelected = findRadioByText('Energy wave')?.getAttribute('aria-checked') === 'true';
-  return {
-    ok: Object.values(actions).every(Boolean)
-      && energyWaveSelected
-      && text.includes('Mistral Batch')
-      && text.includes('German')
-      && text.includes('Gemini 3.5 Flash')
-      && text.includes('MiniMax M3 Nitro')
-      && text.includes('GLM 5.3 Flash Nitro'),
-    actions,
-    hasMistralAsync: text.includes('Mistral Batch'),
-    hasGerman: text.includes('German'),
-    hasGemini35: text.includes('Gemini 3.5 Flash'),
-    hasOpenRouterSummaries: text.includes('MiniMax M3 Nitro') && text.includes('GLM 5.3 Flash Nitro'),
-    energyWaveSelected
-  };
-})()
-""",
-    )
+    state = await exercise_settings_choices(cdp, timeout_sec=timeout_sec)
+    await select_settings_section(cdp, "meetings", timeout_sec=timeout_sec)
     meeting_settings = await exercise_meeting_settings(
         cdp,
         backend=backend,
@@ -5162,18 +5141,22 @@ async def exercise_settings_interactions(
         backend=backend,
         timeout_sec=timeout_sec,
     )
+    await select_settings_section(cdp, "apiKeys", timeout_sec=timeout_sec)
     help_links = await exercise_settings_help_links(cdp, timeout_sec=timeout_sec)
+    await select_settings_section(cdp, "transcription", timeout_sec=timeout_sec)
     favorite_mic = await exercise_settings_favorite_mic(
         cdp,
         backend=backend,
         timeout_sec=timeout_sec,
     )
+    await select_settings_section(cdp, "cleanup", timeout_sec=timeout_sec)
     custom_vocabulary = await fill_settings_textarea(
         cdp,
         placeholder_includes="Enter terms, one per line",
         value="Scriber, Gemini 3.5, Quality Loop",
         timeout_sec=timeout_sec,
     )
+    await select_settings_section(cdp, "summarization", timeout_sec=timeout_sec)
     summary_prompt = await fill_settings_textarea(
         cdp,
         placeholder_includes="Summarize the key points",
@@ -5263,13 +5246,7 @@ async def exercise_settings_desktop_controls(
   const text = document.body ? document.body.innerText : '';
   const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const isVisible = (node) => !!(node && (node.offsetWidth || node.offsetHeight || node.getClientRects().length));
-  const settingLineFor = (label) => {
-    const labelNode = Array.from(document.querySelectorAll('label'))
-      .filter(isVisible)
-      .find((node) => normalize(node.textContent).toLowerCase() === label.toLowerCase());
-    return labelNode?.closest('div.grid') || null;
-  };
-  const hotkeyRow = settingLineFor('Global hotkey');
+  const hotkeyRow = document.querySelector('#setting-hotkey');
   const hotkeyButton = hotkeyRow?.querySelector('button');
   hotkeyButton?.scrollIntoView({ block: 'center', inline: 'center' });
   const rect = hotkeyButton?.getBoundingClientRect();
@@ -5309,14 +5286,7 @@ async def exercise_settings_desktop_controls(
   const text = document.body ? document.body.innerText : '';
   const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const isVisible = (node) => !!(node && (node.offsetWidth || node.offsetHeight || node.getClientRects().length));
-  const settingLineFor = (label) => {
-    const labelNode = Array.from(document.querySelectorAll('label'))
-      .filter(isVisible)
-      .find((node) => normalize(node.textContent).toLowerCase() === label.toLowerCase());
-    return labelNode?.closest('div.grid') || null;
-  };
-  const hotkeyRow = settingLineFor('Global hotkey');
-  const autostartRow = settingLineFor('Start with Windows');
+  const hotkeyRow = document.querySelector('#setting-hotkey');
   const hotkeyButton = hotkeyRow?.querySelector('button');
   const hotkeyRect = hotkeyButton?.getBoundingClientRect();
   const hotkeyCenter = hotkeyRect
@@ -5325,7 +5295,6 @@ async def exercise_settings_desktop_controls(
   const elementAtHotkeyCenter = hotkeyCenter
     ? document.elementFromPoint(hotkeyCenter.x, hotkeyCenter.y)
     : null;
-  const autostartSwitch = autostartRow?.querySelector('[role="switch"]');
   const pushHoldCard = Array.from(document.querySelectorAll('button'))
     .filter(isVisible)
     .find((node) => normalize(node.textContent) === 'Push-to-talk');
@@ -5334,9 +5303,7 @@ async def exercise_settings_desktop_controls(
     .find((node) => normalize(node.textContent) === 'Save');
   const controls = {
     hotkeyButton: !!hotkeyButton,
-    autostartSwitch: !!autostartSwitch,
     pushHoldCard: !!pushHoldCard,
-    autostartVisible: !!autostartRow,
   };
   if (!Object.values(controls).every(Boolean)) {
     return { ok: false, reason: 'missing settings desktop controls', controls, text: text.slice(0, 1000) };
@@ -5404,6 +5371,21 @@ async def exercise_settings_desktop_controls(
   if (!pushHoldSelected) {
     return { ok: false, step: 'waiting-for-push-hold-selection', controls, pushHoldClass: pushHoldCard.getAttribute('class') };
   }
+  return {ok: text.includes('Ctrl + Alt + H'), controls, hotkeyVisible:text.includes('Ctrl + Alt + H'),pushHoldSelected};
+})()
+""",
+    )
+    await select_settings_section(cdp, "updates", timeout_sec=timeout_sec)
+    updates = await wait_for_interaction_state(
+        cdp,
+        label="settings-app-and-updates",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const text = document.body?.innerText || "";
+  const autostartSwitch = document.querySelector('button[role="switch"][aria-label="Start with Windows"]');
+  const controls = {autostartVisible: !!autostartSwitch?.offsetWidth};
+  if (!controls.autostartVisible) return {ok:false, controls};
   if (autostartSwitch.getAttribute('aria-checked') !== 'true') {
     if (!window.__scriberSmokeAutostartClicked) {
       window.__scriberSmokeAutostartClicked = true;
@@ -5412,25 +5394,9 @@ async def exercise_settings_desktop_controls(
     }
     return { ok: false, step: 'waiting-for-autostart-enabled', controls, checked: autostartSwitch.getAttribute('aria-checked') };
   }
-  const desktopUpdateHeading = Array.from(document.querySelectorAll('h2'))
-    .find((node) => normalize(node.textContent).includes('Update app'));
-  const desktopUpdateTrigger = null;
   const desktopUpdateButton = Array.from(document.querySelectorAll('button'))
-    .find((node) => normalize(node.textContent).includes('Check for updates'));
-  if (!desktopUpdateButton) {
-    desktopUpdateTrigger?.scrollIntoView({ block: 'center', inline: 'center' });
-    if (desktopUpdateTrigger && !window.__scriberSmokeDesktopUpdatesOpened) {
-      window.__scriberSmokeDesktopUpdatesOpened = true;
-      desktopUpdateTrigger.click();
-    }
-    return {
-      ok: false,
-      step: 'waiting-for-desktop-update-button',
-      controls,
-      hasDesktopUpdateHeading: !!desktopUpdateHeading,
-      hasDesktopUpdateTrigger: !!desktopUpdateTrigger,
-    };
-  }
+    .find((node) => node.textContent.includes('Check for updates'));
+  if (!desktopUpdateButton) return {ok: false, step:"waiting-for-desktop-update-button", controls};
   if (!window.__scriberSmokeDesktopUpdateClicked) {
     window.__scriberSmokeDesktopUpdateClicked = true;
     window.__scriberSmokeDesktopUpdateStartedAt = performance.now();
@@ -5453,8 +5419,6 @@ async def exercise_settings_desktop_controls(
   return {
     ok: true,
     controls,
-    hotkeyVisible: text.includes('Ctrl + Alt + H'),
-    pushHoldSelected,
     autostartChecked: autostartSwitch.getAttribute('aria-checked') === 'true',
     desktopUpdate: {
       unavailable: true,
@@ -5474,6 +5438,7 @@ async def exercise_settings_desktop_controls(
         "name": "settings-desktop-controls",
         "ok": True,
         "state": state,
+        "updates": updates,
         "effects": effects,
     }
 
@@ -8157,14 +8122,60 @@ async def exercise_mobile_navigation(
   return {
     ok: window.location.pathname === '/settings'
       && text.includes('Settings')
-      && text.includes('Speech-to-text provider')
-      && text.includes('API keys')
+      && text.includes('Microphone input')
+      && document.querySelector('.settings-nav select')?.offsetWidth > 0
+      && document.querySelector('.settings-nav option[value=apiKeys]')?.textContent === 'API keys'
       && !dialog,
     route: window.location.pathname,
     sheetClosed: !dialog
   };
 })()
 """,
+    )
+
+    await select_settings_section(cdp, "language", timeout_sec=timeout_sec)
+    for event_type in ("keyDown", "keyUp"):
+        await cdp.call(
+            "Input.dispatchKeyEvent",
+            {"type": event_type, "key": "f", "code": "KeyF", "modifiers": 2, "windowsVirtualKeyCode": 70},
+            timeout=5,
+        )
+    await wait_for_interaction_state(
+        cdp,
+        label="settings-search-focused",
+        timeout_sec=timeout_sec,
+        expression="""({ok: document.activeElement?.getAttribute("aria-label") === 'Search settings'})""",
+    )
+    await cdp.call("Input.insertText", {"text": "custom vocabulary"}, timeout=5)
+    await wait_for_interaction_state(
+        cdp,
+        label="settings-search-match",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const selected = document.querySelector('.settings-results [aria-selected=true]');
+          const input = document.activeElement;
+          return {ok: selected?.textContent.includes("Custom vocabulary")
+            && input.getAttribute('aria-activedescendant') === selected.id};
+        })()""",
+    )
+    for event_type in ("keyDown", "keyUp"):
+        await cdp.call(
+            "Input.dispatchKeyEvent",
+            {"type": event_type, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+            timeout=5,
+        )
+    settings_state["search"] = await wait_for_interaction_state(
+        cdp,
+        label="settings-search-activated",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const target = document.activeElement;
+          const viewport = document.querySelector('[data-app-scroll-container]');
+          return {ok: target?.id === 'setting-vocabulary' && location.hash === '#settings-cleanup'
+            && !document.querySelector('.settings-results')
+            && viewport.scrollWidth <= viewport.clientWidth + 1 && window.scrollY === 0,
+            anchor: target?.id, route: location.hash, outerScroll: window.scrollY};
+        })()""",
     )
 
     reopen_sheet = await cdp.evaluate(
@@ -8656,6 +8667,20 @@ LAYOUT_EXAMPLES = {
 }
 LAYOUT_PAGES = {
     **dict.fromkeys(ROUTE_EXPECTATIONS, "main h1"),
+    "/settings": "main #settings-transcription",
+    **{
+        f"/settings#settings-{section}": f"main #settings-{section}"
+        for section in (
+            "transcription",
+            "providers",
+            "cleanup",
+            "meetings",
+            "summaries",
+            "api-keys",
+            "language",
+            "updates",
+        )
+    },
     "/podcasts": "main audio, main [data-page-shell='podcasts'] article",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
@@ -8675,14 +8700,14 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
     output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
     samples = []
     for route in args.routes:
-        slug = route.strip("/").replace("/", "-") or "live"
+        slug = route.strip("/").replace("/", "-").replace("#settings-", "-") or "live"
         await cdp.call("Page.navigate", {"url": base_url + route})
         await wait_for_interaction_state(
             cdp,
             label=route,
             timeout_sec=args.page_timeout_sec,
             expression=f"""(() => ({{
-              ok: location.pathname === {json.dumps(route)} && document.readyState === 'complete'
+              ok: location.pathname + location.hash === {json.dumps(route)} && document.readyState === 'complete'
                 && !!document.querySelector({json.dumps(LAYOUT_PAGES[route])}),
               text: document.body?.innerText.slice(0, 180)
             }}))()""",

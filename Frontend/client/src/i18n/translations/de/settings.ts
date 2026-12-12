@@ -20,8 +20,7 @@ export const settingsTranslations = {
     "Die Browserverbindung hat zu lange gedauert. Prüfe, ob das Scriber-Add-on installiert und die YouTube-Anmeldung freigegeben ist, und versuche es erneut.",
   "Confirm the installation in Chrome, then allow YouTube sign-in once in the add-on. Future videos from inside Scriber can then connect with one click.":
     "Bestätige die Installation in Chrome und gib deine YouTube-Anmeldung einmal im Add-on frei. Danach lassen sich Videos direkt aus Scriber mit einem Klick verbinden.",
-  "Alternative: private sign-in window or sign-in file":
-    "Alternativen: privates Anmeldefenster oder Anmeldedatei",
+  "Alternative: private sign-in window or sign-in file": "Alternativen: privates Anmeldefenster oder Anmeldedatei",
   "Without the browser add-on you can try a private browser window or import a YouTube sign-in file. Note: Google may reject direct sign-in in isolated browser windows.":
     "Ohne Browser-Add-on kannst du ein privates Browserfenster oder den Import einer Anmeldedatei versuchen. Hinweis: Google lehnt die direkte Anmeldung in isolierten Browserfenstern häufig ab.",
   "Confirm the installation in Chrome, then allow YouTube sign-in in the add-on when sending a video.":
@@ -106,6 +105,12 @@ export const settingsTranslations = {
   Default: "Standard",
   auto: "auto",
   en: "en",
+  "No microphones available.": "Keine Mikrofone verfügbar.",
+  "Mark a microphone with the star to prefer it when connected.":
+    "Mit dem Stern legst du fest, welches Mikrofon Scriber bevorzugt.",
+  "Your favorite microphone is unavailable. It stays saved for the next connection.":
+    "Dein bevorzugtes Mikrofon ist gerade nicht verfügbar. Es bleibt als Favorit gespeichert.",
+  "Clear favorite": "Favorit entfernen",
   "Loading devices...": "Geräte werden geladen ...",
   "Select a device...": "Gerät auswählen ...",
   "Device {{number}}": "Gerät {{number}}",
@@ -508,9 +513,21 @@ export const settingsTranslations = {
   "Configure capture, transcription providers, AI processing, credentials, updates, and language behavior.":
     "Konfiguriere Aufnahme, Transkriptionsanbieter, KI-Verarbeitung, Anmeldedaten, Updates und Spracheinstellungen.",
   "Settings sections": "Einstellungsbereiche",
+  "Search settings": "Einstellungen suchen",
+  "No matching settings.": "Keine passenden Einstellungen gefunden.",
+  "Vocabulary & cleanup": "Wortliste & Korrektur",
+  "Teach Scriber your terminology and choose how to polish live dictation.":
+    "Ergänze häufige Begriffe und lege fest, wie Scriber deine Diktate überarbeitet.",
+  "App & updates": "App & Updates",
+  "Automatic updates": "Automatische Updates",
+  "Filter providers and models": "Anbieter und Modelle filtern",
+  "Filter providers and models…": "Anbieter und Modelle filtern…",
+  "No providers match these filters.": "Kein Anbieter passt zu diesen Filtern.",
   Transcription: "Transkription",
   "Speech-to-text": "Spracherkennung",
   "API keys": "API-Schlüssel",
+  "Add or update access to your transcription and summary providers.":
+    "Verwalte die Zugänge für Spracherkennung und Zusammenfassungen.",
   Summarization: "Zusammenfassung",
   Updates: "Updates",
   "Control how audio is captured and how the recording hotkey behaves.":
@@ -549,7 +566,7 @@ export const settingsTranslations = {
     "Native Echtzeitstreams benötigen keine lokale Silero-Segmentierung. Der Anbieterstream oder das Aufnahmeende steuert die Finalisierung.",
   "Optional. Detect pauses for segmented and async transcription. When off, Silero is not loaded and the recording is transcribed as one continuous segment.":
     "Optional. Erkennt Pausen für segmentierte und asynchrone Transkriptionen. Wenn deaktiviert, wird Silero nicht geladen und die Aufnahme als ein zusammenhängender Abschnitt transkribiert.",
-  "Global hotkey": "Globaler Hotkey",
+  "Global hotkey": "Globales Tastenkürzel",
   "Shortcut to start or stop recording.": "Tastenkürzel zum Starten oder Beenden der Aufnahme.",
   "Record hotkey": "Aufnahme-Hotkey festlegen",
   "Press the key combination you want to use as a shortcut.":
@@ -822,7 +839,7 @@ export const settingsTranslations = {
   "Manage provider credentials without expanding the whole page.":
     "Verwalte Anmeldedaten der Anbieter, ohne die gesamte Seite aufzuklappen.",
   "Credential required before model selection.": "Vor der Modellauswahl sind Anmeldedaten erforderlich.",
-  "Key missing": "Key fehlt",
+  "Key missing": "Schlüssel fehlt",
   "below, or choose a model that already has credentials.":
     "unten oder wähle ein Modell aus, für das bereits Anmeldedaten hinterlegt sind.",
   "No cloud STT credentials are saved yet.": "Noch keine Cloud-STT-Anmeldedaten gespeichert.",

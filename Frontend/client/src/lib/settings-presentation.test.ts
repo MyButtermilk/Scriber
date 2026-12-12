@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  chooseActiveSettingsSectionAtOffset,
+  settingsSectionFromHash,
+  isSettingsSectionKey,
+  SETTINGS_SECTION_IDS,
+  SETTINGS_SECTION_KEYS,
   defaultPostProcessingPrompt,
   fixedEstimateExchangeRateLabel,
   formatCurrency,
   formatEstimatedEuroFromUsd,
   isDefaultPostProcessingPrompt,
-  type SettingsSectionKey,
 } from "@/lib/settings-presentation";
 
 test("provides complete locale-specific cleanup defaults", () => {
@@ -33,17 +35,12 @@ test("formats currencies with Intl conventions and discloses the fixed estimate 
   assert.match(fixedEstimateExchangeRateLabel("de-DE"), /1\s*\$\s*=\s*0,910\s*€/);
 });
 
-test("keeps the clicked settings section active when its row is aligned below the sticky navigation", () => {
-  const sectionTops = new Map<SettingsSectionKey, number>([
-    ["transcription", -2100],
-    ["providers", -2100],
-    ["meetings", -640],
-    ["apiKeys", 96],
-    ["summarization", 96],
-    ["updates", 980],
-    ["language", 980],
-  ]);
-
-  assert.equal(chooseActiveSettingsSectionAtOffset(sectionTops, "apiKeys", 96), "apiKeys");
-  assert.equal(chooseActiveSettingsSectionAtOffset(sectionTops, "summarization", 96), "summarization");
+test("settings anchors round-trip every panel and reject unrelated fragments", () => {
+  for (const section of SETTINGS_SECTION_KEYS) {
+    assert.equal(settingsSectionFromHash("#" + SETTINGS_SECTION_IDS[section]), section);
+  }
+  assert.equal(settingsSectionFromHash("#settings-summaries"), "summarization");
+  assert.equal(settingsSectionFromHash("#settings-api-keys"), "apiKeys");
+  assert.equal(settingsSectionFromHash("#settings-unknown"), undefined);
+  assert.equal(isSettingsSectionKey("constructor"), false);
 });

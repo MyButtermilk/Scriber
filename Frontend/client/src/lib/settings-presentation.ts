@@ -3,17 +3,19 @@ import type { AppLocale } from "@/i18n/types";
 // ECB reference rate on 2026-11-20: 1 EUR = 1.0990 USD (~0.910 EUR per USD).
 export const USD_TO_EUR_FOR_ESTIMATES = 0.91;
 
-export const SETTINGS_SECTION_KEYS = [
-  "transcription",
-  "providers",
-  "meetings",
-  "apiKeys",
-  "summarization",
-  "updates",
-  "language",
-] as const;
+export const SETTINGS_SECTION_IDS = {
+  transcription: "settings-transcription",
+  providers: "settings-providers",
+  cleanup: "settings-cleanup",
+  meetings: "settings-meetings",
+  summarization: "settings-summaries",
+  apiKeys: "settings-api-keys",
+  language: "settings-language",
+  updates: "settings-updates",
+} as const;
 
-export type SettingsSectionKey = (typeof SETTINGS_SECTION_KEYS)[number];
+export type SettingsSectionKey = keyof typeof SETTINGS_SECTION_IDS;
+export const SETTINGS_SECTION_KEYS = Object.keys(SETTINGS_SECTION_IDS) as SettingsSectionKey[];
 
 const GERMAN_DEFAULT_POST_PROCESSING_PROMPT = `Glätte das folgende Speech-to-Text-Transkript sprachlich, typografisch und strukturell, ohne Inhalt zu verändern, zu kürzen, zu interpretieren oder neue Informationen hinzuzufügen.
 
@@ -126,28 +128,6 @@ export function isSettingsSectionKey(value: string): value is SettingsSectionKey
   return SETTINGS_SECTION_KEYS.some((key) => key === value);
 }
 
-export function chooseActiveSettingsSectionAtOffset(
-  sectionTops: ReadonlyMap<SettingsSectionKey, number>,
-  currentSection: SettingsSectionKey,
-  activationOffset: number,
-): SettingsSectionKey {
-  const positionedSections = SETTINGS_SECTION_KEYS.flatMap((section) => {
-    const top = sectionTops.get(section);
-    return Number.isFinite(top) ? [{ section, top: top as number }] : [];
-  });
-  if (positionedSections.length === 0) {
-    return currentSection;
-  }
-
-  const activationLine = activationOffset + 1;
-  const reachedSections = positionedSections.filter(({ top }) => top <= activationLine);
-  const activeTop =
-    reachedSections.length > 0
-      ? Math.max(...reachedSections.map(({ top }) => top))
-      : Math.min(...positionedSections.map(({ top }) => top));
-  const activeRow = positionedSections
-    .filter(({ top }) => Math.abs(top - activeTop) <= 1)
-    .map(({ section }) => section);
-
-  return activeRow.includes(currentSection) ? currentSection : (activeRow[0] ?? currentSection);
+export function settingsSectionFromHash(hash: string) {
+  return SETTINGS_SECTION_KEYS.find((section) => "#" + SETTINGS_SECTION_IDS[section] === hash);
 }

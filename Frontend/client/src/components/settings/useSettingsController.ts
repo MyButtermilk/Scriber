@@ -29,7 +29,6 @@ import {
   API_CREDENTIAL_SPEC_BY_ID,
   DEFAULT_AZURE_MAI_MODEL,
   canonicalCustomOpenRouterModelCode,
-  hasValue,
   hotkeyDisplayFromKeyboardEvent,
   isCanonicalCustomOpenRouterModelCode,
   localizedSettingsError,
@@ -185,9 +184,7 @@ export function useSettingsController() {
     hotkeyCaptureRef,
     postProcessingHotkeyCaptureRef,
     meetingHotkeyCaptureRef,
-    setSavedKeys,
-    savedKeyResetTimersRef,
-    setCredentialReadyKeys,
+    beginCredentialSave,
     customSummarizationModelStore,
     setCustomSummarizationModelInvalid,
     customPostProcessingModelStore,
@@ -221,8 +218,6 @@ export function useSettingsController() {
     setSegmentSpeechWithVad,
     segmentSpeechWithVadSaving,
     setSegmentSpeechWithVadSaving,
-    setIsMicDropdownOpen,
-    setIsLanguageDropdownOpen,
     setVoiceLibraryDeleteOpen,
     voiceLibraryDeletePending,
     setVoiceLibraryDeletePending,
@@ -267,35 +262,23 @@ export function useSettingsController() {
   }
 
   const handleSaveApiKey = async (provider: string) => {
+    const spec = API_CREDENTIAL_SPEC_BY_ID[provider];
+    if (!spec) return;
+    const finish = beginCredentialSave(provider);
+    if (!finish) return;
     try {
-      const spec = API_CREDENTIAL_SPEC_BY_ID[provider];
-      const apiKeys: Record<string, string> = {};
-      if (spec) {
-        apiKeys[spec.apiKeyField] = apiKeyValues[provider] || "";
-        if (provider === "Azure") {
-          apiKeys.azureMaiRegion = azureMaiRegion || "northeurope";
-          apiKeys.azureMaiModel = azureMaiModel || DEFAULT_AZURE_MAI_MODEL;
-        }
+      const apiKeys: Record<string, string> = { [spec.apiKeyField]: apiKeyValues[provider] || "" };
+      if (provider === "Azure") {
+        apiKeys.azureMaiRegion = azureMaiRegion || "northeurope";
+        apiKeys.azureMaiModel = azureMaiModel || DEFAULT_AZURE_MAI_MODEL;
       }
       await updateSettings({
         apiKeys,
         ...(provider === "Soniox" ? { sonioxRegion } : {}),
       });
-      const credentialReady = Boolean(
-        spec && hasValue(apiKeyValues[provider]) && (provider !== "Azure" || hasValue(azureMaiRegion || "northeurope")),
-      );
-      setCredentialReadyKeys((prev) => ({ ...prev, [provider]: credentialReady }));
-      setSavedKeys((prev) => ({ ...prev, [provider]: credentialReady }));
-      saved(t("{{provider}} settings updated.", { provider }));
-      const previousResetTimer = savedKeyResetTimersRef.current.get(provider);
-      if (previousResetTimer !== undefined) window.clearTimeout(previousResetTimer);
-      const resetTimer = window.setTimeout(() => {
-        setSavedKeys((prev) => ({ ...prev, [provider]: false }));
-        savedKeyResetTimersRef.current.delete(provider);
-      }, 2000);
-      savedKeyResetTimersRef.current.set(provider, resetTimer);
+      if (finish(true)) saved(t("{{provider}} settings updated.", { provider }));
     } catch (e) {
-      settingsError(e);
+      if (finish(false)) settingsError(e);
     }
   };
 
@@ -309,11 +292,7 @@ export function useSettingsController() {
   useHotkeyCapture(isRecordingMeetingHotkey, setIsRecordingMeetingHotkey, setMeetingHotkey, meetingHotkeyCaptureRef);
 
   const saveMicrophone = useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId);
-  const handleMicDeviceSelectFromDropdown = async (deviceId: string) => {
-    if (await saveMicrophone(deviceId, { micDevice: deviceId })) {
-      window.setTimeout(() => setIsMicDropdownOpen(false), 500);
-    }
-  };
+  const handleMicDeviceSelectFromDropdown = (deviceId: string) => saveMicrophone(deviceId, { micDevice: deviceId });
 
   const saveFavorite = useOptimisticSetting(state, state.favoriteMic, state.setFavoriteMic);
   const handleSetFavoriteMic = async (deviceId: string) => {
@@ -333,9 +312,6 @@ export function useSettingsController() {
 
   const saveLanguage = useOptimisticSetting(state, state.language, state.setLanguage);
   const handleLanguageChange = (language: string) => saveLanguage(language, { language });
-  const handleLanguageSelectFromDropdown = async (value: string) => {
-    if (await handleLanguageChange(value)) window.setTimeout(() => setIsLanguageDropdownOpen(false), 500);
-  };
 
   const handleOnnxModelChange = async (value: string) => {
     const previousModel = onnxModel;
@@ -659,47 +635,57 @@ export function useSettingsController() {
     }
   };
 
+  const previewRequest = useRef<AbortController | null>(null);
   const stopSpeakerPreview = useCallback(() => {
+    previewRequest.current?.abort();
+    previewRequest.current = null;
     const audio = speakerPreviewAudioRef.current;
     if (audio) {
       audio.pause();
       if (audio.src.startsWith("blob:")) URL.revokeObjectURL(audio.src);
       audio.removeAttribute("src");
       audio.load();
+      speakerPreviewAudioRef.current = null;
     }
-    speakerPreviewAudioRef.current = null;
     setPlayingSpeakerProfileId("");
   }, [setPlayingSpeakerProfileId, speakerPreviewAudioRef]);
 
-  useEffect(() => stopSpeakerPreview, [stopSpeakerPreview]);
+  useEffect(() => {
+    if (state.activeSettingsSection === "meetings") return stopSpeakerPreview;
+  }, [state.activeSettingsSection, stopSpeakerPreview]);
 
   const toggleSpeakerPreview = async (profileId: string) => {
-    if (playingSpeakerProfileId === profileId) {
-      stopSpeakerPreview();
-      return;
-    }
     stopSpeakerPreview();
-    const refreshed = await speakerProfilesQuery.refetch();
-    const current = refreshed.data?.items.find((item) => item.id === profileId);
-    if (!current?.preview) {
-      toast({
-        title: t("Voice sample is unavailable"),
-        description: t("A reference sample will be saved after this voice is heard again."),
-        variant: "destructive",
-      });
-      return;
-    }
+    if (playingSpeakerProfileId === profileId) return;
+    const request = new AbortController();
+    const { signal } = request;
+    previewRequest.current = request;
+    setPlayingSpeakerProfileId(profileId);
     try {
-      const response = await fetchWithTimeout(apiUrl(current.preview.url), { credentials: "include" }, 10_000);
+      const refreshed = await speakerProfilesQuery.refetch();
+      if (signal.aborted) return;
+      const preview = refreshed.data?.items.find((item) => item.id === profileId)?.preview;
+      if (!preview) {
+        stopSpeakerPreview();
+        toast({
+          title: t("Voice sample is unavailable"),
+          description: t("A reference sample will be saved after this voice is heard again."),
+          variant: "destructive",
+        });
+        return;
+      }
+      const response = await fetchWithTimeout(apiUrl(preview.url), { credentials: "include", signal }, 10_000);
       if (!response.ok) throw new Error(`Voice sample unavailable (${response.status})`);
-      const objectUrl = URL.createObjectURL(await response.blob());
-      const audio = new Audio(objectUrl);
+      const blob = await response.blob();
+      if (signal.aborted) return;
+      const audio = new Audio();
       speakerPreviewAudioRef.current = audio;
-      audio.addEventListener("ended", stopSpeakerPreview, { once: true });
-      audio.addEventListener("error", stopSpeakerPreview, { once: true });
-      setPlayingSpeakerProfileId(profileId);
-      void audio.play().catch(() => stopSpeakerPreview());
+      audio.src = URL.createObjectURL(blob);
+      audio.addEventListener("ended", stopSpeakerPreview, { once: true, signal });
+      audio.addEventListener("error", stopSpeakerPreview, { once: true, signal });
+      await audio.play();
     } catch {
+      if (signal.aborted) return;
       stopSpeakerPreview();
       toast({
         title: t("Voice sample is unavailable"),
@@ -845,7 +831,6 @@ export function useSettingsController() {
       });
     } catch (error: any) {
       settingsError(error, t("Meeting settings could not be saved"), 5000);
-      throw error;
     }
   };
 
@@ -860,8 +845,15 @@ export function useSettingsController() {
   }, [setDiarizationComponent]);
 
   useEffect(() => {
+    if (state.activeSettingsSection !== "meetings" || !state.settingsLoaded || state.settingsError) return;
     void refreshDiarizationComponent().catch(() => setDiarizationComponent(null));
-  }, [refreshDiarizationComponent, setDiarizationComponent]);
+  }, [
+    refreshDiarizationComponent,
+    setDiarizationComponent,
+    state.activeSettingsSection,
+    state.settingsLoaded,
+    state.settingsError,
+  ]);
 
   const installDiarizationComponent = async () => {
     setDiarizationComponentPending(true);
@@ -1110,7 +1102,6 @@ export function useSettingsController() {
     handleSetFavoriteMic,
     handleTranscriptionModelChange,
     handleLanguageChange,
-    handleLanguageSelectFromDropdown,
     handleOnnxModelChange,
     handleOnnxQuantizationChange,
     handleOnnxDownload,

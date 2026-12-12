@@ -76,10 +76,10 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
         "Choose how new meetings are transcribed, summarized, protected, and connected to Outlook. Changes apply to new meetings.",
       )}
       icon={Users}
-      className="min-[1280px]:col-span-2"
     >
-      <div className="grid gap-3 min-[1280px]:grid-cols-2">
+      <div className="settings-meeting-groups">
         <SettingsSubsection
+          id="setting-meeting-recording"
           title={t("Transcription")}
           description={t("Choose whether to see live text or wait for the accurate transcript after the meeting.")}
           icon={Mic}
@@ -411,6 +411,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
         </SettingsSubsection>
 
         <SettingsSubsection
+          id="setting-meeting-storage"
           title={t("Summaries and storage")}
           description={t("Choose how Scriber creates the meeting brief and how long it keeps local audio.")}
           icon={Sparkles}
@@ -505,6 +506,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
         </SettingsSubsection>
 
         <SettingsSubsection
+          id="setting-voices"
           title={t("Voice Library")}
           description={t(
             "Optionally remember familiar voices and add their names in future meetings. Voice data stays on this device and is never included in exports or support files.",
@@ -814,6 +816,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
         </SettingsSubsection>
 
         <SettingsSubsection
+          id="setting-outlook"
           title={t("Outlook calendar")}
           description={t(
             "Connect Outlook once. Scriber then suggests meeting titles and participants and addresses recap emails for you.",

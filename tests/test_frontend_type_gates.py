@@ -278,18 +278,21 @@ def test_settings_microphones_use_shared_api_types() -> None:
     assert "import type {" in source
     assert "MicrophoneDevice," in source
     assert "MicrophonesResponse," in source
-    assert "useState<MicrophoneDevice[]>([])" in source
+    assert "useState<MicrophoneDevice[] | null>(null)" in source
     assert "(await response.json()) as MicrophonesResponse" in source
     assert "(await res.json()) as MicrophonesResponse" in source
     assert "let microphonePayload = microphones;" in source
     assert "if (!Array.isArray(microphonePayload.devices))" in source
     assert "fetchWithTimeout(" in source
     assert 'apiUrl("/api/microphones")' in source
-    assert 'aria-label={t("Select input device")}' in source
-    assert 'aria-label={t("Select microphone {{microphone}}", { microphone: deviceLabel })}' in source
+    assert 't("Select input device")' in source
+    assert 'aria-describedby={id + "-selection"}' in source
+    assert 't("Select microphone {{microphone}}", { microphone: label })' in source
+    assert 't("No microphones available.")' in source
     assert 't("Loading devices...")' in source
     assert "useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId)" in source
-    assert "if (await saveMicrophone(deviceId, { micDevice: deviceId }))" in source
+    assert "saveMicrophone(deviceId, { micDevice: deviceId })" in source
+    assert "saved && revision === selection.current" in source
     assert "if (!pending.current) confirmed.current = current;" in source
     assert "select(confirmed.current);" in source
     assert 'favoriteMicRestored && typeof msg.restoredDeviceId === "string"' in source
@@ -343,7 +346,10 @@ def test_settings_provider_help_links_are_safe_external_links() -> None:
     assert "aaLanguageBenchmarkDetail(0.1, 57, localeTag, t)" in source
     assert 'provider: "OpenRouter"' in source
     assert 'apiKeyField: "openrouter"' in source
-    assert 'apiKeys[spec.apiKeyField] = apiKeyValues[provider] || "";' in source
+    assert_source_contains_tokens(
+        source, 'const apiKeys: Record<string, string> = { [spec.apiKeyField]: apiKeyValues[provider] || "" }'
+    )
+    assert "pending.get(provider) !== token" in source
 
 
 def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
@@ -585,7 +591,8 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
     assert "Delete this saved speaker?" in settings
     assert "voiceLibraryDeletePending" in settings
     assert "toggleSpeakerPreview" in settings
-    assert "apiUrl(current.preview.url)" in settings
+    assert 'fetchWithTimeout(apiUrl(preview.url), { credentials: "include", signal }' in settings
+    assert "previewRequest.current?.abort()" in settings
     assert 't("Play sample")' in settings
 
 

@@ -28,7 +28,7 @@ async function fetchSettingsJson<T>(path: string, errorLabel: string, signal?: A
   return response.json() as Promise<T>;
 }
 
-export function useSettingsQueries() {
+export function useSettingsQueries(meetingsOpen: boolean) {
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
   const [mergeTargetProfileId, setMergeTargetProfileId] = useState("");
@@ -52,6 +52,7 @@ export function useSettingsQueries() {
   }
   const speakerProfilesQuery = useQuery<SpeakerProfilesResponse>({
     queryKey: ["/api/meetings/speaker-profiles"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) => fetchSettingsJson("/api/meetings/speaker-profiles", "Saved speakers unavailable", signal),
   });
   const voiceEnrollmentDevicesQuery = useQuery<MeetingAudioDevicesResponse>({
@@ -62,15 +63,18 @@ export function useSettingsQueries() {
   });
   const meetingProfilesQuery = useQuery<MeetingProfilesResponse>({
     queryKey: ["/api/meeting-profiles"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) =>
       fetchSettingsJson("/api/meeting-profiles", "Meeting transcription options unavailable", signal),
   });
   const speakerModelQuery = useQuery<SpeakerModelStatus>({
     queryKey: ["/api/meetings/speaker-model"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) => fetchSettingsJson("/api/meetings/speaker-model", "Speaker model unavailable", signal),
   });
   const outlookQuery = useQuery<OutlookCalendarStatus>({
     queryKey: ["/api/calendar/outlook/status"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) => fetchSettingsJson("/api/calendar/outlook/status", "Outlook status unavailable", signal),
     refetchInterval: (query) => (query.state.data?.authorizationPending ? 2_000 : false),
   });

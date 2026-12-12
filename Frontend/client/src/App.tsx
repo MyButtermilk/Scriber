@@ -36,7 +36,8 @@ import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
 import { flushFrontendPerformanceReport, setFrontendPerformanceReportingEnabled } from "@/lib/frontend-performance";
 import { ToastAction } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
-import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY, SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
+import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
+import { openSettingsSection } from "@/lib/open-settings-section";
 import {
   createLiveMicSessionMessageGate,
   isBusyForUpdatePrompt,
@@ -147,13 +148,12 @@ function PostProcessingFallbackToastBridge() {
     (request: CredentialSettingsRequest) => {
       if (typeof window !== "undefined") {
         try {
-          window.sessionStorage.setItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY, "apiKeys");
           window.sessionStorage.setItem(SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY, request.provider);
         } catch {
           // Navigation and the in-process events still open Settings when storage is unavailable.
         }
       }
-      setLocation("/settings");
+      openSettingsSection("apiKeys", setLocation);
       window.setTimeout(() => {
         window.dispatchEvent(new CustomEvent("scriber-open-settings-section", { detail: { section: "apiKeys" } }));
         window.dispatchEvent(
@@ -366,10 +366,7 @@ function DesktopUpdateAutoCheckBridge() {
   const notifiedVersionRef = useRef<string | null>(null);
 
   const openUpdateSettings = useCallback(() => {
-    if (typeof window !== "undefined") {
-      window.sessionStorage.setItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY, "updates");
-    }
-    setLocation("/settings");
+    openSettingsSection("updates", setLocation);
     window.setTimeout(() => {
       window.dispatchEvent(new CustomEvent("scriber-open-settings-section", { detail: { section: "updates" } }));
     }, 80);
