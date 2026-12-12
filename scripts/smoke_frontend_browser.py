@@ -327,6 +327,7 @@ class FrontendSmokeBackend:
         app.router.add_post("/api/runtime/support-bundle", self.support_bundle)
         app.router.add_get("/api/transcripts", self.transcripts)
         app.router.add_get("/api/transcripts/{transcript_id}/export/{format}", self.transcript_export)
+        app.router.add_get("/api/transcripts/recent", self.recent_transcripts)
         app.router.add_get("/api/transcripts/{transcript_id}", self.transcript_detail)
         app.router.add_delete("/api/transcripts/{transcript_id}", self.delete_transcript)
         app.router.add_post("/api/transcripts/{transcript_id}/cancel", self.ok_response)
@@ -2049,6 +2050,34 @@ class FrontendSmokeBackend:
             body=f"synthetic {export_format} export".encode(),
             content_type=content_types[export_format],
             headers={"Content-Disposition": (f'attachment; filename="Synthetic transcript.{export_format}"')},
+        )
+
+    async def recent_transcripts(self, request: web.Request) -> web.Response:
+        previews = [
+            "Der nächste Termin ist am Donnerstag.",
+            "Projektplanung für das laufende Quartal und die nächsten Wochen",
+            "Memo zur Besichtigung",
+            "Vorbereitung der Präsentation",
+            "Rückmeldung zum Entwurf",
+            "Eine Frage zu den Terminen",
+            "Interview mit dem Entwicklerteam",
+            "",
+        ]
+        return web.json_response(
+            {
+                "items": [
+                    {
+                        "id": f"recent-{n}",
+                        "status": "completed",
+                        "type": ("mic", "file", "youtube")[n % 3],
+                        "contentAvailable": bool(preview),
+                        "preview": preview,
+                        "date": "2026-06-02 12:04",
+                        "duration": "01:12",
+                    }
+                    for n, preview in enumerate(previews)
+                ]
+            }
         )
 
     async def delete_transcript(self, request: web.Request) -> web.Response:
@@ -8827,6 +8856,248 @@ LAYOUT_PAGES = {
 LAYOUT_HEIGHTS = {320: 720, 390: 844, 768: 900, 960: 640, 1024: 768, 1280: 860, 1440: 960, 1920: 1080}
 
 
+async def inspect_window_layouts(
+    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend_url: str
+) -> dict[str, Any]:
+    """Exercise the real window entry points, with simulated Tauri status and no native side effects."""
+    locale, theme = args.layout.split("-")
+    output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
+    samples: list[dict[str, Any]] = []
+    await cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+            "source": f"""
+localStorage.setItem('scriber-theme', '{theme}');
+localStorage.setItem('scriber-ui-locale', '{locale}');
+"""
+            + r"""
+if (new URLSearchParams(location.search).has('tray')) {
+  const handlers = new Map(), listeners = new Map();
+  const status = {recordingActive:false, recordingMode:'idle', updateAvailable:false, updateInstalling:false};
+  const calls = [];
+  window.__trayFixture = {
+    calls,
+    send(name, payload) {
+      const callback=handlers.get(listeners.get(name));
+      if (!callback) throw new Error('Missing fixture listener: '+name);
+      callback({event:name, payload});
+    }
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener: () => {}};
+  window.__TAURI_INTERNALS__ = {
+    transformCallback(callback) {const id=handlers.size+1; handlers.set(id,callback); return id;},
+    unregisterCallback(id) { handlers.delete(id); },
+    async invoke(command, args) {
+      switch (command) {
+        case 'get_backend_access': return {baseUrl: __BACKEND__, sessionToken:''};
+        case 'plugin:app|version': return '0.5.156';
+        case 'plugin:event|listen': listeners.set(args.event,args.handler); return args.handler;
+        case 'plugin:event|unlisten': listeners.delete(args.event); return;
+        case 'global_hotkey_status': return {hotkey:'Ctrl+Space', meetingHotkey:'Ctrl+Shift+F9'};
+        case 'tray_status': return status;
+        case 'tray_action':
+          calls.push(args.action);
+          if(args.action==='open_settings') throw new Error('Tray action failed.');
+          return;
+        case 'hide_tray_panel': return;
+        default: throw new Error('No native commands in the browser fixture');
+      }
+    },
+  };
+}
+""".replace("__BACKEND__", json.dumps(backend_url))
+        },
+    )
+
+    async def size(width: int, height: int, scale: int = 1) -> None:
+        await cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": False},
+        )
+
+    async def arrive(route: str, ready: str) -> None:
+        await cdp.call("Page.navigate", {"url": base_url + route})
+        await wait_for_interaction_state(
+            cdp,
+            label=route,
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""
+(() => ({{ok: location.pathname+location.search==={json.dumps(route)} && document.readyState==='complete'
+        && !!document.querySelector({json.dumps(ready)}), title:document.title}}))()
+""",
+        )
+
+    async def move_pointer(x: int, y: int) -> None:
+        await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+
+    async def tray_view(name: str, count: int) -> None:
+        await move_pointer(1, 1)
+        for height in (668, 560, 480):
+            await size(386, height)
+            state = await cdp.evaluate(r"""
+(async()=>{
+  await document.fonts.ready;
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const buttons = [...document.querySelectorAll('.tray-panel button')];
+  const body = document.querySelector('.tray-panel-body');
+  const labelOverflow = [...document.querySelectorAll('.tray-panel-actions .tray-action-label, .tray-panel-footer .tray-action-label, kbd')]
+    .filter(label => label.scrollWidth > label.clientWidth + 1);
+  const surface = getComputedStyle(document.querySelector('.tray-panel-surface')).backgroundColor;
+  const [red,green,blue] = surface.match(/[\d.]+/g).map(Number);
+  const clipped = buttons.filter(button=>{
+    const box = button.getBoundingClientRect();
+    const center = document.elementFromPoint(box.left+box.width/2, box.top+box.height/2);
+    return box.top < 0 || box.left < 0 || box.bottom>innerHeight || box.right>innerWidth ||
+      box.height<24 || box.width<24 || (!button.disabled && !button.contains(center));
+  });
+  const {pageErrors,unhandledRejections}=window.__scriberSmoke;
+  return {count:buttons.length, width:innerWidth,height:innerHeight,
+    labelOverflow:labelOverflow.map(item=>item.innerText),darkSurface:(red+green+blue)/3<128,
+    installerEnabled:!!document.querySelector('.tray-panel-update:enabled'),
+    theme:document.documentElement.classList.contains('dark')?'dark':'light',locale:document.documentElement.lang,
+    clipped:clipped.map(item=>item.innerText.slice(0,40)),bodyOverflow:body.scrollHeight-body.clientHeight,
+    minHeight:Math.min(...buttons.map(button=>button.getBoundingClientRect().height)),pageErrors,unhandledRejections};
+})()
+""")
+            state["ok"] = (
+                state["count"] == count
+                and state["height"] == height
+                and state["theme"] == theme
+                and state["locale"] == locale
+                and not state["clipped"]
+                and not state["labelOverflow"]
+                and not state["installerEnabled"]
+                and state["darkSurface"] == (theme == "dark")
+                and state["bodyOverflow"] <= 1
+                and not state["pageErrors"]
+                and not state["unhandledRejections"]
+            )
+            state["screenshot"] = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"tray-{name}-{height}-{args.layout}", reset_scroll=False
+            )
+            samples.append({"route": f"tray-{name}", **state})
+
+    await size(386, 668)
+    await arrive("/?tray=1", ".tray-panel-actions button:not(:disabled)")
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-shortcut",
+        timeout_sec=args.page_timeout_sec,
+        expression="""(() => ({ok:document.querySelector('.tray-panel-actions')?.innerText.includes('F9')}))()""",
+    )
+    await tray_view("main", 11)
+    await cdp.evaluate(
+        """window.__trayFixture.send('scriber-tray-status',{recordingActive:true,recordingMode:'recording',updateAvailable:true,updateVersion:'0.5.157'})"""
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-update",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.tray-panel-update')})""",
+    )
+    await tray_view("update", 12)
+    await click_visible_target(
+        cdp,
+        label="tray-action-error",
+        selector=".tray-panel-actions button",
+        text="Einstellungen" if locale == "de" else "Settings",
+        timeout_sec=args.page_timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-error",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.tray-panel-error')})""",
+    )
+    await tray_view("error", 12)
+    await click_visible_target(
+        cdp,
+        label="tray-history",
+        selector=".tray-panel-actions button",
+        text="Letzte Transkripte" if locale == "de" else "Recent Transcripts",
+        exact_text=False,
+        timeout_sec=args.page_timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-recent",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:document.querySelectorAll('.tray-recent-row').length===8, body:document.body.innerText.slice(0,180)})""",
+    )
+    await tray_view("recent", 10)
+    for key, code, target in (
+        ("ArrowUp", 38, ".tray-recent-row:enabled"),
+        ("ArrowLeft", 37, ".tray-recent-open"),
+        ("Home", 36, ".tray-panel-actions button:first-child"),
+        ("End", 35, ".tray-panel-footer button:last-child"),
+        ("ArrowDown", 40, ".tray-panel-actions button:first-child"),
+    ):
+        for event_type in ("keyDown", "keyUp"):
+            await cdp.call(
+                "Input.dispatchKeyEvent", {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": code}
+            )
+        await wait_for_interaction_state(
+            cdp,
+            label="tray-keyboard-" + key,
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""({{ok:document.activeElement?.matches({json.dumps(target)})
+                && window.__trayFixture.calls.join() === 'open_settings', focused:document.activeElement?.className}})""",
+        )
+
+    await size(255, 78, 2)
+    for mode, style in (
+        ("initializing", "bars"),
+        ("recording", "bars"),
+        ("recording", "energy_wave"),
+        ("recording", "blue_flame"),
+        ("transcribing", "bars"),
+        ("error", "bars"),
+    ):
+        await move_pointer(1, 1)
+        await arrive(f"/?overlay=1&overlayMode={mode}&overlayStyle={style}", ".native-recording-pill")
+        idle_shot = None
+        if mode == "recording":
+            await cdp.evaluate("document.fonts.ready.then(() => new Promise(resolve => setTimeout(resolve, 300)))")
+            idle_shot = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"overlay-idle-{style}-{args.layout}", reset_scroll=False
+            )
+        await move_pointer(47, 39)
+        state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  await new Promise(resolve=>setTimeout(resolve,240));
+  const pill=document.querySelector('.native-recording-pill'),stop=pill.querySelector('button');
+  const {left,top,width,height}=pill.getBoundingClientRect();
+  const target=document.elementFromPoint(47,39);
+  const clipped=[...pill.querySelectorAll('[role="status"] span')].filter(s=>s.scrollWidth-s.clientWidth>1);
+  const hiddenAnimations=pill.getAnimations({subtree:true}).filter(animation=>animation.effect?.target?.closest('[aria-hidden=true].opacity-0'));
+  const {pageErrors,unhandledRejections}=window.__scriberSmoke;
+  return {left,top,width,height,locale:document.documentElement.lang,style:pill.dataset.visualizerStyle,
+    stopClickable:!!stop?.contains(target),stopTabbable:stop?.tabIndex===0,hiddenAnimations:hiddenAnimations.length,
+    clipped:clipped.length,pageErrors,unhandledRejections};
+})()
+""")
+        state["ok"] = (
+            state["width"] == 203
+            and state["height"] == 41
+            and state["locale"] == locale
+            and state["style"] == style
+            and state["stopClickable"] == (mode == "recording")
+            and not state["hiddenAnimations"]
+            and state["stopTabbable"] == (mode == "recording")
+            and not state["clipped"]
+            and not state["pageErrors"]
+            and not state["unhandledRejections"]
+        )
+        state["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=output, label=f"overlay-{mode}-{style}-{args.layout}", reset_scroll=False
+        )
+        if idle_shot:
+            state["idleScreenshot"] = idle_shot
+        samples.append({"route": f"overlay-{mode}", **state})
+    return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
+
+
 async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: str) -> dict[str, Any]:
     """Reproduce responsive layouts with synthetic records in an isolated Chrome profile."""
     locale, theme = args.layout.split("-")
@@ -8934,6 +9205,8 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
             await install_page_error_capture(cdp)
 
             frontend_base_url = f"http://127.0.0.1:{frontend_port}"
+            if args.auxiliary_windows:
+                return await inspect_window_layouts(cdp, args, frontend_base_url, backend.base_url)
             if args.layout:
                 return await inspect_layouts(cdp, args, frontend_base_url)
             screenshot_dir = Path(args.evidence_dir).resolve() if args.evidence_dir else None
@@ -9305,6 +9578,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("de-light", "de-dark", "en-light", "en-dark"),
         help="Measure localized route layouts and save PNGs instead of exercising interactions.",
     )
+    parser.add_argument(
+        "--auxiliary-windows",
+        action="store_true",
+        help="Measure WebView tray and recording overlay layouts with synthetic events. Requires --layout.",
+    )
     parser.add_argument("--widths", nargs="+", type=int, choices=sorted(LAYOUT_HEIGHTS), default=[1280, 960, 390])
     parser.add_argument("--items", type=int, default=120)
     parser.add_argument("--browser", default="")
@@ -9317,6 +9595,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-tab-max-ms", type=float, default=2000.0)
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
+    if args.auxiliary_windows and (not args.layout or args.routes):
+        parser.error("--auxiliary-windows requires --layout and has its own scenarios")
     if args.layout:
         args.routes = (
             parse_routes(args.routes)

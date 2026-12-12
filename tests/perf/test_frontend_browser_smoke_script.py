@@ -12,7 +12,9 @@ from scripts import smoke_frontend_browser
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_layout_evidence_preserves_unicode_on_a_windows_console(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_layout_evidence_preserves_unicode_on_a_windows_console(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     report = {"labels": ["↑ ↓", "↵", "Tür schließen", "🎙️"]}
     path = tmp_path / "layout.json"
     smoke_frontend_browser.write_result(report, str(path))
@@ -76,6 +78,16 @@ def test_layout_smoke_covers_every_workspace_and_only_navigates_known_routes():
     assert args.widths == [1280, 960, 390]
     with pytest.raises(SystemExit):
         smoke_frontend_browser.parse_args(["--layout", "en-light", "--routes", "//example.invalid"])
+
+
+def test_auxiliary_windows_use_their_own_layout_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "en-dark", "--auxiliary-windows"])
+    assert args.auxiliary_windows is True
+    assert args.layout == "en-dark"
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--auxiliary-windows"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-dark", "--auxiliary-windows", "--routes", "/"])
 
 
 class _SummaryReadingTrackCdp:

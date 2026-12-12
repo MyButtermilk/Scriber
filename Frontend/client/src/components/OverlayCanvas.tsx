@@ -13,7 +13,7 @@ export type VisualizerProps = {
   height: number;
 };
 
-type Draw = (level: number, now: number, deltaMs: number, reducedMotion: boolean) => void;
+type Draw = (level: number, now: number, deltaMs: number, reducedMotion: boolean) => void | boolean;
 
 export type CreateRenderer = (surface: {
   ctx: CanvasRenderingContext2D;
@@ -42,7 +42,7 @@ export default function OverlayCanvas({ active, rmsRef, width, height, variant, 
     const ctx = canvas.getContext("2d", { alpha: true });
     if (!ctx) return;
 
-    const motion = bars ? null : window.matchMedia("(prefers-reduced-motion: reduce)");
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let frameId = 0;
     let lastFrame = performance.now();
     let nextFrame = lastFrame;
@@ -72,7 +72,7 @@ export default function OverlayCanvas({ active, rmsRef, width, height, variant, 
 
       const deltaMs = Math.min(100, Math.max(0, now - lastFrame));
       lastFrame = now;
-      const reduced = motion?.matches ?? false;
+      const reduced = motion.matches;
       const target = overlayVisualizerLevelFromRms(rmsRef.current);
       const advance = reduced ? advanceReducedMotionEnvelope : advanceVisualizerEnvelope;
       // Bars already apply their own rise and fall to each individual level.
@@ -83,20 +83,21 @@ export default function OverlayCanvas({ active, rmsRef, width, height, variant, 
       nextFrame += (Math.floor((deadline - nextFrame) / interval) + 1) * interval;
 
       const quiet = variant === "flame" && !reduced && !target && envelope <= SETTLED_LEVEL;
-      if (quiet && quietFrame) return;
-      quietFrame = quiet;
+      if (quietFrame && (quiet || (bars && target === 0))) return;
       ctx.clearRect(0, 0, canvas.width / pixelRatio, canvas.height / pixelRatio);
-      render(envelope, now, deltaMs, reduced);
+      // Bars report when their individual falls have reached the floor.
+      const settledBars = render(envelope, now, deltaMs, reduced);
+      quietFrame = quiet || settledBars === true;
     };
 
     resize();
     window.addEventListener("resize", resize);
-    motion?.addEventListener("change", refresh);
+    motion.addEventListener("change", refresh);
     frameId = requestAnimationFrame(draw);
     return () => {
       cancelAnimationFrame(frameId);
       window.removeEventListener("resize", resize);
-      motion?.removeEventListener("change", refresh);
+      motion.removeEventListener("change", refresh);
     };
   }, [active, bars, createRenderer, height, rmsRef, variant, width]);
 

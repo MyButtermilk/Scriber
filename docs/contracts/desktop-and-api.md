@@ -97,15 +97,19 @@
   single-instance show actions must reveal that same WebView again; do not leave
   a headless tray process whose main window no longer exists. Explicit tray
   Quit and app exit still use the bounded graceful backend/audio cleanup path.
-- The custom tray WebView keeps all action targets visible without a scroll
-  container. Create it from an async command or background event task because
-  synchronous WebView2 creation can deadlock Windows IPC. Serialize competing
-  show requests. Rows share
-  the available height; supplementary descriptions collapse before actions.
-  The native window fits the monitor work area in logical pixels, including
-  high-DPI displays. Verify normal, update, error, and recent-history views
-  at 668, 560, and 480 logical pixels high when changing this layout. It refreshes
-  recent transcripts on every native show
+- The installed Windows app draws its tray panel in `win32_tray_panel.rs`
+  and `win32_tray_panel_render.rs`. Its 344 logical pixel card and the Win32
+  layered recording overlay work while the main WebView is closed.
+- The separate tray WebView fallback keeps all actions visible without a scroll
+  container. Create it asynchronously and serialize competing show requests.
+  Rows share available height and supplementary descriptions collapse first.
+  Use `scripts\project-python.cmd scripts\smoke_frontend_browser.py --layout de-dark --auxiliary-windows`
+  for normal, update, error and recent views at 386 × 668, 560 and 480 logical
+  pixels. This check simulates Tauri events in Chrome. It covers the fallback
+  only. Arrow keys, Home and End skip disabled targets. Entering history and
+  returning restore focus. Invalidate delayed hides on navigation or reopening
+  and serialize live toggles while a command or its dismissal is pending.
+  The WebView refreshes recent transcripts on every native show
   through `scriber-tray-opened`, and after installing its listener on first
   startup. Abort and generation guards prevent older requests from replacing
   newer history. The Transcript routes' `/recent` and `/{id}/copy` reads use
@@ -155,7 +159,8 @@
   checks and user-facing update UX. Keep update checks non-blocking, cached,
   about weekly by default, and suppress automatic prompts while recording or
   transcription is active. Do not add a Python backend updater cron or ping.
-  Tray and main-window installs share `desktop-updates.ts` and the native
+  The WebView tray disables installation during dictation and transcription.
+  WebView tray and main-window installs share `desktop-updates.ts` and the native
   cross-window installation gate. Both checked-in and generated updater configs
   use quiet installation; cancellation/failure releases the gate for retry.
   Keep the installing phase process-local: Windows exits before the installer

@@ -414,7 +414,7 @@
 - `Frontend/client/src/contexts/WebSocketContext.tsx`: shared WebSocket.
 - `Frontend/client/src/lib/backend.ts`: backend URL and Tauri token bridge.
 - `Frontend/client/src/lib/api-types.ts`: shared REST-facing TS types.
-- `Frontend/client/src/components/NativeRecordingOverlay.tsx` owns recording
+- The WebView fallback in `Frontend/client/src/components/NativeRecordingOverlay.tsx` owns recording
   overlay state, settings, the static full-pill CSS gradient, and the classic
   full-pill bar renderer. All three selectable styles begin at the far-left pill
   edge, draw at most 60 FPS on their normal paths, cap DPR at 3, and keep their
@@ -428,8 +428,11 @@
   promote the low-latency `desynchronized` path into an opaque rectangular
   layer. Keep the drop shadow on a static, isolated, pill-shaped sibling behind
   the clipped surface so its spread and fade cannot become box-shaped. The stop
-  control stays in the DOM for all three styles but is visually hidden only for
-  fine-pointer hover devices, then revealed by pill hover or keyboard focus;
+  control exists only while recording in any of the three styles. Other states
+  mount just their own message or loader. Keep Stop available for an explicit
+  retry when the request fails and never resend it automatically. Bars reuse a
+  quiet frame after every bar has settled and respect reduced motion. For a fine
+  pointer, reveal the control on pill hover, keyboard focus or stop feedback;
   the default remains visible for touch-only devices. Do not add an
   `any-pointer: coarse` override:
   hybrid Windows devices can report both coarse and fine pointers. Keep this

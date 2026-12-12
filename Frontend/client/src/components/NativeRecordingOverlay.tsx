@@ -168,7 +168,7 @@ function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount
       const centerY = height / 2;
       const maxHeight = Math.min(24, height - PILL_PADDING * 2);
       const radius = Math.min(barWidth / 2, 2);
-      const center = count / 2;
+      const center = (count - 1) / 2;
       const bars = Array.from({ length: count }, (_, index) => {
         const distance = Math.abs(index - center) / center;
         return {
@@ -178,20 +178,25 @@ function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount
         };
       });
 
-      return (level, now, deltaMs) => {
+      return (level, now, deltaMs, reduced) => {
+        let settled = true;
         const dt = Math.min(0.05, Math.max(0.001, deltaMs / 1000));
         for (let i = 0; i < count; i++) {
           const bar = bars[i];
-          const wave = level > 0 ? 0.84 + 0.16 * Math.sin(i * 0.52 + now * 0.01) : 0;
+          const wave = reduced ? 1 : 0.84 + 0.16 * Math.sin(i * 0.52 + now * 0.01);
           const target = Math.fround(level * bar.frequency * wave);
           const current = display[i];
-          if (target > current) {
+          if (reduced) {
+            display[i] = Math.max(BAR_IDLE_LEVEL, target);
+            fall[i] = 0;
+          } else if (target > current) {
             display[i] = current + (target - current) * riseSpeed;
             fall[i] = 0;
           } else if (current > BAR_IDLE_LEVEL) {
             fall[i] += gravity * dt;
             display[i] = Math.max(BAR_IDLE_LEVEL, current - fall[i]);
           }
+          if (display[i] > BAR_IDLE_LEVEL) settled = false;
           const adjustedLevel = display[i] * bar.scale;
           const barHeight = Math.max(1 / pixelRatio, adjustedLevel * maxHeight);
           const y = centerY - barHeight / 2;
@@ -201,6 +206,7 @@ function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount
           ctx.roundRect(bar.x, y, barWidth, barHeight, radius);
           ctx.fill();
         }
+        return settled;
       };
     },
     [count],
@@ -240,8 +246,54 @@ function StatusContent({
   );
 }
 
-function overlayLayerClass(active: boolean): string {
-  return ["absolute inset-0 flex items-center", active ? "opacity-100" : "pointer-events-none opacity-0"].join(" ");
+function RecordingStop() {
+  const { t } = useI18n();
+  const [state, setState] = useState<"idle" | "sending" | "sent" | "retry">("idle");
+  const pending = useRef(false);
+
+  useEffect(() => {
+    if (state !== "sent") return;
+    // The native transition normally unmounts this control immediately. If
+    // acknowledgement is lost, offer a retry without issuing another request.
+    const timer = setTimeout(() => {
+      pending.current = false;
+      setState("retry");
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [state]);
+
+  async function stop() {
+    if (pending.current) return;
+    pending.current = true;
+    setState("sending");
+    try {
+      await requestLiveMicStop();
+      setState("sent");
+    } catch {
+      pending.current = false;
+      setState("retry");
+    }
+  }
+
+  const busy = state === "sending" || state === "sent";
+  const label = state === "retry" ? t("Try stopping again") : busy ? t("Stopping…") : t("Stop recording");
+  return (
+    <button
+      data-testid="native-recording-stop"
+      data-feedback={state !== "idle"}
+      type="button"
+      aria-label={label}
+      aria-disabled={busy}
+      onClick={stop}
+      className="native-recording-stop"
+      style={{ height: STOP_BUTTON_SIZE }}
+    >
+      <span className="native-stop-icon" style={{ width: STOP_BUTTON_SIZE }}>
+        <Square size={STOP_ICON_SIZE} fill="currentColor" aria-hidden="true" />
+      </span>
+      {state !== "idle" && <span role="status">{label}</span>}
+    </button>
+  );
 }
 
 export default function NativeRecordingOverlay() {
@@ -425,14 +477,6 @@ export default function NativeRecordingOverlay() {
     },
   });
 
-  const handleStop = useCallback(async () => {
-    try {
-      await requestLiveMicStop();
-    } catch {
-      // The authoritative native transition will hide the overlay if stop already won.
-    }
-  }, []);
-
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-transparent">
       {visible && (
@@ -468,7 +512,7 @@ export default function NativeRecordingOverlay() {
                     ? ENERGY_PILL_BACKGROUND
                     : overlayVisualizerStyle === "blue_flame"
                       ? BLUE_FLAME_PILL_BACKGROUND
-                      : "#000",
+                      : "linear-gradient(90deg, #04070c, #090e17, #04070c)",
             }}
           >
             {energyWaveActive && (
@@ -495,54 +539,27 @@ export default function NativeRecordingOverlay() {
               />
             )}
             <div
-              className="relative z-10 overflow-hidden"
-              style={{
-                width: OVERLAY_CONTENT_WIDTH,
-                height: STOP_BUTTON_SIZE,
-              }}
+              className="relative z-10 flex items-center"
+              style={{ width: OVERLAY_CONTENT_WIDTH, height: STOP_BUTTON_SIZE }}
             >
-              <div className={overlayLayerClass(mode === "initializing")} aria-hidden={mode !== "initializing"}>
-                <StatusContent mode="initializing" visualizerStyle={overlayVisualizerStyle} />
-              </div>
-              <div className={`${overlayLayerClass(mode === "recording")} gap-0`} aria-hidden={mode !== "recording"}>
-                <button
-                  data-testid="native-recording-stop"
-                  type="button"
-                  tabIndex={mode === "recording" ? 0 : -1}
-                  onClick={handleStop}
-                  className="native-recording-stop relative z-10 flex shrink-0 items-center justify-center border-0 bg-[#e74c3c] text-white hover:bg-[#f05242]"
-                  style={{
-                    width: STOP_BUTTON_SIZE,
-                    height: STOP_BUTTON_SIZE,
-                    borderRadius: STOP_BUTTON_SIZE / 2,
-                  }}
-                  aria-label={t("Stop recording")}
-                >
-                  <Square className="fill-current" style={{ width: STOP_ICON_SIZE, height: STOP_ICON_SIZE }} />
-                </button>
+              {mode === "recording" ? (
+                <RecordingStop />
+              ) : mode === "error" ? (
                 <div
-                  data-testid="native-recording-visualizer-space"
-                  aria-hidden="true"
-                  style={{
-                    width: WAVEFORM_CANVAS_WIDTH,
-                    height: WAVEFORM_CANVAS_HEIGHT,
-                  }}
-                />
-              </div>
-              <div className={overlayLayerClass(mode === "transcribing")} aria-hidden={mode !== "transcribing"}>
-                <StatusContent mode="transcribing" visualizerStyle={overlayVisualizerStyle} />
-              </div>
-              <div
-                data-testid="native-recording-error"
-                role={mode === "error" ? "status" : undefined}
-                className={`${overlayLayerClass(mode === "error")} justify-center gap-1.5 px-2.5 text-red-100`}
-                aria-hidden={mode !== "error"}
-              >
-                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-400" aria-hidden="true" />
-                <span className="truncate text-[12px] font-medium leading-none">
-                  {overlayErrorLabel(errorCategory, t)}
-                </span>
-              </div>
+                  data-testid="native-recording-error"
+                  role="status"
+                  className="flex w-full items-center justify-center gap-1.5 px-2.5 text-red-100"
+                >
+                  <AlertCircle size={14} className="shrink-0 text-red-400" aria-hidden="true" />
+                  <span className="truncate text-[12px] font-medium leading-none">
+                    {overlayErrorLabel(errorCategory, t)}
+                  </span>
+                </div>
+              ) : (
+                <div role="status" className="h-full w-full">
+                  <StatusContent mode={mode} visualizerStyle={overlayVisualizerStyle} />
+                </div>
+              )}
             </div>
           </div>
         </div>

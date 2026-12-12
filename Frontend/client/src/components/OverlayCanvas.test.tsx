@@ -1,4 +1,4 @@
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import MicrophoneBlueFlame from "./MicrophoneBlueFlame";
@@ -8,6 +8,8 @@ import NativeRecordingOverlay from "./NativeRecordingOverlay";
 import { DEFAULT_VISUALIZER_BAR_COUNT } from "@/lib/visualizer-settings";
 import { ENERGY_WAVE_STRAND_COUNT } from "@/lib/native-overlay-visualizer";
 
+const stop = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/live-mic-control", () => ({ requestLiveMicStop: stop }));
 vi.mock("@/i18n", () => ({ useI18n: () => ({ t: (label: string) => label }) }));
 
 function drawingHarness(reducedMotion = false) {
@@ -183,4 +185,64 @@ it("draws the configured bars once per frame without catching up missed frames",
   } finally {
     window.history.replaceState({}, "", url);
   }
+});
+function showOverlay(mode: string, level = 0.1) {
+  const prior = window.location.href;
+  window.history.replaceState({}, "", `?overlayMode=${mode}&overlayStyle=bars&overlayRms=${level}`);
+  try {
+    return render(<NativeRecordingOverlay />);
+  } finally {
+    window.history.replaceState({}, "", prior);
+  }
+}
+
+it.each(["initializing", "transcribing", "error"])("never leaves an invisible Stop target in %s", (mode) => {
+  drawingHarness();
+  const view = showOverlay(mode);
+  expect(view.queryByTestId("native-recording-stop")).toBeNull();
+  expect(view.queryByTestId("native-recording-waveform")).toBeNull();
+  expect(!!view.queryByTestId("wave-physics-loader")).toBe(mode === "initializing");
+});
+
+it("keeps the active overlay free of hidden animations and allows an explicit retry of Stop", async () => {
+  drawingHarness();
+  stop.mockReset().mockRejectedValueOnce(new Error("private diagnostic detail")).mockResolvedValue(undefined);
+  const view = showOverlay("recording");
+  const button = view.getByRole("button", { name: "Stop recording" });
+  expect(view.queryByTestId("wave-physics-loader")).toBeNull();
+  expect(view.queryByText("Transcribing...")).toBeNull();
+  await act(async () => {
+    fireEvent.click(button);
+    fireEvent.click(button);
+  });
+  expect(stop).toHaveBeenCalledTimes(1);
+  expect(view.getByRole("status")).toHaveTextContent("Try stopping again");
+  expect(view.queryByText("private diagnostic detail")).toBeNull();
+  await act(async () => fireEvent.click(button));
+  expect(view.getByRole("status")).toHaveTextContent("Stopping…");
+  fireEvent.click(button);
+  expect(stop).toHaveBeenCalledTimes(2);
+  view.unmount();
+});
+
+it("leaves silent bars on screen without redrawing the same frame", () => {
+  const { frame, context } = drawingHarness();
+  showOverlay("recording", 0);
+  frame(0);
+  frame(17);
+  frame(34);
+  frame(5000);
+  expect(context.clearRect).toHaveBeenCalledTimes(1);
+  expect(context.fill).toHaveBeenCalledTimes(DEFAULT_VISUALIZER_BAR_COUNT);
+});
+
+it("honors reduced motion for bars without animating a steady input", () => {
+  const { frame, context } = drawingHarness(true);
+  showOverlay("recording", 0.1);
+  for (const time of [0, 17, 34, 100, 150, 200, 247]) frame(time);
+  expect(context.clearRect).toHaveBeenCalledTimes(1);
+  frame(250);
+  expect(context.clearRect).toHaveBeenCalledTimes(2);
+  const bars = vi.mocked(context.roundRect).mock.calls;
+  expect(bars.slice(DEFAULT_VISUALIZER_BAR_COUNT)).toEqual(bars.slice(0, DEFAULT_VISUALIZER_BAR_COUNT));
 });
