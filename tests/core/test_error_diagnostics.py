@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
+
+import pytest
 
 from src.core.error_diagnostics import exception_diagnostics
 
@@ -87,3 +91,16 @@ def test_exception_diagnostics_never_format_exception_or_frame_messages():
     assert exception_diagnostics("PRIVATE_PROVIDER_FRAME") == {"error_type": "ProviderErrorFrame"}
     private_type = type("PRIVATE TYPE WITH SPACES", (Exception,), {})
     assert exception_diagnostics(private_type()) == {"error_type": "UnknownError"}
+
+
+def test_exception_diagnostics_include_sqlite_result_codes_but_not_identifiers():
+    with closing(sqlite3.connect(":memory:")) as conn, pytest.raises(sqlite3.OperationalError) as raised:
+        conn.execute("SELECT id FROM private_customer_document")
+
+    assert exception_diagnostics(raised.value) == {
+        "error_type": "OperationalError",
+        "sqlite_errorcode": sqlite3.SQLITE_ERROR,
+    }
+    # The attribute is writable. Never stringify it, even on an SQLite exception.
+    raised.value.sqlite_errorcode = "PRIVATE_TABLE"
+    assert exception_diagnostics(raised.value) == {"error_type": "OperationalError"}

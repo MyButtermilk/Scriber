@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.api.transcript_routes import CancellationPersistenceUnavailable
+from src.core.error_diagnostics import exception_diagnostics
 from src.core.logging_setup import emit_event
 from src.data.job_store import PROVIDER_REQUEST_RESULT_DURABLE, JobRecord, JobStatus, JobType
 from src.data.transcript_artifact_store import AttemptState
@@ -574,7 +575,7 @@ class _WebApiJobsRecoveryMixin:
                 raise
             except Exception as exc:
                 _wa().logger.error(
-                    "YouTube background job failed outside the transcription runner ({})", type(exc).__name__
+                    "YouTube background job failed outside the transcription runner ({})", exception_diagnostics(exc)
                 )
                 if not await self._schedule_retry_if_allowed(rec, exc):
                     rec.fail_media(self._provider_user_error(exc, provider=provider or "").message)
