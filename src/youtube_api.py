@@ -204,12 +204,14 @@ def _api_failure(status: int, payload: Any) -> YouTubeApiError:
         return YouTubeApiError(
             "YouTube API quota exceeded. Try again later.", status=429, code="youtube_quota_exceeded"
         )
-    if status in {401, 403} or reasons & {"keyInvalid", "API_KEY_INVALID", "accessNotConfigured", "SERVICE_DISABLED"}:
+    if status == 401 or reasons & {"keyInvalid", "API_KEY_INVALID", "accessNotConfigured", "SERVICE_DISABLED"}:
         return YouTubeApiError(
             "Check the YouTube API key in Settings and its access to the YouTube Data API.",
             status=403,
             code="youtube_api_key_invalid",
         )
+    if status == 403:
+        return YouTubeApiError("YouTube denied access to this content.", status=403, code="youtube_access_denied")
     if status in {408, 504}:
         return YouTubeApiError("YouTube API request timed out", status=504, code="youtube_timeout")
     if "channelNotFound" in reasons:
@@ -233,7 +235,13 @@ async def _request_json(
                 raise _channel_not_found()
             if resp.status not in {200, 400, 403, 404}:
                 raise _api_failure(resp.status, None)
-            payload = await _read_youtube_json_response(resp)
+            try:
+                payload = await _read_youtube_json_response(resp)
+            except YouTubeApiError:
+                if resp.status != 403:
+                    raise
+                # Even a non-JSON denial gives no evidence of a bad key.
+                payload = None
             if resp.status != 200 or (isinstance(payload, dict) and "error" in payload):
                 raise _api_failure(resp.status, payload)
             if not isinstance(payload, dict):
@@ -249,14 +257,28 @@ async def _request_json(
     raise failure
 
 
-def _items(payload: dict[str, Any], *, require_list: bool = False) -> Iterator[dict[str, Any]]:
+def _items(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
     items = payload.get("items")
     if isinstance(items, list):
         for item in items:
             if isinstance(item, dict):
                 yield item
-    elif require_list and ("items" in payload or _object_field(payload, "pageInfo").get("totalResults") != 0):
-        raise YouTubeApiError("Unexpected YouTube API response")
+
+
+def _verify_empty_channel_page(payload: dict[str, Any]) -> None:
+    """Distinguish a reported empty page from a page of unusable records.
+
+    The public API can omit every requested private or deleted video. Accept
+    an explicit empty list or a reported zero count without fetching more
+    pages. A nonempty page with no identifiable rows cannot establish that
+    the channel is empty and must not clear a previous successful result.
+    """
+    if payload.get("items") == []:
+        return
+    total = _object_field(payload, "pageInfo").get("totalResults")
+    if "items" not in payload and type(total) is int and total == 0:
+        return
+    raise YouTubeApiError("Unexpected YouTube API response")
 
 
 def _object_field(item: dict[str, Any], key: str) -> dict[str, Any]:
@@ -301,27 +323,45 @@ def _published_channel_videos(
 ) -> list[dict[str, Any]]:
     now = datetime.now(UTC)
     videos: dict[str, tuple[datetime, dict[str, Any]]] = {}
-    for video in _items(payload, require_list=True):
+    saw_excluded_upload = False
+    for video in _items(payload):
         video_id = _text_field(video, "id")
         if video_id not in requested or video_id in videos:
             continue
         snippet = _object_field(video, "snippet")
         status = _object_field(video, "status")
+        owner = _text_field(snippet, "channelId")
+        if owner and owner != channel_id:
+            continue
+        privacy = status.get("privacyStatus")
+        upload = status.get("uploadStatus", "processed")
+        broadcast = snippet.get("liveBroadcastContent", "none")
+        # A deleted video can carry a status without a full snippet. Keep
+        # usable rows on mixed pages, but never treat missing fields alone
+        # as evidence that the video is private or unavailable.
         if (
-            _text_field(snippet, "channelId") != channel_id
-            or status.get("privacyStatus") != "public"
-            or status.get("uploadStatus", "processed") != "processed"
-            or snippet.get("liveBroadcastContent", "none") != "none"
+            privacy in ("private", "unlisted")
+            or upload in ("deleted", "failed", "rejected", "uploaded")
+            or broadcast in ("live", "upcoming")
         ):
+            saw_excluded_upload = True
+            continue
+        if not owner or privacy != "public" or upload != "processed" or broadcast != "none":
             continue
         # A playlist insertion time can be quite different from publication.
         try:
             published = datetime.fromisoformat(_text_field(snippet, "publishedAt"))
         except ValueError:
             continue
-        if published.tzinfo is None or published > now:
+        if published.tzinfo is None:
+            continue
+        if published > now:
+            saw_excluded_upload = True
             continue
         videos[video_id] = (published, {**_video_preview(video_id, video), **_video_details(video)})
+
+    if not videos and not saw_excluded_upload:
+        _verify_empty_channel_page(payload)
 
     # Keep the uploads order for ties even if videos.list reorders its response.
     matching = (videos[video_id] for video_id in requested if video_id in videos)
@@ -344,8 +384,9 @@ async def get_youtube_channel(
         {"part": "snippet,contentDetails", selector_name: value, "key": api_key},
         timeout=timeout,
     )
-    channel = next(_items(channels, require_list=True), None)
+    channel = next(_items(channels), None)
     if channel is None:
+        _verify_empty_channel_page(channels)
         raise _channel_not_found()
     channel_id = _text_field(channel, "id")
     title = _text_field(_object_field(channel, "snippet"), "title")
@@ -366,7 +407,7 @@ async def get_youtube_channel(
         timeout=timeout,
     )
     video_ids: dict[str, None] = {}
-    for item in _items(playlist, require_list=True):
+    for item in _items(playlist):
         video_id = _text_field(_object_field(item, "contentDetails"), "videoId")
         if _is_valid_video_id(video_id):
             video_ids[video_id] = None
@@ -382,6 +423,8 @@ async def get_youtube_channel(
             timeout=timeout,
         )
         items = _published_channel_videos(videos, channel_id, video_ids)
+    else:
+        _verify_empty_channel_page(playlist)
     return {
         "channelId": channel_id,
         "title": title,

@@ -215,12 +215,66 @@ async def test_hydration_caps_at_50_ids_and_takes_the_newest_25_after_sorting():
 
 
 @pytest.mark.asyncio
-async def test_an_empty_channel_is_valid_and_does_not_need_a_videos_call():
-    session = _session(_reply({"items": [CHANNEL]}), _reply(_playlist("bad-id")))
+@pytest.mark.parametrize("empty", [{"items": []}, {"pageInfo": {"totalResults": 0}}])
+async def test_an_empty_channel_is_valid_and_does_not_need_a_videos_call(empty):
+    session = _session(_reply({"items": [CHANNEL]}), _reply(empty))
     result = await get_youtube_channel(KEY, ("forUsername", "legacy"), session=session, timeout=TIMEOUT)
     assert result["items"] == []
     assert session.get.call_count == 2
     assert session.get.call_args_list[0].kwargs["params"]["forUsername"] == "legacy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"items": []},
+        {"pageInfo": {"totalResults": 0}},
+        {"items": [_video(1, privacy="private")]},
+        {"items": [_video(1, privacy="unlisted")]},
+        {"items": [{"id": _video(1)["id"], "status": {"uploadStatus": "deleted"}}]},
+        {"items": [_video(1, live="upcoming")]},
+        {"items": [_video(1, live="live")]},
+        {"items": [_video(1, published="2099-12-01T00:00:00Z")]},
+        {"items": [None, _video(1, privacy="private"), {}]},
+    ],
+)
+async def test_hidden_or_unpublished_uploads_can_leave_a_valid_empty_page(details):
+    session = _session(_reply({"items": [CHANNEL]}), _reply(_playlist(_video(1)["id"])), _reply(details))
+    result = await get_youtube_channel(KEY, ("id", CHANNEL_ID), session=session, timeout=TIMEOUT)
+    assert result["channelId"] == CHANNEL_ID
+    assert result["items"] == []
+    assert session.get.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "broken"),
+    [
+        ("playlist", _playlist("bad-id")),
+        ("playlist", {"items": [None, {}, {"contentDetails": []}], "pageInfo": {"totalResults": 3}}),
+        ("playlist", {"pageInfo": {"totalResults": False}}),
+        ("videos", {"items": [{}], "pageInfo": {"totalResults": 1}}),
+        ("videos", {"items": [None]}),
+        ("videos", {"items": [_video(2)]}),
+        ("videos", {"items": [_video(1, owner=OTHER_ID)]}),
+        ("videos", {"items": [_video(1, owner=OTHER_ID, privacy="private")]}),
+        ("videos", {"items": [_video(1, published="invalid")]}),
+        ("videos", {"items": [{**_video(1), "status": {"privacyStatus": []}}]}),
+        ("videos", {"items": [{**_video(1), "snippet": {"title": KEY}}]}),
+    ],
+)
+async def test_unusable_channel_pages_do_not_clear_previous_results(stage, broken):
+    replies = [_reply({"items": [CHANNEL]})]
+    if stage == "videos":
+        replies.append(_reply(_playlist(_video(1)["id"])))
+    replies.append(_reply(broken))
+    session = _session(*replies)
+    with pytest.raises(YouTubeApiError) as caught:
+        await get_youtube_channel(KEY, ("id", CHANNEL_ID), session=session, timeout=TIMEOUT)
+    assert (caught.value.status, caught.value.code) == (502, "youtube_api_error")
+    assert KEY not in str(caught.value)
+    assert session.get.call_count == len(replies)
 
 
 @pytest.mark.asyncio
@@ -259,6 +313,8 @@ async def test_failed_page_or_details_does_not_replace_a_channel_with_an_empty_s
     [
         ({"items": []}, "youtube_channel_not_found"),
         ({"pageInfo": {"totalResults": 0}}, "youtube_channel_not_found"),
+        ({"items": [None]}, "youtube_api_error"),
+        ({"pageInfo": {"totalResults": False}}, "youtube_api_error"),
         ({"items": [{**CHANNEL, "id": OTHER_ID}]}, "youtube_api_error"),
         ({"items": [{**CHANNEL, "id": "not-an-id"}]}, "youtube_api_error"),
         ({"items": [{**CHANNEL, "contentDetails": {}}]}, "youtube_api_error"),
@@ -281,6 +337,9 @@ async def test_missing_or_unexpected_identity_never_loads_another_channel(respon
         (429, "", 429, "youtube_quota_exceeded"),
         (400, "API_KEY_INVALID", 403, "youtube_api_key_invalid"),
         (403, "accessNotConfigured", 403, "youtube_api_key_invalid"),
+        (403, "keyInvalid", 403, "youtube_api_key_invalid"),
+        (403, "forbidden", 403, "youtube_access_denied"),
+        (403, "", 403, "youtube_access_denied"),
         (404, "channelNotFound", 404, "youtube_channel_not_found"),
         (302, "", 502, "youtube_api_error"),
         (500, "", 502, "youtube_api_error"),
@@ -297,6 +356,27 @@ async def test_provider_errors_are_redacted_and_redirects_never_followed(status,
     assert session.get.call_count == 1
     assert KEY not in repr(caught.value) and "@private" not in repr(caught.value)
     assert KEY not in str(vars(caught.value)) and "@private" not in str(vars(caught.value))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"error": {"status": "PERMISSION_DENIED", "errors": [{"reason": "playlistItemsNotAccessible"}]}},
+        {"error": {"message": f"quotaExceeded keyInvalid {KEY}"}},
+        b"<html>Forbidden</html>",
+        b"",
+    ],
+)
+async def test_denied_playlist_does_not_blame_the_api_key_without_specific_evidence(payload):
+    session = _session(_reply({"items": [CHANNEL]}), _reply(payload, 403))
+    with pytest.raises(YouTubeApiError) as caught:
+        await get_youtube_channel(KEY, ("id", CHANNEL_ID), session=session, timeout=TIMEOUT)
+    assert (caught.value.status, caught.value.code) == (403, "youtube_access_denied")
+    message = str(caught.value).casefold()
+    assert "key" not in message and "quota" not in message
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    assert session.get.call_count == 2
 
 
 @pytest.mark.parametrize("failure", [ClientError, OSError, TimeoutError, ValueError, None])
