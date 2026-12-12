@@ -559,6 +559,7 @@ def start_vite(frontend_port: int, backend_url: str) -> subprocess.Popen[str]:
     env = os.environ.copy()
     env["VITE_BACKEND_URL"] = backend_url
     env["BROWSER"] = "none"
+    env["SCRIBER_BROWSER_TEST"] = "1"
     return subprocess.Popen(
         [
             npm_executable(),
