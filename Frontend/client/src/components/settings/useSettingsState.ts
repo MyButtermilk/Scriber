@@ -80,8 +80,7 @@ function availableMicrophone(devices: MicrophoneDevice[] | null, id: string) {
 }
 
 export function useSettingsState() {
-  const { t, locale, localeTag, setLocale, formatDate, formatNumber, formatRelativeDate, formatFullDateTime } =
-    useI18n();
+  const { t, locale, localeTag, formatDate, formatNumber, formatRelativeDate, formatFullDateTime } = useI18n();
   const [transcriptionProviderModels, setTranscriptionProviderModels] = useState<Record<string, string>>({});
   const providerModelOptions = useMemo(
     () => createProviderModelOptions(localeTag, t, transcriptionProviderModels),
@@ -998,7 +997,6 @@ export function useSettingsState() {
     t,
     locale,
     localeTag,
-    setLocale,
     formatDate,
     formatNumber,
     queryClient,

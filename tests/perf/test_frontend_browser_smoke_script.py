@@ -103,6 +103,14 @@ def test_accessibility_checks_are_scoped_to_workspace_samples() -> None:
             parse(["--accessibility", "contrast", *extra])
 
 
+def test_display_scale_only_applies_to_workspace_layouts() -> None:
+    parse = smoke_frontend_browser.parse_args
+    assert parse(["--layout", "de-light", "--display-scale", "1.25"]).display_scale == 1.25
+    for extra in ([], ["--layout", "de-dark", "--auxiliary-windows"], ["--layout", "en-light", "--connection-states"]):
+        with pytest.raises(SystemExit):
+            parse([*extra, "--display-scale", "1.5"])
+
+
 def test_layout_end_only_applies_to_workspace_layouts() -> None:
     args = smoke_frontend_browser.parse_args(["--layout", "de-light", "--routes", "/settings", "--layout-end"])
     assert args.layout_end and args.routes == ["/settings"]

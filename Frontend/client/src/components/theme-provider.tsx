@@ -24,7 +24,7 @@ type ThemeProviderProps = {
 
 type ThemeProviderState = {
   theme: Theme;
-  setTheme: (theme: Theme, options?: ThemeTransitionOptions) => void;
+  setTheme: (theme: Theme | ((current: ResolvedTheme) => Theme), options?: ThemeTransitionOptions) => void;
   resolvedTheme: ResolvedTheme;
 };
 
@@ -37,7 +37,6 @@ const initialState: ThemeProviderState = {
 const ThemeProviderContext = createContext<ThemeProviderState>(initialState);
 const THEME_TRANSITION_DURATION_MS = 760;
 const THEME_REVEAL_OVERSCAN_PX = 2;
-const THEME_REVEAL_OVERLAY_CLASS = "theme-reveal-overlay";
 const THEME_REVEAL_ACTIVE_DATASET_KEY = "themeRevealActive";
 
 type ViewTransition = {
@@ -102,11 +101,7 @@ function themeRevealRadius(origin: { x: number; y: number }): number {
   );
 }
 
-function removeThemeRevealOverlays() {
-  window.document.querySelectorAll(`.${THEME_REVEAL_OVERLAY_CLASS}`).forEach((overlay) => overlay.remove());
-}
-
-function circularThemeReveal(origin: { x: number; y: number }, transition: ViewTransition) {
+function circularThemeReveal(origin: { x: number; y: number }, transition: ViewTransition, current: () => boolean) {
   const endRadius = themeRevealRadius(origin);
   const clipPath = [
     `circle(0px at ${origin.x}px ${origin.y}px)`,
@@ -115,6 +110,7 @@ function circularThemeReveal(origin: { x: number; y: number }, transition: ViewT
 
   void transition.ready
     .then(() => {
+      if (!current()) return;
       window.document.documentElement.animate(
         { clipPath },
         {
@@ -127,70 +123,6 @@ function circularThemeReveal(origin: { x: number; y: number }, transition: ViewT
     .catch(() => {
       // A skipped transition is acceptable; the theme class has already been committed.
     });
-}
-
-function getVisibleThemeToggleOrigin(): { x: number; y: number } | undefined {
-  const toggles = Array.from(window.document.querySelectorAll<HTMLElement>(".magic-theme-toggle"));
-  let chosenRect: DOMRect | undefined;
-
-  for (const toggle of toggles) {
-    const rect = toggle.getBoundingClientRect();
-    const style = window.getComputedStyle(toggle);
-    if (rect.width <= 0 || rect.height <= 0 || style.display === "none" || style.visibility === "hidden") {
-      continue;
-    }
-
-    if (
-      !chosenRect ||
-      rect.bottom > chosenRect.bottom ||
-      (rect.bottom === chosenRect.bottom && rect.left < chosenRect.left)
-    ) {
-      chosenRect = rect;
-    }
-  }
-
-  if (!chosenRect) return undefined;
-  return {
-    x: chosenRect.left + chosenRect.width / 2,
-    y: chosenRect.top + chosenRect.height / 2,
-  };
-}
-
-function fallbackCircularThemeReveal(
-  origin: { x: number; y: number },
-  nextTheme: ResolvedTheme,
-  commitTheme: () => void,
-): Promise<void> {
-  removeThemeRevealOverlays();
-
-  const endRadius = themeRevealRadius(origin);
-  const overlay = window.document.createElement("div");
-  overlay.className = THEME_REVEAL_OVERLAY_CLASS;
-  overlay.style.background = `hsl(var(--window-${nextTheme}))`;
-  overlay.style.boxShadow = `inset 0 0 0 1px var(--window-frame-${nextTheme})`;
-  overlay.style.clipPath = `circle(0px at ${origin.x}px ${origin.y}px)`;
-  overlay.style.transition = `clip-path ${THEME_TRANSITION_DURATION_MS}ms cubic-bezier(0.16, 1, 0.3, 1)`;
-  window.document.body.appendChild(overlay);
-
-  return new Promise((resolve) => {
-    let committed = false;
-    const commitOnce = () => {
-      if (committed) return;
-      committed = true;
-      commitTheme();
-    };
-
-    window.requestAnimationFrame(() => {
-      overlay.style.clipPath = `circle(${endRadius}px at ${origin.x}px ${origin.y}px)`;
-    });
-    const commitTimeout = window.setTimeout(commitOnce, Math.round(THEME_TRANSITION_DURATION_MS * 0.62));
-    window.setTimeout(() => {
-      window.clearTimeout(commitTimeout);
-      commitOnce();
-      overlay.remove();
-      resolve();
-    }, THEME_TRANSITION_DURATION_MS + 80);
-  });
 }
 
 async function initializeDesktopWindowFrame() {
@@ -213,11 +145,9 @@ export function ThemeProvider({
   const [theme, setTheme] = useState<Theme>(() => readStoredTheme(storageKey, normalizeTheme(defaultTheme)));
   // Resolve synchronously so the first committed frame already uses the
   // stored/system theme instead of flashing the context default.
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
-    resolveEffectiveTheme(readStoredTheme(storageKey, normalizeTheme(defaultTheme))),
-  );
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveEffectiveTheme(theme));
   const desktopFrameInitializedRef = useRef(false);
-  const revealGenerationRef = useRef(0);
+  const preference = useRef({ theme });
 
   useEffect(() => {
     const effectiveTheme = resolveEffectiveTheme(theme);
@@ -237,13 +167,16 @@ export function ThemeProvider({
       // `key === null` means the whole storage area was cleared.
       if (event.key !== null && event.key !== storageKey) return;
       const nextTheme = event.key === null ? fallbackTheme : normalizeTheme(event.newValue, fallbackTheme);
-      revealGenerationRef.current += 1;
-      removeThemeRevealOverlays();
+      preference.current = { theme: nextTheme };
       setThemeRevealActive(false);
       setTheme(nextTheme);
     };
     window.addEventListener("storage", handleStorage);
-    return () => window.removeEventListener("storage", handleStorage);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+      preference.current = { theme: preference.current.theme };
+      setThemeRevealActive(false);
+    };
   }, [defaultTheme, storageKey]);
 
   // Listen for system theme changes
@@ -261,60 +194,51 @@ export function ThemeProvider({
     return () => mediaQuery.removeEventListener("change", handleChange);
   }, [theme]);
 
-  const updateTheme = useCallback(
-    (nextTheme: Theme, options?: ThemeTransitionOptions) => {
-      const normalizedNextTheme = normalizeTheme(nextTheme);
-      writeStoredTheme(storageKey, normalizedNextTheme);
-      const revealGeneration = revealGenerationRef.current + 1;
-      revealGenerationRef.current = revealGeneration;
-
-      const nextResolvedTheme = resolveEffectiveTheme(normalizedNextTheme);
-      const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const documentWithViewTransition = window.document as DocumentWithViewTransition;
-      const startViewTransition = documentWithViewTransition.startViewTransition?.bind(documentWithViewTransition);
-      const transitionOrigin = options?.origin ?? getVisibleThemeToggleOrigin();
-
-      removeThemeRevealOverlays();
-
-      if (!transitionOrigin || prefersReducedMotion) {
+  const updateTheme = useCallback<ThemeProviderState["setTheme"]>(
+    (nextTheme, { origin } = {}) => {
+      // The WebView can defer a snapshot beyond the next keypress. Resolve the
+      // second intent from the latest choice, even if its paint is still pending.
+      const selected =
+        typeof nextTheme === "function" ? nextTheme(resolveEffectiveTheme(preference.current.theme)) : nextTheme;
+      const choice = { theme: normalizeTheme(selected) };
+      preference.current = choice;
+      writeStoredTheme(storageKey, choice.theme);
+      let committed = false;
+      const current = () => preference.current === choice;
+      const commit = () => {
+        if (committed || !current()) return;
+        committed = true;
+        const effective = resolveEffectiveTheme(choice.theme);
+        applyThemeClass(effective);
+        setResolvedTheme(effective);
+        setTheme(choice.theme);
+      };
+      const doc = document as DocumentWithViewTransition;
+      if (!origin || !doc.startViewTransition || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
         setThemeRevealActive(false);
-        setTheme(normalizedNextTheme);
+        commit();
         return;
       }
 
-      const commitTheme = () => {
-        if (revealGenerationRef.current !== revealGeneration) return;
-        applyThemeClass(nextResolvedTheme);
-        setResolvedTheme(nextResolvedTheme);
-        setTheme(normalizedNextTheme);
+      setThemeRevealActive(true);
+      const finish = () => {
+        if (!current()) return;
+        commit();
+        setThemeRevealActive(false);
       };
-
-      const beginReveal = () => {
-        setThemeRevealActive(true);
-        let didFinish = false;
-
-        return () => {
-          if (didFinish) return;
-          didFinish = true;
-          if (revealGenerationRef.current !== revealGeneration) return;
-          setThemeRevealActive(false);
+      try {
+        const transition = doc.startViewTransition(commit);
+        circularThemeReveal(origin, transition, current);
+        const timeout = window.setTimeout(finish, THEME_TRANSITION_DURATION_MS + 140);
+        const done = () => {
+          window.clearTimeout(timeout);
+          finish();
         };
-      };
-
-      if (!startViewTransition) {
-        const finishReveal = beginReveal();
-        void fallbackCircularThemeReveal(transitionOrigin, nextResolvedTheme, commitTheme).finally(finishReveal);
-        return;
+        void transition.finished.then(done, done);
+      } catch {
+        // Older WebViews may expose the API but reject a transition in this window.
+        finish();
       }
-
-      const finishReveal = beginReveal();
-      const transition = startViewTransition(() => {
-        commitTheme();
-      });
-
-      circularThemeReveal(transitionOrigin, transition);
-      void transition.finished.then(finishReveal, finishReveal);
-      window.setTimeout(finishReveal, THEME_TRANSITION_DURATION_MS + 140);
     },
     [storageKey],
   );

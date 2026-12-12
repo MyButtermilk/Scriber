@@ -85,6 +85,7 @@ export const componentTranslations = {
   "Creating a new summary": "Neue Zusammenfassung wird erstellt",
   Ctrl: "Strg",
   Dark: "Dunkel",
+  "Dark mode": "Dunkler Modus",
   "Dark mode active": "Dunkler Modus aktiv",
   "Dark mode is active": "Der dunkle Modus ist aktiv",
   "Desktop updater is not configured for this build. Configure the Tauri updater public key, endpoint, and signing key before enabling release updates.":

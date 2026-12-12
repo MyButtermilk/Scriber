@@ -3,7 +3,7 @@ import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { LanguageToggle } from "@/components/language-toggle";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
@@ -425,7 +425,7 @@ function SystemSettings({ ctrl }: PanelProps) {
 }
 
 function LanguageSettings({ ctrl }: PanelProps) {
-  const { t, locale } = ctrl;
+  const { t } = ctrl;
   return (
     <SectionPanel
       id="settings-language"
@@ -434,22 +434,7 @@ function LanguageSettings({ ctrl }: PanelProps) {
       icon={Languages}
     >
       <SettingLine id="setting-interface" label={t("Interface language")}>
-        <ToggleGroup
-          type="single"
-          value={locale}
-          onValueChange={(value) => {
-            ctrl.setLocale(value === "de" || value === "en" ? value : locale);
-          }}
-          aria-label={t("Interface language")}
-          className="segmented-control w-full"
-        >
-          <ToggleGroupItem value="de" aria-label={t("Switch interface to German")} className="h-9 px-3 text-xs">
-            Deutsch
-          </ToggleGroupItem>
-          <ToggleGroupItem value="en" aria-label={t("Switch interface to English")} className="h-9 px-3 text-xs">
-            English
-          </ToggleGroupItem>
-        </ToggleGroup>
+        <LanguageToggle />
       </SettingLine>
 
       <SettingLine

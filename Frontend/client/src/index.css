@@ -9,6 +9,7 @@
 @import "./styles/videos.css";
 @import "./styles/audio-player.css";
 @import "./styles/controls.css";
+@import "./styles/appearance-controls.css";
 @import "./styles/dropdowns.css";
 @import "./styles/summary-document.css";
 @import "./styles/transcript-reader.css";
@@ -167,15 +168,6 @@
   z-index: 2;
 }
 
-.theme-reveal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 2147483647;
-  pointer-events: none;
-  will-change: clip-path;
-  contain: strict;
-}
-
 /* DWM's native border cannot participate in a document View Transition.
    This document-owned inset frame can, so its color follows the reveal edge. */
 .app-window-frame {
@@ -195,10 +187,6 @@ html[data-theme-reveal-active="true"] *,
 html[data-theme-reveal-active="true"] *::before,
 html[data-theme-reveal-active="true"] *::after {
   transition-property: opacity, transform, filter !important;
-}
-
-html[data-theme-reveal-active="true"] .theme-reveal-overlay {
-  transition-property: clip-path !important;
 }
 
 /* Shared native scrollbar styling for nested scroll areas. */
@@ -460,11 +448,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
 .transcript-history-search input::-webkit-search-cancel-button {
   appearance: none;
   -webkit-appearance: none;
-}
-
-.sidebar-controls {
-  --accent-foreground: var(--foreground);
-  --ring: var(--muted-foreground);
 }
 
 .neu-nav-item {

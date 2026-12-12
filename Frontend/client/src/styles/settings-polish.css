@@ -312,6 +312,7 @@
   white-space: normal;
   line-height: 1.3;
 }
+#setting-interface .settings-line-control,
 #setting-mode .settings-line-control {
   width: 100%;
 }

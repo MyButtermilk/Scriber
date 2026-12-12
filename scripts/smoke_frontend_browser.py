@@ -2822,7 +2822,9 @@ def evidence_path_for_report(path: Path) -> str:
         return str(resolved)
 
 
-async def capture_page_screenshot(cdp: CdpClient, *, output_dir: Path, label: str, reset_scroll: bool = True) -> str:
+async def capture_page_screenshot(
+    cdp: CdpClient, *, output_dir: Path, label: str, reset_scroll: bool = True, clip: dict[str, float] | None = None
+) -> str:
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_label = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "-" for ch in label).strip("-")
     path = output_dir / f"{safe_label or 'screenshot'}.png"
@@ -2846,7 +2848,10 @@ async def capture_page_screenshot(cdp: CdpClient, *, output_dir: Path, label: st
 """,
             timeout=5,
         )
-    result = await cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=10)
+    params: dict[str, Any] = {"format": "png", "fromSurface": True}
+    if clip:
+        params["clip"] = clip
+    result = await cdp.call("Page.captureScreenshot", params, timeout=10)
     data = result.get("data")
     if not isinstance(data, str) or not data:
         raise RuntimeError("CDP Page.captureScreenshot did not return image data.")
@@ -8322,6 +8327,37 @@ async def exercise_rapid_theme_change(
         {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
         timeout=5,
     )
+    # A browser may defer a native view-transition callback until after a
+    # second press. Both presses must count, including with the sidebar folded.
+    rapid = await cdp.evaluate(r"""(async () => {
+        const button=document.querySelector('button.magic-theme-toggle');
+        const startedDark=document.documentElement.classList.contains('dark');
+        button.focus();
+        button.click();
+        button.click();
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+        return {startedDark, stored:localStorage.getItem('scriber-theme'),native:!!document.startViewTransition};
+    })()""")
+    if rapid["stored"] != ("dark" if rapid["startedDark"] else "light"):
+        raise RuntimeError(f"Second press did not reverse the theme: {rapid}")
+    settled = await wait_for_interaction_state(
+        cdp,
+        label="native-theme-change",
+        timeout_sec=timeout_sec,
+        expression=r"""
+    (() => {
+      const button=document.querySelector('button.magic-theme-toggle');
+      const root=document.documentElement;
+      const dark=root.classList.contains('dark');
+      const sky=button.querySelector('.theme-sky').getBoundingClientRect();
+      const disc=button.querySelector('.theme-disc').getBoundingClientRect();
+      const center=disc.x+disc.width/2;
+      const delta=Math.abs(center-(dark?sky.right-sky.height/2:sky.left+sky.height/2));
+      return {ok:!root.dataset.themeRevealActive && document.activeElement===button
+        && button.ariaChecked===String(dark) && delta<.1 && localStorage.getItem('scriber-theme')===(dark?'dark':'light'),
+        dark,delta};
+    })()""",
+    )
     initial = await cdp.evaluate(
         r"""
 (() => {
@@ -8431,6 +8467,7 @@ async def exercise_rapid_theme_change(
         raise RuntimeError(f"Rapid theme change resolved to stale state: {final_state}")
     return {
         "name": "rapid-theme-change",
+        "nativeSwitch": {**rapid, **settled},
         "ok": True,
         "initial": initial,
         "firstToggle": first_toggle,
@@ -10812,7 +10849,7 @@ async def inspect_layouts(
                     "width": width,
                     "height": LAYOUT_HEIGHTS[width],
                     "mobile": False,
-                    "deviceScaleFactor": 1,
+                    "deviceScaleFactor": args.display_scale,
                 },
             )
             if speaker_panel and width_index == 0:
@@ -10915,7 +10952,7 @@ async def inspect_layouts(
     }
   }
   for(const item of document.querySelectorAll(
-    '.segmented-control > button, .transcript-history-search input, .youtube-field button, '+
+    '.theme-disc, .segmented-control > button, .transcript-history-search input, .youtube-field button, '+
     '.video-duration, .podcast-subscription .podcast-cover, .meeting-open, .meeting-match-count button, .model-option'
   )) checkCorner(item.parentElement, item);
   for(const card of document.querySelectorAll('[data-view="grid"] > .history-card')) {
@@ -10929,6 +10966,32 @@ async def inspect_layouts(
       cornerErrors.push({controlHeights:[search.offsetHeight,toggle.offsetHeight]});
     }
   }
+  const languageMargins = [];
+  for(const name of document.querySelectorAll('.language-toggle button span[lang]')) {
+    const label=name.getBoundingClientRect(), button=name.parentElement.getBoundingClientRect();
+    if(!button.width)continue;
+    const margin=Math.min(label.left-button.left,button.right-label.right);
+    const settings=!!name.closest('#setting-interface');
+    const midX=button.left+button.width/2, midY=button.top+button.height/2;
+    const visible = !settings && midY>=22 && midY<innerHeight-22;
+    const hit = !visible || [-21,21].every(dy=>
+      document.elementFromPoint(midX,midY+dy)?.closest('button')===name.parentElement);
+    languageMargins.push({margin,settings,language:name.lang,checked:name.parentElement.ariaChecked,hit});
+  }
+  const sky = document.querySelector("aside .theme-sky");
+  const rect=sky?.getBoundingClientRect();
+  const control=sky?.closest("button");
+  const center=sky?.querySelector(".theme-disc")?.getBoundingClientRect();
+  const sidebar=document.querySelector("aside .sidebar-controls");
+  const sidebarRect=sidebar?.getBoundingClientRect();
+  const appearance=rect?.width && center && {
+    x:Math.abs(center.x+center.width/2-(root.classList.contains("dark")?rect.right-rect.height/2:rect.left+rect.height/2)),
+    y:Math.abs(center.y+center.height/2-(rect.y+rect.height/2)),
+    width:rect.width, height:rect.height, thumb:center.width, scale:devicePixelRatio,
+    checked:control.ariaChecked, hitHeight:control.offsetHeight,
+    clip:{x:0,y:Math.max(0,sidebarRect.top),width:sidebar.closest("aside").offsetWidth,
+      height:Math.min(innerHeight,sidebarRect.bottom+12)-sidebarRect.top,scale:Math.max(1,3/devicePixelRatio)}
+  };
   const transcript = document.querySelector('.meeting-transcript-scroll');
   const liveTranscript = transcript && document.querySelector('[data-testid="meeting-detail-stop"]') && {
     top: transcript.getBoundingClientRect().top,
@@ -10943,7 +11006,7 @@ async def inspect_layouts(
     sticky: document.querySelector('[data-testid="meeting-detail-actions"]').offsetHeight,
   };
   return {
-    palette, micRadii, nestedCorners, cornerErrors, liveTranscript,
+    palette, micRadii, languageMargins, appearance, nestedCorners, cornerErrors, liveTranscript,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -10972,6 +11035,32 @@ async def inspect_layouts(
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
             )
+            for name in state["languageMargins"]:
+                state["ok"] = (
+                    state["ok"]
+                    and name["hit"]
+                    and name["margin"] >= (8 if name["settings"] else 4)
+                    and (name["checked"] == "true") == (name["language"] == locale)
+                )
+            if width >= 768:
+                control = state.get("appearance")
+                state["ok"] = (
+                    state["ok"]
+                    and bool(control)
+                    and control["x"] < 0.1
+                    and control["y"] < 0.1
+                    and control["hitHeight"] >= 44
+                    and control["scale"] == args.display_scale
+                    and (control["checked"] == "true") == (theme == "dark")
+                )
+                if route == "/" and control and control["clip"]["height"] > 0:
+                    control["screenshot"] = await capture_page_screenshot(
+                        cdp,
+                        output_dir=output,
+                        label=f"appearance-{width}-{args.layout}",
+                        reset_scroll=False,
+                        clip=control["clip"],
+                    )
             palette = state["palette"]
             state["ok"] = state["ok"] and palette["matched"] and palette["distinct"] == 5
             if args.accessibility != "contrast":
@@ -11521,6 +11610,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Inspect controls at the bottom of long pages instead of the initial viewport.",
     )
     parser.add_argument("--widths", nargs="+", type=int, choices=sorted(LAYOUT_HEIGHTS), default=[1280, 960, 390])
+    parser.add_argument(
+        "--display-scale",
+        type=float,
+        choices=(1, 1.25, 1.5, 1.75, 2, 3),
+        default=1,
+        help="Windows scale factor for workspace layout checks.",
+    )
     parser.add_argument("--items", type=int, default=120, help="History items, or 0 for an empty --layout workspace.")
     parser.add_argument("--browser", default="")
     parser.add_argument("--headed", action="store_true")
@@ -11533,6 +11629,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
     args.auxiliary_windows = args.auxiliary_windows or args.overlay_samples
+    if args.display_scale != 1 and (not args.layout or args.auxiliary_windows or args.connection_states):
+        parser.error("--display-scale requires a workspace layout")
     if args.accessibility and (not args.layout or args.auxiliary_windows or args.connection_states):
         parser.error("--accessibility requires a workspace layout")
     if args.connection_states and (not args.layout or args.auxiliary_windows or args.routes):
