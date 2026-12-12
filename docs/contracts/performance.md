@@ -191,7 +191,10 @@ Already implemented and should not be regressed:
 - The global active-Meeting pill and idle preloader call
   `/api/meetings?limit=1`. `activeMeeting` is returned independently of the
   history page, so increasing that limit only transfers unused Meeting rows at
-  every startup and tab preload.
+  every startup and tab preload. The bar stops its timer while the matching detail
+  owns the controls. Both routes use one mutation key, including across route
+  changes. Keep the speaker confirmation count visible while its panel is
+  closed and mount the individual assignment controls only on demand.
 - Layered backend caches avoid PyInstaller when only application code changes.
   `build\tauri-sidecar-runtime-cache` contains the stable frozen Python runtime
   plus exact file-integrity metadata and the stable QuickJS wrapper quartet;

@@ -388,13 +388,25 @@
   second `scriber://` request is consumed even when the running app is already
   on `/youtube`, and it must retain a new request while an earlier start is in
   flight.
+- Meeting setup, device tests and transcription options live in
+  `MeetingNewSetupPanel`, `MeetingAudioSetup` and `MeetingSetupOptions`.
+  Searching the saved list filters loaded pages only. Keep the older-page
+  action available with a filter, including for zero matching rows. During
+  capture, use All meetings to reach the library. Keep pause, resume and stop
+  on the sticky detail header while a matching capture is open. The compact
+  control bar handles other routes, loading and detail errors. Both surfaces
+  use the same pending mutation and update the same active-meeting cache.
 - Meeting review keeps its timeline math and deterministic search/filter rules
-  in `Frontend/client/src/lib/meeting-review-timeline.ts`; do not duplicate them
-  in row rendering or transport code. `MeetingReviewToolbar` owns the visible
-  review controls, while `Meetings.tsx` remains the audio element and durable
-  note hand-off owner. Playback may follow the active virtual row only while
-  Follow is enabled; a manual review scroll must turn Follow off rather than
-  fight the user. Keep live Latest-text following as a separate behavior.
+  in `Frontend/client/src/lib/meeting-review-timeline.ts`.
+  `MeetingReviewToolbar` owns the search and review controls,
+  `MeetingDetailWorkspace` mounts the shared player, and the page controller
+  owns its ref, playback mapping and durable note hand-off. Follow the active
+  virtual row only while Follow is enabled. Manual review scrolling turns it
+  off. Live Latest-text following has separate state. The live view exposes
+  transcript and notes, with playback and generated outputs after capture.
+  Opening a speaker from a transcript row expands the assignment panel and
+  focuses the corresponding selector. A failed correction leaves its draft
+  editable. Only a successful save or explicit cancellation closes the editor.
 - Meeting note teardown saves compare the current draft with the newest
   effective write generation. Matching older saved or in-flight text must not
   skip a newer write needed to preserve a user revert; discard superseded

@@ -143,18 +143,6 @@ export function useMeetingsState(selectedId: string) {
   const meetingWsWasConnectedRef = useRef(false);
   const fallbackNoticeToastRef = useRef("");
 
-  useEffect(() => {
-    setLastExport(null);
-    setTranscriptSearch("");
-    setReviewSpeakerId("");
-    setReviewTimeRange("all");
-    setReviewMatchId(null);
-    setReviewFocusSegmentId(null);
-    setFollowPlayback(true);
-    setPlaybackMeetingTimeMs(0);
-    fallbackNoticeToastRef.current = "";
-  }, [selectedId]);
-
   const meetingsQuery = useInfiniteQuery<MeetingsResponse, Error>({
     queryKey: MEETING_HISTORY_QUERY_KEY,
     queryFn: ({ pageParam, signal }) => {
@@ -400,6 +388,16 @@ export function useMeetingsState(selectedId: string) {
   });
 
   useEffect(() => {
+    setWorkspaceView("transcript");
+    setPlaybackError("");
+    setLastExport(null);
+    setReviewSpeakerId("");
+    setReviewTimeRange("all");
+    setReviewMatchId(null);
+    setReviewFocusSegmentId(null);
+    setFollowPlayback(true);
+    setPlaybackMeetingTimeMs(0);
+    fallbackNoticeToastRef.current = "";
     setEmailDialogOpen(false);
     setReprocessDialogOpen(false);
     setReprocessMode("speaker_identity");

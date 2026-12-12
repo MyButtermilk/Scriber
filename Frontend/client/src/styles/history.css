@@ -37,7 +37,7 @@
   .transcript-history-search:not(:focus-within) .history-shortcut {
     display: block;
   }
-  .transcript-history-search:not(:focus-within) input:placeholder-shown {
+  .transcript-history-search:has(.history-shortcut):not(:focus-within) input:placeholder-shown {
     padding-right: 4.5rem;
   }
 }

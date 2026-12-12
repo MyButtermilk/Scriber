@@ -733,3 +733,107 @@ it("shows store-generated titles as untitled without changing the stored title",
   expect(screen.getByTestId("meeting-title-input")).toHaveValue("Meeting 2026-10-01");
   expect(client.getQueryData<MeetingDetail>(["/api/meetings", "meeting-1"])?.title).toBe("Meeting 2026-10-01");
 });
+
+it("filters loaded meeting titles, restores the list on Escape and never deletes active audio", () => {
+  const active = { ...meeting("meeting-open"), state: "recording" as const, title: "Budgetrunde" };
+  seedHistory([active, { ...meeting("meeting-other"), title: "Workshop" }]);
+  renderSetup();
+  const search = screen.getByRole("searchbox", { name: "Filter saved meetings" });
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  expect(search).toHaveFocus();
+  fireEvent.change(search, { target: { value: "  BUDGET  " } });
+  expect(screen.getByText("1 of 2 loaded meetings")).toBeInTheDocument();
+  expect(screen.queryByText("Workshop")).toBeNull();
+  const remove = screen.getByRole("button", { name: "Delete Budgetrunde" });
+  expect(remove).toBeDisabled();
+  fireEvent.click(remove);
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(screen.getByText("Workshop")).toBeInTheDocument();
+  expect(search).toHaveFocus();
+});
+
+it("keeps live review free of missing-audio errors and duplicate notes editors", async () => {
+  const detail = { ...meeting(), state: "recording" as const, audioAssets: [] };
+  renderMeeting(detail);
+  expect(screen.queryByText("No playable audio asset is available for this meeting.")).toBeNull();
+  expect(screen.queryByTestId("meeting-review-follow")).toBeNull();
+  expect(screen.queryByTestId("meeting-review-bookmark")).toBeNull();
+  expect(screen.queryByTestId("meeting-workspace-tab-overview")).toBeNull();
+  expect(screen.queryByTestId("meeting-workspace-tab-chat")).toBeNull();
+  const search = screen.getByRole("searchbox", { name: "Search this meeting transcript" });
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  expect(search).toHaveFocus();
+  fireEvent.change(search, { target: { value: "Review passage 1" } });
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(search).toHaveValue("");
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
+  expect(screen.getAllByTestId("meeting-workspace-note")).toHaveLength(1);
+  act(() => {
+    client.setQueryData(["/api/meetings", detail.id], { ...detail, state: "ready" });
+  });
+  await screen.findByTestId("meeting-workspace-tab-overview");
+  expect(screen.getByTestId("meeting-workspace-tab-notes")).toHaveAttribute("aria-current", "page");
+  expect(screen.getByText("No playable audio asset is available for this meeting.")).toBeVisible();
+});
+
+it("sends a single pause even with overlapping clicks and keeps stop disabled until the reply", async () => {
+  const detail = { ...meeting(), state: "recording" as const, audioAssets: [] };
+  renderMeeting(detail);
+  let resolve!: (response: Response) => void;
+  observed.apiRequest.mockImplementationOnce(
+    () =>
+      new Promise<Response>((done) => {
+        resolve = done;
+      }),
+  );
+  const pause = screen.getByTestId("meeting-detail-pause");
+  act(() => {
+    pause.click();
+    pause.click();
+    screen.getByTestId("meeting-detail-stop").click();
+  });
+  await waitFor(() => expect(pause).toBeDisabled());
+  expect(screen.getByTestId("meeting-detail-stop")).toBeDisabled();
+  expect(observed.apiRequest).toHaveBeenCalledTimes(1);
+  expect(observed.apiRequest.mock.calls[0].slice(0, 2)).toEqual(["POST", "/api/meetings/meeting-1/pause"]);
+  await act(async () => resolve(Response.json({ ...detail, state: "paused" })));
+  await waitFor(() => expect(screen.getByTestId("meeting-detail-stop")).toBeEnabled());
+  expect(await screen.findByTestId("meeting-detail-resume")).toBeEnabled();
+});
+
+it("keeps a failed correction in the editor and closes only after the retry succeeds", async () => {
+  const detail = meeting();
+  renderMeeting(detail);
+  const draft = "Der Freitag bleibt frei.";
+  observed.apiRequest.mockRejectedValueOnce(new Error("Cannot save"));
+  fireEvent.click(screen.getByTestId("meeting-segment-edit-segment-0"));
+  const text = screen.getByTestId("meeting-segment-edit-input-segment-0");
+  const player = document.querySelector("audio")!;
+  observed.scrollToIndex.mockClear();
+  player.currentTime = 12;
+  fireEvent.timeUpdate(player);
+  expect(observed.scrollToIndex).not.toHaveBeenCalled();
+  fireEvent.change(text, { target: { value: draft } });
+  const save = screen.getByTestId("meeting-segment-edit-save-segment-0");
+  act(() => {
+    save.click();
+    save.click();
+  });
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(save).toBeEnabled());
+  expect(text).toHaveValue(draft);
+  expect(text).toHaveFocus();
+  observed.apiRequest.mockResolvedValueOnce(
+    Response.json({
+      meetingId: detail.id,
+      segment: { ...detail.segments[0], text: draft, editVersion: 1 },
+      transcriptEditVersion: 1,
+      outputsStale: false,
+    }),
+  );
+  fireEvent.keyDown(text, { ctrlKey: true, key: "Enter" });
+  await waitFor(() => expect(text).not.toBeInTheDocument());
+  expect(screen.getByText(draft)).toBeVisible();
+  expect(observed.apiRequest).toHaveBeenCalledTimes(2);
+});

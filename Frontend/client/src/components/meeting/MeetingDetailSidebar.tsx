@@ -23,12 +23,11 @@ export function MeetingDetailSidebar({ ctrl }: { ctrl: MeetingsController }) {
 
   if (!detail) return null;
   return (
-    <aside className="border-t border-border/60 bg-muted/35 px-5 py-5 xl:border-l xl:border-t-0">
+    <aside className="meeting-extras min-w-0">
       {ctrl.workspaceView === "transcript" && Boolean(analysis?.executiveSummary) && (
         <section className="mb-5 border-b border-border/60 pb-5">
-          <p className="text-ui-micro font-semibold uppercase tracking-[0.16em] text-primary">{t("Meeting brief")}</p>
-          <h3 className="mt-1.5 font-heading text-lg font-semibold tracking-[-0.025em]">{t("What matters now")}</h3>
-          <p className="mt-2 text-pretty text-sm leading-6 text-foreground/80">
+          <h3 className="font-heading text-lg font-semibold tracking-tight">{t("Meeting brief")}</h3>
+          <p className="mt-2 line-clamp-5 text-pretty text-sm leading-6 text-foreground/80">
             {String(analysis?.executiveSummary ?? "")}
           </p>
           <Button
@@ -43,27 +42,26 @@ export function MeetingDetailSidebar({ ctrl }: { ctrl: MeetingsController }) {
           </Button>
         </section>
       )}
-      <div className="flex items-center gap-2">
-        <NotebookPen className="h-4 w-4 text-muted-foreground" />
-        <h3 className="text-sm font-semibold">{t("Live notes")}</h3>
-      </div>
-      <MeetingNotesEditor autosave={ctrl.noteAutosave} />
-      <div className="mt-5 space-y-2">
-        {detail.notes.length === 0 && (
-          <p className="text-xs leading-5 text-muted-foreground">
-            {t("Notes are timestamped and retained with this meeting.")}
-          </p>
-        )}
-        {detail.notes
-          .filter((savedNote) => savedNote.id !== "workspace")
-          .map((savedNote) => (
-            <div key={savedNote.id} className="rounded-xl bg-muted/60 px-3 py-2.5">
-              <p className="text-xs font-medium text-primary">{formatOffset(savedNote.atMs)}</p>
-              <p className="mt-1 text-sm leading-5">{savedNote.body}</p>
-            </div>
-          ))}
-      </div>
-      <details className="group mt-5 rounded-xl border border-border/60 bg-background/35">
+      {ctrl.workspaceView !== "notes" && (
+        <section>
+          <div className="flex items-center gap-2">
+            <NotebookPen className="h-4 w-4 text-muted-foreground" />
+            <h3 className="text-sm font-semibold">{t("Live notes")}</h3>
+          </div>
+          <MeetingNotesEditor autosave={ctrl.noteAutosave} />
+          <div className="mt-5 space-y-2">
+            {detail.notes
+              .filter((savedNote) => savedNote.id !== "workspace")
+              .map((savedNote) => (
+                <div key={savedNote.id} className="rounded-xl bg-muted/60 px-3 py-2.5">
+                  <p className="text-xs font-medium text-primary">{formatOffset(savedNote.atMs)}</p>
+                  <p className="mt-1 text-sm leading-5">{savedNote.body}</p>
+                </div>
+              ))}
+          </div>
+        </section>
+      )}
+      <details className="group rounded-xl border border-border/60 bg-background/35">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2.5 text-xs font-semibold marker:content-none">
           <span>{t("Technical details")}</span>
           <ChevronDown className="h-3.5 w-3.5 text-muted-foreground group-open:rotate-180 motion-reduce:transform-none" />

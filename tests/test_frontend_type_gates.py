@@ -399,8 +399,8 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert source.count("<TranscriptSummaryRetryButton") == 1
     assert 'historyStatus !== "ready"' in source
     assert '<HistoryFailure item={item} summary={historyStatus === "summary_failed"}' in source
-    assert 'onClick={() => onStart(item)}' in source
-    assert 'disabled={pending || !link}' in source
+    assert "onClick={() => onStart(item)}" in source
+    assert "disabled={pending || !link}" in source
     assert "isVisiblyProcessing" not in source
     assert "youtubePreferCaptions" in api_types
     settings_source = _settings_sources()
@@ -620,9 +620,11 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
 def test_meeting_workspace_guards_async_state_and_touch_delete_controls() -> None:
     meetings = _meetings_sources()
 
-    assert "min-[1100px]:pointer-events-none" in meetings
-    assert "min-[1100px]:group-hover:pointer-events-auto" in meetings
-    assert "h-11 w-11" in meetings
+    # Deletion is now directly reachable by touch, keyboard and mouse at every width.
+    assert 'className="meeting-delete h-11 w-11 ' in meetings
+    assert "disabled={OPEN_STATES.has(meeting.state)}" in meetings
+    assert "onClick={() => ctrl.setMeetingPendingDelete(meeting)}" in meetings
+    assert 'aria-label={t("Delete {{title}}", { title: displayTitle })}' in meetings
     assert 'scope: { id: "meeting-action-item-updates" }' in meetings
     assert "<div key={item.id}" in meetings
     assert "<div key={item.updatedAt}" in meetings

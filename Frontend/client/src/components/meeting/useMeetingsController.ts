@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { useMeetingControl } from "./useMeetingControl";
 import { meetingDefault, testSignal } from "./meeting-audio";
 import { apiUrl } from "@/lib/backend";
 import { apiRequest } from "@/lib/queryClient";
@@ -373,20 +374,7 @@ export function useMeetingsController(selectedId: string) {
     },
   });
 
-  const controlMutation = useMutation({
-    mutationFn: ({ id, action }: { id: string; action: "pause" | "resume" | "stop" }) =>
-      apiJson<MeetingSummary>("POST", `/api/meetings/${id}/${action}`),
-    onSuccess: (meeting, variables) => {
-      applyMeetingSummaryEvent(queryClient, meeting);
-      if (variables.action === "stop") {
-        void queryClient.invalidateQueries({
-          queryKey: ["/api/meetings", meeting.id],
-          exact: true,
-        });
-      }
-    },
-    onError: (error) => actionError(t("Meeting control failed"), error),
-  });
+  const controlMutation = useMeetingControl();
 
   const titleMutation = useMutation({
     mutationFn: ({ id, title: nextTitle }: { id: string; title: string }) =>
@@ -525,6 +513,7 @@ export function useMeetingsController(selectedId: string) {
     onError: (error) => actionError(t("Analysis could not start"), error),
   });
   const segmentEditMutation = useMutation({
+    mutationKey: ["meeting-transcript-edit", selectedId],
     mutationFn: ({ segment, action, text }: { segment: MeetingSegment; action: "edit" | "undo"; text?: string }) => {
       const path =
         action === "undo"
@@ -557,14 +546,20 @@ export function useMeetingsController(selectedId: string) {
       }),
   });
   const mutateSegment = segmentEditMutation.mutate;
+  const changeSegment = useCallback(
+    (segment: DisplayMeetingSegment, action: "edit" | "undo", text?: string, onSaved?: () => void) => {
+      // The version counter belongs to the whole transcript, not the individual row.
+      if (queryClient.isMutating({ mutationKey: ["meeting-transcript-edit", segment.meetingId] })) return;
+      mutateSegment({ segment, action, text }, { onSuccess: onSaved });
+    },
+    [mutateSegment, queryClient],
+  );
   const saveSegment = useCallback(
-    (segment: DisplayMeetingSegment, text: string) => mutateSegment({ segment, action: "edit", text }),
-    [mutateSegment],
+    (segment: DisplayMeetingSegment, text: string, onSaved: () => void) =>
+      changeSegment(segment, "edit", text, onSaved),
+    [changeSegment],
   );
-  const undoSegment = useCallback(
-    (segment: DisplayMeetingSegment) => mutateSegment({ segment, action: "undo" }),
-    [mutateSegment],
-  );
+  const undoSegment = useCallback((segment: DisplayMeetingSegment) => changeSegment(segment, "undo"), [changeSegment]);
   const recoveryMutation = useMutation({
     mutationFn: ({ id, action, finalProvider }: { id: string; action: "retry" | "discard"; finalProvider?: string }) =>
       apiJson<MeetingSummary>(
@@ -962,6 +957,7 @@ export function useMeetingsController(selectedId: string) {
       ? Math.max(transcriptEndMs, playbackMixOriginMs)
       : playbackMixOriginMs + playbackMix.durationMs;
   const savedTimelineMarkers = useMemo(() => {
+    if (!hasPlayableAudio) return [];
     const citationSegmentIds = new Set<string>();
     [analysis?.decisions, analysis?.risks, analysis?.openQuestions].forEach((items) => {
       if (!Array.isArray(items)) return;
@@ -984,9 +980,9 @@ export function useMeetingsController(selectedId: string) {
       }
     }
     return markers;
-  }, [analysis, detail?.actionItems, detail?.notes, segmentStarts, t]);
+  }, [analysis, detail?.actionItems, detail?.notes, hasPlayableAudio, segmentStarts, t]);
   const reviewTimelineMarkers = useMemo(() => {
-    if (!reviewFiltersActive) return savedTimelineMarkers;
+    if (!hasPlayableAudio || !reviewFiltersActive) return savedTimelineMarkers;
     const matches: MeetingReviewTimelineMarker[] = [];
     const step = Math.max(1, Math.ceil(visibleTranscriptSegments.length / 120));
     const label = t("Search match");
@@ -995,7 +991,7 @@ export function useMeetingsController(selectedId: string) {
       matches.push({ id: `match-${segment.id}`, atMs: segment.startMs, kind: "match", label });
     }
     return matches.concat(savedTimelineMarkers);
-  }, [reviewFiltersActive, visibleTranscriptSegments, savedTimelineMarkers, t]);
+  }, [hasPlayableAudio, reviewFiltersActive, visibleTranscriptSegments, savedTimelineMarkers, t]);
   const canPlaySpeakerSamples =
     hasPlayableAudio && playbackMixEndMs - playbackMixOriginMs >= MEETING_SPEAKER_SAMPLE_MIN_MS;
   const playableSpeakerIds = useMemo(

@@ -3,7 +3,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronLeft,
   CirclePause,
   CirclePlay,
   Download,
@@ -21,6 +20,8 @@ import {
   Waves,
   X,
 } from "lucide-react";
+import { useInlineMeetingControls } from "@/contexts/MeetingControlsContext";
+import { AudioPlayer } from "@/components/audio-player";
 import { apiUrl } from "@/lib/backend";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
 import { meetingExportFolderName } from "@/lib/meeting-export";
@@ -63,7 +64,6 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     formatNumber,
     setEditingMeetingTitle,
     meetingTitleDraft,
-    workspaceView,
     chatAnswer,
     transcriptSearch,
     setReviewFocusSegmentId,
@@ -94,21 +94,14 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     seekCitation,
   } = ctrl;
 
+  useInlineMeetingControls(detail && OPEN_STATES.has(detail.state) ? detail.id : undefined);
   if (!detail) return null;
+  const capturing = detail.state === "recording" || detail.state === "paused";
+  const workspaceView = capturing && ctrl.workspaceView !== "notes" ? "transcript" : ctrl.workspaceView;
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className="meeting-detail-header grid gap-3 border-b border-border/60 px-5 py-5 md:px-6">
+      <header className="meeting-detail-header" data-live={capturing || undefined}>
         <div className="min-w-0">
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="mb-2 -ml-2 h-7 px-2 text-xs min-[1100px]:hidden"
-            onClick={() => ctrl.setLocation("/meetings")}
-          >
-            <ChevronLeft className="mr-1 h-3.5 w-3.5" />
-            {t("All meetings")}
-          </Button>
           <div className="flex flex-wrap items-center gap-2">
             {ctrl.editingMeetingTitle ? (
               <form
@@ -131,7 +124,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                   disabled={titleMutation.isPending}
                   aria-label={t("Meeting title")}
                   onChange={(event) => ctrl.setMeetingTitleDraft(event.target.value)}
-                  className="h-9 min-w-48 max-w-xl font-heading text-lg font-semibold"
+                  className="h-9 min-w-0 max-w-xl font-heading text-lg font-semibold"
                 />
                 <Button
                   data-testid="meeting-title-save"
@@ -160,6 +153,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
               <div className="flex min-w-0 items-start gap-1.5">
                 <h2
                   data-testid="meeting-detail-title"
+                  title={meetingDisplayTitle(detail.title, t)}
                   className={`min-w-0 text-balance font-heading text-[22px] font-semibold leading-[1.15] tracking-[-0.025em] md:text-[24px] ${isAutoMeetingTitle(detail.title) ? "text-muted-foreground" : ""}`}
                   data-untitled={isAutoMeetingTitle(detail.title) ? "true" : undefined}
                 >
@@ -199,7 +193,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
           role="group"
           aria-label={t("Meeting recording controls")}
         >
-          {(detail.state === "recording" || detail.state === "paused") && (
+          {capturing && (
             <MeetingElapsedTime
               startedAt={detail.startedAt}
               audioGaps={detail.audioGaps}
@@ -290,7 +284,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            {(detail.state === "recording" || detail.state === "paused") && (
+            {capturing && (
               <div className="flex shrink-0 items-center gap-2">
                 {detail.state === "recording" ? (
                   <Button
@@ -405,7 +399,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
         </div>
       )}
 
-      {(detail.state === "recording" || detail.state === "paused") && (
+      {capturing && (
         <div className="meetings-audio-monitor border-b border-border/60 px-5 py-3 sm:px-6">
           <div className="grid gap-x-7 gap-y-2 sm:grid-cols-2">
             {(["microphone", "system"] as const).map((source) => (
@@ -628,6 +622,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
 
       {!OPEN_STATES.has(detail.state) && !ctrl.deletingSelectedMeeting && (
         <SpeakerAttendeeAssignments
+          key={detail.id}
           meetingId={detail.id}
           calendarEvent={detail.captureMetadata.calendarEvent ?? null}
           playableSpeakerIds={ctrl.playableSpeakerIds}
@@ -642,24 +637,17 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
         />
       )}
 
-      <MeetingWorkspaceTabs value={workspaceView} onChange={ctrl.setWorkspaceView} />
+      <MeetingWorkspaceTabs value={workspaceView} onChange={ctrl.setWorkspaceView} capturing={capturing} />
       {detail.segments.length > 0 && hasPlayableAudio && (
-        <div className="mx-5 mt-4 flex flex-wrap items-center gap-3 sm:mx-6">
-          <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-            <Headphones className="meetings-accent-text h-4 w-4" aria-hidden="true" />
-            {t("Playback")}
-          </div>
-          <audio
-            ref={ctrl.audioRef}
-            controls
-            preload="metadata"
+        <div className="meeting-playback">
+          <AudioPlayer
+            audioRef={ctrl.audioRef}
             src={apiUrl(`/api/meetings/${detail.id}/audio`)}
             onLoadedMetadata={ctrl.handlePlaybackMetadata}
             onTimeUpdate={ctrl.handlePlaybackTimeUpdate}
             onPlay={() => ctrl.setPlaybackError("")}
             onError={() => ctrl.setPlaybackError("The saved meeting audio could not be loaded.")}
-            className="h-9 min-w-0 flex-1 basis-56"
-            aria-label={t("Playback")}
+            label={t("Playback")}
           />
           {ctrl.playbackError && (
             <p className="text-xs text-destructive sm:basis-full" role="alert">
@@ -668,7 +656,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
           )}
         </div>
       )}
-      {detail.segments.length > 0 && !hasPlayableAudio && (
+      {detail.segments.length > 0 && !hasPlayableAudio && !OPEN_STATES.has(detail.state) && (
         <div
           className="mx-5 mt-3 flex items-center gap-2 rounded-xl border border-border/60 bg-muted/35 px-3 py-2 text-xs text-muted-foreground sm:mx-6"
           role="status"
@@ -863,6 +851,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                     </span>
                   </div>
                   <MeetingReviewToolbar
+                    hasPlayableAudio={hasPlayableAudio}
                     searchValue={transcriptSearch}
                     onSearchChange={(value) => {
                       ctrl.setTranscriptSearch(value);
@@ -874,7 +863,9 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                     onNextMatch={() => ctrl.moveReviewMatch(1)}
                     onPlayCurrentMatch={() => {
                       const match = visibleTranscriptSegments[ctrl.reviewMatchIndex];
-                      if (match) playSegment(match.startMs);
+                      if (!match) return;
+                      if (hasPlayableAudio) playSegment(match.startMs);
+                      else setReviewFocusSegmentId(match.id);
                     }}
                     speakers={ctrl.reviewSpeakers}
                     speakerId={ctrl.reviewSpeakerId}
@@ -1081,7 +1072,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                     followPlayback={ctrl.followPlayback}
                     onFollowPlaybackChange={ctrl.setFollowPlayback}
                     hasPlayableAudio={hasPlayableAudio}
-                    isLive={detail.state === "recording" || detail.state === "paused"}
+                    isLive={capturing}
                     onPlay={playSegment}
                     canAssignSpeakers={!OPEN_STATES.has(detail.state)}
                     onAssignSpeaker={ctrl.focusSpeakerAssignment}

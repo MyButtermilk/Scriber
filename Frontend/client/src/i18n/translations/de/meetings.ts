@@ -1,10 +1,11 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const meetingsTranslations = {
-  "3-second local test. No audio is saved or uploaded.": "3 Sekunden lokal testen. Der Ton wird weder gespeichert noch hochgeladen.",
+  "3-second local test. No audio is saved or uploaded.":
+    "3 Sekunden lokal testen. Der Ton wird weder gespeichert noch hochgeladen.",
   "Speak now. Listen for the test sound.": "Sprich jetzt und achte auf den Testton.",
   "Speak and play audio on the selected output.": "Sprich jetzt und spiele Ton über das gewählte Gerät ab.",
-  "Quiet": "Leise",
+  Quiet: "Leise",
   "No recent level": "Keine aktuellen Pegeldaten",
   "Waiting for audio": "Warte auf Audio",
   "Return to recording": "Zurück zur Aufnahme",
@@ -253,6 +254,10 @@ export const meetingsTranslations = {
   "Meeting deleted": "Meeting gelöscht",
   "Meeting elapsed time {{time}}": "Verstrichene Meeting-Zeit: {{time}}",
   "Meeting history could not be loaded.": "Der Meeting-Verlauf konnte nicht geladen werden.",
+  "Filter saved meetings": "Gespeicherte Meetings filtern",
+  "Filter by title…": "Nach Titel filtern…",
+  "{{matches}} of {{loaded}} loaded meetings": "{{matches}} von {{loaded}} geladenen Meetings",
+  "Load older meetings to include them in the filter.": "Lade ältere Meetings, um auch diese zu durchsuchen.",
   "Saved meetings": "Gespeicherte Meetings",
   Meeting: "Meeting",
   "Meeting import canceled": "Meeting-Import abgebrochen",
@@ -324,7 +329,7 @@ export const meetingsTranslations = {
   "Notes are timestamped and retained with this meeting.":
     "Notizen erhalten Zeitstempel und werden mit diesem Meeting aufbewahrt.",
   "Notes autosave and AI regeneration never overwrites them.":
-    "Notizen werden automatisch gespeichert und bei einer erneuten KI-Erstellung nie überschrieben.",
+    "Automatisch gespeichert. Deine Notizen bleiben bei einer neuen Zusammenfassung erhalten.",
   "Nothing clear enough was found in the transcript.": "Im Transkript wurde nichts ausreichend Eindeutiges gefunden.",
   "Nothing was changed. Try again.": "Es wurde nichts geändert. Versuche es erneut.",
   "Only the first calendar entries for today are shown. Refresh after Outlook changes to get the latest list.":
@@ -452,7 +457,7 @@ export const meetingsTranslations = {
   "Open full brief": "Vollständige Zusammenfassung öffnen",
   "Speaker names and samples": "Sprechernamen und Beispiele",
   "{{count}} speakers": "{{count}} Sprecher",
-  "Search transcript, speaker, or phrase": "Transkript, Sprecher oder Formulierung durchsuchen",
+  "Search transcript, speaker, or phrase": "Text oder Sprecher suchen",
   "All speakers": "Alle Sprecher",
   "After 60 minutes": "Nach 60 Minuten",
   Bookmark: "Marke",
@@ -611,7 +616,7 @@ export const meetingsTranslations = {
   Update: "Aktualisieren",
   "Updates Settings too": "Aktualisiert auch die Einstellungen",
   "Use no calendar event": "Keinen Kalendertermin verwenden",
-  "Use suggestion": "Vorschlag verwenden",
+  "Use suggestion": "Übernehmen",
   Used: "Verwendet",
   "Uses the latest saved Voice Library names and participant context. Transcript wording, audio, notes, summary, and action items stay unchanged. Suggested people still require your confirmation.":
     "Verwendet die neuesten gespeicherten Namen aus der Stimmbibliothek und den Kontext der Teilnehmenden. Wortlaut des Transkripts, Audio, Notizen, Zusammenfassung und Aufgaben bleiben unverändert. Vorgeschlagene Personen müssen weiterhin von dir bestätigt werden.",
@@ -622,7 +627,7 @@ export const meetingsTranslations = {
   "Webhook delivered": "Webhook übermittelt",
   "Webhook delivery failed": "Webhook-Übermittlung fehlgeschlagen",
   "Webhook preview failed": "Webhook-Vorschau fehlgeschlagen",
-  "Weekly product sync": "Wöchentliche Produktbesprechung",
+  "Weekly product sync": "Wochenbesprechung",
   "What did we decide about the launch?": "Was haben wir zum Start beschlossen?",
   "What happens": "Was passiert",
   "What matters now": "Was jetzt wichtig ist",

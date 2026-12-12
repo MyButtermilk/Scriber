@@ -614,6 +614,27 @@ class FrontendSmokeBackend:
 
     async def meetings(self, request: web.Request) -> web.Response:
         items = [self._meeting_summary()] if self.meeting else []
+        if self.layout_examples and not items:
+            now = datetime.now(UTC)
+            items = [
+                {
+                    "id": f"example-{index}",
+                    "title": title,
+                    "state": state,
+                    "origin": "imported" if index == 2 else "captured",
+                    "createdAt": (now - timedelta(hours=4 + index * 16)).isoformat(),
+                }
+                for index, (title, state) in enumerate(
+                    [
+                        ("Abstimmung zum neuen Büro", "ready"),
+                        ("Wochenplanung im Team", "ready"),
+                        ("Interview zur Ausstellung", "analyzing"),
+                        ("Projektbesprechung – Zeitplan und Aufgaben", "ready"),
+                        ("Freigabe der Entwurfsplanung", "analysis_failed"),
+                        ("Jour fixe", "ready"),
+                    ]
+                )
+            ]
         active = (
             self._meeting_summary()
             if self.meeting
@@ -836,7 +857,128 @@ class FrontendSmokeBackend:
         self._reconnect_cycle_task = asyncio.create_task(self.broadcast_meeting_reconnect_cycle(self.meeting["id"]))
         return web.json_response(self._meeting_summary())
 
+    @staticmethod
+    def _finalize_test_meeting(meeting: dict[str, Any]) -> None:
+        meeting["state"] = "ready"
+        meeting["endedAt"] = datetime.now(UTC).isoformat()
+        meeting["audioAssets"] = [
+            {
+                "id": f"asset-{kind}",
+                "meetingId": meeting["id"],
+                "kind": kind,
+                "relativePath": f"final/{kind}.opus",
+                "codec": "opus",
+                "sampleRate": 16000,
+                "channels": 1,
+                "durationMs": 10000,
+                "byteSize": 32000,
+                "sha256": "a" * 64,
+                "trackManifestVersion": 2,
+                "trackManifest": [
+                    {
+                        "source": source,
+                        "codec": "opus",
+                        "sampleRate": 16000,
+                        "channels": 1,
+                        "sampleCount": 160000,
+                        "durationMs": 10000,
+                        "timelineOriginMs": 0,
+                        "pcmSha256": "b" * 64,
+                        "equalityVerified": True,
+                    }
+                ],
+                "equalityVerified": True,
+                "createdAt": datetime.now(UTC).isoformat(),
+            }
+            for kind, source in (
+                ("playback_mix", "mixed"),
+                ("playback_microphone", "microphone"),
+                ("playback_system", "system"),
+            )
+        ]
+        meeting["segments"] = [
+            {
+                "id": "seg-smoke-001",
+                "meetingId": meeting["id"],
+                "revision": "canonical",
+                "source": "microphone",
+                "speakerId": "speaker-smoke-1",
+                "speakerLabel": "Alex",
+                "startMs": 0,
+                "endMs": 4200,
+                "durationMs": 4200,
+                "text": "We decided to launch the meeting workspace on Friday.",
+                "confidence": 0.98,
+                "isFinal": True,
+                "sequence": 1,
+                "editVersion": 0,
+                "editedAt": None,
+                "createdAt": datetime.now(UTC).isoformat(),
+            },
+            {
+                "id": "seg-smoke-002",
+                "meetingId": meeting["id"],
+                "revision": "canonical",
+                "source": "system",
+                "speakerId": "speaker-smoke-2",
+                "speakerLabel": "Morgan",
+                "startMs": 5000,
+                "endMs": 8200,
+                "durationMs": 3200,
+                "text": "Customer approval remains open before release.",
+                "confidence": 0.96,
+                "isFinal": True,
+                "sequence": 2,
+                "editVersion": 0,
+                "editedAt": None,
+                "createdAt": datetime.now(UTC).isoformat(),
+            },
+        ]
+        meeting["speakers"] = [
+            {
+                "id": "speaker-smoke-1",
+                "meetingId": meeting["id"],
+                "label": "Speaker 1",
+                "displayName": "Alex",
+                "sourceHint": "microphone",
+                "profileId": None,
+                "confidence": 0.98,
+                "createdAt": meeting["createdAt"],
+                "updatedAt": datetime.now(UTC).isoformat(),
+            },
+            {
+                "id": "speaker-smoke-2",
+                "meetingId": meeting["id"],
+                "label": "Speaker 2",
+                "displayName": "Morgan",
+                "sourceHint": "system",
+                "profileId": None,
+                "confidence": 0.96,
+                "createdAt": meeting["createdAt"],
+                "updatedAt": datetime.now(UTC).isoformat(),
+            },
+        ]
+
+    def _example_meeting(self, meeting_id: str) -> dict[str, Any]:
+        meeting = self._synthetic_meeting("Abstimmung zum neuen Büro und zur Ausstellung im Frühjahr")
+        meeting["id"] = meeting_id
+        self._finalize_test_meeting(meeting)
+        meeting["transcriptionMode"] = "live_final"
+        meeting["segments"][0]["text"] = "Wir können die fertigen Entwürfe am Freitag vorstellen."
+        meeting["segments"][1]["text"] = "Das passt. Ich reserviere den Raum für 10 Uhr und schicke die Einladung."
+        if meeting_id == "example-live":
+            meeting["state"] = "recording"
+            meeting["startedAt"] = (datetime.now(UTC) - timedelta(minutes=26, seconds=17)).isoformat()
+            meeting["endedAt"] = None
+            meeting["audioAssets"] = []
+            for segment in meeting["segments"]:
+                segment["revision"] = "live"
+        return meeting
+
     async def meeting_detail(self, request: web.Request) -> web.Response:
+        meeting_id = request.match_info["meeting_id"]
+        if self.layout_examples and meeting_id in {"example-0", "example-live"}:
+            self.meeting = self._example_meeting(meeting_id)
         if not self.meeting or request.match_info["meeting_id"] != self.meeting["id"]:
             return web.json_response({"message": "Meeting not found"}, status=404)
         return web.json_response(self.meeting)
@@ -881,105 +1023,7 @@ class FrontendSmokeBackend:
             self.meeting["errorCode"] = ""
             self.meeting["errorMessage"] = ""
         elif action == "stop":
-            self.meeting["state"] = "ready"
-            self.meeting["endedAt"] = datetime.now(UTC).isoformat()
-            self.meeting["audioAssets"] = [
-                {
-                    "id": f"asset-{kind}",
-                    "meetingId": self.meeting["id"],
-                    "kind": kind,
-                    "relativePath": f"final/{kind}.opus",
-                    "codec": "opus",
-                    "sampleRate": 16000,
-                    "channels": 1,
-                    "durationMs": 10000,
-                    "byteSize": 32000,
-                    "sha256": "a" * 64,
-                    "trackManifestVersion": 2,
-                    "trackManifest": [
-                        {
-                            "source": source,
-                            "codec": "opus",
-                            "sampleRate": 16000,
-                            "channels": 1,
-                            "sampleCount": 160000,
-                            "durationMs": 10000,
-                            "timelineOriginMs": 0,
-                            "pcmSha256": "b" * 64,
-                            "equalityVerified": True,
-                        }
-                    ],
-                    "equalityVerified": True,
-                    "createdAt": datetime.now(UTC).isoformat(),
-                }
-                for kind, source in (
-                    ("playback_mix", "mixed"),
-                    ("playback_microphone", "microphone"),
-                    ("playback_system", "system"),
-                )
-            ]
-            self.meeting["segments"] = [
-                {
-                    "id": "seg-smoke-001",
-                    "meetingId": self.meeting["id"],
-                    "revision": "canonical",
-                    "source": "microphone",
-                    "speakerId": "speaker-smoke-1",
-                    "speakerLabel": "Alex",
-                    "startMs": 0,
-                    "endMs": 4200,
-                    "durationMs": 4200,
-                    "text": "We decided to launch the meeting workspace on Friday.",
-                    "confidence": 0.98,
-                    "isFinal": True,
-                    "sequence": 1,
-                    "editVersion": 0,
-                    "editedAt": None,
-                    "createdAt": datetime.now(UTC).isoformat(),
-                },
-                {
-                    "id": "seg-smoke-002",
-                    "meetingId": self.meeting["id"],
-                    "revision": "canonical",
-                    "source": "system",
-                    "speakerId": "speaker-smoke-2",
-                    "speakerLabel": "Morgan",
-                    "startMs": 5000,
-                    "endMs": 8200,
-                    "durationMs": 3200,
-                    "text": "Customer approval remains open before release.",
-                    "confidence": 0.96,
-                    "isFinal": True,
-                    "sequence": 2,
-                    "editVersion": 0,
-                    "editedAt": None,
-                    "createdAt": datetime.now(UTC).isoformat(),
-                },
-            ]
-            self.meeting["speakers"] = [
-                {
-                    "id": "speaker-smoke-1",
-                    "meetingId": self.meeting["id"],
-                    "label": "Speaker 1",
-                    "displayName": "Alex",
-                    "sourceHint": "microphone",
-                    "profileId": None,
-                    "confidence": 0.98,
-                    "createdAt": self.meeting["createdAt"],
-                    "updatedAt": datetime.now(UTC).isoformat(),
-                },
-                {
-                    "id": "speaker-smoke-2",
-                    "meetingId": self.meeting["id"],
-                    "label": "Speaker 2",
-                    "displayName": "Morgan",
-                    "sourceHint": "system",
-                    "profileId": None,
-                    "confidence": 0.96,
-                    "createdAt": self.meeting["createdAt"],
-                    "updatedAt": datetime.now(UTC).isoformat(),
-                },
-            ]
+            self._finalize_test_meeting(self.meeting)
         elif action == "analyze":
             analysis = {
                 "executiveSummary": "The team approved a Friday launch.",
@@ -3417,6 +3461,80 @@ async def exercise_meeting_end_to_end(
             await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-live-recovered")
         )
 
+    # At any scroll position only one set of controls should be on screen.
+    # Switch tabs without reloading: this also exercises shared query ownership.
+    inline_controls = r"""
+(() => {
+  const scroller = document.querySelector('[data-app-scroll-container]');
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  const visible = (name) => {
+    const button = document.querySelector('[data-testid="meeting-detail-' + name + '"]');
+    if (!button) return false;
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  };
+  return {
+    ok: visible('stop') && visible('pause') && !document.querySelector('[data-testid="active-meeting-pill"]'),
+    scrollTop: scroller?.scrollTop,
+    pause: visible('pause'),
+    stop: visible('stop'),
+  };
+})()
+"""
+    await cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": 390, "height": 520, "mobile": False, "deviceScaleFactor": 1},
+    )
+    try:
+        scrolled_controls = await wait_for_interaction_state(
+            cdp,
+            label="meeting-scrolled-controls",
+            timeout_sec=timeout_sec,
+            expression=inline_controls,
+        )
+        if scrolled_controls["scrollTop"] < 100:
+            raise RuntimeError(f"Mobile meeting controls were not exercised after a scroll: {scrolled_controls}")
+        if screenshot_dir is not None:
+            screenshots.append(
+                await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-mobile-sticky")
+            )
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride", {}, timeout=5)
+    await click_visible_target(
+        cdp, label="meeting-go-to-file", selector='aside a[href="/file"]', timeout_sec=timeout_sec
+    )
+    compact_controls = await wait_for_interaction_state(
+        cdp,
+        label="meeting-compact-controls",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const bar = document.querySelector('[data-testid="active-meeting-pill"]');
+  const stop = bar?.querySelector('[data-testid="active-meeting-stop"]');
+  const pause = bar?.querySelector('[data-testid="active-meeting-pause"]');
+  return {
+    ok: location.pathname === '/file' && bar?.dataset.state === 'recording' && !!stop && !!pause
+      && !document.querySelector('[data-testid="meeting-detail-stop"]'),
+    active: bar?.dataset.state,
+  };
+})()
+""",
+    )
+    if screenshot_dir is not None:
+        screenshots.append(
+            await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-compact-controls")
+        )
+    await click_visible_target(
+        cdp,
+        label="meeting-back-to-workspace",
+        selector='[data-testid="active-meeting-pill"] button[aria-label^="Open active meeting"]',
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp, label="meeting-restored-controls", timeout_sec=timeout_sec, expression=inline_controls
+    )
+    await cdp.evaluate("document.querySelector('[data-app-scroll-container]').scrollTop = 0", timeout=5)
+
     assert backend.meeting is not None
     backend.meeting["state"] = "interrupted"
     backend.meeting["errorCode"] = "process_interrupted"
@@ -3438,6 +3556,15 @@ async def exercise_meeting_end_to_end(
     await wait_button("Pause")
     await click_button("Stop")
     await wait_text("meeting-finalized", "We decided to launch the meeting workspace on Friday.")
+    await wait_for_interaction_state(
+        cdp,
+        label="meeting-collapsed-speakers",
+        timeout_sec=timeout_sec,
+        expression=r"""(() => {
+          const panel = document.querySelector('[data-testid="meeting-speaker-assignments"]');
+          return {ok: !!panel && !panel.open && !panel.querySelector('[data-speaker-assignment-id]')};
+        })()""",
+    )
     playback_route = await wait_for_interaction_state(
         cdp,
         label="meeting-full-mix-playback-route",
@@ -4071,6 +4198,8 @@ async def exercise_meeting_end_to_end(
         and backend.meeting_exports == ["json", "md", "pdf", "docx"]
         and backend.meeting_email_exports == ["md"]
         and start_payload_ok
+        and bool(scrolled_controls and scrolled_controls.get("ok"))
+        and bool(compact_controls and compact_controls.get("ok"))
         and reconnected_after_crash
         and bool(playback_route and playback_route.get("ok"))
         and bool(audio_playback and audio_playback.get("ok"))
@@ -4094,6 +4223,8 @@ async def exercise_meeting_end_to_end(
         "emailExports": list(backend.meeting_email_exports),
         "startPayloadOk": start_payload_ok,
         "startPayload": dict(backend.meeting_start_payload),
+        "scrolledControls": scrolled_controls,
+        "compactControls": compact_controls,
         "backendCrashRecovery": {
             "ok": reconnected_after_crash,
             "disconnectedSocketCount": len(disconnected_sockets),
@@ -8526,6 +8657,8 @@ LAYOUT_EXAMPLES = {
 LAYOUT_PAGES = {
     **dict.fromkeys(ROUTE_EXPECTATIONS, "main h1"),
     "/podcasts": "main audio, main [data-page-shell='podcasts'] article",
+    "/meetings/example-0": "main [data-testid='meeting-detail-title']",
+    "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
 }
 LAYOUT_HEIGHTS = {320: 720, 390: 844, 768: 900, 960: 640, 1024: 768, 1280: 860, 1440: 960, 1920: 1080}
 

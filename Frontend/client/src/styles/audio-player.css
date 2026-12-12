@@ -142,6 +142,29 @@
   }
 }
 
+@container audio (max-width: 20rem) {
+  .audio-controls {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    justify-items: center;
+  }
+  .audio-controls > button,
+  .audio-speed {
+    grid-column: span 2;
+    margin-left: 0;
+  }
+  .audio-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+  .audio-volume {
+    grid-column: span 4;
+    width: 100%;
+    max-width: 9rem;
+  }
+}
+
 @media (pointer: coarse) {
   .audio-controls button,
   .audio-speed {

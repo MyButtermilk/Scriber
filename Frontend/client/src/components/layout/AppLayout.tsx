@@ -24,6 +24,7 @@ import { useQuery } from "@tanstack/react-query";
 import { preloadRouteChunk } from "@/lib/route-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 import { BrandMark } from "@/components/BrandMark";
+import { MeetingControlsContext } from "@/contexts/MeetingControlsContext";
 import { ActiveMeetingPill } from "@/components/meeting/ActiveMeetingPill";
 import { LanguageToggle } from "@/components/language-toggle";
 import { useI18n } from "@/i18n";
@@ -200,6 +201,7 @@ export function AppLayout({ children, path }: AppLayoutProps) {
   // need a bounded element on every screen, including small windows.
   const reader = location.startsWith("/transcript/");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [inlineMeeting, setInlineMeeting] = useState("");
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { collapsed, toggle } = useSidebar();
@@ -246,7 +248,7 @@ export function AppLayout({ children, path }: AppLayoutProps) {
       </a>
 
       <DesktopTitleBar />
-      <ActiveMeetingPill />
+      <ActiveMeetingPill inlineMeeting={inlineMeeting} />
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">
         <header className="sticky top-0 z-30 flex shrink-0 items-center justify-between border-b border-border bg-background px-2 py-1 md:hidden">
@@ -312,7 +314,7 @@ export function AppLayout({ children, path }: AppLayoutProps) {
             >
               <div className="min-h-full min-w-0 bg-background">
                 <AppScrollContainerContext.Provider value={scrollContainerRef}>
-                  {children}
+                  <MeetingControlsContext.Provider value={setInlineMeeting}>{children}</MeetingControlsContext.Provider>
                 </AppScrollContainerContext.Provider>
               </div>
             </div>

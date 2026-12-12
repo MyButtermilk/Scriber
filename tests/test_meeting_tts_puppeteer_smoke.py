@@ -116,7 +116,14 @@ def test_meeting_speech_smoke_uses_puppeteer_against_real_webview2() -> None:
     assert '"/api/transcripts?type=mic&limit=10"' in driver
     assert '"#live-mic-toggle-button"' in driver
     assert "'[data-testid=\"live-mic-transcript-output\"]'" in driver
-    assert 'data-testid="live-mic-transcript-output"' in _read("Frontend/client/src/pages/LiveMic.tsx")
+    assert "<LiveTranscript" in _read("Frontend/client/src/pages/LiveMic.tsx")
+    assert 'data-testid="live-mic-transcript-output"' in _read(
+        "Frontend/client/src/components/live-mic/LiveTranscript.tsx"
+    )
+    for owner in ("meeting-detail", "active-meeting"):
+        assert f'[data-testid="{owner}-${{action}}"]' in driver
+        for action in ("pause", "resume", "stop"):
+            assert f'data-testid="{owner}-{action}"' in meetings_page
     assert '"/export/json"' in driver
     assert '"/export/pdf"' in driver
     assert '"/email-preview"' in driver

@@ -12,6 +12,7 @@ interface TranscriptHistorySearchProps {
   ariaLabel: string;
   clearLabel: string;
   className?: string;
+  shortcutEnabled?: boolean;
 }
 
 export function TranscriptHistorySearch({
@@ -21,12 +22,17 @@ export function TranscriptHistorySearch({
   ariaLabel,
   clearLabel,
   className,
+  shortcutEnabled = true,
 }: TranscriptHistorySearchProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const shortcut = useWorkspaceShortcut("F", () => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  });
+  const shortcut = useWorkspaceShortcut(
+    "F",
+    () => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    },
+    shortcutEnabled,
+  );
 
   function clearSearch() {
     onChange("");
@@ -43,7 +49,7 @@ export function TranscriptHistorySearch({
         ref={inputRef}
         type="search"
         autoComplete="off"
-        aria-keyshortcuts="Control+F Meta+F"
+        aria-keyshortcuts={shortcutEnabled ? "Control+F Meta+F" : undefined}
         onKeyDown={(event) => {
           if (event.key === "Escape" && value && !event.nativeEvent.isComposing) {
             event.preventDefault();
@@ -65,11 +71,11 @@ export function TranscriptHistorySearch({
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
-      ) : (
+      ) : shortcutEnabled ? (
         <kbd aria-hidden="true" className="history-shortcut">
           {shortcut}
         </kbd>
-      )}
+      ) : null}
     </div>
   );
 }

@@ -20,6 +20,7 @@ describe("MeetingReviewToolbar", () => {
     render(
       <LocaleProvider>
         <MeetingReviewToolbar
+          hasPlayableAudio={true}
           searchValue="launch"
           onSearchChange={onSearchChange}
           matchIndex={1}
