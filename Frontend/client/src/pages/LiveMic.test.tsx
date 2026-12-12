@@ -300,6 +300,7 @@ describe("Live Mic consecutive recordings", () => {
     });
     expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Real words");
     expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("[Error]");
+    expect(screen.getByRole("heading", { name: "Partial transcript" })).toBeVisible();
     expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
     expect(screen.getByRole("button", { name: "Copy visible text" })).toBeEnabled();
   });
@@ -310,6 +311,7 @@ describe("Live Mic consecutive recordings", () => {
     send({ type: "transcript", sessionId: "new", text: "Tentative", isFinal: false });
     send({ type: "session_finished", sessionId: "new", session: { id: "new", status: "completed", content: "" } });
     expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("Tentative");
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("No speech was detected.");
     expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
   });
 
@@ -362,6 +364,24 @@ describe("Live Mic consecutive recordings", () => {
     if (event.type === "session_finished") {
       expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Finished words");
     }
+  });
+
+  it("uses the saved prefix and preserves a newer interim while the initial state is in flight", async () => {
+    let finish!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => (finish = resolve)));
+    mount();
+    send({ type: "transcript", sessionId: "running", text: "fresh continuation", isFinal: false });
+    await act(async () =>
+      finish(
+        Response.json({
+          sessionId: "running",
+          listening: true,
+          recordingState: "recording",
+          current: { content: "Saved prefix" },
+        }),
+      ),
+    );
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Saved prefix fresh continuation");
   });
 
   it.each(["running", "old-finalizer"])(
@@ -526,6 +546,8 @@ describe("Live Mic render isolation", () => {
       interim = `${interim} word${index}`.trim();
       send({ type: "transcript", sessionId: "live", text: interim, isFinal: false });
     }
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(interim);
+    expect(vi.mocked(useRecordingSettings)).not.toHaveBeenCalled();
     act(() => {
       vi.advanceTimersByTime(3_000);
     });
@@ -537,8 +559,8 @@ describe("Live Mic render isolation", () => {
     // Each interim event, elapsed second and final previously re-rendered the
     // whole page, including the history toolbar and virtualizer.
     expect(vi.mocked(TranscriptionHistoryToolbar).mock.calls.length).toBe(0);
-    // The stage itself still renders every interim event, the batched clock tick and the final.
-    expect(vi.mocked(useRecordingSettings).mock.calls.length).toBeGreaterThanOrEqual(22);
+    // Only the batched clock tick needs a render of the microphone controls.
+    expect(vi.mocked(useRecordingSettings).mock.calls.length).toBe(1);
   });
 
   it("typing a history search does not re-render the recording stage", () => {

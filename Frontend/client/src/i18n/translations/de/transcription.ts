@@ -63,6 +63,7 @@ export const transcriptionTranslations = {
   "Finalizing your transcript": "Transkript wird fertiggestellt",
   "Last saved transcript": "Zuletzt gespeichertes Transkript",
   "Last transcript": "Letztes Transkript",
+  "Partial transcript": "Teiltranskript",
   Listening: "Hört zu",
   "Live transcript": "Live-Transkript",
   "Your transcript will appear here.": "Hier erscheint dein Text.",

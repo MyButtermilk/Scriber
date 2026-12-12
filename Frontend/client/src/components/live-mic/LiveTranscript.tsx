@@ -1,33 +1,37 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowDown, ArrowUpRight, Copy, Maximize2, Minimize2, TextAlignStart } from "lucide-react";
 import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
+import type { LiveTranscriptStore } from "./live-transcript-store";
 
 interface LiveTranscriptProps {
   recording: boolean;
   active: boolean;
-  text: string;
-  interim: string;
+  stream: LiveTranscriptStore;
   placeholder: string;
-  lastId: string;
 }
 
 export const LiveTranscript = memo(function LiveTranscript({
   recording,
   active,
-  text,
-  interim,
+  stream,
   placeholder,
-  lastId,
 }: LiveTranscriptProps) {
   const { t } = useI18n();
+  const { text, interim, lastId, outcome } = useSyncExternalStore(stream.subscribe, stream.getSnapshot);
   const viewport = useRef<HTMLDivElement>(null);
   const [reading, setReading] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const hasText = Boolean(text || interim);
-  const title = !active && hasText ? t("Last transcript") : t("Live transcript");
+  const failed = !active && outcome === "failed";
+  const title = !active && hasText ? (failed ? t("Partial transcript") : t("Last transcript")) : t("Live transcript");
+  const hint = failed
+    ? t("No transcript content available")
+    : !active && outcome === "empty"
+      ? t("No speech was detected.")
+      : placeholder;
   const expandLabel = expanded ? t("Collapse transcript") : t("Expand transcript");
   const ExpandIcon = expanded ? Minimize2 : Maximize2;
 
@@ -139,7 +143,7 @@ export const LiveTranscript = memo(function LiveTranscript({
               )}
             </p>
           ) : (
-            <p className="recorder-placeholder">{placeholder}</p>
+            <p className="recorder-placeholder">{hint}</p>
           )}
         </div>
       </div>

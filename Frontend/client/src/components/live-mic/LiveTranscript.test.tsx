@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { LiveTranscript } from "./LiveTranscript";
+import { createLiveTranscript } from "./live-transcript-store";
 import { RecordingPreferences } from "./RecordingPreferences";
 
 const toast = vi.hoisted(() => vi.fn());
@@ -17,17 +18,37 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+it("notifies only the text pane and suppresses duplicate provider frames", () => {
+  const stream = createLiveTranscript();
+  const notify = vi.fn();
+  const unsubscribe = stream.subscribe(notify);
+  const event = { text: "tentative", isFinal: false };
+  stream.receive(event);
+  const first = stream.getSnapshot();
+  stream.receive(event);
+  expect(stream.getSnapshot()).toBe(first);
+  expect(notify).toHaveBeenCalledOnce();
+  stream.receive({ text: "First", isFinal: true });
+  stream.receive({ text: "phrase", isFinal: true });
+  expect(stream.getSnapshot()).toMatchObject({ text: "First phrase", interim: "" });
+  stream.receive({ text: "phrase.", content: "First phrase.", isFinal: true });
+  expect(stream.getSnapshot().text).toBe("First phrase.");
+  unsubscribe();
+  stream.clear();
+  expect(stream.getSnapshot().text).toBe("");
+  expect(notify).toHaveBeenCalledTimes(4);
+});
+
 function reader(interim: string, lastId = "") {
+  const stream = createLiveTranscript();
+  if (lastId) stream.finish(lastId, "First line", "completed");
+  else {
+    stream.restore("First line");
+    stream.receive({ text: interim, isFinal: false });
+  }
   return (
     <LocaleProvider>
-      <LiveTranscript
-        active={!lastId}
-        recording={!lastId}
-        text="First line"
-        interim={interim}
-        placeholder=""
-        lastId={lastId}
-      />
+      <LiveTranscript active={!lastId} recording={!lastId} stream={stream} placeholder="" />
     </LocaleProvider>
   );
 }

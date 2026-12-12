@@ -5,10 +5,16 @@ import { isActiveMeetingState } from "./meeting-cache";
 /** Keep only lifecycle changes received during one bounded state request. */
 export function createLiveMicSnapshotFence() {
   let currentStateChanged = false;
+  // Undefined means no newer words. Null is an event from an older client without session IDs.
+  let finalOwner: string | null | undefined;
+  let interimOwner: string | null | undefined;
   const changedSessions = new Set<string>();
   return {
     observe(message: ScriberWebSocketMessage): void {
-      if (
+      if (message.type === "transcript") {
+        interimOwner = message.sessionId || null;
+        if (message.isFinal) finalOwner = interimOwner;
+      } else if (
         message.type === "state" ||
         message.type === "session_started" ||
         (message.type === "status" && typeof message.nativeCleanupPending === "boolean")
@@ -18,6 +24,11 @@ export function createLiveMicSnapshotFence() {
         if (message.sessionId) changedSessions.add(message.sessionId);
         else currentStateChanged = true;
       }
+    },
+    newerText(sessionId: string | null | undefined) {
+      const newer = (owner: string | null | undefined) =>
+        owner === null || (owner !== undefined && owner === sessionId);
+      return { preserveFinalText: newer(finalOwner), preserveInterimText: newer(interimOwner) };
     },
     acceptsSnapshot(snapshot: { sessionId?: string | null }): boolean {
       return !currentStateChanged && (!snapshot.sessionId || !changedSessions.has(snapshot.sessionId));
