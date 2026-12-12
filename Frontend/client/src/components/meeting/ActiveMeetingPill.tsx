@@ -7,7 +7,7 @@ import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/Web
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { apiRequest } from "@/lib/queryClient";
+import { apiJson } from "@/lib/api-json";
 import {
   ACTIVE_MEETING_QUERY_PATH,
   applyMeetingSummaryEvent,
@@ -102,7 +102,7 @@ export function ActiveMeetingPill() {
     },
     [meeting, queryClient],
   );
-  const { isConnected } = useSharedWebSocket(handleMessage);
+  const { isConnected } = useSharedWebSocket(handleMessage, "meeting_audio_level");
 
   useEffect(() => {
     if (isMeetingWebSocketReconnect(wsHasConnectedRef.current, wsWasConnectedRef.current, isConnected)) {
@@ -118,8 +118,7 @@ export function ActiveMeetingPill() {
   const controlMutation = useMutation({
     mutationFn: async (action: "pause" | "resume" | "stop") => {
       if (!meeting) throw new Error("No active Meeting is available");
-      const response = await apiRequest("POST", `/api/meetings/${meeting.id}/${action}`);
-      return response.json() as Promise<MeetingsResponse["items"][number]>;
+      return apiJson<MeetingsResponse["items"][number]>("POST", `/api/meetings/${meeting.id}/${action}`);
     },
     onSuccess: (updated, action) => {
       applyMeetingSummaryEvent(queryClient, updated);

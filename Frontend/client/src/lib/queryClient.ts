@@ -14,6 +14,7 @@ export const OUTLOOK_SYNC_REQUEST_TIMEOUT_MS = 70_000;
 
 interface ApiRequestOptions {
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 async function throwIfResNotOk(res: Response) {
@@ -36,6 +37,7 @@ export async function apiRequest(
         headers: data ? { "Content-Type": "application/json" } : {},
         body: data ? JSON.stringify(data) : undefined,
         credentials: "include",
+        signal: options.signal,
       },
       options.timeoutMs ?? DEFAULT_API_REQUEST_TIMEOUT_MS,
     );

@@ -4,9 +4,7 @@ import json
 import re
 import sqlite3
 import threading
-import weakref
 from collections.abc import Iterable
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -18,7 +16,7 @@ from loguru import logger
 
 from src.data.transcription_part_store import DurableTranscriptionCheckpoint, init_checkpoint_schema
 from src.runtime.paths import database_path
-from src.runtime.sqlite_guard import GuardedConnection
+from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
 
 
 # Keep the established ``str(member)`` representation; SQLite stores ``.value``.
@@ -225,63 +223,13 @@ class JobRecord:
         )
 
 
-class JobStore:
+class JobStore(ThreadLocalSQLiteStore):
     """Persistence layer for resumable background jobs."""
 
     def __init__(self, db_path: Path | None = None):
-        self._db_path = db_path or database_path()
+        super().__init__(db_path or database_path())
         self._lock = threading.Lock()
-        self._thread_local = threading.local()
-        self._connections: list[sqlite3.Connection] = []
-        self._connections_lock = threading.Lock()
-        self._connection_generation = 0
-        self._connection_finalizer = weakref.finalize(
-            self,
-            self._close_connection_list,
-            self._connections,
-            self._connections_lock,
-        )
         self.init_schema()
-
-    @staticmethod
-    def _close_connection_list(
-        connections: list[sqlite3.Connection],
-        connections_lock: threading.Lock | None = None,
-    ) -> None:
-        if connections_lock is None:
-            pending = list(connections)
-            connections.clear()
-        else:
-            with connections_lock:
-                pending = list(connections)
-                connections.clear()
-        for conn in pending:
-            with suppress(Exception):
-                conn.close()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = getattr(self._thread_local, "conn", None)
-        if conn is None or getattr(self._thread_local, "connection_generation", -1) != self._connection_generation:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self._db_path, timeout=30.0, check_same_thread=False, factory=GuardedConnection)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA cache_size=-512")
-            self._thread_local.conn = conn
-            with self._connections_lock:
-                self._connections.append(conn)
-                self._thread_local.connection_generation = self._connection_generation
-        return conn
-
-    def close(self) -> None:
-        with self._connections_lock:
-            connections = list(self._connections)
-            self._connections.clear()
-            self._connection_generation += 1
-        self._close_connection_list(connections)
-        self._thread_local.conn = None
-        self._thread_local.connection_generation = self._connection_generation
 
     def init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -439,18 +387,28 @@ class JobStore:
             ).fetchone()
             return Path(row["source_path"]) if row is not None else None
 
+    _RESUMABLE_CHECKPOINT = """
+        SELECT c.source_path FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id
+        WHERE j.status IN ('failed', 'canceled')
+          AND NOT EXISTS (
+              SELECT 1 FROM transcription_parts p WHERE p.job_id = j.id
+              AND p.state NOT IN ('unsent', 'rejected', 'succeeded', 'remote')
+          )
+    """
+
     def checkpoint_resume_available(self, job_id: str) -> bool:
         with self._connect() as conn:
-            return (
-                conn.execute(
-                    "SELECT 1 FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id "
-                    "WHERE j.id = ? AND j.status IN ('failed', 'canceled') "
-                    "AND NOT EXISTS (SELECT 1 FROM transcription_parts p WHERE p.job_id = j.id "
-                    "AND p.state NOT IN ('unsent', 'rejected', 'succeeded', 'remote'))",
-                    (job_id,),
-                ).fetchone()
-                is not None
-            )
+            return conn.execute(self._RESUMABLE_CHECKPOINT + " AND j.id = ?", (job_id,)).fetchone() is not None
+
+    def transcript_resume_available(self, transcript_id: str) -> bool:
+        """Only the newest job may resume, even if an older job has a usable checkpoint."""
+        with self._connect() as conn:
+            row = conn.execute(
+                self._RESUMABLE_CHECKPOINT
+                + " AND j.id = (SELECT id FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1)",
+                (transcript_id,),
+            ).fetchone()
+        return row is not None and Path(row["source_path"]).is_file()
 
     def list_soniox_cleanup(self, *, limit: int = 20) -> list[dict[str, str]]:
         with self._connect() as conn:

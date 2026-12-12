@@ -4,7 +4,7 @@ import { useLocation } from "wouter";
 import { Radio } from "lucide-react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { ToastAction } from "@/components/ui/toast";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
 
@@ -25,7 +25,6 @@ function PodcastToastTitle({ children }: { children: string }) {
 export function PodcastNotificationBridge() {
   const queryClient = useQueryClient();
   const [, setLocation] = useLocation();
-  const { toast } = useToast();
   const { t, formatNumber } = useI18n();
   const seenRef = useRef<Set<string>>(new Set());
 
@@ -73,7 +72,7 @@ export function PodcastNotificationBridge() {
         ),
       });
     },
-    [formatNumber, queryClient, setLocation, t, toast],
+    [formatNumber, queryClient, setLocation, t],
   );
 
   useSharedWebSocket(handleWsMessage);

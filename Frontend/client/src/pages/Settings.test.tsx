@@ -7,6 +7,12 @@ import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { getAutostartStatus } from "@/lib/backend";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
+import { useSharedWebSocket } from "@/contexts/WebSocketContext";
+import {
+  TRANSCRIPTION_MODEL_OPTIONS,
+  serviceToTranscriptionModel,
+  transcriptionSettingsPatch,
+} from "@/components/settings/settings-catalog";
 import Settings from "./Settings";
 
 const toast = vi.hoisted(() => vi.fn());
@@ -32,8 +38,8 @@ vi.mock("@/components/ui/slider", () => ({
     />
   ),
 }));
-vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: () => ({ isConnected: true }) }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: vi.fn(() => ({ isConnected: true })) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
 vi.mock("@/lib/backend", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/backend")>()),
@@ -51,6 +57,7 @@ let finishMicrophones: (response: Response) => void;
 let finishAutostart: (status: { enabled: boolean; available: boolean }) => void;
 
 beforeEach(() => {
+  vi.stubGlobal("scrollTo", vi.fn());
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -108,6 +115,69 @@ it("shows persisted settings before slow devices and autostart, and keeps them a
   expect(view.container.textContent).toContain("Ctrl + Alt + X");
   expect(toast).toHaveBeenCalledTimes(1);
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Failed to load microphones" }));
+});
+
+const defaultDevice = { deviceId: "default", label: "Default microphone" };
+const cameraMic = { deviceId: "test-camera", label: "Insta360 Link" };
+
+function restoreFavorite() {
+  const receive = vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];
+  act(() =>
+    receive({
+      type: "microphones_updated",
+      apiVersion: "1",
+      devices: [defaultDevice, cameraMic],
+      favoriteMicRestored: true,
+      restoredDeviceId: cameraMic.deviceId,
+      restoredDeviceLabel: cameraMic.label,
+    }),
+  );
+}
+
+it("keeps a restored favorite when startup device discovery returns an older list", async () => {
+  mount();
+  const picker = await screen.findByLabelText("Select input device");
+  restoreFavorite();
+  await act(async () => {
+    finishMicrophones(Response.json({ devices: [defaultDevice] }));
+  });
+  expect(picker).toHaveTextContent(cameraMic.label);
+  fireEvent.click(picker);
+  expect(screen.getByLabelText("Remove Insta360 Link from favorites")).toBeChecked();
+});
+
+it("merges focus refreshes, discards stale results and rolls back a failed microphone selection", async () => {
+  await mountLoaded();
+  const request = vi.mocked(fetchWithTimeout);
+  const original = request.getMockImplementation()!;
+  let finish!: (response: Response) => void;
+  const outdated = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  request.mockImplementation((url, ...args) =>
+    String(url).endsWith("/api/microphones") ? outdated : original(url, ...args),
+  );
+  fireEvent.focus(window);
+  fireEvent.focus(window);
+  restoreFavorite();
+  await act(async () => {
+    finish(Response.json({ devices: [defaultDevice] }));
+  });
+  const reads = request.mock.calls.filter(([url]) => String(url).endsWith("/api/microphones"));
+  expect(reads).toHaveLength(2); // Startup and one refresh.
+  expect(reads[1][1]?.signal?.aborted).toBe(true);
+  const picker = screen.getByLabelText("Select input device");
+  expect(picker).toHaveTextContent(cameraMic.label);
+  fireEvent.click(picker);
+  const failSave = deferNextResponse();
+  fireEvent.click(screen.getByLabelText("Select microphone Default microphone"));
+  expect(picker).toHaveTextContent(defaultDevice.label);
+  await act(async () => {
+    failSave(new Response("failed", { status: 500 }));
+  });
+  expect(settingsPuts()).toEqual([{ micDevice: "default" }]);
+  expect(picker).toHaveTextContent(cameraMic.label);
+  expect(picker).toHaveAttribute("aria-expanded", "true");
 });
 
 it("section nav scrolls only the app viewport, clamped to its range, so the layout frame never shifts", async () => {
@@ -172,6 +242,8 @@ async function mountLoaded(settings: Record<string, unknown> = {}) {
       return Response.json({ hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" }, ...settings });
     }
     if (path.endsWith("/api/microphones")) return Response.json({ devices: [] });
+    if (path.endsWith("/api/meetings/speaker-model")) return Response.json({ installed: true });
+    if (path.endsWith("/api/meetings/audio-devices")) return Response.json({ available: true, capture: [] });
     return Response.json({ items: [], models: [], available: false, profiles: [] });
   });
   const view = mount();
@@ -189,6 +261,35 @@ it.each([
   const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } });
   fireEvent.click(view.container.querySelector('[data-credential-id="Azure"]')!);
   expect(screen.getByPlaceholderText("MAI-Transcribe-2.5")).toHaveValue(expectedModel);
+});
+
+it.each(TRANSCRIPTION_MODEL_OPTIONS)("round trips the service and mode for $value", ({ value }) => {
+  const { defaultSttService, sonioxMode } = transcriptionSettingsPatch(value);
+  expect(defaultSttService).toMatch(/^[a-z0-9_]+$/);
+  expect(serviceToTranscriptionModel(defaultSttService!, sonioxMode ?? "realtime")).toBe(value);
+});
+
+it("keeps historical service aliases readable and preserves unfamiliar providers", () => {
+  expect(serviceToTranscriptionModel("nemo_local", "")).toBe("onnx_local");
+  expect(serviceToTranscriptionModel("soniox_async", "realtime")).toBe("soniox-async");
+  expect(serviceToTranscriptionModel("", "async")).toBe("soniox-realtime");
+  expect(transcriptionSettingsPatch("future_service")).toEqual({ defaultSttService: "future_service" });
+  expect(serviceToTranscriptionModel("future_service", "async")).toBe("future_service");
+});
+
+it("opens missing credentials without saving or rebuilding unrelated provider choices", async () => {
+  await mountLoaded();
+  const missing = screen.getByTitle(/^Meta Muse Voice Transcribe Realtime:/);
+  expect(missing).toHaveAttribute("aria-haspopup", "dialog");
+  expect(missing).toHaveAccessibleName(/Key missing/);
+  const routeNotes = () =>
+    vi.mocked(InfoTooltip).mock.calls.filter(([props]) => props.label === "Meta Muse Voice Transcribe Realtime");
+  expect(routeNotes().length).toBeGreaterThan(0);
+  vi.mocked(InfoTooltip).mockClear();
+  fireEvent.click(missing);
+  expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  expect(settingsPuts()).toEqual([]);
+  expect(routeNotes()).toHaveLength(0);
 });
 
 function cleanupPromptField(locale: "de" | "en"): HTMLTextAreaElement {
@@ -306,6 +407,118 @@ it("custom OpenRouter model input updates its own action and saves the canonical
   await waitFor(() => expect(settingsPuts()).toEqual([{ summarizationModel: "author/model" }]));
 });
 
+function deferNextResponse() {
+  let finish!: (response: Response) => void;
+  vi.mocked(fetchWithTimeout).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  return finish;
+}
+
+it("updates only the voice sample dialog during recording and resets it after a successful retry", async () => {
+  await mountLoaded({ voiceprintLibraryOptIn: true });
+  const add = screen.getByText("Add voice").closest("button")!;
+  await waitFor(() => expect(add).toBeEnabled());
+  fireEvent.click(add);
+  const name = await screen.findByLabelText("Person's name");
+  fireEvent.change(name, { target: { value: "Alex" } });
+  await screen.findByText("0 microphone choices found.");
+  const finish = deferNextResponse();
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  fireEvent.click(screen.getByText("Record 8-second sample"));
+  await screen.findByText("Starting the microphone");
+  vi.mocked(InfoTooltip).mockClear();
+  act(() => vi.advanceTimersByTime(900));
+  expect(screen.getByText("Listening to Alex")).toBeInTheDocument();
+  act(() => vi.advanceTimersByTime(8100));
+  expect(screen.getByText("Creating the voice profile")).toBeInTheDocument();
+  expect(screen.getByText("Saving voice")).toBeDisabled();
+  expect(InfoTooltip).not.toHaveBeenCalled();
+  await act(async () => {
+    finish(new Response("failed", { status: 500 }));
+  });
+  vi.useRealTimers();
+  const retry = await screen.findByText("Try sample again");
+  const succeed = deferNextResponse();
+  fireEvent.click(retry);
+  await screen.findByText("Starting the microphone");
+  await act(async () => {
+    succeed(Response.json({ profile: { displayName: "Alex" } }));
+  });
+  await screen.findByText("Alex is ready");
+  fireEvent.click(screen.getByText("Done"));
+  fireEvent.click(add);
+  expect(await screen.findByLabelText("Person's name")).toHaveValue("");
+  expect(screen.getByText("Record 8-second sample").closest("button")).toBeDisabled();
+});
+
+it("preserves text entered while a failed reset is pending", async () => {
+  await mountLoaded({ postProcessingPrompt: "Prior cleanup ${output}" });
+  const field = cleanupPromptField("en");
+  const finish = deferNextResponse();
+  fireEvent.click(screen.getByRole("button", { name: "Reset prompt" }));
+  await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+  const edited = typeInto(field, " New instructions");
+  await act(async () => {
+    finish(new Response("failed", { status: 500 }));
+  });
+  expect(field.value).toBe(edited);
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("restores the saved caption preference if both queued changes fail", async () => {
+  await mountLoaded({ youtubePreferCaptions: true });
+  const toggle = screen.getByRole("switch", { name: "Use YouTube captions before audio transcription" });
+  const finishFirst = deferNextResponse();
+  const finishSecond = deferNextResponse();
+  fireEvent.click(toggle);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(settingsPuts()).toEqual([{ youtubePreferCaptions: false }]));
+  await act(async () => {
+    finishFirst(new Response("failed", { status: 500 }));
+  });
+  expect(settingsPuts()).toEqual([{ youtubePreferCaptions: false }, { youtubePreferCaptions: true }]);
+  await act(async () => {
+    finishSecond(new Response("failed", { status: 500 }));
+  });
+  expect(toggle).toHaveAttribute("aria-checked", "true");
+});
+
+it.each([false, true])(
+  "keeps the newest provider choice while saves queue and restores the last confirmed model (first save succeeds %s)",
+  async (firstSucceeds) => {
+    await mountLoaded({ defaultSttService: "deepgram" });
+    const initial = screen
+      .getAllByTitle(/^Deepgram:/)
+      .find((button) => button.getAttribute("aria-checked") === "true")!;
+    const realtime = screen.getByTitle(/^OpenAI Realtime:/);
+    const batch = screen.getByTitle(/^OpenAI Batch:/);
+    const finishFirst = deferNextResponse();
+    const finishSecond = deferNextResponse();
+    fireEvent.click(realtime);
+    fireEvent.click(batch);
+    await waitFor(() => expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }]));
+    expect(batch).toHaveAttribute("aria-checked", "true");
+    await act(async () => {
+      finishFirst(
+        firstSucceeds ? Response.json({ defaultSttService: "openai" }) : new Response("failed", { status: 500 }),
+      );
+    });
+    expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }, { defaultSttService: "openai_async" }]);
+    expect(batch).toHaveAttribute("aria-checked", "true");
+    await act(async () => {
+      finishSecond(new Response("failed", { status: 500 }));
+    });
+    expect(firstSucceeds ? realtime : initial).toHaveAttribute("aria-checked", "true");
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+  },
+);
+
 it("ignores a late microphone error after leaving settings", async () => {
   const view = mount();
   await waitFor(() => expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"));
@@ -344,13 +557,7 @@ it("rolls a failed bar-count commit back to the last saved count", async () => {
 it("does not replace a newer slider draft when an earlier save fails", async () => {
   await mountLoaded({ visualizerBarCount: 45 });
   const slider = screen.getByLabelText("Visualizer bar count");
-  let finish!: (response: Response) => void;
-  vi.mocked(fetchWithTimeout).mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-  );
+  const finish = deferNextResponse();
   fireEvent.change(slider, { target: { value: "60" } });
   fireEvent.blur(slider);
   await waitFor(() => expect(settingsPuts()).toHaveLength(1));
@@ -367,13 +574,7 @@ it("does not replace a newer slider draft when an earlier save fails", async () 
 it("persists a return to the saved slider value behind an outstanding commit", async () => {
   await mountLoaded({ visualizerBarCount: 45 });
   const slider = screen.getByLabelText("Visualizer bar count");
-  let finish!: (response: Response) => void;
-  vi.mocked(fetchWithTimeout).mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-  );
+  const finish = deferNextResponse();
   fireEvent.change(slider, { target: { value: "60" } });
   fireEvent.blur(slider);
   await waitFor(() => expect(settingsPuts()).toHaveLength(1));

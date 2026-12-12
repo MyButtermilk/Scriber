@@ -17,19 +17,38 @@ from src.core.ws_contracts import (
     meeting_segment_event,
     meeting_state_event,
 )
-from src.data.audio_admission_store import AudioAdmissionConflict
+from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict
 from src.data.meeting_import_store import MeetingImportStatus
 from src.data.meeting_store import InvalidMeetingTransition, MeetingConflict, MeetingNotFound
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.pcm_audio import pcm16le_rms
 from src.runtime.support_bundle import redact_text
 from src.soniox_region import soniox_realtime_websocket_url
-from src.web_api_meeting_helpers import _MeetingCaptureOwnership, _MeetingCaptureSetupError
+from src.web_api_meeting_helpers import (
+    _commit_meeting_recording,
+    _meeting_resume_payload,
+    _MeetingCaptureOwnership,
+    _MeetingCaptureSetupError,
+    _publish_meeting_recording,
+    _start_meeting_recorder,
+    _update_meeting_capture_metadata,
+)
 from src.web_api_models import TranscriptRecord
 
 
 def _wa() -> Any:
     return sys.modules["src.web_api"]
+
+
+def _meeting_pause_interval(metadata: dict[str, Any]) -> tuple[int, int]:
+    start_ms = int(metadata.get("pauseStartedAtMs") or 0)
+    stamp = str(metadata.get("pauseStartedAtUtc") or "")
+    try:
+        started = _wa().datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        elapsed = (_wa().datetime.now(UTC) - started.astimezone(UTC)).total_seconds()
+    except TypeError, ValueError:
+        elapsed = 0
+    return start_ms, start_ms + max(0, round(elapsed * 1000))
 
 
 class _WebApiMeetingSessionMixin:
@@ -87,7 +106,7 @@ class _WebApiMeetingSessionMixin:
                 ownership.identity_settled.set()
                 registry[meeting_id] = ownership
             try:
-                await _wa()._claim_persistent_audio(
+                meeting_claim = await _wa()._claim_persistent_audio(
                     self,
                     owner_kind="meeting",
                     owner_id=meeting_id,
@@ -98,270 +117,21 @@ class _WebApiMeetingSessionMixin:
                     status=409,
                     payload={"message": "Another Scriber controller owns native audio capture."},
                 )
-            if current_state == "paused":
-                return await _wa().ScriberWebController._resume_paused_meeting_capture(
-                    self,
-                    meeting_id,
-                    current,
-                    ownership,
-                )
-            return await _wa().ScriberWebController._resume_interrupted_meeting_capture(
-                self,
-                meeting_id,
-                current,
-                ownership,
+            return await _wa().ScriberWebController._resume_owned_meeting_capture(
+                self, current, ownership, meeting_claim, paused=current_state == "paused"
             )
 
-    async def _resume_paused_meeting_capture(
+    async def _resume_owned_meeting_capture(
         self,
-        meeting_id: str,
         current: dict[str, Any],
         ownership: _MeetingCaptureOwnership,
+        meeting_claim: AudioAdmissionClaim,
+        *,
+        paused: bool,
     ) -> MeetingCaptureOutcome:
-        ownership.failure_state = "interrupted"
-        ownership.capture_id = ""
-        ownership.native_capture_started = False
-        ownership.recorder = None
-        ownership.live_transcriber = None
-        ownership.resume_prewarm = True
-        ownership.cleanup_complete = False
-        ownership.identity_settled.set()
-        capture_metadata = dict(current.get("captureMetadata", {}))
-        selection = capture_metadata.get("deviceSelection", {})
-        if not isinstance(selection, dict):
-            selection = {}
-        try:
-            async with ownership.setup_lock:
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed before Meeting resume.",
-                    )
-                response, pending_cancel = await await_with_delayed_cancellation(
-                    asyncio.to_thread(
-                        _wa().call_shell_ipc,
-                        "audioMeetingResume",
-                        {
-                            "meetingId": meeting_id,
-                            "captureId": capture_metadata.get("captureId"),
-                            "aecEnabled": bool(current.get("aecEnabled", True)),
-                            "microphoneNativeEndpointIdHash": str(selection.get("microphoneNativeEndpointIdHash", "")),
-                            "renderNativeEndpointIdHash": str(selection.get("renderNativeEndpointIdHash", "")),
-                        },
-                        timeout_seconds=4.0,
-                    )
-                )
-                native_payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
-                if response.get("success"):
-                    ownership.native_capture_started = True
-                    ownership.capture_id = str(native_payload.get("captureId") or "")
-            if pending_cancel is not None:
-                raise pending_cancel
-            if ownership.loss_requested:
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed during Meeting resume.",
-                )
-            if not response.get("success"):
-                ownership.resume_prewarm = False
-                return MeetingCaptureOutcome(
-                    status=503,
-                    payload={"message": str(response.get("fallbackReason") or "Meeting capture resume failed")},
-                )
-
-            ownership.capture_id, sources = _wa()._validated_meeting_native_capture_payload(native_payload)
-            pause_start_ms = int(capture_metadata.get("pauseStartedAtMs") or 0)
-            pause_started_raw = str(capture_metadata.get("pauseStartedAtUtc") or "")
-            try:
-                pause_started = _wa().datetime.fromisoformat(pause_started_raw.replace("Z", "+00:00"))
-                gap_duration_ms = max(
-                    0,
-                    round((_wa().datetime.now(UTC) - pause_started.astimezone(UTC)).total_seconds() * 1000),
-                )
-            except TypeError, ValueError:
-                gap_duration_ms = 0
-            gap_end_ms = pause_start_ms + gap_duration_ms
-            await to_thread_cancellation_barrier(
-                self._meeting_store.add_audio_gap,
-                meeting_id,
-                source="all",
-                started_at_ms=pause_start_ms,
-                ended_at_ms=gap_end_ms,
-                reason="pause",
-            )
-            for source in sources:
-                if isinstance(source, dict):
-                    source["timelineOffsetMs"] = max(int(source.get("timelineOffsetMs", 0) or 0), gap_end_ms)
-
-            live_preview_ref: dict[str, Any] = {"transcriber": None}
-
-            def recorder_callback(source, pcm, _header):
-                return self.on_meeting_pcm(meeting_id, live_preview_ref["transcriber"], source, pcm)
-
-            async with ownership.setup_lock:
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed before Meeting resume persistence.",
-                    )
-                recorder = self._meeting_recorders.get(meeting_id)
-                if recorder is None:
-                    recorder = _wa().MeetingAudioRecorder(
-                        meeting_id,
-                        _wa().data_dir() / "meetings",
-                        self._meeting_store,
-                        sample_rate=int(native_payload.get("sampleRate") or 16_000),
-                        on_pcm=recorder_callback,
-                        on_checkpoint=lambda checkpoint: self.on_meeting_checkpoint(meeting_id, checkpoint),
-                    )
-                else:
-                    recorder.on_pcm = recorder_callback
-                ownership.recorder = recorder
-                try:
-                    recorder.start(sources)
-                except Exception as exc:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="frame_recorder_resume_failed",
-                        message=f"Meeting audio persistence could not resume ({type(exc).__name__}).",
-                    ) from exc
-                self._meeting_recorders[meeting_id] = recorder
-            if ownership.loss_requested:
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed after Meeting resume persistence started.",
-                )
-            timeline_started_at_utc = _wa().datetime.now(UTC).isoformat()
-            live_preview, live_preview_degraded = await _wa()._start_meeting_live_preview_best_effort(
-                self,
-                current,
-                timeline_offsets={"microphone": gap_end_ms, "system": gap_end_ms},
-            )
-            if not await _wa()._adopt_meeting_live_preview(self, ownership, live_preview):
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed during Meeting resume preview setup.",
-                )
-            live_preview_ref["transcriber"] = live_preview
-            for key in ("captureId", "sampleRate", "frameDurationMs", "aecActive", "aecRequested"):
-                if key in native_payload:
-                    capture_metadata[key] = native_payload[key]
-            capture_metadata.pop("pauseStartedAtMs", None)
-            capture_metadata.pop("pauseStartedAtUtc", None)
-            capture_metadata["timelineOffsetMs"] = gap_end_ms
-            capture_metadata["timelineStartedAtUtc"] = timeline_started_at_utc
-            capture_metadata["livePreview"] = _wa()._meeting_live_preview_metadata(
-                current,
-                degraded=live_preview_degraded,
-                error_code="live_stt_resume_failed",
-            )
-            async with ownership.setup_lock:
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed before Meeting resume committed.",
-                    )
-                updated, pending_cancel = await await_with_delayed_cancellation(
-                    asyncio.to_thread(
-                        self._meeting_store.transition,
-                        meeting_id,
-                        "recording",
-                        error_code=("live_stt_resume_failed" if live_preview_degraded else ""),
-                        error_message=(
-                            "Live transcription is unavailable. Durable local audio recording continues."
-                            if live_preview_degraded
-                            else ""
-                        ),
-                        capture_metadata=capture_metadata,
-                    )
-                )
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed while Meeting resume committed.",
-                    )
-            meeting_claim = _wa()._meeting_audio_claim(self, meeting_id)
-            if not await _wa()._mark_meeting_capture_durable_if_owned(self, ownership, meeting_claim):
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed before Meeting resume became durable.",
-                )
-            if pending_cancel is not None:
-                raise pending_cancel
-            self.start_meeting_capture_watchdog(meeting_id, str(capture_metadata.get("captureId") or ""))
-            await self.broadcast(meeting_state_event(updated))
-            if live_preview_degraded:
-                for source in ("microphone", "system"):
-                    await self.broadcast(meeting_live_status_event(meeting_id, source, "degraded", 0))
-            return MeetingCaptureOutcome(
-                status=200,
-                payload={**updated, "apiVersion": REST_API_VERSION},
-            )
-        except asyncio.CancelledError:
-            await _wa()._cleanup_and_release_meeting_capture_barrier(
-                self,
-                ownership,
-                error_code="meeting_resume_canceled",
-                error_message="Meeting resume was interrupted; saved audio remains available.",
-            )
-            raise
-        except _MeetingCaptureSetupError as exc:
-            failed = await _wa()._cleanup_and_release_meeting_capture_barrier(
-                self,
-                ownership,
-                error_code=exc.code,
-                error_message=exc.message,
-            )
-            return MeetingCaptureOutcome(
-                status=exc.status,
-                payload={
-                    "message": (failed or {}).get("errorMessage") or exc.message,
-                    "meeting": failed,
-                    "apiVersion": REST_API_VERSION,
-                },
-            )
-        except Exception as exc:
-            _wa().logger.exception("Paused Meeting resume failed")
-            message = f"Saved meeting audio is intact; capture resume failed ({type(exc).__name__})."
-            failed = await _wa()._cleanup_and_release_meeting_capture_barrier(
-                self,
-                ownership,
-                error_code="meeting_resume_failed",
-                error_message=message,
-            )
-            return MeetingCaptureOutcome(
-                status=503,
-                payload={
-                    "message": (failed or {}).get("errorMessage") or message,
-                    "meeting": failed,
-                    "apiVersion": REST_API_VERSION,
-                },
-            )
-
-    async def _resume_interrupted_meeting_capture(
-        self,
-        meeting_id: str,
-        current: dict[str, Any],
-        ownership: _MeetingCaptureOwnership,
-    ) -> MeetingCaptureOutcome:
-        metadata = dict(current.get("captureMetadata", {}))
-        selection = metadata.get("deviceSelection", {})
-        if not isinstance(selection, dict):
-            selection = {}
-        offset_ms = max(
-            await asyncio.to_thread(self._meeting_store.next_audio_offset_ms, meeting_id, "microphone"),
-            await asyncio.to_thread(self._meeting_store.next_audio_offset_ms, meeting_id, "mic_clean"),
-            await asyncio.to_thread(self._meeting_store.next_audio_offset_ms, meeting_id, "system"),
-        )
-        gap_end_ms = offset_ms + 1
+        """Resume a paused producer or recover an interrupted one under the acquired claim."""
+        meeting_id = ownership.meeting_id
+        stage = "Meeting resume" if paused else "Meeting recovery"
         ownership.failure_state = "interrupted"
         ownership.capture_id = ""
         ownership.native_capture_started = False
@@ -371,205 +141,114 @@ class _WebApiMeetingSessionMixin:
         ownership.cleanup_complete = False
         ownership.identity_settled.set()
         try:
-            async with ownership.setup_lock:
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed before Meeting recovery.",
-                    )
-                await self._pause_idle_mic_prewarm_for_capture()
-                response, pending_cancel = await await_with_delayed_cancellation(
-                    asyncio.to_thread(
-                        _wa().call_shell_ipc,
-                        "audioMeetingResume",
-                        {
-                            "meetingId": meeting_id,
-                            "aecEnabled": bool(current.get("aecEnabled", True)),
-                            "microphoneNativeEndpointIdHash": str(selection.get("microphoneNativeEndpointIdHash", "")),
-                            "renderNativeEndpointIdHash": str(selection.get("renderNativeEndpointIdHash", "")),
-                        },
-                        timeout_seconds=4.0,
-                    )
+            metadata = dict(current.get("captureMetadata", {}))
+            if not paused:
+                # A crash leaves no pause timestamp. Separate the last durable frame
+                # from the new recording with a one-millisecond recovery gap.
+                gap_start_ms = await to_thread_cancellation_barrier(
+                    self._meeting_store.next_audio_offset_ms, meeting_id
                 )
-                native_payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
-                if response.get("success"):
-                    ownership.native_capture_started = True
-                    ownership.capture_id = str(native_payload.get("captureId") or "")
+                gap_end_ms = gap_start_ms + 1
+            async with ownership.setup_lock:
+                ownership.check_admission(f"before {stage}")
+                if not paused:
+                    await self._pause_idle_mic_prewarm_for_capture()
+                response, native, pending_cancel = await ownership.request_native_capture(
+                    "audioMeetingResume", _meeting_resume_payload(meeting_id, current, metadata, paused=paused)
+                )
             if pending_cancel is not None:
                 raise pending_cancel
-            if ownership.loss_requested:
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed during Meeting recovery.",
-                )
+            ownership.check_admission(f"during {stage}")
             if not response.get("success"):
+                if paused:
+                    # The existing paused capture remains available for another resume.
+                    ownership.resume_prewarm = False
+                    return MeetingCaptureOutcome(
+                        status=503,
+                        payload={"message": str(response.get("fallbackReason") or "Meeting capture resume failed")},
+                    )
                 raise _MeetingCaptureSetupError(
                     status=503,
                     code=str(response.get("errorCode") or "meeting_resume_failed"),
                     message=str(response.get("fallbackReason") or "Meeting capture resume failed."),
                 )
-            ownership.capture_id, sources = _wa()._validated_meeting_native_capture_payload(native_payload)
-            for source in sources:
-                if isinstance(source, dict):
-                    source["timelineOffsetMs"] = gap_end_ms
-            live_preview_ref: dict[str, Any] = {"transcriber": None}
-            async with ownership.setup_lock:
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed before Meeting recovery persistence.",
-                    )
-                recorder = _wa().MeetingAudioRecorder(
+            ownership.capture_id, sources = _wa()._validated_meeting_native_capture_payload(native)
+            if paused:
+                gap_start_ms, gap_end_ms = _meeting_pause_interval(metadata)
+                await to_thread_cancellation_barrier(
+                    self._meeting_store.add_audio_gap,
                     meeting_id,
-                    _wa().data_dir() / "meetings",
-                    self._meeting_store,
-                    sample_rate=int(native_payload.get("sampleRate") or 16_000),
-                    on_pcm=lambda source, pcm, _header: self.on_meeting_pcm(
-                        meeting_id,
-                        live_preview_ref["transcriber"],
-                        source,
-                        pcm,
-                    ),
-                    on_checkpoint=lambda checkpoint: self.on_meeting_checkpoint(meeting_id, checkpoint),
+                    source="all",
+                    started_at_ms=gap_start_ms,
+                    ended_at_ms=gap_end_ms,
+                    reason="pause",
                 )
-                ownership.recorder = recorder
-                try:
-                    recorder.start(sources)
-                except Exception as exc:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="frame_recorder_resume_failed",
-                        message=f"Meeting audio persistence could not resume ({type(exc).__name__}).",
-                    ) from exc
-                self._meeting_recorders[meeting_id] = recorder
-            if ownership.loss_requested:
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed after Meeting recovery persistence started.",
-                )
-            timeline_started_at_utc = _wa().datetime.now(UTC).isoformat()
-            live_preview, live_preview_degraded = await _wa()._start_meeting_live_preview_best_effort(
-                self,
-                current,
-                timeline_offsets={"microphone": gap_end_ms, "system": gap_end_ms},
-            )
-            if not await _wa()._adopt_meeting_live_preview(self, ownership, live_preview):
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed during Meeting recovery preview setup.",
-                )
-            live_preview_ref["transcriber"] = live_preview
-            await to_thread_cancellation_barrier(
-                self._meeting_store.add_audio_gap,
-                meeting_id,
-                source="all",
-                started_at_ms=offset_ms,
-                ended_at_ms=gap_end_ms,
-                reason="crash-recovery",
-            )
-            for key in ("captureId", "sampleRate", "frameDurationMs", "aecActive", "aecRequested"):
-                if key in native_payload:
-                    metadata[key] = native_payload[key]
-            metadata["recoveredCaptureAt"] = _wa().datetime.now(UTC).isoformat()
-            metadata.pop("pauseStartedAtMs", None)
-            metadata.pop("pauseStartedAtUtc", None)
-            metadata["timelineOffsetMs"] = gap_end_ms
-            metadata["timelineStartedAtUtc"] = timeline_started_at_utc
-            metadata["livePreview"] = _wa()._meeting_live_preview_metadata(
-                current,
-                degraded=live_preview_degraded,
-                error_code="live_stt_resume_failed",
-            )
+            for source in sources:
+                previous = int(source.get("timelineOffsetMs") or 0) if paused else 0
+                source["timelineOffsetMs"] = max(previous, gap_end_ms)
+
             async with ownership.setup_lock:
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed before Meeting recovery committed.",
-                    )
-                recording, pending_cancel = await await_with_delayed_cancellation(
-                    asyncio.to_thread(
-                        self._meeting_store.transition,
-                        meeting_id,
-                        "recording",
-                        error_code=("live_stt_resume_failed" if live_preview_degraded else ""),
-                        error_message=(
-                            "Live transcription is unavailable. Durable local audio recording continues."
-                            if live_preview_degraded
-                            else ""
-                        ),
-                        capture_metadata=metadata,
-                    )
+                ownership.check_admission(f"before {stage} persistence")
+                callbacks = _start_meeting_recorder(
+                    self,
+                    ownership,
+                    native,
+                    sources,
+                    operation="resume",
+                    recorder=self._meeting_recorders.get(meeting_id) if paused else None,
                 )
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed while Meeting recovery committed.",
-                    )
-            meeting_claim = _wa()._meeting_audio_claim(self, meeting_id)
-            if not await _wa()._mark_meeting_capture_durable_if_owned(self, ownership, meeting_claim):
-                raise _MeetingCaptureSetupError(
-                    status=503,
-                    code="audio_admission_lost",
-                    message="Native audio ownership changed before Meeting recovery became durable.",
+            ownership.check_admission(f"after {stage} persistence started")
+            started_at = _wa().datetime.now(UTC).isoformat()
+            degraded = await callbacks.attach_preview(ownership, current, stage=stage, offset_ms=gap_end_ms)
+            if not paused:
+                await to_thread_cancellation_barrier(
+                    self._meeting_store.add_audio_gap,
+                    meeting_id,
+                    source="all",
+                    started_at_ms=gap_start_ms,
+                    ended_at_ms=gap_end_ms,
+                    reason="crash-recovery",
                 )
+                metadata["recoveredCaptureAt"] = _wa().datetime.now(UTC).isoformat()
+            _update_meeting_capture_metadata(
+                metadata, current, native, offset_ms=gap_end_ms, started_at=started_at, degraded=degraded
+            )
+            recording, pending_cancel = await _commit_meeting_recording(
+                self, ownership, meeting_claim, metadata, stage=stage, degraded=degraded
+            )
             if pending_cancel is not None:
                 raise pending_cancel
-            self.start_meeting_capture_watchdog(meeting_id, str(metadata.get("captureId") or ""))
-            await self.broadcast(meeting_state_event(recording))
-            if live_preview_degraded:
-                for source in ("microphone", "system"):
-                    await self.broadcast(meeting_live_status_event(meeting_id, source, "degraded", 0))
-            return MeetingCaptureOutcome(
-                status=200,
-                payload={**recording, "apiVersion": REST_API_VERSION},
-            )
+            await _publish_meeting_recording(self, meeting_id, ownership.capture_id, recording, degraded=degraded)
+            return MeetingCaptureOutcome(status=200, payload={**recording, "apiVersion": REST_API_VERSION})
         except asyncio.CancelledError:
             await _wa()._cleanup_and_release_meeting_capture_barrier(
                 self,
                 ownership,
                 error_code="meeting_resume_canceled",
                 error_message="Meeting resume was interrupted; saved audio remains available.",
+                claim=meeting_claim,
             )
             raise
         except _MeetingCaptureSetupError as exc:
-            failed = await _wa()._cleanup_and_release_meeting_capture_barrier(
-                self,
-                ownership,
-                error_code=exc.code,
-                error_message=exc.message,
-            )
-            return MeetingCaptureOutcome(
-                status=exc.status,
-                payload={
-                    "message": (failed or {}).get("errorMessage") or exc.message,
-                    "meeting": failed,
-                    "apiVersion": REST_API_VERSION,
-                },
-            )
+            failure = exc
         except Exception as exc:
-            _wa().logger.exception("Interrupted Meeting resume failed")
-            message = f"Saved meeting audio is intact; capture resume failed ({type(exc).__name__})."
-            failed = await _wa()._cleanup_and_release_meeting_capture_barrier(
-                self,
-                ownership,
-                error_code="meeting_resume_failed",
-                error_message=message,
-            )
-            return MeetingCaptureOutcome(
+            _wa().logger.error("{} failed (error_type={})", stage, type(exc).__name__)
+            failure = _MeetingCaptureSetupError(
                 status=503,
-                payload={
-                    "message": (failed or {}).get("errorMessage") or message,
-                    "meeting": failed,
-                    "apiVersion": REST_API_VERSION,
-                },
+                code="meeting_resume_failed",
+                message=f"Saved meeting audio is intact; capture resume failed ({type(exc).__name__}).",
             )
+        failed = await _wa()._cleanup_and_release_meeting_capture_barrier(
+            self, ownership, error_code=failure.code, error_message=failure.message, claim=meeting_claim
+        )
+        return MeetingCaptureOutcome(
+            status=failure.status,
+            payload={
+                "message": (failed or {}).get("errorMessage") or failure.message,
+                "meeting": failed,
+                "apiVersion": REST_API_VERSION,
+            },
+        )
 
     async def _settle_meeting_capture_command(
         self,
@@ -767,18 +446,11 @@ class _WebApiMeetingSessionMixin:
                     return MeetingCaptureOutcome(status=409, payload={"message": str(exc)})
             else:
                 if command == "audioMeetingPause":
-                    offsets: list[int] = []
-                    for source in ("microphone", "mic_clean", "system"):
-                        offset, offset_cancel = await await_with_delayed_cancellation(
-                            asyncio.to_thread(
-                                self._meeting_store.next_audio_offset_ms,
-                                meeting_id,
-                                source,
-                            )
-                        )
-                        offsets.append(offset)
-                        pending_cancel = pending_cancel or offset_cancel
-                    capture_metadata["pauseStartedAtMs"] = max(offsets)
+                    offset, offset_cancel = await await_with_delayed_cancellation(
+                        asyncio.to_thread(self._meeting_store.next_audio_offset_ms, meeting_id)
+                    )
+                    pending_cancel = pending_cancel or offset_cancel
+                    capture_metadata["pauseStartedAtMs"] = offset
                     capture_metadata["pauseStartedAtUtc"] = _wa().datetime.now(UTC).isoformat()
                 try:
 

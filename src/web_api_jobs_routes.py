@@ -162,7 +162,7 @@ class _WebApiJobsRoutesMixin:
         if task is None:
             _wa().logger.warning("Skipping auto-summary without an owning asyncio task: {}", rec.id)
             return None
-        if not self._register_summary_task(rec.id, task):
+        if not self._register_summary_task(rec.id, task, unregister_on_done=False):
             _wa().logger.info("Skipping duplicate auto-summary for transcript {}", rec.id)
             return None
         return task

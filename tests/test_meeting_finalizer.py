@@ -17,7 +17,7 @@ import pytest
 from src import database
 from src.core.provider_audio_formats import AudioInputFormat, AudioSelectionMode
 from src.data.meeting_store import MeetingCreate, MeetingStore
-from src.data.transcript_artifact_store import AttemptState
+from src.data.transcript_artifact_store import AttemptState, StageUnit
 from src.meeting_analysis import build_analysis_prompt, parse_and_validate_analysis
 from src.meeting_audio_retention import compact_ready_meeting_audio
 from src.meeting_finalizer import MeetingFinalizer, PreparedMeetingTrack
@@ -461,7 +461,17 @@ async def test_finalizer_accepts_one_silent_canonical_track(
     async def progress(status, amount):
         updates.append((status, amount))
 
-    result = await finalizer.run(meeting["id"], progress)
+    main_thread = threading.get_ident()
+    replace_segments = store.replace_segments
+
+    def write_segments(*args, **kwargs):
+        assert threading.get_ident() != main_thread
+        return replace_segments(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "replace_segments", write_segments)
+        patch.setattr(store, "detail", lambda *_args: pytest.fail("unnecessary detail read without analysis"))
+        result = await finalizer.run(meeting["id"], progress)
     detail = store.detail(meeting["id"])
 
     assert result["state"] == "ready"
@@ -1009,32 +1019,28 @@ def test_analysis_prompt_treats_title_notes_and_transcript_as_untrusted_json():
     assert json.dumps(attack, ensure_ascii=False) in prompt
 
 
-def test_echo_deduplication_prefers_system_but_keeps_real_overlap():
-    segments = [
-        {
-            "id": "mic-echo",
-            "source": "microphone",
-            "startMs": 100,
-            "endMs": 2_000,
-            "text": "We approved the September launch date.",
-        },
-        {
-            "id": "system",
-            "source": "system",
-            "startMs": 150,
-            "endMs": 2_050,
-            "text": "We approved the September launch date",
-        },
-        {
-            "id": "mic-real",
-            "source": "microphone",
-            "startMs": 500,
-            "endMs": 1_700,
-            "text": "I will send the customer brief tomorrow.",
-        },
-    ]
+@pytest.mark.parametrize("system_start", [50, 100, 150])
+def test_echo_deduplication_prefers_system_but_keeps_real_overlap(system_start):
+    echo = StageUnit("microphone", 100, 2_000, "We approved the September launch date.")
+    system = StageUnit("system", system_start, 2_050, "we approved the September launch date")
+    reply = StageUnit("microphone", 500, 1_700, "I will send the customer brief tomorrow.", speaker_key=0)
+    segments = [echo, system, reply]
     result = MeetingFinalizer._remove_cross_track_echoes(segments)
-    assert {item["id"] for item in result} == {"system", "mic-real"}
+    assert result == [system, reply]
+    assert result[1] is reply
+
+
+def test_echo_sweep_preserves_boundaries_and_original_order():
+    text = "Exact same words"
+    system = StageUnit("system", 350, 1_350, text)
+    at_threshold = StageUnit("microphone", 0, 1_000, text)
+    below_threshold = StageUnit("microphone", 701, 1_701, text)
+    short = StageUnit("microphone", 500, 900, "Yes")
+    mixed = StageUnit("mixed", 0, 1_000, text)
+    empty = StageUnit("microphone", 600, 600, text)
+    short_system = StageUnit("system", 500, 900, "Yes")
+    keep = [below_threshold, short, mixed, empty, system, short_system]
+    assert MeetingFinalizer._remove_cross_track_echoes([at_threshold, *keep]) == keep
 
 
 def test_echo_deduplication_sweep_skips_non_overlapping_pairs(monkeypatch):
@@ -1051,27 +1057,11 @@ def test_echo_deduplication_sweep_skips_non_overlapping_pairs(monkeypatch):
         "_cross_track_segments_are_echoes",
         staticmethod(counted),
     )
-    segments: list[dict[str, object]] = []
+    segments: list[StageUnit] = []
     for index in range(2_000):
         start = index * 2_000
-        segments.extend(
-            [
-                {
-                    "id": f"system-{index}",
-                    "source": "system",
-                    "startMs": start,
-                    "endMs": start + 500,
-                    "text": "A sufficiently long system sentence",
-                },
-                {
-                    "id": f"mic-{index}",
-                    "source": "microphone",
-                    "startMs": start + 500,
-                    "endMs": start + 1_000,
-                    "text": "A sufficiently long microphone sentence",
-                },
-            ]
-        )
+        segments.append(StageUnit("system", start, start + 500, "A sufficiently long system sentence"))
+        segments.append(StageUnit("microphone", start + 500, start + 1_000, "A sufficiently long microphone sentence"))
 
     assert MeetingFinalizer._remove_cross_track_echoes(segments) == segments
     assert comparisons == 0

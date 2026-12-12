@@ -208,30 +208,8 @@ def test_installer_timing_tracks_children_and_scopes_destructive_cleanup() -> No
     assert "outsideTimedIntervals = $true" in timing
 
 
-def _create_directory_reparse_point(link: Path, target: Path) -> None:
-    try:
-        os.symlink(target, link, target_is_directory=True)
-        return
-    except NotImplementedError, OSError:
-        pass
-    cmd = shutil.which("cmd.exe")
-    if not cmd:
-        pytest.skip("directory symlinks and Windows junctions are unavailable")
-    result = subprocess.run(
-        [cmd, "/d", "/c", "mklink", "/J", str(link), str(target)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if result.returncode != 0 or not link.exists():
-        pytest.skip(f"directory symlinks and junctions are unavailable: {result.stderr}")
-
-
 @pytest.mark.skipif(os.name != "nt", reason="Windows reparse-point behavior")
-def test_timing_rejects_a_reparse_ancestor_before_creating_scratch(
-    tmp_path: Path,
-) -> None:
+def test_timing_rejects_a_reparse_ancestor_before_creating_scratch(tmp_path: Path, create_directory_link) -> None:
     powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     if not powershell:
         pytest.skip("PowerShell is not available on this host")
@@ -239,7 +217,7 @@ def test_timing_rejects_a_reparse_ancestor_before_creating_scratch(
     external = tmp_path / "external"
     fake_repo.mkdir()
     external.mkdir()
-    _create_directory_reparse_point(fake_repo / "tmp", external)
+    create_directory_link(fake_repo / "tmp", external)
 
     completed = subprocess.run(
         [

@@ -2,6 +2,9 @@
 
 - Runtime data belongs under `SCRIBER_DATA_DIR`, not the install directory.
 - Legacy runtime data migration must not overwrite existing app-data files.
+- Worker-local SQLite stores use `ThreadLocalSQLiteStore`. Protect the
+  full transaction against concurrent shutdown. Closing a store retires
+  cached connections on all worker threads, including idle ones.
 - Explicit Voice Library enrollment must use the existing private
   `audioCaptureStart`/`audioCaptureStop` Rust/WASAPI path under the shared
   native-audio admission lease. Capture mono 16 kHz PCM into a short bounded
@@ -161,7 +164,10 @@
   source-media duration into StageResult evidence for source-free recovery.
   Older completed attempts may promote only a placeholder duration through the
   artifact store after revalidating the exact attempt and canonical head; never
-  rewrite content or a non-placeholder duration there.
+  rewrite content or a non-placeholder duration there. A newly inserted
+  provider result can reuse the validated units and detached evidence
+  already written. Reloaded results still require validation, including
+  checksums and binding to the frozen route on recovery.
   Each canonical segment has stable identity, integer-millisecond start/end,
   timing and speaker origin, and alignment quality. New citations bind both
   artifact id and stable segment id.

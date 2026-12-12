@@ -18,7 +18,7 @@ vi.mock("@/contexts/WebSocketContext", () => ({
     return { isConnected: true };
   },
 }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 
 type ToastOptions = { title: ReactNode; description: ReactNode; action: ReactElement };
 

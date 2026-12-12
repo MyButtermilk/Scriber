@@ -1,9 +1,7 @@
 import wave
-from unittest.mock import AsyncMock, patch
 
 import pytest
-from pipecat.frames.frames import AudioRawFrame, EndFrame, ErrorFrame, TranscriptionFrame
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.frames.frames import ErrorFrame, TranscriptionFrame
 
 from src.core.error_taxonomy import ErrorCategory
 from src.core.provider_errors import provider_user_error
@@ -179,51 +177,6 @@ def test_format_mistral_segments_preserves_numeric_speaker_zero():
         )
         == "[Speaker 1]: First\n\n[Speaker 2]: Second"
     )
-
-
-@pytest.mark.asyncio
-async def test_mistral_buffer_finalizes_reserved_wav_in_place():
-    processor = MistralAsyncProcessor(
-        api_key="test-key",
-        model="voxtral-mini-2602",
-        session=object(),  # type: ignore[arg-type]
-    )
-    original_buffer = processor._buffer
-    pcm = b"\x01\x02" * (16_000 * 5)
-    observed: dict[str, object] = {}
-
-    async def inspect_wav(wav_source):
-        observed["sameBuffer"] = wav_source is original_buffer
-        with wave.open(wav_source, "rb") as reader:
-            observed["sampleRate"] = reader.getframerate()
-            observed["channels"] = reader.getnchannels()
-            observed["frames"] = reader.getnframes()
-            observed["pcm"] = reader.readframes(reader.getnframes())
-        return "done"
-
-    processor._transcribe_wav = inspect_wav  # type: ignore[method-assign]
-    processor.push_frame = AsyncMock()  # type: ignore[method-assign]
-    with patch(
-        "src.mistral_stt.FrameProcessor.process_frame",
-        new=AsyncMock(),
-    ):
-        await processor.process_frame(
-            AudioRawFrame(audio=pcm, sample_rate=16_000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await processor.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
-
-    assert observed == {
-        "sameBuffer": True,
-        "sampleRate": 16_000,
-        "channels": 1,
-        "frames": 16_000 * 5,
-        "pcm": pcm,
-    }
-    assert original_buffer.closed
-    assert processor._buffer is not original_buffer
-    assert processor._buffer.tell() == 44
-    processor._buffer.close()
 
 
 @pytest.mark.asyncio

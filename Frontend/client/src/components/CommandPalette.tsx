@@ -26,7 +26,7 @@ import {
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { presentLiveMicControlFailure, requestLiveMicStart, requestLiveMicStop } from "@/lib/live-mic-control";
 import { createLiveMicSessionMessageGate, createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
 import type { BackendStateResponse, SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
@@ -68,7 +68,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const nativeCleanupPendingRef = useRef(false);
   const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
   const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
-  const { toast } = useToast();
   const { checkNow: checkBackendStatus } = useBackendActions();
   const { formatDate: formatLocalizedDate, t } = useI18n();
 
@@ -206,12 +205,11 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   // cmdk filtering is disabled so server-ranked transcript matches (often in
   // content only) are never hidden or reordered. The small static command
   // lists are filtered here instead.
-  const matchesSearch = (label: string, keywords: readonly string[] = []) => {
+  const searchTokens = foldSearchText(trimmedSearch).split(/\s+/);
+  const matchesSearch = (label: string, keywords: readonly string[]) => {
     if (!trimmedSearch) return true;
     const haystack = foldSearchText([label, ...keywords].join(" "));
-    return foldSearchText(trimmedSearch)
-      .split(/\s+/)
-      .every((token) => haystack.includes(token));
+    return searchTokens.every((token) => haystack.includes(token));
   };
 
   const navigationItems: Array<{ path: string; label: string; icon: LucideIcon; keywords: string[] }> = [

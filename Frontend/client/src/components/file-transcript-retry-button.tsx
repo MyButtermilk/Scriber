@@ -12,7 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -30,7 +30,6 @@ export function FileTranscriptRetryButton({
   resumeAvailable?: boolean;
 }) {
   const { t } = useI18n();
-  const { toast } = useToast();
   const client = useQueryClient();
   const [, setLocation] = useLocation();
   const busy = useRef(false);

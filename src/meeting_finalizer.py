@@ -36,24 +36,24 @@ from src.data.transcript_artifact_store import (
     AttemptRecord,
     AttemptState,
     CanonicalSegment,
+    RecoveryBundle,
     StageUnit,
+    TrackRecoveryBundle,
     TranscriptArtifactStore,
 )
 from src.meeting_analysis import MEETING_ANALYSIS_SCHEMA_VERSION, analyze_meeting
 from src.meeting_audio_retention import (
     compact_ready_meeting_audio,
+    full_reprocess_metadata,
     retained_mix_path,
     retained_mix_source,
 )
 from src.meeting_finalizer_audio import PreparedMeetingTrack, _MeetingFinalizerAudioMixin
+from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.media_tools import require_media_tool as require_media_tool
 from src.runtime.subprocess_utils import (
     communicate_or_kill_on_cancel as communicate_or_kill_on_cancel,
-)
-from src.runtime.subprocess_utils import (
     hidden_subprocess_kwargs as hidden_subprocess_kwargs,
-)
-from src.runtime.subprocess_utils import (
     read_stream_limited as read_stream_limited,
 )
 from src.speaker_diarization import DiarizationIneligibleError, diarization_component_installed
@@ -71,33 +71,6 @@ ProgressCallback = Callable[[str, float], Awaitable[None]]
 _ATTEMPT_LEASE_TTL_SECONDS = 1_800.0
 _ATTEMPT_LEASE_HEARTBEAT_SECONDS = 300.0
 _ATTEMPT_LEASE_RETRY_DELAYS_SECONDS = (0.0, 0.5, 2.0)
-
-
-async def _await_thread_result(
-    function: Callable[..., Any], *args: Any, **kwargs: Any
-) -> tuple[Any, asyncio.CancelledError | None]:
-    """Observe a started SQLite/canonicalization worker before unwinding."""
-    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    pending_cancel: asyncio.CancelledError | None = None
-    while not worker.done():
-        try:
-            await asyncio.shield(worker)
-        except asyncio.CancelledError as exc:
-            pending_cancel = exc
-    try:
-        result = worker.result()
-    except BaseException:
-        if pending_cancel is not None:
-            raise pending_cancel from None
-        raise
-    return result, pending_cancel
-
-
-async def _durable_thread_call(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    result, pending_cancel = await _await_thread_result(function, *args, **kwargs)
-    if pending_cancel is not None:
-        raise pending_cancel
-    return result
 
 
 class MeetingFinalizer(_MeetingFinalizerAudioMixin):
@@ -150,7 +123,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
 
     @staticmethod
     def _ensure_transcript_parent(meeting: dict[str, Any]) -> None:
-        if database.get_transcript(str(meeting["id"])) is not None:
+        if database.transcript_exists_or_raise(str(meeting["id"])):
             return
         created_at = str(meeting.get("createdAt") or meeting.get("startedAt") or "")
         database.save_transcript(
@@ -175,13 +148,8 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
     def _frozen_meeting_route(self, meeting: dict[str, Any]):
         status = self.speaker_diarizer.status() if self.speaker_diarizer is not None else {}
         provider = str(meeting["finalProvider"])
-        metadata = meeting.get("captureMetadata")
-        reprocess_model = (
-            str(metadata.get("reprocessFinalModel") or "").strip()
-            if isinstance(metadata, dict) and metadata.get("reprocessKind") == "full_transcript"
-            else ""
-        )
-        route_args = {
+        reprocess_model = str(full_reprocess_metadata(meeting).get("reprocessFinalModel") or "").strip()
+        route_args: dict[str, Any] = {
             "workload": "meeting",
             "provider": provider,
             "source_track": "meeting_tracks",
@@ -261,7 +229,9 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         actual = evidence.get("sourceAudio") if isinstance(evidence, dict) else None
         return actual == cls._track_audio_evidence(track)
 
-    def _begin_artifact_attempt(self, meeting: dict[str, Any]) -> tuple[AttemptRecord, str, Any | None, dict[str, Any]]:
+    def _begin_artifact_attempt(
+        self, meeting: dict[str, Any]
+    ) -> tuple[AttemptRecord, str, RecoveryBundle | TrackRecoveryBundle | None, dict[str, Any]]:
         owner = f"meeting-{uuid4().hex}"
         frozen_route = self._frozen_meeting_route(meeting)
         expected_route = frozen_route.snapshot_draft()
@@ -350,8 +320,8 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         attached to the new request merely because its provider name matches.
         """
 
-        metadata = meeting.get("captureMetadata")
-        if not isinstance(metadata, dict) or metadata.get("reprocessKind") != "full_transcript":
+        metadata = full_reprocess_metadata(meeting)
+        if not metadata:
             return True
         requested_raw = str(metadata.get("reprocessRequestedAt") or "").strip()
         created_raw = str(getattr(attempt, "created_at", "") or "").strip()
@@ -419,8 +389,10 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
 
     async def _begin_artifact_attempt_async(
         self, meeting: dict[str, Any]
-    ) -> tuple[AttemptRecord, str, Any | None, dict[str, Any]]:
-        result, pending_cancel = await _await_thread_result(self._begin_artifact_attempt, meeting)
+    ) -> tuple[AttemptRecord, str, RecoveryBundle | TrackRecoveryBundle | None, dict[str, Any]]:
+        result, pending_cancel = await await_with_delayed_cancellation(
+            asyncio.to_thread(self._begin_artifact_attempt, meeting)
+        )
         if pending_cancel is not None:
             attempt, owner, _recovery, _route = result
             # Let run()'s finally block release the lease after the worker has
@@ -595,13 +567,15 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         return artifact.segments
 
     async def _commit_artifact_async(self, **kwargs: Any) -> tuple[CanonicalSegment, ...]:
-        result, pending_cancel = await _await_thread_result(self._commit_artifact, **kwargs)
+        result, pending_cancel = await await_with_delayed_cancellation(
+            asyncio.to_thread(self._commit_artifact, **kwargs)
+        )
         if pending_cancel is not None:
             logger.debug("Cancellation arrived after Meeting canonical commit; completing finalization")
         return result
 
     async def run(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
-        self._active_attempt_lease: tuple[str, str] | None = None
+        self._active_attempt_lease = None
         try:
             return await self._run_impl(meeting_id, progress)
         finally:
@@ -611,14 +585,14 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             if lease is not None:
                 attempt_id, owner = lease
                 try:
-                    current = await _durable_thread_call(self.artifact_store.require_attempt, attempt_id)
+                    current = await to_thread_cancellation_barrier(self.artifact_store.require_attempt, attempt_id)
                     if current.lease_owner == owner and current.state not in {
                         AttemptState.COMPLETED,
                         AttemptState.SUPERSEDED,
                         AttemptState.FAILED,
                         AttemptState.CANCELED,
                     }:
-                        await _durable_thread_call(
+                        await to_thread_cancellation_barrier(
                             self.artifact_store.release_attempt_lease,
                             attempt_id,
                             owner=owner,
@@ -630,18 +604,17 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     pass
 
     async def _run_impl(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
-        meeting = self.store.get(meeting_id)
+        meeting = await asyncio.to_thread(self.store.get, meeting_id)
         await progress("Preparing durable audio", 0.05)
         tracks: dict[str, PreparedMeetingTrack] = {}
-        metadata = meeting.get("captureMetadata") or {}
-        full_reprocess = isinstance(metadata, dict) and metadata.get("reprocessKind") == "full_transcript"
+        full_reprocess = bool(full_reprocess_metadata(meeting))
         if full_reprocess:
             tracks = await self._prepare_tracks_from_retained_archive(meeting_id)
         if not tracks:
             raw = await asyncio.to_thread(self._validated_chunks, meeting_id, "microphone")
             clean = await asyncio.to_thread(self._validated_chunks, meeting_id, "mic_clean")
             if raw or clean:
-                gaps = self.store.audio_gaps(meeting_id) if raw and clean else []
+                gaps = await asyncio.to_thread(self.store.audio_gaps, meeting_id) if raw and clean else []
                 chunks, inputs = self._microphone_chunk_plan(raw, clean, gaps)
                 source = "mic_clean" if inputs == ("mic_clean",) else "microphone"
                 track = await self._prepare_lossless_track(meeting_id, source, chunks)
@@ -665,7 +638,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             ("mixed", "mixed"),
         )
         transcription_tracks = {public: tracks[source] for public, source in source_mapping if source in tracks}
-        committed_segments = await _durable_thread_call(
+        committed_segments = await to_thread_cancellation_barrier(
             self._completed_artifact_for_current_finalization, meeting, transcription_tracks
         )
         if committed_segments is not None:
@@ -676,29 +649,33 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 committed_segments,
                 progress,
             )
-        attempt, owner, recovery, execution_route = await self._begin_artifact_attempt_async(meeting)
-        await self._start_attempt_lease_heartbeat(attempt.id, owner)
-        recovered_stage = getattr(recovery, "stage_result", None)
-        track_results = list(getattr(recovery, "track_results", ()))
-        if not track_results:
-            track_results = list(await _durable_thread_call(self.artifact_store.list_track_stage_results, attempt.id))
-        track_derivations = list(getattr(recovery, "track_derivations", ()))
-        if not track_derivations:
-            track_derivations = list(await _durable_thread_call(self.artifact_store.list_track_derivations, attempt.id))
-        canonical_units: list[StageUnit] = []
-        recovered_sources = {item.source_track for item in track_results}
-        audio_identity_changed = (
-            bool(recovered_stage is not None and not track_results)
-            or any(
-                source not in transcription_tracks
-                or not self._track_result_matches_audio(result, transcription_tracks[source])
-                for source, result in ((item.source_track, item) for item in track_results)
-            )
-            or any(source not in recovered_sources for source in transcription_tracks if recovered_stage is not None)
-        )
-        if audio_identity_changed:
+        # A retry may recover a different attempt. Validate each one's audio
+        # before reusing paid results, and never query track rows for a new job.
+        for retry in (False, True):
+            attempt, owner, recovery, execution_route = await self._begin_artifact_attempt_async(meeting)
+            await self._start_attempt_lease_heartbeat(attempt.id, owner)
+            if isinstance(recovery, RecoveryBundle):
+                recovered_stage = recovery.stage_result
+                track_results = list(
+                    await to_thread_cancellation_barrier(self.artifact_store.list_track_stage_results, attempt.id)
+                )
+                track_derivations = list(
+                    await to_thread_cancellation_barrier(self.artifact_store.list_track_derivations, attempt.id)
+                )
+            else:
+                recovered_stage = None
+                track_results = list(recovery.track_results) if recovery else []
+                track_derivations = list(recovery.track_derivations) if recovery else []
+
+            by_source = {item.source_track: item for item in track_results}
+            if (recovered_stage is None or by_source.keys() == transcription_tracks.keys()) and all(
+                source in transcription_tracks
+                and self._track_result_matches_audio(result, transcription_tracks[source])
+                for source, result in by_source.items()
+            ):
+                break
             await self._stop_attempt_lease_heartbeat()
-            await _durable_thread_call(
+            await to_thread_cancellation_barrier(
                 self.artifact_store.transition_attempt,
                 attempt.id,
                 expected_state=attempt.state,
@@ -706,27 +683,17 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 new_state=AttemptState.FAILED,
                 lease_owner=owner,
                 error_code="source_audio_identity_changed",
-                error_message=("Prepared Meeting audio changed after the persisted provider result."),
+                error_message="Prepared Meeting audio changed after the persisted provider result.",
             )
             self._active_attempt_lease = None
-            attempt, owner, recovery, execution_route = await self._begin_artifact_attempt_async(meeting)
-            await self._start_attempt_lease_heartbeat(attempt.id, owner)
-            recovered_stage = getattr(recovery, "stage_result", None)
-            track_results = list(getattr(recovery, "track_results", ()))
-            if not track_results:
-                track_results = list(
-                    await _durable_thread_call(self.artifact_store.list_track_stage_results, attempt.id)
-                )
-            track_derivations = list(getattr(recovery, "track_derivations", ()))
-            if not track_derivations:
-                track_derivations = list(
-                    await _durable_thread_call(self.artifact_store.list_track_derivations, attempt.id)
-                )
+            if retry:
+                raise ValueError("Prepared Meeting audio changed after the persisted provider result.")
+
+        canonical_units: list[StageUnit] = []
         empty_sources: list[str] = []
         if recovered_stage is not None:
             canonical_units = list(recovered_stage.units)
         else:
-            by_source = {item.source_track: item for item in track_results}
             derivation_by_source = {
                 item.source_track: item
                 for item in track_derivations
@@ -823,7 +790,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                         raise ValueError(
                             f"The final transcription provider returned unusable empty {source} transcript segments."
                         )
-                    track_result = await _durable_thread_call(
+                    track_result = await to_thread_cancellation_barrier(
                         self.artifact_store.persist_track_stage_result,
                         attempt.id,
                         source_track=source,
@@ -886,7 +853,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     if fallback_segments:
                         selected_units = list(stage_units_from_local_segments(fallback_segments, source_track=source))
                         diarizer_status = self.speaker_diarizer.status()
-                        derivation = await _durable_thread_call(
+                        derivation = await to_thread_cancellation_barrier(
                             self.artifact_store.persist_track_derivation,
                             attempt.id,
                             parent_stage_result_id=track_result.id,
@@ -914,39 +881,8 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             raise ValueError(
                 f"The final transcription provider returned no speech on any canonical Meeting track ({empty_label})."
             )
-        echo_candidates = [
-            {
-                "id": unit.provider_native_id or f"stage-{index}",
-                "source": unit.source_track,
-                "providerSegmentId": unit.provider_native_id,
-                "speakerKey": unit.speaker_key,
-                "speakerLabel": unit.speaker_label,
-                "startMs": unit.start_ms,
-                "endMs": unit.end_ms,
-                "text": unit.text,
-                "timingOrigin": unit.timing_origin,
-                "speakerOrigin": unit.speaker_origin,
-                "alignmentQuality": str(getattr(unit.alignment_quality, "value", unit.alignment_quality)),
-            }
-            for index, unit in enumerate(canonical_units)
-        ]
-        echo_candidates = self._remove_cross_track_echoes(echo_candidates)
-        echo_candidates.sort(key=lambda item: (item["startMs"], 0 if item["source"] == "microphone" else 1))
-        canonical_units = [
-            StageUnit(
-                source_track=item["source"],
-                start_ms=item["startMs"],
-                end_ms=item["endMs"],
-                text=item["text"],
-                speaker_key=item.get("speakerKey"),
-                speaker_label=item.get("speakerLabel", ""),
-                timing_origin=item.get("timingOrigin", "provider"),
-                speaker_origin=item.get("speakerOrigin", "none"),
-                alignment_quality=item.get("alignmentQuality", "estimated"),
-                provider_native_id=item.get("providerSegmentId", ""),
-            )
-            for item in echo_candidates
-        ]
+        canonical_units = self._remove_cross_track_echoes(canonical_units)
+        canonical_units.sort(key=lambda unit: (unit.start_ms, unit.source_track != "microphone"))
         artifact_segments = await self._commit_artifact_async(
             attempt=attempt,
             owner=owner,
@@ -1002,11 +938,9 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             }
             for segment in artifact_segments
         ]
-        capture_metadata = meeting.get("captureMetadata")
-        is_full_reprocess = bool(
-            isinstance(capture_metadata, dict) and capture_metadata.get("reprocessKind") == "full_transcript"
-        )
-        self.store.replace_segments(
+        is_full_reprocess = bool(full_reprocess_metadata(meeting))
+        await to_thread_cancellation_barrier(
+            self.store.replace_segments,
             meeting_id,
             "canonical",
             projected,
@@ -1018,77 +952,89 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             await progress("Building local speaker profiles", 0.76)
             await self._apply_speaker_intelligence(meeting_id, tracks)
 
-        if not meeting.get("autoAnalyze", True):
-            detail = self.store.detail(meeting_id)
-            await asyncio.to_thread(self._publish_global_transcript, meeting, detail, {})
-            ready = self.store.transition(meeting_id, "ready")
-            await self._compact_ready_audio(meeting_id)
-            await progress("Transcript ready; analysis is available on demand", 1.0)
-            return ready
+        if meeting.get("autoAnalyze", True):
+            await to_thread_cancellation_barrier(self.store.transition, meeting_id, "analyzing")
+            await progress("Generating cited decisions and action items", 0.8)
+            detail = await asyncio.to_thread(self.store.detail, meeting_id)
 
-        self.store.transition(meeting_id, "analyzing")
-        await progress("Generating cited decisions and action items", 0.8)
-        detail = self.store.detail(meeting_id)
+            async def analysis_progress(status: str, fraction: float) -> None:
+                await progress(status, 0.8 + 0.18 * fraction)
+
+            ready = await self.analyze_and_publish(
+                self.store,
+                meeting,
+                detail["segments"],
+                detail["notes"],
+                generate=self.text_generator,
+                on_progress=analysis_progress,
+            )
+            message = "Meeting ready"
+        else:
+            ready = await to_thread_cancellation_barrier(self._publish_ready, self.store, meeting)
+            message = "Transcript ready; analysis is available on demand"
+        await self._compact_ready_audio(meeting_id)
+        await progress(message, 1.0)
+        return ready
+
+    @classmethod
+    async def analyze_and_publish(
+        cls,
+        store: MeetingStore,
+        meeting: dict[str, Any],
+        segments: list[dict[str, Any]],
+        notes: list[dict[str, Any]],
+        *,
+        generate: Callable[..., Awaitable[str]],
+        on_progress: ProgressCallback,
+    ) -> dict[str, Any]:
+        """Run automatic and on-demand analysis with the same cache and commit boundary."""
+        meeting_id, model = meeting["id"], meeting["analysisModel"]
+        cache_key = {"model": model, "schema_version": MEETING_ANALYSIS_SCHEMA_VERSION}
 
         async def cache_get(stage: str, digest: str) -> dict[str, Any] | None:
             return await asyncio.to_thread(
-                self.store.get_analysis_chunk,
-                meeting_id,
-                stage=stage,
-                input_sha256=digest,
-                model=meeting["analysisModel"],
-                schema_version=MEETING_ANALYSIS_SCHEMA_VERSION,
+                store.get_analysis_chunk, meeting_id, stage=stage, input_sha256=digest, **cache_key
             )
 
         async def cache_put(stage: str, digest: str, payload: dict[str, Any]) -> None:
-            await asyncio.to_thread(
-                self.store.put_analysis_chunk,
-                meeting_id,
-                stage=stage,
-                input_sha256=digest,
-                model=meeting["analysisModel"],
-                schema_version=MEETING_ANALYSIS_SCHEMA_VERSION,
-                payload=payload,
+            await to_thread_cancellation_barrier(
+                store.put_analysis_chunk, meeting_id, stage=stage, input_sha256=digest, payload=payload, **cache_key
             )
-
-        async def analysis_progress(status: str, fraction: float) -> None:
-            await progress(status, 0.8 + 0.18 * fraction)
 
         analysis = await analyze_meeting(
             meeting["title"],
-            detail["segments"],
-            detail["notes"],
-            model=meeting["analysisModel"],
-            generate=self.text_generator,
+            segments,
+            notes,
+            model=model,
+            generate=generate,
             cache_get=cache_get,
             cache_put=cache_put,
-            on_progress=analysis_progress,
+            on_progress=on_progress,
             fallback_language=str(meeting.get("language") or ""),
         )
-        self.store.save_output(
-            meeting_id,
-            kind="analysis",
-            schema_version="1",
-            payload=analysis,
-            transcript_revision="canonical",
-            provider=meeting["analysisModel"],
-        )
-        await asyncio.to_thread(self._publish_global_transcript, meeting, self.store.detail(meeting_id), analysis)
-        ready = self.store.transition(meeting_id, "ready")
-        await self._compact_ready_audio(meeting_id)
-        await progress("Meeting ready", 1.0)
-        return ready
+        return await to_thread_cancellation_barrier(cls._publish_ready, store, meeting, analysis)
 
     async def _compact_ready_audio(self, meeting_id: str) -> None:
         try:
-            await _durable_thread_call(compact_ready_meeting_audio, self.store, self.audio_root, meeting_id)
+            await to_thread_cancellation_barrier(compact_ready_meeting_audio, self.store, self.audio_root, meeting_id)
         except Exception as exc:
             # Ready is already durable. Startup can finish interrupted cleanup.
             logger.warning("Meeting audio cleanup deferred for {}: {}", meeting_id, type(exc).__name__)
 
     @staticmethod
-    def _publish_global_transcript(meeting: dict[str, Any], detail: dict[str, Any], analysis: dict[str, Any]) -> None:
-        summary = str(analysis.get("executiveSummary") or "")
+    def _publish_ready(
+        store: MeetingStore, meeting: dict[str, Any], analysis: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        if analysis is not None:
+            store.save_output(
+                meeting["id"],
+                kind="analysis",
+                schema_version=MEETING_ANALYSIS_SCHEMA_VERSION,
+                payload=analysis,
+                transcript_revision="canonical",
+                provider=meeting["analysisModel"],
+            )
+        summary = str((analysis or {}).get("executiveSummary") or "")
         existing = database.get_transcript(str(meeting["id"]))
         if existing is not None and str(existing.get("content") or "").strip():
             # CanonicalArtifactStore already owns content, preview, duration,
@@ -1102,7 +1048,13 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 summary=summary,
                 step="Ready",
             )
-            return
+        else:
+            # Only legacy meetings without a canonical projection require a full read.
+            MeetingFinalizer._publish_legacy_transcript(meeting, store.detail(meeting["id"]), summary)
+        return store.transition(meeting["id"], "ready")
+
+    @staticmethod
+    def _publish_legacy_transcript(meeting: dict[str, Any], detail: dict[str, Any], summary: str) -> None:
         segments = detail.get("segments", [])
         content = "\n\n".join(
             f"[{int(item['startMs']) // 60000}:{(int(item['startMs']) // 1000) % 60:02d}] "
@@ -1136,10 +1088,12 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         )
 
     async def _apply_speaker_intelligence(self, meeting_id: str, tracks: dict[str, PreparedMeetingTrack]) -> None:
+        if self.speaker_model is None:
+            return
         library_enabled = getattr(self.store, "speaker_library_enabled", None)
         if callable(library_enabled) and not await asyncio.to_thread(library_enabled):
             return
-        detail = self.store.detail(meeting_id)
+        detail = await asyncio.to_thread(self.store.detail, meeting_id)
         scheduled_per_speaker: dict[str, int] = {}
         candidates_by_track: dict[str, list[dict[str, Any]]] = {}
         for segment in detail["segments"]:
@@ -1176,18 +1130,11 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 for segment in segments:
                     speaker_id = str(segment.get("speakerId") or "")
                     try:
-                        embedding = await self.speaker_model.extract(
-                            extraction_path,
-                            max(
-                                0,
-                                int(segment["startMs"]) - track.timeline_origin_ms,
-                            ),
-                            max(
-                                0,
-                                int(segment["endMs"]) - track.timeline_origin_ms,
-                            ),
-                        )
-                        registration = self.store.register_speaker_embedding(
+                        start_ms = max(0, int(segment["startMs"]) - track.timeline_origin_ms)
+                        end_ms = max(start_ms, int(segment["endMs"]) - track.timeline_origin_ms)
+                        embedding = await self.speaker_model.extract(extraction_path, start_ms, end_ms)
+                        registration = await to_thread_cancellation_barrier(
+                            self.store.register_speaker_embedding,
                             meeting_id,
                             speaker_id,
                             str(segment["id"]),
@@ -1197,21 +1144,13 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                         save_preview = getattr(self.store, "save_speaker_profile_preview", None)
                         profile_id = str((registration or {}).get("profileId") or "")
                         if profile_id and callable(save_preview):
-                            start_ms = max(
-                                0,
-                                int(segment["startMs"]) - track.timeline_origin_ms,
-                            )
-                            end_ms = max(
-                                start_ms,
-                                int(segment["endMs"]) - track.timeline_origin_ms,
-                            )
                             preview_audio, preview_duration_ms = await asyncio.to_thread(
                                 voice_reference_wav_from_file,
                                 str(extraction_path),
                                 start_ms,
                                 end_ms,
                             )
-                            await asyncio.to_thread(
+                            await to_thread_cancellation_barrier(
                                 save_preview,
                                 profile_id,
                                 preview_audio,

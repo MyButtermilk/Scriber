@@ -15,128 +15,46 @@ from src import database as db
 from src.data.meeting_store_audio import _MeetingStoreAudioMixin
 from src.data.meeting_store_models import (
     _MEETING_NOTE_WRITER_ID_RE as _MEETING_NOTE_WRITER_ID_RE,
-)
-from src.data.meeting_store_models import (
     ALIGNMENT_QUALITIES as ALIGNMENT_QUALITIES,
-)
-from src.data.meeting_store_models import (
     ALLOWED_TRANSITIONS as ALLOWED_TRANSITIONS,
-)
-from src.data.meeting_store_models import (
     AUDIO_ASSET_TRACK_MANIFEST_VERSION as AUDIO_ASSET_TRACK_MANIFEST_VERSION,
-)
-from src.data.meeting_store_models import (
     AUDIO_ASSET_TRACK_SOURCES as AUDIO_ASSET_TRACK_SOURCES,
-)
-from src.data.meeting_store_models import (
     FINAL_PROVIDER_RETRY_STATES as FINAL_PROVIDER_RETRY_STATES,
-)
-from src.data.meeting_store_models import (
     MAX_MEETING_NOTE_BODY_UTF8_BYTES as MAX_MEETING_NOTE_BODY_UTF8_BYTES,
-)
-from src.data.meeting_store_models import (
     MAX_MEETING_NOTE_WRITE_GENERATION as MAX_MEETING_NOTE_WRITE_GENERATION,
-)
-from src.data.meeting_store_models import (
     MEETING_AUDIO_SPEAKER_LABEL as MEETING_AUDIO_SPEAKER_LABEL,
-)
-from src.data.meeting_store_models import (
     MEETING_OUTPUTS_FTS_SCHEMA_KEY as MEETING_OUTPUTS_FTS_SCHEMA_KEY,
-)
-from src.data.meeting_store_models import (
     MEETING_OUTPUTS_FTS_SCHEMA_VERSION as MEETING_OUTPUTS_FTS_SCHEMA_VERSION,
-)
-from src.data.meeting_store_models import (
     MEETING_PROCESSING_PHASES as MEETING_PROCESSING_PHASES,
-)
-from src.data.meeting_store_models import (
     MEETING_PROCESSING_STATE_BY_PHASE as MEETING_PROCESSING_STATE_BY_PHASE,
-)
-from src.data.meeting_store_models import (
     MEETING_SEGMENTS_FTS_SCHEMA_KEY as MEETING_SEGMENTS_FTS_SCHEMA_KEY,
-)
-from src.data.meeting_store_models import (
     MEETING_SEGMENTS_FTS_SCHEMA_VERSION as MEETING_SEGMENTS_FTS_SCHEMA_VERSION,
-)
-from src.data.meeting_store_models import (
     MEETING_STATES as MEETING_STATES,
-)
-from src.data.meeting_store_models import (
     OPEN_STATES as OPEN_STATES,
-)
-from src.data.meeting_store_models import (
     TERMINAL_STATES as TERMINAL_STATES,
-)
-from src.data.meeting_store_models import (
     TRANSCRIPT_CHECKPOINT_BASE_INTERVAL as TRANSCRIPT_CHECKPOINT_BASE_INTERVAL,
-)
-from src.data.meeting_store_models import (
     TRANSCRIPT_CHECKPOINT_SCHEMA_VERSION as TRANSCRIPT_CHECKPOINT_SCHEMA_VERSION,
-)
-from src.data.meeting_store_models import (
     VOICE_PROFILE_MATCH_MARGIN as VOICE_PROFILE_MATCH_MARGIN,
-)
-from src.data.meeting_store_models import (
     VOICE_PROFILE_MATCH_THRESHOLD as VOICE_PROFILE_MATCH_THRESHOLD,
-)
-from src.data.meeting_store_models import (
     VOICE_PROFILE_PREVIEW_MAX_BYTES as VOICE_PROFILE_PREVIEW_MAX_BYTES,
-)
-from src.data.meeting_store_models import (
     VOICE_PROFILE_PREVIEW_SOURCES as VOICE_PROFILE_PREVIEW_SOURCES,
-)
-from src.data.meeting_store_models import (
     InvalidMeetingTransition as InvalidMeetingTransition,
-)
-from src.data.meeting_store_models import (
     MeetingConflict as MeetingConflict,
-)
-from src.data.meeting_store_models import (
     MeetingCreate as MeetingCreate,
-)
-from src.data.meeting_store_models import (
     MeetingNotFound as MeetingNotFound,
-)
-from src.data.meeting_store_models import (
     MeetingStoreError as MeetingStoreError,
-)
-from src.data.meeting_store_models import (
     VoiceLibraryDisabled as VoiceLibraryDisabled,
-)
-from src.data.meeting_store_models import (
     _action_collision_id as _action_collision_id,
-)
-from src.data.meeting_store_models import (
     _action_segment_ids as _action_segment_ids,
-)
-from src.data.meeting_store_models import (
     _action_semantic_key as _action_semantic_key,
-)
-from src.data.meeting_store_models import (
     _action_user_match_score as _action_user_match_score,
-)
-from src.data.meeting_store_models import (
     _generated_speaker_profile_name as _generated_speaker_profile_name,
-)
-from src.data.meeting_store_models import (
     _is_generated_speaker_profile_name as _is_generated_speaker_profile_name,
-)
-from src.data.meeting_store_models import (
     _json as _json,
-)
-from src.data.meeting_store_models import (
     _loads as _loads,
-)
-from src.data.meeting_store_models import (
     _normalized_meeting_note_body as _normalized_meeting_note_body,
-)
-from src.data.meeting_store_models import (
     _stable_meeting_speaker_id as _stable_meeting_speaker_id,
-)
-from src.data.meeting_store_models import (
     _utc_now as _utc_now,
-)
-from src.data.meeting_store_models import (
     valid_mix_inputs as valid_mix_inputs,
 )
 from src.data.meeting_store_schema import _MeetingStoreSchemaMixin
@@ -152,8 +70,15 @@ class MeetingStore(
 ):
     """Transactional SQLite store for meetings, audio assets, speakers, and segments."""
 
-    def _connect(self) -> sqlite3.Connection:
-        return db._get_connection()
+    def _connect(self, meeting_id: str | None = None) -> sqlite3.Connection:
+        """Check child ownership without deserializing the entire meeting."""
+        conn = db._get_connection()
+        if (
+            meeting_id is not None
+            and conn.execute("SELECT 1 FROM meetings WHERE id=?", (meeting_id,)).fetchone() is None
+        ):
+            raise MeetingNotFound(meeting_id)
+        return conn
 
     def create(
         self,
@@ -241,8 +166,7 @@ class MeetingStore(
         return self.get(meeting_id)
 
     def delete(self, meeting_id: str) -> bool:
-        self.get(meeting_id)
-        with db._get_connection() as conn:
+        with self._connect(meeting_id) as conn:
             affected_profiles = [
                 row["profile_id"]
                 for row in conn.execute(
@@ -604,13 +528,13 @@ class MeetingStore(
         return self.get(meeting_id)
 
     def add_note(self, meeting_id: str, body: str, *, at_ms: int | None = None) -> dict[str, Any]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         body = _normalized_meeting_note_body(body)
         if not body:
             raise ValueError("Meeting note cannot be empty.")
         now = _utc_now()
         note_id = uuid4().hex
-        with db._get_connection() as conn:
+        with conn:
             conn.execute(
                 "INSERT INTO meeting_notes(id, meeting_id, body, at_ms, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (note_id, meeting_id, body, at_ms, now, now),
@@ -628,7 +552,7 @@ class MeetingStore(
         writer_id: str | None = None,
         write_generation: int | None = None,
     ) -> dict[str, Any]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         note_id = note_id.strip()[:96]
         body = _normalized_meeting_note_body(body)
         if not note_id:
@@ -647,7 +571,7 @@ class MeetingStore(
             ):
                 raise ValueError("Invalid meeting note writeGeneration.")
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             if ordered_write:
                 conn.execute("BEGIN IMMEDIATE")
             try:
@@ -892,7 +816,7 @@ class MeetingStore(
         schema_version: str,
         payload: dict[str, Any],
     ) -> None:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         if stage not in {"single", "map", "reduce"}:
             raise ValueError("Invalid meeting analysis cache stage.")
         if not re.fullmatch(r"[0-9a-f]{64}", str(input_sha256)):
@@ -900,7 +824,7 @@ class MeetingStore(
         if not isinstance(payload, dict):
             raise ValueError("Meeting analysis cache payload must be an object.")
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             conn.execute(
                 """INSERT INTO meeting_analysis_chunks
                    (meeting_id,stage,input_sha256,model,schema_version,payload_json,
@@ -1102,15 +1026,11 @@ class MeetingStore(
             )
 
     def update_action_item(self, meeting_id: str, item_id: str, changes: dict[str, Any]) -> dict[str, Any]:
-        self.get(meeting_id)
-        row = (
-            db._get_connection()
-            .execute(
-                "SELECT * FROM meeting_action_items WHERE meeting_id = ? AND id = ?",
-                (meeting_id, item_id),
-            )
-            .fetchone()
-        )
+        conn = self._connect(meeting_id)
+        row = conn.execute(
+            "SELECT * FROM meeting_action_items WHERE meeting_id = ? AND id = ?",
+            (meeting_id, item_id),
+        ).fetchone()
         if row is None:
             raise MeetingNotFound("Meeting action item not found")
         text = str(changes.get("text", row["text"])).strip()
@@ -1125,7 +1045,7 @@ class MeetingStore(
         owner = None if owner is None or not str(owner).strip() else str(owner).strip()[:200]
         due_date = None if due_date is None or not str(due_date).strip() else str(due_date).strip()[:40]
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             if "owner" in changes:
                 owner_speaker_id = None
                 if owner:
@@ -1152,52 +1072,13 @@ class MeetingStore(
                 (text, owner, owner_speaker_id, due_date, status, now, meeting_id, item_id),
             )
             conn.commit()
-        return self.action_items(meeting_id, item_id=item_id)[0]
-
-    def _action_items_conn(
-        self,
-        conn: sqlite3.Connection,
-        meeting_id: str,
-        *,
-        item_id: str | None = None,
-    ) -> builtins.list[dict[str, Any]]:
-        where = "a.meeting_id = ?" + (" AND a.id = ?" if item_id else "")
-        params = (meeting_id, item_id) if item_id else (meeting_id,)
-        rows = conn.execute(
-            f"""SELECT a.*,s.display_name AS linked_owner_name
-                FROM meeting_action_items a
-                LEFT JOIN meeting_speakers s
-                  ON s.meeting_id=a.meeting_id AND s.id=a.owner_speaker_id
-                WHERE {where} ORDER BY a.created_at, a.id""",
-            params,
-        ).fetchall()
-        return [
-            {
-                "id": row["id"],
-                "meetingId": row["meeting_id"],
-                "text": row["text"],
-                "owner": row["linked_owner_name"] or row["owner"],
-                "ownerSpeakerId": row["owner_speaker_id"],
-                "dueDate": row["due_date"],
-                "status": row["status"],
-                "segmentIds": _loads(row["segment_ids_json"], []),
-                "userModified": bool(row["user_modified"]),
-                "provenance": str(row["provenance"] or "automatic"),
-                "createdAt": row["created_at"],
-                "updatedAt": row["updated_at"],
-            }
-            for row in rows
-        ]
-
-    def action_items(self, meeting_id: str, *, item_id: str | None = None) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        return self._action_items_conn(db._get_connection(), meeting_id, item_id=item_id)
+        return self._action_items_conn(conn, meeting_id, item_id=item_id)[0]
 
     def create_chat_thread(self, meeting_id: str, title: str = "") -> dict[str, Any]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         now = _utc_now()
         thread_id = uuid4().hex
-        with db._get_connection() as conn:
+        with conn:
             conn.execute(
                 "INSERT INTO meeting_chat_threads(id,meeting_id,title,created_at,updated_at) VALUES (?,?,?,?,?)",
                 (thread_id, meeting_id, title.strip()[:160], now, now),
@@ -1247,34 +1128,36 @@ class MeetingStore(
         }
 
     def chat_threads(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        conn = db._get_connection()
+        conn = self._connect(meeting_id)
         rows = conn.execute(
-            "SELECT * FROM meeting_chat_threads WHERE meeting_id = ? ORDER BY updated_at DESC", (meeting_id,)
-        ).fetchall()
-        result = []
+            """SELECT t.*,m.id AS message_id,m.role,m.content,m.citations_json,m.created_at AS sent_at
+               FROM meeting_chat_threads t
+               LEFT JOIN meeting_chat_messages m ON m.thread_id=t.id
+               WHERE t.meeting_id=?
+               ORDER BY t.updated_at DESC,t.rowid,m.created_at,m.id""",
+            (meeting_id,),
+        )
+        threads: dict[str, dict[str, Any]] = {}
         for row in rows:
-            messages = conn.execute(
-                "SELECT * FROM meeting_chat_messages WHERE thread_id = ? ORDER BY created_at, id", (row["id"],)
-            ).fetchall()
-            result.append(
-                {
-                    "id": row["id"],
+            thread_id = row["id"]
+            if thread_id not in threads:
+                threads[thread_id] = {
+                    "id": thread_id,
                     "meetingId": meeting_id,
                     "title": row["title"],
                     "createdAt": row["created_at"],
                     "updatedAt": row["updated_at"],
-                    "messages": [
-                        {
-                            "id": message["id"],
-                            "threadId": row["id"],
-                            "role": message["role"],
-                            "content": message["content"],
-                            "citations": _loads(message["citations_json"], []),
-                            "createdAt": message["created_at"],
-                        }
-                        for message in messages
-                    ],
+                    "messages": [],
                 }
-            )
-        return result
+            if row["message_id"] is not None:
+                threads[thread_id]["messages"].append(
+                    {
+                        "id": row["message_id"],
+                        "threadId": thread_id,
+                        "role": row["role"],
+                        "content": row["content"],
+                        "citations": _loads(row["citations_json"], []),
+                        "createdAt": row["sent_at"],
+                    }
+                )
+        return list(threads.values())

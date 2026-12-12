@@ -9,14 +9,17 @@ import { useLocation } from "wouter";
 import { useState, useEffect, useMemo, useCallback, memo, useRef } from "react";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { EmptyState } from "@/components/ui/empty-state";
 import { QueryErrorState } from "@/components/ui/query-error-state";
-import { useTranscriptAutoRefresh } from "@/hooks/use-transcript-auto-refresh";
 import { useUrlQueryState } from "@/hooks/use-url-query-state";
-import { DeleteActionButton } from "@/components/ui/delete-action-button";
-import { CopyActionButton } from "@/components/ui/copy-action-button";
+import {
+  TranscriptHistoryActions,
+  TranscriptHistoryCard,
+  TranscriptHistoryDate,
+} from "@/components/transcript-history-card";
+import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { PageIntro } from "@/components/page-intro";
 import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
@@ -31,31 +34,18 @@ import {
   type TranscriptHistoryPage,
   useTranscriptHistoryQuery,
 } from "@/hooks/use-transcript-history-query";
-import type {
-  TranscriptDetailResponse,
-  TranscriptHistoryItem,
-  YouTubeSearchItem,
-  YouTubeSearchResponse,
-} from "@/lib/api-types";
+import type { TranscriptHistoryItem, YouTubeSearchItem, YouTubeSearchResponse } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { useBrowserYoutubeImport } from "@/hooks/use-browser-youtube-import";
 import { parseBrowserYoutubeImport } from "@/lib/browser-youtube-import";
-import { localizedYoutubeProcessingStep } from "@/lib/youtube-processing-step";
+import { isCompletedStep, localizedProcessingStep, transcriptHistoryStatus } from "@/lib/transcript-processing";
 
 type SortOption = "date" | "likes" | "views";
 
 function youtubeThumbnailSrc(thumbnailUrl?: string): string {
   const value = (thumbnailUrl || "").trim();
   return value ? apiUrl(`/api/youtube/thumbnail?url=${encodeURIComponent(value)}`) : "";
-}
-
-function isCompletedStep(step?: string): boolean {
-  return /^(completed|complete|ready|done)$/i.test((step || "").trim());
-}
-
-function isVisiblyProcessing(item: TranscriptHistoryItem): boolean {
-  return item.summaryStatus === "pending" || (item.status === "processing" && !isCompletedStep(item.step));
 }
 
 const UNKNOWN_CHANNEL_LABELS = new Set(["unknown", "unbekannt", "unknown channel", "unbekannter kanal", "-", "—"]);
@@ -67,18 +57,6 @@ function youtubeChannelLabel(...values: Array<string | null | undefined>): strin
     if (label && !UNKNOWN_CHANNEL_LABELS.has(label.toLowerCase())) return label;
   }
   return "";
-}
-
-type YoutubeHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";
-
-function youtubeHistoryStatus(item: TranscriptHistoryItem): YoutubeHistoryStatus {
-  if (item.status === "failed") return "failed";
-  if (item.status === "stopped") return "stopped";
-  if (item.status === "completed" && item.summaryStatus === "pending" && item.summaryRunning === false)
-    return "summary_failed";
-  if (isVisiblyProcessing(item)) return "processing";
-  if (item.summaryStatus === "failed") return "summary_failed";
-  return "ready";
 }
 
 interface YoutubeThumbnailProps {
@@ -126,43 +104,17 @@ const YoutubeThumbnail = memo(function YoutubeThumbnail({
 });
 
 // Memoized YoutubeVideoCard to prevent unnecessary re-renders
-interface YoutubeVideoCardProps {
-  item: TranscriptHistoryItem;
-  viewMode: "list" | "grid";
-  isDeleting: boolean;
-  isCopying: boolean;
-  copied: boolean;
+interface YoutubeVideoCardProps extends TranscriptHistoryCardProps {
   startPending: boolean;
   isRetryingTranscription: boolean;
-  onDelete: (e: React.MouseEvent, id: string) => void;
-  onCopy: (e: React.MouseEvent, id: string) => void;
   onTranscriptionRetry: (e: React.MouseEvent, item: TranscriptHistoryItem) => void;
-  onTranscriptChange: (id: string) => void;
-  onNavigate: (id: string) => void;
-  onHover?: (id: string) => void;
 }
 
-const YoutubeVideoCard = memo(function YoutubeVideoCard({
-  item,
-  viewMode,
-  isDeleting,
-  isCopying,
-  copied,
-  startPending,
-  isRetryingTranscription,
-  onDelete,
-  onCopy,
-  onTranscriptionRetry,
-  onTranscriptChange,
-  onNavigate,
-  onHover,
-}: YoutubeVideoCardProps) {
-  const { formatFullDateTime, formatLegacyDate, formatNumber, formatRelativeDate, t } = useI18n();
-  const deletingClasses = isDeleting ? "pointer-events-none opacity-[0.55] scale-[0.985]" : "opacity-100 scale-100";
-  const historyStatus = youtubeHistoryStatus(item);
+const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardProps) {
+  const { item, viewMode, startPending, isRetryingTranscription, onTranscriptionRetry, onTranscriptChange } = props;
+  const { formatNumber, t } = useI18n();
+  const historyStatus = transcriptHistoryStatus(item);
   const channelLabel = youtubeChannelLabel(item.channel, item.channelTitle);
-  const dateLabel = (item.createdAt && formatRelativeDate(item.createdAt)) || formatLegacyDate(item.date);
-  const dateTitle = (item.createdAt && formatFullDateTime(item.createdAt)) || dateLabel;
   const canRetry = historyStatus === "failed" || (historyStatus === "stopped" && item.sourceUrl?.trim());
   const statusControls = (
     <>
@@ -174,7 +126,7 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard({
           <WavePhysicsLoader size="micro" />
           {item.summaryStatus === "pending"
             ? t("Summarizing…")
-            : localizedYoutubeProcessingStep(item.step, "Processing", t, formatNumber)}
+            : localizedProcessingStep(item.step, "Processing", t, formatNumber)}
         </Badge>
       )}
       {historyStatus === "stopped" && (
@@ -227,142 +179,95 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard({
         <TranscriptStopButton compact transcriptId={item.id} onStop={() => onTranscriptChange(item.id)} />
       </span>
     );
-  const dateElement = (
-    <time dateTime={item.createdAt} title={dateTitle} className="tabular-nums">
-      {dateLabel}
-    </time>
-  );
 
   return (
-    <div className="h-full w-full">
-      <Card
-        className={`youtube-history-card perf-scroll-item ${viewMode === "grid" ? "perf-scroll-grid h-full" : ""} group cursor-pointer overflow-hidden rounded-[20px] transform-gpu ${deletingClasses}`}
-        onClick={() => onNavigate(item.id)}
-        onMouseEnter={() => onHover?.(item.id)}
-      >
-        {viewMode === "list" ? (
-          // List view
-          <div className="flex min-w-0 flex-col gap-3 overflow-hidden p-4 sm:flex-row sm:gap-4">
-            <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-[12px] bg-muted sm:h-20 sm:w-32">
-              <YoutubeThumbnail
-                thumbnailUrl={item.thumbnailUrl}
-                title={item.title}
-                className="transcription-thumbnail h-full w-full object-cover opacity-90"
-                iconClassName="w-8 h-8"
-              />
-              <div className="absolute bottom-1 right-1 bg-black/80 text-white text-ui-micro px-1 rounded">
-                {item.duration}
-              </div>
-            </div>
-
-            <div className="min-w-0 flex-1 overflow-hidden">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <h3 className="min-w-0 flex-1 basis-[12rem]">
-                  <button
-                    type="button"
-                    className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14px] font-medium leading-[1.4] text-foreground outline-none transition-colors duration-200 group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 sm:min-h-0"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onNavigate(item.id);
-                    }}
-                  >
-                    {item.title}
-                  </button>
-                </h3>
-                {statusControls}
-              </div>
-              <p className="mt-1 truncate text-[12px] text-muted-foreground">
-                {channelLabel ? `${channelLabel} • ` : null}
-                {dateElement}
-              </p>
-            </div>
-
-            <div className="flex items-center justify-end gap-1 sm:self-center">
-              {stopButton}
-              <CopyActionButton
-                onClick={(e) => onCopy(e, item.id)}
-                disabled={isCopying}
-                copied={copied}
-                title={t("Copy transcript")}
-                ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
-                className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
-              />
-              <DeleteActionButton
-                onClick={(e) => onDelete(e, item.id)}
-                disabled={isDeleting}
-                loading={isDeleting}
-                title={t("Delete transcript")}
-                ariaLabel={t("Delete transcript {{title}}", { title: item.title })}
-                className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
-              />
+    <TranscriptHistoryCard
+      {...props}
+      className={`youtube-history-card ${viewMode === "grid" ? "perf-scroll-grid h-full" : ""} overflow-hidden rounded-[20px]`}
+    >
+      {viewMode === "list" ? (
+        // List view
+        <div className="flex min-w-0 flex-col gap-3 overflow-hidden p-4 sm:flex-row sm:gap-4">
+          <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-[12px] bg-muted sm:h-20 sm:w-32">
+            <YoutubeThumbnail
+              thumbnailUrl={item.thumbnailUrl}
+              title={item.title}
+              className="transcription-thumbnail h-full w-full object-cover opacity-90"
+              iconClassName="w-8 h-8"
+            />
+            <div className="absolute bottom-1 right-1 bg-black/80 text-white text-ui-micro px-1 rounded">
+              {item.duration}
             </div>
           </div>
-        ) : (
-          // Grid view
-          <div className="flex h-full flex-col">
-            <div className="relative aspect-video w-full overflow-hidden bg-muted">
-              <YoutubeThumbnail
-                thumbnailUrl={item.thumbnailUrl}
-                title={item.title}
-                className="transcription-thumbnail h-full w-full object-cover"
-                iconClassName="w-12 h-12"
-              />
-              <div className="absolute bottom-2 right-2 bg-black/80 text-white text-xs px-1.5 py-0.5 rounded">
-                {item.duration}
-              </div>
-              <div className="absolute top-2 inset-x-2 flex flex-wrap items-center justify-end gap-1">
-                {statusControls}
-              </div>
-            </div>
-            <div className="flex flex-1 flex-col p-4">
-              <h3>
+
+          <div className="min-w-0 flex-1 overflow-hidden">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <h3 className="min-w-0 flex-1 basis-[12rem]">
                 <button
                   type="button"
-                  className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14px] font-medium leading-[1.35] text-foreground outline-none transition-colors duration-200 group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 sm:min-h-0"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onNavigate(item.id);
-                  }}
+                  className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14px] font-medium leading-[1.4] text-foreground outline-none transition-colors duration-200 group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 sm:min-h-0"
                 >
                   {item.title}
                 </button>
               </h3>
-              {channelLabel ? <p className="text-xs text-muted-foreground mt-1 truncate">{channelLabel}</p> : null}
-              <div className="mt-auto flex items-center justify-between pt-3">
-                <span className="text-xs text-muted-foreground">{dateElement}</span>
-                <div className="flex items-center gap-1">
-                  {stopButton}
-                  <CopyActionButton
-                    onClick={(e) => onCopy(e, item.id)}
-                    disabled={isCopying}
-                    copied={copied}
-                    title={t("Copy transcript")}
-                    ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
-                    size="sm"
-                    className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
-                  />
-                  <DeleteActionButton
-                    onClick={(e) => onDelete(e, item.id)}
-                    disabled={isDeleting}
-                    loading={isDeleting}
-                    title={t("Delete transcript")}
-                    ariaLabel={t("Delete transcript {{title}}", { title: item.title })}
-                    size="sm"
-                    className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
-                  />
-                </div>
+              {statusControls}
+            </div>
+            <p className="mt-1 truncate text-[12px] text-muted-foreground">
+              {channelLabel ? `${channelLabel} • ` : null}
+              <TranscriptHistoryDate item={item} />
+            </p>
+          </div>
+
+          <div className="flex items-center justify-end gap-1 sm:self-center">
+            {stopButton}
+            <TranscriptHistoryActions {...props} />
+          </div>
+        </div>
+      ) : (
+        // Grid view
+        <div className="flex h-full flex-col">
+          <div className="relative aspect-video w-full overflow-hidden bg-muted">
+            <YoutubeThumbnail
+              thumbnailUrl={item.thumbnailUrl}
+              title={item.title}
+              className="transcription-thumbnail h-full w-full object-cover"
+              iconClassName="w-12 h-12"
+            />
+            <div className="absolute bottom-2 right-2 bg-black/80 text-white text-xs px-1.5 py-0.5 rounded">
+              {item.duration}
+            </div>
+            <div className="absolute top-2 inset-x-2 flex flex-wrap items-center justify-end gap-1">
+              {statusControls}
+            </div>
+          </div>
+          <div className="flex flex-1 flex-col p-4">
+            <h3>
+              <button
+                type="button"
+                className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14px] font-medium leading-[1.35] text-foreground outline-none transition-colors duration-200 group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 sm:min-h-0"
+              >
+                {item.title}
+              </button>
+            </h3>
+            {channelLabel ? <p className="text-xs text-muted-foreground mt-1 truncate">{channelLabel}</p> : null}
+            <div className="mt-auto flex items-center justify-between pt-3">
+              <span className="text-xs text-muted-foreground">
+                <TranscriptHistoryDate item={item} />
+              </span>
+              <div className="flex items-center gap-1">
+                {stopButton}
+                <TranscriptHistoryActions {...props} />
               </div>
             </div>
           </div>
-        )}
-      </Card>
-    </div>
+        </div>
+      )}
+    </TranscriptHistoryCard>
   );
 });
 
 export default function Youtube() {
   const [location, setLocation] = useLocation();
-  const { toast } = useToast();
   const { formatFullDateTime, formatNumber, formatRelativeDate, t } = useI18n();
   const [query, setQuery] = useUrlQueryState("search", "", {
     parse: (raw) => raw ?? "",
@@ -380,14 +285,9 @@ export default function Youtube() {
   const [lastFailedStartItem, setLastFailedStartItem] = useState<YouTubeSearchItem | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [startingVideoId, setStartingVideoId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [isCopying, setIsCopying] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [retryingTranscriptId, setRetryingTranscriptId] = useState<string | null>(null);
   const searchRequestRef = useRef<AbortController | null>(null);
   const startRequestInFlightRef = useRef<string | null>(null);
-  const deletingRef = useRef<string | null>(null);
-  const copyRequestRef = useRef<AbortController | null>(null);
   const startPending = startingVideoId !== null || retryingTranscriptId !== null;
   const [sortBy, setSortBy] = useUrlQueryState<SortOption>("sort", "date", {
     parse: (raw) => (raw === "likes" || raw === "views" ? raw : "date"),
@@ -404,7 +304,6 @@ export default function Youtube() {
   useEffect(
     () => () => {
       searchRequestRef.current?.abort();
-      copyRequestRef.current?.abort();
       // The submitted job may still be accepted, but this visit no longer
       // owns navigation once the user has left the tab.
       startRequestInFlightRef.current = null;
@@ -412,12 +311,7 @@ export default function Youtube() {
     [],
   );
 
-  useEffect(() => {
-    if (!copiedId) return;
-    const timer = window.setTimeout(() => setCopiedId(null), 1500);
-    return () => window.clearTimeout(timer);
-  }, [copiedId]);
-
+  const { cardProps, refreshHistory } = useTranscriptHistoryActions("youtube", viewMode);
   const transcriptsQueryKey = useMemo(
     () => transcriptHistoryQueryKey("youtube", debouncedHistorySearch),
     [debouncedHistorySearch],
@@ -445,10 +339,6 @@ export default function Youtube() {
     q: debouncedHistorySearch,
   });
   const recentVideos = transcriptsQuery.items;
-
-  useTranscriptAutoRefresh({
-    queryKey: transcriptsQueryKey,
-  });
 
   const changeSearch = (value: string) => {
     setQuery(value);
@@ -560,10 +450,7 @@ export default function Youtube() {
           );
         }
 
-        queryClient.invalidateQueries({
-          predicate: (query) =>
-            query.queryKey[0] === "/api/transcripts" && (query.queryKey[1] as { type?: string })?.type === "youtube",
-        });
+        refreshHistory();
         // Stay out of the user's way if they intentionally switched tabs while
         // the async YouTube start request was still running.
         if (startRequestInFlightRef.current === requestKey) {
@@ -589,121 +476,10 @@ export default function Youtube() {
         setStartingVideoId(null);
       }
     },
-    [debouncedHistorySearch, location, queryClient, setLocation, t, toast, transcriptsQueryKey],
+    [debouncedHistorySearch, location, queryClient, refreshHistory, setLocation, t, transcriptsQueryKey],
   );
 
   useBrowserYoutubeImport({ busy: startPending, onImport: startTranscription });
-
-  const deleteTranscript = useCallback(
-    async (e: React.MouseEvent, id: string) => {
-      e.stopPropagation(); // Prevent card click navigation
-      if (deletingRef.current) return;
-
-      deletingRef.current = id;
-      setDeletingId(id);
-      try {
-        const res = await fetchWithTimeout(
-          apiUrl(`/api/transcripts/${id}`),
-          {
-            method: "DELETE",
-            credentials: "include",
-          },
-          15_000,
-        );
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.message || res.statusText);
-        }
-        toast({
-          title: t("Deleted"),
-          description: t("Transcript removed successfully."),
-          duration: 2000,
-        });
-        queryClient.invalidateQueries({
-          predicate: (query) =>
-            query.queryKey[0] === "/api/transcripts" && (query.queryKey[1] as { type?: string })?.type === "youtube",
-        });
-      } catch (e: any) {
-        toast({
-          title: t("Delete failed"),
-          description: t(String(e?.message || e)),
-          duration: 4000,
-        });
-      } finally {
-        deletingRef.current = null;
-        setDeletingId(null);
-      }
-    },
-    [queryClient, t, toast],
-  );
-
-  const copyTranscript = useCallback(
-    async (e: React.MouseEvent, id: string) => {
-      e.stopPropagation();
-      if (copyRequestRef.current) return;
-      const request = new AbortController();
-      copyRequestRef.current = request;
-      setIsCopying(true);
-      setCopiedId(null);
-      try {
-        // Fetch the full transcript content
-        const res = await fetchWithTimeout(
-          apiUrl(`/api/transcripts/${id}`),
-          {
-            credentials: "include",
-            signal: request.signal,
-          },
-          15_000,
-        );
-        if (!res.ok) {
-          throw new Error(res.statusText);
-        }
-        const data = (await res.json()) as TranscriptDetailResponse;
-        if (request.signal.aborted) return;
-        const content = data?.content || "";
-        if (!content.trim()) {
-          throw new Error(t("No transcript content available"));
-        }
-        await navigator.clipboard.writeText(content);
-        if (request.signal.aborted) return;
-        setCopiedId(id);
-        toast({
-          title: t("Copied"),
-          description: t("Transcript copied to clipboard."),
-          duration: 2000,
-        });
-      } catch (e: any) {
-        if (request.signal.aborted) return;
-        toast({
-          title: t("Copy failed"),
-          description: t(String(e?.message || e)),
-          duration: 4000,
-        });
-      } finally {
-        copyRequestRef.current = null;
-        if (!request.signal.aborted) setIsCopying(false);
-      }
-    },
-    [t, toast],
-  );
-
-  const navigateToTranscript = useCallback(
-    (id: string) => {
-      setLocation(`/transcript/${id}`);
-    },
-    [setLocation],
-  );
-
-  const refreshTranscript = useCallback(
-    (id: string) => {
-      queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id], exact: true });
-      queryClient.invalidateQueries({
-        predicate: (query) =>
-          query.queryKey[0] === "/api/transcripts" && (query.queryKey[1] as { type?: string })?.type === "youtube",
-      });
-    },
-    [queryClient],
-  );
 
   const retryYoutubeTranscription = useCallback(
     async (event: React.MouseEvent, item: TranscriptHistoryItem) => {
@@ -754,10 +530,7 @@ export default function Youtube() {
           description: t("A new transcription attempt for “{{title}}” has been queued.", { title: item.title }),
           duration: 3000,
         });
-        queryClient.invalidateQueries({
-          predicate: (query) =>
-            query.queryKey[0] === "/api/transcripts" && (query.queryKey[1] as { type?: string })?.type === "youtube",
-        });
+        refreshHistory();
       } catch (error) {
         toast({
           title: t("Retry failed"),
@@ -770,50 +543,19 @@ export default function Youtube() {
         setRetryingTranscriptId(null);
       }
     },
-    [queryClient, t, toast],
-  );
-
-  // Preload TranscriptDetail page and data on hover for instant navigation
-  const preloadTranscript = useCallback(
-    (id: string) => {
-      import("@/pages/TranscriptDetail");
-      queryClient.prefetchQuery({ queryKey: ["/api/transcripts", id] });
-    },
-    [queryClient],
+    [refreshHistory, t],
   );
 
   const renderHistoryItem = useCallback(
     (item: TranscriptHistoryItem) => (
       <YoutubeVideoCard
-        item={item}
-        viewMode={viewMode}
-        isDeleting={deletingId === item.id}
-        isCopying={isCopying}
-        copied={copiedId === item.id}
+        {...cardProps(item)}
         startPending={startPending}
         isRetryingTranscription={retryingTranscriptId === item.id}
-        onDelete={deleteTranscript}
-        onCopy={copyTranscript}
         onTranscriptionRetry={retryYoutubeTranscription}
-        onTranscriptChange={refreshTranscript}
-        onNavigate={navigateToTranscript}
-        onHover={preloadTranscript}
       />
     ),
-    [
-      isCopying,
-      copiedId,
-      deleteTranscript,
-      deletingId,
-      copyTranscript,
-      navigateToTranscript,
-      preloadTranscript,
-      refreshTranscript,
-      retryYoutubeTranscription,
-      retryingTranscriptId,
-      startPending,
-      viewMode,
-    ],
+    [cardProps, retryYoutubeTranscription, retryingTranscriptId, startPending],
   );
 
   return (

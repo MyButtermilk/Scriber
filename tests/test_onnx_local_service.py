@@ -169,6 +169,24 @@ async def test_long_live_dictation_keeps_every_word_in_completed_chunks(recogniz
     assert preloads == [("nemo-canary-1b-v2", "int8")]
 
 
+@pytest.mark.asyncio
+async def test_single_large_frame_respects_model_limit_without_dropping_the_short_tail(recognized):
+    chunks, _ = recognized
+    source = _speech(15.05)
+    frame = InputAudioRawFrame(audio=source, sample_rate=_RATE, num_channels=1)
+    await run_test(_live_service(max_buffer_secs=5), frames_to_send=[frame])
+    assert b"".join(chunks) == source
+    assert all(len(chunk) <= 5 * _RATE * 2 for chunk in chunks)
+
+
+@pytest.mark.asyncio
+async def test_completed_chunk_keeps_tail_shorter_than_a_standalone_recording(recognized):
+    chunks, _ = recognized
+    source = _silence(5.05)
+    await run_test(_live_service(max_buffer_secs=5), frames_to_send=_audio_frames(source))
+    assert b"".join(chunks) == source
+
+
 def test_quietest_split_prefers_the_latest_equal_pause():
     audio = _speech(1) + _silence(0.2) + _speech(1) + _silence(0.2) + _speech(0.5)
 

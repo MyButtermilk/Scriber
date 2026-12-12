@@ -164,26 +164,58 @@ describe("YouTube session recovery", () => {
     client.clear();
   });
 
-  it("waits for an explicit import, filters other sites, then allows clearing", async () => {
-    request.mockReset();
-    const client = new QueryClient({
-      defaultOptions: {
-        queries: {
-          queryFn: async ({ queryKey }) => {
-            if (queryKey[0] === loginKey[0]) return idle;
-            if (queryKey[0] === browserConnectKey[0]) return idleConnect;
-            return { connected: false };
-          },
-          retry: false,
-        },
+  it("does not restart a previous video when sign-in file import finishes late", async () => {
+    const { client, onConnected: first, rerender } = setup();
+    const second = vi.fn();
+    await screen.findByText("No YouTube sign-in loaded");
+    let finish!: () => void;
+    const response = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    request.mockResolvedValueOnce({
+      json: async () => {
+        await response;
+        return { connected: true };
       },
     });
-    request.mockResolvedValueOnce({ json: async () => ({ connected: true }) });
-    render(
+    const file = new File(["fixture"], "cookies.txt");
+    Object.defineProperty(file, "text", {
+      value: async () => "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture",
+    });
+    fireEvent.change(screen.getByLabelText("YouTube sign-in file"), { target: { files: [file] } });
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    rerender(
       <QueryClientProvider client={client}>
-        <YouTubeSessionSettings />
+        <YouTubeSessionSettings recoveryKey="second" onConnected={second} />
       </QueryClientProvider>,
     );
+    await act(async () => finish());
+    await screen.findByText("YouTube sign-in loaded");
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it("does not revalidate a connected session on every callback change", async () => {
+    const { client, rerender } = setup();
+    await screen.findByText("No YouTube sign-in loaded");
+    const invalidations = vi.spyOn(client, "invalidateQueries");
+    await act(async () => {
+      client.setQueryData(loginKey, { ...idle, state: "connected", attempt: 1 });
+    });
+    await waitFor(() => expect(invalidations).toHaveBeenCalledTimes(1));
+    rerender(
+      <QueryClientProvider client={client}>
+        <YouTubeSessionSettings onConnected={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    expect(invalidations).toHaveBeenCalledTimes(1);
+    client.clear();
+  });
+
+  it("waits for an explicit import, filters other sites, then allows clearing", async () => {
+    const { client, onConnected } = setup();
+    request.mockResolvedValueOnce({ json: async () => ({ connected: true }) });
     await screen.findByText("No YouTube sign-in loaded");
     expect(request).not.toHaveBeenCalled();
     const file = new File(["fixture"], "cookies.txt", { type: "text/plain" });
@@ -192,6 +224,7 @@ describe("YouTube session recovery", () => {
     Object.defineProperty(file, "text", { value: async () => cookies });
     fireEvent.change(screen.getByLabelText("YouTube sign-in file"), { target: { files: [file] } });
     await screen.findByText("YouTube sign-in loaded");
+    expect(onConnected).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith("POST", "/api/youtube/session", {
       cookies: cookies.split("\n").slice(0, 2).join("\n"),
     });

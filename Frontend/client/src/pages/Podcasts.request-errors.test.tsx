@@ -8,7 +8,7 @@ const { toast } = vi.hoisted(() => {
   window.localStorage.setItem("scriber-ui-locale", "de");
   return { toast: vi.fn() };
 });
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 
 afterEach(() => vi.unstubAllGlobals());

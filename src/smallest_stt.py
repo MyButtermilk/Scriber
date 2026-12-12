@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
-import re
 from collections.abc import Callable
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO
 from urllib.parse import urlencode
 
 import aiohttp
@@ -29,14 +27,15 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 
 from src.audio_prepare import prepare_provider_wav_stream
+from src.buffered_stt import BufferedWavProcessor
 from src.core.provider_errors import provider_transport_error, provider_user_error
-from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
+from src.core.provider_text import format_utterances, transcript_text, vocabulary_terms
 from src.runtime.http_response import read_response_text_limited
+from src.runtime.provider_progress import report_progress
 
 _SMALLEST_PULSE_HTTP_URL = "https://api.smallest.ai/waves/v1/pulse/get_text"
 _SMALLEST_PULSE_WS_URL = "wss://api.smallest.ai/waves/v1/pulse/get_text"
 _SMALLEST_DEFAULT_LANGUAGE = "multi-eu"
-_VOCAB_SPLIT_RE = re.compile(r"[,\n;]+")
 _MAX_KEYWORDS = 100
 
 
@@ -56,61 +55,11 @@ def _bool_param(value: bool) -> str:
 
 
 def _keywords_from_vocab(custom_vocab: str) -> str:
-    if not custom_vocab:
-        return ""
-
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in _VOCAB_SPLIT_RE.split(str(custom_vocab)):
-        term = " ".join(raw.strip().split())
-        if not term:
-            continue
-        key = term.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(term)
-        if len(out) >= _MAX_KEYWORDS:
-            break
-    return ",".join(out)
-
-
-def _report_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
-    if not on_progress:
-        return
-    try:
-        on_progress(message)
-    except Exception as exc:
-        logger.debug("Smallest progress callback failed: {}", type(exc).__name__)
+    return ",".join(vocabulary_terms(custom_vocab, limit=_MAX_KEYWORDS))
 
 
 def format_smallest_utterances_to_scriber_text(utterances: list[dict[str, Any]]) -> str:
-    if not utterances:
-        return ""
-
-    speaker_map: dict[str, int] = {}
-    next_index = 1
-    lines: list[str] = []
-
-    for utterance in utterances:
-        if not isinstance(utterance, dict):
-            continue
-        text = str(utterance.get("text") or utterance.get("transcript") or "").strip()
-        if not text:
-            continue
-        speaker_value = utterance.get("speaker")
-        speaker_key = "" if speaker_value in (None, "") else str(speaker_value).strip()
-        if not speaker_key:
-            lines.append(text)
-            continue
-        speaker_num = speaker_map.get(speaker_key)
-        if speaker_num is None:
-            speaker_num = next_index
-            speaker_map[speaker_key] = speaker_num
-            next_index += 1
-        lines.append(f"[Speaker {speaker_num}]: {text}")
-
-    return "\n\n".join(lines).strip()
+    return format_utterances(utterances, transcript_fallback=True)
 
 
 def smallest_transcript_payload_to_text(
@@ -118,21 +67,12 @@ def smallest_transcript_payload_to_text(
     *,
     prefer_speaker_labels: bool,
 ) -> str:
-    utterances = payload.get("utterances")
-    utterance_list = utterances if isinstance(utterances, list) else []
-    if prefer_speaker_labels and utterance_list:
-        formatted = format_smallest_utterances_to_scriber_text([u for u in utterance_list if isinstance(u, dict)])
-        if formatted:
-            return formatted
-
-    for key in ("transcription", "transcript", "text"):
-        text = str(payload.get(key) or "").strip()
-        if text:
-            return text
-
-    if utterance_list:
-        return format_smallest_utterances_to_scriber_text([u for u in utterance_list if isinstance(u, dict)])
-    return ""
+    return transcript_text(
+        payload,
+        prefer_speaker_labels=prefer_speaker_labels,
+        formatter=format_smallest_utterances_to_scriber_text,
+        text_fields=("transcription", "transcript", "text"),
+    )
 
 
 async def transcribe_with_smallest_pre_recorded(
@@ -164,8 +104,8 @@ async def transcribe_with_smallest_pre_recorded(
         "Content-Type": "application/octet-stream",
     }
 
-    _report_progress(on_progress, "Uploading audio...")
-    _report_progress(on_progress, "Processing transcription...")
+    report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Processing transcription...")
     async with session.post(
         _SMALLEST_PULSE_HTTP_URL,
         params=params,
@@ -200,8 +140,10 @@ async def transcribe_with_smallest_pre_recorded(
     return payload
 
 
-class SmallestAsyncProcessor(FrameProcessor):
+class SmallestAsyncProcessor(BufferedWavProcessor):
     """Buffered STT via Smallest AI Pulse pre-recorded API."""
+
+    provider_name = "smallest"
 
     def __init__(
         self,
@@ -212,134 +154,34 @@ class SmallestAsyncProcessor(FrameProcessor):
         on_progress: Callable[[str], None] | None = None,
         diarize: bool = False,
     ) -> None:
-        super().__init__()
+        super().__init__(session=session, on_progress=on_progress)
+        self._diarize = bool(diarize)
         self._api_key = api_key
         self._language = language or "auto"
-        self._session = session
-        self._on_progress = on_progress
-        self._diarize = bool(diarize)
-        self._buffer = self._create_buffer()
-        self._buffer_size = 0
-        self._sample_rate = 16000
-        self._channels = 1
 
-    def _create_buffer(self):
-        return create_pcm_spool(reserve_wav_header=True)
-
-    def _reset_buffer(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
-        self._buffer = self._create_buffer()
-        self._buffer_size = 0
-
-    def __del__(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
-
-    async def _transcribe_wav(self, wav_source: BinaryIO) -> str:
-        async with prepare_provider_wav_stream(wav_source, provider="smallest_async", model="pulse") as (
-            audio_source,
-            _prepared,
+    async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
+        async with (
+            prepare_provider_wav_stream(wav_source, provider="smallest_async", model="pulse") as (
+                audio_source,
+                _prepared,
+            ),
+            self._client() as session,
         ):
-
-            async def _call(session: aiohttp.ClientSession) -> dict[str, Any]:
-                return await transcribe_with_smallest_pre_recorded(
-                    session=session,
-                    api_key=self._api_key,
-                    audio_source=audio_source,
-                    language=self._language,
-                    word_timestamps=self._diarize,
-                    diarize=self._diarize,
-                    on_progress=self._on_progress,
-                    timeout_secs=900.0,
-                )
-
-            if self._session:
-                payload = await _call(self._session)
-            else:
-                async with aiohttp.ClientSession() as session:
-                    payload = await _call(session)
-
-            return smallest_transcript_payload_to_text(
-                payload,
-                prefer_speaker_labels=self._diarize,
+            payload = await transcribe_with_smallest_pre_recorded(
+                session=session,
+                api_key=self._api_key,
+                audio_source=audio_source,
+                language=self._language,
+                word_timestamps=self._diarize,
+                diarize=self._diarize,
+                on_progress=self._on_progress,
+                timeout_secs=900.0,
             )
 
-    async def _transcribe_bytes(self, audio_bytes: bytes) -> str:
-        wav_source = await asyncio.to_thread(
-            pcm_stream_to_wav,
-            io.BytesIO(audio_bytes),
-            self._sample_rate,
-            self._channels,
+        return smallest_transcript_payload_to_text(
+            payload,
+            prefer_speaker_labels=self._diarize,
         )
-        try:
-            return await self._transcribe_wav(wav_source)
-        finally:
-            wav_source.close()
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection):
-        await super().process_frame(frame, direction)
-
-        if isinstance(frame, AudioRawFrame):
-            if frame.audio:
-                if getattr(frame, "sample_rate", None):
-                    self._sample_rate = int(frame.sample_rate or self._sample_rate)
-                if getattr(frame, "num_channels", None):
-                    self._channels = max(1, int(frame.num_channels or self._channels))
-                self._buffer_size = await append_pcm_frame(
-                    self._buffer,
-                    self._buffer_size,
-                    frame.audio,
-                )
-            await self.push_frame(frame, direction)
-            return
-
-        if isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
-            try:
-                if getattr(self, "_skip_terminal_transcription", False):
-                    logger.info("Smallest async: skipping terminal transcription for silent recording")
-                    self._reset_buffer()
-                    await self.push_frame(frame, direction)
-                    return
-                if self._buffer_size and not isinstance(frame, CancelFrame):
-                    _report_progress(self._on_progress, "Transcribing...")
-                    wav_source = await asyncio.to_thread(
-                        pcm_stream_to_wav,
-                        self._buffer,
-                        self._sample_rate,
-                        self._channels,
-                        reserved_wav_header=True,
-                        pcm_size=self._buffer_size,
-                    )
-                    try:
-                        text = (await self._transcribe_wav(wav_source)).strip()
-                    finally:
-                        wav_source.close()
-                    if text:
-                        await self.push_frame(
-                            TranscriptionFrame(
-                                text=text,
-                                user_id="user",
-                                timestamp=time_now_iso8601(),
-                                result=None,
-                            ),
-                            direction,
-                        )
-            except Exception as exc:
-                info = provider_user_error("smallest", exc)
-                logger.error(
-                    "Smallest AI async transcription failed (error_type={}, code={})",
-                    type(exc).__name__,
-                    info.code or "unknown",
-                )
-                await self.push_frame(
-                    ErrorFrame(error=f"smallest async error: {info.message}"),
-                    direction,
-                )
-            finally:
-                self._reset_buffer()
-            await self.push_frame(frame, direction)
-            return
-
-        await self.push_frame(frame, direction)
 
 
 class SmallestRealtimeSTTService(FrameProcessor):
@@ -403,7 +245,7 @@ class SmallestRealtimeSTTService(FrameProcessor):
                 self._ws_url(),
                 headers={"Authorization": f"Bearer {self._api_key}"},
                 heartbeat=20,
-                timeout=30,
+                timeout=aiohttp.ClientWSTimeout(ws_close=30),
             )
             self._close_sent = False
             self._receive_task = asyncio.create_task(

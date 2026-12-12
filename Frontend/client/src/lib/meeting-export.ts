@@ -1,20 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
-import { apiUrl, isTauriRuntime } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import {
-  meetingAudioExportMeetingId,
-  meetingExportApiPath,
-  meetingExportDownloadErrorMessage,
-  meetingExportExtension,
-  meetingExportFilename,
-  meetingExportFitsNativeLimit,
-  meetingExportNativeCommandError,
-  meetingExportNativeLimitErrorMessage,
-} from "@/lib/meeting-export-utils";
+import { isTauriRuntime } from "@/lib/backend";
+import { downloadDocument } from "@/lib/document-export";
+import { meetingAudioExportMeetingId, meetingExportNativeCommandError } from "@/lib/meeting-export-utils";
 
 export { meetingExportFolderName } from "@/lib/meeting-export-utils";
-
-const EXPORT_TIMEOUT_MS = 60_000;
 
 export interface SavedDesktopMeetingExport {
   status: "saved";
@@ -37,110 +26,29 @@ export interface CancelledMeetingExport {
 
 export type MeetingExportResult = SavedDesktopMeetingExport | SavedBrowserMeetingExport | CancelledMeetingExport;
 
-interface NativeSavedMeetingExport {
-  token: string;
-  path: string;
-  directory: string;
-  filename: string;
-}
-
-function downloadInBrowser(blob: Blob, filename: string): void {
-  const objectUrl = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement("a");
-    anchor.href = objectUrl;
-    anchor.download = filename;
-    anchor.style.display = "none";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-  } finally {
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
-  }
-}
-
-async function saveMeetingBytes(blob: Blob, filename: string, desktop: boolean): Promise<MeetingExportResult> {
-  if (!desktop) {
-    try {
-      downloadInBrowser(blob, filename);
-    } catch {
-      throw new Error(meetingExportDownloadErrorMessage());
-    }
-    return { status: "saved", desktop: false, filename };
-  }
-  if (!meetingExportFitsNativeLimit(blob.size)) {
-    throw new Error(meetingExportNativeLimitErrorMessage());
-  }
-
-  let bytes: Uint8Array;
-  try {
-    bytes = new Uint8Array(await blob.arrayBuffer());
-  } catch {
-    throw new Error(meetingExportDownloadErrorMessage());
-  }
-  let saved: NativeSavedMeetingExport | null;
-  try {
-    saved = await invoke<NativeSavedMeetingExport | null>("save_meeting_export", {
-      filename,
-      extension: meetingExportExtension(filename),
-      bytes,
-    });
-  } catch (error) {
-    throw meetingExportNativeCommandError(error, "Scriber could not save the meeting export. Please try again.");
-  }
-  if (!saved) return { status: "cancelled" };
-  return { status: "saved", desktop: true, ...saved };
-}
+type NativeSavedMeetingExport = Omit<SavedDesktopMeetingExport, "status" | "desktop">;
 
 export async function saveMeetingExport(path: string, fallbackName: string): Promise<MeetingExportResult> {
-  const desktop = isTauriRuntime();
-  const safePath = meetingExportApiPath(path);
-  const audioMeetingId = meetingAudioExportMeetingId(safePath);
-  if (desktop && audioMeetingId) {
-    let saved: NativeSavedMeetingExport | null;
-    try {
-      saved = await invoke<NativeSavedMeetingExport | null>("save_meeting_audio_export", {
-        meetingId: audioMeetingId,
-        filename: fallbackName,
-      });
-    } catch (error) {
-      throw meetingExportNativeCommandError(
-        error,
-        "Scriber could not export the compressed meeting audio. Please try again.",
-      );
-    }
-    if (!saved) return { status: "cancelled" };
-    return { status: "saved", desktop: true, ...saved };
-  }
+  // Audio goes straight to the shell to avoid buffering an entire meeting in the WebView.
+  const meetingId = meetingAudioExportMeetingId(path);
+  const audio = meetingId && isTauriRuntime();
+  const payload = audio ? { meetingId, filename: fallbackName } : await downloadDocument("meeting", path, fallbackName);
+  if ("status" in payload) return payload;
 
-  let response: Response;
   try {
-    response = await fetchWithTimeout(apiUrl(safePath), { credentials: "include" }, EXPORT_TIMEOUT_MS);
-  } catch {
-    throw new Error(meetingExportDownloadErrorMessage());
+    const saved = await invoke<NativeSavedMeetingExport | null>(
+      audio ? "save_meeting_audio_export" : "save_meeting_export",
+      payload,
+    );
+    return saved ? { status: "saved", desktop: true, ...saved } : { status: "cancelled" };
+  } catch (error) {
+    throw meetingExportNativeCommandError(
+      error,
+      audio
+        ? "Scriber could not export the compressed meeting audio. Please try again."
+        : "Scriber could not save the meeting export. Please try again.",
+    );
   }
-  if (!response.ok) {
-    throw new Error(meetingExportDownloadErrorMessage(response.status));
-  }
-
-  const advertisedSize = Number(response.headers.get("Content-Length"));
-  if (
-    desktop &&
-    Number.isFinite(advertisedSize) &&
-    advertisedSize >= 0 &&
-    !meetingExportFitsNativeLimit(advertisedSize)
-  ) {
-    throw new Error(meetingExportNativeLimitErrorMessage());
-  }
-
-  const filename = meetingExportFilename(response.headers.get("Content-Disposition"), fallbackName);
-  let blob: Blob;
-  try {
-    blob = await response.blob();
-  } catch {
-    throw new Error(meetingExportDownloadErrorMessage());
-  }
-  return saveMeetingBytes(blob, filename, desktop);
 }
 
 export async function openMeetingExport(token: string): Promise<void> {

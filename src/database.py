@@ -3,15 +3,19 @@ Local SQLite database for persisting transcripts.
 """
 
 import atexit
-import re
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
 from loguru import logger
 
+from src.data.transcript_index import (
+    sync_fts_row as _sync_fts_row,
+    transcript_fts_query as _build_fts_query,
+    transcript_preview,
+)
 from src.runtime.paths import database_path
 from src.runtime.sqlite_guard import GuardedConnection
 from src.summary_html import summary_visible_text
@@ -24,68 +28,6 @@ _thread_local = threading.local()
 _all_connections: list[sqlite3.Connection] = []
 _connections_lock = threading.Lock()
 _connection_generation = 0
-_FTS_TOKEN_RE = re.compile(r"\w+(?:-\w+)*", re.UNICODE)
-
-
-def _compute_preview(text: str, max_words: int = 16) -> str:
-    words: list[str] = []
-    has_more = False
-    for match in re.finditer(r"\S+", text or ""):
-        if len(words) < max_words:
-            words.append(match.group(0))
-        else:
-            has_more = True
-            break
-    if not words:
-        return ""
-    preview = " ".join(words[:max_words])
-    if has_more:
-        preview += "..."
-    return preview
-
-
-def _build_fts_query(query: str) -> str:
-    tokens = _FTS_TOKEN_RE.findall((query or "").lower())
-    if not tokens:
-        return ""
-    # Quote every token so hyphens and other FTS operators are treated as
-    # searchable text. The regex excludes quotes, keeping this expression safe.
-    terms = [f'"{token}"*' if len(token) >= 2 else f'"{token}"' for token in tokens[:8]]
-    return " AND ".join(terms)
-
-
-def _sync_fts_row(conn: sqlite3.Connection, transcript_id: str) -> None:
-    # The parent write already owns the transaction's writer lock. Compare the
-    # actual indexed projection, so progress-only writes do not tokenize the
-    # entire transcript again. Missing/stale rows still take the repair path.
-    if conn.execute(
-        """
-        SELECT 1 FROM transcripts t
-        JOIN transcripts_fts f ON f.rowid = t.rowid
-        WHERE t.id = ? AND f.id IS t.id AND f.title IS t.title
-          AND f.content IS t.content AND f.channel IS t.channel
-          AND f.summary IS scriber_summary_text(t.summary, t.summary_format)
-        """,
-        (transcript_id,),
-    ).fetchone():
-        return
-    # init_database repairs legacy rowid drift before any controller writes.
-    # FTS5's id column is UNINDEXED: deleting by that value reads every stored
-    # document. The shared rowid permits one indexed parent lookup and one FTS row.
-    conn.execute(
-        "DELETE FROM transcripts_fts WHERE rowid = (SELECT rowid FROM transcripts WHERE id = ?)",
-        (transcript_id,),
-    )
-    conn.execute(
-        """
-        INSERT INTO transcripts_fts(rowid, id, title, content, summary, channel)
-        SELECT rowid, id, title, content,
-               scriber_summary_text(summary, summary_format), channel
-        FROM transcripts
-        WHERE id = ?
-        """,
-        (transcript_id,),
-    )
 
 
 def _get_connection() -> sqlite3.Connection:
@@ -288,16 +230,39 @@ def init_database() -> None:
     logger.info(f"Database initialized at {_DB_PATH}")
 
 
+def _transcript_fields(data: dict[str, Any], status: str) -> tuple[Any, ...]:
+    """The same ordered values go into an upsert and the terminal compare-and-set."""
+    summary = str(data.get("summary") or "")
+    summary_format = str(data.get("summaryFormat") or "").strip().lower()
+    return (
+        data.get("title", ""),
+        data.get("date", ""),
+        data.get("duration", ""),
+        status,
+        data.get("type", ""),
+        data.get("language", ""),
+        data.get("step", ""),
+        data.get("sourceUrl", ""),
+        data.get("channel", ""),
+        data.get("thumbnailUrl", ""),
+        data.get("content", ""),
+        data.get("preview") or transcript_preview(data.get("content", "")),
+        data["createdAt"] if "createdAt" in data else datetime.now().isoformat(),
+        data["updatedAt"] if "updatedAt" in data else datetime.now().isoformat(),
+        summary,
+        summary_format if summary_format in {"html", "markdown"} else "markdown",
+        data.get("summaryStatus", "completed" if summary else "idle"),
+        data.get("summaryError", ""),
+        data.get("summaryUpdatedAt", ""),
+    )
+
+
 def save_transcript(record: Any) -> None:
     """Save or update a transcript record."""
     try:
-        data = dict(record) if isinstance(record, dict) else record.to_public(include_content=True)
-        preview = data.get("preview", "") or _compute_preview(data.get("content", ""))
-        summary = str(data.get("summary", "") or "")
-        summary_format = str(data.get("summaryFormat", "") or "").strip().lower()
-        if summary_format not in {"html", "markdown"}:
-            summary_format = "markdown"
-        # Map camelCase to snake_case for database
+        data = record if isinstance(record, dict) else record.to_public(include_content=True)
+        transcript_id = data.get("id")
+        fields = _transcript_fields(data, data.get("status", ""))
         with _get_connection() as conn:
             conn.execute(
                 """
@@ -327,30 +292,8 @@ def save_transcript(record: Any) -> None:
                     summary_error = excluded.summary_error,
                     summary_updated_at = excluded.summary_updated_at
             """,
-                (
-                    data.get("id"),
-                    data.get("title", ""),
-                    data.get("date", ""),
-                    data.get("duration", ""),
-                    data.get("status", ""),
-                    data.get("type", ""),
-                    data.get("language", ""),
-                    data.get("step", ""),
-                    data.get("sourceUrl", ""),
-                    data.get("channel", ""),
-                    data.get("thumbnailUrl", ""),
-                    data.get("content", ""),
-                    preview,
-                    data.get("createdAt", datetime.now().isoformat()),
-                    data.get("updatedAt", datetime.now().isoformat()),
-                    summary,
-                    summary_format,
-                    data.get("summaryStatus", "completed" if data.get("summary") else "idle"),
-                    data.get("summaryError", ""),
-                    data.get("summaryUpdatedAt", ""),
-                ),
+                (transcript_id, *fields),
             )
-            transcript_id = data.get("id", "")
             if transcript_id:
                 _sync_fts_row(conn, transcript_id)
             conn.commit()
@@ -367,18 +310,14 @@ def save_transcript_terminal_transition(record: Any) -> bool:
     Storage errors propagate.
     """
 
-    data = dict(record) if isinstance(record, dict) else record.to_public(include_content=True)
+    data = record if isinstance(record, dict) else record.to_public(include_content=True)
     status = str(data.get("status", "")).strip().lower()
     if status not in {"completed", "failed", "stopped"}:
         raise ValueError("terminal transcript transition requires a terminal status")
     transcript_id = str(data.get("id", "") or "")
     if not transcript_id:
         raise ValueError("terminal transcript transition requires an id")
-    preview = data.get("preview", "") or _compute_preview(data.get("content", ""))
-    summary = str(data.get("summary", "") or "")
-    summary_format = str(data.get("summaryFormat", "") or "").strip().lower()
-    if summary_format not in {"html", "markdown"}:
-        summary_format = "markdown"
+    fields = _transcript_fields(data, status)
     with _get_connection() as conn:
         cursor = conn.execute(
             """
@@ -390,28 +329,7 @@ def save_transcript_terminal_transition(record: Any) -> bool:
                 summary_status = ?, summary_error = ?, summary_updated_at = ?
             WHERE id = ? AND status = 'processing'
             """,
-            (
-                data.get("title", ""),
-                data.get("date", ""),
-                data.get("duration", ""),
-                status,
-                data.get("type", ""),
-                data.get("language", ""),
-                data.get("step", ""),
-                data.get("sourceUrl", ""),
-                data.get("channel", ""),
-                data.get("thumbnailUrl", ""),
-                data.get("content", ""),
-                preview,
-                data.get("createdAt", datetime.now().isoformat()),
-                data.get("updatedAt", datetime.now().isoformat()),
-                summary,
-                summary_format,
-                data.get("summaryStatus", "completed" if summary else "idle"),
-                data.get("summaryError", ""),
-                data.get("summaryUpdatedAt", ""),
-                transcript_id,
-            ),
+            (*fields, transcript_id),
         )
         if int(cursor.rowcount or 0) == 1:
             _sync_fts_row(conn, transcript_id)
@@ -425,99 +343,91 @@ def save_transcript_terminal_transition(record: Any) -> bool:
         return bool(row is not None and str(row["status"]).strip().lower() == status)
 
 
+# The two projections share the public field names. History never reads the
+# body columns, even to determine the status of an old summary.
+_TRANSCRIPT_COLUMNS = """
+    t.id, t.title, t.date, t.duration, t.status, t.type, t.language, t.step,
+    t.source_url AS sourceUrl, t.channel, t.thumbnail_url AS thumbnailUrl,
+    t.created_at AS createdAt, t.updated_at AS updatedAt,
+    COALESCE(NULLIF(t.summary_format, ''), 'markdown') AS summaryFormat,
+    COALESCE(t.summary_error, '') AS summaryError,
+    COALESCE(t.summary_updated_at, '') AS summaryUpdatedAt
+"""
+_METADATA_COLUMNS = (
+    _TRANSCRIPT_COLUMNS
+    + """,
+    COALESCE(NULLIF(t.summary_status, ''), 'idle') AS summaryStatus,
+    '' AS content, '' AS summary, COALESCE(t.preview, '') AS _previewText
+"""
+)
+_DETAIL_COLUMNS = (
+    _TRANSCRIPT_COLUMNS
+    + """,
+    COALESCE(NULLIF(t.summary_status, ''),
+             CASE WHEN length(t.summary) > 0 THEN 'completed' ELSE 'idle' END) AS summaryStatus,
+    t.content, t.summary, t.preview
+"""
+)
+
+
+def _transcript_rows(conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+    # Resolve column names once per query. Do not change the connection's row
+    # factory, which is also used by the FTS and migration code.
+    cursor = conn.execute(sql, params)
+    keys = [column[0] for column in cursor.description]
+    cursor.row_factory = lambda _, row: dict(zip(keys, row, strict=True))
+    return cursor.fetchall()
+
+
 def load_all_transcripts() -> list[dict]:
-    """Load all transcripts from database, newest first."""
+    """Load complete transcripts, newest first."""
     try:
         with _get_connection() as conn:
-            cursor = conn.execute("""
-                SELECT * FROM transcripts
-                ORDER BY created_at DESC
-            """)
-            rows = cursor.fetchall()
-
-            transcripts = []
-            for row in rows:
-                transcripts.append(
-                    {
-                        "id": row["id"],
-                        "title": row["title"],
-                        "date": row["date"],
-                        "duration": row["duration"],
-                        "status": row["status"],
-                        "type": row["type"],
-                        "language": row["language"],
-                        "step": row["step"],
-                        "sourceUrl": row["source_url"],
-                        "channel": row["channel"],
-                        "thumbnailUrl": row["thumbnail_url"],
-                        "content": row["content"],
-                        "preview": row["preview"],
-                        "createdAt": row["created_at"],
-                        "updatedAt": row["updated_at"],
-                        "summary": row["summary"],
-                        "summaryFormat": row["summary_format"] or "markdown",
-                        "summaryStatus": row["summary_status"] or ("completed" if row["summary"] else "idle"),
-                        "summaryError": row["summary_error"] or "",
-                        "summaryUpdatedAt": row["summary_updated_at"] or "",
-                    }
-                )
-            return transcripts
-    except Exception as e:
-        logger.error(f"Failed to load transcripts: {e}")
+            return _transcript_rows(conn, f"SELECT {_DETAIL_COLUMNS} FROM transcripts t ORDER BY t.created_at DESC")
+    except Exception as exc:
+        logger.error(f"Failed to load transcripts: {exc}")
         return []
 
 
 def load_transcript_metadata() -> list[dict]:
-    """Load transcript metadata without content for fast list views.
-
-    PERFORMANCE OPTIMIZATION: Excludes content and summary fields which can be
-    very large. This reduces memory usage by 80-90% for large transcript lists.
-    Content is loaded on-demand via get_transcript() when viewing a specific transcript.
-    """
+    """Load all metadata with empty body fields for lazy loading."""
     try:
         with _get_connection() as conn:
-            # Select only metadata fields, exclude content and summary
-            cursor = conn.execute("""
-                SELECT id, title, date, duration, status, type, language, step,
-                       source_url, channel, thumbnail_url, created_at, updated_at,
-                       preview, summary_format, summary_status, summary_error, summary_updated_at
-                FROM transcripts
-                ORDER BY created_at DESC
-            """)
-            rows = cursor.fetchall()
-
-            transcripts = []
-            for row in rows:
-                transcripts.append(
-                    {
-                        "id": row["id"],
-                        "title": row["title"],
-                        "date": row["date"],
-                        "duration": row["duration"],
-                        "status": row["status"],
-                        "type": row["type"],
-                        "language": row["language"],
-                        "step": row["step"],
-                        "sourceUrl": row["source_url"],
-                        "channel": row["channel"],
-                        "thumbnailUrl": row["thumbnail_url"],
-                        "createdAt": row["created_at"],
-                        "updatedAt": row["updated_at"],
-                        "summaryStatus": row["summary_status"] or "idle",
-                        "summaryFormat": row["summary_format"] or "markdown",
-                        "summaryError": row["summary_error"] or "",
-                        "summaryUpdatedAt": row["summary_updated_at"] or "",
-                        # content and summary are NOT loaded - loaded on demand
-                        "content": "",
-                        "summary": "",
-                        # Preview text for list display (first ~100 chars)
-                        "_previewText": row["preview"] or "",
-                    }
-                )
-            return transcripts
-    except Exception as e:
-        logger.error(f"Failed to load transcript metadata: {e}")
+            return _transcript_rows(conn, f"SELECT {_METADATA_COLUMNS} FROM transcripts t ORDER BY t.created_at DESC")
+    except Exception as exc:
+        logger.error(f"Failed to load transcript metadata: {exc}")
         return []
+
+
+def _metadata_page(
+    source: str, params: Sequence[Any], *, offset: int, limit: int, ranked: bool = False, include_preview: bool = False
+) -> dict[str, Any]:
+    """Share the exact filter between page and count. SQL fragments are internal, values are bound."""
+    offset = max(0, int(offset))
+    limit = max(0, min(100, int(limit)))
+    order = "t.created_at DESC, t.id DESC"
+    if ranked:
+        order = "bm25(transcripts_fts), " + order
+    columns = _METADATA_COLUMNS
+    if include_preview:
+        columns += ", COALESCE(NULLIF(t.preview, ''), t.title) AS preview"
+    try:
+        with _get_connection() as conn:
+            items = []
+            if limit:
+                items = _transcript_rows(
+                    conn, f"SELECT {columns} {source} ORDER BY {order} LIMIT ? OFFSET ?", (*params, limit, offset)
+                )
+            # A short last page proves the total. An empty page beyond the
+            # first may have overshot, so still count in that case.
+            if len(items) < limit and (items or offset == 0):
+                total = offset + len(items)
+            else:
+                total = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+    except Exception as exc:
+        logger.error(f"Failed to load transcript metadata page: {exc}")
+        items, total = [], 0
+    return {"items": items, "total": total, "offset": offset, "limit": limit, "hasMore": offset + len(items) < total}
 
 
 def load_transcript_metadata_page(
@@ -529,120 +439,35 @@ def load_transcript_metadata_page(
     exclude_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Load one metadata page without materializing the complete history."""
-    offset = max(0, int(offset))
-    limit = max(0, min(100, int(limit)))
-    try:
-        with _get_connection() as conn:
-            clauses: list[str] = []
-            params: list[Any] = []
-            if not include_incomplete:
-                clauses.append("status NOT IN (?, ?)")
-                params.extend(("processing", "recording"))
-            if transcript_type:
-                clauses.append("type = ?")
-                params.append(transcript_type)
-            excluded = tuple(
-                dict.fromkeys(str(transcript_id).strip() for transcript_id in exclude_ids if str(transcript_id).strip())
-            )
-            if excluded:
-                clauses.append(f"id NOT IN ({','.join('?' for _ in excluded)})")
-                params.extend(excluded)
-            where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-
-            total = int(
-                conn.execute(
-                    "SELECT COUNT(*) AS c FROM transcripts" + where_clause,
-                    params,
-                ).fetchone()["c"]
-            )
-            rows = (
-                conn.execute(
-                    "SELECT id, title, date, duration, status, type, language, step, "
-                    "source_url, channel, thumbnail_url, created_at, updated_at, preview, "
-                    "summary_format, summary_status, summary_error, summary_updated_at "
-                    "FROM transcripts" + where_clause + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-                    [*params, limit, offset],
-                ).fetchall()
-                if limit > 0
-                else []
-            )
-
-        items = [
-            {
-                "id": row["id"],
-                "title": row["title"],
-                "date": row["date"],
-                "duration": row["duration"],
-                "status": row["status"],
-                "type": row["type"],
-                "language": row["language"],
-                "step": row["step"],
-                "sourceUrl": row["source_url"],
-                "channel": row["channel"],
-                "thumbnailUrl": row["thumbnail_url"],
-                "createdAt": row["created_at"],
-                "updatedAt": row["updated_at"],
-                "summaryStatus": row["summary_status"] or "idle",
-                "summaryFormat": row["summary_format"] or "markdown",
-                "summaryError": row["summary_error"] or "",
-                "summaryUpdatedAt": row["summary_updated_at"] or "",
-                "content": "",
-                "summary": "",
-                "_previewText": row["preview"] or "",
-                "preview": row["preview"] or row["title"],
-            }
-            for row in rows
-        ]
-        return {
-            "items": items,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "hasMore": offset + len(items) < total,
-        }
-    except Exception as exc:
-        logger.error(f"Failed to load transcript metadata page: {exc}")
-        return {
-            "items": [],
-            "total": 0,
-            "offset": offset,
-            "limit": limit,
-            "hasMore": False,
-        }
+    clauses = []
+    params: list[str] = []
+    if not include_incomplete:
+        clauses.append("t.status NOT IN (?, ?)")
+        params.extend(("processing", "recording"))
+    if transcript_type:
+        clauses.append("t.type = ?")
+        params.append(transcript_type)
+    excluded = dict.fromkeys(value for entry in exclude_ids if (value := str(entry).strip()))
+    if excluded:
+        clauses.append(f"t.id NOT IN ({','.join('?' for _ in excluded)})")
+        params.extend(excluded)
+    source = "FROM transcripts t"
+    if clauses:
+        source += " WHERE " + " AND ".join(clauses)
+    return _metadata_page(source, params, offset=offset, limit=limit, include_preview=True)
 
 
 def get_transcript(transcript_id: str) -> dict | None:
     """Get a single transcript by ID."""
     try:
         with _get_connection() as conn:
-            cursor = conn.execute("SELECT * FROM transcripts WHERE id = ?", (transcript_id,))
-            row = cursor.fetchone()
-            if row:
-                return {
-                    "id": row["id"],
-                    "title": row["title"],
-                    "date": row["date"],
-                    "duration": row["duration"],
-                    "status": row["status"],
-                    "type": row["type"],
-                    "language": row["language"],
-                    "step": row["step"],
-                    "sourceUrl": row["source_url"],
-                    "channel": row["channel"],
-                    "thumbnailUrl": row["thumbnail_url"],
-                    "content": row["content"],
-                    "preview": row["preview"],
-                    "createdAt": row["created_at"],
-                    "updatedAt": row["updated_at"],
-                    "summary": row["summary"],
-                    "summaryFormat": row["summary_format"] or "markdown",
-                    "summaryStatus": row["summary_status"] or ("completed" if row["summary"] else "idle"),
-                    "summaryError": row["summary_error"] or "",
-                    "summaryUpdatedAt": row["summary_updated_at"] or "",
-                }
-    except Exception as e:
-        logger.error(f"Failed to get transcript: {e}")
-    return None
+            rows = _transcript_rows(
+                conn, f"SELECT {_DETAIL_COLUMNS} FROM transcripts t WHERE t.id = ?", (transcript_id,)
+            )
+            return rows[0] if rows else None
+    except Exception as exc:
+        logger.error(f"Failed to get transcript: {exc}")
+        return None
 
 
 def transcript_exists_or_raise(transcript_id: str) -> bool:
@@ -782,106 +607,27 @@ def search_transcript_metadata(
     limit: int = 50,
 ) -> dict[str, Any]:
     """Search transcript metadata using SQLite FTS5 with pagination."""
-    offset = max(0, int(offset))
-    limit = max(0, min(100, int(limit)))
     q = (query or "").strip()
     if not q:
+        offset = max(0, int(offset))
+        limit = max(0, min(100, int(limit)))
         return {"items": [], "total": 0, "offset": offset, "limit": limit, "hasMore": False}
 
-    try:
-        with _get_connection() as conn:
-            fts_q = _build_fts_query(q)
-            params: list[Any] = []
-            type_clause = ""
-            if transcript_type:
-                type_clause = " AND t.type = ? "
-                params.append(transcript_type)
-
-            if fts_q:
-                total_sql = (
-                    "SELECT COUNT(*) AS c FROM transcripts_fts f "
-                    "JOIN transcripts t ON t.rowid = f.rowid "
-                    "WHERE transcripts_fts MATCH ? " + type_clause
-                )
-                rows_sql = (
-                    "SELECT t.id, t.title, t.date, t.duration, t.status, t.type, t.language, t.step, "
-                    "t.source_url, t.channel, t.thumbnail_url, t.created_at, t.updated_at, t.preview, "
-                    "t.summary_format, t.summary_status, t.summary_error, t.summary_updated_at "
-                    "FROM transcripts_fts f "
-                    "JOIN transcripts t ON t.rowid = f.rowid "
-                    "WHERE transcripts_fts MATCH ? "
-                    + type_clause
-                    + "ORDER BY bm25(transcripts_fts), t.created_at DESC, t.id DESC LIMIT ? OFFSET ?"
-                )
-                total = conn.execute(total_sql, [fts_q, *params]).fetchone()["c"]
-                rows = conn.execute(rows_sql, [fts_q, *params, limit, offset]).fetchall() if limit > 0 else []
-            else:
-                # Punctuation-only searches are literal substrings. LIKE would
-                # interpret a searched percent sign as an SQL wildcard.
-                literal = q.lower()
-                # FTS stores exactly the visible-text projection computed on
-                # writes. Reuse it instead of parsing every HTML summary twice
-                # per keystroke/search. Preserve repair tolerance for missing or
-                # mismatched legacy FTS rows with a lazy per-row fallback.
-                search_from = "FROM transcripts t LEFT JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id "
-                search_summary = "COALESCE(f.summary, scriber_summary_text(t.summary, t.summary_format))"
-                total_sql = (
-                    "SELECT COUNT(*) AS c "
-                    + search_from
-                    + "WHERE (instr(LOWER(t.title), ?) > 0 OR instr(LOWER(t.content), ?) > 0 OR "
-                    f"instr(LOWER({search_summary}), ?) > 0 OR "
-                    "instr(LOWER(t.channel), ?) > 0) " + ("AND t.type = ?" if transcript_type else "")
-                )
-                rows_sql = (
-                    "SELECT t.id, t.title, t.date, t.duration, t.status, t.type, t.language, t.step, "
-                    "t.source_url, t.channel, t.thumbnail_url, t.created_at, t.updated_at, t.preview, "
-                    "t.summary_format, t.summary_status, t.summary_error, t.summary_updated_at "
-                    + search_from
-                    + "WHERE (instr(LOWER(t.title), ?) > 0 OR instr(LOWER(t.content), ?) > 0 OR "
-                    f"instr(LOWER({search_summary}), ?) > 0 OR "
-                    "instr(LOWER(t.channel), ?) > 0) "
-                    + ("AND t.type = ? " if transcript_type else "")
-                    + "ORDER BY t.created_at DESC, t.id DESC LIMIT ? OFFSET ?"
-                )
-                args = [literal, literal, literal, literal]
-                if transcript_type:
-                    args.append(transcript_type)
-                total = conn.execute(total_sql, args).fetchone()["c"]
-                rows = conn.execute(rows_sql, [*args, limit, offset]).fetchall() if limit > 0 else []
-
-            items = [
-                {
-                    "id": row["id"],
-                    "title": row["title"],
-                    "date": row["date"],
-                    "duration": row["duration"],
-                    "status": row["status"],
-                    "type": row["type"],
-                    "language": row["language"],
-                    "step": row["step"],
-                    "sourceUrl": row["source_url"],
-                    "channel": row["channel"],
-                    "thumbnailUrl": row["thumbnail_url"],
-                    "createdAt": row["created_at"],
-                    "updatedAt": row["updated_at"],
-                    "summaryFormat": row["summary_format"] or "markdown",
-                    "summaryStatus": row["summary_status"] or "idle",
-                    "summaryError": row["summary_error"] or "",
-                    "summaryUpdatedAt": row["summary_updated_at"] or "",
-                    "content": "",
-                    "summary": "",
-                    "_previewText": row["preview"] or "",
-                }
-                for row in rows
-            ]
-
-            return {
-                "items": items,
-                "total": total,
-                "offset": offset,
-                "limit": limit,
-                "hasMore": offset + len(items) < total,
-            }
-    except Exception as e:
-        logger.error(f"Failed to search transcript metadata: {e}")
-        return {"items": [], "total": 0, "offset": offset, "limit": limit, "hasMore": False}
+    fts_query = _build_fts_query(q)
+    if fts_query:
+        source = "FROM transcripts_fts f JOIN transcripts t ON t.rowid = f.rowid WHERE transcripts_fts MATCH ?"
+        params = [fts_query]
+    else:
+        # Without word tokens there are no letters to case-fold. Match
+        # punctuation literally, reusing indexed visible text where available.
+        source = """
+            FROM transcripts t LEFT JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id
+            WHERE (instr(t.title, ?1) OR instr(t.content, ?1) OR
+                   instr(COALESCE(f.summary, scriber_summary_text(t.summary, t.summary_format)), ?1) OR
+                   instr(t.channel, ?1))
+        """
+        params = [q]
+    if transcript_type:
+        source += " AND t.type = ?"
+        params.append(transcript_type)
+    return _metadata_page(source, params, offset=offset, limit=limit, ranked=bool(fts_query))

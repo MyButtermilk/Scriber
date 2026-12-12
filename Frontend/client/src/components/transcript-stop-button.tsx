@@ -3,7 +3,7 @@ import { Square } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { useI18n } from "@/i18n";
@@ -18,7 +18,6 @@ export function TranscriptStopButton({
   compact?: boolean;
 }) {
   const [isStopping, setIsStopping] = useState(false);
-  const { toast } = useToast();
   const { t } = useI18n();
 
   const handleStop = async () => {

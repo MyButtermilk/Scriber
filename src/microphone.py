@@ -12,46 +12,27 @@ from pipecat.frames.frames import EndFrame, InputAudioRawFrame, StartFrame
 
 from src.audio_devices import (
     build_input_endpoint_mappings,
+    capture_endpoint_inventory,
     collect_native_capture_endpoint_inventory,
-    normalize_device_name,
-    normalize_native_endpoint_inventory,
+    match_input_endpoint,
+    match_native_endpoint_by_label,
 )
 from src.config import Config
 from src.device_monitor import get_device_guard_lock, mark_stream_started, mark_stream_stopped
 from src.microphone_rust_source import (
     AudioFrameSource as AudioFrameSource,
-)
-from src.microphone_rust_source import (
     RustCaptureWavArtifact as RustCaptureWavArtifact,
-)
-from src.microphone_rust_source import (
     RustPrototypeFrameSource as RustPrototypeFrameSource,
-)
-from src.microphone_rust_source import (
     _hash_private_hint as _hash_private_hint,
-)
-from src.microphone_rust_source import (
     _provider_replay_capture_fixture_metadata as _provider_replay_capture_fixture_metadata,
-)
-from src.microphone_rust_source import (
     _read_exact as _read_exact,
-)
-from src.microphone_rust_source import (
     _release_invalid_capture_artifact_payload as _release_invalid_capture_artifact_payload,
-)
-from src.microphone_rust_source import (
     _RustPrototypeStreamHandle as _RustPrototypeStreamHandle,
 )
 from src.runtime.audio_frame_pipe import (
     AUDIO_FRAME_FLAG_END_OF_STREAM as AUDIO_FRAME_FLAG_END_OF_STREAM,
-)
-from src.runtime.audio_frame_pipe import (
     AUDIO_FRAME_FLAG_PREBUFFER as AUDIO_FRAME_FLAG_PREBUFFER,
-)
-from src.runtime.audio_frame_pipe import (
     AUDIO_FRAME_HEADER_LEN as AUDIO_FRAME_HEADER_LEN,
-)
-from src.runtime.audio_frame_pipe import (
     AUDIO_FRAME_VERSION as AUDIO_FRAME_VERSION,
 )
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
@@ -251,9 +232,7 @@ def _rust_audio_device_selection_payload(
         return result
 
     try:
-        native_endpoints = _collect_rust_audio_native_capture_endpoint_inventory(
-            shell_call=shell_call,
-        )
+        native_endpoints = capture_endpoint_inventory(shell_call, collect_native_capture_endpoint_inventory)
         mappings = build_input_endpoint_mappings(
             sd,
             native_endpoints=native_endpoints,
@@ -264,34 +243,11 @@ def _rust_audio_device_selection_payload(
         result["nativeEndpointMatchReason"] = f"mappingFailed:{type(exc).__name__}"
         return result
 
-    match = None
-    if raw_device and raw_device not in {"default", "None"}:
-        try:
-            wanted_index = int(raw_device)
-            match = next(
-                (mapping for mapping in mappings if mapping.portaudio_index == wanted_index),
-                None,
-            )
-        except ValueError:
-            wanted_normalized = normalize_device_name(raw_device)
-            match = next(
-                (
-                    mapping
-                    for mapping in mappings
-                    if mapping.portaudio_name == raw_device
-                    or (wanted_normalized and mapping.normalized_name == wanted_normalized)
-                ),
-                None,
-            )
-    else:
-        match = next((mapping for mapping in mappings if mapping.is_default), None)
+    match = match_input_endpoint(mappings, raw_device)
 
     if match is None:
         endpoint = (
-            _match_rust_audio_native_endpoint_by_label(
-                native_endpoints,
-                favorite_mic or configured_device or raw_device,
-            )
+            match_native_endpoint_by_label(native_endpoints, favorite_mic or configured_device or raw_device)
             if resolved_non_default
             else None
         )
@@ -320,35 +276,6 @@ def _rust_audio_device_selection_payload(
         }
     )
     return result
-
-
-def _collect_rust_audio_native_capture_endpoint_inventory(*, shell_call=None) -> list[dict]:
-    if shell_call is not None:
-        try:
-            response = shell_call("audioEndpointInventory", {}, timeout_seconds=2.0)
-        except Exception:
-            response = None
-        if isinstance(response, dict) and response.get("success"):
-            payload = response.get("payload")
-            endpoints = payload.get("endpoints") if isinstance(payload, dict) else None
-            if isinstance(endpoints, list):
-                shell_endpoints = [item for item in endpoints if isinstance(item, dict)]
-                if shell_endpoints:
-                    return shell_endpoints
-    return collect_native_capture_endpoint_inventory()
-
-
-def _match_rust_audio_native_endpoint_by_label(
-    native_endpoints: list[dict],
-    label: str,
-):
-    normalized_label = normalize_device_name(str(label or ""))
-    if not normalized_label:
-        return None
-    for endpoint in normalize_native_endpoint_inventory(native_endpoints):
-        if endpoint.normalized_name == normalized_label:
-            return endpoint
-    return None
 
 
 class MicrophoneInput(BaseInputTransport):
@@ -395,28 +322,12 @@ class MicrophoneInput(BaseInputTransport):
         self._fresh_device_resolver = fresh_device_resolver
         self.stream = None
         self._frame_source: AudioFrameSource | None = None
-        self._requested_audio_engine = _requested_audio_engine()
         self._audio_engine = "rust-wasapi"
         self._frame_source_name = "rust-frame-pipe"
         self._audio_engine_fallback_reason = ""
-        self._prewarm_adoption_skipped_reason = ""
-        self._rust_prewarm_adoption: dict | None = None
-        self._rust_prewarm_id = ""
-        self._running = False
-        self._accepting_audio = False
-        self._queue = _queue.Queue(maxsize=512)
-        self._dropped_chunks = 0
-        self._drained_chunks = 0
-        self._max_queue_depth = 0
-        self._last_drop_log_at = 0.0
-        self._consumer_error = ""
-        self._capture_integrity_error = ""
-        self._consumer_last_state = "not_started"
         self._consumer_loop: asyncio.AbstractEventLoop | None = None
         self._queue_wakeup: asyncio.Event | None = None
         self._consumer_task = None
-        self._consumer_restart_pending = False
-        self._consumer_restart_count = 0
         # Serializes _audio_callback against itself. The prewarm path can invoke
         # this callback from the PortAudio thread (live frames) and the event loop
         # thread (prebuffer replay) concurrently; reentrant so the replay can hold
@@ -428,36 +339,11 @@ class MicrophoneInput(BaseInputTransport):
         self._speech_active = False
         self._speech_hold_until = 0.0
         self._visual_level = 0.0
-        self._active_capture_channel = None
-        self._channel_selection_counter = 0
         self._channel_selection_interval_frames = 10
-        self._last_audio_level_at = 0.0
         self._audio_level_interval = 1.0 / 60.0
-        self._last_observed_rms = 0.0
-        self._max_observed_rms = 0.0
-        self._audio_level_sample_count = 0
-        self._speech_observed = False
-        self._speech_observed_count = 0
-        self._last_speech_at = 0.0
         self._stream_claimed = False
-        self._last_audio_chunk_sent_notified = False
-        self._callback_count = 0
-        self._last_callback_at = 0.0
-        self._last_audio_frame_captured_ns = 0
-        self._stream_started_at = 0.0
-        self._last_status = ""
-        self._last_callback_exception = ""
-        self._last_health_restart_at = 0.0
-        self._health_restart_count = 0
-        self._health_restart_throttle_count = 0
-        self._last_health_check_reason = ""
-        self._last_health_failure_reason = ""
-        self._last_health_restart_reason = ""
-        self._last_health_restart_error = ""
-        self._last_health_restart_throttled_reason = ""
-        self._last_health_restart_throttle_remaining_seconds = None
-        self._last_rust_audio_mid_session_failure_reason = ""
         self._pre_started = False
+        self._reset_capture_state(running=False)
 
     def _claim_active_stream(self) -> None:
         if self._stream_claimed:
@@ -575,6 +461,9 @@ class MicrophoneInput(BaseInputTransport):
     def _init_capture_runtime_state(self) -> None:
         self._consumer_loop = asyncio.get_running_loop()
         self._queue_wakeup = asyncio.Event()
+        self._reset_capture_state(running=True)
+
+    def _reset_capture_state(self, *, running: bool) -> None:
         self._queue = _queue.Queue(maxsize=512)
         self._dropped_chunks = 0
         self._drained_chunks = 0
@@ -585,8 +474,8 @@ class MicrophoneInput(BaseInputTransport):
         self._consumer_last_state = "not_started"
         self._consumer_restart_pending = False
         self._consumer_restart_count = 0
-        self._running = True
-        self._accepting_audio = True
+        self._running = running
+        self._accepting_audio = running
         self._active_capture_channel = None
         self._channel_selection_counter = 0
         self._last_audio_level_at = 0.0
@@ -614,7 +503,7 @@ class MicrophoneInput(BaseInputTransport):
         self._last_health_restart_throttle_remaining_seconds = None
         self._last_rust_audio_mid_session_failure_reason = ""
         self._prewarm_adoption_skipped_reason = ""
-        self._rust_prewarm_adoption = None
+        self._rust_prewarm_adoption: dict | None = None
         self._rust_prewarm_id = ""
         self._requested_audio_engine = _requested_audio_engine()
 
@@ -622,20 +511,18 @@ class MicrophoneInput(BaseInputTransport):
         """Start audio capture and feed frames into the transport queue."""
         logger.debug(f"MicrophoneInput.start() called, device={self.device}")
         await super().start(frame)
-        if self._pre_started:
-            self._pre_started = False
-            self._create_audio_task()
-            self._consumer_task = asyncio.create_task(self._drain_queue(), name="microphone_drain")
-            self._consumer_last_state = "running"
-            self._consumer_task.add_done_callback(self._on_consumer_task_done)
-            self._signal_queue_wakeup()
-            return
-        self._init_capture_runtime_state()
+        pre_started = self._pre_started
+        self._pre_started = False
+        if not pre_started:
+            self._init_capture_runtime_state()
         self._create_audio_task()
         self._consumer_task = asyncio.create_task(self._drain_queue(), name="microphone_drain")
         self._consumer_last_state = "running"
         self._consumer_task.add_done_callback(self._on_consumer_task_done)
-        await self._open_capture_source_async()
+        if pre_started:
+            self._signal_queue_wakeup()
+        else:
+            await self._open_capture_source_async()
 
     async def _open_capture_source_async(self) -> None:
         try:

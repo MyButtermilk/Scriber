@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
 import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import { useTextDraftStore } from "@/lib/text-draft-store";
@@ -17,7 +17,6 @@ import type {
   OnnxModelsResponse,
   OverlayVisualizerStyle,
   PostProcessingEngine,
-  SpeakerEnrollmentResponse,
   SettingsResponse,
   SettingsUpdatePayload,
 } from "@/lib/api-types";
@@ -55,14 +54,12 @@ import {
   DEFAULT_POST_PROCESSING_FALLBACK_MODEL,
   DEFAULT_POST_PROCESSING_MODEL,
   DEFAULT_SUMMARIZATION_MODEL,
-  DEFAULT_VOICE_ENROLLMENT_DEVICE,
   LANGUAGE_OPTIONS,
   MEETING_FINAL_STT_OPTIONS,
   MISSING_CREDENTIAL_CTA,
   POST_PROCESSING_FALLBACK_MODEL_VALUES,
   SETTINGS_SECTION_IDS,
   TRANSCRIPTION_MODEL_OPTIONS,
-  VOICE_ENROLLMENT_DURATION_MS,
   captureScrollSnapshot,
   createPostProcessingModelOptions,
   createProviderModelOptions,
@@ -86,6 +83,10 @@ import {
   type SettingsTimestamp,
   type SummarizationModelOption,
 } from "./settings-catalog";
+
+function availableMicrophone(devices: MicrophoneDevice[] | null, id: string) {
+  return !devices || id === "default" || devices.some((device) => device.deviceId === id) ? id : "default";
+}
 
 export function useSettingsState() {
   const { t, locale, localeTag, setLocale, formatDate, formatNumber, formatRelativeDate, formatFullDateTime } =
@@ -176,7 +177,6 @@ export function useSettingsState() {
   const hotkeyCaptureRef = useRef<HTMLDivElement | null>(null);
   const postProcessingHotkeyCaptureRef = useRef<HTMLDivElement | null>(null);
   const meetingHotkeyCaptureRef = useRef<HTMLDivElement | null>(null);
-  const { toast } = useToast();
   const [savedKeys, setSavedKeys] = useState<Record<string, boolean>>({});
   const savedKeyResetTimersRef = useRef<Map<string, number>>(new Map());
   const [credentialReadyKeys, setCredentialReadyKeys] = useState<Record<string, boolean>>({});
@@ -185,6 +185,9 @@ export function useSettingsState() {
   const remoteCredentialDialogScrollRef = useRef<ScrollSnapshot | null>(null);
 
   const [inputDevices, setInputDevices] = useState<MicrophoneDevice[]>([]);
+  // A device event or focus refresh supersedes the shared startup snapshot.
+  const currentDevices = useRef<MicrophoneDevice[] | null>(null);
+  const deviceRefresh = useRef<AbortController | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState("default");
   const [transcriptionModel, setTranscriptionModel] = useState("soniox-realtime");
   const [summarizationModel, setSummarizationModel] = useState(DEFAULT_SUMMARIZATION_MODEL);
@@ -196,14 +199,9 @@ export function useSettingsState() {
   const [postProcessingFallbackModel, setPostProcessingFallbackModel] = useState(
     DEFAULT_POST_PROCESSING_FALLBACK_MODEL,
   );
-  const postProcessingFallbackModelSaveGenerationRef = useRef(0);
   const [autoSummarize, setAutoSummarize] = useState(false);
   const [youtubePreferCaptions, setYoutubePreferCaptions] = useState(true);
   const [voiceprintLibraryOptIn, setVoiceprintLibraryOptIn] = useState(false);
-  const [mergeTargetProfileId, setMergeTargetProfileId] = useState("");
-  const [mergeSourceProfileId, setMergeSourceProfileId] = useState("");
-  const [editingSpeakerProfileId, setEditingSpeakerProfileId] = useState("");
-  const [speakerProfileName, setSpeakerProfileName] = useState("");
   const [postProcessingEnabled, setPostProcessingEnabled] = useState(true);
   const [postProcessingEngine, setPostProcessingEngine] = useState<PostProcessingEngine>("cloud");
   const [localPolishingVariant, setLocalPolishingVariant] = useState<LocalPolishingVariant>("qad_q4_0");
@@ -234,21 +232,8 @@ export function useSettingsState() {
   const [favoriteMic, setFavoriteMic] = useState("");
   const [isMicDropdownOpen, setIsMicDropdownOpen] = useState(false);
   const [isLanguageDropdownOpen, setIsLanguageDropdownOpen] = useState(false);
-  const [speakerProfilePendingDelete, setSpeakerProfilePendingDelete] = useState<{ id: string; name: string } | null>(
-    null,
-  );
   const [voiceLibraryDeleteOpen, setVoiceLibraryDeleteOpen] = useState(false);
-  const [outlookDisconnectOpen, setOutlookDisconnectOpen] = useState(false);
   const [voiceLibraryDeletePending, setVoiceLibraryDeletePending] = useState(false);
-  const [voiceEnrollmentOpen, setVoiceEnrollmentOpen] = useState(false);
-  const [voiceEnrollmentName, setVoiceEnrollmentName] = useState("");
-  const [voiceEnrollmentDevice, setVoiceEnrollmentDevice] = useState(DEFAULT_VOICE_ENROLLMENT_DEVICE);
-  const [voiceEnrollmentStartedAt, setVoiceEnrollmentStartedAt] = useState<number | null>(null);
-  const [voiceEnrollmentProgress, setVoiceEnrollmentProgress] = useState(0);
-  const [voiceEnrollmentStage, setVoiceEnrollmentStage] = useState<
-    "idle" | "preparing" | "recording" | "processing" | "success" | "error"
-  >("idle");
-  const [voiceEnrollmentResult, setVoiceEnrollmentResult] = useState<SpeakerEnrollmentResponse | null>(null);
   const [playingSpeakerProfileId, setPlayingSpeakerProfileId] = useState("");
   const speakerPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -263,36 +248,8 @@ export function useSettingsState() {
   const [localPolishingError, setLocalPolishingError] = useState("");
   const localPolishingActionInFlightRef = useRef<Set<string>>(new Set());
 
-  const {
-    speakerProfilesQuery,
-    voiceEnrollmentDevicesQuery,
-    meetingProfilesQuery,
-    speakerModelQuery,
-    outlookQuery,
-    speakerProfileMutation,
-    speakerModelMutation,
-    voiceEnrollmentMutation,
-    mergeProfilesMutation,
-    outlookMutation,
-    outlookCalendarMutation,
-    outlookCredentialStatusUnavailable,
-  } = useSettingsQueries({
-    voiceEnrollmentOpen,
-    voiceEnrollmentName,
-    voiceEnrollmentDevice,
-    mergeTargetProfileId,
-    mergeSourceProfileId,
-    setSpeakerProfilePendingDelete,
-    setEditingSpeakerProfileId,
-    setSpeakerProfileName,
-    setVoiceEnrollmentResult,
-    setVoiceEnrollmentProgress,
-    setVoiceEnrollmentStage,
-    setVoiceEnrollmentStartedAt,
-    setMergeTargetProfileId,
-    setMergeSourceProfileId,
-    setOutlookDisconnectOpen,
-  });
+  const queries = useSettingsQueries();
+  const { speakerProfilesQuery, meetingProfilesQuery } = queries;
 
   useEffect(() => {
     return subscribeDesktopUpdateStatus(setDesktopUpdate);
@@ -307,33 +264,6 @@ export function useSettingsState() {
     },
     [],
   );
-
-  useEffect(() => {
-    if (!voiceEnrollmentMutation.isPending || voiceEnrollmentStartedAt === null) {
-      return;
-    }
-    const updateEnrollmentProgress = () => {
-      const elapsedMs = Date.now() - voiceEnrollmentStartedAt;
-      if (elapsedMs < 600) {
-        setVoiceEnrollmentStage("preparing");
-        setVoiceEnrollmentProgress(Math.max(3, Math.round((elapsedMs / 600) * 8)));
-        return;
-      }
-      if (elapsedMs < VOICE_ENROLLMENT_DURATION_MS + 600) {
-        setVoiceEnrollmentStage("recording");
-        const recordingElapsed = elapsedMs - 600;
-        setVoiceEnrollmentProgress(
-          Math.min(86, 8 + Math.round((recordingElapsed / VOICE_ENROLLMENT_DURATION_MS) * 78)),
-        );
-        return;
-      }
-      setVoiceEnrollmentStage("processing");
-      setVoiceEnrollmentProgress(92);
-    };
-    updateEnrollmentProgress();
-    const timer = window.setInterval(updateEnrollmentProgress, 150);
-    return () => window.clearInterval(timer);
-  }, [voiceEnrollmentMutation.isPending, voiceEnrollmentStartedAt]);
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -499,9 +429,6 @@ export function useSettingsState() {
     };
   }, [settingsLoaded]);
 
-  const savedCredentialAvailable = (provider: string, value: string, extraValue?: string) =>
-    credentialReadyKeys[provider] === true && hasValue(value) && (extraValue === undefined || hasValue(extraValue));
-
   const restoreRemoteCredentialDialogScroll = useCallback(() => {
     const snapshot = remoteCredentialDialogScrollRef.current;
     remoteCredentialDialogScrollRef.current = null;
@@ -540,34 +467,37 @@ export function useSettingsState() {
     onPreservedCloseAutoFocus: restoreRemoteCredentialDialogScroll,
   });
 
+  const isCredentialReady = useCallback(
+    (requirement: CredentialRequirement | null) => {
+      if (!requirement) return true;
+      const id = API_CREDENTIAL_SPEC_BY_ID[requirement.provider]?.credentialId;
+      return Boolean(
+        id && credentialReadyKeys[id] && hasValue(apiKeyValues[id]) && (id !== "Azure" || hasValue(azureMaiRegion)),
+      );
+    },
+    [apiKeyValues, azureMaiRegion, credentialReadyKeys],
+  );
 
-  const isCredentialReady = (requirement: CredentialRequirement | null) => {
-    if (!requirement) return true;
-    const spec = API_CREDENTIAL_SPEC_BY_ID[requirement.provider];
-    if (!spec) return false;
-    const extra = spec.credentialId === "Azure" ? azureMaiRegion : undefined;
-    return savedCredentialAvailable(spec.credentialId, apiKeyValues[spec.credentialId] || "", extra);
-  };
+  const missingCredentialReason = useCallback(
+    (requirement: CredentialRequirement | null) =>
+      isCredentialReady(requirement) ? undefined : t(MISSING_CREDENTIAL_CTA),
+    [isCredentialReady, t],
+  );
 
-  const missingCredentialReason = (requirement: CredentialRequirement | null) =>
-    requirement && !isCredentialReady(requirement) ? t(MISSING_CREDENTIAL_CTA) : undefined;
-
-  const selectedCredentialRequirement = requiredCredentialForTranscriptionModel(transcriptionModel);
-  const missingSelectedCredentialRequirement = isCredentialReady(selectedCredentialRequirement)
-    ? null
-    : selectedCredentialRequirement;
-  const missingSummarizationCredentialRequirement = (() => {
-    const requirement = requiredCredentialForLanguageModel(summarizationModel);
-    return isCredentialReady(requirement) ? null : requirement;
-  })();
-  const missingPostProcessingCredentialRequirement = (() => {
-    const requirement = requiredCredentialForLanguageModel(postProcessingModel);
-    return isCredentialReady(requirement) ? null : requirement;
-  })();
-  const missingPostProcessingFallbackCredentialRequirement = (() => {
-    const requirement = requiredCredentialForLanguageModel(postProcessingFallbackModel);
-    return isCredentialReady(requirement) ? null : requirement;
-  })();
+  const missingCredential = (requirement: CredentialRequirement | null) =>
+    isCredentialReady(requirement) ? null : requirement;
+  const missingSelectedCredentialRequirement = missingCredential(
+    requiredCredentialForTranscriptionModel(transcriptionModel),
+  );
+  const missingSummarizationCredentialRequirement = missingCredential(
+    requiredCredentialForLanguageModel(summarizationModel),
+  );
+  const missingPostProcessingCredentialRequirement = missingCredential(
+    requiredCredentialForLanguageModel(postProcessingModel),
+  );
+  const missingPostProcessingFallbackCredentialRequirement = missingCredential(
+    requiredCredentialForLanguageModel(postProcessingFallbackModel),
+  );
   const selectedCustomSummarizationModel = selectedCustomOpenRouterModelCode(
     summarizationModel,
     summarizationModelOptions,
@@ -580,13 +510,16 @@ export function useSettingsState() {
     meetingAnalysisModel,
     summarizationModelOptions,
   );
-  const customLanguageModelOption = (value: string): SummarizationModelOption => ({
-    value,
-    label: t("Custom OpenRouter model"),
-    detail: t("Nitro route · {{model}}", { model: value }),
-    group: "openrouter",
-    icon: "openrouter",
-  });
+  const customLanguageModelOption = useCallback(
+    (value: string): SummarizationModelOption => ({
+      value,
+      label: t("Custom OpenRouter model"),
+      detail: t("Nitro route · {{model}}", { model: value }),
+      group: "openrouter",
+      icon: "openrouter",
+    }),
+    [t],
+  );
   const selectedPostProcessingModelOption =
     postProcessingModelOptions.find((option) => option.value === postProcessingModel) ??
     (selectedCustomPostProcessingModel ? customLanguageModelOption(selectedCustomPostProcessingModel) : null);
@@ -610,7 +543,6 @@ export function useSettingsState() {
     postProcessingEngine === "cloud" ? missingPostProcessingCredentialRequirement : null,
     postProcessingEngine === "cloud" ? missingPostProcessingFallbackCredentialRequirement : null,
   ]);
-
 
   const hasAnyManagedCloudSttCredential = API_CREDENTIAL_SPECS.some(
     (spec) => spec.isCloudStt && hasValue(apiKeyValues[spec.credentialId]),
@@ -676,7 +608,6 @@ export function useSettingsState() {
     }
   }, [locale, t]);
 
-
   useEffect(() => {
     let cancelled = false;
 
@@ -688,20 +619,19 @@ export function useSettingsState() {
     });
     void resources.microphones
       .then(async (microphones) => {
-        if (cancelled) return;
+        if (cancelled || currentDevices.current) return;
         let microphonePayload = microphones;
         if (!Array.isArray(microphonePayload.devices)) {
           const response = await fetchWithTimeout(apiUrl("/api/microphones"), { credentials: "include" }, 10_000);
           if (response.ok) microphonePayload = (await response.json()) as MicrophonesResponse;
         }
-        if (!cancelled) setInputDevices(microphonePayload.devices || []);
+        if (!cancelled && !currentDevices.current) setInputDevices(microphonePayload.devices || []);
       })
       .catch(async (error: unknown) => {
         // A primary settings failure already has its own error presentation.
         // Device discovery must not add a duplicate or misleading settings toast.
         const settings = await resources.settings.catch(() => null);
-        if (!settings) return;
-        if (cancelled) return;
+        if (cancelled || !settings || currentDevices.current) return;
         toast({
           title: translateNow("Failed to load microphones"),
           description: localizedSettingsErrorNow(error, "The requested settings action failed."),
@@ -736,9 +666,15 @@ export function useSettingsState() {
         setMeetingAudioRetentionDays(settings.meetingAudioRetentionDays ?? 0);
         setSpeakerDiarizationFallbackEnabled(settings.speakerDiarizationFallbackEnabled !== false);
         setRecordingMode(settings.mode === "push_to_talk" ? "press_hold" : "start_stop");
-        setSelectedDeviceId(settings.micDevice || "default");
+        setSelectedDeviceId((current) =>
+          current === "default"
+            ? availableMicrophone(currentDevices.current, settings.micDevice || "default")
+            : current,
+        );
         setLanguage(settings.language || "auto");
-        setTranscriptionModel(serviceToTranscriptionModel(settings.defaultSttService || "", settings.sonioxMode || "realtime"));
+        setTranscriptionModel(
+          serviceToTranscriptionModel(settings.defaultSttService || "", settings.sonioxMode || "realtime"),
+        );
         savedCustomVocabularyRef.current = settings.customVocab || "";
         customVocabularyStore.set(savedCustomVocabularyRef.current);
         summarizationPromptStore.set(settings.summarizationPrompt || "");
@@ -773,7 +709,7 @@ export function useSettingsState() {
         setMicAutoStopEnabled(settings.micAutoStopEnabled === true);
         setMicAutoStopSilenceSeconds(settings.micAutoStopSilenceSeconds ?? 5);
         setSegmentSpeechWithVad(settings.segmentSpeechWithVad === true);
-        setFavoriteMic(settings.favoriteMic || "");
+        setFavoriteMic((current) => current || settings.favoriteMic || "");
 
         const loadedApiKeys: Record<string, string> = {};
         const loadedCredentialReadyKeys: Record<string, boolean> = {};
@@ -813,7 +749,6 @@ export function useSettingsState() {
     customVocabularyStore,
     postProcessingPromptStore,
     summarizationPromptStore,
-    toast,
   ]);
 
   useEffect(() => {
@@ -916,7 +851,7 @@ export function useSettingsState() {
       });
       return request;
     },
-    [toast, updateSettings],
+    [updateSettings],
   );
 
   useEffect(() => {
@@ -950,37 +885,60 @@ export function useSettingsState() {
     };
   }, [customVocabularyStore, saveCustomVocabulary, settingsLoaded]);
 
-  const refreshMicrophones = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout(apiUrl("/api/microphones"), { credentials: "include" }, 10_000);
-      if (!res.ok) {
-        return;
+  useEffect(() => {
+    const onFocus = async () => {
+      if (deviceRefresh.current) return;
+      const request = new AbortController();
+      deviceRefresh.current = request;
+      void loadLocalPolishingModels();
+      try {
+        const res = await fetchWithTimeout(
+          apiUrl("/api/microphones"),
+          { credentials: "include", signal: request.signal },
+          10_000,
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as MicrophonesResponse;
+        if (request.signal.aborted || !Array.isArray(data.devices)) return;
+        currentDevices.current = data.devices;
+        setInputDevices(data.devices);
+        setSelectedDeviceId((previous) => availableMicrophone(data.devices, previous));
+      } catch {
+        // Best effort refresh on window focus.
+      } finally {
+        if (deviceRefresh.current === request) deviceRefresh.current = null;
       }
-      const data = (await res.json()) as MicrophonesResponse;
-      const devices = data.devices || [];
-      setInputDevices(devices);
-      const availableIds = new Set(devices.map((d) => d.deviceId));
-      setSelectedDeviceId((prev) => {
-        if (prev !== "default" && !availableIds.has(prev)) {
-          return "default";
-        }
-        return prev;
-      });
-    } catch {
-      // Best effort refresh on window focus.
-    }
-  }, []);
-
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      deviceRefresh.current?.abort();
+      deviceRefresh.current = null;
+    };
+  }, [loadLocalPolishingModels]);
 
   const handleWsMessage = useCallback(
     (msg: ScriberWebSocketMessage) => {
       if (!msg) return;
       if (msg.type === "microphones_updated") {
+        deviceRefresh.current?.abort();
+        deviceRefresh.current = null;
         const devices = msg.devices || [];
+        currentDevices.current = devices;
         setInputDevices(devices);
-
-        const availableIds = new Set(devices.map((d) => d.deviceId));
-        if (selectedDeviceId !== "default" && !availableIds.has(selectedDeviceId)) {
+        if (msg.favoriteMicRestored && typeof msg.restoredDeviceId === "string" && msg.restoredDeviceId) {
+          setSelectedDeviceId(msg.restoredDeviceId);
+          setFavoriteMic(msg.restoredDeviceId);
+          const restoredLabel =
+            msg.restoredDeviceLabel || devices.find((device) => device.deviceId === msg.restoredDeviceId)?.label;
+          toast({
+            title: t("Favorite mic restored"),
+            description: restoredLabel
+              ? t("Favorite microphone '{{name}}' is available again.", { name: restoredLabel })
+              : undefined,
+            duration: 2500,
+          });
+        } else if (availableMicrophone(devices, selectedDeviceId) !== selectedDeviceId) {
           setSelectedDeviceId("default");
           toast({
             title: t("Microphone disconnected"),
@@ -988,20 +946,6 @@ export function useSettingsState() {
               "The selected microphone is no longer available. Scriber switched back to the Windows default.",
             ),
             duration: 3000,
-          });
-        }
-
-        if (msg.favoriteMicRestored && typeof msg.restoredDeviceId === "string" && msg.restoredDeviceId) {
-          setSelectedDeviceId(msg.restoredDeviceId);
-          setFavoriteMic(msg.restoredDeviceId);
-          const restoredLabel =
-            typeof msg.restoredDeviceLabel === "string" && msg.restoredDeviceLabel
-              ? msg.restoredDeviceLabel
-              : msg.restoredDeviceId;
-          toast({
-            title: t("Favorite mic restored"),
-            description: t("Favorite microphone '{{name}}' is available again.", { name: restoredLabel }),
-            duration: 2500,
           });
         }
         return;
@@ -1037,21 +981,10 @@ export function useSettingsState() {
         void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
       }
     },
-    [loadOnnxModels, onnxQuantization, queryClient, selectedDeviceId, t, toast],
+    [loadOnnxModels, onnxQuantization, queryClient, selectedDeviceId, t],
   );
 
   useSharedWebSocket(handleWsMessage);
-
-  useEffect(() => {
-    const onWindowFocus = () => {
-      void refreshMicrophones();
-      void loadLocalPolishingModels();
-    };
-    window.addEventListener("focus", onWindowFocus);
-    return () => {
-      window.removeEventListener("focus", onWindowFocus);
-    };
-  }, [loadLocalPolishingModels, refreshMicrophones]);
 
   const selectedOnnxModel = onnxModels.find((m) => m.id === onnxModel) || onnxModels[0];
   const selectedMicIndex = inputDevices.findIndex(
@@ -1141,89 +1074,66 @@ export function useSettingsState() {
     return t("No newer version");
   })();
 
-  const providerGroups = [
-    {
-      key: "cloud_streaming",
-      label: t("Cloud streaming"),
-      description: t("True realtime STT streams."),
-      items: sortProviderOptionsByErrorRate(
-        providerModelOptions.filter((option) => option.group === "cloud_streaming"),
-        localeTag,
+  const providerGroups = useMemo(() => {
+    const groups = [
+      { key: "cloud_streaming", label: t("Cloud streaming"), description: t("True realtime STT streams.") },
+      {
+        key: "cloud_async",
+        label: t("Cloud async / segmented / batch"),
+        description: t("Uploads completed speech segments or finalizes captured audio after recording stops."),
+      },
+      { key: "local", label: t("Local"), description: t("Runs on this device.") },
+    ];
+    return groups.map((group) => {
+      const items = providerModelOptions.filter((option) => option.group === group.key);
+      return { ...group, items: group.key === "local" ? items : sortProviderOptionsByErrorRate(items, localeTag) };
+    });
+  }, [providerModelOptions, localeTag, t]);
+
+  const readyProviders = useMemo(
+    () =>
+      new Set(
+        providerModelOptions.filter((option) =>
+          isCredentialReady(requiredCredentialForTranscriptionModel(option.value)),
+        ),
       ),
-    },
-    {
-      key: "cloud_async",
-      label: t("Cloud async / segmented / batch"),
-      description: t("Uploads completed speech segments or finalizes captured audio after recording stops."),
-      items: sortProviderOptionsByErrorRate(
-        providerModelOptions.filter((option) => option.group === "cloud_async"),
-        localeTag,
-      ),
-    },
-    {
-      key: "local",
-      label: t("Local"),
-      description: t("Runs on this device."),
-      items: providerModelOptions.filter((option) => option.group === "local"),
-    },
-  ];
-  const readyProviderCount = providerModelOptions.filter((option) => {
-    const requirement = requiredCredentialForTranscriptionModel(option.value);
-    return !missingCredentialReason(requirement);
-  }).length;
-  const displayedProviderGroups = providerGroups
-    .map((group) => ({
-      ...group,
-      items: showReadyProvidersOnly
-        ? group.items.filter((option) => {
-            const requirement = requiredCredentialForTranscriptionModel(option.value);
-            return !missingCredentialReason(requirement);
-          })
-        : group.items,
-    }))
-    .filter((group) => group.items.length > 0);
-  const summaryModelGroups = [
-    {
-      key: "gemini",
-      label: "Gemini",
-      items: summarizationModelOptions.filter((option) => option.group === "gemini"),
-    },
-    {
-      key: "cerebras",
-      label: "Cerebras",
-      items: summarizationModelOptions.filter((option) => option.group === "cerebras"),
-    },
-    {
-      key: "celeris",
-      label: "Celeris",
-      items: summarizationModelOptions.filter((option) => option.group === "celeris"),
-    },
-    {
-      key: "meta",
-      label: "Meta",
-      items: summarizationModelOptions.filter((option) => option.group === "meta"),
-    },
-    {
-      key: "openrouter",
-      label: "OpenRouter",
-      items: [
-        ...summarizationModelOptions.filter((option) => option.group === "openrouter"),
-        ...(selectedCustomSummarizationModel ? [customLanguageModelOption(selectedCustomSummarizationModel)] : []),
-      ],
-    },
-    {
-      key: "openai",
-      label: "OpenAI",
-      items: summarizationModelOptions.filter((option) => option.group === "openai"),
-    },
-  ];
+    [providerModelOptions, isCredentialReady],
+  );
+  const displayedProviderGroups = useMemo(
+    () =>
+      providerGroups
+        .map((group) =>
+          showReadyProvidersOnly
+            ? { ...group, items: group.items.filter((option) => readyProviders.has(option)) }
+            : group,
+        )
+        .filter((group) => group.items.length > 0),
+    [providerGroups, readyProviders, showReadyProvidersOnly],
+  );
+
+  const summaryModelGroups = useMemo(() => {
+    const labels = {
+      gemini: "Gemini",
+      cerebras: "Cerebras",
+      celeris: "Celeris",
+      meta: "Meta",
+      openrouter: "OpenRouter",
+      openai: "OpenAI",
+    } satisfies Record<SummarizationModelOption["group"], string>;
+    return Object.entries(labels).map(([key, label]) => {
+      const items = summarizationModelOptions.filter((option) => option.group === key);
+      if (key === "openrouter" && selectedCustomSummarizationModel) {
+        items.push(customLanguageModelOption(selectedCustomSummarizationModel));
+      }
+      return { key, label, items };
+    });
+  }, [summarizationModelOptions, selectedCustomSummarizationModel, customLanguageModelOption]);
   const compactTranscriptionModelLabel =
     transcriptionModel === "onnx_local"
       ? t("Local ONNX")
       : selectedTranscriptionModelOption
         ? t(selectedTranscriptionModelOption.label.replace(" - No API Key", ""))
         : transcriptionModel || t("Select provider");
-
 
   return {
     t,
@@ -1232,19 +1142,12 @@ export function useSettingsState() {
     setLocale,
     formatDate,
     formatNumber,
-    formatRelativeDate,
-    formatFullDateTime,
     queryClient,
-    toast,
-    transcriptionProviderModels,
-    setTranscriptionProviderModels,
     providerModelOptions,
-    summarizationModelOptions,
     postProcessingModelOptions,
     postProcessingFallbackModelOptions,
     estimateExchangeRateLabel,
     apiKeyValues,
-    setApiKeyValues,
     setApiKeyValue,
     showApiKeys,
     setShowApiKey,
@@ -1255,9 +1158,6 @@ export function useSettingsState() {
     azureMaiModel,
     setAzureMaiModel,
     customVocabularyStore,
-    savedCustomVocabularyRef,
-    pendingCustomVocabularyRef,
-    customVocabularySaveInFlightRef,
     summarizationPromptStore,
     postProcessingPromptStore,
     activeSettingsSection,
@@ -1273,7 +1173,6 @@ export function useSettingsState() {
     remoteDesktopHotkeysSaving,
     setRemoteDesktopHotkeysSaving,
     sonioxRealtimeModel,
-    setSonioxRealtimeModel,
     meetingTranscriptionMode,
     setMeetingTranscriptionMode,
     meetingFinalProvider,
@@ -1308,14 +1207,10 @@ export function useSettingsState() {
     savedKeys,
     setSavedKeys,
     savedKeyResetTimersRef,
-    credentialReadyKeys,
     setCredentialReadyKeys,
-    credentialDialogProvider,
-    setCredentialDialogProvider,
     showReadyProvidersOnly,
     setShowReadyProvidersOnly,
     inputDevices,
-    setInputDevices,
     selectedDeviceId,
     setSelectedDeviceId,
     transcriptionModel,
@@ -1332,21 +1227,12 @@ export function useSettingsState() {
     setCustomPostProcessingModelInvalid,
     postProcessingFallbackModel,
     setPostProcessingFallbackModel,
-    postProcessingFallbackModelSaveGenerationRef,
     autoSummarize,
     setAutoSummarize,
     youtubePreferCaptions,
     setYoutubePreferCaptions,
     voiceprintLibraryOptIn,
     setVoiceprintLibraryOptIn,
-    mergeTargetProfileId,
-    setMergeTargetProfileId,
-    mergeSourceProfileId,
-    setMergeSourceProfileId,
-    editingSpeakerProfileId,
-    setEditingSpeakerProfileId,
-    speakerProfileName,
-    setSpeakerProfileName,
     postProcessingEnabled,
     setPostProcessingEnabled,
     postProcessingEngine,
@@ -1356,7 +1242,6 @@ export function useSettingsState() {
     language,
     setLanguage,
     initialVisualizerBarCount,
-    setInitialVisualizerBarCount,
     overlayVisualizerStyle,
     setOverlayVisualizerStyle,
     overlayVisualizerStyleSaving,
@@ -1399,35 +1284,15 @@ export function useSettingsState() {
     setIsMicDropdownOpen,
     isLanguageDropdownOpen,
     setIsLanguageDropdownOpen,
-    speakerProfilePendingDelete,
-    setSpeakerProfilePendingDelete,
     voiceLibraryDeleteOpen,
     setVoiceLibraryDeleteOpen,
-    outlookDisconnectOpen,
-    setOutlookDisconnectOpen,
     voiceLibraryDeletePending,
     setVoiceLibraryDeletePending,
-    voiceEnrollmentOpen,
-    setVoiceEnrollmentOpen,
-    voiceEnrollmentName,
-    setVoiceEnrollmentName,
-    voiceEnrollmentDevice,
-    setVoiceEnrollmentDevice,
-    voiceEnrollmentStartedAt,
-    setVoiceEnrollmentStartedAt,
-    voiceEnrollmentProgress,
-    setVoiceEnrollmentProgress,
-    voiceEnrollmentStage,
-    setVoiceEnrollmentStage,
-    voiceEnrollmentResult,
-    setVoiceEnrollmentResult,
     playingSpeakerProfileId,
     setPlayingSpeakerProfileId,
     speakerPreviewAudioRef,
     onnxAvailable,
-    setOnnxAvailable,
     onnxMessage,
-    setOnnxMessage,
     onnxModels,
     setOnnxModels,
     onnxModel,
@@ -1440,34 +1305,19 @@ export function useSettingsState() {
     localPolishingLoading,
     localPolishingError,
     localPolishingActionInFlightRef,
-    speakerProfilesQuery,
-    voiceEnrollmentDevicesQuery,
-    meetingProfilesQuery,
-    speakerModelQuery,
-    outlookQuery,
-    speakerProfileMutation,
-    speakerModelMutation,
-    voiceEnrollmentMutation,
-    mergeProfilesMutation,
-    outlookMutation,
-    outlookCalendarMutation,
-    outlookCredentialStatusUnavailable,
+    ...queries,
     openCredentialDialog,
     credentialDialogProps,
     isCredentialReady,
     missingCredentialReason,
-    selectedCredentialRequirement,
-    missingSelectedCredentialRequirement,
     missingPostProcessingCredentialRequirement,
     missingPostProcessingFallbackCredentialRequirement,
     selectedCustomSummarizationModel,
     selectedCustomPostProcessingModel,
-    selectedCustomMeetingAnalysisModel,
     selectedPostProcessingModelOption,
     selectedPostProcessingFallbackModelOption,
     meetingAnalysisModelOptions,
     selectedMeetingFinalOption,
-    selectedMeetingProfile,
     meetingCostEstimate,
     finalOnlyHourlyCost,
     liveAndFinalHourlyCost,
@@ -1478,15 +1328,11 @@ export function useSettingsState() {
     loadLocalPolishingModels,
     updateSettings,
     saveCustomVocabulary,
-    refreshMicrophones,
     selectedOnnxModel,
-    selectedMicIndex,
-    selectedMicDevice,
     selectedMicLabel,
     savedSpeakerCount,
     hasSelectedMic,
     selectedLanguage,
-    selectedTranscriptionModelOption,
     selectedProviderModelOption,
     sileroDisabledForSelectedProvider,
     supportedQuantizations,
@@ -1504,7 +1350,7 @@ export function useSettingsState() {
     desktopUpdateNextCheck,
     showDesktopUpdateInstall,
     desktopUpdateAvailableVersionLabel,
-    readyProviderCount,
+    readyProviderCount: readyProviders.size,
     displayedProviderGroups,
     summaryModelGroups,
     compactTranscriptionModelLabel,

@@ -3,6 +3,10 @@
 - Keep PortAudio access guarded through the shared device guard lock.
 - Do not enumerate or refresh PortAudio devices while an active stream is being
   torn down unless the existing guarded/deferred path handles it.
+- Reuse one `InputDeviceInventory` within a selection. Cache format checks
+  only within that snapshot. Device indices can change after a refresh, so
+  resolve the saved favorite against the next snapshot. A passive poll that
+  can already identify the default host need not probe input formats.
 - `DeviceMonitor` should use native Windows endpoint events where available.
   With active native events, polling is only a sparse safety net; faster polling
   is fallback-only when native events are unavailable.

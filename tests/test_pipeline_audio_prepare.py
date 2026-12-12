@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from src import audio_prepare
+# Import both consumers before patching the probe, so a first lazy import cannot retain a test double.
+from src import audio_prepare, openrouter_audio
 from src.config import Config
 from src.core.provider_audio_formats import AudioInputFormat, AudioSelectionMode
 from src.pipeline import ScriberPipeline
@@ -121,7 +122,7 @@ async def test_azure_mp3_is_passed_through_without_second_preparation(
         "probe_audio_input_file",
         lambda _path: _probe(AudioInputFormat.MP3, byte_length=source.stat().st_size),
     )
-    monkeypatch.setattr("src.openrouter_audio.probe_audio_input_file", audio_prepare.probe_audio_input_file)
+    monkeypatch.setattr(openrouter_audio, "probe_audio_input_file", audio_prepare.probe_audio_input_file)
 
     def _unexpected_legacy_preparation(_path):
         raise AssertionError("Azure legacy preparation must not run")
@@ -174,7 +175,7 @@ async def test_failure_before_first_request_chunk_remains_safe_to_retry(
         "probe_audio_input_file",
         lambda _path: _probe(AudioInputFormat.MP3, byte_length=source.stat().st_size),
     )
-    monkeypatch.setattr("src.openrouter_audio.probe_audio_input_file", audio_prepare.probe_audio_input_file)
+    monkeypatch.setattr(openrouter_audio, "probe_audio_input_file", audio_prepare.probe_audio_input_file)
 
     async def fail_before_body(**_kwargs):
         raise ConnectionError("synthetic connect failure")
@@ -241,7 +242,7 @@ async def test_external_prepared_audio_is_borrowed_without_probe_or_cleanup(
         _unexpected_preparation,
     )
     monkeypatch.setattr(audio_prepare, "probe_audio_input_file", _unexpected_preparation)
-    monkeypatch.setattr("src.openrouter_audio.probe_audio_input_file", _unexpected_preparation)
+    monkeypatch.setattr(openrouter_audio, "probe_audio_input_file", _unexpected_preparation)
     captured: dict[str, object] = {}
 
     async def _transcribe(**kwargs):
