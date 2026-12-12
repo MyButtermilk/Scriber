@@ -4,6 +4,7 @@ mod audio_frame_pipe;
 mod audio_sidecar_client;
 mod desktop_update;
 mod diagnostic_logging;
+mod dictation_target;
 mod export_dialog;
 mod native_overlay;
 mod outlook_config;
@@ -1156,7 +1157,9 @@ fn refresh_global_hotkey_for_app_locked<R: Runtime>(
 }
 
 fn handle_global_shortcut_event(app: &AppHandle, shortcut: &Shortcut, event_state: ShortcutState) {
-    handle_shortcut_id_event(app, shortcut.id(), event_state);
+    handle_shortcut_id_event(app, shortcut.id(), event_state, || {
+        dictation_target::capture(None)
+    });
 }
 
 fn spawn_backend(

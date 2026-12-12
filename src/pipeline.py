@@ -108,6 +108,7 @@ from src.pipeline_processors import (
     direct_file_workflow_timeout_seconds as direct_file_workflow_timeout_seconds,
 )
 from src.pipeline_stt_factory import _ScriberPipelineSttFactoryMixin
+from src.runtime.dictation_target import DictationInsertion
 from src.runtime.http_response import (
     read_response_json_limited as read_response_json_limited,
     read_response_text_limited as read_response_text_limited,
@@ -288,7 +289,7 @@ class ScriberPipeline(
         text_injection_enabled: bool = True,
         execution_route: Mapping[str, Any] | None = None,
         direct_file_expected_duration_seconds: float | None = None,
-        injection_target_guard: InjectionTargetGuard | None = None,
+        injection_target_guard: InjectionTargetGuard | DictationInsertion | None = None,
         injection_method_override: str | None = None,
         azure_mai_raw_transport=None,
         azure_mai_capture_time_mp3_enabled: bool | None = None,

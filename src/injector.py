@@ -26,6 +26,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from src.config import Config
 from src.runtime.cancellation import await_with_delayed_cancellation
+from src.runtime.dictation_target import DictationInsertion
 from src.runtime.office_text_insert import OfficeInsertOutcome, try_insert_office_text
 from src.runtime.shell_ipc import call_shell_ipc, record_command_diagnostic
 from src.runtime.windows_clipboard_lease import WindowsClipboardLease
@@ -121,8 +122,8 @@ class _ClipboardSnapshot:
 class InjectionTargetGuard:
     """Immutable identity for a text-injection destination.
 
-    Normal product sessions may continue to use the configured title-only
-    guard. Installed benchmark replays additionally bind the exact target
+    The legacy title contract is reserved for explicit benchmarks and
+    standalone injectors. Installed replays additionally bind the exact target
     process generation so a recycled PID or same-title foreground window can
     never receive the fixture text.
     """
@@ -313,7 +314,7 @@ class INPUT(ctypes.Structure):
     ]
 
 
-def _send_paste_shortcut() -> None:
+def _send_paste_shortcut(*, before_dispatch: Callable[[], bool] | None = None) -> None:
     """Dispatch one indivisible Ctrl+V chord with no legacy GUI import."""
     user32 = ctypes.windll.user32
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -329,6 +330,8 @@ def _send_paste_shortcut() -> None:
         item.type = INPUT_KEYBOARD
         item.ki.wVk = virtual_key
         item.ki.dwFlags = flags
+    if before_dispatch is not None and not before_dispatch():
+        return
     sent = int(user32.SendInput(len(inputs), inputs, ctypes.sizeof(INPUT)))
     if sent != len(inputs):
         # Release only synthetic downs that the accepted prefix left held.
@@ -853,7 +856,7 @@ def _paste_text(
     *,
     skip_clipboard_restore: bool = False,
     on_marker: Callable[[str], None] | None = None,
-    target_guard: InjectionTargetGuard | None = None,
+    target_guard: InjectionTargetGuard | DictationInsertion | None = None,
 ) -> bool:
     # Two streamed finals must never snapshot the preceding temporary
     # transcript as if it were the user's original clipboard.
@@ -861,12 +864,73 @@ def _paste_text(
         if _ACTIVE_CLIPBOARD_LEASE is not None and not _ACTIVE_CLIPBOARD_LEASE.wait(2):
             logger.warning("Clipboard paste deferred because the preceding consumer still owns its lease")
             return False
+        if isinstance(target_guard, DictationInsertion):
+            return _paste_dictation_locked(text, target_guard, on_marker)
         return _paste_text_locked(
             text,
             skip_clipboard_restore=skip_clipboard_restore,
             on_marker=on_marker,
             target_guard=target_guard,
         )
+
+
+def _paste_dictation_locked(
+    text: str,
+    guard: DictationInsertion,
+    on_marker: Callable[[str], None] | None,
+) -> bool:
+    """Only release text to a verified reader, never to an eager clipboard."""
+    global _ACTIVE_CLIPBOARD_LEASE
+    if sys.platform != "win32" or not guard.allows() or guard.target is None:
+        return False
+    if on_marker:
+        on_marker("injection_target_validated")
+    snapshot = _windows_clipboard_snapshot()
+    if not isinstance(snapshot, _ClipboardSnapshot) or not snapshot.sequence_number or not guard.allows():
+        return False
+    lease = WindowsClipboardLease(
+        text,
+        [(item.format_id, item.data) for item in snapshot.formats],
+        target_process_id=guard.target.process_id,
+        restore_delay_ms=Config.PASTE_RESTORE_DELAY_MS,
+        expected_sequence=snapshot.sequence_number,
+        dictation=guard,
+        early_restore=Config.PASTE_ACKNOWLEDGED_RESTORE,
+    )
+    _ACTIVE_CLIPBOARD_LEASE = lease
+    if not lease.publish():
+        return False
+    dispatched = False
+
+    def before_dispatch() -> bool:
+        nonlocal dispatched
+        if not guard.allows() or not lease.arm_dictation_paste():
+            return False
+        dispatched = True
+        return True
+
+    try:
+        if on_marker:
+            on_marker("clipboard_set")
+        if not guard.allows():
+            return False
+        if on_marker:
+            on_marker("paste_requested")
+        _send_paste_shortcut(before_dispatch=before_dispatch)
+        if not dispatched:
+            return False
+        if on_marker:
+            on_marker("paste")
+    except Exception:
+        # A partial Ctrl+V is terminal. Do not retry even on a later final.
+        guard.skip("insertion_unconfirmed")
+        return False
+    finally:
+        lease.finish(dispatched=dispatched)
+    if not lease.wait_for_handoff():
+        guard.allows()  # distinguish a lost foreground from a missing receipt
+        return False
+    return True
 
 
 def _paste_text_locked(
@@ -1210,7 +1274,7 @@ class TextInjector(FrameProcessor):
         enabled: bool = True,
         on_injected: Callable[[str], None] | None = None,
         on_injection_marker: Callable[..., None] | None = None,
-        target_guard: InjectionTargetGuard | None = None,
+        target_guard: InjectionTargetGuard | DictationInsertion | None = None,
         injection_method: str | None = None,
     ):
         super().__init__()
@@ -1315,11 +1379,41 @@ class TextInjector(FrameProcessor):
     def _inject_text_safely(self, text: str) -> bool:
         try:
             self._inject_text(text)
+            if isinstance(self.target_guard, DictationInsertion):
+                return self.target_guard.delivered and self.target_guard.reason is None
             return True
         except Exception as exc:
+            if isinstance(self.target_guard, DictationInsertion):
+                self.target_guard.skip("insertion_unconfirmed")
             # Exception text can echo inserted characters; log the type only.
             logger.warning("Text injection failed; transcript retained ({})", type(exc).__name__)
             return False
+
+    def _inject_dictation(self, text: str, method: str, guard: DictationInsertion) -> None:
+        if not guard.allows():
+            return
+        if method not in {"auto", "paste"}:
+            # Global keystrokes and legacy shell IPC cannot bind delivery to
+            # this HWND. An explicit selection must never silently use paste.
+            guard.skip("method_unsupported")
+            return
+        if not HAS_GUI:
+            guard.skip("target_unavailable")
+            return
+        if method == "auto":
+            result = try_insert_office_text(text, validate_target=guard.allows, on_marker=self._notify_injection_marker)
+            if result is OfficeInsertOutcome.INSERTED:
+                guard.delivered = True
+                self._notify_injected(text)
+                return
+            if result is not OfficeInsertOutcome.UNAVAILABLE:
+                guard.skip("insertion_unconfirmed")
+                return
+        if not _paste_text(text, on_marker=self._notify_injection_marker, target_guard=guard):
+            guard.skip("insertion_unconfirmed")
+            return
+        guard.delivered = True
+        self._notify_injected(text)
 
     def _inject_text(self, text: str):
         """Insert into the current target with no retry after an uncertain write.
@@ -1339,6 +1433,10 @@ class TextInjector(FrameProcessor):
             method = "auto"
         if method not in {"auto", "type", "paste", "sendinput", "tauri"}:
             method = "auto"
+
+        if isinstance(self.target_guard, DictationInsertion):
+            self._inject_dictation(text, method, self.target_guard)
+            return
 
         target_guard = self.target_guard or _coerce_injection_target_guard(_expected_injection_target_title())
         if not _foreground_target_guard_allows_dispatch(
@@ -1499,7 +1597,7 @@ def inject_text_once(
     *,
     on_injected: Callable[[str], None] | None = None,
     on_injection_marker: Callable[..., None] | None = None,
-    target_guard: InjectionTargetGuard | None = None,
+    target_guard: InjectionTargetGuard | DictationInsertion | None = None,
     injection_method: str | None = None,
 ) -> bool:
     injector = TextInjector(

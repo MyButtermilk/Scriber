@@ -5468,12 +5468,13 @@ async def test_shutdown_drain_reports_a_pending_detached_task():
 
 
 @pytest.mark.asyncio
-async def test_hotkey_dispatch_is_owned_by_the_controller_task_lifecycle():
+async def test_hotkey_dispatch_is_owned_by_the_controller_task_lifecycle(monkeypatch, failed_session_database):
+    monkeypatch.setattr("src.web_api_live_mic_control.capture_dictation_target", lambda: None)
     ctl = ScriberWebController(asyncio.get_running_loop())
     task_started = asyncio.Event()
     release_task = asyncio.Event()
 
-    async def blocked_hotkey() -> None:
+    async def blocked_hotkey(_target) -> None:
         task_started.set()
         await release_task.wait()
 
@@ -5665,7 +5666,8 @@ async def test_start_listening_passes_temporary_prewarm_when_always_on_disabled(
 
 
 @pytest.mark.asyncio
-async def test_dispatch_hotkey_toggle_debounces_rapid_events():
+async def test_dispatch_hotkey_toggle_debounces_rapid_events(monkeypatch, failed_session_database):
+    monkeypatch.setattr("src.web_api_live_mic_control.capture_dictation_target", lambda: None)
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
     ctl._hotkey_dispatch_debounce_seconds = 0.5

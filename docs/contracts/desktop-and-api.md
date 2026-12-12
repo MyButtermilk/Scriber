@@ -208,17 +208,24 @@
   SHA-256, and bounded download hash immediately after publication. On any
   postcondition failure, restore that exact release ID to a verified draft; if
   rollback cannot be verified, delete only that ID and require an HTTP 404.
-- Rust also exposes a private shell IPC channel for opt-in native text
-  injection. `SCRIBER_INJECT_METHOD=tauri` is strict; `auto` stays Python-owned.
+- Ordinary [Live Mic dictation](microphone.md) uses Python-owned `auto` or
+  guarded `paste`. A global sequence of typed characters and the legacy
+  `injectText` IPC cannot enforce the per-session window identity. Explicit
+  `type`, `sendinput` and `tauri` selections therefore require manual insertion
+  from history for these sessions. Never silently substitute clipboard paste.
+  Standalone and explicit benchmark paths retain their existing strict methods.
   `office_text_insert.py` first binds the exact focused classic Office `_WwG`
   editor by HWND and inserts via NativeOM without touching the clipboard.
   Preserve the UTF-16 BSTR length, repeated target checks, bounded COM
   cancellation, conservative unsupported-selection fallback, and terminal
   outcome after an uncertain write; never retry that write through paste.
   `windows_clipboard_lease.py` restores verified standard Edit consumers after
-  their confirmed read completes. Unknown readers, including RichEdit, keep the
-  conservative delay because
-  Office and other consumers may reread formats during one paste operation.
+  their confirmed read completes. Other controls, including RichEdit, may
+  reread formats and keep the conservative delay. For bound dictation, always
+  delay rendering, even with early restoration disabled. Verify the foreground
+  before publication, immediately before dispatch and again when the reader
+  requests text. Reject unknown or foreign readers, other visible windows
+  and owner-destruction renders. A dispatched Ctrl+V alone is no receipt.
   Clipboard-based injection paths, including the default Python
   paste path and Tauri `injectText`, must preserve a bounded snapshot of safe
   HGLOBAL-backed clipboard formats before setting transcript text. This includes
@@ -246,7 +253,7 @@
   If that deferred recording fails, insert its retained raw speech after the
   predecessor, respecting disabled text injection and skipping LLM polishing.
   The synchronous `flush()` remains only for the benchmark visible-text
-  contract. Keystroke typing is the last fallback: an interrupted
+  contract. In standalone injectors that permit a typing fallback, an interrupted
   `keyboard.write` is terminal, never retyped through pyautogui, and injector
   failures log exception types only. Log FFmpeg upload-encoding failures by
   exit code and error type only; its stderr names temporary paths under the
@@ -354,6 +361,32 @@ method, offer manual paste. Delivery never changes the clipboard or overlay.
   excluding the fragment. Treat it as an opaque change detector. A rotated
   signature can invalidate a position even for unchanged audio. Never return
   the media URL itself. A missing transcript link still returns `{episode: null}`.
+- `GET /api/podcasts` includes each subscription's local `rules`. An unrestricted
+  subscription has `{"include":[],"exclude":[],"maxDurationMinutes":null}`.
+  Existing subscriptions keep their previous behavior after migration. An
+  unreadable stored rule set is returned as `null` and prevents new automatic
+  jobs until the user saves valid rules. The library response is uncached.
+- `POST /api/podcasts/subscriptions/{id}/rules/preview` accepts only `{rules}`
+  with all three fields. Use a request body to keep title terms out of URLs.
+  Return an uncached `{items}` for up to the 20 newest locally known episodes
+  in library order. Each item contains `id`, `title`, `durationSeconds` and
+  `reason` (`match`, `excluded`, `no_match`, `too_long`, `unknown_duration`).
+  Check only title and duration. No refresh, scheduler startup, downloads,
+  processing, progress marks or transcript reads belong to this operation.
+  The editor requires a successful preview for the exact draft before saving.
+- `PATCH /api/podcasts/subscriptions/{id}` accepts either `{rules}` as above
+  or the existing `{autoProcess: boolean}`. Both return `{ok:true}`. Unknown
+  subscriptions return 404. Reject malformed or mixed updates with 400.
+  Both title lists accept up to 12 trimmed, nonempty terms of at most 64
+  characters each. Use literal substrings with NFC and Unicode case folding.
+  Any exclusion wins. An empty inclusion list accepts all remaining titles,
+  otherwise require at least one inclusion. The optional limit is an integer
+  from 1 to 1440 minutes or `null`. With a limit, missing or nonpositive
+  durations and episodes longer than the limit require a manual start.
+  Rules only restrict automatic queuing of newly discovered eligible episodes
+  during refresh when `autoProcess` is on. Editing rules never toggles that
+  switch, revisits existing jobs, or changes manual queue and retry semantics.
+  Keep rule terms and preview rows out of logs, events and provider requests.
 - `GET /api/transcripts/{id}?view=recovery` checks saved progress on demand.
   The response contains only `id`, `type`, `status` and the boolean
   `resumeAvailable`. Read the live record or just its type and status in SQLite.

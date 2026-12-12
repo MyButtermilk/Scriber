@@ -1,5 +1,22 @@
 # Microphone and device handling
 
+- Bind automatic Live Mic insertion to the **foreground window at the start
+  gesture**. The Windows shortcut callback captures the foreign top-level HWND,
+  PID and process creation FILETIME before queuing work. The classic RDP hook
+  captures the local mstsc window at the accepted press, before dispatching
+  its thread message. This identifies the local RDP client only. Scriber cannot
+  identify a particular application or field inside the remote session.
+  Python-owned hotkeys and push-to-talk use the same boundary. Never sample
+  whichever app regains focus after a Recorder or tray click.
+- Carry this identity with the admitted start, including a queued successor,
+  through the individual pipeline, ordered finalization, emergency drain and
+  polishing. Recheck all three values at each actual handoff. A failed match
+  seals the rest of that session, even if focus later returns. Keep all words
+  in the normal transcript. Never automatically copy skipped text or retry
+  an uncertain insertion. A partially delivered dictation needs a warning
+  about possible duplication. Disabled insertion and empty sessions stay quiet.
+  See [desktop insertion](desktop-and-api.md) and
+  [the simulated handoff tests](../../tests/test_dictation_target.py).
 - Keep PortAudio access guarded through the shared device guard lock.
 - Do not enumerate or refresh PortAudio devices while an active stream is being
   torn down unless the existing guarded/deferred path handles it.

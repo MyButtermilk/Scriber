@@ -25,6 +25,8 @@ impl TrayMicCommand {
     }
 
     fn send<R: Runtime>(self, app: &AppHandle<R>) -> Result<(), String> {
+        // A tray click originates in Scriber. Never sample whichever window
+        // happens to regain focus after the panel closes or the worker starts.
         self.send_with_body(app, None)
     }
 
@@ -1054,7 +1056,7 @@ impl DesktopHotkeyState {
             remote.take();
             if !shortcuts.is_empty() {
                 let app = app.clone();
-                let monitor = remote_hotkey::Monitor::start(&shortcuts, move |id, pressed| {
+                let monitor = remote_hotkey::Monitor::start(&shortcuts, move |id, pressed, target| {
                     handle_shortcut_id_event(
                         &app,
                         id,
@@ -1063,6 +1065,7 @@ impl DesktopHotkeyState {
                         } else {
                             ShortcutState::Released
                         },
+                        || target,
                     );
                 })?;
                 *remote = Some((shortcuts, monitor));
@@ -1208,6 +1211,7 @@ fn handle_shortcut_id_event<R: Runtime>(
     app: &AppHandle<R>,
     shortcut_id: u32,
     event_state: ShortcutState,
+    capture_target: impl FnOnce() -> Option<dictation_target::DictationTarget>,
 ) {
     // Capture QPC at the actual Tauri callback boundary. The marker is inert
     // unless the explicit benchmark run-id environment contract was present
@@ -1215,6 +1219,11 @@ fn handle_shortcut_id_event<R: Runtime>(
     let benchmark_callback_qpc = app
         .try_state::<BenchmarkHotkeyState>()
         .and_then(|state| state.callback_qpc_snapshot());
+    let target = if matches!(event_state, ShortcutState::Pressed) {
+        capture_target()
+    } else {
+        None
+    };
     let Some(action) = app
         .try_state::<DesktopHotkeyState>()
         .and_then(|state| state.action_for_event(shortcut_id, event_state, Instant::now()))
@@ -1330,7 +1339,10 @@ fn handle_shortcut_id_event<R: Runtime>(
         } else {
             None
         };
-        let request_body = action.request_body(benchmark_body);
+        // Explicit benchmark activations retain their own closed schema.
+        let request_body = action.request_body(
+            benchmark_body.or_else(|| dictation_target::start_body(path, target)),
+        );
 
         // Fast path: when the managed backend is already healthy and alive,
         // skip the synchronous GET /api/health roundtrip and post directly.

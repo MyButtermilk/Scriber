@@ -19,6 +19,7 @@ from src.core.rest_contracts import (
     validate_tauri_hotkey_marker_request_payload,
 )
 from src.core.ws_contracts import error_event
+from src.runtime.dictation_target import DictationTarget
 from src.runtime.provider_replay import ProviderReplayConflict
 
 _TAURI_HOTKEY_BENCHMARK_RUN_ID_ENV = "SCRIBER_TAURI_BENCHMARK_HOTKEY_RUN_ID"
@@ -76,6 +77,7 @@ class LiveMicStartCommand:
     tauri_hotkey_marker: Mapping[str, Any] | None
     provider_replay_activation: bool
     push_to_talk: PushToTalkCommand | None = None
+    dictation_target: DictationTarget | None = None
 
     @classmethod
     async def from_request(
@@ -113,11 +115,18 @@ class LiveMicStartCommand:
                 provider_replay_activation=False,
                 push_to_talk=push_to_talk,
             )
+        target = None
+        if "dictationTarget" in payload:
+            try:
+                target = DictationTarget.from_payload(payload["dictationTarget"])
+            except ValueError as exc:
+                raise RESTContractError("Invalid dictation target") from exc
         return cls(
             post_process=post_process,
             tauri_hotkey_marker=None,
             provider_replay_activation=False,
             push_to_talk=push_to_talk,
+            dictation_target=target,
         )
 
 

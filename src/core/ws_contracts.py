@@ -335,6 +335,10 @@ def session_finished_event(session: dict[str, Any], *, session_id: str | None = 
     return _optional_session({"type": "session_finished", "session": dict(session)}, session_id)
 
 
+def dictation_insertion_skipped_event(transcript_id: str, reason: str) -> dict[str, Any]:
+    return {"type": "dictation_insertion_skipped", "transcriptId": transcript_id, "reason": reason}
+
+
 def state_event(state: dict[str, Any]) -> dict[str, Any]:
     payload = dict(state)
     payload["type"] = "state"
@@ -704,6 +708,16 @@ def validate_event_payload(payload: dict[str, Any]) -> None:
             raise WSContractError("error event requires bool 'retryable' when present")
     elif event_type == "transcript_progress":
         _validate_transcript_progress(payload)
+    elif event_type == "dictation_insertion_skipped":
+        _require_string(payload, "transcriptId", event_type)
+        _require_string(payload, "reason", event_type)
+        if (
+            payload.keys() - {"type", "apiVersion", "transcriptId", "reason"}
+            or not payload["transcriptId"].strip()
+            or payload["reason"]
+            not in {"target_unavailable", "target_changed", "insertion_unconfirmed", "method_unsupported"}
+        ):
+            raise WSContractError("Invalid dictation insertion notice")
     elif event_type == "history_updated":
         for field in ("transcriptId", "transcriptType", "status", "step", "summaryStatus", "updatedAt", "reason"):
             if field in payload and not isinstance(payload.get(field), str):

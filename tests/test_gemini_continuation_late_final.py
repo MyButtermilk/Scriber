@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
+import test_live_mic_continuation
 from aiohttp import WSMsgType
 from pipecat.frames.frames import InputAudioRawFrame, StartFrame
 from pipecat.processors.frame_processor import FrameProcessor
@@ -22,9 +23,12 @@ import src.pipeline as pipeline_module
 from src import web_api
 from src.config import Config
 from src.pipeline import ScriberPipeline
+from src.runtime.dictation_target import DictationTarget
 from src.runtime.office_text_insert import OfficeInsertOutcome
 
-pytest_plugins = ["test_live_mic_continuation"]
+# Explicit fixture binding also works when a single case from the other
+# module is pre-collected alongside this file.
+continuation = test_live_mic_continuation.continuation
 
 
 class _Socket:
@@ -158,6 +162,10 @@ async def live(continuation, monkeypatch):
     monkeypatch.setenv("SCRIBER_GEMINI_LIVE_FINAL_TIMEOUT_SECONDS", "15")
     monkeypatch.setenv("SCRIBER_GEMINI_LIVE_FINAL_QUIET_SECONDS", "0.1")
     monkeypatch.setattr(injector_module, "HAS_GUI", True)
+    target = DictationTarget(321, 134_567_890_123_456_789, 66325)
+    focus = SimpleNamespace(target=target)
+    monkeypatch.setattr("src.runtime.dictation_target.capture_dictation_target", lambda: focus.target)
+    monkeypatch.setattr(controller, "_notify_dictation_insertion_skipped", lambda _reason: None, raising=False)
     monkeypatch.setattr(injector_module, "_paste_text", paste)
     monkeypatch.setattr(injector_module, "try_insert_office_text", lambda *_a, **_k: OfficeInsertOutcome.UNAVAILABLE)
     # Undo the shared fixture's high-level insertion mock: deferred successors
@@ -169,8 +177,8 @@ async def live(continuation, monkeypatch):
     )
     controller._live_mic_injection_predecessors = ObservedPredecessors(controller._live_mic_injection_predecessors)
 
-    async def start():
-        await controller.start_listening()
+    async def start(*, post_process=False):
+        await controller.start_listening(dictation_target=focus.target, post_process=post_process)
         pipeline = controller._pipeline
         record = controller._current
         socket = await asyncio.wait_for(connections.get(), 3)
@@ -185,6 +193,7 @@ async def live(continuation, monkeypatch):
 
     harness = SimpleNamespace(
         controller=controller,
+        focus=focus,
         start=start,
         stop=continuation.stop,
         emit=emit,
@@ -209,7 +218,8 @@ async def live(continuation, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_successor(live):
+@pytest.mark.parametrize("focus_changed", [False, True])
+async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_successor(live, focus_changed):
     first, first_record, first_socket = await live.start()
     await live.emit(first, first_socket, "Erster Absatz.")
     await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 3)
@@ -231,6 +241,8 @@ async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_success
     await asyncio.wait_for(live.capture_released[first].wait(), 3)
     await asyncio.wait_for(live.paste_events["Weiterer Satz im ersten Absatz."].wait(), 3)
 
+    if focus_changed:
+        live.focus.target = DictationTarget(321, 134_567_890_123_456_789, 66326)
     second, second_record, second_socket = await live.start()
     await live.emit(second, second_socket, "Zweiter Absatz.")
     second_stop = live.stop()
@@ -244,12 +256,74 @@ async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_success
     assert live.pasted == [
         "Erster Absatz.",
         "Weiterer Satz im ersten Absatz.",
-        "Spaeter finalisierter Nachsatz.",
+        *([] if focus_changed else ["Spaeter finalisierter Nachsatz."]),
         "Zweiter Absatz.",
     ]
+    notices = [
+        call.args[0]
+        for call in live.controller.broadcast.await_args_list
+        if call.args[0].get("type") == "dictation_insertion_skipped"
+    ]
+    assert notices == (
+        [{"type": "dictation_insertion_skipped", "transcriptId": first_record.id, "reason": "insertion_unconfirmed"}]
+        if focus_changed
+        else []
+    )
     assert "Spaeter finalisierter Nachsatz." in first_record.content_text()
     assert second_record.content_text() == "Zweiter Absatz."
     assert first_socket.closed and second_socket.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expected_reason", [None, "target_changed", "target_unavailable"])
+async def test_polishing_never_adopts_later_window_and_notice_follows_durable_history(
+    live, monkeypatch, expected_reason
+):
+    controller = live.controller
+    web_api.db.init_database()  # The continuation fixture binds a new temporary DB before controller construction.
+    monkeypatch.setattr(
+        controller,
+        "_save_transcript_to_db_async",
+        web_api.ScriberWebController._save_transcript_to_db_async.__get__(controller),
+    )
+    notices = []
+    working = asyncio.Event()
+    finish = asyncio.Event()
+    live.cleanup_gates.append(finish)
+
+    async def polish(text, **_kwargs):
+        assert text == "Entwurf."
+        working.set()
+        await finish.wait()
+        return "Fertiger Text."
+
+    monkeypatch.setattr("src.post_processing.post_process_live_transcript", polish)
+    monkeypatch.setattr(controller, "_notify_dictation_insertion_skipped", notices.append)
+    if expected_reason == "target_unavailable":
+        live.focus.target = None  # Recorder or tray click.
+    pipeline, record, socket = await live.start(post_process=True)
+    await live.emit(pipeline, socket, "Entwurf.")
+    stop = live.stop()
+    await asyncio.wait_for(working.wait(), 3)
+    if expected_reason:
+        live.focus.target = DictationTarget(999, 134_567_890_123_456_790, 66326)
+    finish.set()
+    await asyncio.wait_for(stop, 5)
+    assert live.pasted == ([] if expected_reason else ["Fertiger Text."])
+    assert notices == ([expected_reason] if expected_reason else [])
+    saved = web_api.db.get_transcript(record.id)
+    assert saved["content"] == "Fertiger Text."
+    assert record in controller._history
+    events = [call.args[0] for call in controller.broadcast.await_args_list]
+    if expected_reason:
+        notice = {"type": "dictation_insertion_skipped", "transcriptId": record.id, "reason": expected_reason}
+        assert events.count(notice) == 1
+        assert next(i for i, event in enumerate(events) if event["type"] == "session_finished") < events.index(notice)
+    else:
+        assert not any(event["type"] == "dictation_insertion_skipped" for event in events)
+    for public in (events, saved, controller.get_state()):
+        assert "dictationTarget" not in repr(public)
+        assert "134567890123456789" not in repr(public)
 
 
 @pytest.mark.asyncio

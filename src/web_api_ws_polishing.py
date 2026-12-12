@@ -7,7 +7,7 @@ import json
 import sys
 from datetime import UTC
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
@@ -16,6 +16,7 @@ from src.core.provider_errors import ProviderUserError, provider_user_error
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import (
     audio_level_event,
+    dictation_insertion_skipped_event,
     error_event,
     history_updated_event,
     input_warning_event,
@@ -28,8 +29,12 @@ from src.core.ws_contracts import (
 )
 from src.local_polishing import LocalPolishingError
 from src.runtime.cancellation import await_with_delayed_cancellation
+from src.runtime.dictation_target import DictationInsertion
 from src.runtime.provider_replay import ProviderReplayExecution
 from src.web_api_models import TranscriptRecord
+
+if TYPE_CHECKING:
+    from src.injector import InjectionTargetGuard
 
 
 def _wa() -> Any:
@@ -764,6 +769,9 @@ class _WebApiWsPolishingMixin:
                     )
                     await self.broadcast(self._provider_error_event_from_info(info, session_id=session_id))
                 await self._persist_failed_live_mic_record(ended_record, step=info.message, reason="pipeline_ended")
+                await self._report_skipped_dictation_insertion(
+                    ended_record, getattr(pipeline, "injection_target_guard", None)
+                )
 
         async def _broadcast_error(payload: dict[str, Any]):
             """Broadcast error to frontend."""
@@ -855,6 +863,26 @@ class _WebApiWsPolishingMixin:
                 name="pipeline_completion_cleanup",
             )
 
+    async def _report_skipped_dictation_insertion(self, record: TranscriptRecord, insertion: object) -> None:
+        if (
+            not isinstance(insertion, DictationInsertion)
+            or _wa().Config.DISABLE_TEXT_INJECTION
+            or not record.content_text().strip()
+        ):
+            return
+        reason = insertion.reason
+        if reason is None:
+            if insertion.delivered:
+                return
+            reason = "insertion_unconfirmed" if insertion.target is not None else "target_unavailable"
+        notify = getattr(self, "_notify_dictation_insertion_skipped", None)
+        if callable(notify):
+            try:
+                notify(reason)
+            except Exception:
+                _wa().logger.warning("Desktop dictation notice unavailable")
+        await self.broadcast(dictation_insertion_skipped_event(record.id, reason))
+
     async def _inject_live_transcript_text(
         self,
         text: str,
@@ -864,6 +892,7 @@ class _WebApiWsPolishingMixin:
         provider: str | None,
         post_processed: bool,
         provider_replay_execution: ProviderReplayExecution | None = None,
+        insertion: DictationInsertion | InjectionTargetGuard | None = None,
     ) -> bool:
         cleaned = (text or "").strip()
         if not cleaned:
@@ -911,7 +940,9 @@ class _WebApiWsPolishingMixin:
             on_injected=on_text_injected,
             on_injection_marker=on_injection_marker,
             target_guard=(
-                provider_replay_execution.injection_target_guard if provider_replay_execution is not None else None
+                provider_replay_execution.injection_target_guard
+                if provider_replay_execution is not None
+                else insertion or DictationInsertion(None)
             ),
             injection_method=("paste" if provider_replay_execution is not None else None),
         )
@@ -923,6 +954,7 @@ class _WebApiWsPolishingMixin:
         session_id: str | None,
         provider: str | None,
         provider_replay_execution: ProviderReplayExecution | None = None,
+        insertion: DictationInsertion | InjectionTargetGuard | None = None,
     ) -> None:
         raw_text = record.content_text().strip()
         if not raw_text:
@@ -1125,6 +1157,7 @@ class _WebApiWsPolishingMixin:
             provider=provider,
             post_processed=post_processed,
             provider_replay_execution=provider_replay_execution,
+            insertion=insertion,
         )
         fallback_model = str(
             processing_diagnostics.get("fallbackModel") or processing_diagnostics.get("usedModel") or ""

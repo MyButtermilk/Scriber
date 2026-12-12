@@ -22,6 +22,7 @@ from src.core.ws_contracts import session_started_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict
 from src.mic_prewarm import RustAudioPrewarmManager, idle_mic_always_on
 from src.runtime.cancellation import await_with_delayed_cancellation
+from src.runtime.dictation_target import DictationInsertion, DictationTarget
 from src.runtime.env_values import env_int
 from src.runtime.provider_replay import (
     PROVIDER_REPLAY_AZURE_REGION,
@@ -50,6 +51,7 @@ class _WebApiLiveMicStartMixin:
         provider_replay_execution: ProviderReplayExecution | None = None,
         push_to_talk: PushToTalkCommand | None = None,
         queued_command: LiveMicStartCommand | None = None,
+        dictation_target: DictationTarget | None = None,
     ) -> ProviderUserError | None:
         controller_entry_ns = _wa().time.perf_counter_ns()
         # Acquire lock for entire operation - no parallel start/stop allowed
@@ -77,6 +79,7 @@ class _WebApiLiveMicStartMixin:
                     post_process=post_process,
                     tauri_hotkey_marker=tauri_hotkey_marker,
                     push_to_talk=push_to_talk,
+                    dictation_target=dictation_target,
                 )
                 return None
             if self._is_listening:
@@ -618,6 +621,17 @@ class _WebApiLiveMicStartMixin:
                         )
                     live_execution_route = freeze_provider_route(**route_kwargs).execution_route()
 
+                # Only a validated, explicitly instrumented benchmark may use
+                # its legacy title target. Ordinary starts with no native press
+                # (including the Recorder button) never adopt a later window.
+                if provider_replay_execution is not None:
+                    insertion = provider_replay_execution.injection_target_guard
+                elif tauri_hotkey_marker is not None and _wa().Config.INJECT_TARGET_TITLE:
+                    from src.injector import InjectionTargetGuard
+
+                    insertion = InjectionTargetGuard(title=_wa().Config.INJECT_TARGET_TITLE)
+                else:
+                    insertion = DictationInsertion(dictation_target)
                 pipeline = _wa()._create_scriber_pipeline(
                     service_name=live_provider,
                     on_status_change=lambda status: self._set_live_pipeline_status(status, session_id=session_id),
@@ -643,11 +657,7 @@ class _WebApiLiveMicStartMixin:
                     text_injection_enabled=not (post_process and _wa().Config.POST_PROCESSING_ENABLED)
                     and not defer_injection,
                     execution_route=live_execution_route,
-                    injection_target_guard=(
-                        provider_replay_execution.injection_target_guard
-                        if provider_replay_execution is not None
-                        else None
-                    ),
+                    injection_target_guard=insertion,
                     injection_method_override=("paste" if provider_replay_execution is not None else None),
                     azure_mai_raw_transport=(
                         provider_replay_execution.azure_raw_transport if provider_replay_execution is not None else None
@@ -962,6 +972,7 @@ class _WebApiLiveMicStartMixin:
                 injector = getattr(pipeline, "text_injector", None)
                 if injector is not None:
                     await injector.flush_async()
+                insertion = getattr(pipeline, "injection_target_guard", None)
                 if output_predecessor is not None and failed_record is not None:
                     # A successor's injector stays disabled for its whole
                     # capture when earlier output was pending at admission.
@@ -974,7 +985,10 @@ class _WebApiLiveMicStartMixin:
                         session_id=output_session_id,
                         provider=provider_used,
                         post_processed=False,
+                        insertion=insertion,
                     )
+                if failed_record is not None:
+                    await self._report_skipped_dictation_insertion(failed_record, insertion)
             finally:
                 task = asyncio.current_task()
                 if output_session_id is not None and task is not None:

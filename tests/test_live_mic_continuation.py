@@ -14,8 +14,9 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from src import database, native_overlay, web_api
-from src.api.live_mic_routes import LiveMicStartCommand, register_live_mic_routes
+from src.api.live_mic_routes import LiveMicStartCommand, PushToTalkCommand, register_live_mic_routes
 from src.gemini_realtime_stt import GeminiTranscribeLiveSTTService
+from src.runtime.dictation_target import DictationTarget
 
 
 class _ContinuationPipeline:
@@ -25,6 +26,7 @@ class _ContinuationPipeline:
         self.service_name = kwargs["service_name"]
         self.callbacks = kwargs
         self.text_injection_enabled = kwargs["text_injection_enabled"]
+        self.injection_target_guard = kwargs["injection_target_guard"]
         self.injected = injected
         self.text = ""
         self.failure: Exception | None = None
@@ -83,8 +85,8 @@ class _Harness:
     stop_tasks: list[asyncio.Task] = field(default_factory=list)
     cleanup_gates: list[asyncio.Event] = field(default_factory=list)
 
-    async def start(self, text: str, *, post_process: bool = False):
-        assert await self.controller.start_listening(post_process=post_process) is None
+    async def start(self, text: str, *, post_process: bool = False, target: DictationTarget | None = None):
+        assert await self.controller.start_listening(post_process=post_process, dictation_target=target) is None
         pipeline = self.pipelines[-1]
         pipeline.text = text
         await asyncio.wait_for(pipeline.ready.wait(), 2)
@@ -124,6 +126,7 @@ async def continuation(monkeypatch, tmp_path):
     controller = web_api.ScriberWebController(asyncio.get_running_loop())
     controller._live_toggle_start_grace_seconds = 0
     monkeypatch.setattr(controller, "_select_available_provider", lambda: "azure_mai")
+    monkeypatch.setattr(controller, "_schedule_live_provider_tls_prewarm", MagicMock())
     monkeypatch.setattr(controller, "_validate_live_provider_ready", lambda _provider: None)
     monkeypatch.setattr(controller, "_get_overlay", lambda: None)
     monkeypatch.setattr(controller, "_pause_idle_mic_prewarm_for_capture", AsyncMock())
@@ -131,6 +134,7 @@ async def continuation(monkeypatch, tmp_path):
     monkeypatch.setattr(controller, "_start_mic_watchdog", MagicMock())
     monkeypatch.setattr(controller, "_save_transcript_to_db_async", AsyncMock())
     monkeypatch.setattr(controller, "_broadcast_history_updated", AsyncMock())
+    monkeypatch.setattr(controller, "_notify_dictation_insertion_skipped", MagicMock(), raising=False)
     monkeypatch.setattr(controller, "broadcast", AsyncMock())
     for method in (
         "_show_initializing_overlay_async",
@@ -785,16 +789,23 @@ async def test_start_immediately_after_stop_request_is_retained_before_finalizer
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("post_process", [False, True], ids=["dictation-hotkey", "post-processing-hotkey"])
-async def test_queued_hotkey_start_begins_at_native_release(continuation, post_process):
+async def test_queued_hotkey_start_begins_at_native_release(continuation, post_process, monkeypatch):
     ctl = continuation.controller
     first, _record = await continuation.start("Eins.")
     first.native_gate.clear()
     stop_task = continuation.stop()
     await asyncio.wait_for(first.stop_started.wait(), 2)
+    pressed_target = DictationTarget(311, 100000000000000123, 12345)
+    current = pressed_target
+    dispatch = MagicMock()
+    monkeypatch.setattr(ctl, "_spawn_detached_threadsafe", dispatch)
+    monkeypatch.setattr("src.web_api_live_mic_control.capture_dictation_target", lambda: current)
     if post_process:
-        await ctl._handle_post_processing_hotkey_toggle()
+        ctl._dispatch_post_processing_hotkey_toggle()
     else:
-        await ctl._handle_hotkey_toggle()
+        ctl._dispatch_hotkey_toggle()
+    current = DictationTarget(311, 100000000000000123, 23456)
+    await dispatch.call_args.args[0]()
     assert ctl.get_state()["micStartPending"] is True
     continuation.pipeline_created.clear()
     first.native_gate.set()
@@ -804,6 +815,7 @@ async def test_queued_hotkey_start_begins_at_native_release(continuation, post_p
     second = continuation.pipelines[-1]
     await asyncio.wait_for(second.ready.wait(), 2)
 
+    assert second.callbacks["injection_target_guard"].target == pressed_target
     assert not stop_task.done()
     assert ctl._is_listening is True
     assert (ctl._session_id in ctl._post_processing_session_ids) is post_process
@@ -1142,6 +1154,89 @@ async def test_push_to_talk_late_release_cannot_stop_successor(continuation):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("release_early", [False, True])
+async def test_push_to_talk_press_overtakes_active_gestures_release(continuation, release_early):
+    ctl = continuation.controller
+    old = PushToTalkCommand(str(uuid4()), 1)
+    new = PushToTalkCommand(str(uuid4()), 3)
+    first_target = DictationTarget(4321, 134_567_890_123_456_789, 55555)
+    next_target = DictationTarget(4321, 134_567_890_123_456_789, 66666)
+    await ctl.start_live_mic(LiveMicStartCommand(False, None, False, old, first_target))
+    first = continuation.pipelines[-1]
+    await asyncio.wait_for(first.ready.wait(), 2)
+    first.native_gate.clear()
+    continuation.pipeline_created.clear()
+
+    # Independent HTTP workers deliver press B before release A.
+    command = LiveMicStartCommand(False, None, False, new, next_target)
+    result = await ctl.start_live_mic(command)
+    assert result.status == 202
+    assert ctl._pending_live_mic_start == command
+    previous_stop = ctl._background_stop_task
+    assert previous_stop is not None
+    continuation.stop_tasks.append(previous_stop)
+    await asyncio.wait_for(first.stop_started.wait(), 2)
+    assert first.injection_target_guard.target == first_target
+    late = ctl.request_live_mic_stop(PushToTalkCommand(old.gesture_id, 2))
+    assert late.payload["pushToTalkIgnored"]
+    assert ctl._pending_live_mic_start == command
+    release = PushToTalkCommand(new.gesture_id, 4)
+    if release_early:
+        ctl.request_live_mic_stop(release)
+    first.native_gate.set()
+    if not release_early:
+        await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+        second = continuation.pipelines[-1]
+        await asyncio.wait_for(second.ready.wait(), 2)
+        assert second.injection_target_guard.target == next_target
+        assert first.injection_target_guard.target == first_target
+        assert ctl.request_live_mic_stop(release).payload["stopScheduled"]
+        continuation.stop_tasks.append(ctl._background_stop_task)
+        second.provider_gate.set()
+    first.provider_gate.set()
+    await asyncio.wait_for(asyncio.gather(*continuation.stop_tasks), 2)
+    await ctl._wait_for_detached_tasks()
+    assert len(continuation.pipelines) == (1 if release_early else 2)
+    assert not ctl._is_listening
+    assert ctl._pending_live_mic_start is None
+    assert ctl._push_to_talk_owner is None
+    assert web_api._audio_admission_owner(ctl).current is None
+
+
+@pytest.mark.asyncio
+async def test_push_to_talk_release_during_prior_save_cannot_restart_without_a_target(continuation, monkeypatch):
+    ctl = continuation.controller
+    first, _ = await continuation.start("Eins.")
+    # No early capture callback. The finalizer must release admission itself.
+    first.callbacks["on_capture_stopped"] = AsyncMock()
+    writing = asyncio.Event()
+    saved = asyncio.Event()
+    continuation.cleanup_gates.append(saved)
+
+    async def save(_record):
+        writing.set()
+        await saved.wait()
+
+    monkeypatch.setattr(ctl, "_save_transcript_to_db_async", save)
+    previous_stop = continuation.stop()
+    await asyncio.wait_for(first.stop_started.wait(), 2)
+    new = PushToTalkCommand(str(uuid4()), 1)
+    command = LiveMicStartCommand(False, None, False, new, DictationTarget(4321, 134_567_890_123_456_789, 66666))
+    assert (await ctl.start_live_mic(command)).status == 202
+    first.provider_gate.set()
+    await asyncio.wait_for(writing.wait(), 2)
+    ctl.request_live_mic_stop(PushToTalkCommand(new.gesture_id, 2))
+    assert ctl._pending_live_mic_start is None
+    saved.set()
+    await asyncio.wait_for(previous_stop, 2)
+    await ctl._wait_for_detached_tasks()
+    assert continuation.pipelines == [first]
+    assert not ctl._is_listening
+    assert ctl._pending_live_mic_start is None
+    assert web_api._audio_admission_owner(ctl).current is None
+
+
+@pytest.mark.asyncio
 async def test_push_to_talk_release_cancels_press_waiting_for_audio_admission(continuation, monkeypatch):
     ctl = continuation.controller
     app = web.Application()
@@ -1182,10 +1277,19 @@ async def test_push_to_talk_queued_press_keeps_ownership_through_capture_release
     gesture = str(uuid4())
     successor_gesture = str(uuid4())
     async with TestClient(TestServer(app)) as client:
-        response = await client.post("/api/live-mic/start", json={"pushToTalk": {"gestureId": gesture, "revision": 1}})
-        assert response.status == 202
+        target = {"processId": 4321, "processCreationTime100ns": 134_567_890_123_456_789, "windowHandle": 55555}
         response = await client.post(
-            "/api/live-mic/start", json={"pushToTalk": {"gestureId": successor_gesture, "revision": 3}}
+            "/api/live-mic/start",
+            json={"pushToTalk": {"gestureId": gesture, "revision": 1}, "dictationTarget": target},
+        )
+        assert response.status == 202
+        assert "dictationTarget" not in await response.text()
+        response = await client.post(
+            "/api/live-mic/start",
+            json={
+                "pushToTalk": {"gestureId": successor_gesture, "revision": 3},
+                "dictationTarget": {**target, "windowHandle": 66666},
+            },
         )
         assert response.status == 202
         await client.post("/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": gesture, "revision": 2}})
@@ -1194,6 +1298,7 @@ async def test_push_to_talk_queued_press_keeps_ownership_through_capture_release
         await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
         new = continuation.pipelines[-1]
         assert new is not old
+        assert new.callbacks["injection_target_guard"].target == DictationTarget(4321, 134_567_890_123_456_789, 66666)
         new.provider_gate.set()
         await asyncio.wait_for(new.ready.wait(), 2)
         await client.post(
@@ -1205,7 +1310,8 @@ async def test_push_to_talk_queued_press_keeps_ownership_through_capture_release
 
 
 @pytest.mark.asyncio
-async def test_push_to_talk_new_press_survives_cancelled_start_cleanup(continuation, monkeypatch):
+@pytest.mark.parametrize("order", ["release_then_press", "press_then_release", "both_released"])
+async def test_push_to_talk_new_press_during_startup(continuation, monkeypatch, order):
     ctl = continuation.controller
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1236,17 +1342,45 @@ async def test_push_to_talk_new_press_survives_cancelled_start_cleanup(continuat
             client.post("/api/live-mic/start", json={"pushToTalk": {"gestureId": first, "revision": 1}})
         )
         await asyncio.wait_for(entered.wait(), 2)
-        await client.post("/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": first, "revision": 2}})
+        release_a = {"pushToTalk": {"gestureId": first, "revision": 2}}
+        if order == "release_then_press":
+            await client.post("/api/live-mic/stop-request", json=release_a)
+        target = {"processId": 4321, "processCreationTime100ns": 134_567_890_123_456_789, "windowHandle": 66666}
         start_b = asyncio.create_task(
-            client.post("/api/live-mic/start", json={"pushToTalk": {"gestureId": second, "revision": 3}})
+            client.post(
+                "/api/live-mic/start",
+                json={"pushToTalk": {"gestureId": second, "revision": 3}, "dictationTarget": target},
+            )
         )
-        # The canceled prior start still holds admission; the new gesture must queue/wait, not be rejected as UI-owned.
+        # A still owns admission. B must revoke A before it can create a pipeline.
         await asyncio.wait_for(accepted_b.wait(), 2)
+        if order != "release_then_press":
+            late = await client.post("/api/live-mic/stop-request", json=release_a)
+            assert (await late.json())["pushToTalkIgnored"]
+        if order == "both_released":
+            await client.post("/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": second, "revision": 4}})
+        cleanup = ctl._background_stop_task
+        assert cleanup is not None
+        continuation.stop_tasks.append(cleanup)
         release.set()
-        await asyncio.wait_for(start_a, 2)
+        superseded = await asyncio.wait_for(start_a, 2)
+        assert (await superseded.json())["pushToTalkIgnored"]
         result = await asyncio.wait_for(start_b, 2)
+        await asyncio.wait_for(cleanup, 2)
+        if order == "both_released":
+            await ctl._wait_for_detached_tasks()
+            assert not continuation.pipelines
+            assert not ctl._is_listening
+            assert ctl._pending_live_mic_start is None
+            assert ctl._push_to_talk_owner is None
+            assert web_api._audio_admission_owner(ctl).current is None
+            return
         assert (await result.json()).get("pushToTalkIgnored") is not True
         await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+        assert len(continuation.pipelines) == 1
+        assert continuation.pipelines[0].injection_target_guard.target == DictationTarget(
+            4321, 134_567_890_123_456_789, 66666
+        )
 
 
 @pytest.mark.asyncio
@@ -1345,20 +1479,27 @@ async def test_emergency_stop_orders_real_injector_drain_before_successor_and_sh
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "post_process, injection_disabled, predecessor_finished",
-    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
-    ids=["raw", "failed-polishing-uses-raw", "injection-disabled", "predecessor-already-finished"],
+    "post_process, injection_disabled, predecessor_finished, focus_changed",
+    [
+        (False, False, False, False),
+        (True, False, False, False),
+        (False, True, False, False),
+        (False, False, True, False),
+        (False, False, False, True),
+    ],
+    ids=["raw", "failed-polishing-uses-raw", "injection-disabled", "predecessor-already-finished", "changed-window"],
 )
 async def test_failed_deferred_successor_inserts_raw_speech_in_order(
-    continuation, monkeypatch, post_process, injection_disabled, predecessor_finished
+    continuation, monkeypatch, post_process, injection_disabled, predecessor_finished, focus_changed
 ):
     from src import injector
 
     ctl = continuation.controller
-    first, _ = await continuation.start("A")
+    target = DictationTarget(311, 100000000000000123, 12345)
+    first, _ = await continuation.start("A", target=target)
     first_stop = continuation.stop()
     await asyncio.wait_for(first.capture_stopped.wait(), 2)
-    second, second_record = await continuation.start("B", post_process=post_process)
+    second, second_record = await continuation.start("B", post_process=post_process, target=target)
     assert not second.text_injection_enabled
     # Speech arrived during capture, before the provider failed. It was held
     # for insertion because the preceding session still owns the output lane.
@@ -1367,25 +1508,28 @@ async def test_failed_deferred_successor_inserts_raw_speech_in_order(
     second.provider_gate.set()
     polish = AsyncMock()
     monkeypatch.setattr(ctl, "_post_process_and_inject_live_transcript", polish)
-    # Exercise the real controller/injector guard, replacing only OS typing.
+    # Exercise the real controller/injector guard, replacing only OS boundaries.
     monkeypatch.setattr(
         ctl, "_inject_live_transcript_text", web_api.ScriberWebController._inject_live_transcript_text.__get__(ctl)
     )
     monkeypatch.setattr(web_api.Config, "DISABLE_TEXT_INJECTION", injection_disabled)
-    monkeypatch.setattr(web_api.Config, "INJECT_METHOD", "type")
+    monkeypatch.setattr(web_api.Config, "INJECT_METHOD", "paste")
     monkeypatch.setattr(injector, "HAS_GUI", True)
-    monkeypatch.setattr(injector, "_ensure_gui_modules", lambda: True)
-    monkeypatch.setattr(injector, "_foreground_target_guard_allows_dispatch", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(
-        injector, "keyboard", MagicMock(write=lambda text, **_kwargs: continuation.injected.append(text.strip()))
-    )
+    foreground = DictationTarget(311, 100000000000000123, 34567) if focus_changed else target
+    monkeypatch.setattr("src.runtime.dictation_target.capture_dictation_target", lambda: foreground)
+
+    def paste(text, **_kwargs):
+        continuation.injected.append(text.strip())
+        return True
+
+    monkeypatch.setattr(injector, "_paste_text", paste)
     if predecessor_finished:
         first.provider_gate.set()
         await asyncio.wait_for(first_stop, 2)
     assert await ctl._emergency_stop_pipeline(session_id=second_record.id)
     assert second_record.status == "failed"
     assert second_record.content_text() == "B"
-    third, _ = await continuation.start("C")
+    third, _ = await continuation.start("C", target=foreground)
     if not predecessor_finished:
         assert not third.text_injection_enabled
     third_stop = continuation.stop()
@@ -1395,5 +1539,8 @@ async def test_failed_deferred_successor_inserts_raw_speech_in_order(
         assert continuation.injected == []
     first.provider_gate.set()
     await asyncio.wait_for(asyncio.gather(first_stop, third_stop), 2)
-    assert continuation.injected == (["A"] if injection_disabled else ["A", "B", "C"])
+    assert continuation.injected == (["A"] if injection_disabled else ["A", "C"] if focus_changed else ["A", "B", "C"])
+    if focus_changed:
+        assert second.injection_target_guard.reason == "target_changed"
+        assert second_record in ctl._history
     polish.assert_not_awaited()

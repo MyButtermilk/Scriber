@@ -187,6 +187,8 @@ def _insert_into_window(
         return OfficeInsertOutcome.CANCELLED
     if on_marker:
         on_marker("paste_requested")
+        if not still_focused():
+            return OfficeInsertOutcome.CANCELLED
     try:
         dispatch(value)
         if on_marker:

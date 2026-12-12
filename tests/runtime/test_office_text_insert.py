@@ -28,6 +28,14 @@ def test_office_rechecks_focus_before_any_mutation(window):
     window.Selection.TypeText.assert_not_called()
 
 
+def test_office_focus_change_inside_marker_stops_before_type_text(window):
+    markers = []
+    result = office._insert_into_window(window, "speech", still_focused=lambda: not markers, on_marker=markers.append)
+    assert markers == ["paste_requested"]
+    assert result is office.OfficeInsertOutcome.CANCELLED
+    window.Selection.TypeText.assert_not_called()
+
+
 def test_expiry_between_com_calls_prevents_the_next_read(window):
     expired = False
 
