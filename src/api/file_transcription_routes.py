@@ -32,6 +32,7 @@ from src.api.upload_policy import (
     safe_upload_filename,
 )
 from src.core.logging_setup import emit_event
+from src.core.provider_errors import OnnxModelMissing
 from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource
 from src.runtime.cancellation import await_with_delayed_cancellation, remove_tree_if_exists
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, webm_opus_transcode_args
@@ -84,9 +85,10 @@ class PublicRecordPort(Protocol):
 class FileProviderUnavailable(RuntimeError):
     """Only a bounded identity check is possible. No route was admitted."""
 
-    def __init__(self, *, ingest: UploadLimit | None) -> None:
+    def __init__(self, *, ingest: UploadLimit | None, missing_onnx_model: bool = False) -> None:
         super().__init__("File transcription provider unavailable")
         self.ingest = ingest
+        self.missing_onnx_model = missing_onnx_model
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,7 +465,7 @@ async def transcribe_file(request: web.Request) -> web.Response:
             meta={"status": status, "phase": phase},
         )
         payload = {"message": message, "correlationId": correlation_id}
-        if reason == "file_provider_unavailable":
+        if reason in {"file_provider_unavailable", OnnxModelMissing.code}:
             payload["code"] = reason
         return web.json_response(
             payload,
@@ -498,6 +500,7 @@ async def transcribe_file(request: web.Request) -> web.Response:
             )
 
         source_is_video = extension in VIDEO_EXTENSIONS
+        missing_onnx_model = False
         try:
             plan = controller.plan_file_upload(source_is_video=source_is_video)
             ingest = plan.limits.ingest
@@ -506,6 +509,7 @@ async def transcribe_file(request: web.Request) -> web.Response:
                 raise
             plan = None
             ingest = exc.ingest
+            missing_onnx_model = exc.missing_onnx_model
         max_bytes = ingest.max_bytes if ingest else None
         limit_label = ingest.label if ingest else None
         if _multipart_request_is_definitely_oversized(
@@ -556,8 +560,8 @@ async def transcribe_file(request: web.Request) -> web.Response:
             await controller.check_import_duplicate(source)
         if plan is None or save_dir is None:
             # A miss cannot authorize preparation, a second provider choice
-            # or a paid upload. Preserve the existing redacted failure.
-            raise FileProviderUnavailable(ingest=ingest)
+            # or a paid upload. Preserve the initial admission decision.
+            raise FileProviderUnavailable(ingest=ingest, missing_onnx_model=missing_onnx_model)
         phase = "preparation"
         phase_started = perf_counter()
         _upload_event("preparation", "started")
@@ -639,7 +643,9 @@ async def transcribe_file(request: web.Request) -> web.Response:
         error_category = "request_cancelled"
         _upload_event("cancelled", "cancelled", started=phase_started, meta={"phase": phase})
         raise
-    except FileProviderUnavailable:
+    except FileProviderUnavailable as exc:
+        if exc.missing_onnx_model:
+            return reject(OnnxModelMissing.message, status_code=400, reason=OnnxModelMissing.code)
         return reject("Failed to process file upload", status_code=500, reason="file_provider_unavailable")
     except ValueError as exc:
         return reject(str(exc), status_code=400, reason="invalid_upload")

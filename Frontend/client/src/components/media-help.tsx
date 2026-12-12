@@ -5,11 +5,13 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
 import type { MediaRecovery } from "@/lib/media-recovery";
 import { openSettingsSection } from "@/lib/open-settings-section";
+import { recordingSettingPath } from "@/lib/settings-presentation";
 
 const destinations = {
   "settings-keys": ["apiKeys", "Open API keys", KeyRound],
   "settings-provider": ["providers", "Open providers", Settings2],
   "settings-summary": ["summarization", "Open summary settings", Settings2],
+  "settings-onnx": ["providers", "Open local models", Settings2],
 } as const;
 
 interface MediaHelpProps {
@@ -60,7 +62,11 @@ export function MediaHelp({ recovery, variant = "panel", context, partial, onHis
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => openSettingsSection(destination[0], navigate)}
+                onClick={() =>
+                  action === "settings-onnx"
+                    ? navigate(recordingSettingPath("setting-onnx"))
+                    : openSettingsSection(destination[0], navigate)
+                }
               >
                 <Icon aria-hidden="true" />
                 {t(destination[1])}

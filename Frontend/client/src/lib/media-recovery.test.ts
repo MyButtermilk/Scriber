@@ -365,6 +365,13 @@ test("the translator and the result see only application-authored content in bot
 
 test("a failed check or missing provider did not enqueue a paid job", () => {
   for (const context of [upload, start]) {
+    const error = { httpStatus: 400, code: "onnx_model_missing", message: "private/data" };
+    const missingLocal = mediaRecovery({ ...context, error });
+    assert.equal(missingLocal.kind, "localInstall");
+    assert.equal(missingLocal.action, "settings-onnx");
+    assert.equal(mayHaveStarted(missingLocal), false);
+    assert.equal(mediaRecovery({ ...context, error, unconfirmed: true }).kind, "unconfirmed");
+    assert.notEqual(mediaRecovery({ ...context, error: { ...error, httpStatus: 500 } }).kind, "localInstall");
     const duplicate = mediaRecovery({ ...context, error: { httpStatus: 503, code: "duplicate_check_unavailable" } });
     assert.equal(duplicate.kind, "duplicateCheck");
     assert.equal(duplicate.action, "history");

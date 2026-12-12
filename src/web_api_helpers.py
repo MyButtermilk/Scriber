@@ -21,6 +21,7 @@ from src.api.file_transcription_routes import UPLOAD_COMPRESSION_THRESHOLD_BYTES
 from src.api.meeting_artifact_routes import MeetingDocumentRenderCommand
 from src.api.transcript_routes import TranscriptDocumentRenderCommand
 from src.api.upload_policy import file_upload_limits, format_upload_limit
+from src.core.provider_errors import OnnxModelMissing
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.env_values import env_float
 from src.runtime.ffmpeg_commands import ffprobe_duration_args
@@ -567,6 +568,8 @@ def _validate_provider_ready(provider: str, *, model: str | None = None) -> None
     error = (
         _wa()._provider_readiness_error(provider, model=model) if model else _wa()._provider_readiness_error(provider)
     )
+    if error == OnnxModelMissing.message and (provider or "").strip().lower() == "onnx_local":
+        raise OnnxModelMissing()
     if error:
         raise RuntimeError(error)
 

@@ -18,6 +18,16 @@ from src.core.error_taxonomy import (
 from src.runtime.provider_dependencies import ProviderRuntimeDependencyError
 
 
+class OnnxModelMissing(RuntimeError):
+    """Local readiness requires an explicit model download."""
+
+    code = "onnx_model_missing"
+    message = cohere.MISSING_ERROR
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
 class ProviderTransportError(RuntimeError):
     """Credential-free provider failure safe for logs and public classifiers.
 
@@ -273,7 +283,7 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
 
     if normalized_provider == "onnx_local":
         for message, reason in (
-            (cohere.MISSING_ERROR, "onnx_model_missing"),
+            (OnnxModelMissing.message, OnnxModelMissing.code),
             (cohere.VERIFICATION_ERROR, "onnx_model_verification_failed"),
         ):
             if message in raw:

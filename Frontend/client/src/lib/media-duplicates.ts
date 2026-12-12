@@ -48,6 +48,10 @@ export class DuplicateCheckUnavailable extends ApiRequestError {
   }
 }
 
+class MissingOfflineModel extends ApiRequestError {
+  readonly code = "onnx_model_missing";
+}
+
 /** A conflict never acknowledges a new job. Resume also uses 409 for a blocked checkpoint. */
 export async function readMediaSubmission<T>(
   response: Response,
@@ -59,9 +63,12 @@ export async function readMediaSubmission<T>(
       throw new Error("Ambiguous transcription response");
     return { accepted };
   }
-  if (response.status !== 409 && response.status !== 503) throw await responseRequestError(response);
+  const validation = response.status === 400 && response.headers.get("content-type")?.includes("application/json");
+  if (!validation && response.status !== 409 && response.status !== 503) throw await responseRequestError(response);
 
   const payload = await response.json().catch(() => null);
+  if (validation && payload?.code === "onnx_model_missing")
+    throw new MissingOfflineModel("400: Local model missing", payload.reference);
   if (response.status === 409 && payload && typeof payload === "object" && "duplicate" in payload) {
     const duplicate = readMediaDuplicate(payload, source);
     if (duplicate) return { duplicate };
@@ -69,6 +76,6 @@ export async function readMediaSubmission<T>(
   }
   if (response.status === 503 && payload?.code === "duplicate_check_unavailable")
     throw new DuplicateCheckUnavailable(response.status);
-  const message = typeof payload?.message === "string" ? payload.message : response.statusText;
+  const message = typeof payload?.message === "string" ? payload.message : (payload?.error ?? response.statusText);
   throw new ApiRequestError(`${response.status}: ${message}`, payload?.reference);
 }

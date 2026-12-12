@@ -23,7 +23,7 @@ from src.core.media_progress import (
     PartProgressCallback,
     estimate_transcription_seconds,
 )
-from src.core.provider_errors import ProviderTransportError
+from src.core.provider_errors import OnnxModelMissing, ProviderTransportError
 from src.core.ws_contracts import transcript_progress_event
 from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportAdmissionPending, ImportSource
 from src.data.job_store import JobStore, JobType
@@ -801,7 +801,9 @@ class _WebApiFileMediaMixin:
             # An explicit duplicate check can still read the original bytes
             # under the selected provider's raw limit (the default if none).
             limits = file_upload_limits(provider, source_is_video=source_is_video)
-            raise FileProviderUnavailable(ingest=limits.ingest) from exc
+            raise FileProviderUnavailable(
+                ingest=limits.ingest, missing_onnx_model=isinstance(exc, OnnxModelMissing)
+            ) from exc
         route = self._freeze_background_provider_route(
             workload="file",
             provider=provider,

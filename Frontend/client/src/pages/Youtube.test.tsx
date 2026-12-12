@@ -250,6 +250,20 @@ describe("YouTube page", () => {
     },
   );
 
+  it("opens the missing local model directly without retrying the submission", async () => {
+    request
+      .mockResolvedValueOnce(Response.json({ items: [hit] }))
+      .mockResolvedValueOnce(Response.json({ code: "onnx_model_missing", message: "private path" }, { status: 400 }));
+    mount();
+    findVideo("film");
+    fireEvent.click(await screen.findByRole("button", { name: "Start transcription for Short film" }));
+    expect(await screen.findByText("Cohere Transcribe 2 needs a download")).toBeVisible();
+    expect(document.body).not.toHaveTextContent("private path");
+    fireEvent.click(screen.getByRole("button", { name: "Open local models" }));
+    expect(navigate).toHaveBeenCalledWith("/settings#setting-onnx");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     [409, { duplicate: video({ id: "../private" }) }],
     [409, { duplicate: video({ type: "file" }) }],

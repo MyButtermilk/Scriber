@@ -4,6 +4,7 @@ import { isFailureOnlyContent, requiresYouTubeSignIn } from "@/lib/request-error
 
 export type MediaRecoveryAction =
   | "settings-provider"
+  | "settings-onnx"
   | "settings-keys"
   | "settings-summary"
   | "youtube-sign-in"
@@ -237,6 +238,12 @@ const help = {
     reason: "The selected model or its settings could not be used for this recording.",
     guidance: "Check the model and language in Settings before starting a new transcription.",
     action: "settings-provider",
+  },
+  localInstall: {
+    title: "Cohere Transcribe 2 needs a download",
+    reason: "The local model is missing or incomplete. No new job was started.",
+    guidance: "Download the model in Settings and wait for verification, then try again.",
+    action: "settings-onnx",
   },
   localModel: {
     title: "Local model unavailable",
@@ -703,6 +710,7 @@ function classify(input: MediaRecoveryInput, failure: Record<string, unknown>): 
     return stage === "summary" ? "unconfirmedSummary" : "unconfirmed";
   }
   if (stage === "upload" || stage === "start" || stage === "resume") {
+    if (failure.code === "onnx_model_missing" && facts.responseStatus === 400) return "localInstall";
     if (failure.code === "duplicate_check_unavailable" && [409, 503].includes(facts.responseStatus))
       return "duplicateCheck";
     if (stage === "upload" && failure.code === "file_provider_unavailable" && facts.responseStatus === 500)

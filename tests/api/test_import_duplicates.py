@@ -301,6 +301,57 @@ async def test_checked_files_can_find_existing_text_without_an_available_provide
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["file", "youtube"])
+async def test_missing_cohere_rejects_only_new_audio_work_before_admission(backend, monkeypatch, kind):
+    from src import cohere_model, onnx_stt
+    from src.web_api_helpers import _validate_provider_ready
+
+    async with backend() as (client, ctl):
+        submit = _upload if kind == "file" else _video
+        monkeypatch.setattr(web_api.Config, "DEFAULT_STT_SERVICE", "onnx_local")
+        monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere_model.MODEL_ID)
+        monkeypatch.setattr(web_api.Config, "YOUTUBE_PREFER_CAPTIONS", False)
+        monkeypatch.setattr(ctl, "_select_available_provider", ctl._provider_router.select)
+        monkeypatch.setattr(ctl, "_provider_candidates", ctl._provider_router.candidates)
+        monkeypatch.setattr(web_api, "_validate_provider_ready", _validate_provider_ready)
+        monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+        monkeypatch.setattr(onnx_stt, "is_model_downloaded", lambda model: False)
+
+        for query in (_CHECK, _ALLOW, ""):
+            response = await submit(client, query=query)
+            assert response.status == 400
+            expected = {"code": "onnx_model_missing", "message": cohere_model.MISSING_ERROR}
+            if kind == "file":
+                expected["correlationId"] = response.headers["X-Scriber-Correlation-Id"]
+            assert await response.json() == expected
+
+        # A missing runtime cannot be fixed by downloading the model.
+        with monkeypatch.context() as no_runtime:
+            no_runtime.setattr(onnx_stt, "is_onnx_available", lambda: False)
+            response = await submit(client)
+            assert response.status == 500
+            assert (await response.json()).get("code") == ("file_provider_unavailable" if kind == "file" else None)
+
+        ctl._schedule_file_job.assert_not_called()
+        ctl._schedule_youtube_job.assert_not_called()
+        web_api._probe_media_duration_seconds.assert_not_called()
+        assert not ctl._job_store.list_pending()
+        assert not ctl.file_upload_root.exists() or not list(ctl.file_upload_root.iterdir())
+        assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 0
+
+        if kind == "youtube":
+            # Captions may succeed without a local recognizer.
+            first = await _video(client, preferCaptions=True)
+        else:
+            with monkeypatch.context() as installed:
+                installed.setattr(onnx_stt, "is_model_downloaded", lambda model: True)
+                first = await _upload(client)
+        assert first.status == 200
+        original = _complete(ctl, (await first.json())["id"])
+        await _match(await submit(client), kind=kind, status="completed", expected_id=original.id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider, ceiling", [("assemblyai", 8), (None, 4)])
 async def test_providerless_check_keeps_selected_or_default_raw_audio_limit(backend, monkeypatch, provider, ceiling):
     async with backend() as (client, ctl):

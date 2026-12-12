@@ -141,6 +141,11 @@ export const mediaRecoveryTranslations = {
     "Mit diesen Einstellungen ließ sich die Aufnahme nicht verarbeiten.",
   "Check the model and language in Settings before starting a new transcription.":
     "Prüfe vor einer neuen Transkription Modell und Sprache in den Einstellungen.",
+  "Cohere Transcribe 2 needs a download": "Cohere Transcribe 2 herunterladen",
+  "The local model is missing or incomplete. No new job was started.":
+    "Das lokale Modell fehlt oder ist unvollständig. Es wurde kein neuer Auftrag gestartet.",
+  "Download the model in Settings and wait for verification, then try again.":
+    "Lade das Modell in den Einstellungen herunter. Versuche es nach der Prüfung erneut.",
   "Local model unavailable": "Lokales Modell nicht verfügbar",
   "Scriber could not load the local transcription model.":
     "Scriber konnte das lokale Transkriptionsmodell nicht laden.",

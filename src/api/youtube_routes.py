@@ -31,6 +31,7 @@ from src.api.youtube_browser_session import (
     browser_connect_status,
 )
 from src.config import Config
+from src.core.provider_errors import OnnxModelMissing
 from src.youtube_api import (
     UNSUPPORTED_YOUTUBE_URL_MESSAGE,
     YouTubeApiError,
@@ -391,6 +392,8 @@ async def transcribe(request: web.Request) -> web.Response:
         return duplicate_response(exc)
     except DuplicateCheckUnavailable:
         return check_unavailable()
+    except OnnxModelMissing:
+        return web.json_response({"code": OnnxModelMissing.code, "message": OnnxModelMissing.message}, status=400)
     except ValueError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     except Exception as exc:

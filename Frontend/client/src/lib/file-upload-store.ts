@@ -145,7 +145,7 @@ class FileUploadError extends Error {
     readonly correlationId?: string,
     readonly unconfirmed = false,
     readonly httpStatus?: number,
-    readonly code?: "duplicate_check_unavailable" | "file_provider_unavailable",
+    readonly code?: "duplicate_check_unavailable" | "file_provider_unavailable" | "onnx_model_missing",
   ) {
     super(message);
   }
@@ -367,14 +367,17 @@ function uploadSingleFile(
         ? parsed.correlationId
         : xhr.getResponseHeader("X-Scriber-Correlation-Id");
       const message = typeof parsed.message === "string" ? parsed.message.trim() : "";
-      const checkUnavailable =
+      let code: FileUploadError["code"];
+      if (
         (xhr.status === 409 && policy === "check" && "duplicate" in parsed) ||
-        (xhr.status === 503 && parsed.code === "duplicate_check_unavailable");
-      const code = checkUnavailable
-        ? "duplicate_check_unavailable"
-        : xhr.status === 500 && parsed.code === "file_provider_unavailable"
-          ? "file_provider_unavailable"
-          : undefined;
+        (xhr.status === 503 && parsed.code === "duplicate_check_unavailable")
+      ) {
+        code = "duplicate_check_unavailable";
+      } else if (xhr.status === 500 && parsed.code === "file_provider_unavailable") {
+        code = "file_provider_unavailable";
+      } else if (xhr.status === 400 && parsed.code === "onnx_model_missing") {
+        code = "onnx_model_missing";
+      }
       reject(new FileUploadError(message || "Upload failed", reference ?? undefined, success, xhr.status, code));
     };
     xhr.send(formData);

@@ -381,6 +381,8 @@ async def test_thumbnail_rejects_a_host_outside_the_allowlist():
 
 @pytest.mark.asyncio
 async def test_transcribe_maps_controller_failures_onto_status_codes():
+    from src import cohere_model
+
     controller = _StubController()
     client = await _client(controller)
     try:
@@ -393,9 +395,12 @@ async def test_transcribe_maps_controller_failures_onto_status_codes():
         assert rejected.status == 400
         assert (await rejected.json())["message"] == "unsupported url"
 
-        controller.error = RuntimeError("provider down")
-        failed = await client.post("/api/youtube/transcribe", json={})
-        assert failed.status == 500
+        # A matching exception text alone cannot prove that admission failed.
+        for error in ("private provider details", cohere_model.MISSING_ERROR):
+            controller.error = RuntimeError(error)
+            failed = await client.post("/api/youtube/transcribe", json={})
+            assert failed.status == 500
+            assert await failed.json() == {"message": "Failed to start YouTube transcription"}
 
         invalid = await client.post("/api/youtube/transcribe", data="not json")
         assert invalid.status == 400

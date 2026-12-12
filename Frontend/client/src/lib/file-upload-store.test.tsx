@@ -216,6 +216,8 @@ describe("file upload queue", () => {
     [409, { code: "duplicate_check_unavailable" }, "import"],
     [503, { code: "duplicate_check_unavailable" }, "duplicateCheck"],
     [500, { code: "file_provider_unavailable" }, "fileProvider"],
+    [400, { code: "onnx_model_missing", message: "token=private" }, "localInstall"],
+    [500, { code: "onnx_model_missing" }, "unconfirmed"],
     [503, { code: "token=private" }, "unconfirmed"],
     [200, { id: idB, status: "processing", duplicate: match }, "unconfirmed"],
   ] as const)("never accepts an unexpected conflict or response code %i %# as a match", async (status, body, kind) => {
