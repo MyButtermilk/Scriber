@@ -540,9 +540,10 @@ class _WebApiWsPolishingMixin:
         )
 
     def _on_transcription(self, text: str, is_final: bool, *, session_id: str | None = None) -> None:
-        finalizing_record = self._live_mic_finalizing_records.get(session_id or "")
-        if session_id is not None and session_id != self._session_id and finalizing_record is None:
-            return
+        if session_id is not None and session_id != self._session_id:
+            finishing = self._live_mic_finalizing_records.get(session_id)
+            if finishing is None or finishing.step == "Deleting" or self.transcript_was_deleted(session_id):
+                return
         _wa().logger.debug(f"Transcription received: final={is_final}, len={len(text) if text else 0}")
         broadcast_text = text
         if is_final and text:
@@ -550,7 +551,8 @@ class _WebApiWsPolishingMixin:
             self._mark_hot_path(session_id or self._session_id, "provider_final_received")
             self._mark_hot_path(session_id or self._session_id, "transcript_parsed")
             with self._current_lock:
-                record = finalizing_record or self._current
+                # A stop can hand the record to the finalizer during this callback.
+                record = self._live_mic_finalizing_records.get(session_id or "") or self._current
                 # The record and the injector drop a repeated final. An empty
                 # final still clears the live interim text.
                 if record and (session_id is None or record.id == session_id) and not record.append_final_text(text):
@@ -583,13 +585,18 @@ class _WebApiWsPolishingMixin:
         """Coalesce interim transcript events without dropping final chunks."""
         if self._shutting_down or self._loop.is_closed():
             return
+        session_id = payload.get("sessionId")
         if is_final:
-            # A final event supersedes any not-yet-sent interim text for the
-            # same single active live session.
-            self._pending_transcript_partial = None
+            # Finalization can overlap a successor's capture. Only supersede
+            # the interim words belonging to this same recording.
+            partial = self._pending_transcript_partial
+            if partial is not None and partial.get("sessionId") == session_id:
+                self._pending_transcript_partial = None
             self._pending_transcript_finals.append(payload)
-        else:
+        elif session_id is None or session_id == self._session_id:
             self._pending_transcript_partial = payload
+        else:
+            return
 
         self._ensure_transcript_broadcast_task()
 
@@ -674,6 +681,8 @@ class _WebApiWsPolishingMixin:
             _wa().logger.debug("Ignoring completed pipeline task that is no longer active")
             return
 
+        failure: ProviderUserError | None = None
+
         async def _safe_cleanup():
             """Cleanup state with proper lock protection."""
             replay_execution: ProviderReplayExecution | None = None
@@ -684,9 +693,8 @@ class _WebApiWsPolishingMixin:
                 if task is not self._pipeline_task:
                     return
                 provider_used = self._active_provider
-                # The error path below already finalized a failed record. A
-                # runner that ended without a stop request or exception leaves
-                # the session open; retain its partial speech as a failure.
+                # An exception, cancellation and unexpected return share one
+                # owner for persistence and the subsequent insertion notice.
                 with self._current_lock:
                     if self._current and (session_id is None or self._current.id == session_id):
                         ended_record = self._current
@@ -758,7 +766,7 @@ class _WebApiWsPolishingMixin:
             if _wa()._audio_admission_owner(self).current is None:
                 self._resume_idle_mic_prewarm_after_capture()
             if ended_record is not None:
-                info = self._provider_user_error(
+                info = failure or self._provider_user_error(
                     RuntimeError("Live microphone session ended unexpectedly."),
                     provider=provider_used,
                 )
@@ -768,14 +776,11 @@ class _WebApiWsPolishingMixin:
                         error_category=info.category.value,
                     )
                     await self.broadcast(self._provider_error_event_from_info(info, session_id=session_id))
-                await self._persist_failed_live_mic_record(ended_record, step=info.message, reason="pipeline_ended")
+                reason = "pipeline_failed" if failure is not None else "pipeline_ended"
+                await self._persist_failed_live_mic_record(ended_record, step=info.message, reason=reason)
                 await self._report_skipped_dictation_insertion(
                     ended_record, getattr(pipeline, "injection_target_guard", None)
                 )
-
-        async def _broadcast_error(payload: dict[str, Any]):
-            """Broadcast error to frontend."""
-            await self.broadcast(payload)
 
         try:
             task.result()
@@ -798,33 +803,33 @@ class _WebApiWsPolishingMixin:
                 type(exc).__name__,
             )
             provider_used = self._active_provider
-            self._record_provider_failure(provider_used or "", exc)
+            self._record_live_mic_provider_failure(session_id, provider_used or "", exc)
             self._live_transcribing_visible = False
             self._set_recording_state(RecordingState.FAILED, context="_on_pipeline_done_error")
             self._set_status("Error", session_id=session_id)
             self._overlay_audio_enabled = False
 
-            info = self._provider_user_error(exc, provider=provider_used)
-            category = info.category
-            user_msg = info.message
+            failure = self._provider_user_error(exc, provider=provider_used)
+            category = failure.category
+            microphone_failure = failure.provider == "microphone"
             self._notify_live_mic_failure_async(
                 session_id=session_id,
                 error_category=category.value,
             )
-            error_payload = self._provider_error_event(exc, provider=provider_used, session_id=session_id)
+            error_payload = self._provider_error_event_from_info(failure, session_id=session_id)
             _wa().logger.warning(
                 "Pipeline task failure (category={}, error_type={}, code={})",
                 category.value,
                 type(exc).__name__,
-                info.code or "unknown",
+                failure.code or "unknown",
             )
             self._emit_workflow_event(
-                message=f"Pipeline task failed: {user_msg}",
-                event="pipeline.audio.failed" if info.provider == "microphone" else "pipeline.session.failed",
+                message=f"Pipeline task failed: {failure.message}",
+                event="pipeline.audio.failed" if microphone_failure else "pipeline.session.failed",
                 workflow="live_mic",
-                stage="audio_start" if info.provider == "microphone" else "pipeline_error",
+                stage="audio_start" if microphone_failure else "pipeline_error",
                 level="ERROR",
-                component="microphone" if info.provider == "microphone" else "pipeline",
+                component="microphone" if microphone_failure else "pipeline",
                 session_id=session_id,
                 record=self._current,
                 provider=self._active_provider,
@@ -833,29 +838,14 @@ class _WebApiWsPolishingMixin:
                 error_category=category.value,
                 meta={
                     **diagnostics,
-                    "provider_error_code": info.code,
+                    "provider_error_code": failure.code,
                 },
             )
 
             self._spawn_detached_threadsafe(
-                lambda payload=error_payload: _broadcast_error(payload),
+                lambda payload=error_payload: self.broadcast(payload),
                 name="pipeline_error_broadcast",
             )
-
-            failed_current = None
-            with self._current_lock:
-                if self._current and (session_id is None or self._current.id == session_id):
-                    self._current.finish("failed")
-                    failed_current = self._current
-                    self._current = None
-            if failed_current:
-                failed_current.step = user_msg
-                self._add_to_history(failed_current)
-                self._schedule_transcript_save(failed_current)
-                self._spawn_detached_threadsafe(
-                    lambda: self._broadcast_history_updated(record=failed_current, reason="pipeline_failed"),
-                    name="pipeline_failure_history_broadcast",
-                )
         finally:
             # Schedule safe cleanup on the event loop
             self._spawn_detached_threadsafe(
@@ -867,6 +857,8 @@ class _WebApiWsPolishingMixin:
         if (
             not isinstance(insertion, DictationInsertion)
             or _wa().Config.DISABLE_TEXT_INJECTION
+            or record.step == "Deleting"
+            or self.transcript_was_deleted(record.id)
             or not record.content_text().strip()
         ):
             return

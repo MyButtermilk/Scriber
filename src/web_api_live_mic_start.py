@@ -963,12 +963,25 @@ class _WebApiLiveMicStartMixin:
         output_finalizer: asyncio.Future[None] | None = None
         output_session_id: str | None = None
         output_predecessor: asyncio.Future[None] | None = None
+        retained_length = 0
+
+        def removed() -> bool:
+            return failed_record is not None and (
+                failed_record.step == "Deleting" or self.transcript_was_deleted(failed_record.id)
+            )
 
         async def finish_output() -> None:
             try:
                 await output_cleanup_ready.wait()
                 if pipeline_task is not None:
                     await asyncio.gather(pipeline_task, return_exceptions=True)
+                # Native capture may be free before the provider runner has
+                # drained. Keep the early save, then persist any late finals
+                # without moving the old dictation above its successor.
+                if failed_record is not None and not removed() and len(failed_record.content_text()) != retained_length:
+                    await self._save_transcript_to_db_async(failed_record)
+                    if not removed():
+                        await self._broadcast_history_updated(record=failed_record, reason="pipeline_failed")
                 injector = getattr(pipeline, "text_injector", None)
                 if injector is not None:
                     await injector.flush_async()
@@ -979,6 +992,8 @@ class _WebApiLiveMicStartMixin:
                     # Preserve its recognized speech in that same order even
                     # after a provider failure, without polishing failed text.
                     await asyncio.shield(output_predecessor)
+                    if removed():
+                        return
                     await self._inject_live_transcript_text(
                         failed_record.content_text(),
                         record=failed_record,
@@ -1022,15 +1037,17 @@ class _WebApiLiveMicStartMixin:
 
                 # End the session now; its recognized speech is retained as a
                 # failed record once native ownership has settled below.
+                output_session_id = self._session_id
                 with self._current_lock:
                     if self._current and (session_id is None or self._current.id == session_id):
                         failed_record = self._current
+                        if output_session_id is not None:
+                            self._live_mic_finalizing_records[output_session_id] = failed_record
                     self._current = None
 
                 pipeline = self._pipeline
                 pipeline_task = self._pipeline_task
                 provider_used = self._active_provider
-                output_session_id = self._session_id
                 if output_session_id is not None:
                     output_predecessor = self._live_mic_injection_predecessors.get(output_session_id)
                     # Publish the output barrier before releasing native capture.
@@ -1121,6 +1138,7 @@ class _WebApiLiveMicStartMixin:
                                     provider=provider_used,
                                 ).message
                             try:
+                                retained_length = len(failed_record.content_text())
                                 await self._persist_failed_live_mic_record(
                                     failed_record, step=failure_message, reason="pipeline_failed"
                                 )

@@ -1544,3 +1544,160 @@ async def test_failed_deferred_successor_inserts_raw_speech_in_order(
         assert second.injection_target_guard.reason == "target_changed"
         assert second_record in ctl._history
     polish.assert_not_awaited()
+
+
+@pytest.fixture
+def durable_recorder(continuation, monkeypatch, tmp_path):
+    ctl = continuation.controller
+    assert tmp_path / "transcripts.db" == database._DB_PATH
+    database.init_database()
+    monkeypatch.setattr(web_api.Config, "DISABLE_TEXT_INJECTION", False)
+    monkeypatch.setattr(ctl, "_notify_live_mic_failure_async", MagicMock())
+    monkeypatch.setattr(ctl, "_record_provider_failure", MagicMock())
+    monkeypatch.setattr(
+        ctl, "_save_transcript_to_db_async", web_api.ScriberWebController._save_transcript_to_db_async.__get__(ctl)
+    )
+    yield continuation
+    database._close_all_connections()
+
+
+def _missed_insertions(controller):
+    return [
+        call.args[0]
+        for call in controller.broadcast.await_args_list
+        if call.args[0]["type"] == "dictation_insertion_skipped"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", ["", "Anfang."])
+async def test_emergency_stop_retains_finals_from_the_provider_drain(durable_recorder, earlier):
+    ctl = durable_recorder.controller
+    # Post-processing was requested. There was no immediate insertion.
+    pipeline, record = await durable_recorder.start("Schluss.", post_process=True)
+    if earlier:
+        pipeline.callbacks["on_transcription"](earlier, True)
+    pipeline.provider_gate.set()
+    assert await ctl._emergency_stop_pipeline(session_id=record.id)
+    await asyncio.gather(*ctl._live_mic_finalizer_tasks)
+
+    assert pipeline.provider_completed.is_set()
+    expected = "\n\n".join(filter(None, (earlier, "Schluss.")))
+    saved = database.get_transcript(record.id)
+    assert saved["status"] == "failed"
+    assert saved["content"] == expected
+    assert (await ctl.get_transcript(record.id))["content"] == expected
+    assert _missed_insertions(ctl) == [
+        {"type": "dictation_insertion_skipped", "transcriptId": record.id, "reason": "target_unavailable"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crashed", [False, True])
+async def test_unexpected_runner_exit_reports_uncopied_partial_once_after_saving(
+    durable_recorder, monkeypatch, crashed
+):
+    ctl = durable_recorder.controller
+    if crashed:
+        pipeline_type = _ContinuationPipeline
+        run = pipeline_type.start
+
+        async def fail_after_capture(self):
+            await run(self)
+            raise RuntimeError("Simulated runner failure")
+
+        monkeypatch.setattr(pipeline_type, "start", fail_after_capture)
+
+    saved_at_notice = []
+    monkeypatch.setattr(
+        ctl,
+        "_notify_dictation_insertion_skipped",
+        lambda _reason: saved_at_notice.append(database.get_transcript(record.id)),
+    )
+    pipeline, record = await durable_recorder.start("", post_process=True)
+    pipeline.callbacks["on_transcription"]("Teilsatz.", True)
+    pipeline.native_stopped = True
+    task = ctl._pipeline_task
+    pipeline.finished.set()
+    await asyncio.gather(task, return_exceptions=True)
+    await ctl._wait_for_detached_tasks()
+    await ctl._wait_for_pending_transcript_writes()
+
+    saved = database.get_transcript(record.id)
+    assert saved["status"] == "failed"
+    assert saved["content"] == "Teilsatz."
+    assert _missed_insertions(ctl) == [
+        {"type": "dictation_insertion_skipped", "transcriptId": record.id, "reason": "target_unavailable"}
+    ]
+    assert saved_at_notice == [saved]
+    errors = [call.args[0] for call in ctl.broadcast.await_args_list if call.args[0]["type"] == "error"]
+    assert [event.get("sessionId") for event in errors] == [record.id]
+    ctl._notify_live_mic_failure_async.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_skipped_insertion_can_be_recovered_by_id_even_if_storage_fails(durable_recorder, monkeypatch):
+    ctl = durable_recorder.controller
+    pipeline, record = await durable_recorder.start("")
+    pipeline.callbacks["on_transcription"]("Zwischenstand.", True)
+    monkeypatch.setattr(database, "save_transcript", MagicMock(side_effect=OSError("Simulated write failure")))
+    monkeypatch.setattr(web_api, "_TRANSCRIPT_PERSIST_RETRY_DELAYS", (0,))
+    pipeline.provider_gate.set()
+    await durable_recorder.stop()
+
+    assert record._persistence_failed
+    assert database.get_transcript(record.id) is None
+    (notice,) = _missed_insertions(ctl)
+    assert notice["transcriptId"] == record.id
+    assert (await ctl.get_transcript(notice["transcriptId"]))["content"] == "Zwischenstand."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True])
+async def test_emergency_stop_saves_late_final_after_capture_was_released(durable_recorder, monkeypatch, removed):
+    ctl = durable_recorder.controller
+    finish_drain = asyncio.Event()
+    durable_recorder.cleanup_gates.append(finish_drain)
+    start = _ContinuationPipeline.start
+
+    async def delayed_drain(self):
+        try:
+            await start(self)
+        finally:
+            # The runner can outlive the emergency stop's bounded join.
+            await finish_drain.wait()
+            self.callbacks["on_transcription"]("Nachtrag.", True)
+
+    monkeypatch.setattr(_ContinuationPipeline, "start", delayed_drain)
+    pipeline, record = await durable_recorder.start("", post_process=True)
+    pipeline.callbacks["on_transcription"]("Anfang.", True)
+    pipeline.provider_gate.set()
+    assert await ctl._emergency_stop_pipeline(session_id=record.id)
+    assert database.get_transcript(record.id)["content"] == "Anfang."
+    if removed:
+        status, _ = await ctl.delete_transcript_record(record.id)
+        assert status == "deleted"
+    successor, following = await durable_recorder.start("Nächster Gedanke.")
+    finish_drain.set()
+    await asyncio.wait_for(asyncio.gather(*ctl._live_mic_finalizer_tasks), 2)
+    assert following.content_text() == ""
+    assert record.id not in ctl._live_mic_finalizing_records
+    if removed:
+        assert database.get_transcript(record.id) is None
+        assert _missed_insertions(ctl) == []
+    else:
+        assert database.get_transcript(record.id)["content"] == "Anfang.\n\nNachtrag."
+        assert [event["transcriptId"] for event in _missed_insertions(ctl)] == [record.id]
+    successor.provider_gate.set()
+    await durable_recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_previous_session_final_does_not_remove_current_interim(continuation):
+    ctl = continuation.controller
+    ctl._session_id = "current"
+    ctl._queue_transcript_broadcast({"sessionId": "current", "text": "neue Vorschau"}, False)
+    ctl._queue_transcript_broadcast({"sessionId": "earlier", "text": "altes Zwischenwort"}, False)
+    ctl._queue_transcript_broadcast({"sessionId": "earlier", "text": "Ende."}, True)
+    await ctl._transcript_broadcast_task
+    assert [call.args[0]["text"] for call in ctl.broadcast.await_args_list] == ["Ende.", "neue Vorschau"]
