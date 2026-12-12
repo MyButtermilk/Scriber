@@ -5,6 +5,12 @@ import { apiUrl } from "@/lib/backend";
 import { captureMeetingPlaybackRequest, meetingTimeToAssetTimeSeconds } from "@/lib/meeting-playback";
 
 export type SampleSource = "assignments" | "names";
+export type SamplePhase = "loading" | "playing";
+export interface SamplePlayback {
+  speakerId?: string;
+  profileId?: string;
+  phase: SamplePhase;
+}
 type Snippet = { speakerId: string; endMs: number; source: SampleSource };
 type Mix = { kind: "mix"; seekMs: number | null; snippet?: Snippet };
 type Voice = { kind: "voice"; profileId: string; audio: HTMLAudioElement };
@@ -23,7 +29,7 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
   const client = useQueryClient();
   const audioRef = useRef<HTMLAudioElement>(null);
   const owner = useRef<Owner | null>(null);
-  const [sample, setSample] = useState<{ speakerId?: string; profileId?: string } | null>(null);
+  const [sample, setSample] = useState<SamplePlayback | null>(null);
   const [playbackError, setPlaybackError] = useState("");
   const [playbackMeetingTimeMs, setPlaybackMeetingTimeMs] = useState(0);
 
@@ -48,6 +54,9 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
       audio.currentTime = meetingTimeToAssetTimeSeconds(request.seekMs, assets, "mix");
       request.seekMs = null;
       await audio.play();
+      if (request === owner.current && audio === audioRef.current && request.snippet) {
+        setSample({ speakerId: request.snippet.speakerId, phase: "playing" });
+      }
     } catch (error) {
       if (request !== owner.current || audio !== audioRef.current) return;
       clear();
@@ -71,7 +80,7 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
         return;
       }
       owner.current = { kind: "mix", seekMs: startMs, snippet };
-      if (snippet) setSample({ speakerId: snippet.speakerId });
+      if (snippet) setSample({ speakerId: snippet.speakerId, phase: "loading" });
       if (audio.readyState >= 1 && !audio.error) void handlePlaybackMetadata();
       else audio.load();
     },
@@ -108,7 +117,7 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
     const audio = new Audio();
     const request: Voice = { kind: "voice", profileId, audio };
     owner.current = request;
-    setSample({ profileId });
+    setSample({ profileId, phase: "loading" });
     syncVoiceVolume();
     audio.onended = () => {
       if (owner.current === request) clear();
@@ -122,6 +131,7 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
     audio.src = apiUrl(previewUrl);
     try {
       await audio.play();
+      if (owner.current === request) setSample({ profileId, phase: "playing" });
     } catch (error) {
       if (owner.current !== request) return;
       clear();

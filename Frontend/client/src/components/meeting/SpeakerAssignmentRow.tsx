@@ -7,6 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useI18n, type TranslationValues } from "@/i18n";
 import type { MeetingSpeakerAssignment, MeetingSpeakerSuggestion, OutlookCalendarContact } from "@/lib/api-types";
 import { initialMeetingParticipantId, meetingContactId, meetingContactsMatch } from "@/lib/meeting-speaker-selection";
+import type { SamplePhase } from "./useMeetingPlayback";
 import { SampleButton } from "./SampleButton";
 import { normalizeSpeakerName, useSpeakerAssignment } from "./useSpeakerAssignment";
 
@@ -20,7 +21,7 @@ interface Props {
   meetingId: string;
   genericName?: string;
   attendees: OutlookCalendarContact[];
-  playing: boolean;
+  samplePhase?: SamplePhase;
   playable: boolean;
   onPlay: (id: string) => void;
   highlighted: boolean;
@@ -84,7 +85,7 @@ export const SpeakerAssignmentRow = memo(function SpeakerAssignmentRow({
   item,
   genericName,
   attendees,
-  playing,
+  samplePhase,
   playable,
   onPlay,
   highlighted,
@@ -192,7 +193,7 @@ export const SpeakerAssignmentRow = memo(function SpeakerAssignmentRow({
         <span className="text-xs text-muted-foreground">
           {item.sourceHint === "microphone" ? t("Your microphone") : t("Meeting audio")}
         </span>
-        <SampleButton label="Play sample" active={playing} disabled={!playable} onClick={() => onPlay(speakerId)} />
+        <SampleButton label="Play sample" phase={samplePhase} disabled={!playable} onClick={() => onPlay(speakerId)} />
       </div>
       <div className="meeting-assignment-entry">
         {hasPeople && (

@@ -1,6 +1,7 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const meetingsTranslations = {
+  "Cancel loading sample": "Laden der Hörprobe abbrechen",
   "Names you enter apply only to this meeting. Saved voices and email recipients stay the same.":
     "Eingegebene Namen gelten nur hier. Stimmprofile und E-Mail-Empfänger bleiben unverändert.",
   "Confirm a participant to use their name. Only people from the calendar event can receive an email.":

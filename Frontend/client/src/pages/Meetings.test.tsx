@@ -603,6 +603,39 @@ it("ends a speaker sample at its own boundary and also on an explicit second cli
   expect(mixButtons[1]).toHaveTextContent("Meeting sample");
 });
 
+it("keeps a saved sample cancellable while loading and ignores a late play acknowledgement", async () => {
+  const { savedButtons, samples, play } = samplePlayers();
+  let started!: () => void;
+  play.mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      started = resolve;
+    }),
+  );
+  fireEvent.click(savedButtons[0]);
+  expect(savedButtons[0]).toHaveAttribute("aria-busy", "true");
+  expect(savedButtons[0]).toHaveAttribute("data-playing", "false");
+  expect(savedButtons[0]).toHaveAccessibleName("Cancel loading sample");
+  expect(savedButtons[0]).toBeEnabled();
+  fireEvent.click(savedButtons[0]);
+  expect(samples[0].pause).toHaveBeenCalledOnce();
+  await act(async () => started());
+  expect(savedButtons[0]).not.toHaveAttribute("aria-busy", "true");
+  expect(savedButtons[0]).toHaveTextContent("Saved sample");
+  expect(savedButtons[0]).toHaveAttribute("data-playing", "false");
+});
+
+it("distinguishes loading a meeting sample from actual playback", async () => {
+  const { audio, mixButtons } = samplePlayers(false);
+  fireEvent.click(mixButtons[1]);
+  expect(mixButtons[1]).toHaveAttribute("data-playing", "false");
+  expect(mixButtons[1]).toHaveAccessibleName("Cancel loading sample");
+  await act(async () => {
+    fireEvent.loadedMetadata(audio);
+  });
+  expect(mixButtons[1]).toHaveAttribute("data-playing", "true");
+  expect(mixButtons[1]).toHaveTextContent("Stop sample");
+});
+
 it("cancels a buffered meeting seek when a saved voice sample takes over", async () => {
   const { audio, mixButtons, savedButtons } = samplePlayers(false);
   await act(async () => mixButtons[0].click());

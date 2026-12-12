@@ -530,7 +530,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
           calendarEvent={detail.captureMetadata.calendarEvent ?? null}
           playableSpeakerIds={ctrl.playableSpeakerIds}
           onPlaySpeaker={ctrl.playSpeakerSnippet}
-          playingSpeakerId={ctrl.sample?.speakerId}
+          sample={ctrl.sample}
           focusRequest={ctrl.speakerAssignmentRequest}
           genericNames={genericSpeakerNames}
           onStopSample={ctrl.stopSample}

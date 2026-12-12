@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ShieldCheck, Sparkles, Users } from "lucide-react";
+import type { SamplePlayback } from "./useMeetingPlayback";
 import { SpeakerAssignmentRow, type SpeakerDraft } from "./SpeakerAssignmentRow";
 
 import { Button } from "@/components/ui/button";
@@ -61,7 +62,7 @@ export function SpeakerAttendeeAssignments({
   meetingId,
   calendarEvent,
   playableSpeakerIds,
-  playingSpeakerId,
+  sample,
   onPlaySpeaker,
   onStopSample,
   genericNames,
@@ -70,7 +71,7 @@ export function SpeakerAttendeeAssignments({
   meetingId: string;
   calendarEvent: OutlookCalendarEvent | null;
   playableSpeakerIds: ReadonlySet<string>;
-  playingSpeakerId?: string;
+  sample?: SamplePlayback | null;
   onPlaySpeaker: (speakerId: string) => void;
   onStopSample: (source: "assignments") => void;
   genericNames?: ReadonlyMap<string, string>;
@@ -325,7 +326,7 @@ export function SpeakerAttendeeAssignments({
                     item={item}
                     genericName={genericNames?.get(item.speakerId)}
                     attendees={attendees}
-                    playing={playingSpeakerId === item.speakerId}
+                    samplePhase={sample?.speakerId === item.speakerId ? sample.phase : undefined}
                     playable={playableSpeakerIds.has(item.speakerId)}
                     onPlay={onPlaySpeaker}
                     highlighted={highlightedSpeakerId === item.speakerId}

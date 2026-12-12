@@ -90,7 +90,7 @@ export function MeetingSpeakerNames({ ctrl }: { ctrl: MeetingsController }) {
               {ctrl.hasPlayableAudio && (
                 <SampleButton
                   label="Meeting sample"
-                  active={ctrl.sample?.speakerId === speaker.id}
+                  phase={ctrl.sample?.speakerId === speaker.id ? ctrl.sample.phase : undefined}
                   disabled={!ctrl.playableSpeakerIds.has(speaker.id)}
                   onClick={() => ctrl.playSpeakerSnippet(speaker.id, "names")}
                 />
@@ -112,7 +112,7 @@ export function MeetingSpeakerNames({ ctrl }: { ctrl: MeetingsController }) {
                 {profile && previewUrl && (
                   <SampleButton
                     label="Saved sample"
-                    active={ctrl.sample?.profileId === profile.id}
+                    phase={ctrl.sample?.profileId === profile.id ? ctrl.sample.phase : undefined}
                     onClick={() => void ctrl.playSavedVoicePreview(profile.id, previewUrl)}
                   />
                 )}
