@@ -993,6 +993,17 @@ fn sidecar_ping_uses_newline_safe_json_contract() {
 #[cfg(windows)]
 #[test]
 fn synthetic_meeting_capture_relays_raw_system_and_aec_clean_frames() {
+    check_synthetic_meeting_frames(true);
+}
+
+#[cfg(windows)]
+#[test]
+fn synthetic_meeting_capture_without_enhancement_preserves_identical_mic_tracks() {
+    check_synthetic_meeting_frames(false);
+}
+
+#[cfg(windows)]
+fn check_synthetic_meeting_frames(aec_enabled: bool) {
     let _lock = audio_env_test_lock();
     let _disable_wasapi = set_audio_test_env(DISABLE_WASAPI_CAPTURE_ENV, "1");
     let _enable_synthetic = set_audio_test_env(SYNTHETIC_CAPTURE_ENV, "1");
@@ -1002,15 +1013,15 @@ fn synthetic_meeting_capture_relays_raw_system_and_aec_clean_frames() {
         "protocolVersion": SIDECAR_PROTOCOL_VERSION,
         "requestId": "meeting-start",
         "command": "meetingCaptureStart",
-        "payload": {"aecEnabled": true, "aecDelayMs": 80}
+        "payload": {"aecEnabled": aec_enabled, "aecDelayMs": 80}
     });
-    // The real relay runs LocalVQE, but this test checks the transport
+    // The enhanced relay runs LocalVQE, but this test checks the transport
     // contract and startup order, not inference throughput under load.
     MEETING_PIPE_FIXTURE.set(Some(Arc::new(MeetingPipeFixture::default())));
     let response = state.handle_sidecar_request(&request.to_string());
     MEETING_PIPE_FIXTURE.set(None);
     assert_eq!(response["success"], true, "{response}");
-    assert_eq!(response["payload"]["aecActive"], true);
+    assert_eq!(response["payload"]["aecActive"], aec_enabled);
     let sources = response["payload"]["sources"].as_array().unwrap();
     assert_eq!(sources.len(), 3);
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -1040,7 +1051,7 @@ fn synthetic_meeting_capture_relays_raw_system_and_aec_clean_frames() {
                             })
                             .max()
                             .unwrap_or(0);
-                        frames.push((decoded, payload.len(), peak));
+                        frames.push((decoded, payload, peak));
                         if decoded.flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0 {
                             if frames.len() <= 8 {
                                 return Err(io::Error::other(
@@ -1083,7 +1094,7 @@ fn synthetic_meeting_capture_relays_raw_system_and_aec_clean_frames() {
         let frames = reader.join().unwrap().unwrap();
         assert!(frames.len() >= 9);
         let (terminal, terminal_bytes, _) = frames.last().unwrap();
-        assert_eq!(*terminal_bytes, 0);
+        assert!(terminal_bytes.is_empty());
         assert_eq!(terminal.frame_count, 0);
         assert_ne!(terminal.flags & AUDIO_FRAME_FLAG_END_OF_STREAM, 0);
         assert_eq!(terminal.sequence, (frames.len() - 1) as u64);
@@ -1091,9 +1102,11 @@ fn synthetic_meeting_capture_relays_raw_system_and_aec_clean_frames() {
             stopped["relay"]["framesProcessed"],
             (frames.len() - 1) as u64
         );
-        for (header, payload_len, _) in &frames[..frames.len() - 1] {
+        for (sequence, (header, payload, _)) in frames[..frames.len() - 1].iter().enumerate() {
+            assert_eq!(header.sequence, sequence as u64);
+            assert_eq!(header.flags & AUDIO_FRAME_FLAG_END_OF_STREAM, 0);
             assert_eq!(header.frame_count, 160);
-            assert_eq!(*payload_len, 320);
+            assert_eq!(payload.len(), 320);
         }
         assert!(
             frames.iter().any(|(_, _, peak)| *peak > 0),
@@ -1104,6 +1117,15 @@ fn synthetic_meeting_capture_relays_raw_system_and_aec_clean_frames() {
     assert!(received
         .windows(2)
         .all(|pair| pair[0].len() == pair[1].len()));
+    let forwarded: usize = received
+        .iter()
+        .flatten()
+        .map(|(_, pcm, _)| AUDIO_FRAME_HEADER_LEN + pcm.len())
+        .sum();
+    assert_eq!(stopped["relay"]["bytesForwarded"], forwarded as u64);
+    if !aec_enabled {
+        assert_eq!(received[0], received[2]);
+    }
     for frame_index in 0..received[0].len() {
         assert!(received.windows(2).all(|pair| {
             pair[0][frame_index].0.sequence == pair[1][frame_index].0.sequence
@@ -1155,32 +1177,131 @@ fn meeting_alignment_preserves_large_source_start_skew() {
 #[cfg(windows)]
 #[test]
 fn meeting_relay_pcm_scratch_buffers_keep_their_allocations() {
-    let source: Vec<i16> = (0..MEETING_AEC_FRAME_SAMPLES)
-        .map(|index| (index as i16).wrapping_mul(31))
+    let mut source: [i16; MEETING_AEC_FRAME_SAMPLES] =
+        std::array::from_fn(|i| (i as i16).wrapping_mul(317));
+    source[..3].fill(i16::MIN);
+    source[3..6].fill(i16::MAX);
+    source[6..9].copy_from_slice(&[-3, 0, 1]);
+    let expected: Vec<i16> = source
+        .chunks_exact(3)
+        .map(|group| (group.iter().copied().map(i32::from).sum::<i32>() / 3) as i16)
         .collect();
-    let mut source_payload = Vec::with_capacity(source.len() * 2);
-    pcm_bytes_into(&source, &mut source_payload);
-
-    let mut decoded = Vec::with_capacity(MEETING_AEC_FRAME_SAMPLES);
-    let mut downsampled = Vec::with_capacity(MEETING_AEC_FRAME_SAMPLES / 3);
-    let mut payload = Vec::with_capacity((MEETING_AEC_FRAME_SAMPLES / 3) * 2);
-    pcm_i16_into(&source_payload, &mut decoded).expect("initial PCM decode");
-    downsample_meeting_48k_to_16k_into(&decoded, &mut downsampled).expect("initial downsample");
-    pcm_bytes_into(&downsampled, &mut payload);
-    let allocations = (decoded.as_ptr(), downsampled.as_ptr(), payload.as_ptr());
-
+    let bytes: Vec<u8> = source.into_iter().flat_map(i16::to_le_bytes).collect();
+    let header =
+        AudioFrameHeader::new(960, 42, 420_000, 480, 1, AUDIO_FRAME_FLAG_PREBUFFER).unwrap();
+    let packet = audio_frame_pipe::encode_audio_frame(&header, &bytes).unwrap();
+    let mut input = [0; MEETING_SOURCE_BYTES];
+    let address = input.as_ptr();
     for _ in 0..10_000 {
-        pcm_i16_into(&source_payload, &mut decoded).expect("reused PCM decode");
-        downsample_meeting_48k_to_16k_into(&decoded, &mut downsampled)
-            .expect("reused downsample");
-        pcm_bytes_into(&downsampled, &mut payload);
-        assert_eq!(decoded.as_ptr(), allocations.0);
-        assert_eq!(downsampled.as_ptr(), allocations.1);
-        assert_eq!(payload.as_ptr(), allocations.2);
+        let mut reader = packet.as_slice();
+        let received = read_meeting_frame_into(&mut input, |dst| {
+            if dst.len() == MEETING_SOURCE_BYTES {
+                assert_eq!(dst.as_ptr(), address);
+            }
+            reader.read_exact(dst).map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assert!(reader.is_empty());
+        assert_eq!(received, header);
+        let downsampled = downsample_meeting_frame(Some(&received), &input).unwrap();
+        assert_eq!(downsampled.as_slice(), expected.as_slice());
     }
-    assert_eq!(decoded, source);
-    assert_eq!(downsampled.len(), MEETING_AEC_FRAME_SAMPLES / 3);
-    assert_eq!(payload.len(), downsampled.len() * 2);
+    assert_eq!(
+        downsample_meeting_frame(None, &input).unwrap(),
+        [0; MEETING_OUTPUT_SAMPLES]
+    );
+    assert_eq!(
+        input.as_slice(),
+        bytes.as_slice(),
+        "padding must preserve lookahead"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn meeting_input_never_reuses_previous_pcm_for_eos_or_malformed_frames() {
+    let mut input = [0xab; MEETING_SOURCE_BYTES];
+    let eos = AudioFrameHeader::new(0, 1, 10_000, 0, 1, AUDIO_FRAME_FLAG_END_OF_STREAM).unwrap();
+    let received = read_meeting_frame_into(&mut input, |dst| {
+        dst.copy_from_slice(&eos.encode().unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(received, eos);
+    assert_eq!(input, [0xab; MEETING_SOURCE_BYTES]);
+
+    let short = AudioFrameHeader::new(2, 1, 10_000, 1, 1, 0).unwrap();
+    let packet = audio_frame_pipe::encode_audio_frame(&short, &[1, 2]).unwrap();
+    let mut reader = packet.as_slice();
+    let received = read_meeting_frame_into(&mut input, |dst| {
+        reader.read_exact(dst).map_err(|error| error.to_string())
+    })
+    .unwrap();
+    assert!(reader.is_empty());
+    assert!(downsample_meeting_frame(Some(&received), &input).is_err());
+    let oversized = AudioFrameHeader::new(962, 1, 10_000, 481, 1, 0).unwrap();
+    assert!(read_meeting_frame_into(&mut input, |dst| {
+        dst.copy_from_slice(&oversized.encode().unwrap());
+        Ok(())
+    })
+    .is_err());
+
+    let error = read_meeting_frame_into(&mut input, |dst| {
+        if dst.len() == AUDIO_FRAME_HEADER_LEN {
+            dst.copy_from_slice(&short.encode().unwrap());
+            return Ok(());
+        }
+        Err("meetingRelayStopped".into())
+    })
+    .unwrap_err();
+    assert_eq!(error, "meetingRelayStopped");
+}
+
+#[cfg(windows)]
+#[test]
+fn meeting_output_writes_the_exact_protocol_frame_once_and_retries_only_the_remainder() {
+    let header =
+        AudioFrameHeader::new(320, 17, 170_000, 160, 1, AUDIO_FRAME_FLAG_PREBUFFER).unwrap();
+    let prefix = header.encode().unwrap();
+    let samples: [i16; MEETING_OUTPUT_SAMPLES] =
+        std::array::from_fn(|i| (i as i16).wrapping_mul(-1001));
+    let pcm: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+    let expected = audio_frame_pipe::encode_audio_frame(&header, &pcm).unwrap();
+    let mut calls = 0;
+    let written = write_meeting_frame(&prefix, &samples, |bytes| {
+        calls += 1;
+        assert_eq!(bytes, expected.as_slice());
+        Ok(bytes.len() as u32)
+    })
+    .unwrap();
+    assert_eq!((calls, written), (1, 356));
+
+    let mut actual = Vec::new();
+    let mut attempts = 0;
+    let written = write_meeting_frame(&prefix, &samples, |bytes| {
+        write_all_with_bounded_retry(
+            bytes,
+            Instant::now() + FRAME_PIPE_WRITE_TIMEOUT,
+            |remaining| {
+                attempts += 1;
+                if attempts == 2 {
+                    return Err(PipeWriteAttemptError::Retry);
+                }
+                let count = remaining.len().min(29);
+                actual.extend_from_slice(&remaining[..count]);
+                Ok(count)
+            },
+            || {},
+        )
+    })
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(written, 356);
+    let error = write_meeting_frame(&prefix, &samples, |_| Err("brokenPipe".into())).unwrap_err();
+    assert_eq!(error, "brokenPipe");
+    assert!(
+        write_meeting_frame(&prefix, &samples[..159], |_| panic!("invalid PCM was sent")).is_err()
+    );
 }
 
 #[cfg(windows)]
@@ -1844,6 +1965,129 @@ fn pcm_i16_block_samples(block: &[u8]) -> Vec<i16> {
         .chunks_exact(2)
         .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
         .collect()
+}
+
+#[cfg(windows)]
+#[test]
+fn meeting_capture_reuses_converter_and_writer_storage_across_audio_and_silence() {
+    let mut request = mono_capture_request("microphone", 480);
+    request.sample_rate = 48_000;
+    let source = WasapiMixFormat {
+        channels: 1,
+        block_align: 4,
+        average_bytes_per_second: 192_000,
+        ..stereo_float_mix_format(48_000)
+    };
+    let samples: [f32; MEETING_AEC_FRAME_SAMPLES] =
+        std::array::from_fn(|i| (i as f32 - 240.0) / 220.0);
+    let data: Vec<u8> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+    let expected: Vec<u8> = samples
+        .into_iter()
+        .map(f32_to_i16)
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let silence = [0; MEETING_SOURCE_BYTES];
+    let mut converter = WasapiPcmConverter::new(source, &request);
+    let mut payload = Vec::with_capacity(MEETING_SOURCE_BYTES);
+    let address = payload.as_ptr();
+    let mut buffers = None;
+    let mut emitted = 0;
+    for frame in 0..10_000 {
+        let silent = frame % 7 == 1;
+        let input = if silent { null() } else { data.as_ptr() };
+        converter.convert_packet(input, 480, silent).unwrap();
+        let current = (
+            converter.mono_buffer.as_ptr(),
+            converter.mono_buffer.capacity(),
+            converter.pending_samples.as_ptr(),
+            converter.pending_samples.capacity(),
+        );
+        assert_eq!(*buffers.get_or_insert(current), current);
+        converter
+            .drain_complete_blocks_into(&mut payload, |bytes| {
+                assert_eq!(bytes.as_ptr(), address);
+                assert_eq!(
+                    bytes.as_slice(),
+                    if silent {
+                        silence.as_slice()
+                    } else {
+                        expected.as_slice()
+                    }
+                );
+                emitted += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(converter.pending_samples.is_empty());
+        assert_eq!(converter.next_source_index, 0.0);
+    }
+    assert_eq!(emitted, 10_000);
+    assert_eq!(
+        converter
+            .microphone_channel_selection
+            .lock()
+            .unwrap()
+            .selected_channel,
+        Some(0)
+    );
+    assert!(converter.drain_partial_block().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn wasapi_capture_preserves_partial_packets_multiblock_order_and_owned_tail() {
+    let mut request = mono_capture_request("loopback", 4);
+    request.channels = 2;
+    let mut converter = WasapiPcmConverter::new(stereo_float_mix_format(48_000), &request);
+    let frames: [[f32; 2]; 28] = std::array::from_fn(|i| [i as f32 / 32.0; 2]);
+    let expected: Vec<i16> = frames
+        .iter()
+        .step_by(3)
+        .flat_map(|frame| [f32_to_i16(frame[0]); 2])
+        .collect();
+    let mut payload = Vec::new();
+    let mut blocks = Vec::new();
+    for packet in [&frames[..2], &frames[2..3], &frames[3..26], &frames[26..]] {
+        let data = stereo_float_bytes(packet);
+        converter
+            .convert_packet(data.as_ptr(), packet.len() as u32, false)
+            .unwrap();
+        converter
+            .drain_complete_blocks_into(&mut payload, |bytes| {
+                // A capture-time preparation worker may take ownership of each block.
+                blocks.push(std::mem::take(bytes));
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(pcm_i16_block_samples(&blocks[0]), expected[..8]);
+    assert_eq!(pcm_i16_block_samples(&blocks[1]), expected[8..16]);
+    let tail = converter.drain_partial_block().unwrap();
+    assert_eq!(pcm_i16_block_samples(&tail), expected[16..]);
+    assert!(converter.drain_partial_block().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn wasapi_capture_stops_on_a_failed_block_without_replaying_the_batch() {
+    let request = mono_capture_request("microphone", 4);
+    let mut converter = WasapiPcmConverter::new(stereo_float_mix_format(16_000), &request);
+    converter.convert_packet(null(), 13, true).unwrap();
+    let mut sent = 0;
+    let error = converter
+        .drain_complete_blocks_into(&mut Vec::new(), |_| {
+            sent += 1;
+            if sent == 2 {
+                Err("brokenPipe".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error, "brokenPipe");
+    assert_eq!(sent, 2);
+    assert_eq!(converter.pending_samples, [0]);
 }
 
 #[cfg(windows)]

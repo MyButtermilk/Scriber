@@ -2,7 +2,7 @@
 fn write_wasapi_capture_frame(
     pipe_handle: HANDLE,
     request: &CaptureRequest,
-    payload: Vec<u8>,
+    payload: &mut Vec<u8>,
     flags: u16,
     stream_started_micros: u64,
     sequence: &mut u64,
@@ -32,10 +32,7 @@ fn write_wasapi_capture_frame(
     // Capture this boundary before potentially blocking on the pipe writer so
     // consumer backpressure is not misattributed to device capture latency.
     let captured_timestamp_ns = query_performance_timestamp_ns();
-    // Preserve the Vec allocation while sharing the same authoritative PCM
-    // segment with the bounded preparation worker.
-    let payload = Arc::new(payload);
-    let bytes_written = write_meeting_frame(pipe_handle, header, payload.as_slice())?;
+    let bytes_written = write_capture_frame_bytes(pipe_handle, header, payload)?;
     stats.frames_written = stats.frames_written.saturating_add(1);
     if flags & AUDIO_FRAME_FLAG_PREBUFFER != 0 {
         stats.prebuffer_frames_written = stats.prebuffer_frames_written.saturating_add(1);
@@ -45,7 +42,11 @@ fn write_wasapi_capture_frame(
     stats.bytes_written = stats.bytes_written.saturating_add(bytes_written);
     stats.last_frame_timestamp_micros = Some(timestamp_micros);
     stats.last_audio_frame_captured_timestamp_ns = captured_timestamp_ns;
-    stats.submit_audio_preparation(payload);
+    // The ordinary Meeting writer owns and reuses a single block. Only the
+    // optional preparation worker needs to retain it after a successful write.
+    if stats.audio_preparation_worker.is_some() {
+        stats.submit_audio_preparation(Arc::new(std::mem::take(payload)));
+    }
     *sequence = sequence.saturating_add(1);
     stats.next_sequence = *sequence;
     Ok(())
@@ -74,7 +75,7 @@ fn write_capture_end_of_stream(
         AUDIO_FRAME_FLAG_END_OF_STREAM,
     )
     .map_err(|error| format!("capture EOS header failed: {error}"))?;
-    let bytes_written = write_meeting_frame(pipe_handle, header, &[])?;
+    let bytes_written = write_capture_frame_bytes(pipe_handle, header, &[])?;
     // `DisconnectNamedPipe` discards unread pipe data.  Do not publish a
     // successful terminal EOS until the Python frame-pipe reader has consumed
     // the complete tail and EOS header.  If the reader disappeared, the flush
@@ -548,11 +549,11 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                                             if let Some(capture_stats) =
                                                 stats.promoted_capture.as_mut()
                                             {
-                                                for payload in blocks {
+                                                for mut payload in blocks {
                                                     if let Err(err) = write_wasapi_capture_frame(
                                                         state.pipe.raw(),
                                                         &state.request,
-                                                        payload,
+                                                        &mut payload,
                                                         0,
                                                         state.stream_started_micros,
                                                         &mut state.sequence,
@@ -582,13 +583,13 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                                 }
                             }
                             if state.connected {
-                                if let Some(payload) = converter.drain_partial_block() {
+                                if let Some(mut payload) = converter.drain_partial_block() {
                                     if let Some(capture_stats) = stats.promoted_capture.as_mut() {
                                         if capture_stats.error.is_none() {
                                             if let Err(err) = write_wasapi_capture_frame(
                                                 state.pipe.raw(),
                                                 &state.request,
-                                                payload,
+                                                &mut payload,
                                                 0,
                                                 state.stream_started_micros,
                                                 &mut state.sequence,
@@ -690,7 +691,7 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                 .map_err(|err| format!("WASAPI GetNextPacketSize failed: {err}"))?;
             if packet_frames == 0 {
                 if stop_requested {
-                    if let Some(payload) = converter.drain_partial_block() {
+                    if let Some(mut payload) = converter.drain_partial_block() {
                         if let Some(state) =
                             promotion_state.as_mut().filter(|state| state.connected)
                         {
@@ -701,7 +702,7 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                             write_wasapi_capture_frame(
                                 state.pipe.raw(),
                                 &state.request,
-                                payload,
+                                &mut payload,
                                 0,
                                 state.stream_started_micros,
                                 &mut state.sequence,
@@ -791,7 +792,7 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                     let blocks = converter.push_packet(data_ptr.cast_const(), frames_to_read, silent);
                     let release_result = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
                     release_result.map_err(|err| format!("WASAPI ReleaseBuffer failed: {err}"))?;
-                    for payload in blocks? {
+                    for mut payload in blocks? {
                         stats.total_blocks_observed = stats.total_blocks_observed.saturating_add(1);
                         stats.total_audio_frames_observed = stats
                             .total_audio_frames_observed
@@ -804,7 +805,7 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                             write_wasapi_capture_frame(
                                 state.pipe.raw(),
                                 &state.request,
-                                payload,
+                                &mut payload,
                                 0,
                                 state.stream_started_micros,
                                 &mut state.sequence,

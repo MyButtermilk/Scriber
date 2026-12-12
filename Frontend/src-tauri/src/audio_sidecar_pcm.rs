@@ -905,8 +905,25 @@ impl WasapiPcmConverter {
         frame_count: u32,
         silent: bool,
     ) -> Result<Vec<Vec<u8>>, String> {
+        // Prewarm must retain independent blocks until adoption. Live capture
+        // can instead reuse its byte buffer after each synchronous pipe write.
+        self.convert_packet(data, frame_count, silent)?;
+        let mut blocks = Vec::new();
+        self.drain_complete_blocks_into(&mut Vec::new(), |payload| {
+            blocks.push(std::mem::take(payload));
+            Ok(())
+        })?;
+        Ok(blocks)
+    }
+
+    fn convert_packet(
+        &mut self,
+        data: *const u8,
+        frame_count: u32,
+        silent: bool,
+    ) -> Result<(), String> {
         if frame_count == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if silent {
             self.mono_buffer
@@ -917,7 +934,7 @@ impl WasapiPcmConverter {
             self.decode_interleaved_to_mono(bytes, frame_count as usize)?;
         }
         self.resample_pending();
-        Ok(self.drain_complete_blocks())
+        Ok(())
     }
 
     fn decode_interleaved_to_mono(
@@ -941,6 +958,22 @@ impl WasapiPcmConverter {
                 "WASAPI packet too short: expected {expected} bytes, got {}",
                 bytes.len()
             ));
+        }
+
+        if channels == 1 {
+            // A mono microphone always selects channel zero. Keep the handoff
+            // state without decoding the entire packet twice to rank it.
+            if self.channel_mix_policy == WasapiChannelMixPolicy::StrongestMicrophoneChannel {
+                self.microphone_channel_selection
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .selected_channel = Some(0);
+            }
+            let format = self.source.sample_format;
+            self.mono_buffer.extend(
+                (0..frame_count).map(|i| decode_wasapi_sample(bytes, i * sample_bytes, format)),
+            );
+            return Ok(());
         }
 
         match self.channel_mix_policy {
@@ -1015,6 +1048,13 @@ impl WasapiPcmConverter {
     }
 
     fn resample_pending(&mut self) {
+        // Meeting endpoints commonly deliver the requested 48 kHz. A unit
+        // ratio always visits every sample once, with no fractional carry.
+        if self.source.sample_rate == self.target_sample_rate && self.target_channels == 1 {
+            self.pending_samples
+                .extend(self.mono_buffer.drain(..).map(f32_to_i16));
+            return;
+        }
         let ratio = self.source.sample_rate as f64 / self.target_sample_rate as f64;
         while (self.next_source_index.floor() as usize) < self.mono_buffer.len() {
             let index = self.next_source_index.floor() as usize;
@@ -1033,18 +1073,23 @@ impl WasapiPcmConverter {
         }
     }
 
-    fn drain_complete_blocks(&mut self) -> Vec<Vec<u8>> {
+    fn drain_complete_blocks_into(
+        &mut self,
+        payload: &mut Vec<u8>,
+        mut emit: impl FnMut(&mut Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), String> {
         let samples_per_block = self.block_size as usize * usize::from(self.target_channels);
-        let mut blocks = Vec::new();
-        while self.pending_samples.len() >= samples_per_block {
-            let samples: Vec<i16> = self.pending_samples.drain(0..samples_per_block).collect();
-            let mut bytes = Vec::with_capacity(samples.len() * 2);
-            for sample in samples {
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-            blocks.push(bytes);
-        }
-        blocks
+        let mut blocks = self.pending_samples.chunks_exact(samples_per_block);
+        let complete = self.pending_samples.len() - blocks.remainder().len();
+        let result = blocks.try_for_each(|samples| {
+            payload.resize(samples.len() * 2, 0);
+            encode_pcm_into(samples, payload);
+            emit(payload)
+        });
+        // Move only the partial tail, once per packet. As before, a failed
+        // pipe terminates capture and cannot replay a partially written batch.
+        self.pending_samples.drain(..complete);
+        result
     }
 
     fn drain_partial_block(&mut self) -> Option<Vec<u8>> {
@@ -1058,12 +1103,9 @@ impl WasapiPcmConverter {
             self.pending_samples.clear();
             return None;
         }
-        let samples: Vec<i16> = self.pending_samples.drain(0..aligned_samples).collect();
+        let mut bytes = vec![0; aligned_samples * 2];
+        encode_pcm_into(&self.pending_samples[..aligned_samples], &mut bytes);
         self.pending_samples.clear();
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for sample in samples {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
         Some(bytes)
     }
 }
