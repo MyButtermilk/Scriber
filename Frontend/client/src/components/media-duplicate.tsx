@@ -15,6 +15,24 @@ import {
   AlertDialogTrigger,
 } from "./ui/alert-dialog";
 
+export function OpenMatchButton({ match, onOpen }: { match: MediaDuplicate; onOpen?: () => void }) {
+  const { t } = useI18n();
+  const [, navigate] = useLocation();
+  return (
+    <Button
+      size="sm"
+      type="button"
+      className="whitespace-normal"
+      onClick={() => {
+        onOpen?.();
+        navigate(`/transcript/${encodeURIComponent(match.id)}`);
+      }}
+    >
+      {match.status === "processing" ? t("View progress") : t("Open existing transcript")}
+    </Button>
+  );
+}
+
 interface Props {
   match: MediaDuplicate;
   title: string;
@@ -26,7 +44,6 @@ interface Props {
 /** Viewing the match never authorizes a second provider call. */
 export function MediaDuplicateNotice({ match, title, busy, onRestart, onDismiss }: Props) {
   const { t, formatLegacyDate } = useI18n();
-  const [, navigate] = useLocation();
   const running = match.status === "processing";
   const details = [
     onDismiss || title !== match.title ? match.title : "",
@@ -50,9 +67,7 @@ export function MediaDuplicateNotice({ match, title, busy, onRestart, onDismiss 
           {!onRestart && match.type === "file" && <p>{t("To start over, choose the file again.")}</p>}
         </div>
         <div className="media-help-actions">
-          <Button size="sm" type="button" onClick={() => navigate(`/transcript/${encodeURIComponent(match.id)}`)}>
-            {running ? t("View progress") : t("Open existing transcript")}
-          </Button>
+          <OpenMatchButton match={match} />
           {onRestart && (
             <AlertDialog>
               <AlertDialogTrigger asChild>

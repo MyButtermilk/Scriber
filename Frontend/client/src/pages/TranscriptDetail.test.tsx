@@ -899,7 +899,7 @@ describe("failed transcript", () => {
     ["stopped", "youtube"],
   ] as const)("offers only a saved resume for a %s %s when the backend confirms eligibility", async (status, type) => {
     vi.mocked(fetch).mockImplementation(async (url) =>
-      String(url).endsWith("/resume-file")
+      String(url).endsWith("/resume-file?duplicates=check")
         ? Response.json({ success: true, id: "failed-mic" }, { status: 202 })
         : Response.json({ episode: null }),
     );
@@ -920,7 +920,7 @@ describe("failed transcript", () => {
         .mocked(fetch)
         .mock.calls.filter(([, init]) => init?.method === "POST")
         .map(([url]) => String(url)),
-    ).toEqual([expect.stringMatching(/\/api\/transcripts\/failed-mic\/resume-file$/)]);
+    ).toEqual([expect.stringMatching(/\/api\/transcripts\/failed-mic\/resume-file\?duplicates=check$/)]);
   });
 
   it("offers a new upload retry when saved progress is explicitly unavailable", async () => {

@@ -573,7 +573,7 @@ describe("YouTube page", () => {
       fireEvent.click(resume);
       await waitFor(() => expect(screen.queryByRole("button", { name: "Resuming..." })).toBeNull());
       expect(request.mock.calls.filter(([, init]) => init?.method === "POST").map(([url]) => url)).toEqual([
-        "/api/transcripts/video/resume-file",
+        "/api/transcripts/video/resume-file?duplicates=check",
       ]);
       expect(navigate).not.toHaveBeenCalled();
     },

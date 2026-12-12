@@ -424,7 +424,7 @@ describe("File transcription recovery", () => {
     fireEvent.click(retry);
     fireEvent.click(await screen.findByRole("button", { name: "Resume transcription" }));
     await waitFor(() =>
-      expect(request).toHaveBeenCalledWith("/api/transcripts/failed-file/resume-file", {
+      expect(request).toHaveBeenCalledWith("/api/transcripts/failed-file/resume-file?duplicates=check", {
         method: "POST",
         credentials: "include",
         signal: expect.any(AbortSignal),

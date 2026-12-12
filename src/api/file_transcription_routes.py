@@ -214,7 +214,9 @@ class FileTranscriptionControllerPort(Protocol):
         import_source: ImportSource | None = None,
     ) -> PublicRecordPort: ...
 
-    async def resume_checkpointed_transcription(self, transcript_id: str) -> bool: ...
+    async def resume_checkpointed_transcription(
+        self, transcript_id: str, *, check_duplicates: bool = False
+    ) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -687,6 +689,7 @@ async def resume_file_transcription(request: web.Request) -> web.Response:
     started = perf_counter()
     status = 500
     outcome = "failure"
+    error_category = None
 
     def error_response(message: str) -> web.Response:
         return web.json_response(
@@ -697,23 +700,42 @@ async def resume_file_transcription(request: web.Request) -> web.Response:
 
     try:
         try:
-            resumed = await controller.resume_checkpointed_transcription(transcript_id)
+            check_duplicates = check_requested(request)
+        except ValueError:
+            status = 400
+            outcome = "rejected"
+            error_category = "invalid_duplicates"
+            return error_response("Invalid duplicates option.")
+        try:
+            if check_duplicates:
+                resumed = await controller.resume_checkpointed_transcription(transcript_id, check_duplicates=True)
+            else:
+                resumed = await controller.resume_checkpointed_transcription(transcript_id)
         except ValueError:
             resumed = False
         if not resumed:
             status = 409
             outcome = "rejected"
+            error_category = "checkpoint_ineligible"
             return error_response("This transcription cannot be safely resumed from its saved progress.")
         status = 202
         outcome = "success"
         return web.json_response(
             {"success": True, "id": transcript_id}, status=status, headers={_CORRELATION_HEADER: correlation_id}
         )
+    except (DuplicateImport, DuplicateCheckUnavailable) as exc:
+        response = duplicate_response(exc) if isinstance(exc, DuplicateImport) else check_unavailable()
+        response.headers[_CORRELATION_HEADER] = correlation_id
+        status = response.status
+        outcome = "rejected" if status == 409 else "failure"
+        error_category = "duplicate" if status == 409 else "duplicate_check_failed"
+        return response
     except asyncio.CancelledError:
         status = 499
         outcome = "cancelled"
         raise
     except Exception:
+        error_category = "resume_failed"
         return error_response("Failed to resume transcription.")
     finally:
         emit_event(
@@ -727,7 +749,7 @@ async def resume_file_transcription(request: web.Request) -> web.Response:
             transcript_id=valid_transcript_id,
             duration_ms=min(86_400_000.0, max(0.0, round((perf_counter() - started) * 1000, 3))),
             outcome=outcome,
-            error_category="resume_failed" if status >= 500 else "checkpoint_ineligible" if status == 409 else None,
+            error_category=error_category,
             meta={"status": status},
         )
 

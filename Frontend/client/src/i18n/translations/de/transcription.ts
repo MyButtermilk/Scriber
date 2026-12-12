@@ -2,6 +2,9 @@ import type { TranslationCatalog } from "@/i18n/types";
 
 export const transcriptionTranslations = {
   "Some uploads need attention": "Einige Importe brauchen deine Aufmerksamkeit",
+  "Resume anyway": "Trotzdem fortsetzen",
+  "A matching entry exists. Your saved progress will be reused. You may be charged for the remaining work.":
+    "Diese Aufnahme gibt es bereits im Verlauf. Wenn du hier fortsetzt, können für die fehlenden Teile weitere Kosten entstehen.",
   "Dismiss notice": "Hinweis schließen",
   "Already in history": "Schon im Verlauf",
   "Already in progress": "Wird bereits verarbeitet",

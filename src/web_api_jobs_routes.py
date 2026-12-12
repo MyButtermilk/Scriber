@@ -363,7 +363,7 @@ class _WebApiJobsRoutesMixin:
         job_id = self._job_ids_by_transcript.get(rec.id)
         return bool(job_id and await asyncio.to_thread(self._job_store.has_transcription_checkpoint, job_id))
 
-    async def resume_checkpointed_transcription(self, transcript_id: str) -> bool:
+    async def resume_checkpointed_transcription(self, transcript_id: str, *, check_duplicates: bool = False) -> bool:
         """Explicitly resume one failed job without replaying any unknown request."""
         from src.data.transcription_part_store import source_sha256
 
@@ -395,6 +395,7 @@ class _WebApiJobsRoutesMixin:
                     job.id,
                     source_digest=digest,
                     expected_attempt=job.attempts,
+                    duplicate_guard=_wa().db.resume_duplicate_guard if check_duplicates else None,
                 )
             )
             if not accepted:

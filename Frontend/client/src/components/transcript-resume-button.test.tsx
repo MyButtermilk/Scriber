@@ -2,9 +2,11 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
+import { forgetTranscript } from "@/lib/transcript-cache";
 import { TranscriptResumeButton } from "./transcript-resume-button";
 
-const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
+const { toast, navigate } = vi.hoisted(() => ({ toast: vi.fn(), navigate: vi.fn() }));
+vi.mock("wouter", () => ({ useLocation: () => ["/file", navigate] }));
 const request = vi.fn<typeof fetch>();
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
@@ -19,7 +21,7 @@ function mount() {
       </LocaleProvider>
     </QueryClientProvider>,
   );
-  return { invalidate };
+  return { client, invalidate };
 }
 
 describe("File transcription resume", () => {
@@ -27,12 +29,85 @@ describe("File transcription resume", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     request.mockReset();
     toast.mockReset();
+    navigate.mockReset();
     vi.stubGlobal("fetch", request);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  const conflict = (status = "completed", id = "alternate") =>
+    Response.json(
+      {
+        duplicate: { id, type: "file", status, title: "First attempt", date: "2026-12-01", duration: "02:11" },
+      },
+      { status: 409 },
+    );
+
+  it.each(["completed", "processing"])("offers a %s job before resuming another one", async (status) => {
+    request.mockResolvedValueOnce(conflict(status)).mockResolvedValueOnce(conflict(status));
+    mount();
+    const button = screen.getByRole("button", { name: "Resume transcription" });
+    fireEvent.click(button);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent("First attempt");
+    expect(dialog).toHaveTextContent(/charged/);
+    expect(toast).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(request).toHaveBeenCalledTimes(1);
+    fireEvent.click(button);
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: status === "completed" ? "Open existing transcript" : "View progress",
+      }),
+    );
+    expect(navigate).toHaveBeenCalledWith("/transcript/alternate");
+    expect(request.mock.calls.map(([url]) => url)).toEqual(
+      Array(2).fill("/api/transcripts/retained-file/resume-file?duplicates=check"),
+    );
+  });
+
+  it("only bypasses the duplicate check for the original checkpoint after explicit confirmation", async () => {
+    request
+      .mockResolvedValueOnce(conflict())
+      .mockResolvedValueOnce(Response.json({ success: true, id: "retained-file" }, { status: 202 }));
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Resume transcription" }));
+    const resume = await screen.findByRole("button", { name: "Resume anyway" });
+    fireEvent.click(resume);
+    fireEvent.click(resume);
+    expect(await screen.findByRole("button", { name: "Queued" })).toBeDisabled();
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      "/api/transcripts/retained-file/resume-file?duplicates=check",
+      "/api/transcripts/retained-file/resume-file?duplicates=allow",
+    ]);
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    () => conflict("completed", "retained-file"),
+    () => Response.json({ code: "duplicate_check_unavailable" }, { status: 503 }),
+  ])("does not suggest a fresh job when the match cannot be verified (%#)", async (response) => {
+    request.mockResolvedValueOnce(response());
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Resume transcription" }));
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "History check unavailable" })),
+    );
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it("closes confirmation on deletion and never resumes from a stale button", async () => {
+    request.mockResolvedValueOnce(conflict());
+    const { client } = mount();
+    fireEvent.click(screen.getByRole("button", { name: "Resume transcription" }));
+    await screen.findByRole("alertdialog");
+    act(() => forgetTranscript(client, "alternate"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(request).toHaveBeenCalledOnce();
   });
 
   it("resumes the same transcript once and refreshes its durable state", async () => {
@@ -47,7 +122,7 @@ describe("File transcription resume", () => {
     fireEvent.click(button);
     fireEvent.click(button);
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request).toHaveBeenCalledWith("/api/transcripts/retained-file/resume-file", {
+    expect(request).toHaveBeenCalledWith("/api/transcripts/retained-file/resume-file?duplicates=check", {
       method: "POST",
       credentials: "include",
       signal: expect.any(AbortSignal),

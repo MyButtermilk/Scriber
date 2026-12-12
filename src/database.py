@@ -5,10 +5,11 @@ Local SQLite database for persisting transcripts.
 import atexit
 import sqlite3
 import threading
-from collections.abc import Iterable, Sequence
-from contextlib import closing
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -348,6 +349,47 @@ def check_import_duplicate(source: ImportSource, *, job_lookup: ImportJobLookup 
         raise
     except Exception:
         raise DuplicateCheckUnavailable() from None
+
+
+@contextmanager
+def resume_duplicate_guard(job_path: Path, jobs: sqlite3.Connection, transcript_id: str, kind: str) -> Iterator[None]:
+    """Reserve history through checkpoint authorization without reading a transcript body."""
+    with ExitStack() as reservation:
+        try:
+            if job_path == _DB_PATH:
+                # JobStore already owns BEGIN IMMEDIATE on this database.
+                history = jobs
+            else:
+                history = reservation.enter_context(_get_connection())
+                history.execute("BEGIN IMMEDIATE")
+            parent = history.execute(
+                """
+                SELECT CASE WHEN type = 'youtube' THEN scriber_youtube_key(source_url) ELSE import_key END AS identity
+                FROM transcripts WHERE id = ? AND type = ? AND status IN ('failed', 'stopped')
+                  AND COALESCE(step, '') <> 'Deleting'
+                """,
+                (transcript_id, kind),
+            ).fetchone()
+            if parent is None or kind not in {"file", "youtube"}:
+                raise DuplicateCheckUnavailable()
+            key = parent["identity"]
+            # Legacy files can lack an original-byte key. Neither a filename
+            # nor the checkpoint's prepared-audio digest proves identity.
+            if key is not None:
+                if not isinstance(key, bytes):
+                    raise DuplicateCheckUnavailable()
+                source = ImportSource("youtube" if kind == "youtube" else "file", key, check_duplicates=True)
+                _check_import_duplicate(
+                    history, source, exclude_id=transcript_id, job_lookup=partial(import_job_active, jobs)
+                )
+        except ImportAdmissionPending:
+            # The other controller needs the writer to settle its admission.
+            raise DuplicateCheckUnavailable() from None
+        except DuplicateImport:
+            raise
+        except Exception:
+            raise DuplicateCheckUnavailable() from None
+        yield
 
 
 def save_transcript(

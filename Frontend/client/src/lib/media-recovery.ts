@@ -649,7 +649,7 @@ function classify(input: MediaRecoveryInput, failure: Record<string, unknown>): 
   ) {
     return stage === "summary" ? "unconfirmedSummary" : "unconfirmed";
   }
-  if (stage === "upload" || stage === "start") {
+  if (stage === "upload" || stage === "start" || stage === "resume") {
     if (failure.code === "duplicate_check_unavailable" && [409, 503].includes(facts.responseStatus))
       return "duplicateCheck";
     if (stage === "upload" && failure.code === "file_provider_unavailable" && facts.responseStatus === 500)

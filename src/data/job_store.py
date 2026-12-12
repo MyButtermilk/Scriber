@@ -5,6 +5,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -14,6 +15,7 @@ from uuid import uuid4
 
 from loguru import logger
 
+from src.data.import_identity import youtube_key
 from src.data.transcription_part_store import DurableTranscriptionCheckpoint, init_checkpoint_schema
 from src.runtime.paths import database_path
 from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
@@ -266,6 +268,11 @@ class JobStore(ThreadLocalSQLiteStore):
         self._lock = threading.Lock()
         self.init_schema()
 
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        # A checked resume reads matching parents inside the job transaction
+        # on shared stores. Never replace a function while a query is active.
+        conn.create_function("scriber_youtube_key", 1, youtube_key, deterministic=True)
+
     def separate_import_lookup(self, history_path: Path) -> ImportJobLookup | None:
         """Shared stores must use the history transaction, including its writer reservation."""
         if self._db_path == history_path:
@@ -487,12 +494,19 @@ class JobStore(ThreadLocalSQLiteStore):
             conn.commit()
             return int(cursor.rowcount or 0) == 1
 
-    def queue_checkpoint_resume(self, job_id: str, *, source_digest: str, expected_attempt: int) -> bool:
+    def queue_checkpoint_resume(
+        self,
+        job_id: str,
+        *,
+        source_digest: str,
+        expected_attempt: int,
+        duplicate_guard: Callable[[Path, sqlite3.Connection, str, str], AbstractContextManager[None]] | None = None,
+    ) -> bool:
         """Explicitly queue only missing/definitely rejected parts or known remote IDs."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connect() as conn, ExitStack() as reservation:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT j.payload FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id "
+                "SELECT j.payload, j.transcript_id, j.type FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id "
                 "WHERE j.id = ? AND j.attempts = ? AND j.status IN ('failed', 'canceled') "
                 "AND c.source_sha256 = ? "
                 "AND NOT EXISTS (SELECT 1 FROM transcription_parts p WHERE p.job_id = j.id "
@@ -502,6 +516,10 @@ class JobStore(ThreadLocalSQLiteStore):
             if row is None:
                 conn.rollback()
                 return False
+            if duplicate_guard is not None:
+                # Check the verified checkpoint's parent, then keep the
+                # history reservation through the durable queue commit.
+                reservation.enter_context(duplicate_guard(self._db_path, conn, row["transcript_id"], row["type"]))
             payload = json.loads(row["payload"])
             payload["checkpointResumeRequested"] = True
             conn.execute(
