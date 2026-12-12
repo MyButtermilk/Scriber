@@ -3574,6 +3574,60 @@ def test_live_record_start_exposes_wall_clock_attempt_start() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_record", [True, False])
+async def test_history_update_deletion_identifies_the_record_even_during_throttling(
+    isolated_youtube_database, same_record
+) -> None:
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    ctl._history_broadcast_interval = 10.0
+    ctl._history_broadcast_last = time.monotonic()
+    removed = TranscriptRecord(
+        id="deleted-mic",
+        title="Private",
+        date="Today",
+        duration="00:04",
+        status="completed",
+        type="mic",
+        language="de",
+        step="Private detail",
+    )
+    pending = (
+        removed
+        if same_record
+        else TranscriptRecord(
+            id="separate",
+            title="Another",
+            date="Today",
+            duration="00:01",
+            status="processing",
+            type="file",
+            language="de",
+        )
+    )
+    with patch.object(ctl, "broadcast", new=AsyncMock()) as broadcast:
+        try:
+            await ctl._broadcast_history_updated(record=pending, reason="progress")
+            await ctl._broadcast_history_updated(record=removed, reason="deleted")
+            broadcast.assert_awaited_once()
+            assert broadcast.await_args.args[0] == {
+                "apiVersion": "1",
+                "type": "history_updated",
+                "reason": "deleted",
+                "transcriptId": "deleted-mic",
+                "transcriptType": "mic",
+            }
+            if same_record:
+                assert ctl._history_broadcast_pending_payload is None
+                assert ctl._history_broadcast_handle is None
+            else:
+                await ctl._broadcast_history_updated(force=True)
+                assert broadcast.await_args.args[0]["transcriptId"] == pending.id
+        finally:
+            if ctl._history_broadcast_handle is not None:
+                ctl._history_broadcast_handle.cancel()
+
+
+@pytest.mark.asyncio
 async def test_history_update_throttle_preserves_multiple_transcript_changes() -> None:
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._history_broadcast_interval = 10.0

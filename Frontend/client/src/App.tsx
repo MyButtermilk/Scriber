@@ -3,7 +3,7 @@ import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { DesktopActivity } from "@/components/DesktopActivity";
 import { activeMeetingPath } from "@/lib/active-meeting-query";
 import { queryClient } from "./lib/queryClient";
-import { createTranscriptInvalidator } from "@/lib/transcript-cache";
+import { createTranscriptInvalidator, forgetTranscript } from "@/lib/transcript-cache";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
@@ -184,7 +184,10 @@ function QueryInvalidationBridge() {
   const connection = useRef<"initial" | "online" | "interrupted">("initial");
 
   const { isConnected } = useSharedWebSocket((msg) => {
-    if (msg.type === "history_updated") transcripts.queue(msg.transcriptId, msg.transcriptType);
+    if (msg.type === "history_updated") {
+      if (msg.reason === "deleted" && msg.transcriptId) forgetTranscript(client, msg.transcriptId);
+      transcripts.queue(msg.transcriptId, msg.transcriptType);
+    }
     if (msg.type === "settings_updated" || msg.type === "microphones_updated") invalidateSettingsBootstrap();
   });
 

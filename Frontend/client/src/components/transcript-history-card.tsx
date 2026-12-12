@@ -80,7 +80,7 @@ export function TranscriptHistoryActions({
     <div className="history-actions">
       <CopyActionButton
         onClick={(event) => onCopy(event, item.id)}
-        disabled={isCopying}
+        disabled={isCopying || isDeleting}
         copied={copied}
         title={t("Copy transcript")}
         ariaLabel={t("Copy transcript {{title}}", { title: item.title })}

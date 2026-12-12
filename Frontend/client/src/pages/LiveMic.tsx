@@ -21,6 +21,8 @@ import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { toast } from "@/hooks/use-toast";
+import { onTranscriptDeleted } from "@/lib/transcript-cache";
+import { isFailureOnlyContent } from "@/lib/request-errors";
 import { showRecordingErrorToast } from "@/lib/recording-error-toast";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { formatDurationLikeYoutube } from "@/lib/duration";
@@ -191,7 +193,29 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   );
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
-  const activeSessionIdRef = useRef<string | null>(null);
+  // Finishing, deleting or reconnecting must not let an older provider own the preview.
+  const previewRef = useRef<{ sessionId: string | null; transcriptId: string; closed: boolean }>({
+    sessionId: null,
+    transcriptId: "",
+    closed: false,
+  });
+  const beginPreview = useCallback((sessionId: string | null) => {
+    previewRef.current = { sessionId, transcriptId: sessionId ?? "", closed: false };
+    setLastTranscriptId("");
+    recordingStartedAtMsRef.current = null;
+    setElapsed(0);
+  }, []);
+  useEffect(
+    () =>
+      onTranscriptDeleted(queryClient, (id) => {
+        if (previewRef.current.transcriptId !== id) return;
+        previewRef.current.closed = true;
+        setLastTranscriptId("");
+        setFinalText("");
+        setInterimText("");
+      }),
+    [queryClient],
+  );
   const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
   const finalTextRevisionRef = useRef({ revision: 0, sessionId: null as string | null });
   const interimTextRevisionRef = useRef({ revision: 0, sessionId: null as string | null });
@@ -231,18 +255,9 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 
   const applyBackendStateSnapshot = useCallback(
     (state: BackendLiveStateSnapshot, { preserveFinalText = false, preserveInterimText = false } = {}) => {
-      const previousSessionId = activeSessionIdRef.current;
-      if (typeof state.sessionId === "string" && state.sessionId) {
-        activeSessionIdRef.current = state.sessionId;
-      } else if (!state.listening) {
-        activeSessionIdRef.current = null;
-      }
-      const newSession = activeSessionIdRef.current !== null && previousSessionId !== activeSessionIdRef.current;
-      if (newSession) {
-        setLastTranscriptId("");
-        recordingStartedAtMsRef.current = null;
-        setElapsed(0);
-      }
+      const sessionId = state.sessionId || String(state.current?.id ?? "") || null;
+      const newSession = sessionId !== null && sessionId !== previewRef.current.sessionId;
+      if (newSession) beginPreview(sessionId);
 
       const nextState = coerceRecordingState(state.recordingState, state.listening ? "recording" : "idle");
       setMicStartPending(state.micStartPending === true);
@@ -263,12 +278,12 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       }
       setStatus(state.status || "Stopped");
       applyInputWarning(state.inputWarning, state.inputWarningCode, state.inputWarningActions);
-      if (typeof state.current?.content === "string" || newSession) {
+      if (!previewRef.current.closed && (typeof state.current?.content === "string" || newSession)) {
         if (!preserveFinalText) setFinalText(String(state.current?.content || ""));
         if (!preserveInterimText) setInterimText("");
       }
     },
-    [applyInputWarning, updateLevel],
+    [applyInputWarning, beginPreview, updateLevel],
   );
 
   const handleInputWarningAction = useCallback(
@@ -297,20 +312,37 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     (msg: ScriberWebSocketMessage) => {
       if (!msg || typeof msg !== "object") return;
       const msgSessionId = typeof msg.sessionId === "string" ? msg.sessionId : null;
-      const activeSessionId = activeSessionIdRef.current;
-      const ownsSession = !msgSessionId || !activeSessionId || msgSessionId === activeSessionId;
-      if (msg.type === "state" || msg.type === "session_started" || ownsSession) {
-        pendingSnapshotRef.current?.observe(msg);
+      const preview = previewRef.current;
+      const activeSessionId = preview.closed ? null : preview.sessionId;
+      if (
+        msg.type === "status" &&
+        msgSessionId &&
+        !activeSessionId &&
+        preview.sessionId !== msgSessionId &&
+        (msg.listening || msg.recordingState === "initializing" || msg.recordingState === "recording")
+      ) {
+        // A tab can open after session_started but before the initial state read completes.
+        beginPreview(msgSessionId);
+        setFinalText("");
+        setInterimText("");
+      } else if (msg.type !== "state" && msg.type !== "session_started" && msg.type !== "settings_updated") {
+        if (msgSessionId && preview.sessionId && msgSessionId !== preview.sessionId) return;
+        if (
+          preview.closed &&
+          (msg.type === "transcript" ||
+            msg.type === "session_finished" ||
+            msg.type === "transcribing" ||
+            (msg.type === "status" && msg.listening && !msg.nativeCleanupPending))
+        )
+          return;
       }
+      pendingSnapshotRef.current?.observe(msg);
 
       switch (msg.type) {
         case "state":
           applyBackendStateSnapshot(msg);
           break;
         case "status":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           {
             const nextState = coerceRecordingState(msg.recordingState, msg.listening ? "recording" : "idle");
             if (typeof msg.micStartPending === "boolean") {
@@ -328,15 +360,9 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           applyInputWarning(msg.inputWarning, msg.inputWarningCode, msg.inputWarningActions);
           break;
         case "audio_level":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           updateLevel(Number(msg.rms) || 0);
           break;
         case "input_warning":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           if (msg.active) {
             applyInputWarning(msg.message || "Microphone input level is very low.", msg.code, msg.actions);
           } else {
@@ -344,9 +370,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           }
           break;
         case "transcript":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           if (msg.isFinal) {
             finalTextRevisionRef.current = {
               revision: finalTextRevisionRef.current.revision + 1,
@@ -373,14 +396,9 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           }
           break;
         case "session_started":
-          setLastTranscriptId("");
-          if (msgSessionId) {
-            activeSessionIdRef.current = msgSessionId;
-          }
+          beginPreview(msgSessionId);
           updateLevel(0);
           setMicStartPending(false);
-          recordingStartedAtMsRef.current = Date.now();
-          setElapsed(0);
           setRecordingState("initializing");
           setStatus("Preparing microphone...");
           applyInputWarning("", "", []);
@@ -388,33 +406,28 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           setInterimText("");
           break;
         case "transcribing":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           updateLevel(0);
           setRecordingState("finalizing");
           setStatus("Transcribing...");
           break;
-        case "session_finished":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
-          activeSessionIdRef.current = null;
+        case "session_finished": {
+          const { id, status, content } = msg.session;
+          const transcriptId = String(id ?? msgSessionId ?? activeSessionId ?? "");
+          previewRef.current = { sessionId: msgSessionId ?? activeSessionId, transcriptId, closed: true };
           updateLevel(0);
           setRecordingState("idle");
           setStatus("Stopped");
           applyInputWarning("", "", []);
-          if (msg.session?.content) {
-            setLastTranscriptId(msg.session.status === "failed" ? "" : String(msg.session.id ?? ""));
-            setFinalText(String(msg.session.content));
+          const failed = status === "failed";
+          if (typeof content === "string" && !isFailureOnlyContent(status, content) && (!failed || content.trim())) {
+            setLastTranscriptId(failed ? "" : transcriptId);
+            setFinalText(content);
             setInterimText("");
           }
           onSessionFinished();
           break;
+        }
         case "error":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           showRecordingErrorToast(toast, msg);
           if (!msgSessionId && activeSessionId) {
             // Sessionless errors are rejected starts; the displayed session,
@@ -433,7 +446,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           break;
       }
     },
-    [applyBackendStateSnapshot, applyInputWarning, updateLevel, onSessionFinished, queryClient],
+    [applyBackendStateSnapshot, applyInputWarning, beginPreview, updateLevel, onSessionFinished, queryClient],
   );
 
   // PERFORMANCE: Uses singleton WebSocket connection (shared across all pages)

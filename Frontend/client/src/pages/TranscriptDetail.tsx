@@ -28,6 +28,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { memo, useState, useEffect, useRef, useCallback, useDeferredValue, useMemo } from "react";
+import { onTranscriptDeleted } from "@/lib/transcript-cache";
 import { apiUrl } from "@/lib/backend";
 import { youtubeSourceLink } from "@/lib/youtube-source";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -579,6 +580,18 @@ export default function TranscriptDetail() {
     }
   };
 
+  const backLink = getBackLink();
+  useEffect(
+    () =>
+      onTranscriptDeleted(queryClient, (removed) => {
+        if (id !== removed || !detailActive.current) return;
+        detailActive.current = false;
+        setLocation(backLink, { replace: true });
+        toast({ title: t("Deleted"), description: t("Transcript removed successfully.") });
+      }),
+    [backLink, id, queryClient, setLocation, t],
+  );
+
   const [panels, setAccordionValue] = useState<string[]>(() => [hasSummary ? "summary" : "transcript"]);
   const [comparing, setComparing] = useState(false);
   const compareActive = comparing && hasSummary && canCompare;
@@ -774,7 +787,7 @@ export default function TranscriptDetail() {
           <div className="reader-toolbar">
             <div className="reader-origin">
               <Link
-                href={getBackLink()}
+                href={backLink}
                 aria-label={t("Go back")}
                 title={t("Go back")}
                 onClick={(event) => {

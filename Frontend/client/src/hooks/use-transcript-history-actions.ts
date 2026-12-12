@@ -13,7 +13,7 @@ import type {
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
-import { invalidateTranscripts } from "@/lib/transcript-cache";
+import { forgetTranscript, invalidateTranscripts, onTranscriptDeleted } from "@/lib/transcript-cache";
 import { friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
 
 export interface TranscriptHistoryCardProps {
@@ -38,9 +38,20 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
   const [copiedId, setCopiedId] = useState<string | null>(null);
   // A second click can arrive before React commits the disabled state.
   const deletingRef = useRef<string | null>(null);
-  const copyRequestRef = useRef<AbortController | null>(null);
+  const copyRequestRef = useRef<{ id: string; controller: AbortController } | null>(null);
 
-  useEffect(() => () => copyRequestRef.current?.abort(), []);
+  const cancelCopy = useCallback((id: string) => {
+    const pending = copyRequestRef.current;
+    if (pending?.id === id) {
+      copyRequestRef.current = null;
+      pending.controller.abort();
+      setIsCopying(false);
+    }
+    setCopiedId((current) => (current === id ? null : current));
+  }, []);
+
+  useEffect(() => onTranscriptDeleted(client, cancelCopy), [client, cancelCopy]);
+  useEffect(() => () => copyRequestRef.current?.controller.abort(), []);
   useEffect(() => {
     if (!copiedId) return;
     const timer = window.setTimeout(() => setCopiedId(null), 1500);
@@ -56,6 +67,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
     async (event: MouseEvent, id: string) => {
       event.stopPropagation();
       if (deletingRef.current) return;
+      cancelCopy(id);
       deletingRef.current = id;
       setDeletingId(id);
       try {
@@ -68,7 +80,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
         if (!res.ok || deleted?.success === false) {
           throw new Error(deleted?.message || (!res.ok && res.statusText) || t("Delete failed"));
         }
-        client.removeQueries({ queryKey: ["/api/transcripts", id], exact: true });
+        forgetTranscript(client, id);
         refreshHistory();
         toast({ title: t("Deleted"), description: t("Transcript removed successfully."), duration: 2000 });
       } catch (error) {
@@ -78,15 +90,15 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
         setDeletingId(null);
       }
     },
-    [client, refreshHistory, t],
+    [cancelCopy, client, refreshHistory, t],
   );
 
   const copyTranscript = useCallback(
     async (event: MouseEvent, id: string) => {
       event.stopPropagation();
-      if (copyRequestRef.current) return;
+      if (copyRequestRef.current || deletingRef.current === id) return;
       const request = new AbortController();
-      copyRequestRef.current = request;
+      copyRequestRef.current = { id, controller: request };
       setIsCopying(true);
       setCopiedId(null);
       try {
@@ -111,8 +123,10 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
           toast({ title: t("Copy failed"), description: t(friendlyError(error, "Copy failed")), duration: 4000 });
         }
       } finally {
-        copyRequestRef.current = null;
-        if (!request.signal.aborted) setIsCopying(false);
+        if (copyRequestRef.current?.controller === request) {
+          copyRequestRef.current = null;
+          if (!request.signal.aborted) setIsCopying(false);
+        }
       }
     },
     [t],

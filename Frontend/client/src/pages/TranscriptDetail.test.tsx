@@ -9,6 +9,7 @@ import type { TranscriptDetailResponse } from "@/lib/api-types";
 import TranscriptDetail from "./TranscriptDetail";
 import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext";
 import ReactMarkdown from "react-markdown";
+import { forgetTranscript } from "@/lib/transcript-cache";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { prepareTranscriptSearchIndex } from "@/lib/transcript-content";
 
@@ -285,6 +286,20 @@ describe("completed transcript", () => {
     expect(
       vi.mocked(fetchWithTimeout).mock.calls.some(([url]) => String(url).includes("/api/podcasts/transcripts/p")),
     ).toBe(true);
+  });
+
+  it("retires the open reader only when its own transcript is deleted", async () => {
+    const { client, location } = mountRoute({ a: completed("a", "Private words.") }, "/transcript/a");
+    await screen.findByText("Private words.");
+    act(() => forgetTranscript(client, "other"));
+    expect(screen.getByText("Private words.")).toBeVisible();
+    act(() => {
+      forgetTranscript(client, "a");
+      forgetTranscript(client, "a");
+    });
+    expect(screen.queryByText("Private words.")).toBeNull();
+    expect(client.getQueryData(["/api/transcripts", "a"])).toBeUndefined();
+    expect(location.history?.at(-1)).toBe("/file");
   });
 
   it("returns from an ordinary uploaded file to File history", async () => {

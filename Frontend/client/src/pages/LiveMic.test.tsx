@@ -10,6 +10,7 @@ import { TranscriptionHistoryToolbar } from "@/components/transcription-history-
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { LiveMicCommandProvider } from "@/contexts/LiveMicContext";
+import { forgetTranscript } from "@/lib/transcript-cache";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
 import LiveMic from "./LiveMic";
@@ -93,8 +94,7 @@ function state(overrides: Partial<Extract<ScriberWebSocketMessage, { type: "stat
   });
 }
 
-function mount(withMeeting = false) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function mount(withMeeting = false, client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   if (withMeeting) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "current", state: "paused" } });
   return render(
     <QueryClientProvider client={client}>
@@ -247,6 +247,70 @@ describe("Live Mic consecutive recordings", () => {
     });
     expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
     expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("Old dictation");
+  });
+
+  it("keeps a failed capture private after its record is deleted elsewhere", () => {
+    const client = new QueryClient();
+    mount(false, client);
+    send({ type: "session_started", sessionId: "failed-live", session: {} });
+    send({ type: "transcript", sessionId: "failed-live", text: "Retained speech", isFinal: true });
+    send({ type: "error", sessionId: "failed-live", message: "Input stopped" });
+    state({ recordingState: "idle", sessionId: null, current: null });
+    act(() => forgetTranscript(client, "other"));
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Retained speech");
+    act(() => forgetTranscript(client, "failed-live"));
+    send({
+      type: "session_finished",
+      sessionId: "failed-live",
+      session: { id: "failed-live", content: "Retained speech" },
+    });
+    expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("Retained speech");
+  });
+
+  it("accepts a new scoped capture after a finished one even if the opening event was missed", () => {
+    mount();
+    send({ type: "session_finished", sessionId: "old", session: { id: "old", content: "Earlier" } });
+    send({ type: "status", sessionId: "next", listening: true, recordingState: "recording", status: "Listening" });
+    send({ type: "transcript", sessionId: "next", text: "Fresh speech", isFinal: true });
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Fresh speech$/);
+  });
+
+  it("keeps the most recent result when an older provider finishes last", () => {
+    mount();
+    for (const id of ["old", "new"]) {
+      send({ type: "session_started", sessionId: id, session: { id } });
+      send({ type: "transcribing", sessionId: id });
+    }
+    send({ type: "session_finished", sessionId: "new", session: { id: "new", content: "Most recent dictation" } });
+    state({ recordingState: "idle", sessionId: null, current: null });
+    send({ type: "transcript", sessionId: "old", text: "Earlier words", isFinal: true });
+    send({ type: "session_finished", sessionId: "old", session: { id: "old", content: "Earlier words" } });
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Most recent dictation");
+    expect(screen.getByRole("link", { name: "Open transcript" })).toHaveAttribute("href", "/transcript/new");
+  });
+
+  it("keeps partial words after a provider failure but never shows a legacy error as spoken text", () => {
+    mount();
+    send({ type: "session_started", sessionId: "new", session: {} });
+    send({ type: "transcript", sessionId: "new", text: "Real words", isFinal: true });
+    send({
+      type: "session_finished",
+      sessionId: "new",
+      session: { id: "new", status: "failed", content: "[Error] Provider failed." },
+    });
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Real words");
+    expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("[Error]");
+    expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy visible text" })).toBeEnabled();
+  });
+
+  it("clears unconfirmed text after an explicitly empty successful result", () => {
+    mount();
+    send({ type: "session_started", sessionId: "new", session: {} });
+    send({ type: "transcript", sessionId: "new", text: "Tentative", isFinal: false });
+    send({ type: "session_finished", sessionId: "new", session: { id: "new", status: "completed", content: "" } });
+    expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("Tentative");
+    expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
   });
 
   it("ignores a late navigation snapshot after a new recording starts", async () => {
@@ -539,6 +603,46 @@ function setHistoryViewport() {
   });
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
 }
+
+it("clears a deleted dictation from the stage and drops a late copy even without a socket event", async () => {
+  setHistoryViewport();
+  const writeText = vi.fn();
+  vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (url !== "/api/transcripts/history-1") return Promise.reject(new Error("No state snapshot configured"));
+    return init?.method === "DELETE" ? Promise.resolve(Response.json({ success: true })) : pending;
+  });
+  const id = "history-1";
+  history.push({
+    id,
+    title: "Saved dictation",
+    type: "mic",
+    status: "completed",
+    date: "2026-10-06",
+    duration: "1:00",
+  });
+  mount();
+  send({ type: "session_started", sessionId: id, session: { id } });
+  send({ type: "session_finished", sessionId: id, session: { id, status: "completed", content: "Private words" } });
+  const output = screen.getByTestId("live-mic-transcript-output");
+  expect(output).toHaveTextContent("Private words");
+  const copy = screen.getByRole("button", { name: "Copy transcript Saved dictation" });
+  fireEvent.click(copy);
+  expect(copy).toBeDisabled();
+  const remove = screen.getByRole("button", { name: "Delete transcript Saved dictation" });
+  fireEvent.click(remove);
+  fireEvent.click(remove);
+  await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Deleted" })));
+  await act(async () => finish(Response.json({ id, content: "Private words" })));
+  expect.soft(writeText).not.toHaveBeenCalled();
+  expect.soft(output).not.toHaveTextContent("Private words");
+  expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
+});
 
 it("drops late copy responses when leaving Live Mic and never shows success while loading", async () => {
   setHistoryViewport();

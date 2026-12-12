@@ -1820,6 +1820,8 @@ class FrontendSmokeBackend:
         transcript_id = request.match_info["transcript_id"]
         count = self.transcript_detail_counts.get(transcript_id, 0) + 1
         self.transcript_detail_counts[transcript_id] = count
+        if transcript_id in self.deleted_transcript_ids:
+            return web.json_response({"message": "Transcript not found"}, status=404)
         if transcript_id == "youtube-processing-smoke":
             created_at = "2026-06-01T12:00:00Z"
             if count == 1:
@@ -5373,13 +5375,65 @@ async def exercise_live_mic_consecutive_recordings(
         timeout_sec=timeout_sec,
         expression="(() => { const button = document.getElementById('live-mic-toggle-button'); const text = document.querySelector('[data-testid=\"live-mic-transcript-output\"]')?.textContent || ''; return { ok: button?.getAttribute('aria-label') === 'Stop recording' && text.includes('The next dictation stays visible.') && !text.includes('Previous dictation.'), text }; })()",
     )
+    await backend.broadcast_event(
+        {
+            "apiVersion": "1",
+            "type": "session_finished",
+            "sessionId": "smoke-next-mic",
+            "session": {
+                "id": "smoke-next-mic",
+                "status": "completed",
+                "content": "Final words from the next recording.",
+            },
+        }
+    )
     backend.live_mic_state = original_state
     await backend.broadcast_event(original_state)
+    await backend.broadcast_event(
+        {
+            "apiVersion": "1",
+            "type": "session_finished",
+            "sessionId": "smoke-previous-mic",
+            "session": {"id": "smoke-previous-mic", "content": "Older final result."},
+        }
+    )
+    latest = await wait_for_interaction_state(
+        cdp,
+        label="live-mic-latest-saved-result",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const output = document.getElementById('live-dictation-text');
+          const link = document.querySelector('.recorder-document a[aria-label="Open transcript"]');
+          return {ok: link?.pathname === '/transcript/smoke-next-mic'
+            && output?.textContent === 'Final words from the next recording.', target:link?.pathname};
+        })()""",
+    )
+    await backend.broadcast_event(
+        {
+            "apiVersion": "1",
+            "type": "history_updated",
+            "transcriptType": "mic",
+            "transcriptId": "smoke-next-mic",
+            "reason": "deleted",
+        }
+    )
+    cleared = await wait_for_interaction_state(
+        cdp,
+        label="live-mic-deleted-in-another-window",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const output = document.getElementById('live-dictation-text');
+          const actions = document.querySelectorAll('.recorder-document [aria-label="Open transcript"], .recorder-document [aria-label="Copy visible text"]');
+          return {ok: !!output && !output.textContent.includes('Final words') && !actions.length, actions:actions.length};
+        })()""",
+    )
     return {
         "name": "live-mic-consecutive-recordings",
         "ok": True,
         "queued": queued,
         "overlapping": overlapping,
+        "latest": latest,
+        "cleared": cleared,
         "controls": list(backend.live_mic_controls),
         "screenshot": screenshot,
     }
@@ -8462,6 +8516,17 @@ async def exercise_history_interactions(
         raise RuntimeError(f"Unexpected backend delete state: {delete_state['backend']}")
 
     await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/transcript/mic-00001"}, timeout=10)
+    delete_state["reopened"] = await wait_for_interaction_state(
+        cdp,
+        label="deleted-recording-not-readable",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const text = document.body?.innerText || '';
+          return {ok: location.pathname === '/transcript/mic-00001' && text.includes('Could not load transcript')
+            && !text.includes('Synthetic summary for browser smoke.') && !text.includes('Synthetic Recording 00002')};
+        })()""",
+    )
+    await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/transcript/mic-00002"}, timeout=10)
     detail_state = await wait_for_interaction_state(
         cdp,
         label="history-detail-nav",
@@ -8470,11 +8535,11 @@ async def exercise_history_interactions(
 (() => {
   const text = document.body ? document.body.innerText : '';
   return {
-    ok: window.location.pathname === '/transcript/mic-00001'
-      && text.includes('Synthetic Recording 00002')
+    ok: window.location.pathname === '/transcript/mic-00002'
+      && text.includes('Synthetic Recording 00003')
       && text.includes('Synthetic summary for browser smoke.'),
     route: window.location.pathname,
-    hasTitle: text.includes('Synthetic Recording 00002'),
+    hasTitle: text.includes('Synthetic Recording 00003'),
     hasSummary: text.includes('Synthetic summary for browser smoke.')
   };
 })()
@@ -10461,6 +10526,8 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     scenario["interactionChecks"] = interaction_checks
                     scenario["ok"] = bool(scenario["ok"]) and all(item.get("ok") for item in interaction_checks)
                 scenarios.append(scenario)
+                # Independent scenarios use the same synthetic IDs for search, reading and export.
+                backend.deleted_transcript_ids.clear()
 
             command_palette_check = await exercise_command_palette(
                 cdp,
