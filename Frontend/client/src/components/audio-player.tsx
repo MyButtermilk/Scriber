@@ -163,7 +163,7 @@ function MediaSession({
     });
   }
 
-  function updateTrack() {
+  const updateTrack = useCallback(() => {
     const media = ref.current;
     if (!media) return;
     // A publisher may stream a finite file without accepting byte-range requests.
@@ -175,7 +175,7 @@ function MediaSession({
     setTrack((old) =>
       old.duration === duration && old.start === start && old.end === end ? old : { duration, start, end },
     );
-  }
+  }, [ref]);
 
   const canSeek = !failed && end > start;
   const atStart = useSyncExternalStore(position.subscribe, () => position.read() <= start);
@@ -188,12 +188,18 @@ function MediaSession({
       const media = ref.current;
       if (!media || !canSeek || !Number.isFinite(target)) return;
       const seconds = nearestSeekableTime(media.seekable, Math.min(target, duration));
-      if (seconds === undefined) return;
+      if (seconds === undefined) return updateTrack();
       onUserAction?.();
-      media.currentTime = seconds;
+      try {
+        media.currentTime = seconds;
+      } catch (error) {
+        // A publisher may withdraw its byte ranges during a jump.
+        if (!(error instanceof DOMException)) throw error;
+        updateTrack();
+      }
       position.update(media.currentTime);
     },
-    [canSeek, duration, onUserAction, position, ref],
+    [canSeek, duration, onUserAction, position, ref, updateTrack],
   );
 
   const rateOptions = useMemo(
@@ -222,6 +228,7 @@ function MediaSession({
         }}
         onDurationChange={updateTrack}
         onProgress={updateTrack}
+        onSeeked={({ currentTarget }) => position.update(currentTarget.currentTime)}
         onTimeUpdate={({ currentTarget }) => {
           position.update(currentTarget.currentTime);
           onTimeUpdate?.();

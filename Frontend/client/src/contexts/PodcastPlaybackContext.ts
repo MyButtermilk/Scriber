@@ -44,7 +44,9 @@ export function usePodcastPlayback() {
 }
 
 type ReadyEpisode = { subscriptionId: string; episodeId: string; transcriptId: string };
-type EpisodeUpdate = Pick<PodcastEpisode, "status" | "transcriptId" | "failureKind" | "error" | "mediaVersion">;
+type EpisodeUpdate = Pick<PodcastEpisode, "status" | "transcriptId" | "failureKind" | "error" | "mediaVersion"> & {
+  title?: string;
+};
 
 // The notification bridge lives above the router. A filtered-out episode
 // can finish without appearing on any currently observed page.
@@ -62,21 +64,26 @@ export function usePlayingEpisodeUpdates(player: PodcastSource | null, setPlayer
   const subscription = player?.subscription;
   useLayoutEffect(() => {
     if (!id || !subscription) return;
-    function update({ transcriptId, status, failureKind, error, mediaVersion }: EpisodeUpdate) {
+    function update(
+      { transcriptId, status, failureKind, error, mediaVersion, title }: EpisodeUpdate,
+      origin: "ready" | "page",
+    ) {
       if (typeof transcriptId !== "string" || (transcriptId && !isPodcastIdentifier(transcriptId))) return;
       setPlayer((current) => {
         if (!current || current.subscription !== subscription || current.episode.id !== id) return current;
         const previous = current.episode;
         // The ready event carries transcript metadata only.
-        const version = mediaVersion ?? previous.mediaVersion;
+        const label = typeof title === "string" && title.trim() ? title : previous.title;
+        const version = origin === "ready" ? previous.mediaVersion : mediaVersion;
         if (
           previous.transcriptId === transcriptId &&
+          previous.title === label &&
           previous.status === status &&
           previous.failureKind === failureKind &&
           previous.mediaVersion === version
         )
           return current;
-        const next = { transcriptId, status, failureKind, mediaVersion: version };
+        const next = { transcriptId, status, failureKind, mediaVersion: version, title: label };
         if (!current.page) return { ...current, episode: { ...current.episode, ...next } };
         return { ...current, episode: { ...current.episode, ...next, error } };
       });
@@ -84,7 +91,7 @@ export function usePlayingEpisodeUpdates(player: PodcastSource | null, setPlayer
 
     playing.set(client, (event) => {
       if (event.subscriptionId === subscription && event.episodeId === id)
-        update({ transcriptId: event.transcriptId, status: "completed", error: "" });
+        update({ transcriptId: event.transcriptId, status: "completed", error: "" }, "ready");
     });
     const unsubscribe = client.getQueryCache().subscribe((event) => {
       if (event.type !== "updated" || event.action.type !== "success") return;
@@ -94,7 +101,7 @@ export function usePlayingEpisodeUpdates(player: PodcastSource | null, setPlayer
       if (!Array.isArray(page?.items)) return;
       // Library-wide search uses an empty owner. Its rows must supply one.
       const episode = page.items.find((row) => row?.id === id && (row.subscriptionId ?? owner) === subscription);
-      if (episode) update(episode);
+      if (episode) update(episode, "page");
     });
     return () => {
       playing.delete(client);

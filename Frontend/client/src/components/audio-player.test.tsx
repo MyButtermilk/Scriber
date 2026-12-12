@@ -136,6 +136,38 @@ describe("AudioPlayer", () => {
     expect(media.currentTime).toEqual(100.25);
   });
 
+  it("shows a restored position immediately after seeking without waiting for another timeupdate", () => {
+    const { media, onTimeUpdate } = player();
+    setDuration(media, 100);
+    media.currentTime = 47;
+    fireEvent.seeked(media);
+    expect(screen.getByRole("slider", { name: "Playback position" })).toHaveAttribute("aria-valuetext", "00:47");
+    expect(screen.getByRole("button", { name: "Back 15 seconds" })).toBeEnabled();
+    expect(onTimeUpdate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stream in place if a publisher withdraws the range during a jump", () => {
+    const { media, onError } = player();
+    setDuration(media, 100);
+    const play = vi.spyOn(media, "play").mockResolvedValue();
+    const load = vi.spyOn(media, "load").mockImplementation(() => {});
+    Object.defineProperty(media, "currentTime", {
+      configurable: true,
+      get: () => 21,
+      set: () => {
+        Object.defineProperty(media, "seekable", { configurable: true, value: { length: 0 } });
+        throw new DOMException("Seek revoked", "InvalidStateError");
+      },
+    });
+    fireEvent.timeUpdate(media);
+    fireEvent.click(screen.getByRole("button", { name: "Forward 30 seconds" }));
+    expect(screen.getByRole("slider", { name: "Playback position" })).toBeDisabled();
+    expect(media.currentTime).toBe(21);
+    expect(play).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it("uses the publisher's seekable range even when the full duration is already known", () => {
     const { media } = player();
     const slider = screen.getByRole("slider", { name: "Playback position" });

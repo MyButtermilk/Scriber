@@ -217,6 +217,27 @@ it("clears the old position when playback actually starts from the beginning", (
   expect(readPodcastBookmark(source)).toBeNull();
 });
 
+it("withdraws a reader's resume offer when its lookup returns replacement audio", () => {
+  savePodcastBookmark(source, 1457, 3600);
+  const { audio, listen, show } = mount(versioned, "/transcript/" + ready);
+  listen();
+  expect(screen.getByRole("button", { name: resume })).toBeVisible();
+  show({ ...versioned, mediaVersion: "2".repeat(16) });
+  expect(screen.queryByRole("button", { name: resume })).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("The episode audio changed.");
+  expect(audio()).toBeNull();
+  expect(readPodcastBookmark(source)).toBeNull();
+  expect(apiJson).not.toHaveBeenCalled();
+});
+
+it("updates the dock title from the same episode without replacing the audio element", () => {
+  const { listen, publish, audio } = mount(versioned);
+  const stream = listen();
+  publish([{ ...versioned, title: "Revised episode" }]);
+  expect(screen.getByRole("heading")).toHaveTextContent("Revised episode");
+  expect(audio()).toBe(stream);
+});
+
 it("waits for initially empty ranges and seeks at most once, including after a manual jump", () => {
   const stream = startFromBookmark();
   metadata(stream, 3600, []);
@@ -233,6 +254,59 @@ it("waits for initially empty ranges and seeks at most once, including after a m
   fireEvent.playing(stream);
   expect(stream.currentTime).toBe(1487);
   expect(readPodcastBookmark(source)?.position).toBe(1487);
+});
+
+it("does not start at a clamped position if the available range shrinks after metadata", () => {
+  const stream = startFromBookmark();
+  const pause = vi.spyOn(stream, "pause").mockImplementation(() => {});
+  const play = vi.spyOn(stream, "play").mockResolvedValue();
+  metadata(stream);
+  expect(stream.currentTime).toBe(1457);
+  Object.defineProperty(stream, "seekable", { value: { length: 1, start: () => 0, end: () => 120 } });
+  stream.currentTime = 120;
+  fireEvent.canPlay(stream);
+  expect(pause).toHaveBeenCalledOnce();
+  expect(play).not.toHaveBeenCalled();
+  expect(stream.currentTime).toBe(0);
+  expect(readPodcastBookmark(source)).toBeNull();
+  expect(toast).toHaveBeenCalledTimes(1);
+});
+
+it("waits for a manual start if the last available range excludes the target at playing", async () => {
+  savePodcastBookmark(source, 1457, 3600);
+  const { audio, listen } = mount({ ...versioned, playedAt: "" });
+  listen();
+  fireEvent.click(screen.getByRole("button", { name: resume }));
+  const stream = audio()!;
+  const pause = vi.spyOn(stream, "pause").mockImplementation(() => {});
+  const play = vi.spyOn(stream, "play").mockResolvedValue();
+  const load = vi.spyOn(stream, "load").mockImplementation(() => {});
+  metadata(stream);
+  fireEvent.canPlay(stream);
+  Object.defineProperty(stream, "seekable", { value: { length: 1, start: () => 180, end: () => 300 } });
+  stream.currentTime = 300;
+  await act(async () => {
+    fireEvent.playing(stream);
+  });
+  expect(pause).toHaveBeenCalledOnce();
+  expect(stream.autoplay).toBe(false);
+  expect(play).not.toHaveBeenCalled();
+  expect(load).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Play audio" })).toBeVisible();
+  expect(apiJson).not.toHaveBeenCalled();
+  // A queued play/playing pair from autoplay can arrive after pause().
+  await act(async () => {
+    fireEvent.play(stream);
+    fireEvent.playing(stream);
+  });
+  expect(apiJson).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Play audio" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+  expect(play).toHaveBeenCalledOnce();
+  Object.defineProperty(stream, "paused", { configurable: true, value: false });
+  fireEvent.play(stream);
+  fireEvent.playing(stream);
+  await waitFor(() => expect(apiJson).toHaveBeenCalledOnce());
 });
 
 it.each([
@@ -269,6 +343,10 @@ it("retires a bookmark if the source changes while deciding, without starting an
   expect(screen.getByRole("status")).toHaveTextContent("The episode audio changed.");
   expect(screen.getByRole("button", { name: "Start from beginning" })).toHaveFocus();
   expect(readPodcastBookmark(source)).toBeNull();
+  // An older page arriving late cannot revive a discarded choice.
+  publish([versioned]);
+  expect(screen.queryByRole("button", { name: resume })).toBeNull();
+  expect(audio()).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Start from beginning" }));
   expect(audio()).not.toBeNull();
 });
@@ -322,6 +400,16 @@ it("does not restore a position after a successful unsubscribe, even when unmoun
   expect(localStorage.getItem(PODCAST_BOOKMARKS_STORAGE_KEY)).toBeNull();
 });
 
+it.each(["missing", "changed"])("closes on unsubscribe even with a %s media version", (version) => {
+  const { listen, publish, audio } = mount(version === "missing" ? episode : versioned);
+  const stream = listen();
+  if (version === "changed") publish([{ ...versioned, mediaVersion: "2".repeat(16) }]);
+  expect(audio()).toBe(stream);
+  act(() => forgetPodcastSubscription(subscription));
+  expect(audio()).toBeNull();
+  expect(localStorage.getItem(PODCAST_BOOKMARKS_STORAGE_KEY)).toBeNull();
+});
+
 it("limits writes to one per 15 seconds and flushes once on pause, hide and page exit", () => {
   const { listen, unmount } = mount(versioned);
   const now = Date.now();
@@ -330,12 +418,16 @@ it("limits writes to one per 15 seconds and flushes once on pause, hide and page
   metadata(stream);
   fireEvent.playing(stream);
   const writes = vi.spyOn(Storage.prototype, "setItem");
+  const reads = vi.spyOn(Storage.prototype, "getItem");
+  libraryRenders.mockClear();
   for (let i = 1; i <= 180; i++) {
     clock.mockReturnValue(now + i * 250);
     stream.currentTime = i / 4;
     fireEvent.timeUpdate(stream);
   }
   expect(writes).toHaveBeenCalledTimes(3);
+  expect(reads).toHaveBeenCalledTimes(3);
+  expect(libraryRenders).not.toHaveBeenCalled();
   expect(readPodcastBookmark(source)?.position).toBe(45);
   stream.currentTime = 48;
   fireEvent.pause(stream);
@@ -387,6 +479,35 @@ it("saves on desktop close, Alt+F4 and beforeunload without blocking any of them
   expect(readPodcastBookmark(source)?.position).toBe(51);
 });
 
+it("keeps a desktop checkpoint taken after the last timeupdate if a network error follows", () => {
+  const stream = mount(versioned).listen();
+  metadata(stream);
+  fireEvent.playing(stream);
+  stream.currentTime = 72;
+  fireEvent.timeUpdate(stream);
+  stream.currentTime = 73;
+  notifyWindowClosing();
+  expect(readPodcastBookmark(source)?.position).toBe(73);
+  Object.defineProperty(stream, "error", { value: { code: 2 } });
+  stream.currentTime = 0;
+  fireEvent.error(stream);
+  expect(readPodcastBookmark(source)?.position).toBe(73);
+});
+
+it("can retry a failed storage write on close within the same second", () => {
+  const stream = mount(versioned).listen();
+  metadata(stream);
+  fireEvent.playing(stream);
+  stream.currentTime = 73;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+    throw new DOMException("Full", "QuotaExceededError");
+  });
+  fireEvent.pause(stream);
+  expect(readPodcastBookmark(source)).toBeNull();
+  notifyWindowClosing();
+  expect(readPodcastBookmark(source)?.position).toBe(73);
+});
+
 it("recovers the last heard second on a network failure without automatically starting another stream", () => {
   const { listen } = mount(versioned);
   const stream = listen();
@@ -413,6 +534,27 @@ it("recovers the last heard second on a network failure without automatically st
   Object.defineProperty(stream, "error", { value: null, configurable: true });
   metadata(stream);
   expect(stream.currentTime).toBe(345);
+});
+
+it("keeps a seekable checkpoint on error when ranges became available after playing", () => {
+  const stream = mount(versioned).listen();
+  metadata(stream, 3600, []);
+  fireEvent.playing(stream);
+  Object.defineProperty(stream, "seekable", {
+    configurable: true,
+    value: { length: 1, start: () => 0, end: () => 3600 },
+  });
+  fireEvent.progress(stream);
+  stream.currentTime = 47;
+  fireEvent.timeUpdate(stream);
+  Object.defineProperties(stream, {
+    error: { value: { code: 2 } },
+    duration: { value: NaN },
+    seekable: { value: { length: 0 } },
+  });
+  stream.currentTime = 0;
+  fireEvent.error(stream);
+  expect(readPodcastBookmark(source)?.position).toBe(47);
 });
 
 it("never saves a position for an unseekable stream or an older backend without a media version", () => {

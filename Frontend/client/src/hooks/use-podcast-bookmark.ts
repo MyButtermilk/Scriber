@@ -14,7 +14,9 @@ import {
 } from "@/lib/podcast-bookmarks";
 
 type Start = { media: PodcastMedia } & (
-  { action: "choose" | "resume"; saved: PodcastBookmark } | { action: "play" | "restart" }
+  | { action: "choose"; saved: PodcastBookmark | null }
+  | { action: "resume"; saved: PodcastBookmark }
+  | { action: "play" | "restart" }
 );
 
 export function podcastStart(subscription: string, episode: { id: string; mediaVersion?: string }): Start | null {
@@ -33,52 +35,79 @@ function canSeekTo(ranges: TimeRanges, position: number) {
 
 // No timer, polling or React state updates during playback. Keep these
 // listeners scoped to this particular stream, including its original version.
-function follow(audio: HTMLAudioElement, start: Start, unavailable: () => void) {
+function follow(audio: HTMLAudioElement, start: Start, unavailable: (paused: boolean) => void) {
   const controller = new AbortController();
   const options = { signal: controller.signal };
+  const capture = { ...options, capture: true };
   let pending = start.action === "resume" ? start.saved : null;
+  let restoring: PodcastBookmark | null = null;
+  let interrupted = false;
   let restarting = start.action === "restart";
   let started = false;
   let lastCheck = Date.now();
   let lastSaved = -1;
+  let lastDuration = 0;
   // A terminal network error can reset the browser's media properties.
   let heard = 0;
   let duration = 0;
   let ranges: TimeRanges | undefined;
 
   function restore(final: boolean) {
-    if (!pending) return;
-    const { position, duration } = pending;
+    const saved = pending ?? restoring;
+    if (!saved) return !interrupted;
+    const { position, duration } = saved;
     // Ranges can still be empty at loadedmetadata. Never clamp a saved
     // position into a different part of a changed or partially buffered file.
     const reachable = Math.abs(audio.duration - duration) <= 1 && canSeekTo(audio.seekable, position);
-    if (!reachable && !final) return;
+    if (restoring && reachable) return true;
+    if (!reachable && !final) return true;
     pending = null;
     if (reachable) {
       try {
         audio.currentTime = position;
-        if (Math.abs(audio.currentTime - position) < 1) return;
-        if (audio.currentTime > 0 && canSeekTo(audio.seekable, 0)) audio.currentTime = 0;
+        if (Math.abs(audio.currentTime - position) < 1) {
+          // A seek accepted at loadedmetadata can be clamped asynchronously
+          // as the publisher's available ranges change before playing.
+          restoring = saved;
+          return true;
+        }
       } catch {
         // A range can disappear between checking it and performing the seek.
       }
     }
+    try {
+      if (audio.currentTime > 0 && canSeekTo(audio.seekable, 0)) audio.currentTime = 0;
+    } catch {
+      // The publisher can also withdraw access to the beginning.
+    }
+    interrupted = restoring !== null || audio.currentTime > 0;
+    restoring = null;
+    if (interrupted) {
+      audio.autoplay = false;
+      audio.pause();
+    }
     forgetPodcastBookmark(start.media);
-    unavailable();
+    unavailable(interrupted);
+    return !interrupted;
   }
 
   function save(seconds: number, total: number, seekable: TimeRanges) {
     if (!Number.isFinite(total) || total <= 0) return;
     const position = Math.floor(seconds);
-    if (position === lastSaved) return;
-    if (canBookmarkPodcastPosition(position, Math.round(total)) && !canSeekTo(seekable, position)) return;
-    savePodcastBookmark(start.media, position, total);
-    lastSaved = position;
+    const length = Math.round(total);
+    if (position === lastSaved && length === lastDuration) return;
+    if (canBookmarkPodcastPosition(position, length) && !canSeekTo(seekable, position)) return;
+    if (savePodcastBookmark(start.media, position, total)) {
+      lastSaved = position;
+      lastDuration = length;
+    }
     lastCheck = Date.now();
   }
 
   function checkpoint() {
-    if (started && !audio.error) save(audio.currentTime, audio.duration, audio.seekable);
+    if (!started || audio.error) return;
+    rememberTrack();
+    if (ranges) save(heard, duration, ranges);
   }
 
   function rememberTrack() {
@@ -90,15 +119,33 @@ function follow(audio: HTMLAudioElement, start: Start, unavailable: () => void) 
   audio.addEventListener("loadedmetadata", () => restore(false), options);
   audio.addEventListener("canplay", () => restore(true), options);
   audio.addEventListener(
-    "playing",
+    "play",
+    (event) => {
+      // Events queued before pause() are not a new request to play.
+      if (interrupted && audio.paused) return event.stopPropagation();
+      interrupted = false;
+    },
+    capture,
+  );
+  audio.addEventListener(
+    "progress",
     () => {
-      restore(true);
+      if (started && !audio.error && !audio.seeking) rememberTrack();
+    },
+    options,
+  );
+  audio.addEventListener(
+    "playing",
+    (event) => {
+      // Intercept the aborted start before the player marks the episode as heard.
+      if (!restore(true)) return event.stopPropagation();
+      restoring = null;
       if (restarting) forgetPodcastBookmark(start.media);
       restarting = false;
       started = true;
       rememberTrack();
     },
-    options,
+    capture,
   );
   audio.addEventListener(
     "timeupdate",
@@ -133,6 +180,7 @@ function follow(audio: HTMLAudioElement, start: Start, unavailable: () => void) 
     () => {
       if (started && ranges) save(heard, duration, ranges);
       started = false;
+      restoring = null;
       // AudioPlayer only retries after a click. Keep that retry at the
       // last position without any automatic play() or load() here.
       if (!restarting) pending = readPodcastBookmark(start.media);
@@ -162,27 +210,34 @@ function follow(audio: HTMLAudioElement, start: Start, unavailable: () => void) 
   };
 }
 
-export function usePodcastBookmark(start: Start | null, version: string | undefined, close: () => void) {
+export function usePodcastBookmark(
+  start: Start | null,
+  version: string | undefined,
+  subscription: string | undefined,
+  close: () => void,
+) {
   const audio = useRef<HTMLAudioElement>(null);
   const { t } = useI18n();
-  const onUnavailable = useEffectEvent(() =>
+  const onUnavailable = useEffectEvent((paused: boolean) =>
     toast({
       title: t("Saved position unavailable"),
-      description: t("The audio changed or cannot seek to this point. Playback starts at the beginning."),
+      description: paused
+        ? undefined
+        : t("The audio changed or cannot seek to this point. Playback starts at the beginning."),
     }),
   );
   const onRemoved = useEffectEvent(close);
   useLayoutEffect(() => {
-    if (!start) return;
-    const matches = start.media.mediaVersion === version;
-    if (!matches) forgetPodcastBookmark(start.media);
+    if (!subscription) return;
+    const matches = start && start.media.mediaVersion === version;
+    if (start && !matches && (start.action !== "choose" || start.saved)) forgetPodcastBookmark(start.media);
     const stop =
       matches && audio.current && start.action !== "choose"
-        ? follow(audio.current, start, () => onUnavailable())
+        ? follow(audio.current, start, (paused) => onUnavailable(paused))
         : null;
     let removed = false;
     const unsubscribe = onPodcastSubscriptionRemoved((id) => {
-      if (id !== start.media.subscriptionId) return;
+      if (id !== subscription) return;
       removed = true;
       stop?.(false);
       onRemoved();
@@ -191,6 +246,6 @@ export function usePodcastBookmark(start: Start | null, version: string | undefi
       unsubscribe();
       if (!removed) stop?.(true);
     };
-  }, [start, version]);
+  }, [start, version, subscription]);
   return audio;
 }

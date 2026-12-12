@@ -58,8 +58,10 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
   const version = player?.episode.mediaVersion;
   const offer = start?.action === "choose" ? start : null;
   const changedAudio = Boolean(start && start.media.mediaVersion !== version);
-  const changedOffer = Boolean(offer && changedAudio);
-  const audio = usePodcastBookmark(player && inScope ? start : null, version, () => setPlayer(null));
+  const saved = changedAudio ? null : offer?.saved;
+  const choosing = Boolean(offer);
+  const changedOffer = choosing && !saved;
+  const audio = usePodcastBookmark(start, version, inScope ? player?.subscription : undefined, () => setPlayer(null));
   // The backend reserves an attempt ID before it has any words to read.
   const canRead =
     inLibrary &&
@@ -75,6 +77,8 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
     // Keep an already playing track mounted, but never save its time as
     // progress for replacement audio. A pending choice still needs a click.
     if (!player || (changedAudio && !offer)) setStart(null);
+    // A delayed response for the old version must not reinstate the choice.
+    else if (changedAudio && offer?.saved) setStart({ ...offer, saved: null });
   }, [inScope, player, changedAudio, offer]);
 
   const focusPlayback = useCallback(() => {
@@ -87,7 +91,7 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
     focusPlayback();
     // Opening the dock can reduce the list's viewport below the selected row.
     document.querySelector(".podcast-episode[data-active]")?.scrollIntoView?.({ block: "nearest" });
-  }, [id, focusPlayback, offer, changedOffer]);
+  }, [id, focusPlayback, choosing, changedOffer]);
 
   const listen = useCallback(
     (source: PodcastSource) => {
@@ -189,12 +193,12 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
             </div>
             {offer ? (
               <div className="podcast-resume">
-                {changedAudio ? (
+                {!saved ? (
                   <span role="status">{t("The episode audio changed.")}</span>
                 ) : (
-                  <Button size="sm" onClick={() => setStart({ ...offer, action: "resume" })}>
+                  <Button size="sm" onClick={() => setStart({ ...offer, action: "resume", saved })}>
                     <Play aria-hidden="true" fill="currentColor" />
-                    {t("Resume at {{position}}", { position: formatSeconds(offer.saved.position) })}
+                    {t("Resume at {{position}}", { position: formatSeconds(saved.position) })}
                   </Button>
                 )}
                 <Button
@@ -250,6 +254,24 @@ export function ListenInReader({
 }) {
   const { t } = useI18n();
   const playback = useContext(PodcastPlaybackContext);
+  const setPlayer = playback?.setPlayer;
+  // The reader can receive a new media version without any active library
+  // query. Never keep offering an old seek against the refreshed enclosure.
+  useLayoutEffect(() => {
+    if (!subscription || !setPlayer) return;
+    setPlayer((current) => {
+      if (
+        current?.subscription !== subscription ||
+        current.episode.id !== id ||
+        current.episode.transcriptId !== transcriptId
+      )
+        return current;
+      const label = current.page ? current.episode.title : title;
+      if (current.episode.mediaVersion === mediaVersion && current.episode.title === label) return current;
+      if (current.page) return { ...current, episode: { ...current.episode, mediaVersion } };
+      return { ...current, episode: { ...current.episode, mediaVersion, title: label } };
+    });
+  }, [setPlayer, id, subscription, transcriptId, mediaVersion, title]);
   if (!playback || !isPodcastIdentifier(id) || !subscription || !isPodcastIdentifier(subscription)) return null;
   const label = t(playback.player?.episode.id === id ? "Go to player" : "Listen");
   return (

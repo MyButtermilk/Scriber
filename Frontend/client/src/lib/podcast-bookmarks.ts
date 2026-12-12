@@ -84,8 +84,10 @@ function update(change: (entries: PodcastBookmark[]) => PodcastBookmark[]) {
       const next = JSON.stringify(entries.slice(0, maxBookmarks));
       if (next !== raw) window.localStorage.setItem(storageKey, next);
     }
+    return true;
   } catch {
     // Disabled or full web storage must never interrupt the stream.
+    return false;
   }
 }
 
@@ -108,20 +110,20 @@ export function readPodcastBookmark(media: PodcastMedia): PodcastBookmark | null
 }
 
 export function savePodcastBookmark(media: PodcastMedia, seconds: number, total: number) {
-  if (!Number.isFinite(seconds) || !Number.isFinite(total) || total <= 0) return;
+  if (!Number.isFinite(seconds) || !Number.isFinite(total) || total <= 0) return false;
   const identity = podcastMedia(media.subscriptionId, media.episodeId, media.mediaVersion);
-  if (!identity) return;
+  if (!identity) return false;
   const position = Math.floor(seconds);
   const duration = Math.round(total);
   if (!canBookmarkPodcastPosition(position, duration)) return forgetPodcastBookmark(media);
-  update((entries) => [
+  return update((entries) => [
     { ...identity, position, duration, savedAt: Date.now() },
     ...entries.filter((entry) => entry.episodeId !== identity.episodeId),
   ]);
 }
 
 export function forgetPodcastBookmark(media: PodcastMedia) {
-  update((entries) =>
+  return update((entries) =>
     entries.filter(
       (entry) =>
         entry.episodeId !== media.episodeId ||
