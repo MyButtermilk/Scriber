@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import * as playback from "@/contexts/PodcastPlaybackContext";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { PodcastNotificationBridge } from "./PodcastNotificationBridge";
 
@@ -35,7 +36,7 @@ function mount() {
       </Router>
     </QueryClientProvider>,
   );
-  return { location, invalidate };
+  return { location, invalidate, client };
 }
 
 function emit(message: ScriberWebSocketMessage) {
@@ -64,7 +65,7 @@ describe("PodcastNotificationBridge", () => {
   });
 
   it("announces a readable episode once and opens its transcript", () => {
-    const { location, invalidate } = mount();
+    const { location, invalidate, client } = mount();
     const ready: ScriberWebSocketMessage = {
       apiVersion: "1",
       type: "podcast_episode_ready",
@@ -75,8 +76,19 @@ describe("PodcastNotificationBridge", () => {
       title: "Understanding tomorrow",
       podcastTitle: "Thoughtful conversations",
     };
-    emit(ready);
-    emit(ready);
+    const notify = vi.spyOn(playback, "notifyPlayingEpisodeReady");
+    try {
+      emit({ ...ready, transcriptId: "../other" });
+      emit({ ...ready, subscriptionId: "" });
+      expect(notify).not.toHaveBeenCalled();
+      expect(toast).not.toHaveBeenCalled();
+      emit(ready);
+      emit(ready);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(client, ready);
+    } finally {
+      notify.mockRestore();
+    }
     expect(toast).toHaveBeenCalledTimes(1);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["/api/podcasts"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["/api/podcasts/episodes"] });

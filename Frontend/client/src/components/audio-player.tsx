@@ -1,4 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import { ChevronDown, Loader2, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
 
 import { useI18n } from "@/i18n";
@@ -23,6 +34,29 @@ interface AudioPlayerProps {
 }
 
 const rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+
+// Each mounted media element owns one clock. The timeline follows seconds,
+// the skip buttons only follow range boundaries. Keep the native timeupdate
+// callback at full precision for meeting segments and speaker previews.
+function createPlaybackClock() {
+  let time = 0;
+  const listeners = new Set<() => void>();
+  return {
+    read: () => time,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    update(seconds: number) {
+      const next = Math.floor(seconds);
+      if (next === time) return;
+      time = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
 
 // Publishers can move or split their seekable ranges during playback.
 // Read them at commit time, never from an earlier progress event.
@@ -65,7 +99,7 @@ function MediaSession({
   const { t, formatNumber } = useI18n();
   const localRef = useRef<HTMLAudioElement>(null);
   const ref = audioRef ?? localRef;
-  const [time, setTime] = useState(0);
+  const [position] = useState(createPlaybackClock);
   const [{ duration, start, end }, setTrack] = useState({ duration: 0, start: 0, end: 0 });
   const [playing, setPlaying] = useState(false);
   const [waiting, setWaiting] = useState(false);
@@ -144,16 +178,34 @@ function MediaSession({
   }
 
   const canSeek = !failed && end > start;
-  function seek(target: number) {
-    const media = ref.current;
-    if (!media || !canSeek || !Number.isFinite(target)) return;
-    const position = nearestSeekableTime(media.seekable, Math.min(target, duration));
-    if (position === undefined) return;
-    onUserAction?.();
-    media.currentTime = position;
-    setTime(Math.floor(media.currentTime));
-  }
+  const atStart = useSyncExternalStore(position.subscribe, () => position.read() <= start);
+  const atEnd = useSyncExternalStore(position.subscribe, () => {
+    const time = position.read();
+    return time >= end || (end < duration && time + 30 > end);
+  });
+  const seek = useCallback(
+    (target: number) => {
+      const media = ref.current;
+      if (!media || !canSeek || !Number.isFinite(target)) return;
+      const seconds = nearestSeekableTime(media.seekable, Math.min(target, duration));
+      if (seconds === undefined) return;
+      onUserAction?.();
+      media.currentTime = seconds;
+      position.update(media.currentTime);
+    },
+    [canSeek, duration, onUserAction, position, ref],
+  );
 
+  const rateOptions = useMemo(
+    () =>
+      rates.map((speed) => (
+        <option key={speed} value={speed}>
+          {formatNumber(speed)}×
+        </option>
+      )),
+    [formatNumber],
+  );
+  const volumeLabel = useMemo(() => formatNumber(volume, { style: "percent" }), [formatNumber, volume]);
   const toggleLabel = failed ? t("Retry playback") : playing ? t("Pause playback") : t("Play audio");
   const soundLabel = volume > 0 ? t("Mute") : t("Unmute");
   return (
@@ -171,7 +223,7 @@ function MediaSession({
         onDurationChange={updateTrack}
         onProgress={updateTrack}
         onTimeUpdate={({ currentTarget }) => {
-          setTime(Math.floor(currentTarget.currentTime));
+          position.update(currentTarget.currentTime);
           onTimeUpdate?.();
         }}
         onPlay={() => {
@@ -211,10 +263,10 @@ function MediaSession({
         <button
           type="button"
           className="audio-skip"
-          disabled={!canSeek || time <= start}
+          disabled={!canSeek || atStart}
           title={t("Back 15 seconds")}
           aria-label={t("Back 15 seconds")}
-          onClick={() => seek((ref.current?.currentTime ?? time) - 15)}
+          onClick={() => seek((ref.current?.currentTime ?? position.read()) - 15)}
         >
           <RotateCcw aria-hidden="true" />
           <span>15</span>
@@ -238,15 +290,15 @@ function MediaSession({
         <button
           type="button"
           className="audio-skip"
-          disabled={!canSeek || time >= end || (end < duration && time + 30 > end)}
+          disabled={!canSeek || atEnd}
           title={t("Forward 30 seconds")}
           aria-label={t("Forward 30 seconds")}
-          onClick={() => seek((ref.current?.currentTime ?? time) + 30)}
+          onClick={() => seek((ref.current?.currentTime ?? position.read()) + 30)}
         >
           <RotateCw aria-hidden="true" />
           <span>30</span>
         </button>
-        <AudioTimeline time={time} duration={duration} end={end} canSeek={canSeek} seek={seek} />
+        <AudioTimeline position={position} duration={duration} end={end} canSeek={canSeek} seek={seek} />
         <label className="audio-speed">
           <select
             aria-label={t("Playback speed")}
@@ -259,11 +311,7 @@ function MediaSession({
               media.playbackRate = media.defaultPlaybackRate;
             }}
           >
-            {rates.map((speed) => (
-              <option key={speed} value={speed}>
-                {formatNumber(speed)}×
-              </option>
-            ))}
+            {rateOptions}
           </select>
           <ChevronDown aria-hidden="true" />
         </label>
@@ -288,7 +336,7 @@ function MediaSession({
             step={0.05}
             value={volume}
             aria-label={t("Volume")}
-            aria-valuetext={formatNumber(volume, { style: "percent" })}
+            aria-valuetext={volumeLabel}
             onChange={(event) => {
               const media = ref.current;
               if (!media) return;
@@ -302,14 +350,14 @@ function MediaSession({
   );
 }
 
-function AudioTimeline({
-  time,
+const AudioTimeline = memo(function AudioTimeline({
+  position,
   duration,
   end,
   canSeek,
   seek,
 }: {
-  time: number;
+  position: ReturnType<typeof createPlaybackClock>;
   duration: number;
   end: number;
   canSeek: boolean;
@@ -318,7 +366,9 @@ function AudioTimeline({
   const { t } = useI18n();
   const drag = useRef<{ pointerId: number; target?: number } | null>(null);
   const [preview, setPreview] = useState<number | null>(null);
-  const displayed = preview ?? time;
+  const displayed = useSyncExternalStore(position.subscribe, () => preview ?? position.read());
+  const currentLabel = clock(displayed);
+  const durationLabel = useMemo(() => (duration ? clock(duration) : "–:––"), [duration]);
   const percent = (seconds: number) => `${duration ? Math.min(100, (100 * seconds) / duration) : 0}%`;
   const cancel = () => {
     drag.current = null;
@@ -326,7 +376,7 @@ function AudioTimeline({
   };
   return (
     <div className="audio-track" data-scrubbing={preview !== null}>
-      <span>{clock(displayed)}</span>
+      <span>{currentLabel}</span>
       <input
         type="range"
         min={0}
@@ -336,7 +386,7 @@ function AudioTimeline({
         style={{ "--played": percent(displayed), "--seekable": percent(end) } as CSSProperties}
         disabled={!canSeek}
         aria-label={t("Playback position")}
-        aria-valuetext={clock(displayed)}
+        aria-valuetext={currentLabel}
         onPointerDown={(event) => {
           if (event.button !== 0 || drag.current) return;
           drag.current = { pointerId: event.pointerId };
@@ -360,7 +410,7 @@ function AudioTimeline({
         onPointerCancel={cancel}
         onBlur={cancel}
       />
-      <span>{duration ? clock(duration) : "–:––"}</span>
+      <span>{durationLabel}</span>
     </div>
   );
-}
+});

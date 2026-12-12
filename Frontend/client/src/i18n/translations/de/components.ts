@@ -5,6 +5,7 @@ export const componentTranslations = {
   "Could not load the German interface.": "Die deutsche Oberfläche konnte nicht geladen werden.",
   "Help with {{setting}}": "Hilfe zu {{setting}}",
   "Pause playback": "Wiedergabe pausieren",
+  "Read along": "Mitlesen",
   "Try stopping again": "Erneut stoppen",
   "Retry playback": "Wiedergabe erneut versuchen",
   "Play audio": "Audio abspielen",

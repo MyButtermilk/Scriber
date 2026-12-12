@@ -1,8 +1,9 @@
-import { createRef } from "react";
+import { createRef, Profiler, useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { LocaleProvider } from "@/i18n";
+import * as duration from "@/lib/duration";
 import { AudioPlayer } from "./audio-player";
 
 function player() {
@@ -10,20 +11,23 @@ function player() {
   const onError = vi.fn();
   const onPlaying = vi.fn();
   const onTimeUpdate = vi.fn();
+  const commits = vi.fn();
   const element = (src: string) => (
     <LocaleProvider>
-      <AudioPlayer
-        src={src}
-        audioRef={ref}
-        label="Recording"
-        onPlaying={onPlaying}
-        onError={onError}
-        onTimeUpdate={onTimeUpdate}
-      />
+      <Profiler id="audio" onRender={commits}>
+        <AudioPlayer
+          src={src}
+          audioRef={ref}
+          label="Recording"
+          onPlaying={onPlaying}
+          onError={onError}
+          onTimeUpdate={onTimeUpdate}
+        />
+      </Profiler>
     </LocaleProvider>
   );
   const view = render(element("/audio/one"));
-  return { ...view, media: ref.current!, ref, element, onError, onPlaying, onTimeUpdate };
+  return { ...view, media: ref.current!, ref, element, onError, onPlaying, onTimeUpdate, commits };
 }
 
 function setDuration(media: HTMLAudioElement, seconds: number, end = seconds) {
@@ -36,6 +40,83 @@ function setDuration(media: HTMLAudioElement, seconds: number, end = seconds) {
 }
 
 describe("AudioPlayer", () => {
+  it.each([false, true])("isolates 80 time updates from the other controls (owner updates: %s)", (trackOwner) => {
+    const ref = createRef<HTMLAudioElement>();
+    const ticks = vi.fn();
+    function Owner() {
+      const [position, setPosition] = useState(0);
+      return (
+        <AudioPlayer
+          src="/audio/one"
+          audioRef={ref}
+          label="Recording"
+          onError={vi.fn()}
+          onTimeUpdate={() => {
+            ticks(position);
+            if (trackOwner) setPosition(ref.current!.currentTime);
+          }}
+        />
+      );
+    }
+    render(
+      <LocaleProvider>
+        <Owner />
+      </LocaleProvider>,
+    );
+    const media = ref.current!;
+    setDuration(media, 100);
+    media.currentTime = 1;
+    fireEvent.timeUpdate(media);
+    ticks.mockClear();
+    const numbers = vi.spyOn(Intl.NumberFormat.prototype as { readonly format: unknown }, "format", "get");
+    const timestamps = vi.spyOn(duration, "formatDurationLikeYoutube");
+    try {
+      for (let i = 1; i <= 80; ++i) {
+        media.currentTime = 1 + i / 4;
+        fireEvent.timeUpdate(media);
+      }
+      expect(ticks).toHaveBeenCalledTimes(80);
+      expect(ticks).toHaveBeenLastCalledWith(trackOwner ? 20.75 : 0);
+      expect({ controlNumbers: numbers.mock.calls.length, timestamps: timestamps.mock.calls.length }).toEqual({
+        controlNumbers: 0,
+        timestamps: 20,
+      });
+    } finally {
+      numbers.mockRestore();
+      timestamps.mockRestore();
+    }
+    expect(screen.getByRole("slider", { name: "Playback position" })).toHaveAttribute("aria-valuetext", "00:21");
+  });
+
+  it("does not repaint the scrub preview when playback ticks beneath it", () => {
+    const { media, onTimeUpdate, commits } = player();
+    setDuration(media, 100);
+    const slider = screen.getByRole("slider", { name: "Playback position" });
+    media.currentTime = 1;
+    fireEvent.timeUpdate(media);
+    fireEvent.pointerDown(slider, { pointerId: 7, button: 0 });
+    fireEvent.change(slider, { target: { value: "65" } });
+    const timestamps = vi.spyOn(duration, "formatDurationLikeYoutube");
+    commits.mockClear();
+    try {
+      for (let i = 1; i <= 40; ++i) {
+        media.currentTime = 1 + i / 4;
+        fireEvent.timeUpdate(media);
+      }
+      expect(onTimeUpdate).toHaveBeenCalledTimes(41);
+      expect(slider).toHaveAttribute("aria-valuetext", "01:05");
+      expect({ commits: commits.mock.calls.length, timestamps: timestamps.mock.calls.length }).toEqual({
+        commits: 0,
+        timestamps: 0,
+      });
+    } finally {
+      timestamps.mockRestore();
+    }
+    fireEvent.pointerCancel(slider, { pointerId: 7 });
+    expect(slider).toHaveAttribute("aria-valuetext", "00:11");
+    expect(media.currentTime).toBe(11);
+  });
+
   it("only enables seeking on finite tracks and clamps jumps at both ends", () => {
     const { media, onTimeUpdate } = player();
     const slider = screen.getByRole("slider", { name: "Playback position" });

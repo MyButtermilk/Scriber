@@ -1,9 +1,15 @@
-import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronUp, Headphones, X } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronUp, Headphones, X } from "lucide-react";
+import { Link } from "wouter";
 import { AudioPlayer, type PlaybackSettings } from "@/components/audio-player";
 import { Button } from "@/components/ui/button";
-import { PodcastPlaybackContext, type EpisodeProgress, type PodcastSource } from "@/contexts/PodcastPlaybackContext";
+import {
+  PodcastPlaybackContext,
+  usePlayingEpisodeUpdates,
+  type EpisodeProgress,
+  type PodcastSource,
+} from "@/contexts/PodcastPlaybackContext";
 import { useI18n } from "@/i18n";
 import { toast } from "@/hooks/use-toast";
 import { apiJson } from "@/lib/api-json";
@@ -11,6 +17,7 @@ import { apiUrl } from "@/lib/backend";
 import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
 import { isPodcastIdentifier } from "@/lib/podcast-types";
 import { usePodcastFeedback } from "@/hooks/use-podcast-feedback";
+import "@/styles/podcast-reader-link.css";
 
 function withProgress(source: PodcastSource, change: EpisodeProgress): PodcastSource {
   const stamp = new Date().toISOString();
@@ -36,29 +43,41 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
   const panel = useRef<HTMLElement>(null);
   const settings = useRef<PlaybackSettings | null>(null);
   const pendingPlayed = useRef(new Set<string>());
+  usePlayingEpisodeUpdates(player, setPlayer);
   const id = player?.episode.id;
   const reader = player?.episode.transcriptId;
   const inScope = path === "/podcasts" || (!!reader && path === `/transcript/${encodeURIComponent(reader)}`);
+  // The backend reserves an attempt ID before it has any words to read.
+  const canRead =
+    path === "/podcasts" &&
+    reader &&
+    isPodcastIdentifier(reader) &&
+    (player.episode.status === "completed" ||
+      player.episode.status === "summarizing" ||
+      (player.episode.status === "failed" && player.episode.failureKind === "summary"));
 
   useLayoutEffect(() => {
     if (!inScope && player) setPlayer(null);
   }, [inScope, player]);
 
-  function focusPlayback() {
+  const focusPlayback = useCallback(() => {
     panel.current?.querySelector<HTMLButtonElement>(".audio-toggle")?.focus({ preventScroll: true });
-  }
+  }, []);
   useLayoutEffect(() => {
     if (!id) return;
     focusPlayback();
     // Opening the dock can reduce the list's viewport below the selected row.
     document.querySelector(".podcast-episode[data-active]")?.scrollIntoView?.({ block: "nearest" });
-  }, [id]);
+  }, [id, focusPlayback]);
 
-  function listen(source: PodcastSource) {
-    if (source.episode.id === id) return focusPlayback();
-    setCompact(false);
-    setPlayer(source);
-  }
+  const listen = useCallback(
+    (source: PodcastSource) => {
+      if (source.episode.id === id) return focusPlayback();
+      setCompact(false);
+      setPlayer(source);
+    },
+    [id, focusPlayback],
+  );
 
   function close() {
     const trigger = document.querySelector<HTMLElement>(".podcast-episode[data-active] .episode-play, .reader-listen");
@@ -88,10 +107,12 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
   }
 
   const resizeLabel = t(compact ? "Expand player" : "Minimize player");
+  const playback = useMemo(
+    () => ({ player, setPlayer, listen, mark: progress.mutate, marking: progress.isPending }),
+    [player, listen, progress.mutate, progress.isPending],
+  );
   return (
-    <PodcastPlaybackContext.Provider
-      value={{ player, setPlayer, listen, mark: progress.mutate, marking: progress.isPending }}
-    >
+    <PodcastPlaybackContext.Provider value={playback}>
       {children}
       {inScope && player && (
         <section
@@ -100,13 +121,30 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
           data-compact={compact}
           ref={panel}
           onKeyDown={(event) => {
-            if (event.key === "Escape" && event.target instanceof HTMLButtonElement) close();
+            if (
+              event.key === "Escape" &&
+              (event.target instanceof HTMLButtonElement || event.target instanceof HTMLAnchorElement)
+            )
+              close();
           }}
           aria-label={t("Playback")}
         >
           <div className="podcast-player-inner">
             <h3 title={player.episode.title}>{player.episode.title}</h3>
             <div className="podcast-player-actions">
+              {canRead && (
+                <Button asChild size="sm" variant="ghost" className="podcast-reader-link">
+                  <Link
+                    href={`/transcript/${reader}`}
+                    state={{ fromTranscriptHistory: true }}
+                    aria-label={t("Read along")}
+                    title={t("Read along")}
+                  >
+                    <BookOpen aria-hidden="true" />
+                    <span>{t("Read along")}</span>
+                  </Link>
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 size="icon"
