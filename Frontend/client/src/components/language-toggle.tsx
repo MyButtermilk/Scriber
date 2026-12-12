@@ -14,14 +14,7 @@ export function LanguageToggle({ compact = false, className }: LanguageTogglePro
 
   if (!compact) {
     return (
-      <div
-        className={cn(
-          "flex h-10 min-w-0 flex-1 items-stretch rounded-lg border border-border bg-card p-0.5",
-          className,
-        )}
-        role="group"
-        aria-label={t("Language")}
-      >
+      <div className={cn("segmented-control h-10 flex-1", className)} role="group" aria-label={t("Language")}>
         {(["de", "en"] as const).map((option) => {
           const selected = locale === option;
           const optionLabel = option === "de" ? "Deutsch" : "English";
@@ -33,10 +26,7 @@ export function LanguageToggle({ compact = false, className }: LanguageTogglePro
             <button
               key={option}
               type="button"
-              className={cn(
-                "neu-nav-item min-w-0 flex-1 rounded-[6px] px-1 text-xs font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-sidebar",
-                selected ? "neu-nav-active text-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
+              className="min-w-0 text-xs"
               onClick={() => setLocale(option)}
               aria-label={ariaLabel}
               aria-pressed={selected}

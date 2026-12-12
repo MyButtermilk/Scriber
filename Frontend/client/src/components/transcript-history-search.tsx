@@ -63,13 +63,13 @@ export function TranscriptHistorySearch({
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
         aria-label={ariaLabel}
-        className="h-10 rounded-[inherit] border-0 bg-transparent pl-10 pr-9 text-sm shadow-none outline-none focus-visible:ring-0"
+        className="border-0 bg-transparent pl-10 pr-9 text-sm shadow-none outline-none focus-visible:ring-0"
       />
       {value ? (
         <button
           type="button"
           onClick={clearSearch}
-          className="absolute right-0 top-1/2 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-[10px] text-muted-foreground outline-none transition-[color,background-color,transform] hover:bg-foreground/[0.06] hover:text-foreground active:scale-95 focus-visible:ring-2 focus-visible:ring-ring/60"
+          className="absolute right-0 top-1/2 inline-flex w-10 -translate-y-1/2 items-center justify-center text-muted-foreground outline-none transition-[color,background-color,transform] hover:bg-foreground/[0.06] hover:text-foreground active:scale-95 focus-visible:ring-2 focus-visible:ring-ring/60"
           aria-label={clearLabel}
         >
           <X className="h-4 w-4" aria-hidden="true" />

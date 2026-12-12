@@ -60,7 +60,7 @@ export function TranscriptionHistoryToolbar({
           onValueChange={(value) => {
             if (value === "list" || value === "grid") onViewModeChange(value);
           }}
-          className="transcription-view-toggle"
+          className="segmented-control transcription-view-toggle"
           aria-label={t("Transcript history layout")}
         >
           <ToggleGroupItem value="list" aria-label={t("List view")} title={t("List view")}>

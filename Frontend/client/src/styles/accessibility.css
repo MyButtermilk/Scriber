@@ -19,7 +19,7 @@
 
   .neu-nav-active,
   .settings-nav a[aria-current],
-  .transcription-view-toggle button[data-state="on"],
+  .segmented-control > button[aria-pressed="true"],
   .ui-selection-toggle[data-state="on"],
   .t-check[aria-checked="true"],
   .recorder-trigger:enabled .recorder-disc,
@@ -77,7 +77,7 @@
   }
   .recorder-ribbon,
   .recorder-halo,
-  .transcription-view-toggle::before {
+  .segmented-control::before {
     display: none;
   }
   .meetings-page .meeting-start-bar {

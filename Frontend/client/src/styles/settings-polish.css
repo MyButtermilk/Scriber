@@ -73,7 +73,7 @@
 .settings-provider-filter button {
   min-width: 0;
   max-width: 100%;
-  border-radius: 0.65rem;
+  border-radius: var(--radius);
   border: 1px solid var(--line);
   background: hsl(var(--card));
   color: hsl(var(--foreground));
@@ -174,7 +174,7 @@
   max-height: min(23rem, 54dvh);
   background: hsl(var(--popover));
   color: hsl(var(--popover-foreground));
-  padding: 0.3rem;
+  padding: 5px;
   border: 1px solid var(--line);
   box-shadow: var(--floating-shadow);
   border-radius: 0.875rem;
@@ -305,11 +305,6 @@
 .settings-line-control [role="group"] {
   max-width: 100%;
 }
-.settings-line-control [data-state="on"] {
-  color: hsl(var(--primary));
-  background: var(--tint);
-  box-shadow: none;
-}
 .settings-line-control [data-state="on"],
 .settings-line-control [data-state="off"] {
   height: auto;
@@ -320,20 +315,10 @@
 #setting-mode .settings-line-control {
   width: 100%;
 }
-#setting-mode [role="radiogroup"] {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
-  border-radius: 0.875rem;
-  padding: 0.25rem;
-  background: hsl(var(--muted));
-}
 #setting-mode [role="radio"] {
   overflow-wrap: normal;
   height: 100%;
   padding: 0.375rem 0.25rem;
-}
-#setting-mode [aria-checked="true"] {
-  background: hsl(var(--card));
-  box-shadow: var(--surface-shadow);
 }
 .settings-autostop .settings-line-control {
   display: flex;
@@ -551,7 +536,7 @@
   gap: 0.625rem;
   padding: 0.75rem 0.625rem;
   text-align: left;
-  border-radius: inherit;
+  border-radius: calc(0.75rem - 1px);
   font-size: var(--font-size-ui-micro);
   color: hsl(var(--muted-foreground));
   line-height: 1.4;

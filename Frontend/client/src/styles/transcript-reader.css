@@ -124,7 +124,7 @@
   gap: 0.75rem;
   justify-content: flex-start;
   line-height: 1.4;
-  border-radius: 1rem;
+  border-radius: calc(var(--radius-card) - 1px);
 }
 [data-transcript-section-header] > h3 button:hover {
   text-decoration: none;
@@ -138,6 +138,7 @@
 }
 .reader-copy {
   flex: none;
+  border-radius: calc(var(--radius-card) - 0.5rem - 1px);
   color: hsl(var(--muted-foreground));
   font-size: var(--font-size-ui-caption);
 }

@@ -446,7 +446,7 @@ function LanguageSettings({ ctrl }: PanelProps) {
               if (value === "de" || value === "en") ctrl.setLocale(value);
             }}
             aria-label={t("Interface language")}
-            className="grid w-full grid-cols-2"
+            className="segmented-control w-full"
           >
             <ToggleGroupItem value="de" aria-label={t("Switch interface to German")} className="h-9 px-3 text-xs">
               Deutsch

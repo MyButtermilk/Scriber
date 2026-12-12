@@ -35,7 +35,7 @@
 .podcast-search input {
   padding-inline: 2.625rem;
   background: hsl(var(--card));
-  border-radius: 0.6875rem;
+  border-radius: var(--radius);
   text-overflow: ellipsis;
 }
 
@@ -224,8 +224,9 @@
 
 .podcast-subscription {
   width: 100%;
-  padding: 0.625rem;
-  border-radius: 0.8125rem;
+  --cover-inset: 0.5rem;
+  padding: calc(var(--cover-inset) - 1px);
+  border-radius: var(--radius-card);
   text-align: left;
   border: 1px solid transparent;
 }
@@ -255,6 +256,9 @@
   aspect-ratio: 1;
   border-radius: 21%;
   background: hsl(var(--muted));
+}
+.podcast-subscription .podcast-cover {
+  border-radius: calc(var(--radius-card) - var(--cover-inset));
 }
 .podcast-cover--header {
   width: 4.5rem;

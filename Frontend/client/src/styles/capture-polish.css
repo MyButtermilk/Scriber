@@ -104,6 +104,13 @@
   color: hsl(var(--primary));
 }
 
+.file-history-card,
+.file-queue-list {
+  --file-inset: 0.75rem;
+  --file-padding: calc(var(--file-inset) - 1px);
+  border-radius: var(--radius-panel);
+}
+
 .file-history-icon {
   grid-area: icon;
   display: grid;
@@ -111,7 +118,7 @@
   width: 2.625rem;
   height: 2.625rem;
   flex: none;
-  border-radius: 0.75rem;
+  border-radius: calc(var(--radius-panel) - var(--file-inset));
   color: hsl(var(--primary));
   background: hsl(var(--primary) / 0.09);
 }
@@ -127,12 +134,12 @@
 }
 
 .file-history-icon--media[data-kind="video"] {
-  color: hsl(224 47% 47%);
-  background: hsl(225 72% 62% / 0.12);
+  color: hsl(204 75% 37%);
+  background: hsl(203 84% 47% / 0.095);
 }
 
 .dark .file-history-icon--media[data-kind="video"] {
-  color: hsl(225 84% 78%);
+  color: hsl(202 86% 74%);
 }
 
 .file-history-icon--danger {
@@ -157,7 +164,6 @@
 .file-queue-list {
   border: 1px solid hsl(var(--border));
   background: hsl(var(--card));
-  border-radius: 0.875rem;
   box-shadow: var(--surface-shadow);
 }
 
@@ -166,7 +172,11 @@
   grid-template: "icon info buttons" auto / auto minmax(0, 1fr) auto;
   gap: 0.75rem;
   align-items: center;
-  padding: 0.875rem 1rem;
+  padding: var(--file-padding);
+}
+
+.file-queue-row .file-history-icon {
+  align-self: start;
 }
 
 .file-queue-row + .file-queue-row {
@@ -231,7 +241,7 @@
     "title title title" 1fr
     "meta meta actions" auto / auto minmax(0, 1fr) auto;
   gap: 0.625rem 0.75rem;
-  padding: 0.875rem 0.625rem 0.5rem 1rem;
+  padding: var(--file-padding);
 }
 
 .file-history-card .history-title,
@@ -255,7 +265,6 @@
 }
 
 [data-view="list"] > .file-history-card {
-  padding: 0.875rem 0.75rem 0.625rem 1rem;
   min-height: 0;
   align-items: center;
   grid-template:
@@ -271,7 +280,6 @@
 
 @container entry (min-width: 34rem) {
   [data-view="list"] > .file-history-card {
-    padding-block: 0.875rem;
     grid-template:
       "icon title date actions" auto
       "icon meta date actions" auto / auto minmax(0, 1fr) auto auto;

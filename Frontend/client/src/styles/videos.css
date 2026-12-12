@@ -11,7 +11,7 @@
   gap: 0.625rem 0.75rem;
   padding: clamp(1rem, 2cqi, 1.5rem);
   margin-bottom: 1.625rem;
-  border-radius: 1.125rem;
+  border-radius: var(--radius-panel);
   border: 1px solid hsl(var(--border));
   box-shadow: var(--surface-shadow);
   background: linear-gradient(110deg, hsl(15 86% 54% / 0.07), transparent 40%), hsl(var(--card));
@@ -48,7 +48,11 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  padding: 2px;
+  --field-inset: 3px;
+  padding: calc(var(--field-inset) - 1px);
+}
+.youtube-field :is(input, button) {
+  border-radius: calc(var(--radius) - var(--field-inset));
 }
 
 .youtube-field button {
@@ -104,12 +108,20 @@
   }
 }
 
+.youtube-history-card,
+.youtube-result-card {
+  --poster-inset: 0.625rem;
+  --poster-radius: calc(var(--radius-panel) - var(--poster-inset));
+  border-radius: var(--radius-panel);
+  padding: calc(var(--poster-inset) - 1px);
+}
+
 .video-frame {
   position: relative;
   aspect-ratio: 16 / 9;
   width: 100%;
   overflow: hidden;
-  border-radius: 0.625rem;
+  border-radius: var(--poster-radius);
   background: hsl(var(--muted));
 }
 
@@ -131,7 +143,7 @@
   background: hsl(216 32% 7% / 0.8);
   color: white;
   padding: 0.0625rem 0.375rem;
-  border-radius: 0.25rem;
+  border-radius: calc(var(--poster-radius) - 0.375rem);
 }
 
 .video-channel {
@@ -150,7 +162,6 @@
     "info info" 1fr
     "date actions" auto / minmax(0, 1fr) auto;
   gap: 0.625rem;
-  padding: 0.625rem;
 }
 
 .youtube-history-card > :is(.video-frame, .video-original) {
@@ -185,7 +196,6 @@
     "date date actions" auto / 31% minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.625rem;
-  padding: 0.75rem;
 }
 
 @container entry (min-width: 33rem) {
@@ -200,8 +210,9 @@
 
 @container entry (max-width: 22rem) {
   [data-view="list"] > .youtube-history-card .video-duration {
-    bottom: 2px;
-    right: 2px;
+    bottom: 0.25rem;
+    right: 0.25rem;
+    border-radius: calc(var(--poster-radius) - 0.25rem);
     font-size: 0.625rem;
   }
 }
@@ -211,7 +222,6 @@
   grid-template-columns: clamp(8rem, 18%, 11rem) minmax(0, 1fr) auto;
   gap: 1rem;
   align-items: center;
-  padding: 0.875rem;
 }
 
 .youtube-result-card h3 {
@@ -222,9 +232,13 @@
   user-select: text;
 }
 
+.youtube-history-card .history-actions button,
+.video-original {
+  border-radius: var(--poster-radius);
+}
+
 .video-original {
   position: relative;
-  border-radius: 0.625rem;
 }
 
 .video-original > svg {
@@ -234,7 +248,7 @@
   width: 1.5rem;
   height: 1.5rem;
   padding: 0.25rem;
-  border-radius: 0.375rem;
+  border-radius: calc(var(--poster-radius) - 0.375rem);
   color: white;
   background: hsl(216 32% 7% / 0.68);
 }

@@ -17,10 +17,10 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
+  --radius-sm: calc(var(--radius) - 0.25rem);
+  --radius-md: calc(var(--radius) - 0.125rem);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --radius-xl: calc(var(--radius) + 0.25rem);
 
   --color-background: hsl(var(--background));
   --color-foreground: hsl(var(--foreground));
@@ -66,10 +66,15 @@
   --text-ui-body-sm: var(--font-size-ui-body-sm);
   --text-ui-body: var(--font-size-ui-body);
 
-  --radius: 0.675rem;
+  --radius: 0.625rem;
 }
 
 :root {
+  /* Use the visible edge of a border when calculating an inset. */
+  --radius-group: calc(var(--radius) + 2px);
+  --radius-card: 1rem;
+  --radius-panel: 1.25rem;
+
   /* transitions.dev Refine + Polish motion scale. Match tokens by usage,
      rather than introducing one-off durations for each component. */
   --duration-stagger: 40ms;
@@ -530,7 +535,7 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   background: hsl(var(--card));
   box-shadow: var(--surface-shadow);
   border: 1px solid hsl(var(--border));
-  border-radius: 0.65rem;
+  border-radius: var(--radius);
   transition:
     border-color var(--duration-quick),
     box-shadow var(--duration-quick);
@@ -561,8 +566,7 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
 }
 
 .neu-nav-active,
-.neu-nav-active:hover,
-.ui-selection-toggle[data-state="on"] {
+.neu-nav-active:hover {
   color: hsl(var(--accent-foreground));
   background: hsl(var(--accent));
 }
@@ -575,7 +579,7 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
 .neu-recording-row {
   position: relative;
   background: hsl(var(--card));
-  border-radius: 1rem;
+  border-radius: var(--radius-card);
   border: 1px solid hsl(var(--border));
   box-shadow: var(--surface-shadow);
 }

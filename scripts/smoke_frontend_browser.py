@@ -9916,8 +9916,39 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
       concentric: gaps.every(gap=>Math.abs(gap-gaps[0])<0.1) && ring.height===ring.width && disc.height===disc.width
         && getComputedStyle(halo).borderRadius==='50%' && getComputedStyle(halo.parentElement).borderRadius==='50%'};
   }
+  // Check pairs which intentionally share a corner. DOMRect includes the
+  // outer border, so a one-pixel stroke must be part of the measured inset.
+  let nestedCorners=0;
+  const cornerErrors=[];
+  function checkCorner(frame, child) {
+    const outer=frame.getBoundingClientRect(), inner=child.getBoundingClientRect();
+    if (!outer.width || !inner.width || !inner.height) return;
+    const r = node=>parseFloat(getComputedStyle(node).borderTopLeftRadius);
+    const delta = r(frame)-r(child);
+    const x=Math.min(inner.left-outer.left,outer.right-inner.right);
+    const y=Math.min(inner.top-outer.top,outer.bottom-inner.bottom);
+    nestedCorners++;
+    if (Math.abs(delta-x)>0.25 || Math.abs(delta-y)>0.25) {
+      cornerErrors.push({child:child.className.slice(0,40),outer:r(frame),inner:r(child),x,y});
+    }
+  }
+  for(const item of document.querySelectorAll(
+    '.segmented-control > button, .transcript-history-search input, .youtube-field button, '+
+    '.video-duration, .podcast-subscription .podcast-cover, .meeting-open, .meeting-match-count button, .model-option'
+  )) checkCorner(item.parentElement, item);
+  for(const card of document.querySelectorAll('[data-view="grid"] > .history-card')) {
+    const art=card.querySelector('.video-frame, .file-history-icon');
+    if(art) checkCorner(card,art);
+  }
+  for(const controls of document.querySelectorAll('.transcription-history-controls')) {
+    const search=controls.querySelector('.transcript-history-search');
+    const toggle=controls.querySelector('.transcription-view-toggle');
+    if(search && toggle && Math.abs(search.offsetHeight-toggle.offsetHeight)>1) {
+      cornerErrors.push({controlHeights:[search.offsetHeight,toggle.offsetHeight]});
+    }
+  }
   return {
-    micRadii,
+    micRadii, nestedCorners, cornerErrors,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -9942,6 +9973,7 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
                 and state["overflow"] <= 2
                 and not state["clipped"]
                 and not state["clippedText"]
+                and not state["cornerErrors"]
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
             )

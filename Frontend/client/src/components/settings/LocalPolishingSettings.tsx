@@ -120,22 +120,13 @@ export function LocalPolishingSettings({
               : t("Cleanup uses the selected cloud model and custom prompt.")}
           </p>
         </div>
-        <div
-          className="grid grid-cols-2 rounded-xl border border-slate-200/90 bg-white/70 p-1 dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)]"
-          role="group"
-          aria-label={t("Processing engine")}
-        >
+        <div className="segmented-control" role="group" aria-label={t("Processing engine")}>
           <button
             type="button"
             aria-pressed={engine === "cloud"}
             disabled={!enabled}
             onClick={() => onEngineChange("cloud")}
-            className={cn(
-              "flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 text-[12px] font-semibold outline-none transition-[background-color,color,box-shadow,transform] active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-blue-500/60 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-              engine === "cloud"
-                ? "bg-slate-950 text-white shadow-sm dark:bg-slate-100 dark:text-slate-950"
-                : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800",
-            )}
+            className="min-h-9 text-ui-caption disabled:opacity-50"
           >
             <Cloud className="h-4 w-4" aria-hidden="true" />
             {t("Cloud")}
@@ -146,12 +137,7 @@ export function LocalPolishingSettings({
             disabled={!enabled || (!readySelectedModel && engine !== "local")}
             aria-describedby={!readySelectedModel && engine !== "local" ? "local-polishing-engine-hint" : undefined}
             onClick={() => onEngineChange("local")}
-            className={cn(
-              "flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 text-[12px] font-semibold outline-none transition-[background-color,color,box-shadow,transform] active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-blue-500/60 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-              engine === "local"
-                ? "bg-slate-950 text-white shadow-sm dark:bg-slate-100 dark:text-slate-950"
-                : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800",
-            )}
+            className="min-h-9 text-ui-caption disabled:opacity-50"
           >
             <Cpu className="h-4 w-4" aria-hidden="true" />
             {t("Local")}

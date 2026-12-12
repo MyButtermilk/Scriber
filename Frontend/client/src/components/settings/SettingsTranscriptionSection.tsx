@@ -591,7 +591,7 @@ function RecordingSettings({ ctrl }: PanelProps) {
                 role="radiogroup"
                 value={ctrl.recordingMode}
                 onValueChange={(value) => value && void ctrl.handleRecordingModeChange(value)}
-                className="grid w-full max-w-full grid-cols-2 rounded-lg bg-slate-100 p-1 dark:bg-[var(--live-well)]"
+                className="segmented-control w-full"
               >
                 <ToggleGroupItem value="start_stop" className="text-ui-caption">
                   {t("Toggle")}
