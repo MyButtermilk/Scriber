@@ -46,9 +46,8 @@ ROUTE_EXPECTATIONS: dict[str, list[str]] = {
         "Debug Console",
         "ui-debug-sample.log",
         "Debug console sample error",
-        "Clear logs",
-        "Auto scroll",
-        "Newest first",
+        "Support bundle",
+        "All levels",
     ],
     "/settings": ["Settings", "Microphone input", "Recording control"],
     "/transcript/mic-00001": ["Synthetic Recording 00002", "Summary", "Transcript"],
@@ -159,6 +158,7 @@ class FrontendSmokeBackend:
         self.file_uploads: list[dict[str, Any]] = []
         self.file_preparation_gate: asyncio.Event | None = None
         self.runtime_logs_count = 0
+        self.diagnostic_requests = 0
         self.youtube_search_requests: list[str] = []
         self.youtube_transcribe_requests: list[dict[str, Any]] = []
         self.autostart_enabled = False
@@ -322,6 +322,7 @@ class FrontendSmokeBackend:
         app.router.add_post("/api/youtube/transcribe", self.youtube_transcribe)
         app.router.add_post("/api/file/transcribe", self.file_transcribe)
         app.router.add_get("/api/runtime/logs", self.runtime_logs)
+        app.router.add_get("/api/runtime/post-processing-diagnostics", self.post_processing_diagnostics)
         app.router.add_delete("/api/runtime/logs", self.delete_runtime_logs)
         app.router.add_post("/api/runtime/support-bundle", self.support_bundle)
         app.router.add_get("/api/transcripts", self.transcripts)
@@ -1689,6 +1690,19 @@ class FrontendSmokeBackend:
                 "truncated": False,
             }
         )
+
+    async def post_processing_diagnostics(self, request: web.Request) -> web.Response:
+        self.diagnostic_requests += 1
+        latest = {
+            "status": "success",
+            "model": "offline-demo",
+            "durationMs": 127,
+            "rawChars": 214,
+            "processedChars": 195,
+            "promptChars": 91,
+            "maxOutputTokens": 2048,
+        }
+        return web.json_response({"apiVersion": "1", "items": [latest], "latest": latest, "count": 1, "limit": 8})
 
     async def delete_runtime_logs(self, request: web.Request) -> web.Response:
         self.runtime_logs_deleted = True
@@ -6513,8 +6527,12 @@ async def exercise_debug_console_interaction(
     *,
     backend: FrontendSmokeBackend,
     timeout_sec: float,
+    screenshot_dir: Path | None,
 ) -> dict[str, Any]:
     backend.support_bundle_count = 0
+    await click_visible_target(
+        cdp, label="show-log-settings", selector='button.debug-options[aria-expanded="false"]', timeout_sec=timeout_sec
+    )
     initial = await cdp.evaluate(
         r"""
 (() => {
@@ -6525,7 +6543,9 @@ async def exercise_debug_console_interaction(
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   return {
-    ok: text.includes('Debug console sample error'),
+    ok: text.includes('Debug console sample error') && text.includes('Clear logs')
+      && text.includes('Auto scroll') && text.includes('Newest first')
+      && dateInput?.value === today && newestSwitch?.getAttribute('aria-checked') === 'true',
     sticky: stickyRoot ? getComputedStyle(stickyRoot).position === 'sticky' : false,
     dateFilterToday: dateInput ? dateInput.value === today : false,
     newestFirst: newestSwitch ? newestSwitch.getAttribute('aria-checked') === 'true' : false,
@@ -6643,6 +6663,49 @@ async def exercise_debug_console_interaction(
 """,
     )
 
+    await click_visible_target(
+        cdp, label="hide-log-settings", selector='button.debug-options[aria-expanded="true"]', timeout_sec=timeout_sec
+    )
+    if backend.diagnostic_requests != 0:
+        raise RuntimeError("The closed diagnostic dialog requested post-processing details")
+    await click_visible_target(cdp, label="show-log-timings", selector="button.debug-timings", timeout_sec=timeout_sec)
+    timings = await wait_for_interaction_state(
+        cdp,
+        label="log-timings",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const panel = document.querySelector('.diagnostic-dialog');
+  return {ok: !!panel && panel.innerText.includes('offline-demo') && panel.innerText.includes('127 ms')
+    && panel.scrollWidth <= panel.clientWidth + 1
+    && panel.querySelectorAll('.diagnostic-samples dd').length === 3};
+})()
+""",
+    )
+    timings["requests"] = backend.diagnostic_requests
+    if screenshot_dir:
+        timings["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=screenshot_dir, label="log-timings", reset_scroll=False
+        )
+    await click_visible_target(
+        cdp, label="close-log-timings", selector=".diagnostic-dialog > button", text="Close", timeout_sec=timeout_sec
+    )
+    await click_visible_target(
+        cdp, label="filter-log-error", selector='button[data-level="error"]', timeout_sec=timeout_sec
+    )
+    errors = await wait_for_interaction_state(
+        cdp,
+        label="only-log-errors",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => ({ok: document.querySelectorAll('.debug-log-row').length === 1
+  && !!document.querySelector('.debug-log-row[data-level="error"]')}))()
+""",
+    )
+    await click_visible_target(
+        cdp, label="reset-log-level", selector='button[data-level="error"]', timeout_sec=timeout_sec
+    )
+
     filter_state = await wait_for_interaction_state(
         cdp,
         label="debug-refresh-controls-filter",
@@ -6659,10 +6722,10 @@ async def exercise_debug_console_interaction(
   }
   const text = document.body ? document.body.innerText : '';
   return {
-    ok: /1\s+VISIBLE\s+of 3 logs/i.test(text)
+    ok: /1 of 3 logs visible/i.test(text)
       && text.includes('Debug console sample warning')
       && !text.includes('Debug console sample error'),
-    hasOneEntry: /1\s+VISIBLE\s+of 3 logs/i.test(text),
+    hasOneEntry: /1 of 3 logs visible/i.test(text),
     hasWarningLog: text.includes('Debug console sample warning'),
     errorHidden: !text.includes('Debug console sample error')
   };
@@ -6850,7 +6913,7 @@ async def exercise_debug_console_interaction(
         r"""
 (() => {
   const button = Array.from(document.querySelectorAll('button'))
-    .find((node) => (node.textContent || '').includes('Clear view'));
+    .find((node) => node.getAttribute('aria-label') === 'Clear view');
   if (!button) return { ok: false, reason: 'missing clear button' };
   button.click();
   return { ok: true };
@@ -6877,8 +6940,25 @@ async def exercise_debug_console_interaction(
 })()
 """,
     )
+    await click_visible_target(
+        cdp, label="restore-log-view", selector=".debug-log-tools button", text="Restore view", timeout_sec=timeout_sec
+    )
+    restored = await wait_for_interaction_state(
+        cdp,
+        label="all-logs-restored",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => ({ok: document.querySelectorAll('.debug-log-row').length === 3
+  && !!document.querySelector('.debug-log-row[data-level="error"]')}))()
+""",
+    )
+    if backend.runtime_logs_deleted:
+        raise RuntimeError("View-only action erased the underlying log files")
     return {
         "name": "debug-console-actions",
+        "timings": timings,
+        "errorFilter": errors,
+        "restored": restored,
         "ok": True,
         "initial": initial,
         "refreshControls": refresh_controls,
@@ -8323,7 +8403,6 @@ async def exercise_mobile_route_layouts(
     for route in routes:
         await cdp.call("Page.navigate", {"url": f"{frontend_base_url}{route}"}, timeout=10)
         excluded_expected_text = {
-            "/debug": {"Copy visible", "Clear logs", "Support bundle"},
             "/transcript/mic-no-summary-smoke": {"Summarize"},
             "/transcript/mic-summary-failed-smoke": {"Summary generation failed", "Retry Summary"},
         }.get(route, set())
@@ -8990,6 +9069,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     interaction_checks.append(
                         await exercise_debug_console_interaction(
                             cdp,
+                            screenshot_dir=screenshot_dir,
                             backend=backend,
                             timeout_sec=args.page_timeout_sec,
                         )

@@ -96,11 +96,11 @@ export const coreTranslations = {
   "Adjust the active filters or refresh the runtime stream.":
     "Passe die aktiven Filter an oder aktualisiere den Laufzeitdatenstrom.",
   All: "Alle",
-  "All dates": "Alle Daten",
+  "All dates": "Alle Tage",
   "All sources": "Alle Quellen",
   "Auto refresh": "Automatisch aktualisieren",
   "Auto scroll": "Automatisch scrollen",
-  "Clear logs": "Logs löschen",
+  "Clear logs": "Protokolle löschen",
   "Clear logs failed: {{error}}": "Protokolle konnten nicht gelöscht werden: {{error}}",
   "Clear runtime logs?": "Laufzeitprotokolle löschen?",
   "Clear view": "Ansicht leeren",
@@ -199,6 +199,6 @@ export const coreTranslations = {
   "{{count}} warnings": "Warnungen: {{count}}",
   "{{filename}} was saved by the browser download manager.":
     "{{filename}} wurde vom Download-Manager des Browsers gespeichert.",
-  "{{visible}} of {{total}} logs visible": "Sichtbar: {{visible}}/{{total}}",
+  "{{visible}} of {{total}} logs visible": "{{visible}} von {{total}} Einträgen",
   YouTube: "YouTube",
 } satisfies TranslationCatalog;
