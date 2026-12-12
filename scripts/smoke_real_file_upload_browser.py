@@ -100,21 +100,32 @@ async def _exercise_file_recovery(
               const pending = cards.find(card => card.textContent.includes({json.dumps(pending_title)}));
               const failed = cards.find(card => card.textContent.includes({json.dumps(failed_title)}));
               const summary = cards.find(card => card.textContent.includes({json.dumps(summary_title)}));
-              const icon = pending?.querySelector('.file-history-icon')?.getBoundingClientRect();
-              const expectedIconSize = 3 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+              const artwork = pending?.querySelector('.file-history-icon');
+              if (!artwork) return {{ok: false}};
+              const icon = artwork.getBoundingClientRect();
+              const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+              const expectedIconSize = 3 * rem;
               const status = pending?.querySelector('.file-history-state');
               const badge = status?.getBoundingClientRect();
-              const card = pending?.getBoundingClientRect();
+              const card = pending.getBoundingClientRect();
+              // The icon and status now share one inset on every edge. Check the
+              // nested radii against the measured gap, including the card border.
+              const radius = node => parseFloat(getComputedStyle(node).borderTopLeftRadius);
+              const radiusGap = radius(pending) - radius(artwork);
+              const insets = [icon.left - card.left, icon.top - card.top, badge?.left - card.left,
+                  card.right - badge?.right, card.bottom - badge?.bottom];
               return {{
                 ok: icon?.width === expectedIconSize && icon?.height === expectedIconSize
-                  && badge?.top >= icon?.bottom + 10 && badge?.left >= card?.left + 15
-                  && badge?.right <= card?.right - 10 && badge?.bottom <= card?.bottom - 8
+                  && badge?.top >= icon.bottom + 10 && Math.abs(radiusGap - 0.75 * rem) < 0.25
+                  && insets.every(gap => Math.abs(gap - radiusGap) < 0.25)
                   && !!status?.innerText.trim() && status.scrollWidth <= status.clientWidth + 1
                   && !!failed?.querySelector('[data-transcript-retry]:enabled')
                   && !!summary?.querySelector('button[title] .lucide-rotate-ccw')
                   && cards.every(card => card.scrollWidth <= card.clientWidth + 1)
                   && document.documentElement.scrollWidth <= innerWidth + 1,
                 width: innerWidth, iconWidth: icon?.width, iconHeight: icon?.height,
+                insets, radiusGap,
+                gap: badge?.top - icon?.bottom, statusOverflow: status?.scrollWidth - status?.clientWidth,
                 summaryLabel: status?.textContent?.trim(),
                 horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1
               }};
