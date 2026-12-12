@@ -14,7 +14,7 @@ export function FileImportQueue({ items }: { items: FileUploadQueueItem[] }) {
         </h2>
         <p className="text-xs text-muted-foreground">{t("Two files at a time · you can add more anytime")}</p>
       </div>
-      <ul className="file-import-list divide-y divide-border/60 overflow-hidden rounded-[20px] border border-border/60">
+      <ul className="file-import-list divide-y divide-border/60 overflow-hidden rounded-[14px] border border-border">
         {visible.map((item) => {
           const failed = item.status === "failed";
           const preparing = item.status === "server_processing";
@@ -28,7 +28,7 @@ export function FileImportQueue({ items }: { items: FileUploadQueueItem[] }) {
             <li key={item.id} className="file-import-row px-4 py-4 md:px-5" data-status={item.status}>
               <div className="flex min-w-0 items-start gap-3.5">
                 <div
-                  className={`file-history-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${failed ? "text-destructive" : "text-primary"}`}
+                  className={`file-history-icon ${failed ? "file-history-icon--danger" : "file-history-icon--media"}`}
                 >
                   <Icon className="h-5 w-5" aria-hidden="true" />
                 </div>

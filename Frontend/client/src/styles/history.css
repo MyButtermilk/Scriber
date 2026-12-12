@@ -100,7 +100,6 @@
 }
 
 .history-card,
-.file-processing-card,
 .youtube-result-card {
   min-width: 0;
   border: 1px solid hsl(var(--border));
@@ -235,6 +234,37 @@
       "date meta actions" auto / auto minmax(0, 1fr) auto;
     gap: 0.375rem 1rem;
   }
+}
+
+.history-failure {
+  min-width: 0;
+  flex: 1 1 13rem;
+  cursor: default;
+  color: hsl(var(--destructive));
+}
+
+.history-failure[data-summary="true"] {
+  color: hsl(33 90% 34%);
+}
+
+.dark .history-failure[data-summary="true"] {
+  color: hsl(43 94% 69%);
+}
+
+.history-failure summary {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 36px;
+  max-width: 100%;
+  width: fit-content;
+  font-size: var(--font-size-ui-caption);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.history-failure[open] svg {
+  transform: rotate(90deg);
 }
 
 .history-actions {

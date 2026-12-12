@@ -31,12 +31,12 @@ export const transcriptionTranslations = {
   "Preparing audio…": "Audio wird vorbereitet…",
   "Video: only the extracted audio counts towards the transcription limit.":
     "Video: Für das Transkriptionslimit zählt nur die extrahierte Audiodatei.",
-  "Up to {{limit}} · large files are optimized automatically":
-    "Bis {{limit}} · große Dateien werden automatisch optimiert",
+  "Audio up to {{limit}} · large files are optimized automatically":
+    "Audio bis {{limit}} · große Dateien werden automatisch optimiert",
   "Large files are optimized automatically": "Große Dateien werden automatisch optimiert",
   "Files over {{threshold}} are optimized automatically before transcription.":
     "Dateien über {{threshold}} werden vor der Transkription automatisch optimiert.",
-  "Upload limits": "Upload-Limits",
+  "Upload limits": "Formate und Größenlimits",
   "Audio file": "Audiodatei",
   "Video file": "Videodatei",
   "Audio file exceeds the raw import limit.": "Die Audiodatei überschreitet das Importlimit vor der Optimierung.",
@@ -148,7 +148,11 @@ export const transcriptionTranslations = {
   "Browse files": "Dateien auswählen",
   "Clear file search": "Dateisuche löschen",
   "Choose a supported audio or video file.": "Wähle eine unterstützte Audio- oder Videodatei.",
-  "Choose audio or video": "Audio oder Video auswählen",
+  "File import": "Dateiimport",
+  "Release to import": "Zum Importieren loslassen",
+  "Drop audio or video here": "Audio oder Video hier ablegen",
+  "Supported formats": "Unterstützte Formate",
+  "Ctrl+O": "Strg+O",
   "Compressing {{file}}…": "{{file}} wird komprimiert …",
   "Could not load file transcripts": "Dateitranskripte konnten nicht geladen werden",
   "Drop in audio or video; Scriber prepares, transcribes, and summarizes it in a structured way.":
@@ -157,15 +161,14 @@ export const transcriptionTranslations = {
   "Failed to save transcript": "Transkript konnte nicht gespeichert werden",
   Failed: "Fehlgeschlagen",
   file: "Datei",
-  "File transcription": "Dateitranskription",
+  "File transcription": "Dateien transkribieren",
   "File uploaded": "Datei hochgeladen",
   files: "Dateien",
   "Files uploaded": "Dateien hochgeladen",
   "Media import": "Medienimport",
-  "MP3, M4A, WAV, FLAC, MP4, MOV and WebM · multiple files supported":
-    "MP3, M4A, WAV, FLAC, MP4, MOV und WebM · mehrere Dateien werden unterstützt",
+  "MP3, M4A, WAV, FLAC, MP4, MOV and more · multiple files allowed":
+    "MP3, M4A, WAV, FLAC, MP4, MOV und weitere · auch mehrere Dateien",
   "No files match “{{query}}”": "Keine Dateien entsprechen „{{query}}“",
-  "or drop them anywhere in this panel": "oder lege sie an einer beliebigen Stelle in diesem Bereich ab",
   "Preparing {{file}}…": "{{file}} wird vorbereitet …",
   "Preparing audio...": "Audio wird vorbereitet …",
   "Preparing audio": "Audio wird vorbereitet",
@@ -174,7 +177,7 @@ export const transcriptionTranslations = {
   "Preparing your transcript": "Dein Transkript wird vorbereitet",
   "local audio": "Lokales Audio",
   Processing: "Wird verarbeitet",
-  "Processing queue": "Verarbeitungswarteschlange",
+  "Processing queue": "In Bearbeitung",
   Queued: "In Warteschlange",
   "Queued (resumed)": "Erneut in Warteschlange",
   "Recent files": "Letzte Dateien",
@@ -187,13 +190,12 @@ export const transcriptionTranslations = {
     "Diese Datei ist größer als das aktuelle Importlimit von 2 GB.",
   "Transcription started…": "Transkription wurde gestartet …",
   "Upload failed": "Upload fehlgeschlagen",
-  "Upload file for transcription": "Datei zur Transkription hochladen",
+  "Upload file for transcription": "Dateien für die Transkription auswählen",
   "Uploading {{file}}…": "{{file}} wird hochgeladen …",
   unknown: "unbekannt",
   View: "Anzeigen",
   "View transcript {{title}}": "Transkript {{title}} anzeigen",
-  "You can leave this page while Scriber continues.":
-    "Du kannst diese Seite verlassen, während Scriber weiterarbeitet.",
+  "You can leave this page while Scriber continues.": "Scriber arbeitet im Hintergrund weiter.",
   "A new transcription attempt for “{{title}}” has been queued.":
     "Ein neuer Transkriptionsversuch für „{{title}}“ wurde eingereiht.",
   "Checking YouTube captions...": "YouTube-Untertitel werden geprüft …",

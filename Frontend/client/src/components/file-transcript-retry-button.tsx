@@ -181,11 +181,7 @@ export function FileTranscriptRetryButton({
         type="button"
         variant="outline"
         size="sm"
-        className={
-          compact
-            ? "h-7 min-w-0 max-w-full gap-1 rounded-full px-2.5 text-ui-micro"
-            : "min-w-0 max-w-full gap-1.5 rounded-full"
-        }
+        className={compact ? "min-w-0 max-w-full gap-1 px-2.5 text-ui-micro" : "min-w-0 max-w-full gap-1.5"}
         onClick={retry}
         disabled={state !== "idle"}
         aria-busy={state === "pending"}

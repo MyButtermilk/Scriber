@@ -135,7 +135,10 @@ Already implemented and should not be regressed:
   stale-row repair, summary-format semantics and rollback on projection errors.
 - Upload patches that change no field keep snapshot identity and do not notify
   subscribers. Preserve the server-processing transition after rounded 100%.
-  File history partitions depend on history data, not upload or copy UI state.
+  File intake owns progress updates. The queue subscribes to the unfiltered
+  file pages so Stop stays available during history searches. While the filter
+  is empty, both sections share the same query. Partition only on history
+  data changes, never on upload progress or clipboard feedback.
 - Meeting detail assembly validates existence once and reuses its SQLite
   connection for related collections instead of repeating helper lookups.
 - The native 10-ms Meeting Mic/System/AEC relay reuses decode, clean-output,

@@ -1,4 +1,5 @@
 import { memo, type ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { CopyActionButton } from "@/components/ui/copy-action-button";
 import { DeleteActionButton } from "@/components/ui/delete-action-button";
@@ -46,6 +47,25 @@ export const TranscriptHistoryDate = memo(function TranscriptHistoryDate({
     </time>
   );
 });
+
+export function HistoryFailure({ item, summary }: { item: TranscriptHistoryItem; summary: boolean }) {
+  const { t } = useI18n();
+  const reference = t("Reference: {{id}}", { id: item.id });
+  return (
+    <details className="history-failure" data-summary={summary} onClick={(event) => event.stopPropagation()}>
+      <summary>
+        <ChevronRight className="size-4 shrink-0" aria-hidden="true" />
+        {summary ? t("Summary failed") : t("Transcription failed")}
+      </summary>
+      <span
+        className="block cursor-text select-all break-all font-mono text-ui-micro text-muted-foreground"
+        title={reference}
+      >
+        {reference}
+      </span>
+    </details>
+  );
+}
 
 export function TranscriptHistoryActions({
   item,

@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { useFindShortcut } from "@/hooks/use-find-shortcut";
+import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { Search, X } from "lucide-react";
 
 import { Input } from "@/components/ui/input";
@@ -23,7 +23,7 @@ export function TranscriptHistorySearch({
   className,
 }: TranscriptHistorySearchProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const shortcut = useFindShortcut(() => {
+  const shortcut = useWorkspaceShortcut("F", () => {
     inputRef.current?.focus();
     inputRef.current?.select();
   });

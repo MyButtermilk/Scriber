@@ -5,18 +5,27 @@ import {
 } from "@/lib/transcript-processing";
 import { useCallback, useEffect, memo, useMemo, useSyncExternalStore } from "react";
 import { useDropzone } from "react-dropzone";
-import { AlertCircle, UploadCloud, FileAudio, FileVideoCamera, XCircle, Square, ArrowRight } from "lucide-react";
+import {
+  AlertCircle,
+  Clock,
+  FolderOpen,
+  LoaderCircle,
+  FileAudio,
+  FileVideoCamera,
+  XCircle,
+  Square,
+  ArrowRight,
+} from "lucide-react";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
-import { Card } from "@/components/ui/card";
+import { SectionHeading } from "@/components/ui/section-heading";
 import { FileImportQueue } from "@/components/file-import-queue";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { useQuery } from "@tanstack/react-query";
-import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { toast } from "@/hooks/use-toast";
 import { EmptyState } from "@/components/ui/empty-state";
 import {
+  HistoryFailure,
   TranscriptHistoryActions,
   TranscriptHistoryCard,
   TranscriptHistoryDate,
@@ -38,7 +47,7 @@ import {
   subscribeFileUpload,
   type FileUploadLocalizedText,
 } from "@/lib/file-upload-store";
-import type { SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { formatNumberNow, translateNow, useI18n } from "@/i18n";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 
@@ -51,6 +60,8 @@ const ACCEPTED_MEDIA = {
 const VIDEO_EXTENSIONS = new Set(ACCEPTED_MEDIA["video/*"]);
 const UPLOAD_EXTENSIONS = new Set(Object.values(ACCEPTED_MEDIA).flat());
 const PICKER_ACCEPT = [...UPLOAD_EXTENSIONS].join(",");
+
+const SUPPORTED_FORMATS = [...UPLOAD_EXTENSIONS].map((ext) => ext.slice(1).toUpperCase()).join(", ");
 
 function getFileExtension(fileName: string): string {
   const dotIndex = fileName.lastIndexOf(".");
@@ -115,37 +126,18 @@ function formatFileSizeLabel(value: string, formatNumber: ReturnType<typeof useI
 // status tiles keep their semantic colors.
 const FILE_STATUS_TILE_CLASSES: Record<TranscriptHistoryStatus, string> = {
   failed: "file-history-icon--danger",
-  summary_failed: "file-history-icon--danger",
+  summary_failed: "file-history-icon--warning",
   processing: "file-history-icon--progress",
   stopped: "file-history-icon--stopped",
   ready: "file-history-icon--media",
 };
 
-function FileHistoryIcon({
-  item,
-  status,
-  size,
-}: {
-  item: TranscriptHistoryItem;
-  status: TranscriptHistoryStatus;
-  size: "list" | "grid";
-}) {
-  const iconClassName = size === "grid" ? "h-6 w-6" : "h-5 w-5";
+function FileHistoryIcon({ item, status }: { item: TranscriptHistoryItem; status: TranscriptHistoryStatus }) {
+  const StatusIcon =
+    status === "failed" ? XCircle : status === "summary_failed" ? AlertCircle : status === "stopped" ? Square : null;
   return (
-    <div
-      className={`file-history-icon flex shrink-0 items-center justify-center ${
-        size === "grid" ? "h-12 w-12 rounded-[13px]" : "h-10 w-10 rounded-[12px]"
-      } ${FILE_STATUS_TILE_CLASSES[status]}`}
-    >
-      {status === "failed" ? (
-        <XCircle className={iconClassName} aria-hidden="true" />
-      ) : status === "summary_failed" ? (
-        <AlertCircle className={iconClassName} aria-hidden="true" />
-      ) : status === "stopped" ? (
-        <Square className={iconClassName} aria-hidden="true" />
-      ) : (
-        <FileMediaIcon item={item} className={`${iconClassName} stroke-[1.65px]`} />
-      )}
+    <div className={`file-history-icon ${FILE_STATUS_TILE_CLASSES[status]}`} data-kind={fileMediaKind(item)}>
+      {StatusIcon ? <StatusIcon aria-hidden="true" /> : <FileMediaIcon item={item} className="stroke-[1.65px]" />}
     </div>
   );
 }
@@ -153,174 +145,122 @@ function FileHistoryIcon({
 const FileCard = memo(function FileCard(props: TranscriptHistoryCardProps) {
   const { item, viewMode, onTranscriptChange } = props;
   const { formatNumber, t } = useI18n();
-  const historyStatus = transcriptHistoryStatus(item);
+  const status = transcriptHistoryStatus(item);
+  const compact = viewMode === "grid";
 
   return (
-    <TranscriptHistoryCard
-      {...props}
-      className={`file-history-card ${viewMode === "grid" ? "perf-scroll-grid h-full min-h-[192px]" : ""} rounded-[20px] p-4`}
-    >
-      {viewMode === "list" ? (
-        // List view
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 flex-1 items-center gap-4">
-            <FileHistoryIcon item={item} status={historyStatus} size="list" />
-            <div className="min-w-0 flex-1">
-              <h3>
-                <button
-                  type="button"
-                  className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14px] font-medium leading-[1.4] text-foreground outline-none transition-colors duration-200 group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 sm:min-h-0"
-                >
-                  {item.title}
-                </button>
-              </h3>
-              <div className="flex items-center gap-3 text-xs text-muted-foreground mt-1">
-                {item.channel && <span>{formatFileSizeLabel(item.channel, formatNumber)}</span>}
-                {item.channel && <span>•</span>}
-                <span>{item.duration}</span>
-                <span>•</span>
-                <TranscriptHistoryDate item={item} />
-              </div>
-              {(historyStatus === "failed" || historyStatus === "summary_failed") && (
-                <p className="mt-1 select-text break-all font-mono text-xs text-muted-foreground">
-                  {t("Reference: {{id}}", { id: item.id })}
-                </p>
-              )}
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {historyStatus === "processing" ? (
-              <Badge
-                variant="outline"
-                className="text-blue-600 border-blue-200 bg-blue-50 text-ui-micro flex items-center gap-1"
-              >
-                <span
-                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-current motion-safe:animate-pulse"
-                  aria-hidden="true"
-                />
-                {item.summaryStatus === "pending"
-                  ? t("Summarizing…")
-                  : localizedProcessingStep(item.step, "Processing", t, formatNumber)}
-              </Badge>
-            ) : historyStatus === "failed" ? (
-              <Badge variant="outline" className="text-red-600 border-red-200 bg-red-50 text-ui-micro">
-                {t("Failed")}
-              </Badge>
-            ) : historyStatus === "summary_failed" ? (
-              <TranscriptSummaryRetryButton
-                transcriptId={item.id}
-                transcriptTitle={item.title}
-                onComplete={onTranscriptChange}
-              />
-            ) : historyStatus === "stopped" ? (
-              <Badge variant="outline" className="text-yellow-600 border-yellow-200 bg-yellow-50 text-ui-micro">
-                {t("Stopped")}
-              </Badge>
-            ) : null}
-            {historyStatus === "failed" && <FileTranscriptRetryButton transcriptId={item.id} />}
-            <TranscriptHistoryActions {...props} />
-          </div>
-        </div>
-      ) : (
-        // Grid view
-        <div className="flex flex-col h-full">
-          <div className="flex items-start justify-between gap-3 mb-3">
-            <FileHistoryIcon item={item} status={historyStatus} size="grid" />
-            <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
-              {historyStatus === "processing" ? (
-                <Badge
-                  variant="outline"
-                  className="min-w-0 max-w-full text-blue-600 border-blue-200 bg-blue-50 text-ui-micro flex items-center gap-1"
-                  title={item.summaryStatus === "pending" ? t("Summarizing…") : undefined}
-                >
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-current motion-safe:animate-pulse"
-                    aria-hidden="true"
-                  />
-                  {item.summaryStatus === "pending" ? (
-                    <span className="min-w-0 truncate">{t("Summarizing")}</span>
-                  ) : null}
-                </Badge>
-              ) : historyStatus === "failed" ? (
-                <Badge variant="outline" className="text-red-600 border-red-200 bg-red-50 text-ui-micro">
-                  {t("Failed")}
-                </Badge>
-              ) : historyStatus === "summary_failed" ? (
-                <TranscriptSummaryRetryButton
-                  transcriptId={item.id}
-                  transcriptTitle={item.title}
-                  onComplete={onTranscriptChange}
-                  compact
-                />
-              ) : historyStatus === "stopped" ? (
-                <Badge variant="outline" className="text-yellow-600 border-yellow-200 bg-yellow-50 text-ui-micro">
-                  {t("Stopped")}
-                </Badge>
-              ) : null}
-            </div>
-          </div>
-          <h3 className="mb-2">
-            <button
-              type="button"
-              className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14px] font-medium leading-[1.35] text-foreground outline-none transition-colors duration-200 group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 sm:min-h-0"
-            >
-              {item.title}
-            </button>
-          </h3>
-          {(historyStatus === "failed" || historyStatus === "summary_failed") && (
-            <p
-              className="mb-2 select-text truncate font-mono text-[11px] text-muted-foreground"
-              title={t("Reference: {{id}}", { id: item.id })}
-            >
-              {t("Reference: {{id}}", { id: item.id })}
-            </p>
+    <TranscriptHistoryCard {...props} className="file-history-card">
+      <FileHistoryIcon item={item} status={status} />
+      <h3 className="history-title">
+        <button type="button" title={item.title}>
+          {item.title}
+        </button>
+      </h3>
+      <div className="history-meta">
+        {item.duration && (
+          <span className="inline-flex items-center gap-1.5 tabular-nums">
+            <Clock className="size-3.5" aria-hidden="true" />
+            {item.duration}
+          </span>
+        )}
+        {item.channel && <span className="truncate">{formatFileSizeLabel(t(item.channel), formatNumber)}</span>}
+      </div>
+      <TranscriptHistoryDate item={item} className="history-date tabular-nums" />
+      {status !== "ready" && (
+        <div className="file-history-state">
+          {status === "processing" && (
+            <span className="text-primary">
+              {item.summaryStatus === "pending"
+                ? t("Summarizing…")
+                : localizedProcessingStep(item.step, "Processing", t, formatNumber)}
+            </span>
           )}
-          <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-foreground/[0.06] pt-3">
-            <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-              <span className="shrink-0 tabular-nums">{item.duration}</span>
-              <span aria-hidden="true">•</span>
-              <span className="truncate">
-                <TranscriptHistoryDate item={item} />
-              </span>
-            </div>
-            <div className="flex shrink-0 items-center justify-end gap-1">
-              {historyStatus === "failed" && <FileTranscriptRetryButton transcriptId={item.id} compact />}
-              <TranscriptHistoryActions {...props} />
-            </div>
-          </div>
+          {(status === "failed" || status === "summary_failed") && (
+            <HistoryFailure item={item} summary={status === "summary_failed"} />
+          )}
+          {status === "failed" && <FileTranscriptRetryButton transcriptId={item.id} compact={compact} />}
+          {status === "stopped" && <span className="text-muted-foreground">{t("Stopped")}</span>}
+          {status === "summary_failed" && (
+            <TranscriptSummaryRetryButton
+              transcriptId={item.id}
+              transcriptTitle={item.title}
+              onComplete={onTranscriptChange}
+              compact={compact}
+            />
+          )}
         </div>
       )}
+      <TranscriptHistoryActions {...props} />
     </TranscriptHistoryCard>
   );
 });
 
-export default function FileTranscribe() {
+// The queue stays on the unfiltered query. React Query shares its pages
+// with Recent files until the user searches, without a second HTTP request.
+const FileProcessingQueue = memo(function FileProcessingQueue({
+  onView,
+  onStop,
+}: {
+  onView: (id: string) => void;
+  onStop: () => void;
+}) {
+  const { t, formatNumber } = useI18n();
+  const { items } = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "file", q: "" });
+  const processing = useMemo(() => items.filter((item) => item.status === "processing"), [items]);
+  if (!processing.length) return null;
+  return (
+    <section className="file-queue mb-6" aria-labelledby="file-processing-heading">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <SectionHeading
+          id="file-processing-heading"
+          title={t("Processing queue")}
+          count={formatNumber(processing.length)}
+          size="rail"
+        />
+        <p className="text-ui-caption text-muted-foreground">{t("You can leave this page while Scriber continues.")}</p>
+      </div>
+      <ul className="file-queue-list">
+        {processing.map((item) => (
+          <li key={item.id} className="file-queue-row">
+            <FileHistoryIcon item={item} status="processing" />
+            <div className="min-w-0">
+              <h3 className="truncate text-sm font-medium" title={item.title}>
+                {item.title}
+              </h3>
+              <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-ui-caption">
+                <span className="inline-flex items-center gap-1.5 text-primary">
+                  <LoaderCircle className="size-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
+                  {localizedProcessingStep(item.step, "Processing", t, formatNumber)}
+                </span>
+                {item.channel && (
+                  <span className="text-muted-foreground">{formatFileSizeLabel(t(item.channel), formatNumber)}</span>
+                )}
+              </p>
+            </div>
+            <div className="file-queue-actions">
+              <TranscriptStopButton transcriptId={item.id} compact onStop={onStop} />
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                aria-label={t("View transcript {{title}}", { title: item.title })}
+                onClick={() => onView(item.id)}
+              >
+                {t("View")} <ArrowRight aria-hidden="true" />
+              </Button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+});
+
+const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory: () => void }) {
   const { formatNumber, t } = useI18n();
   const uploadSnapshot = useSyncExternalStore(subscribeFileUpload, getFileUploadSnapshot, getFileUploadSnapshot);
   const isUploading = uploadSnapshot.status === "uploading" || uploadSnapshot.status === "server_processing";
-  const {
-    debouncedSearch,
-    searchPending,
-    searchValue: searchQuery,
-    setSearchValue: setSearchQuery,
-    setViewMode,
-    viewMode,
-  } = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
-
-  const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("file", viewMode);
-  const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "file", q: debouncedSearch });
-  const recentFromBackend = transcriptsQuery.items;
-  const settingsQuery = useQuery<SettingsResponse>({
-    queryKey: ["/api/settings"],
-    queryFn: async ({ signal }) => {
-      const res = await fetchWithTimeout(apiUrl("/api/settings"), { credentials: "include", signal }, 10_000);
-      if (!res.ok) throw new Error(t("Failed to load settings"));
-      return (await res.json()) as SettingsResponse;
-    },
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
-  });
-  const fileUploadLimits = settingsQuery.data?.fileUploadLimits;
+  const fileUploadLimits = useRecordingSettings()?.fileUploadLimits;
   const rawAudioLimit = fileUploadLimits?.rawAudioIngestMaxBytes;
   const compressionThresholdBytes =
     Number(fileUploadLimits?.compressionThresholdBytes) || DEFAULT_COMPRESSION_THRESHOLD_BYTES;
@@ -331,7 +271,7 @@ export default function FileTranscribe() {
     const audioMaxBytes = Number(fileUploadLimits?.audioMaxBytes) || 0;
     const audioLimitLabel = audioMaxBytes > 0 ? formatByteLimit(audioMaxBytes, formatNumber) : "";
     const summary = rawAudioLimit
-      ? t("Up to {{limit}} · large files are optimized automatically", {
+      ? t("Audio up to {{limit}} · large files are optimized automatically", {
           limit: formatByteLimit(rawAudioLimit, formatNumber),
         })
       : t("Large files are optimized automatically");
@@ -412,10 +352,12 @@ export default function FileTranscribe() {
     [compressionThresholdBytes, refreshHistory],
   );
 
-  const { getRootProps, getInputProps, isDragActive, fileRejections } = useDropzone({
+  const { getRootProps, getInputProps, open, isDragActive, fileRejections } = useDropzone({
     onDropAccepted: uploadFiles,
     accept: ACCEPTED_MEDIA,
     multiple: true,
+    noClick: true,
+    noKeyboard: true,
     minSize: 1,
     validator: (file) => {
       // During drag-enter the browser may expose only a DataTransferItem;
@@ -431,81 +373,49 @@ export default function FileTranscribe() {
       return null;
     },
   });
-
-  // Upload progress and copy/delete state must not rebuild the entire history
-  // or invalidate the virtualizer's row model.
-  const { processingItems, completedItems } = useMemo(() => {
-    const processingItems: TranscriptHistoryItem[] = [];
-    const completedItems: TranscriptHistoryItem[] = [];
-    for (const item of recentFromBackend) {
-      (item.status === "processing" ? processingItems : completedItems).push(item);
-    }
-    return { processingItems, completedItems };
-  }, [recentFromBackend]);
-
-  const renderHistoryItem = useCallback(
-    (item: TranscriptHistoryItem) => <FileCard {...cardProps(item)} />,
-    [cardProps],
-  );
+  const shortcut = useWorkspaceShortcut("O", open);
 
   return (
-    <div
-      className="app-page-shell transcription-page file-page px-4 py-5 md:px-6 md:py-6"
-      data-page-accent="file"
-      data-page-shell="file"
-    >
-      <PageIntro title={t("File transcription")} />
-
-      {/* The picker remains usable while imports run in the shared queue. */}
-      <div
-        {...getRootProps({
-          role: "button",
-          "aria-label": t("Upload file for transcription"),
-          "aria-describedby": "file-upload-formats file-upload-limits",
-        })}
-        className={`file-upload-shell mb-6 cursor-pointer group ${isDragActive ? "is-drag-active" : ""}`}
+    <>
+      <section
+        {...getRootProps({ role: "region", "aria-label": t("File import") })}
+        className="file-drop-panel"
+        data-dragging={isDragActive}
       >
         <input {...getInputProps({ accept: PICKER_ACCEPT })} />
-        <div
-          className={`file-upload-core flex items-center gap-5 p-6 md:p-7 ${isUploading ? "file-upload-compact" : "flex-col justify-center text-center"}`}
-        >
-          <div className="file-upload-mark flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl">
-            <UploadCloud className="h-7 w-7 stroke-[1.5px]" aria-hidden="true" />
-          </div>
-          <div className="min-w-0 space-y-1.5">
-            <p className="font-heading text-[19px] font-semibold tracking-[-0.02em]">
-              {isUploading ? t("Add more files") : t("Choose audio or video")}
-            </p>
-            <p id="file-upload-formats" className="text-xs leading-5 text-muted-foreground">
-              {t("MP3, M4A, WAV, FLAC, MP4, MOV and WebM · multiple files supported")}
-            </p>
-            <p
-              className={`file-upload-limits flex items-center gap-1 text-[11.5px] leading-5 text-muted-foreground ${isUploading ? "" : "justify-center"}`}
-            >
-              <span id="file-upload-limits">{uploadLimits.summary}</span>
-              {/* The tooltip lives inside the dropzone; keep its clicks from opening the picker. */}
-              <span
-                className="inline-flex"
-                onClick={(event) => event.stopPropagation()}
-                onKeyDown={(event) => event.stopPropagation()}
-              >
-                <InfoTooltip compact label={t("Upload limits")}>
-                  <ul className="file-upload-limits-details">
-                    {uploadLimits.details.map((detail) => (
-                      <li key={detail}>{detail}</li>
-                    ))}
-                  </ul>
-                </InfoTooltip>
-              </span>
-            </p>
-            <span className="file-upload-cta ui-cta mt-2 inline-flex h-10 items-center gap-2 px-4 text-xs font-semibold">
-              {t("Browse files")}
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </span>
-            <p className="text-[11px] text-muted-foreground">{t("or drop them anywhere in this panel")}</p>
+        <img src="/media-stack.svg" className="file-drop-art" alt="" width="176" height="132" draggable={false} />
+        <div className="file-drop-copy">
+          <h2 className="font-heading text-xl font-semibold tracking-tight">
+            {isDragActive ? t("Release to import") : isUploading ? t("Add more files") : t("Drop audio or video here")}
+          </h2>
+          <p id="file-upload-formats">{t("MP3, M4A, WAV, FLAC, MP4, MOV and more · multiple files allowed")}</p>
+          <div className="file-upload-limits">
+            <span id="file-upload-limits">{uploadLimits.summary}</span>
+            <InfoTooltip compact label={t("Upload limits")}>
+              <ul className="file-upload-limits-details">
+                {uploadLimits.details.map((detail) => (
+                  <li key={detail}>{detail}</li>
+                ))}
+                <li>
+                  {t("Supported formats")}: {SUPPORTED_FORMATS}
+                </li>
+              </ul>
+            </InfoTooltip>
           </div>
         </div>
-      </div>
+        <button
+          type="button"
+          className="file-open ui-cta"
+          aria-label={t("Upload file for transcription")}
+          aria-describedby="file-upload-formats file-upload-limits"
+          aria-keyshortcuts="Control+O Meta+O"
+          title={`${t("Browse files")} (${shortcut})`}
+          onClick={open}
+        >
+          <FolderOpen className="size-4" aria-hidden="true" />
+          {t("Browse files")}
+        </button>
+      </section>
       {fileRejections.length > 0 && (
         <ErrorShake active trigger={fileRejections}>
           <div
@@ -527,73 +437,50 @@ export default function FileTranscribe() {
         </ErrorShake>
       )}
       <FileImportQueue items={uploadSnapshot.items} />
+    </>
+  );
+});
 
-      {/* Processing Queue */}
-      {processingItems.length > 0 && (
-        <section className="mb-7 space-y-3" aria-labelledby="file-processing-heading">
-          <div className="flex flex-wrap items-end justify-between gap-2 px-1">
-            <div>
-              <div className="flex items-center gap-2.5">
-                <h2 id="file-processing-heading" className="font-heading text-[17px] font-semibold tracking-[-0.015em]">
-                  {t("Processing queue")}
-                </h2>
-                <span className="section-count-badge inline-flex h-6 min-w-6 items-center justify-center rounded-full px-2 text-[11px] font-semibold tabular-nums text-muted-foreground">
-                  {formatNumber(processingItems.length)}
-                </span>
-              </div>
-              <p className="mt-1 text-[12px] text-muted-foreground">
-                {t("You can leave this page while Scriber continues.")}
-              </p>
-            </div>
-          </div>
-          {processingItems.map((item) => (
-            <Card key={item.id} className="file-processing-card perf-scroll-item rounded-[20px] p-4">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
-                <div className="file-history-icon file-history-icon--media flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px]">
-                  <FileMediaIcon item={item} className="h-5 w-5 stroke-[1.65px]" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <span className="block truncate font-heading text-[14px] font-medium">{item.title}</span>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {item.channel ? formatFileSizeLabel(t(item.channel), formatNumber) : t("Preparing your transcript")}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 self-stretch sm:flex-nowrap sm:self-auto">
-                  <Badge
-                    variant="outline"
-                    className="inline-flex h-9 shrink-0 items-center gap-1.5 border-primary/20 bg-primary/[0.06] px-2.5 text-ui-micro leading-none text-primary"
-                  >
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-current motion-safe:animate-pulse"
-                      aria-hidden="true"
-                    />
-                    {localizedProcessingStep(item.step, "Processing", t, formatNumber)}
-                  </Badge>
-                  <TranscriptStopButton transcriptId={item.id} compact onStop={refreshHistory} />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-9 justify-center gap-2 text-muted-foreground hover:text-foreground"
-                    type="button"
-                    aria-label={t("View transcript {{title}}", { title: item.title })}
-                    onClick={() => navigateToTranscript(item.id)}
-                  >
-                    <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    {t("View")}
-                  </Button>
-                </div>
-              </div>
-            </Card>
-          ))}
-        </section>
-      )}
+export default function FileTranscribe() {
+  const { t } = useI18n();
+  const {
+    debouncedSearch,
+    searchPending,
+    searchValue: searchQuery,
+    setSearchValue: setSearchQuery,
+    setViewMode,
+    viewMode,
+  } = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
 
-      {/* History */}
-      <div className="transcription-history space-y-4">
+  const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("file", viewMode);
+  const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "file", q: debouncedSearch });
+  const recentFromBackend = transcriptsQuery.items;
+  const completedItems = useMemo(
+    () => recentFromBackend.filter((item) => item.status !== "processing"),
+    [recentFromBackend],
+  );
+  const historyCount = Math.max(0, transcriptsQuery.total - (recentFromBackend.length - completedItems.length));
+
+  const renderHistoryItem = useCallback(
+    (item: TranscriptHistoryItem) => <FileCard {...cardProps(item)} />,
+    [cardProps],
+  );
+
+  return (
+    <div
+      className="app-page-shell transcription-page file-page px-4 py-5 md:px-6 md:py-6"
+      data-page-accent="file"
+      data-page-shell="file"
+    >
+      <PageIntro title={t("File transcription")} />
+      <FileIntake refreshHistory={refreshHistory} />
+      <FileProcessingQueue onView={navigateToTranscript} onStop={refreshHistory} />
+
+      <div className="transcription-history space-y-3">
         <TranscriptionHistoryToolbar
           title={t("Recent files")}
-          total={transcriptsQuery.total}
-          itemLabel={transcriptsQuery.total === 1 ? t("file") : t("files")}
+          total={historyCount}
+          itemLabel={historyCount === 1 ? t("file") : t("files")}
           searchValue={searchQuery}
           onSearchChange={setSearchQuery}
           searchAriaLabel={t("Search file transcript history")}
@@ -620,6 +507,8 @@ export default function FileTranscribe() {
         >
           <VirtualTranscriptHistory
             items={completedItems}
+            estimateListRowHeight={92}
+            estimateGridRowHeight={188}
             viewMode={viewMode}
             getItemKey={transcriptHistoryItemKey}
             hasMore={transcriptsQuery.hasNextPage}

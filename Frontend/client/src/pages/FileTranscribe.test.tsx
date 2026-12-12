@@ -297,7 +297,7 @@ describe("File transcription recovery", () => {
         },
       },
     );
-    expect(screen.getByText("Up to 2 GB · large files are optimized automatically")).toBeVisible();
+    expect(screen.getByText("Audio up to 2 GB · large files are optimized automatically")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Upload limits" }));
     expect(await screen.findByRole("tooltip")).toHaveTextContent("OpenAI accepts audio up to 25 MB");
     const media = (name: string, size: number) =>
@@ -374,8 +374,9 @@ describe("File transcription recovery", () => {
       },
     );
     const upload = screen.getByRole("button", { name: "Upload file for transcription" });
-    const summary = screen.getByText("Up to 2 GB · large files are optimized automatically");
-    expect(upload).toContainElement(summary);
+    const summary = screen.getByText("Audio up to 2 GB · large files are optimized automatically");
+    expect(upload).toHaveAccessibleDescription(expect.stringContaining(summary.textContent ?? ""));
+    expect(upload).not.toContainElement(screen.getByRole("button", { name: "Upload limits" }));
     expect(screen.queryByText(/Microsoft MAI Transcribe/)).toBeNull();
     const openPicker = vi.spyOn(HTMLInputElement.prototype, "click");
     const info = screen.getByRole("button", { name: "Upload limits" });
@@ -387,7 +388,21 @@ describe("File transcription recovery", () => {
     expect(tooltip).toHaveTextContent("Files over 50 MB are optimized automatically before transcription.");
   });
 
-  it("stretches failed and completed grid cards evenly and keeps failure references single-line", () => {
+  it("opens the picker once with the keyboard and leaves it closed while another dialog is open", () => {
+    mount({ status: "completed" });
+    const picker = vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => undefined);
+    expect(fireEvent.keyDown(window, { key: "o", ctrlKey: true })).toBe(false);
+    expect(picker).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(window, { key: "o", ctrlKey: true, repeat: true });
+    const dialog = render(<div role="dialog" aria-modal="true" />);
+    expect(fireEvent.keyDown(window, { key: "o", ctrlKey: true })).toBe(true);
+    expect(picker).toHaveBeenCalledTimes(1);
+    dialog.unmount();
+    fireEvent.click(screen.getByRole("button", { name: "Upload file for transcription" }));
+    expect(picker).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps grid cards even and reveals the full reference without navigating", () => {
     view.mode = "grid";
     history.push({
       id: "ready-file",
@@ -405,7 +420,12 @@ describe("File transcription recovery", () => {
       expect(card.parentElement).toHaveClass("h-full");
     }
     const reference = screen.getByText("Reference: failed-file");
-    expect(reference).toHaveClass("truncate");
+    const details = screen.getByText("Transcription failed").closest("details");
+    expect(details).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByText("Transcription failed"));
+    expect(details).toHaveAttribute("open");
+    expect(reference).toBeVisible();
+    expect(navigate).not.toHaveBeenCalled();
     expect(reference).toHaveAttribute("title", "Reference: failed-file");
   });
 

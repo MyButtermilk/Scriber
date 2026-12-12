@@ -1648,12 +1648,14 @@ class FrontendSmokeBackend:
                 if index < len(LAYOUT_EXAMPLES.get(transcript_type, ())):
                     item["title"] = LAYOUT_EXAMPLES[transcript_type][index]
                     item.pop("preview", None)
+                    if transcript_type == "file":
+                        item["channel"] = f"{(index + 2) * 7}.4MB"
                     if transcript_type == "youtube":
                         item["channelTitle"] = item["channel"] = "Atelier für Gestaltung"
         if transcript_type == "file" and not query and offset == 0:
             processing_item = {
                 "id": "file-processing-smoke",
-                "title": "Synthetic File Processing",
+                "title": "Besprechung am See.m4a" if self.layout_examples else "Synthetic File Processing",
                 "date": "Today, 12:50",
                 "duration": "",
                 "status": "processing",
@@ -5634,7 +5636,7 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
   const root = document.querySelector('[data-history-virtualized="true"]');
   const button = document.querySelector('button[aria-label="Upload limits"]');
   const summary = document.getElementById('file-upload-limits')?.innerText || '';
-  if (!button || !summary.includes('Up to 2 GB')) return { ok: false, summary };
+  if (!button || !summary.includes('Audio up to 2 GB')) return { ok: false, summary };
   const details = document.getElementById(button.getAttribute('aria-describedby'))?.innerText;
   if (!details) {
     button.focus();
@@ -5781,8 +5783,10 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
   }
   const text = document.body ? document.body.innerText : '';
   const query = new URLSearchParams(window.location.search).get('q') || '';
+  const queueVisible = !!document.querySelector('button[aria-label="View transcript Synthetic File Processing"]');
   return {
-    ok: query === '00002'
+    queueVisible,
+    ok: query === '00002' && queueVisible
       && text.includes('Synthetic File 00002')
       && !text.includes('Synthetic File 00001'),
     query,

@@ -1,4 +1,4 @@
-import { useFindShortcut } from "@/hooks/use-find-shortcut";
+import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useParams, Link, useLocation } from "wouter";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
 import { TranscriptionBoundaryNotice } from "@/components/transcription-boundary-notice";
@@ -685,7 +685,7 @@ export default function TranscriptDetail() {
     findToggleRef.current?.focus();
   }, [findOpen]);
 
-  const findShortcut = useFindShortcut(openFind, canFindInTranscript);
+  const findShortcut = useWorkspaceShortcut("F", openFind, canFindInTranscript);
 
   useEffect(() => {
     if (activeMatchIndex < 0) return;
@@ -839,6 +839,7 @@ export default function TranscriptDetail() {
             </DropdownMenu>
             {transcript.status === "processing" && (
               <TranscriptStopButton
+                key={id}
                 transcriptId={id!}
                 onStop={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
               />
