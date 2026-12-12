@@ -157,7 +157,7 @@ export const componentTranslations = {
   No: "Nein",
   "No completed transcripts": "Keine abgeschlossenen Transkripte",
   "No files selected.": "Keine Dateien ausgewählt.",
-  "No files uploaded": "Noch keine Dateien hochgeladen",
+  "No file transcripts yet": "Noch keine Dateitranskripte",
   "No recordings yet": "Noch keine Aufnahmen",
   "Check plan or credits": "Abo/Guthaben prüfen",
   "Check settings": "Einstellungen prüfen",
@@ -290,12 +290,15 @@ export const componentTranslations = {
   Workflow: "Arbeitsablauf",
   Yes: "Ja",
   "YouTube Transcription": "YouTube-Transkription",
-  "Choose an audio or video file above to create a transcript.":
-    "Wähle oben eine Audio- oder Videodatei aus, um ein Transkript zu erstellen.",
-  "Search for a YouTube video or paste a URL to get started.":
-    "Suche oben nach einem Video oder füge einen YouTube-Link ein.",
-  "Use the microphone button to record your first transcript.":
-    "Starte oben deine erste Aufnahme mit der Mikrofontaste.",
+  "After you dictate, you can find, copy and export your text here.":
+    "Hier kannst du deine Diktate durchsuchen, kopieren und exportieren.",
+  "Transcripts appear here as soon as your files are processed.":
+    "Sobald deine Dateien verarbeitet sind, findest du hier die Transkripte.",
+  "Find a video above, then choose Transcribe to save its text here.":
+    "Suche ein Video und wähle „Transkribieren“, um den Text hier zu speichern.",
+  "Could not load older transcripts": "Ältere Transkripte konnten nicht geladen werden",
+  "Your loaded transcripts are still available.": "Die bereits geladenen Einträge bleiben verfügbar.",
+  "Show all": "Alle anzeigen",
   "{{count}} character": "{{count}} Zeichen",
   "{{count}} characters": "{{count}} Zeichen",
   "{{count}} field": "{{count}} Feld",

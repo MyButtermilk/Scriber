@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useRef, type RefObject } from "react";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { Search, X } from "lucide-react";
 
@@ -13,6 +13,7 @@ interface TranscriptHistorySearchProps {
   clearLabel: string;
   className?: string;
   shortcutEnabled?: boolean;
+  inputRef?: RefObject<HTMLInputElement | null>;
 }
 
 export function TranscriptHistorySearch({
@@ -23,8 +24,10 @@ export function TranscriptHistorySearch({
   clearLabel,
   className,
   shortcutEnabled = true,
+  inputRef: externalRef,
 }: TranscriptHistorySearchProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const localRef = useRef<HTMLInputElement>(null);
+  const inputRef = externalRef ?? localRef;
   const shortcut = useWorkspaceShortcut(
     "F",
     () => {

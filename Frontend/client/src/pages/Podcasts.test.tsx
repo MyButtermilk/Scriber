@@ -181,11 +181,16 @@ describe("Podcasts", () => {
           : { id: "new-subscription" },
     }));
     mount();
-    await screen.findByText("Your next good listen starts here");
+    await screen.findByText("Listen to podcasts and read along");
     fireEvent.change(screen.getByRole("textbox", { name: "Find a podcast" }), { target: { value: "A & B" } });
     expect(request).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     await screen.findByText("Search result");
+    expect(screen.queryByText("Listen to podcasts and read along")).toBeNull();
+    expect(screen.getByRole("switch", { name: "Transcribe new episodes automatically" })).toHaveAccessibleDescription(
+      /Provider charges may apply/,
+    );
+    expect(screen.getByRole("button", { name: "Subscribe" })).toHaveAccessibleDescription(/Provider charges may apply/);
     expect(request).toHaveBeenCalledWith("GET", "/api/podcasts/search?q=A%20%26%20B", undefined, {
       signal: expect.any(AbortSignal),
     });
@@ -312,10 +317,10 @@ describe("Podcasts", () => {
 
   it("explains background scope and provider costs through an accessible info control", async () => {
     mount();
-    await screen.findByText("Your next good listen starts here");
+    await screen.findByText("Listen to podcasts and read along");
     fireEvent.focus(screen.getByRole("button", { name: "How podcast subscriptions work" }));
     const tip = screen.getByRole("tooltip");
-    expect(within(tip).getByText(/while Scriber is running/)).toBeVisible();
+    expect(within(tip).getByText(/every 30 minutes while running/)).toBeVisible();
     expect(within(tip).getByText(/normal usage charges may apply/)).toBeVisible();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("tooltip")).toBeNull();
@@ -539,7 +544,7 @@ describe("Podcasts", () => {
   it("can subscribe to RSS without starting automatic processing", async () => {
     request.mockResolvedValue({ json: async () => ({ id: "e".repeat(32) }) });
     mount();
-    await screen.findByText("Your next good listen starts here");
+    await screen.findByText("Listen to podcasts and read along");
     const directory = screen.getByRole("textbox", { name: "Find a podcast" });
     fireEvent.change(directory, { target: { value: "local draft" } });
     fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
@@ -696,8 +701,10 @@ describe("Podcasts", () => {
 
   it("shows no overview at all without subscriptions", async () => {
     mount();
-    await screen.findByText("Your next good listen starts here");
+    await screen.findByText("Listen to podcasts and read along");
     expect(screen.queryByRole("region", { name: "Episode overview" })).toBeNull();
+    expect(screen.getByText(/Your provider may charge/)).toBeVisible();
+    expect(document.querySelector(".podcast-welcome img")).toBeNull();
   });
 
   it("loads covers through the local backend and falls back to the podcast mark", async () => {

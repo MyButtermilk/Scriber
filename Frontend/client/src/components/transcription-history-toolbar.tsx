@@ -1,3 +1,4 @@
+import type { RefObject } from "react";
 import { LayoutGrid, LayoutList } from "lucide-react";
 
 import { TranscriptHistorySearch } from "@/components/transcript-history-search";
@@ -11,6 +12,8 @@ import type { TranscriptHistoryViewMode } from "@/hooks/use-transcript-history-p
 interface TranscriptionHistoryToolbarProps {
   title: string;
   total: number;
+  searchRef?: RefObject<HTMLInputElement | null>;
+  showControls?: boolean;
   itemLabel: string;
   searchValue: string;
   onSearchChange: (value: string) => void;
@@ -25,6 +28,8 @@ export function TranscriptionHistoryToolbar({
   title,
   total,
   itemLabel,
+  searchRef,
+  showControls = true,
   searchValue,
   onSearchChange,
   searchAriaLabel,
@@ -34,12 +39,14 @@ export function TranscriptionHistoryToolbar({
   className,
 }: TranscriptionHistoryToolbarProps) {
   const { formatNumber, t } = useI18n();
+  if (!showControls) return <SectionHeading title={title} />;
   const formattedTotal = formatNumber(total);
   return (
     <header className={cn("transcription-history-toolbar", className)}>
       <SectionHeading title={title} count={formattedTotal} countLabel={`${formattedTotal} ${itemLabel}`} />
       <div className="transcription-history-controls">
         <TranscriptHistorySearch
+          inputRef={searchRef}
           value={searchValue}
           onChange={onSearchChange}
           placeholder={t("Search…")}

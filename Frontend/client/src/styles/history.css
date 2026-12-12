@@ -1,3 +1,48 @@
+.transcript-history-reveal > .query-error {
+  margin-block: 0.75rem;
+  scroll-margin-block: 0.875rem;
+}
+
+.history-empty {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  padding: clamp(1.5rem, 3.5vw, 3.125rem) 1rem;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  border-top: 1px solid hsl(var(--border) / 0.75);
+}
+.history-empty > svg {
+  flex: none;
+  width: 4.5rem;
+  color: hsl(var(--primary));
+}
+.history-empty > div {
+  min-width: 0;
+  max-width: 48ch;
+}
+.history-empty h3 {
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.history-empty p {
+  margin-top: 0.25rem;
+  color: hsl(var(--muted-foreground));
+}
+@media (width < 820px) {
+  .history-empty {
+    flex-direction: column;
+    text-align: center;
+    gap: 0.75rem;
+  }
+}
+
 .transcription-history-toolbar {
   container: history / inline-size;
   display: flex;

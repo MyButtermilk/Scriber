@@ -9,7 +9,6 @@ import {
   Loader2,
   MoreHorizontal,
   RefreshCw,
-  Rss,
   Trash2,
   X,
 } from "lucide-react";
@@ -81,18 +80,19 @@ function withProgress(episode: PodcastEpisode, body: EpisodeProgress): PodcastEp
   return { ...episode, readAt, playedAt, isUnread: episode.status === "completed" && !readAt && !playedAt };
 }
 
-function PodcastInfo() {
-  const { t } = useI18n();
+function PodcastInfo({ interval }: { interval?: number }) {
+  const { t, formatNumber } = useI18n();
   return (
     <InfoTooltip compact label={t("How podcast subscriptions work")}>
       <p>
         {t(
-          "New episodes are checked every 30 minutes while Scriber is running. Up to three episodes are transcribed and summarized at the same time.",
+          "Scriber checks for new episodes every {{minutes}} minutes while running. Up to three episodes can be processed at once.",
+          { minutes: formatNumber(interval ?? 30) },
         )}
       </p>
       <p>
         {t(
-          "A new subscription starts with the latest episode. Older episodes are available on demand. Your configured transcription and summary providers apply; their normal usage charges may apply.",
+          "Automatic transcription starts with the latest episode. You can transcribe older episodes individually. Your providers' normal usage charges may apply.",
         )}
       </p>
       <p>
@@ -312,7 +312,7 @@ export default function Podcasts() {
     <div className="app-page-shell podcasts-page" data-page-accent="podcasts" data-page-shell="podcasts">
       <PageIntro
         title={t("Podcasts")}
-        titleAccessory={<PodcastInfo />}
+        titleAccessory={<PodcastInfo interval={library.data?.refreshIntervalMinutes} />}
         actions={
           subscriptions.length > 0 && (
             <Button
@@ -333,6 +333,7 @@ export default function Podcasts() {
 
       <PodcastDirectory
         subscriptions={subscriptions}
+        libraryReady={library.isSuccess}
         pending={mutation.isPending}
         onSubscribe={subscribe}
         requestErrorMessage={requestErrorMessage}
@@ -350,21 +351,7 @@ export default function Podcasts() {
           <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
           {t("Loading podcasts…")}
         </div>
-      ) : !selected || !library.data ? (
-        <section className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border px-6 py-10 text-center">
-          <PodcastCover size="hero" hasArtwork={false} />
-          <h2 className="mt-5 text-lg font-medium">{t("Your next good listen starts here")}</h2>
-          <p className="mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
-            {t(
-              "Search for a podcast or paste its RSS feed. Subscribe once and let new episodes arrive with a transcript and summary.",
-            )}
-          </p>
-          <p className="mt-4 flex items-center gap-2 text-xs text-muted-foreground">
-            <Rss className="h-3.5 w-3.5" />
-            {t("No extra podcast account or API key needed")}
-          </p>
-        </section>
-      ) : (
+      ) : !selected || !library.data ? null : (
         <div className="podcast-library">
           <SubscriptionShelf
             library={library.data}

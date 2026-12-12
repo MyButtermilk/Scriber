@@ -80,6 +80,19 @@ def test_layout_smoke_covers_every_workspace_and_only_navigates_known_routes():
         smoke_frontend_browser.parse_args(["--layout", "en-light", "--routes", "//example.invalid"])
 
 
+def test_empty_library_layout_omits_detail_and_interaction_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark", "--items", "0"])
+    assert args.items == 0
+    assert set(args.routes) == {"/", "/file", "/youtube", "/meetings", "/podcasts", "/settings", "/debug"}
+    for extra in (
+        [],
+        ["--layout", "en-light", "--routes", "/meetings/example-0"],
+        ["--layout", "de-dark", "--connection-states"],
+    ):
+        with pytest.raises(SystemExit):
+            smoke_frontend_browser.parse_args(["--items", "0", *extra])
+
+
 def test_layout_end_only_applies_to_workspace_layouts() -> None:
     args = smoke_frontend_browser.parse_args(["--layout", "de-light", "--routes", "/settings", "--layout-end"])
     assert args.layout_end and args.routes == ["/settings"]

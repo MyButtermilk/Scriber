@@ -644,6 +644,9 @@ export const meetingsTranslations = {
   "Your existing meeting setup is unchanged. Refresh the calendar to try again.":
     "Deine bestehende Meeting-Konfiguration bleibt unverändert. Aktualisiere den Kalender, um es erneut zu versuchen.",
   "Your first meeting will appear here.": "Dein erstes Meeting wird hier angezeigt.",
+  "Record a meeting or import existing audio to review it here.":
+    "Nimm ein Meeting auf oder importiere eine vorhandene Aufnahme.",
+  "No matching meetings in the loaded list": "Kein Treffer in den geladenen Meetings",
   "Your microphone": "Dein Mikrofon",
   "Your notes remain separate from generated outputs.": "Deine Notizen bleiben von erzeugten Ergebnissen getrennt.",
   "Your recording is saved every 30 seconds and can continue for up to 5 hours. The final transcript starts after you stop.":

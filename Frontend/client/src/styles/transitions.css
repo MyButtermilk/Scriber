@@ -1,15 +1,3 @@
-.empty-state-container {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 1.125rem;
-  padding: 2rem 1.25rem;
-  font-size: 0.875rem;
-  line-height: 1.5;
-  border-block: 1px solid hsl(var(--border) / 0.75);
-}
-
-/* transitions.dev: text states swap */
 .t-text-swap {
   display: inline-block;
   transform: translateY(0);

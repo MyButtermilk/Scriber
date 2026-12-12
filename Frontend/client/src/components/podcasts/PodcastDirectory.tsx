@@ -11,13 +11,20 @@ import { PodcastCover } from "./PodcastCover";
 
 interface PodcastDirectoryProps {
   subscriptions: PodcastLibrary["subscriptions"];
+  libraryReady: boolean;
   pending: boolean;
   onSubscribe: (feedUrl: string, autoProcess: boolean, reset: () => void) => void;
   requestErrorMessage: (error: Error) => string;
 }
 
 // Keep typing and directory responses independent of the episode list and stream.
-export function PodcastDirectory({ subscriptions, pending, onSubscribe, requestErrorMessage }: PodcastDirectoryProps) {
+export function PodcastDirectory({
+  subscriptions,
+  libraryReady,
+  pending,
+  onSubscribe,
+  requestErrorMessage,
+}: PodcastDirectoryProps) {
   const { t, formatNumber } = useI18n();
   const [query, setQuery] = useState("");
   const [submitted, setSubmitted] = useState("");
@@ -107,6 +114,7 @@ export function PodcastDirectory({ subscriptions, pending, onSubscribe, requestE
           className="podcast-submit"
           disabled={rss ? pending || !feedUrl.trim() : query.trim().length < 2 || search.isFetching}
           aria-label={t(rss ? "Subscribe" : "Search")}
+          aria-describedby={rss ? "podcast-subscription-note" : undefined}
         >
           {(!rss && search.isFetching) || (rss && pending) ? (
             <Loader2 className="motion-safe:animate-spin" aria-hidden="true" />
@@ -129,13 +137,34 @@ export function PodcastDirectory({ subscriptions, pending, onSubscribe, requestE
           <span>{t(rss ? "Cancel" : "Add RSS feed")}</span>
         </Button>
       </form>
+      {libraryReady && !subscriptions.length && !submitted && !rss && (
+        <div className="podcast-welcome" data-empty-library>
+          <div className="podcast-welcome-art" aria-hidden="true">
+            {["Wave", "Radio", "Sound"].map((title) => (
+              <PodcastCover key={title} title={title} size="hero" hasArtwork={false} />
+            ))}
+          </div>
+          <h2>{t("Listen to podcasts and read along")}</h2>
+          <p>{t("Search by title or creator, or add a public RSS feed.")}</p>
+          <p>
+            {t(
+              "When you subscribe, choose whether to transcribe new episodes automatically. Your provider may charge for transcription and summaries.",
+            )}
+          </p>
+        </div>
+      )}
       {(rss || !!results?.length) && (
         <div className="podcast-subscribe-options">
           <label>
-            <Switch checked={automatic} onCheckedChange={setAutomatic} disabled={pending} />
+            <Switch
+              aria-describedby="podcast-subscription-note"
+              checked={automatic}
+              onCheckedChange={setAutomatic}
+              disabled={pending}
+            />
             {t("Transcribe new episodes automatically")}
           </label>
-          <p>
+          <p id="podcast-subscription-note" role="status">
             {automatic
               ? t("Starts with the latest episode. Provider charges may apply.")
               : t("You decide which episodes to transcribe.")}
@@ -172,6 +201,7 @@ export function PodcastDirectory({ subscriptions, pending, onSubscribe, requestE
                     variant={subscribed ? "ghost" : "outline"}
                     size="sm"
                     disabled={subscribed || pending}
+                    aria-describedby={subscribed ? undefined : "podcast-subscription-note"}
                     onClick={() => subscribe(result.feedUrl)}
                   >
                     {subscribed ? <Check aria-hidden="true" /> : <Plus aria-hidden="true" />}

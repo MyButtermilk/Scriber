@@ -12,11 +12,7 @@ import { RecordingHeader } from "@/components/live-mic/RecordingHeader";
 import { RecordingPreferences } from "@/components/live-mic/RecordingPreferences";
 import { LiveTranscript } from "@/components/live-mic/LiveTranscript";
 import { SoundRibbon } from "@/components/live-mic/SoundRibbon";
-import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
-import { VirtualTranscriptHistory } from "@/components/virtual-transcript-history";
-import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
-import { EmptyState } from "@/components/ui/empty-state";
 import { useQueryClient } from "@tanstack/react-query";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
@@ -744,18 +740,10 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 });
 
 export default function LiveMic() {
-  const { t } = useI18n();
-  const {
-    debouncedSearch,
-    searchPending,
-    searchValue: searchQuery,
-    setSearchValue: setSearchQuery,
-    setViewMode,
-    viewMode,
-  } = useTranscriptHistoryPanelState({ defaultViewMode: "grid" });
+  const filters = useTranscriptHistoryPanelState({ defaultViewMode: "grid" });
+  const { debouncedSearch, viewMode } = filters;
   const { cardProps, refreshHistory } = useTranscriptHistoryActions("mic", viewMode);
   const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "mic", q: debouncedSearch });
-  const transcripts = transcriptsQuery.items;
   const historyLocalDay = new Date().toDateString();
   const historyReferenceTime = useMemo(() => {
     void historyLocalDay;
@@ -780,48 +768,13 @@ export default function LiveMic() {
       <LiveMicStage onSessionFinished={refreshHistory} />
 
       <section className="live-mic-history mt-7 space-y-3 pb-2">
-        <TranscriptionHistoryToolbar
-          title={t("Recent recordings")}
-          total={transcriptsQuery.total}
-          itemLabel={transcriptsQuery.total === 1 ? t("recording") : t("recordings")}
-          searchValue={searchQuery}
-          onSearchChange={setSearchQuery}
-          searchAriaLabel={t("Search recording history")}
-          clearSearchLabel={t("Clear recording search")}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-        />
-
         <TranscriptHistoryPanel
-          viewMode={viewMode}
-          isLoading={transcriptsQuery.isLoading}
-          isUpdating={searchPending || transcriptsQuery.isPlaceholderData}
-          isError={transcriptsQuery.isError}
-          isEmpty={transcripts.length === 0}
-          searchTerm={debouncedSearch}
-          errorTitle={t("Could not load recordings")}
-          errorDescription={t("Please retry loading your recording history.")}
-          onRetry={() => void transcriptsQuery.refetch()}
-          noMatchesState={
-            <p className="py-8 text-center text-muted-foreground">
-              {t("No recordings match “{{query}}”", { query: debouncedSearch })}
-            </p>
-          }
-          emptyState={<EmptyState type="mic" />}
-        >
-          <VirtualTranscriptHistory
-            items={transcripts}
-            viewMode={viewMode}
-            getItemKey={transcriptHistoryItemKey}
-            getItemGroup={getTranscriptHistoryGroup}
-            estimateListRowHeight={88}
-            estimateGridRowHeight={192}
-            hasMore={transcriptsQuery.hasNextPage}
-            isLoadingMore={transcriptsQuery.isFetchingNextPage}
-            onLoadMore={transcriptsQuery.fetchNextPage}
-            renderItem={renderHistoryItem}
-          />
-        </TranscriptHistoryPanel>
+          source="mic"
+          filters={filters}
+          query={transcriptsQuery}
+          getItemGroup={getTranscriptHistoryGroup}
+          renderItem={renderHistoryItem}
+        />
       </section>
     </div>
   );

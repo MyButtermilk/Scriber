@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { CalendarClock, CalendarDays, FileAudio, Radio, Trash2 } from "lucide-react";
+import { useRef, useState } from "react";
+import { CalendarDays, FileAudio, Radio, Trash2 } from "lucide-react";
+import { EmptyState } from "@/components/ui/empty-state";
 import { TranscriptHistorySearch } from "@/components/transcript-history-search";
 import { Button } from "@/components/ui/button";
 import { SectionHeading } from "@/components/ui/section-heading";
@@ -23,6 +24,7 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
     meetings,
   } = ctrl;
   const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
   const filter = query.trim().toLocaleLowerCase();
   const results = !filter
     ? meetings
@@ -59,6 +61,7 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
           <TranscriptHistorySearch
             value={query}
             onChange={setQuery}
+            inputRef={searchRef}
             placeholder={t("Filter by title…")}
             ariaLabel={t("Filter saved meetings")}
             clearLabel={t("Clear search")}
@@ -92,12 +95,23 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
             </Button>
           </div>
         )}
-        {!meetingsQuery.isLoading && !meetingsQuery.isError && meetings.length === 0 && (
-          <div className="empty-state-container col-span-full">
-            <CalendarClock className="size-6 shrink-0" aria-hidden="true" />
-            {t("Your first meeting will appear here.")}
-          </div>
-        )}
+        {!meetingsQuery.isLoading &&
+          !meetingsQuery.isError &&
+          !results.length &&
+          (filter ? (
+            <EmptyState
+              title={t("No matching meetings in the loaded list")}
+              onReset={() => {
+                setQuery("");
+                searchRef.current?.focus();
+              }}
+            />
+          ) : (
+            <EmptyState
+              title={t("Your first meeting will appear here.")}
+              description={t("Record a meeting or import existing audio to review it here.")}
+            />
+          ))}
         {results.map((meeting) => {
           const untitled = isAutoMeetingTitle(meeting.title);
           const displayTitle = meetingDisplayTitle(meeting.title, t);

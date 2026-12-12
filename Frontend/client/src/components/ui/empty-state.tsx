@@ -1,50 +1,50 @@
-import { Mic, Youtube, UploadCloud, FileText } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
 
 interface EmptyStateProps {
-  type: "mic" | "youtube" | "file" | "transcript";
-  title?: string;
+  title: string;
   description?: string;
+  onReset?: () => void;
 }
 
-const iconMap = {
-  mic: Mic,
-  youtube: Youtube,
-  file: UploadCloud,
-  transcript: FileText,
-};
-
-const defaultContent = {
-  mic: {
-    title: "No recordings yet",
-    description: "Use the microphone button to record your first transcript.",
-  },
-  youtube: {
-    title: "No videos transcribed",
-    description: "Search for a YouTube video or paste a URL to get started.",
-  },
-  file: {
-    title: "No files uploaded",
-    description: "Choose an audio or video file above to create a transcript.",
-  },
-  transcript: {
-    title: "Transcript not found",
-    description: "This transcript may have been deleted or doesn't exist.",
-  },
-};
-
-export function EmptyState({ type, title, description }: EmptyStateProps) {
+export function EmptyState({ title, description, onReset }: EmptyStateProps) {
   const { t } = useI18n();
-  const Icon = iconMap[type];
-  const content = defaultContent[type];
-
   return (
-    <div className="empty-state-container">
-      <Icon aria-hidden="true" className="size-6 shrink-0 text-muted-foreground" />
-      <div>
-        <h3 className="font-semibold text-balance">{t(title || content.title)}</h3>
-        <p className="mt-1 text-muted-foreground text-pretty">{t(description || content.description)}</p>
+    <div className="history-empty" data-history-empty={onReset ? "filtered" : "new"}>
+      <svg
+        viewBox="0 0 80 68"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M8 16h6m-3-3v6m53-6h8m-4-4v8" opacity=".48" />
+        <rect
+          x="17"
+          y="13"
+          width="36"
+          height="44"
+          rx="6"
+          transform="rotate(-12 35 35)"
+          fill="currentColor"
+          opacity=".15"
+        />
+        <rect x="24" y="9" width="36" height="44" rx="6" fill="hsl(var(--card))" />
+        <path d="M32 20h15M32 27h20M32 34h10" opacity=".65" />
+        <circle cx="56" cy="45" r="13" fill="hsl(var(--card))" />
+        {onReset ? <path d="m66 55 6 6M52 41l8 8m0-8-8 8" /> : <path d="M56 38v7l5 3" />}
+      </svg>
+      <div role={onReset ? "status" : undefined}>
+        <h3>{title}</h3>
+        {description && <p>{description}</p>}
       </div>
+      {onReset && (
+        <Button type="button" variant="outline" size="sm" onClick={onReset}>
+          {t("Show all")}
+        </Button>
+      )}
     </div>
   );
 }

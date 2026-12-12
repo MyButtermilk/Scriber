@@ -129,6 +129,7 @@ class FrontendSmokeBackend:
         self.websockets: set[web.WebSocketResponse] = set()
         self.session_token_required = False
         self.health_ready = True
+        self.fail_older_recordings = False
         self.session_token = "smoke-session-token"
         self.transcript_detail_counts: dict[str, int] = {}
         self.transcript_exports: list[dict[str, str]] = []
@@ -446,13 +447,14 @@ class FrontendSmokeBackend:
                 "attentionCount": 1,
             }
             for index, (title, author) in enumerate(shows, 1)
+            if self.item_count
         ]
         return web.json_response(
             {
                 "subscriptions": subscriptions,
                 "newCount": 0,
-                "unreadCount": len(shows),
-                "attentionCount": len(shows),
+                "unreadCount": len(subscriptions),
+                "attentionCount": len(subscriptions),
                 "activeCount": 0,
                 "refreshIntervalMinutes": 60,
                 "cacheLimitBytes": 0,
@@ -619,7 +621,7 @@ class FrontendSmokeBackend:
 
     async def meetings(self, request: web.Request) -> web.Response:
         items = [self._meeting_summary()] if self.meeting else []
-        if self.layout_examples and not items:
+        if self.layout_examples and self.item_count and not items:
             now = datetime.now(UTC)
             items = [
                 {
@@ -1732,6 +1734,8 @@ class FrontendSmokeBackend:
         offset = max(0, int(request.query.get("offset", "0") or "0"))
         limit = max(1, min(100, int(request.query.get("limit", "50") or "50")))
         query = (request.query.get("q", "") or "").strip().lower()
+        if self.fail_older_recordings and transcript_type == "mic" and offset:
+            return web.json_response({"message": "Synthetic history interruption"}, status=503)
 
         indexes: list[int] = [
             index
@@ -1755,7 +1759,7 @@ class FrontendSmokeBackend:
                         item["channel"] = f"{(index + 2) * 7}.4MB"
                     if transcript_type == "youtube":
                         item["channelTitle"] = item["channel"] = "Atelier für Gestaltung"
-        if transcript_type == "file" and not query and offset == 0:
+        if self.item_count and transcript_type == "file" and not query and offset == 0:
             processing_item = {
                 "id": "file-processing-smoke",
                 "title": "Besprechung am See.m4a" if self.layout_examples else "Synthetic File Processing",
@@ -8820,7 +8824,7 @@ async def inspect_token_required_browser_state(
     .filter((message) => String(message).includes('WebSocket error'));
   return {
     ok: !!document.querySelector('[data-connection-state="session"]') && !document.querySelector('main')
-      && text.includes('Open Scriber on your desktop') && text.includes('desktop session token') && websocketErrors.length <= 2,
+      && text.includes('Open Scriber on your desktop') && text.includes('desktop session token') && websocketErrors.length === 0,
     hasOfflineBanner: !!document.querySelector('[data-connection-state="session"]'),
     hasTokenMessage: text.includes('desktop session token'),
     websocketErrorCount: websocketErrors.length,
@@ -8870,7 +8874,7 @@ LAYOUT_PAGES = {
             "updates",
         )
     },
-    "/podcasts": "main audio, main [data-page-shell='podcasts'] article",
+    "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
 }
@@ -9153,7 +9157,10 @@ async def inspect_connection_states(
             + "const phase=document.querySelector('[data-connection-state]')?.dataset.connectionState;"
             + "return {ok:Boolean("
             + condition
-            + "), phase, route:location.pathname, focused:document.activeElement?.tagName}; })()",
+            + "), phase, route:location.pathname, focused:document.activeElement?.tagName,"
+            + "retryTop:document.querySelector('main .query-error')?.getBoundingClientRect().top,"
+            + "retryBottom:document.querySelector('main .query-error button')?.getBoundingClientRect().bottom,"
+            + "height:innerHeight}; })()",
         )
 
     async def capture(label: str, width: int) -> None:
@@ -9186,6 +9193,8 @@ async def inspect_connection_states(
     await check("starting", "phase === 'starting' && !document.querySelector('main')")
     await capture("starting", args.widths[0])
     await check("startup-recovery", "phase === 'unavailable' && document.querySelector('.connection-screen button')")
+    if backend.websockets or backend.request_log or backend.transcript_detail_counts:
+        raise RuntimeError("The workspace started requesting transcripts or a socket during startup")
     for width in args.widths:
         await size(width)
         await capture("unavailable", width)
@@ -9216,6 +9225,52 @@ async def inspect_connection_states(
     backend.health_ready = True
     await cdp.evaluate("window.dispatchEvent(new Event('focus'))")
     await check("reconnected-reader", "!phase && " + same_field)
+    if backend.item_count > 100:
+        backend.fail_older_recordings = True
+        await cdp.call("Page.navigate", {"url": base_url + "/?view=list"})
+        await check("recent-recordings", "document.querySelector('[data-history-id=mic-00000]')")
+        await cdp.evaluate("""(() => {
+          const viewport = document.querySelector('[data-app-scroll-container]');
+          viewport.scrollTo({top: viewport.scrollHeight, behavior:'instant'});
+        })()""")
+        await check(
+            "older-recordings-failed",
+            "document.querySelector('[data-history-id=mic-00099]') && document.querySelector('main .query-error button')",
+        )
+        await check(
+            "page-retry-in-view",
+            "document.querySelector('main .query-error button').getBoundingClientRect().bottom <= innerHeight",
+        )
+        await capture_page_screenshot(cdp, output_dir=output, label="older-unavailable", reset_scroll=False)
+        backend.fail_older_recordings = False
+        await click_visible_target(
+            cdp, label="Retry older recordings", selector="main .query-error button", timeout_sec=args.page_timeout_sec
+        )
+        await check(
+            "older-recordings-recovered",
+            "!document.querySelector('main .query-error') && document.querySelector('[data-history-id=mic-00100]')",
+        )
+        await click_visible_target(
+            cdp,
+            label="Search recordings",
+            selector="main .transcript-history-search input",
+            timeout_sec=args.page_timeout_sec,
+        )
+        await cdp.call("Input.insertText", {"text": "NoMatchingRecording" * 10})
+        await check("no-recording-matches", "document.querySelector('[data-history-empty=filtered] button')")
+        await capture_page_screenshot(cdp, output_dir=output, label="no-matches", reset_scroll=False)
+        await click_visible_target(
+            cdp,
+            label="Reset filter",
+            selector="[data-history-empty=filtered] button",
+            timeout_sec=args.page_timeout_sec,
+        )
+        await check(
+            "filter-reset",
+            "document.activeElement.matches('.transcript-history-search input') "
+            "&& !document.activeElement.value && document.querySelector('[data-history-id=mic-00000]') "
+            "&& !new URLSearchParams(location.search).has('q')",
+        )
     await cdp.call("Page.navigate", {"url": base_url + "/missing-page"})
     await check("missing-route", "document.querySelector('.workspace-message a')")
     await capture("missing", args.widths[0])
@@ -9225,7 +9280,13 @@ async def inspect_connection_states(
     for width in args.widths:
         await size(width)
         await capture("session", width)
-    return {"ok": all(item["ok"] for item in samples), "samples": samples, "selectionPreserved": True}
+    return {
+        "ok": all(item["ok"] for item in samples),
+        "samples": samples,
+        "selectionPreserved": True,
+        "noEarlyWorkspaceRequests": True,
+        "historyRetryAndReset": backend.item_count > 100,
+    }
 
 
 async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: str) -> dict[str, Any]:
@@ -9289,6 +9350,8 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
+    emptyLibrary: !!document.querySelector('main [data-history-empty="new"], main [data-empty-library]')
+      && !document.querySelector('main .transcript-history-search, main .transcription-view-toggle'),
     viewportHeight: viewport.clientHeight, pageHeight: root.scrollHeight,
     clippedText: controls.filter(node => {
       const box = node.getBoundingClientRect();
@@ -9312,6 +9375,8 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
             state["screenshot"] = await capture_page_screenshot(
                 cdp, output_dir=output, label=f"{slug}-{width}-{args.layout}"
             )
+            if not args.items and route in {"/", "/file", "/youtube", "/meetings", "/podcasts"}:
+                state["ok"] = state["ok"] and state["emptyLibrary"] and not state["mountedHistoryCards"]
             samples.append({"route": route, **state})
     return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
 
@@ -9733,7 +9798,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Inspect controls at the bottom of long pages instead of the initial viewport.",
     )
     parser.add_argument("--widths", nargs="+", type=int, choices=sorted(LAYOUT_HEIGHTS), default=[1280, 960, 390])
-    parser.add_argument("--items", type=int, default=120)
+    parser.add_argument("--items", type=int, default=120, help="History items, or 0 for an empty --layout workspace.")
     parser.add_argument("--browser", default="")
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--startup-timeout-sec", type=float, default=30.0)
@@ -9761,7 +9826,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "/youtube",
                 "/podcasts",
                 "/settings",
-                "/transcript/file-00001",
+                *(["/transcript/file-00001"] if args.items else []),
                 "/debug",
             ]
         )
@@ -9771,7 +9836,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("Layout inspection is a separate browser run")
     else:
         args.routes = parse_routes(args.routes or "")
-    args.items = max(1, int(args.items))
+    if args.items < 0 or (args.items == 0 and (not args.layout or args.connection_states or args.auxiliary_windows)):
+        parser.error("Use --items 0 only for empty workspace layouts")
+    if not args.items and any(route.startswith(("/transcript/", "/meetings/")) for route in args.routes):
+        parser.error("An empty workspace has no detail pages")
     return args
 
 

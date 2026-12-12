@@ -52,7 +52,7 @@ vi.mock("@/hooks/use-transcript-history-query", () => ({
   useTranscriptHistoryQuery: () => ({
     items: history,
     total: history.length,
-    hasNextPage: true,
+    hasNextPage: history.length > 0,
     fetchNextPage: loadMore,
   }),
 }));
@@ -455,6 +455,15 @@ describe("Live Mic render isolation", () => {
   });
 
   it("typing a history search does not re-render the recording stage", () => {
+    setHistoryViewport();
+    history.push({
+      id: "history-1",
+      title: "Meeting notes",
+      type: "mic",
+      status: "completed",
+      date: "2026-10-06",
+      duration: "1:00",
+    });
     mount();
     vi.mocked(useBackendActions).mockClear();
     vi.mocked(TranscriptionHistoryToolbar).mockClear();

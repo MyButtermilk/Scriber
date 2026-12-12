@@ -12,7 +12,6 @@ import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { toast } from "@/hooks/use-toast";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { EmptyState } from "@/components/ui/empty-state";
 import { QueryErrorState } from "@/components/ui/query-error-state";
 import { useUrlQueryState } from "@/hooks/use-url-query-state";
 import {
@@ -23,13 +22,10 @@ import {
 } from "@/components/transcript-history-card";
 import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { PageIntro } from "@/components/page-intro";
-import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
 import { TranscriptSummaryRetryButton } from "@/components/transcript-summary-retry-button";
 import { TranscriptStopButton } from "@/components/transcript-stop-button";
 import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
-import { VirtualTranscriptHistory } from "@/components/virtual-transcript-history";
-import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
 import {
   prependTranscriptHistoryItem,
   transcriptHistoryQueryKey,
@@ -285,14 +281,8 @@ export default function Youtube() {
     parse: (raw) => (raw === "likes" || raw === "views" ? raw : "date"),
   });
   const queryClient = useQueryClient();
-  const {
-    debouncedSearch: debouncedHistorySearch,
-    searchPending,
-    searchValue: historySearch,
-    setSearchValue: setHistorySearch,
-    setViewMode,
-    viewMode,
-  } = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
+  const filters = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
+  const { debouncedSearch: debouncedHistorySearch, viewMode } = filters;
 
   useEffect(
     () => () => {
@@ -331,7 +321,6 @@ export default function Youtube() {
     type: "youtube",
     q: debouncedHistorySearch,
   });
-  const recentVideos = transcriptsQuery.items;
 
   const changeSearch = (value: string) => {
     setQuery(value);
@@ -635,48 +624,13 @@ export default function Youtube() {
       )}
 
       <div className="transcription-history space-y-3">
-        <TranscriptionHistoryToolbar
-          title={t("Recent videos")}
-          total={transcriptsQuery.total}
-          itemLabel={transcriptsQuery.total === 1 ? t("video") : t("videos")}
-          searchValue={historySearch}
-          onSearchChange={setHistorySearch}
-          searchAriaLabel={t("Search YouTube transcript history")}
-          clearSearchLabel={t("Clear YouTube history search")}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-        />
-
         <TranscriptHistoryPanel
-          className="w-full py-2"
-          viewMode={viewMode}
-          isLoading={transcriptsQuery.isLoading}
-          isUpdating={searchPending || transcriptsQuery.isPlaceholderData}
-          isError={transcriptsQuery.isError}
-          isEmpty={recentVideos.length === 0}
-          searchTerm={debouncedHistorySearch}
-          errorTitle={t("Could not load recent videos")}
-          errorDescription={t("Please retry loading your YouTube transcript history.")}
-          onRetry={() => void transcriptsQuery.refetch()}
-          noMatchesState={
-            <p className="py-8 text-center text-muted-foreground">
-              {t("No videos match “{{query}}”", { query: debouncedHistorySearch })}
-            </p>
-          }
-          emptyState={<EmptyState type="youtube" />}
-        >
-          <VirtualTranscriptHistory
-            items={recentVideos}
-            estimateListRowHeight={116}
-            estimateGridRowHeight={284}
-            viewMode={viewMode}
-            getItemKey={transcriptHistoryItemKey}
-            hasMore={transcriptsQuery.hasNextPage}
-            isLoadingMore={transcriptsQuery.isFetchingNextPage}
-            onLoadMore={transcriptsQuery.fetchNextPage}
-            renderItem={renderHistoryItem}
-          />
-        </TranscriptHistoryPanel>
+          source="youtube"
+          filters={filters}
+          query={transcriptsQuery}
+
+          renderItem={renderHistoryItem}
+        />
       </div>
     </div>
   );

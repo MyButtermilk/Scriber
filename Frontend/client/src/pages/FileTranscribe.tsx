@@ -23,7 +23,6 @@ import { Button } from "@/components/ui/button";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { toast } from "@/hooks/use-toast";
-import { EmptyState } from "@/components/ui/empty-state";
 import {
   HistoryFailure,
   TranscriptHistoryActions,
@@ -32,13 +31,10 @@ import {
 } from "@/components/transcript-history-card";
 import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { PageIntro } from "@/components/page-intro";
-import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
 import { TranscriptSummaryRetryButton } from "@/components/transcript-summary-retry-button";
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
 import { TranscriptStopButton } from "@/components/transcript-stop-button";
-import { VirtualTranscriptHistory } from "@/components/virtual-transcript-history";
-import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
 import { ErrorShake } from "@/components/ui/error-shake";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import {
@@ -443,14 +439,8 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
 
 export default function FileTranscribe() {
   const { t } = useI18n();
-  const {
-    debouncedSearch,
-    searchPending,
-    searchValue: searchQuery,
-    setSearchValue: setSearchQuery,
-    setViewMode,
-    viewMode,
-  } = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
+  const filters = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
+  const { debouncedSearch, viewMode } = filters;
 
   const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("file", viewMode);
   const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "file", q: debouncedSearch });
@@ -459,7 +449,6 @@ export default function FileTranscribe() {
     () => recentFromBackend.filter((item) => item.status !== "processing"),
     [recentFromBackend],
   );
-  const historyCount = Math.max(0, transcriptsQuery.total - (recentFromBackend.length - completedItems.length));
 
   const renderHistoryItem = useCallback(
     (item: TranscriptHistoryItem) => <FileCard {...cardProps(item)} />,
@@ -477,46 +466,13 @@ export default function FileTranscribe() {
       <FileProcessingQueue onView={navigateToTranscript} onStop={refreshHistory} />
 
       <div className="transcription-history space-y-3">
-        <TranscriptionHistoryToolbar
-          title={t("Recent files")}
-          total={historyCount}
-          itemLabel={historyCount === 1 ? t("file") : t("files")}
-          searchValue={searchQuery}
-          onSearchChange={setSearchQuery}
-          searchAriaLabel={t("Search file transcript history")}
-          clearSearchLabel={t("Clear file search")}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-        />
         <TranscriptHistoryPanel
-          viewMode={viewMode}
-          isLoading={transcriptsQuery.isLoading}
-          isUpdating={searchPending || transcriptsQuery.isPlaceholderData}
-          isError={transcriptsQuery.isError}
-          isEmpty={completedItems.length === 0 && !transcriptsQuery.hasNextPage && !transcriptsQuery.isFetchingNextPage}
-          searchTerm={debouncedSearch}
-          errorTitle={t("Could not load file transcripts")}
-          errorDescription={t("Please retry loading your file history.")}
-          onRetry={() => void transcriptsQuery.refetch()}
-          noMatchesState={
-            <p className="py-8 text-center text-muted-foreground">
-              {t("No files match “{{query}}”", { query: debouncedSearch })}
-            </p>
-          }
-          emptyState={<EmptyState type="file" />}
-        >
-          <VirtualTranscriptHistory
-            items={completedItems}
-            estimateListRowHeight={92}
-            estimateGridRowHeight={188}
-            viewMode={viewMode}
-            getItemKey={transcriptHistoryItemKey}
-            hasMore={transcriptsQuery.hasNextPage}
-            isLoadingMore={transcriptsQuery.isFetchingNextPage}
-            onLoadMore={transcriptsQuery.fetchNextPage}
-            renderItem={renderHistoryItem}
-          />
-        </TranscriptHistoryPanel>
+          source="file"
+          filters={filters}
+          query={transcriptsQuery}
+          items={completedItems}
+          renderItem={renderHistoryItem}
+        />
       </div>
     </div>
   );

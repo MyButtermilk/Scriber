@@ -75,7 +75,7 @@ export const transcriptionTranslations = {
   "Copy visible text": "Sichtbaren Text kopieren",
   "Live transcription": "Live-Transkription",
   "Microphone input level is very low.": "Der Mikrofonpegel ist sehr niedrig.",
-  "No recordings match “{{query}}”": "Keine Aufnahmen entsprechen „{{query}}“",
+  "No recordings match your search": "Keine passenden Aufnahmen gefunden",
   "No speech detected": "Keine Sprache erkannt",
   "No speech was detected.": "Es wurde keine Sprache erkannt.",
   "No transcript content available": "Kein Transkriptinhalt verfügbar",
@@ -168,7 +168,7 @@ export const transcriptionTranslations = {
   "Media import": "Medienimport",
   "MP3, M4A, WAV, FLAC, MP4, MOV and more · multiple files allowed":
     "MP3, M4A, WAV, FLAC, MP4, MOV und weitere · auch mehrere Dateien",
-  "No files match “{{query}}”": "Keine Dateien entsprechen „{{query}}“",
+  "No files match your search": "Keine passenden Dateien gefunden",
   "Preparing {{file}}…": "{{file}} wird vorbereitet …",
   "Preparing audio...": "Audio wird vorbereitet …",
   "Preparing audio": "Audio wird vorbereitet",
@@ -222,7 +222,7 @@ export const transcriptionTranslations = {
   "Most viewed": "Meiste Aufrufe",
   "No source URL is available for this video.": "Für dieses Video ist keine Quell-URL verfügbar.",
   "No videos found": "Keine Videos gefunden",
-  "No videos match “{{query}}”": "Keine Videos entsprechen „{{query}}“",
+  "No videos match your search": "Keine passenden Videos gefunden",
   "Search YouTube or paste a YouTube link to create a transcript and a structured summary.":
     "Durchsuche YouTube oder füge einen YouTube-Link ein, um ein Transkript und eine strukturierte Zusammenfassung zu erstellen.",
   "Paste YouTube link": "YouTube-Link einfügen",
