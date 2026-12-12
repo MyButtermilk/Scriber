@@ -44,6 +44,7 @@ from src.data.transcript_artifact_store import (
 from src.meeting_analysis import MEETING_ANALYSIS_SCHEMA_VERSION, analyze_meeting
 from src.meeting_audio_retention import (
     compact_ready_meeting_audio,
+    frozen_meeting_model,
     full_reprocess_metadata,
     retained_mix_path,
     retained_mix_source,
@@ -148,7 +149,6 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
     def _frozen_meeting_route(self, meeting: dict[str, Any]):
         status = self.speaker_diarizer.status() if self.speaker_diarizer is not None else {}
         provider = str(meeting["finalProvider"])
-        reprocess_model = str(full_reprocess_metadata(meeting).get("reprocessFinalModel") or "").strip()
         route_args: dict[str, Any] = {
             "workload": "meeting",
             "provider": provider,
@@ -166,7 +166,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 if provider.strip().lower() in {"soniox", "soniox_async"}
                 else ("mp3_task_derivative" if provider.strip().lower() in {"modulate", "modulate_async"} else None)
             ),
-            "model": reprocess_model or None,
+            "model": frozen_meeting_model(meeting) or None,
         }
         base_route = freeze_provider_route(**route_args)
         if not supports_direct_file_upload(provider):

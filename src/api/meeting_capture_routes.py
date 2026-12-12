@@ -35,6 +35,7 @@ class MeetingStartCommand:
     render_native_endpoint_id_hash: str
     calendar_event_selected: bool
     calendar_event_id: str
+    initial_onnx_model: str = ""
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> MeetingStartCommand:
@@ -60,12 +61,15 @@ class MeetingStartCommand:
         transcription_mode = string("transcriptionMode", Config.MEETING_TRANSCRIPTION_MODE).strip().lower()
         if transcription_mode not in _MEETING_TRANSCRIPTION_MODES:
             raise ValueError("Unsupported meeting transcription mode")
+        final_provider = string("finalProvider", Config.MEETING_FINAL_PROVIDER)
         return cls(
             title=string("title", "").strip(),
             language=string("language", "auto"),
             transcription_mode=transcription_mode,
             live_provider=string("liveProvider", "soniox"),
-            final_provider=string("finalProvider", Config.MEETING_FINAL_PROVIDER),
+            final_provider=final_provider,
+            # Capture Settings before calendar lookup or native startup can yield.
+            initial_onnx_model=Config.ONNX_MODEL if final_provider.strip().lower() == "onnx_local" else "",
             analysis_model=string("analysisModel", Config.MEETING_ANALYSIS_MODEL),
             aec_enabled=boolean("aecEnabled", bool(Config.MEETING_AEC_ENABLED)),
             voice_library_enabled=boolean("voiceLibraryEnabled", False),
@@ -95,6 +99,7 @@ class MeetingStartCommand:
             audio_retention_days=self.audio_retention_days,
             smart_turn_enabled=self.smart_turn_enabled,
             auto_analyze=self.auto_analyze,
+            capture_metadata={"initialOnnxModel": self.initial_onnx_model} if self.initial_onnx_model else None,
         )
 
     def native_payload(self, *, meeting_id: str) -> dict[str, Any]:

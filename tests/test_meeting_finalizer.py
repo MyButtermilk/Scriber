@@ -372,6 +372,85 @@ def _stub_two_track_preparation(finalizer: MeetingFinalizer, tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_local_meeting_uses_the_admitted_model_for_both_tracks_and_the_durable_route(monkeypatch, tmp_path):
+    from src import cohere_model as cohere
+    from src.config import Config
+    from src.pipeline import ScriberPipeline
+
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "meeting-model.db")
+    monkeypatch.setattr(Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
+    monkeypatch.setattr(Config, "ONNX_QUANTIZATION", "fp32")
+    monkeypatch.setattr("src.onnx_local_service.OnnxLocalBufferedSTTService", SimpleNamespace)
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    meeting = store.create(
+        MeetingCreate(
+            title="Frozen ONNX choice",
+            final_provider="onnx_local",
+            capture_metadata={"initialOnnxModel": cohere.MODEL_ID},
+            auto_analyze=False,
+        )
+    )
+    meeting_id = meeting["id"]
+    store.transition(meeting_id, "finalizing")
+    routes = []
+
+    class LocalPipeline(ScriberPipeline):
+        async def transcribe_file(self, path):
+            assert self.service_name == "onnx_local"
+            async with self._provider_session() as session:
+                assert session is None
+                service = self._create_stt_service(session, for_file=True)
+                routes.append((self.execution_route["model"], service.model_name, service.quantization))
+                text = "The agenda is ready." if "system" in Path(path).name else "Thank you for joining."
+                self.on_transcription(text, True)
+            # Also change the selection between the two separate pipelines.
+            Config.ONNX_MODEL = "nemo-canary-1b-v2"
+
+    finalizer = MeetingFinalizer(store, tmp_path / "audio", LocalPipeline, AsyncMock())
+    _stub_two_track_preparation(finalizer, tmp_path)
+    try:
+        assert (await finalizer.run(meeting_id, AsyncMock()))["state"] == "ready"
+        assert routes == [(cohere.MODEL_ID, cohere.MODEL_ID, "q4")] * 2
+        head = finalizer.artifact_store.get_head(meeting_id)
+        artifact = finalizer.artifact_store.get_artifact(head.artifact_id)
+        snapshot = finalizer.artifact_store.get_route_snapshot(artifact.attempt_id)
+        assert snapshot.model == cohere.MODEL_ID
+        assert finalizer._execution_route_for_snapshot(snapshot)["model"] == cohere.MODEL_ID
+        assert {segment.source_track for segment in artifact.segments} == {"microphone", "system"}
+
+        reprocessed = store.reserve_full_reprocess(
+            meeting_id,
+            final_provider="onnx_local",
+            final_model=Config.ONNX_MODEL,
+            analysis_model="test-analysis",
+            voice_library_enabled=False,
+        )
+        assert reprocessed["captureMetadata"]["initialOnnxModel"] == cohere.MODEL_ID
+        assert finalizer._frozen_meeting_route(reprocessed).model == "nemo-canary-1b-v2"
+    finally:
+        finalizer.artifact_store.close()
+        database._close_all_connections()
+
+
+def test_legacy_meeting_and_cloud_switch_do_not_inherit_the_wrong_local_model(monkeypatch, tmp_path):
+    from src import cohere_model as cohere
+    from src.config import Config
+
+    monkeypatch.setattr(Config, "ONNX_MODEL", cohere.MODEL_ID)
+    finalizer = MeetingFinalizer(
+        SimpleNamespace(), tmp_path, lambda **_kwargs: None, AsyncMock(), artifact_store=SimpleNamespace()
+    )
+    legacy = {"finalProvider": "onnx_local", "captureMetadata": {}}
+    assert finalizer._frozen_meeting_route(legacy).model == cohere.MODEL_ID
+    cloud = {"finalProvider": "groq", "captureMetadata": {"initialOnnxModel": cohere.MODEL_ID}}
+    expected = finalizer._frozen_meeting_route({"finalProvider": "groq"})
+    assert finalizer._frozen_meeting_route(cloud).model == expected.model != cohere.MODEL_ID
+
+
+@pytest.mark.asyncio
 async def test_finalizer_rejects_track_beyond_the_selected_provider_duration(monkeypatch, tmp_path):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "provider-duration-limit.db")

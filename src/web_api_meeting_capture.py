@@ -702,7 +702,8 @@ class _WebApiMeetingCaptureMixin:
                 started_at = _wa().datetime.now(UTC).isoformat()
                 degraded = await callbacks.attach_preview(ownership, meeting, stage="Meeting")
 
-                capture_metadata = {"sources": [str(item["source"]) for item in native_sources]}
+                capture_metadata = dict(create_request.capture_metadata or {})
+                capture_metadata["sources"] = [str(item["source"]) for item in native_sources]
                 _update_meeting_capture_metadata(
                     capture_metadata,
                     meeting,

@@ -3256,6 +3256,60 @@ async def test_meeting_start_keeps_durable_capture_when_live_preview_fails(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["onnx_local", "soniox_async"])
+async def test_meeting_start_pins_local_model_before_calendar_lookup(monkeypatch, tmp_path, provider):
+    from src import cohere_model as cohere
+
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", provider)
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere.MODEL_ID)
+
+    class Calendar:
+        def current_event(self):
+            # The user changes Settings while capture admission is still in progress.
+            web_api.Config.ONNX_MODEL = "nemo-parakeet-tdt-0.6b-v3"
+            return None
+
+    controller, store = _calendar_start_controller(monkeypatch, tmp_path, "model-selection.db", Calendar())
+    native_call = web_api.call_shell_ipc
+    starting = []
+
+    def observe_admission(command, payload, **kwargs):
+        if command == "audioMeetingStart":
+            starting.append(store.active())
+        return native_call(command, payload, **kwargs)
+
+    monkeypatch.setattr(web_api, "call_shell_ipc", observe_admission)
+    app = web_api.create_app(controller)
+    handler = _route_handler(app, "POST", "/api/meetings")
+    try:
+        response = await handler(
+            _DirectRequest(
+                app,
+                payload={"transcriptionMode": "final_only", "initialOnnxModel": "untrusted"},
+            )
+        )
+        assert response.status == 201
+        meeting = store.active()
+        assert meeting["state"] == "recording"
+        assert meeting["finalProvider"] == provider
+        assert web_api.Config.ONNX_MODEL != cohere.MODEL_ID
+        assert starting[0]["state"] == "starting"
+        assert meeting["captureMetadata"]["captureId"]
+        for metadata in (
+            starting[0]["captureMetadata"],
+            meeting["captureMetadata"],
+            json.loads(response.body)["captureMetadata"],
+        ):
+            if provider == "onnx_local":
+                assert metadata["initialOnnxModel"] == cohere.MODEL_ID
+            else:
+                assert "initialOnnxModel" not in metadata
+    finally:
+        await web_api._release_persistent_audio(controller)
+        database._close_all_connections()
+
+
+@pytest.mark.asyncio
 async def test_meeting_start_freezes_only_the_locally_resolved_calendar_event(monkeypatch, tmp_path):
     frozen_event = {
         "id": "graph-event-1",
@@ -4311,6 +4365,10 @@ def _prepared_durable_import(
         },
         metadata={"title": "Durable interview", "origin": "imported"},
     )
+    return _prepare_synthetic_import(tmp_path, import_store, record)
+
+
+def _prepare_synthetic_import(tmp_path, import_store, record):
     import_store.begin_receiving(record.id)
     source_root = tmp_path / "meeting-imports" / record.id
     source_root.mkdir(parents=True)
@@ -4393,6 +4451,50 @@ async def test_legacy_multipart_meeting_import_is_retired_in_favor_of_durable_pr
 
 
 @pytest.mark.asyncio
+async def test_meeting_import_keeps_local_model_across_restart_and_workspace_commit(monkeypatch, tmp_path):
+    from src import cohere_model as cohere
+
+    database._close_all_connections()
+    db_path = tmp_path / "import-model.db"
+    monkeypatch.setattr(database, "_DB_PATH", db_path)
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "onnx_local")
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere.MODEL_ID)
+    monkeypatch.setattr(web_api, "_validate_provider_ready", lambda _provider: None)
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    imports = MeetingImportStore(db_path)
+    try:
+        controller = _durable_import_controller(store, imports)
+        app = web_api.create_app(controller)
+        create = _route_handler(app, "POST", "/api/meeting-imports")
+        response = await create(
+            _DirectRequest(app, payload={"filename": "sample.wav", "byteSize": 4, "initialOnnxModel": "untrusted"})
+        )
+        assert response.status == 201
+        import_id = json.loads(response.body)["id"]
+        record = imports.require(import_id)
+        assert record.profile_snapshot["initialOnnxModel"] == cohere.MODEL_ID
+        monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
+        _prepare_synthetic_import(tmp_path, imports, record)
+        imports.close()
+        imports = MeetingImportStore(db_path)
+        worker = _durable_import_controller(store, imports)
+        await worker._run_meeting_import(import_id)
+        persisted = imports.require(import_id)
+        assert persisted.status == MeetingImportStatus.FINALIZING
+        assert worker.scheduled == [persisted.meeting_id]
+        meeting = store.get(persisted.meeting_id)
+        assert meeting["finalProvider"] == "onnx_local"
+        assert meeting["captureMetadata"]["initialOnnxModel"] == cohere.MODEL_ID
+        assert meeting["captureMetadata"]["importId"] == import_id
+    finally:
+        imports.close()
+        database._close_all_connections()
+
+
+@pytest.mark.asyncio
 async def test_durable_meeting_import_commits_upload_before_background_processing(monkeypatch, tmp_path):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "meeting-import-api.db")
@@ -4444,6 +4546,7 @@ async def test_durable_meeting_import_commits_upload_before_background_processin
         assert uploaded_payload["state"] == "received"
         assert controller.scheduled_imports == [import_id]
         persisted = controller._meeting_import_store.require(import_id)
+        assert "initialOnnxModel" not in persisted.profile_snapshot
         assert persisted.status == MeetingImportStatus.RECEIVED
         assert persisted.original_bytes == 4096
         assert (tmp_path / persisted.original_relative_path).read_bytes() == b"a" * 4096
@@ -5411,6 +5514,50 @@ async def test_retry_does_not_mutate_state_while_previous_task_is_still_owned(mo
         await asyncio.gather(owned_task, return_exceptions=True)
         await client.close()
         import_store.close()
+        database._close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_local_initial_retry_checks_the_admitted_model_before_reserving_work(monkeypatch, tmp_path):
+    from src import cohere_model as cohere
+
+    database._close_all_connections()
+    db_path = tmp_path / "initial-model-retry.db"
+    monkeypatch.setattr(database, "_DB_PATH", db_path)
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    meeting = store.create(
+        MeetingCreate(
+            title="Retry local meeting",
+            final_provider="onnx_local",
+            capture_metadata={"initialOnnxModel": cohere.MODEL_ID},
+        )
+    )
+    store.transition(meeting["id"], "finalizing")
+    store.transition(meeting["id"], "finalization_failed")
+    checked = []
+
+    def readiness(provider, *, model=None):
+        checked.append((provider, model))
+        return cohere.MISSING_ERROR if model == cohere.MODEL_ID else None
+
+    monkeypatch.setattr(web_api, "_provider_readiness_error", readiness)
+    controller = FakeController(store)
+    app = web_api.create_app(controller)
+    retry = _route_handler(app, "POST", "/api/meetings/{id}/retry")
+    request = _DirectRequest(app, meeting_id=meeting["id"], payload={"finalProvider": "onnx_local"})
+    request.can_read_body = True
+    try:
+        response = await retry(request)
+        assert response.status == 409
+        assert json.loads(response.body)["message"] == cohere.MISSING_ERROR
+        assert checked == [("onnx_local", cohere.MODEL_ID)]
+        assert store.get(meeting["id"])["state"] == "finalization_failed"
+        assert not controller.scheduled
+    finally:
         database._close_all_connections()
 
 
