@@ -14,6 +14,7 @@ from threading import Barrier, Event, current_thread
 import pytest
 
 from src import database
+from src.data import meeting_store_audio
 from src.data.meeting_store import (
     MAX_MEETING_NOTE_BODY_UTF8_BYTES,
     InvalidMeetingTransition,
@@ -2027,6 +2028,89 @@ def _build_checkpoint_timeline(store: MeetingStore, meeting_id: str, *, count: i
         )
 
 
+def test_live_checkpoint_does_not_redecode_deltas_or_rewrite_pruned_history(store: MeetingStore, monkeypatch):
+    meeting_id = store.create(create_request())["id"]
+    _build_checkpoint_timeline(store, meeting_id, count=43)
+    conn = database._get_connection()
+    conn.executescript(
+        """CREATE TEMP TABLE rewritten_checkpoints(sequence INTEGER);
+           CREATE TEMP TRIGGER count_rewrites AFTER UPDATE ON meeting_transcript_checkpoints
+           WHEN OLD.snapshot_json=NEW.snapshot_json AND OLD.snapshot_json LIKE '%"kind":"pruned"%'
+           BEGIN INSERT INTO rewritten_checkpoints VALUES (NEW.sequence); END;"""
+    )
+    decoded = []
+    loads = meeting_store_audio._loads
+
+    def track_decode(raw, fallback):
+        payload = loads(raw, fallback)
+        if isinstance(payload, dict) and "kind" in payload:
+            decoded.append(payload["kind"])
+        return payload
+
+    monkeypatch.setattr(meeting_store_audio, "_loads", track_decode)
+    for source in ("system", "mic_clean"):
+        store.add_audio_chunk(
+            meeting_id,
+            source=source,
+            sequence=42,
+            relative_path=f"{source}-42.wav",
+            started_at_ms=42 * 30_000,
+            ended_at_ms=43 * 30_000,
+        )
+    assert conn.execute("SELECT COUNT(*) FROM rewritten_checkpoints").fetchone()[0] == 0
+    assert decoded == []
+    last = conn.execute("SELECT snapshot_json FROM meeting_transcript_checkpoints WHERE sequence=42").fetchone()
+    payload = json.loads(last[0])
+    assert (payload["baseSequence"], payload["fallbackBaseSequence"]) == (40, 20)
+    assert payload["totalSegmentCount"] == 43
+
+
+@pytest.mark.parametrize("damage", ["snapshot_json='{}'", "segment_count=999", "frontiers_json='{}'"])
+def test_warm_checkpoint_revalidates_bases_before_pruning(store: MeetingStore, damage: str):
+    meeting_id = store.create(create_request())["id"]
+    _build_checkpoint_timeline(store, meeting_id, count=40)
+    conn = database._get_connection()
+    with conn:
+        conn.execute(f"UPDATE meeting_transcript_checkpoints SET {damage} WHERE sequence=20")
+    for sequence in (40, 41):
+        store.add_audio_chunk(
+            meeting_id,
+            source="microphone",
+            sequence=sequence,
+            relative_path=f"mic-{sequence}.wav",
+            started_at_ms=sequence * 30_000,
+            ended_at_ms=(sequence + 1) * 30_000,
+        )
+    last = conn.execute("SELECT snapshot_json FROM meeting_transcript_checkpoints WHERE sequence=41").fetchone()
+    payload = json.loads(last[0])
+    assert (payload["baseSequence"], payload["fallbackBaseSequence"]) == (40, 0)
+    # Force recovery through the older surviving base.
+    with conn:
+        conn.execute("UPDATE meeting_transcript_checkpoints SET snapshot_json='broken' WHERE sequence=40")
+        conn.execute("DELETE FROM meeting_segments WHERE meeting_id=?", (meeting_id,))
+    store.recover_interrupted()
+    assert len(store.detail(meeting_id, revision="live")["segments"]) == 40
+
+
+def test_unclassified_legacy_checkpoint_remains_eligible_as_a_base(store: MeetingStore):
+    meeting_id = store.create(create_request())["id"]
+    _build_checkpoint_timeline(store, meeting_id, count=23)
+    conn = database._get_connection()
+    with conn:
+        conn.execute("UPDATE meeting_transcript_checkpoints SET snapshot_kind=''")
+    MeetingStore().add_audio_chunk(
+        meeting_id,
+        source="system",
+        sequence=22,
+        relative_path="system-22.wav",
+        started_at_ms=22 * 30_000,
+        ended_at_ms=23 * 30_000,
+    )
+    last = conn.execute("SELECT snapshot_json FROM meeting_transcript_checkpoints WHERE sequence=22").fetchone()
+    payload = json.loads(last[0])
+    assert (payload["baseSequence"], payload["fallbackBaseSequence"]) == (20, 0)
+
+
 def test_five_hour_checkpoint_payload_growth_is_bounded_and_recovers_tail(
     store: MeetingStore,
 ):
@@ -2242,7 +2326,7 @@ def test_migrates_checkpoint_frontiers_additively(monkeypatch, tmp_path):
     columns = {
         row["name"] for row in database._get_connection().execute("PRAGMA table_info(meeting_transcript_checkpoints)")
     }
-    assert {"frontiers_json", "commit_ordinal"} <= columns
+    assert {"frontiers_json", "commit_ordinal", "snapshot_kind"} <= columns
     database._close_all_connections()
 
 
