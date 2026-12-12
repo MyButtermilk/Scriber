@@ -15,7 +15,7 @@ import {
   reportFrontendReady,
   wsUrl,
 } from "@/lib/backend";
-import type { MicrophoneDevice } from "@/lib/api-types";
+import type { MicrophoneDevice, TranscriptProgress } from "@/lib/api-types";
 import type { LocalPolishingProgressUpdate } from "@/lib/local-polishing";
 import type { MeetingNote, MeetingSegment, MeetingSummary, MeetingTranscriptCheckpoint } from "@/lib/api-types";
 
@@ -106,6 +106,12 @@ export type ScriberWebSocketMessage =
       category?: string;
       code?: string;
       retryable?: boolean;
+    })
+  | (BaseWsMessage & {
+      type: "transcript_progress";
+      transcriptId: string;
+      transcriptType: "file" | "youtube";
+      progress: TranscriptProgress;
     })
   | (BaseWsMessage & {
       type: "history_updated";
@@ -206,8 +212,8 @@ export type ScriberWebSocketMessage =
     });
 
 type MessageHandler = (data: ScriberWebSocketMessage) => void;
-type Meter = "audio_level" | "meeting_audio_level";
-type Subscription = Meter | "all" | "events";
+type Stream = "audio_level" | "meeting_audio_level" | "transcript_progress";
+type Subscription = Stream | "all" | "events";
 
 export function isScriberWebSocketMessage(data: unknown): data is ScriberWebSocketMessage {
   if (!data || typeof data !== "object") {
@@ -359,12 +365,12 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
     events: new Set<MessageHandler>(),
     audio_level: new Set<MessageHandler>(),
     meeting_audio_level: new Set<MessageHandler>(),
+    transcript_progress: new Set<MessageHandler>(),
   }));
   const subscribe = useCallback(
     (handler: MessageHandler, subscription: Subscription = "all") => {
-      const groups = [listeners.events];
-      if (subscription === "all" || subscription === "audio_level") groups.push(listeners.audio_level);
-      if (subscription === "all" || subscription === "meeting_audio_level") groups.push(listeners.meeting_audio_level);
+      const groups = subscription === "all" ? Object.values(listeners) : [listeners.events];
+      if (subscription !== "events" && subscription !== "all") groups.push(listeners[subscription]);
       for (const group of groups) group.add(handler);
       return () => {
         for (const group of groups) group.delete(handler);
@@ -380,7 +386,10 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
     },
     onMessage(message) {
       const type = message.type;
-      const group = type === "audio_level" || type === "meeting_audio_level" ? listeners[type] : listeners.events;
+      const group =
+        type === "audio_level" || type === "meeting_audio_level" || type === "transcript_progress"
+          ? listeners[type]
+          : listeners.events;
       for (const handler of group) {
         try {
           handler(message);
@@ -405,7 +414,7 @@ export function useWebSocketContext(): WebSocketContextValue {
   return context;
 }
 
-/** Only subscribe to high-rate meter samples when a view actually renders them. */
+/** Only subscribe to high-rate samples when the consumer needs that stream. */
 export function useSharedWebSocket(onMessage: MessageHandler, subscription: Subscription = "events") {
   const { isConnected, subscribe, send } = useWebSocketContext();
   const receive = useEffectEvent(onMessage);

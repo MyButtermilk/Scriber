@@ -1,5 +1,6 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { AlertCircle, ChevronDown, FileAudio, FileVideoCamera, Info, X } from "lucide-react";
+import { ImportProgress } from "@/components/media-progress";
 import { SectionHeading } from "@/components/ui/section-heading";
 import { useI18n } from "@/i18n";
 import { removeFileImport, type FileUploadQueueItem } from "@/lib/file-upload-store";
@@ -13,7 +14,7 @@ const FileImportRow = memo(function FileImportRow({
   item: FileUploadQueueItem;
   onRemove: RemoveImport;
 }) {
-  const { t, formatNumber } = useI18n();
+  const { t } = useI18n();
   const failed = item.status === "failed";
   const notice = failed || item.status === "unconfirmed";
   const preparing = item.status === "server_processing";
@@ -31,35 +32,19 @@ const FileImportRow = memo(function FileImportRow({
         <Icon aria-hidden="true" />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-baseline gap-3">
-          <span className="min-w-0 flex-1 truncate text-sm font-medium" title={item.fileName}>
-            {item.fileName}
-          </span>
-          {uploading && (
-            <span className="shrink-0 font-mono text-xs tabular-nums text-primary">
-              {formatNumber(item.progress / 100, { style: "percent", maximumFractionDigits: 0 })}
-            </span>
-          )}
+        <div className="truncate text-sm font-medium" title={item.fileName}>
+          {item.fileName}
         </div>
-        {(uploading || preparing) && (
-          <div
-            className={`file-import-progress my-1.5 ${preparing ? "is-preparing" : ""}`}
-            role="progressbar"
-            aria-label={t("Import progress for {{file}}", { file: item.fileName })}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={preparing ? undefined : item.progress}
-            aria-valuetext={preparing ? label : undefined}
+        {uploading || preparing ? (
+          <ImportProgress item={item} />
+        ) : (
+          <p
+            className={`break-words text-xs leading-5 ${failed ? "text-destructive" : "text-muted-foreground"}`}
+            role={notice ? "alert" : undefined}
           >
-            <span style={preparing ? undefined : { transform: `scaleX(${item.progress / 100})` }} />
-          </div>
+            {label}
+          </p>
         )}
-        <p
-          className={`break-words text-xs leading-5 ${failed ? "text-destructive" : "text-muted-foreground"}`}
-          role={notice ? "alert" : undefined}
-        >
-          {label}
-        </p>
         {notice && item.correlationId && (
           <p className="select-text break-all font-mono text-xs text-muted-foreground">
             {t("Reference: {{id}}", { id: item.correlationId })}

@@ -78,13 +78,15 @@ export function TranscriptHistoryActions({
   const { t } = useI18n();
   return (
     <div className="history-actions">
-      <CopyActionButton
-        onClick={(event) => onCopy(event, item.id)}
-        disabled={isCopying || isDeleting}
-        copied={copied}
-        title={t("Copy transcript")}
-        ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
-      />
+      {(item.status !== "processing" || item.preview || item.content) && (
+        <CopyActionButton
+          onClick={(event) => onCopy(event, item.id)}
+          disabled={isCopying || isDeleting}
+          copied={copied}
+          title={t("Copy transcript")}
+          ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
+        />
+      )}
       <DeleteActionButton
         onClick={(event) => onDelete(event, item.id)}
         disabled={isDeleting}

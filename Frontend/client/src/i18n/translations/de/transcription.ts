@@ -332,7 +332,7 @@ export const transcriptionTranslations = {
   "Ctrl+F": "Strg+F",
   "Search transcript": "Transkript durchsuchen",
   "Close search": "Suche schließen",
-  Stop: "Beenden",
+  Stop: "Stoppen",
   "Stopping…": "Wird beendet …",
   "Summarization failed": "Zusammenfassung fehlgeschlagen",
   "Summarization interrupted": "Zusammenfassung unterbrochen",

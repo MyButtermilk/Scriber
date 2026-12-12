@@ -3,7 +3,8 @@ import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { DesktopActivity } from "@/components/DesktopActivity";
 import { activeMeetingPath } from "@/lib/active-meeting-query";
 import { queryClient } from "./lib/queryClient";
-import { createTranscriptInvalidator, forgetTranscript } from "@/lib/transcript-cache";
+import { createTranscriptInvalidator, forgetTranscript, onTranscriptDeleted } from "@/lib/transcript-cache";
+import { mediaProgressFor } from "@/lib/media-progress";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
@@ -181,17 +182,33 @@ function PostProcessingFallbackToastBridge() {
 function QueryInvalidationBridge() {
   const client = useQueryClient();
   const transcripts = useMemo(() => createTranscriptInvalidator(client), [client]);
+  const progress = mediaProgressFor(client);
   const connection = useRef<"initial" | "online" | "interrupted">("initial");
 
   const { isConnected } = useSharedWebSocket((msg) => {
+    if (msg.type === "transcript_progress") {
+      progress.push(msg.transcriptId, msg.transcriptType, msg.progress);
+      return;
+    }
     if (msg.type === "history_updated") {
+      if (
+        msg.transcriptId &&
+        ((msg.status && msg.status !== "processing") ||
+          msg.reason === "cancel_requested" ||
+          msg.reason === "resumed" ||
+          msg.reason === "job_done")
+      ) {
+        progress.clear(msg.transcriptId);
+      }
       if (msg.reason === "deleted" && msg.transcriptId) forgetTranscript(client, msg.transcriptId);
       transcripts.queue(msg.transcriptId, msg.transcriptType);
     }
     if (msg.type === "settings_updated" || msg.type === "microphones_updated") invalidateSettingsBootstrap();
-  });
+  }, "transcript_progress");
 
   useEffect(() => transcripts.clear, [transcripts]);
+  useEffect(() => onTranscriptDeleted(client, progress.clear), [client, progress]);
+  useEffect(() => progress.reset, [progress]);
   useEffect(() => {
     if (isConnected) {
       if (connection.current === "interrupted") {
@@ -201,8 +218,9 @@ function QueryInvalidationBridge() {
       connection.current = "online";
     } else if (connection.current === "online") {
       connection.current = "interrupted";
+      progress.reset();
     }
-  }, [isConnected, transcripts]);
+  }, [isConnected, progress, transcripts]);
   return null;
 }
 

@@ -1,25 +1,10 @@
-import {
-  localizedProcessingStep,
-  transcriptHistoryStatus,
-  type TranscriptHistoryStatus,
-} from "@/lib/transcript-processing";
+import { transcriptHistoryStatus, type TranscriptHistoryStatus } from "@/lib/transcript-processing";
+import { TranscriptProgressDisplay } from "@/components/media-progress";
 import { useCallback, useEffect, memo, useMemo, useSyncExternalStore } from "react";
 import { useDropzone } from "react-dropzone";
-import {
-  AlertCircle,
-  Clock,
-  FolderOpen,
-  LoaderCircle,
-  FileAudio,
-  FileVideoCamera,
-  XCircle,
-  Square,
-  ArrowRight,
-} from "lucide-react";
+import { AlertCircle, Clock, FolderOpen, FileAudio, FileVideoCamera, XCircle, Square } from "lucide-react";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
-import { SectionHeading } from "@/components/ui/section-heading";
 import { FileImportQueue } from "@/components/file-import-queue";
-import { Button } from "@/components/ui/button";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { toast } from "@/hooks/use-toast";
@@ -34,9 +19,9 @@ import { PageIntro } from "@/components/page-intro";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
 import { TranscriptSummaryRetryButton } from "@/components/transcript-summary-retry-button";
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
-import { TranscriptStopButton } from "@/components/transcript-stop-button";
+import { MediaProcessingQueue } from "@/components/media-processing-queue";
 import { ErrorShake } from "@/components/ui/error-shake";
-import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
+import { useMediaHistory } from "@/hooks/use-media-history";
 import {
   getFileUploadSnapshot,
   startFileUploadBatch,
@@ -164,13 +149,7 @@ const FileCard = memo(function FileCard(props: TranscriptHistoryCardProps) {
       <TranscriptHistoryDate item={item} className="history-date tabular-nums" />
       {status !== "ready" && (
         <div className="file-history-state">
-          {status === "processing" && (
-            <span className="text-primary">
-              {item.summaryStatus === "pending"
-                ? t("Summarizing…")
-                : localizedProcessingStep(item.step, "Processing", t, formatNumber)}
-            </span>
-          )}
+          {status === "processing" && <TranscriptProgressDisplay item={item} />}
           {(status === "failed" || status === "summary_failed") && (
             <HistoryFailure item={item} summary={status === "summary_failed"} />
           )}
@@ -191,66 +170,7 @@ const FileCard = memo(function FileCard(props: TranscriptHistoryCardProps) {
   );
 });
 
-// The queue stays on the unfiltered query. React Query shares its pages
-// with Recent files until the user searches, without a second HTTP request.
-const FileProcessingQueue = memo(function FileProcessingQueue({
-  onView,
-  onStop,
-}: {
-  onView: (id: string) => void;
-  onStop: () => void;
-}) {
-  const { t, formatNumber } = useI18n();
-  const { items } = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "file", q: "" });
-  const processing = useMemo(() => items.filter((item) => item.status === "processing"), [items]);
-  if (!processing.length) return null;
-  return (
-    <section className="file-queue mb-6" aria-labelledby="file-processing-heading">
-      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <SectionHeading
-          id="file-processing-heading"
-          title={t("Processing queue")}
-          count={formatNumber(processing.length)}
-          size="rail"
-        />
-        <p className="text-ui-caption text-muted-foreground">{t("You can leave this page while Scriber continues.")}</p>
-      </div>
-      <ul className="file-queue-list">
-        {processing.map((item) => (
-          <li key={item.id} className="file-queue-row">
-            <FileHistoryIcon item={item} status="processing" />
-            <div className="min-w-0">
-              <h3 className="truncate text-sm font-medium" title={item.title}>
-                {item.title}
-              </h3>
-              <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-ui-caption">
-                <span className="inline-flex items-center gap-1.5 text-primary">
-                  <LoaderCircle className="size-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
-                  {localizedProcessingStep(item.step, "Processing", t, formatNumber)}
-                </span>
-                {item.channel && (
-                  <span className="text-muted-foreground">{formatFileSizeLabel(t(item.channel), formatNumber)}</span>
-                )}
-              </p>
-            </div>
-            <div className="file-queue-actions">
-              <TranscriptStopButton transcriptId={item.id} compact onStop={onStop} />
-              <Button
-                variant="outline"
-                size="sm"
-                type="button"
-                aria-label={t("View transcript {{title}}", { title: item.title })}
-                onClick={() => onView(item.id)}
-              >
-                {t("View")} <ArrowRight aria-hidden="true" />
-              </Button>
-            </div>
-          </li>
-        ))}
-      </ul>
-    </section>
-  );
-});
+const queueArtwork = (item: TranscriptHistoryItem) => <FileHistoryIcon item={item} status="processing" />;
 
 function isPreparingFiles() {
   const { status } = getFileUploadSnapshot();
@@ -458,16 +378,16 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
 });
 
 export default function FileTranscribe() {
-  const { t } = useI18n();
+  const { t, formatNumber } = useI18n();
   const filters = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
   const { debouncedSearch, viewMode } = filters;
 
   const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("file", viewMode);
-  const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "file", q: debouncedSearch });
-  const recentFromBackend = transcriptsQuery.items;
-  const completedItems = useMemo(
-    () => recentFromBackend.filter((item) => item.status !== "processing"),
-    [recentFromBackend],
+  const { query: transcriptsQuery, active, recent } = useMediaHistory("file", debouncedSearch);
+  const queueDetail = useCallback(
+    (item: TranscriptHistoryItem) =>
+      item.channel ? <span>{formatFileSizeLabel(t(item.channel), formatNumber)}</span> : null,
+    [t, formatNumber],
   );
 
   const renderHistoryItem = useCallback(
@@ -483,14 +403,20 @@ export default function FileTranscribe() {
     >
       <PageIntro title={t("File transcription")} />
       <FileIntake refreshHistory={refreshHistory} />
-      <FileProcessingQueue onView={navigateToTranscript} onStop={refreshHistory} />
+      <MediaProcessingQueue
+        items={active}
+        onView={navigateToTranscript}
+        onStop={refreshHistory}
+        artwork={queueArtwork}
+        detail={queueDetail}
+      />
 
       <div className="transcription-history space-y-3">
         <TranscriptHistoryPanel
           source="file"
           filters={filters}
           query={transcriptsQuery}
-          items={completedItems}
+          items={recent}
           renderItem={renderHistoryItem}
         />
       </div>

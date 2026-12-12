@@ -57,7 +57,7 @@ import { saveTranscriptExport, saveTranscriptPdfExport } from "@/lib/transcript-
 import { markPodcastTranscriptRead } from "@/lib/podcast-progress";
 import { ListenInReader } from "@/components/podcasts/PodcastPlayback";
 import { countTranscriptWords, parseTranscriptContent, prepareTranscriptSource } from "@/lib/transcript-content";
-import { localizedProcessingStep } from "@/lib/transcript-processing";
+import { TranscriptProgressDisplay } from "@/components/media-progress";
 import { TranscriptBlocksView, TranscriptFindBar } from "@/components/transcript/TranscriptBlocksView";
 import { useTranscriptFind } from "@/components/transcript/useTranscriptFind";
 import type { SettingsResponse, TranscriptDetailResponse, TranscriptHistoryItem } from "@/lib/api-types";
@@ -72,73 +72,6 @@ function normalizeSummaryMarkdown(text: string): string {
     .replace(/\u200b/g, "")
     .replace(/^([ \t]*)[•●◦▪▫‣⁃]\s+/gm, "$1- ")
     .trim();
-}
-
-function formatElapsedDuration(seconds: number): string {
-  const hours = Math.floor(seconds / 3600);
-  const mins = Math.floor((seconds % 3600) / 60);
-  const secs = seconds % 60;
-  if (hours > 0) {
-    return `${hours.toString().padStart(2, "0")}:${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-  }
-  return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-}
-
-function useTranscriptDuration({
-  status,
-  duration,
-  startedAt,
-  resetKey,
-}: {
-  status?: string;
-  duration?: string;
-  startedAt?: string;
-  resetKey?: string;
-}): string {
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const fallbackStartedAtRef = useRef<number | null>(null);
-  const activeKeyRef = useRef("");
-
-  const parsedStartMs = useMemo(() => {
-    const raw = (startedAt || "").trim();
-    if (!raw) return null;
-    const normalized = raw.includes("T") ? raw : raw.replace(" ", "T");
-    const millis = Date.parse(normalized);
-    return Number.isFinite(millis) ? millis : null;
-  }, [startedAt]);
-
-  useEffect(() => {
-    if (status !== "processing") {
-      fallbackStartedAtRef.current = null;
-      activeKeyRef.current = "";
-      setElapsedSeconds(0);
-      return;
-    }
-
-    if (activeKeyRef.current !== (resetKey || "")) {
-      activeKeyRef.current = resetKey || "";
-      fallbackStartedAtRef.current = null;
-    }
-    if (parsedStartMs === null && fallbackStartedAtRef.current === null) {
-      fallbackStartedAtRef.current = Date.now();
-    }
-
-    const updateElapsed = () => {
-      const base = parsedStartMs ?? fallbackStartedAtRef.current;
-      if (base === null) {
-        setElapsedSeconds(0);
-        return;
-      }
-      const elapsed = Math.max(0, Math.floor((Date.now() - base) / 1000));
-      setElapsedSeconds((current) => (current === elapsed ? current : elapsed));
-    };
-
-    updateElapsed();
-    const interval = window.setInterval(updateElapsed, 1000);
-    return () => window.clearInterval(interval);
-  }, [parsedStartMs, resetKey, status]);
-
-  return status === "processing" ? formatElapsedDuration(elapsedSeconds) : duration || "";
 }
 
 function SummarizeButton({
@@ -358,12 +291,7 @@ export default function TranscriptDetail() {
     content: "",
     type: "mic",
   };
-  const durationDisplay = useTranscriptDuration({
-    status: transcript.status,
-    duration: transcript.duration,
-    startedAt: transcript.processingStartedAt,
-    resetKey: transcript.id,
-  });
+  const durationDisplay = transcript.duration;
   const dateDisplay = transcript.createdAt
     ? formatDate(transcript.createdAt, { dateStyle: "medium", timeStyle: "short" })
     : formatLegacyDate(transcript.date);
@@ -388,6 +316,7 @@ export default function TranscriptDetail() {
   const sourceLines = useMemo(() => prepareTranscriptSource(transcriptContent), [transcriptContent]);
   const transcriptWordCount = useMemo(() => countTranscriptWords(sourceLines), [sourceLines]);
   const hasText = sourceLines.lines.length > 0;
+  const processingOnly = transcript.status === "processing" && !hasText && !hasSummary;
   const hasExportableContent = !failedContentLooksLikeErrorOnly && (hasText || hasSummary);
   const summaryStatus = String(transcript?.summaryStatus || (hasSummary ? "completed" : "idle")).toLowerCase();
   const summaryStepLower = String(transcript?.step || "").toLowerCase();
@@ -575,7 +504,7 @@ export default function TranscriptDetail() {
     revealTranscript,
     toggleCompare,
   } = useReaderPanels(hasSummary, isMobile, canCompare);
-  const canFindInTranscript = hasText && !transcriptQuery.isLoading && transcript.status !== "processing";
+  const canFindInTranscript = hasText && !transcriptQuery.isLoading;
   const original = canFindInTranscript && accordionValue.includes("transcript") ? sourceLines : null;
   const transcriptBlocks = useMemo(() => (original ? parseTranscriptContent(original) : []), [original]);
   const find = useTranscriptFind(transcriptBlocks, canFindInTranscript, revealTranscript);
@@ -768,31 +697,33 @@ export default function TranscriptDetail() {
                   onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
                 />
               )}
-              <DropdownMenu modal={false}>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant={hasExportableContent ? "default" : "outline"}
-                    size={isMobile ? "icon" : "sm"}
-                    aria-label={isMobile ? t("Open transcript actions") : t("Export")}
-                    disabled={!hasExportableContent || isExporting}
-                    aria-busy={isExporting}
-                    type="button"
-                  >
-                    {isExporting ? <WavePhysicsLoader size="inline" /> : <Download aria-hidden="true" />}
-                    {!isMobile && t("Export")}
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  {isMobile &&
-                    copyActions.map(({ label, copy }) => (
-                      <DropdownMenuItem key={label} onClick={copy}>
-                        <Copy className="mr-2 size-4" aria-hidden="true" />
-                        {label}
-                      </DropdownMenuItem>
-                    ))}
-                  {exportItems}
-                </DropdownMenuContent>
-              </DropdownMenu>
+              {!processingOnly && (
+                <DropdownMenu modal={false}>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant={hasExportableContent ? "default" : "outline"}
+                      size={isMobile ? "icon" : "sm"}
+                      aria-label={isMobile ? t("Open transcript actions") : t("Export")}
+                      disabled={!hasExportableContent || isExporting}
+                      aria-busy={isExporting}
+                      type="button"
+                    >
+                      {isExporting ? <WavePhysicsLoader size="inline" /> : <Download aria-hidden="true" />}
+                      {!isMobile && t("Export")}
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {isMobile &&
+                      copyActions.map(({ label, copy }) => (
+                        <DropdownMenuItem key={label} onClick={copy}>
+                          <Copy className="mr-2 size-4" aria-hidden="true" />
+                          {label}
+                        </DropdownMenuItem>
+                      ))}
+                    {exportItems}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
             </div>
           </div>
           {!isMobile && titleHeading}
@@ -814,20 +745,7 @@ export default function TranscriptDetail() {
             />
           )}
 
-          {/* Processing Status Banner */}
-          {transcript.status === "processing" && (
-            <div className="neu-status-well p-4 flex items-center gap-3">
-              <WavePhysicsLoader size="compact" label={t("Loading…")} />
-              <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium text-foreground truncate">
-                  {localizedProcessingStep(transcript.step, "Processing…", t, formatNumber)}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {t("Elapsed")}: <span>{durationDisplay}</span>
-                </p>
-              </div>
-            </div>
-          )}
+          {transcript.status === "processing" && <TranscriptProgressDisplay item={transcript} reader />}
 
           {isFailedTranscript && (
             <div className="space-y-2">
@@ -875,113 +793,113 @@ export default function TranscriptDetail() {
 
           <TranscriptionDiarizationNotice code={transcript.diarizationFallback} />
           <TranscriptionBoundaryNotice warnings={transcript.chunkBoundaryWarnings} />
-          <div key={id} className="transcript-summary-layout">
-            {showSummaryToc && (
-              <SummaryTableOfContents
-                outline={preparedSummaryHtml.outline}
-                scrollContainerRef={isMobile ? mainScrollRef : summaryScrollRef}
-                scrollPage={isMobile}
-                title={summaryTocTitle}
-              />
-            )}
-            {/* Accordion with Summary and Transcript */}
-            <Accordion
-              type="multiple"
-              value={accordionValue}
-              onValueChange={changePanels}
-              className="transcript-detail-accordion"
-            >
-              {/* Summary Section */}
-              <AccordionItem value="summary" className="transcript-summary-panel neu-recording-row">
-                <div data-transcript-section-header="">
-                  <AccordionTrigger className="transcript-summary-panel__trigger">
-                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                      <Sparkles className="summary-accent-icon w-4 h-4" />
-                      <span className="text-base font-semibold tracking-tight">{t("Summary")}</span>
-                      {isSummaryInProgress && (
-                        <span className="flex items-center gap-1 text-xs text-muted-foreground ml-2">
-                          <WavePhysicsLoader size="micro" />
-                          {t("Summarizing…")}
-                        </span>
-                      )}
-                      {isSummaryStepStale && (
-                        <span className="text-xs text-warning ml-2">{t("Summarization interrupted")}</span>
-                      )}
-                      {isSummaryFailed && (
-                        <span className="text-xs text-destructive ml-2">{t("Summarization failed")}</span>
-                      )}
-                    </div>
-                  </AccordionTrigger>
-                  {copySection("summary")}
-                </div>
-                <AccordionContent
-                  ref={summaryScrollRef}
-                  data-summary-scroll="true"
-                  tabIndex={0}
-                  className="reader-content"
-                >
-                  {hasSummary ? (
-                    summaryFormat === "html" ? (
-                      <TranscriptSummaryDocument prepared={preparedSummaryHtml} />
-                    ) : (
-                      <div className="summary-document summary-document--markdown">
-                        <MemoizedMarkdown>{summaryCopyText}</MemoizedMarkdown>
+          {!processingOnly && (
+            <div key={id} className="transcript-summary-layout">
+              {showSummaryToc && (
+                <SummaryTableOfContents
+                  outline={preparedSummaryHtml.outline}
+                  scrollContainerRef={isMobile ? mainScrollRef : summaryScrollRef}
+                  scrollPage={isMobile}
+                  title={summaryTocTitle}
+                />
+              )}
+              {/* Accordion with Summary and Transcript */}
+              <Accordion
+                type="multiple"
+                value={accordionValue}
+                onValueChange={changePanels}
+                className="transcript-detail-accordion"
+              >
+                {/* Summary Section */}
+                <AccordionItem value="summary" className="transcript-summary-panel neu-recording-row">
+                  <div data-transcript-section-header="">
+                    <AccordionTrigger className="transcript-summary-panel__trigger">
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        <Sparkles className="summary-accent-icon w-4 h-4" />
+                        <span className="text-base font-semibold tracking-tight">{t("Summary")}</span>
+                        {isSummaryInProgress && (
+                          <span className="flex items-center gap-1 text-xs text-muted-foreground ml-2">
+                            <WavePhysicsLoader size="micro" />
+                            {t("Summarizing…")}
+                          </span>
+                        )}
+                        {isSummaryStepStale && (
+                          <span className="text-xs text-warning ml-2">{t("Summarization interrupted")}</span>
+                        )}
+                        {isSummaryFailed && (
+                          <span className="text-xs text-destructive ml-2">{t("Summarization failed")}</span>
+                        )}
                       </div>
-                    )
-                  ) : (
-                    <p className="text-base text-muted-foreground italic">
-                      {transcript.status === "completed"
-                        ? !canSummarize
-                          ? t("No transcript text captured.")
-                          : isSummaryInProgress
-                            ? t("Summary is currently being generated.")
-                            : isSummaryFailed
-                              ? t("{{message}} Use “Retry Summary” to try again.", {
-                                  message: t(summaryFailureMessage),
-                                })
-                              : isSummaryStepStale
-                                ? t("Summary interrupted. Select “Summarize” in the header to retry.")
-                                : t("No summary yet. Select “Summarize” in the header to generate one.")
-                        : t("Summary will be available after transcription completes.")}
-                    </p>
-                  )}
-                </AccordionContent>
-              </AccordionItem>
-
-              {/* Transcript Section */}
-              <AccordionItem value="transcript" className="neu-recording-row overflow-hidden">
-                <div data-transcript-section-header="">
-                  <AccordionTrigger>
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                      <span className="text-base font-semibold tracking-tight">{t("Transcript")}</span>
-                      {transcriptWordCount > 0 && (
-                        <span className="truncate text-xs font-normal text-muted-foreground">
-                          {t(transcriptWordCount === 1 ? "{{count}} word" : "{{count}} words", {
-                            count: formatNumber(transcriptWordCount),
-                          })}
-                        </span>
-                      )}
-                    </div>
-                  </AccordionTrigger>
-                  {copySection("transcript")}
-                </div>
-                <AccordionContent tabIndex={0} className="reader-content">
-                  <div ref={find.contentRef} className="transcript-content">
-                    {transcriptQuery.isLoading ? (
-                      t("Loading…")
-                    ) : transcript.status === "processing" ? (
-                      <span className="text-muted-foreground">{t("Processing…")}</span>
-                    ) : !hasText ? (
-                      t("No transcript text captured.")
-                    ) : original ? (
-                      <TranscriptBlocksView blocks={transcriptBlocks} {...find.results} />
-                    ) : null}
+                    </AccordionTrigger>
+                    {copySection("summary")}
                   </div>
-                </AccordionContent>
-              </AccordionItem>
-            </Accordion>
-          </div>
+                  <AccordionContent
+                    ref={summaryScrollRef}
+                    data-summary-scroll="true"
+                    tabIndex={0}
+                    className="reader-content"
+                  >
+                    {hasSummary ? (
+                      summaryFormat === "html" ? (
+                        <TranscriptSummaryDocument prepared={preparedSummaryHtml} />
+                      ) : (
+                        <div className="summary-document summary-document--markdown">
+                          <MemoizedMarkdown>{summaryCopyText}</MemoizedMarkdown>
+                        </div>
+                      )
+                    ) : (
+                      <p className="text-base text-muted-foreground italic">
+                        {transcript.status === "completed"
+                          ? !canSummarize
+                            ? t("No transcript text captured.")
+                            : isSummaryInProgress
+                              ? t("Summary is currently being generated.")
+                              : isSummaryFailed
+                                ? t("{{message}} Use “Retry Summary” to try again.", {
+                                    message: t(summaryFailureMessage),
+                                  })
+                                : isSummaryStepStale
+                                  ? t("Summary interrupted. Select “Summarize” in the header to retry.")
+                                  : t("No summary yet. Select “Summarize” in the header to generate one.")
+                          : t("Summary will be available after transcription completes.")}
+                      </p>
+                    )}
+                  </AccordionContent>
+                </AccordionItem>
+
+                {/* Transcript Section */}
+                <AccordionItem value="transcript" className="neu-recording-row overflow-hidden">
+                  <div data-transcript-section-header="">
+                    <AccordionTrigger>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <FileText className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                        <span className="text-base font-semibold tracking-tight">{t("Transcript")}</span>
+                        {transcriptWordCount > 0 && (
+                          <span className="truncate text-xs font-normal text-muted-foreground">
+                            {t(transcriptWordCount === 1 ? "{{count}} word" : "{{count}} words", {
+                              count: formatNumber(transcriptWordCount),
+                            })}
+                          </span>
+                        )}
+                      </div>
+                    </AccordionTrigger>
+                    {copySection("transcript")}
+                  </div>
+                  <AccordionContent tabIndex={0} className="reader-content">
+                    <div ref={find.contentRef} className="transcript-content">
+                      {transcriptQuery.isLoading ? (
+                        t("Loading…")
+                      ) : !hasText ? (
+                        t("No transcript text captured.")
+                      ) : original ? (
+                        <TranscriptBlocksView blocks={transcriptBlocks} {...find.results} />
+                      ) : null}
+                    </div>
+                  </AccordionContent>
+                </AccordionItem>
+              </Accordion>
+            </div>
+          )}
         </div>
       </div>
     </div>

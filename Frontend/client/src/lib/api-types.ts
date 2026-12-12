@@ -922,7 +922,34 @@ export interface TranscriptionBoundaryWarning {
   endMs: number;
 }
 
+export const TRANSCRIPT_PHASES = [
+  "captions",
+  "download",
+  "preparing",
+  "uploading",
+  "transcribing",
+  "finalizing",
+  "speakers",
+  "summary",
+  "retrying",
+] as const;
+
+/** A single backend measurement. Missing values are unknown, never zero. */
+export interface TranscriptProgress {
+  phase: (typeof TRANSCRIPT_PHASES)[number];
+  phaseStartedAt: string;
+  sampledAt: string;
+  completed?: number;
+  total?: number;
+  unit?: "bytes" | "parts";
+  /** For this phase only. A retry countdown is not an ETA for the result. */
+  etaSeconds?: number;
+  /** Time to the transcript, excluding optional summary generation. */
+  estimatedRemainingSeconds?: number;
+}
+
 export interface TranscriptHistoryItem {
+  progress?: TranscriptProgress;
   diarizationFallback?: "diarization_unavailable" | null;
   resumeAvailable?: boolean;
   chunkBoundaryWarnings?: TranscriptionBoundaryWarning[];

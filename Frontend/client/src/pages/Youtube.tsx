@@ -24,20 +24,21 @@ import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/
 import { PageIntro } from "@/components/page-intro";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
 import { TranscriptSummaryRetryButton } from "@/components/transcript-summary-retry-button";
-import { TranscriptStopButton } from "@/components/transcript-stop-button";
+import { MediaProcessingQueue } from "@/components/media-processing-queue";
+import { useMediaHistory } from "@/hooks/use-media-history";
 import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
 import {
   prependTranscriptHistoryItem,
   transcriptHistoryQueryKey,
   type TranscriptHistoryPage,
-  useTranscriptHistoryQuery,
 } from "@/hooks/use-transcript-history-query";
 import type { TranscriptHistoryItem, YouTubeSearchItem, YouTubeSearchResponse } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { useBrowserYoutubeImport } from "@/hooks/use-browser-youtube-import";
 import { parseBrowserYoutubeImport } from "@/lib/browser-youtube-import";
-import { isCompletedStep, localizedProcessingStep, transcriptHistoryStatus } from "@/lib/transcript-processing";
+import { transcriptHistoryStatus } from "@/lib/transcript-processing";
+import { RequestProgress, TranscriptProgressDisplay } from "@/components/media-progress";
 
 type SortOption = "date" | "likes" | "views";
 
@@ -108,6 +109,19 @@ const YoutubeThumbnail = memo(function YoutubeThumbnail({
   );
 });
 
+const queueArtwork = (item: TranscriptHistoryItem) => (
+  <YoutubeThumbnail
+    link={youtubeSourceLink(item.sourceUrl)}
+    thumbnailUrl={item.thumbnailUrl}
+    title={item.title}
+    duration={item.duration}
+  />
+);
+const queueDetail = (item: TranscriptHistoryItem) => {
+  const name = youtubeChannelLabel(item.channel, item.channelTitle);
+  return name ? <span>{name}</span> : null;
+};
+
 interface YoutubeVideoCardProps extends TranscriptHistoryCardProps {
   startPending: boolean;
   isRetryingTranscription: boolean;
@@ -116,7 +130,7 @@ interface YoutubeVideoCardProps extends TranscriptHistoryCardProps {
 
 const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardProps) {
   const { item, viewMode, startPending, isRetryingTranscription, onTranscriptionRetry, onTranscriptChange } = props;
-  const { formatNumber, t } = useI18n();
+  const { t } = useI18n();
   const historyStatus = transcriptHistoryStatus(item);
   const link = useMemo(() => youtubeSourceLink(item.sourceUrl), [item.sourceUrl]);
   const channelLabel = youtubeChannelLabel(item.channel, item.channelTitle);
@@ -139,14 +153,7 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardP
       <TranscriptHistoryDate item={item} className="history-date tabular-nums" />
       {historyStatus !== "ready" && (
         <div className="video-history-state">
-          {historyStatus === "processing" && (
-            <span className="inline-flex min-w-0 items-center gap-2 text-primary">
-              <WavePhysicsLoader size="micro" />
-              {item.summaryStatus === "pending"
-                ? t("Summarizing…")
-                : localizedProcessingStep(item.step, "Processing", t, formatNumber)}
-            </span>
-          )}
+          {historyStatus === "processing" && <TranscriptProgressDisplay item={item} />}
           {historyStatus === "stopped" && <span className="text-muted-foreground">{t("Stopped")}</span>}
           {(historyStatus === "failed" || historyStatus === "summary_failed") && (
             <HistoryFailure item={item} summary={historyStatus === "summary_failed"} />
@@ -179,9 +186,6 @@ const YoutubeVideoCard = memo(function YoutubeVideoCard(props: YoutubeVideoCardP
               onComplete={onTranscriptChange}
               compact={viewMode === "grid"}
             />
-          )}
-          {item.status === "processing" && item.summaryStatus !== "pending" && !isCompletedStep(item.step) && (
-            <TranscriptStopButton compact transcriptId={item.id} onStop={() => onTranscriptChange(item.id)} />
           )}
         </div>
       )}
@@ -294,7 +298,7 @@ export default function Youtube() {
     [],
   );
 
-  const { cardProps, refreshHistory } = useTranscriptHistoryActions("youtube", viewMode);
+  const { cardProps, navigateToTranscript, refreshHistory } = useTranscriptHistoryActions("youtube", viewMode);
   const transcriptsQueryKey = useMemo(
     () => transcriptHistoryQueryKey("youtube", debouncedHistorySearch),
     [debouncedHistorySearch],
@@ -317,10 +321,11 @@ export default function Youtube() {
     });
   }, [searchResults, sortBy]);
 
-  const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({
-    type: "youtube",
-    q: debouncedHistorySearch,
-  });
+  const { query: transcriptsQuery, active, recent } = useMediaHistory("youtube", debouncedHistorySearch);
+  const queueActions = useCallback(
+    (item: TranscriptHistoryItem) => <TranscriptHistoryActions {...cardProps(item)} />,
+    [cardProps],
+  );
 
   const changeSearch = (value: string) => {
     setQuery(value);
@@ -545,6 +550,7 @@ export default function Youtube() {
     >
       <PageIntro title={t("YouTube transcription")} />
       <YoutubeSearch query={query} busy={isSearching} onChange={changeSearch} onSubmit={runSearch} />
+      {startingVideoId && <RequestProgress label={t("Submitting transcription")} />}
 
       {startError && (
         <QueryErrorState
@@ -554,6 +560,14 @@ export default function Youtube() {
           className="mb-4"
         />
       )}
+      <MediaProcessingQueue
+        items={active}
+        onView={navigateToTranscript}
+        onStop={refreshHistory}
+        artwork={queueArtwork}
+        detail={queueDetail}
+        actions={queueActions}
+      />
       {showResults && (
         <section className="video-results mb-7 space-y-3" aria-labelledby="video-results-heading">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -606,11 +620,7 @@ export default function Youtube() {
             </div>
           )}
 
-          {isSearching && (
-            <div className="flex min-h-[116px] items-center justify-center" aria-live="polite" aria-busy="true">
-              <WavePhysicsLoader size="panel" label={t("Searching YouTube")} />
-            </div>
-          )}
+          {isSearching && <RequestProgress label={t("Searching YouTube")} />}
           {sortedResults.map((item) => (
             <VideoResult
               key={item.videoId || item.url}
@@ -628,7 +638,7 @@ export default function Youtube() {
           source="youtube"
           filters={filters}
           query={transcriptsQuery}
-
+          items={recent}
           renderItem={renderHistoryItem}
         />
       </div>

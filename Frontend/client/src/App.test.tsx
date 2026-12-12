@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { queryClient } from "@/lib/queryClient";
+import { mediaProgressFor } from "@/lib/media-progress";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 
 const observed = vi.hoisted(() => ({
@@ -147,6 +148,48 @@ it("does not start the transport before the initial health response", async () =
   expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "false");
   await act(async () => reply(health(true)));
   expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "true");
+});
+
+it("updates just the matching progress display without reloading history or the current page", async () => {
+  render(<App />);
+  await settle();
+  const feed = mediaProgressFor(queryClient);
+  const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+  const renders = observed.pageRenders;
+  const reader = vi.fn();
+  const remove = feed.subscribe("active", reader);
+  const start = "2026-12-10T11:00:00.000Z";
+  for (let i = 1; i <= 60; i++) {
+    receive({
+      type: "transcript_progress",
+      apiVersion: "1",
+      transcriptType: "youtube",
+      transcriptId: "active",
+      progress: {
+        phase: "download",
+        phaseStartedAt: start,
+        sampledAt: new Date(Date.parse(start) + i * 250).toISOString(),
+        completed: i,
+        total: 100,
+        unit: "bytes",
+      },
+    });
+  }
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(reader).toHaveBeenCalledTimes(60);
+  expect(feed.get("active")?.estimate.completed).toBe(60);
+  expect(invalidate).not.toHaveBeenCalled();
+  expect(observed.pageRenders).toBe(renders);
+  receive({
+    type: "history_updated",
+    apiVersion: "1",
+    transcriptType: "youtube",
+    transcriptId: "active",
+    status: "completed",
+  });
+  expect(feed.get("active")).toBeUndefined();
+  expect(reader).toHaveBeenCalledTimes(61);
+  remove();
 });
 
 it("invalidates a burst once, including global search but keeping unrelated tabs fresh", async () => {

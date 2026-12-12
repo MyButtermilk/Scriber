@@ -328,6 +328,37 @@ describe("YouTube page", () => {
     },
   );
 
+  it("keeps the active download above history, with Stop, when a future summary is marked pending", async () => {
+    const started = new Date(Date.now() - 2500).toISOString();
+    history.push(
+      video({
+        id: "active",
+        title: "A long trip",
+        status: "processing",
+        summaryStatus: "pending",
+        processingStartedAt: started,
+        progress: {
+          phase: "download",
+          phaseStartedAt: started,
+          sampledAt: new Date().toISOString(),
+          unit: "bytes",
+          completed: 25,
+          total: 100,
+          etaSeconds: 20,
+        },
+      }),
+    );
+    const { container } = mount();
+    expect(screen.getByRole("region", { name: /Processing queue/ })).toHaveTextContent("A long trip");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+    expect(container.querySelector(".transcription-history [data-history-id]")).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+    expect(screen.getByText("Downloading audio")).toBeVisible();
+    expect(screen.queryByText("Writing the summary")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "View transcript A long trip" }));
+    expect(navigate).toHaveBeenCalledWith("/transcript/active", undefined);
+  });
+
   it.each(["list", "grid"] as const)(
     "stops only a running video and restarts a stopped one in %s view",
     async (mode) => {

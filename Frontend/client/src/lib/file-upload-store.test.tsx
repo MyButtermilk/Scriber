@@ -39,6 +39,7 @@ const settle = async () => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   vi.resetModules();
   UploadRequest.requests = [];
 });
@@ -69,6 +70,40 @@ describe("file upload queue", () => {
     expect(getFileUploadSnapshot().status).toBe("completed");
     stop();
     await settle();
+  });
+
+  it("measures slow transfers below one percent and starts a fresh clock for audio preparation", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const { startFileUploadBatch, getFileUploadSnapshot } = await import("./file-upload-store");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.parse("2026-12-11T00:00:00Z");
+    vi.setSystemTime(start);
+    const batch = startFileUploadBatch(files("slow.wav"), options);
+    const request = UploadRequest.requests[0];
+    const current = () => getFileUploadSnapshot().items[0];
+    for (let second = 1; second <= 4; second++) {
+      vi.setSystemTime(start + second * 1000);
+      request.upload.onprogress?.({ lengthComputable: true, loaded: second * 10, total: 10_000 });
+    }
+    expect(current().transfer).toMatchObject({ completed: 40, total: 10_000, phaseEndMs: start + 1_000_000 });
+    expect(current().progress).toBe(0);
+    request.upload.onload?.();
+    expect(current().transfer).toBeUndefined();
+    expect(current().phaseStartedAt).toBe(start + 4000);
+    request.finish("accepted");
+    await batch;
+  });
+
+  it("tracks bytes with no advertised size and preserves the HTTP status when the server rejects an upload", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const { startFileUploadBatch, getFileUploadSnapshot } = await import("./file-upload-store");
+    const batch = startFileUploadBatch(files("stream.wav"), options);
+    const request = UploadRequest.requests[0];
+    request.upload.onprogress?.({ lengthComputable: false, loaded: 3_200, total: 0 });
+    expect(getFileUploadSnapshot().items[0].transfer).toMatchObject({ completed: 3_200, total: null });
+    request.finish("unused", 413);
+    expect((await batch).failures[0].httpStatus).toBe(413);
+    expect(getFileUploadSnapshot().items[0].httpStatus).toBe(413);
   });
 
   it.each(["body", "header"])(

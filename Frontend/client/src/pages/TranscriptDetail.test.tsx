@@ -548,6 +548,28 @@ describe("failed transcript", () => {
     expect(location.history.at(-1)).toBe("/podcasts");
   });
 
+  it("uses the active-attempt clock while keeping a partial transcript readable", async () => {
+    const now = new Date();
+    const started = new Date(now.getTime() - 92000).toISOString();
+    mount("The original words survive.", "Transcribing...", "", "file", {
+      status: "processing",
+      createdAt: "2010-02-01T10:00:00Z",
+      duration: "01:45:00",
+      processingStartedAt: started,
+      progress: {
+        phase: "transcribing",
+        phaseStartedAt: started,
+        sampledAt: now.toISOString(),
+        estimatedRemainingSeconds: 150,
+      },
+    });
+    expect(await screen.findByText(/Transcript in about 2 min/)).toBeVisible();
+    expect(screen.getByText("01:45:00")).toBeVisible();
+    expect(screen.getByText(/Time elapsed 01:3/)).toBeVisible();
+    expect(screen.getByText("The original words survive.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Find in transcript" })).toBeEnabled();
+  });
+
   it.each([true, false])("distinguishes a long summary from an interrupted one (running=%s)", async (running) => {
     const pending = {
       status: "completed" as const,

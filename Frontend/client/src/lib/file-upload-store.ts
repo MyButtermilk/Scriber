@@ -1,6 +1,7 @@
 import { apiUrl } from "@/lib/backend";
 import type { ApiMessageResponse, FileTranscribeResponse } from "@/lib/api-types";
 import { translateNow, type TranslationValues } from "@/i18n";
+import { updateMediaEstimate, type MediaEstimateState } from "./media-estimate";
 
 export type FileUploadStatus = "idle" | "uploading" | "server_processing" | "completed" | "failed" | "unconfirmed";
 export type FileUploadItemStatus = Exclude<FileUploadStatus, "idle"> | "queued";
@@ -15,17 +16,21 @@ export interface FileUploadQueueItem {
   fileName: string;
   status: FileUploadItemStatus;
   progress: number;
+  transfer?: MediaEstimateState;
+  phaseStartedAt?: number;
   statusText: string;
   statusValues?: TranslationValues;
   response: FileTranscribeResponse | null;
   error: string;
   correlationId?: string;
+  httpStatus?: number;
 }
 
 export interface FileUploadBatchFailure {
   fileName: string;
   error: string;
   correlationId?: string;
+  httpStatus?: number;
   unconfirmed?: boolean;
 }
 
@@ -72,6 +77,7 @@ class FileUploadError extends Error {
     message: string,
     readonly correlationId?: string,
     readonly unconfirmed = false,
+    readonly httpStatus?: number,
   ) {
     super(message);
   }
@@ -178,7 +184,10 @@ function uploadSingleFile(
   itemId: string,
   serverProcessingText: FileUploadLocalizedText,
 ): Promise<FileTranscribeResponse> {
-  updateQueueItem(itemId, { status: "uploading", progress: 0, statusText: "Uploading…" });
+  const phaseStartedAt = Date.now();
+  const upload = { id: itemId, phase: "local-copy", unit: "bytes" } as const;
+  let transfer = updateMediaEstimate(null, { ...upload, atMs: phaseStartedAt, completed: 0 });
+  updateQueueItem(itemId, { status: "uploading", progress: 0, statusText: "Uploading…", phaseStartedAt, transfer });
   const formData = new FormData();
   formData.append("file", file);
 
@@ -191,6 +200,8 @@ function uploadSingleFile(
       updateQueueItem(itemId, {
         status: "server_processing",
         progress: 100,
+        phaseStartedAt: Date.now(),
+        transfer: undefined,
         statusText: serverProcessingText.key,
         statusValues: serverProcessingText.values,
       });
@@ -198,10 +209,27 @@ function uploadSingleFile(
     xhr.open("POST", apiUrl("/api/file/transcribe"));
     xhr.withCredentials = true;
     xhr.timeout = FILE_UPLOAD_TIMEOUT_MS;
+    let percent = 0;
     xhr.upload.onprogress = (event) => {
-      if (serverPhase || !event.lengthComputable || event.total <= 0) return;
-      updateQueueItem(itemId, { progress: Math.max(0, Math.min(100, Math.round((event.loaded / event.total) * 100))) });
-      if (event.loaded >= event.total) switchToServerPhase();
+      if (serverPhase || !Number.isSafeInteger(event.loaded) || event.loaded <= 0) return;
+      const total = event.lengthComputable && event.total > 0 ? event.total : null;
+      if (total && event.loaded >= total) {
+        switchToServerPhase();
+        return;
+      }
+      const atMs = Date.now();
+      const progress = total ? Math.round((event.loaded / total) * 100) : 0;
+      // Preserve slow sub-percent measurements without notifying on every
+      // callback. A new total and the first unknown-size sample count too.
+      if (
+        progress === percent &&
+        atMs - transfer.atMs < 250 &&
+        (transfer.completed ? total === transfer.total : total !== null)
+      )
+        return;
+      transfer = updateMediaEstimate(transfer, { ...upload, atMs, completed: event.loaded, total });
+      percent = progress;
+      updateQueueItem(itemId, { progress, transfer });
     };
     xhr.upload.onload = switchToServerPhase;
     // Once the bytes have arrived a lost acknowledgement is not proof of failure.
@@ -226,7 +254,14 @@ function uploadSingleFile(
           uploadCorrelationId(parsed.correlationId) ||
           uploadCorrelationId(xhr.getResponseHeader("X-Scriber-Correlation-Id"));
         const message = typeof parsed.message === "string" ? parsed.message.trim() : "";
-        reject(new FileUploadError(success ? UNCONFIRMED_MESSAGE : message || "Upload failed", reference, success));
+        reject(
+          new FileUploadError(
+            success ? UNCONFIRMED_MESSAGE : message || "Upload failed",
+            reference,
+            success,
+            xhr.status,
+          ),
+        );
       }
     };
     xhr.send(formData);
@@ -266,6 +301,7 @@ export async function startFileUploadBatch(
                 status: "completed",
                 progress: 100,
                 statusText: "Transcription started…",
+                transfer: undefined,
                 response,
               });
               resolve({ response });
@@ -275,11 +311,14 @@ export async function startFileUploadBatch(
                 error: error instanceof FileUploadError ? error.message : "Upload failed",
                 correlationId: error instanceof FileUploadError ? error.correlationId : undefined,
                 unconfirmed: error instanceof FileUploadError && error.unconfirmed,
+                httpStatus: error instanceof FileUploadError ? error.httpStatus : undefined,
               };
               updateQueueItem(id, {
                 status: failure.unconfirmed ? "unconfirmed" : "failed",
                 statusText: failure.unconfirmed ? "Upload not confirmed" : "Upload failed",
                 progress: 100,
+                transfer: undefined,
+                httpStatus: failure.httpStatus,
                 error: failure.error,
                 correlationId: failure.correlationId,
               });

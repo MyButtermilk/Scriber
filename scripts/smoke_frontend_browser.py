@@ -181,6 +181,7 @@ class FrontendSmokeBackend:
         self.autostart_requests: list[dict[str, Any]] = []
         self.deleted_transcript_ids: set[str] = set()
         self.processing_started_at = datetime.now(UTC).isoformat()
+        self.media_examples: dict[str, dict[str, Any]] = {}
         self.meeting: dict[str, Any] | None = None
         self.meeting_requests: list[str] = []
         self.meeting_exports: list[str] = []
@@ -1860,6 +1861,43 @@ class FrontendSmokeBackend:
             headers={"Content-Disposition": 'attachment; filename="synthetic-support-bundle.zip"'},
         )
 
+    def _active_media(self, source: str) -> dict[str, Any]:
+        """Structured snapshots with no real upload, download or provider call."""
+        if source in self.media_examples:
+            return self.media_examples[source]
+        now = datetime.now(UTC)
+        youtube = source == "youtube"
+        started = (now - timedelta(seconds=23 if youtube else 95)).isoformat()
+        sample = (
+            {"phase": "download", "unit": "bytes", "completed": 14_295_040, "total": 47_185_920, "etaSeconds": 48}
+            if youtube
+            else {
+                "phase": "transcribing",
+                "unit": "parts",
+                "completed": 5,
+                "total": 8,
+                "etaSeconds": 50,
+                "estimatedRemainingSeconds": 66,
+            }
+        )
+        self.media_examples[source] = {
+            "id": f"{source}-progress",
+            "type": source,
+            "status": "processing",
+            "title": LAYOUT_EXAMPLES[source][0] if youtube else "Besprechung am See.m4a",
+            "date": "Today, 12:50",
+            "createdAt": started,
+            "summaryStatus": "pending",
+            "channel": "Atelier für Gestaltung" if youtube else "38.4MB",
+            "duration": "28:15" if youtube else "47:10",
+            "sourceUrl": "https://www.youtube.com/watch?v=0wEjbSYNUM8" if youtube else "",
+            "thumbnailUrl": f"{self.base_url}/synthetic-thumbnail.svg" if youtube else "",
+            "processingStartedAt": started,
+            "step": "Downloading audio..." if youtube else "Transcribing...",
+            "progress": {"phaseStartedAt": started, "sampledAt": now.isoformat(), **sample},
+        }
+        return self.media_examples[source]
+
     async def transcripts(self, request: web.Request) -> web.Response:
         transcript_type = request.query.get("type", "mic").strip() or "mic"
         offset = max(0, int(request.query.get("offset", "0") or "0"))
@@ -1890,6 +1928,8 @@ class FrontendSmokeBackend:
                         item["channel"] = f"{(index + 2) * 7}.4MB"
                     if transcript_type == "youtube":
                         item["channelTitle"] = item["channel"] = "Atelier für Gestaltung"
+            if items and transcript_type == "youtube" and not query and offset == 0:
+                items[0] = self._active_media("youtube")
         if self.item_count and transcript_type == "file" and not query and offset == 0:
             processing_item = {
                 "id": "file-processing-smoke",
@@ -1903,6 +1943,8 @@ class FrontendSmokeBackend:
                 "fileSize": "12 MB",
                 "step": "Preparing audio",
             }
+            if self.layout_examples:
+                processing_item = self._active_media("file")
             items = [processing_item, *items[: max(0, limit - 1)]]
         self.request_log.append(
             {
@@ -1930,6 +1972,8 @@ class FrontendSmokeBackend:
         self.transcript_detail_counts[transcript_id] = count
         if transcript_id in self.deleted_transcript_ids:
             return web.json_response({"message": "Transcript not found"}, status=404)
+        if transcript_id in ("youtube-progress", "file-progress"):
+            return web.json_response(self._active_media(transcript_id.split("-")[0]))
         if transcript_id == "youtube-processing-smoke":
             created_at = "2026-06-01T12:00:00Z"
             if count == 1:
@@ -6767,18 +6811,18 @@ async def exercise_youtube_start_transcription(
         expression=r"""
 (() => {
   const text = document.body ? document.body.innerText : '';
-  const elapsed = (/Elapsed:\s*([0-9:]+)/.exec(text) || [])[1] || '';
+  const elapsed = (/Time elapsed\s*([0-9:]+)/.exec(text) || [])[1] || '';
   return {
     ok: window.location.pathname === '/transcript/youtube-queued-smoke'
       && text.includes('Synthetic Queued YouTube Transcription')
       && text.includes('Queued')
-      && text.includes('Elapsed:')
+      && text.includes('Time elapsed')
       && elapsed.split(':').length === 2
       && text.includes('Stop'),
     route: window.location.pathname,
     hasTitle: text.includes('Synthetic Queued YouTube Transcription'),
     hasQueuedStep: text.includes('Queued'),
-    hasElapsed: text.includes('Elapsed:'),
+    hasElapsed: text.includes('Time elapsed'),
     hasStop: text.includes('Stop'),
     elapsed
   };
@@ -6870,18 +6914,18 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
         expression=r"""
 (() => {
   const text = document.body ? document.body.innerText : '';
-  const elapsed = (/Elapsed:\s*([0-9:]+)/.exec(text) || [])[1] || '';
+  const elapsed = (/Time elapsed\s*([0-9:]+)/.exec(text) || [])[1] || '';
   return {
     ok: window.location.pathname === '/transcript/file-processing-smoke'
       && text.includes('Synthetic File Processing')
       && text.includes('Preparing audio')
-      && text.includes('Elapsed:')
+      && text.includes('Time elapsed')
       && elapsed.split(':').length === 2
       && text.includes('Stop'),
     route: window.location.pathname,
     hasTitle: text.includes('Synthetic File Processing'),
     hasStep: text.includes('Preparing audio'),
-    hasElapsed: text.includes('Elapsed:'),
+    hasElapsed: text.includes('Time elapsed'),
     hasStop: text.includes('Stop'),
     elapsed
   };
@@ -7221,7 +7265,7 @@ async def exercise_parallel_file_imports(
             await asyncio.sleep(0.2)
             layout = await cdp.evaluate("""(() => {
               const rows = [...document.querySelectorAll('.file-import-row')];
-              const bars = [...document.querySelectorAll('.file-import-progress')];
+              const bars = [...document.querySelectorAll('.file-import-row .media-track')];
               return {
                 ok: rows.length === 4 && bars.length === 2 && bars.every(bar=>!bar.hasAttribute('aria-valuenow'))
                   && rows.every(row => row.scrollWidth <= row.clientWidth + 1)
@@ -7244,7 +7288,7 @@ async def exercise_parallel_file_imports(
         await cdp.call(
             "Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}
         )
-        reduced = await cdp.evaluate("""[...document.querySelectorAll('.file-import-progress > span')]
+        reduced = await cdp.evaluate("""[...document.querySelectorAll('.file-import-row .media-track > span')]
           .every(bar => getComputedStyle(bar).animationName === 'none')""")
         assert reduced, "Preparation motion must stop under reduced motion"
     finally:
@@ -7867,12 +7911,12 @@ async def exercise_transcript_processing_refresh(cdp: CdpClient, *, timeout_sec:
   return {
     ok: text.includes('Synthetic completed summary after YouTube processing.')
       && !text.includes('Download complete')
-      && !text.includes('Elapsed:')
+      && !text.includes('Time elapsed')
       && youtubeLinkVisible
       && youtubeLinkLabel === 'Open on YouTube',
     hasCompletedSummary: text.includes('Synthetic completed summary after YouTube processing.'),
     hasStaleDownloadStep: text.includes('Download complete'),
-    hasProcessingElapsed: text.includes('Elapsed:'),
+    hasProcessingElapsed: text.includes('Time elapsed'),
     youtubeLinkVisible,
     youtubeLinkLabel,
     route: window.location.pathname
@@ -7900,7 +7944,7 @@ async def exercise_transcript_cancel_action(
         expected_text=[
             "Synthetic Cancel Processing",
             "Downloading audio",
-            "Elapsed:",
+            "Time elapsed",
             "Stop",
         ],
         expect_history_virtualized=False,
@@ -7913,7 +7957,7 @@ async def exercise_transcript_cancel_action(
         expression=r"""
 (() => {
   const text = document.body ? document.body.innerText : '';
-  const elapsed = (/Elapsed:\s*([0-9:]+)/.exec(text) || [])[1] || '';
+  const elapsed = (/Time elapsed\s*([0-9:]+)/.exec(text) || [])[1] || '';
   return {
     ok: elapsed.split(':').length === 2,
     elapsed,
@@ -7957,12 +8001,12 @@ async def exercise_transcript_cancel_action(
     ok: text.includes('Task cancellation requested.')
       && text.includes('Synthetic Cancel Processing')
       && !text.includes('Downloading audio')
-      && !text.includes('Elapsed:')
+      && !text.includes('Time elapsed')
       && !stopButtonStillVisible,
     route: window.location.pathname,
     hasToast: text.includes('Task cancellation requested.'),
     hasTitle: text.includes('Synthetic Cancel Processing'),
-    processingBannerHidden: !text.includes('Downloading audio') && !text.includes('Elapsed:'),
+    processingBannerHidden: !text.includes('Downloading audio') && !text.includes('Time elapsed'),
     stopButtonStillVisible
   };
 })()
@@ -9780,6 +9824,8 @@ LAYOUT_PAGES = {
         )
     },
     "/transcript/file-long": "main [data-summary-scroll] .summary-document",
+    "/transcript/file-progress": "main .media-progress[data-phase=transcribing]",
+    "/transcript/youtube-progress": "main .media-progress[data-phase=download]",
     "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
@@ -10864,6 +10910,117 @@ async def exercise_navigation_hover(cdp: CdpClient, output: Path, label: str) ->
     }
 
 
+async def exercise_progress_motion(
+    cdp: CdpClient, backend: FrontendSmokeBackend, source: str, *, timeout_sec: float
+) -> dict[str, Any]:
+    """Measure painted positions, not just the React values or declared transition."""
+    record = backend.media_examples[source]
+    initial = record["progress"]
+    is_video = source == "youtube"
+    counts = [17, 20, 23, 26, 29, 32, 35] if is_video else [6, 7]
+    factor = 1024**2 if is_video else 1
+    final_percent = round(counts[-1] * factor * 100 / initial["total"])
+
+    async def publish(progress: dict[str, Any]) -> None:
+        await backend.broadcast_event(
+            {
+                "apiVersion": "1",
+                "type": "transcript_progress",
+                "transcriptId": record["id"],
+                "transcriptType": source,
+                "progress": progress,
+            }
+        )
+
+    await cdp.evaluate("""(() => {
+      const rail = document.querySelector('.media-track');
+      const fill = rail.querySelector('.media-fill');
+      const samples = [];
+      const record = now => {
+        const transform = new DOMMatrixReadOnly(getComputedStyle(fill).transform);
+        const box=rail.getBoundingClientRect();
+        samples.push({position: 1 + transform.m41/box.width, y:box.y, time:now});
+      };
+      const measure = {active:true,samples};
+      window.__progressMotion=measure;
+      const frame = now => {
+        if (!measure.active || !fill.isConnected) return;
+        record(now);
+        requestAnimationFrame(frame);
+      };
+      record(performance.now());
+      requestAnimationFrame(frame);
+    })()""")
+    for count in counts:
+        # Keep the HTTP response old and interleave a sample for another job.
+        at = datetime.now(UTC).isoformat()
+        await backend.broadcast_event(
+            {
+                "apiVersion": "1",
+                "type": "transcript_progress",
+                "transcriptId": "another",
+                "transcriptType": source,
+                "progress": {**initial, "sampledAt": at, "completed": 1},
+            }
+        )
+        await publish({**initial, "sampledAt": at, "completed": count * factor})
+        await asyncio.sleep(0.25)
+    await publish(initial)
+    await wait_for_interaction_state(
+        cdp,
+        label="current measured progress",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => ({{
+          ok: document.querySelector('.media-track')?.getAttribute('aria-valuenow') === '{final_percent}'
+        }}))()""",
+    )
+    await asyncio.sleep(0.55)
+    data = await cdp.evaluate("""(() => {
+      const measure=window.__progressMotion;
+      measure.active=false;
+      const {samples}=measure;
+      const deltas=samples.slice(1).map((s,i)=>s.position-samples[i].position);
+      const positions=samples.map(s=>s.position);
+      const y=samples.map(s=>s.y);
+      return {
+        reduced:matchMedia('(prefers-reduced-motion: reduce)').matches,
+        frames:samples.length,changes: deltas.filter(d=>d>0.00001).length,
+        first:positions.at(0),last:positions.at(-1), maxAdvance: Math.max(...deltas),
+        backwards: deltas.filter(d=>d<-.00001).length,layoutShift:Math.max(...y)-Math.min(...y),
+        percent:document.querySelector('.media-track')?.getAttribute('aria-valuenow'),
+        forecast:document.querySelector('.media-time[data-estimate]')?.innerText || '',
+        staleContent:!!document.querySelector('.transcript-detail-accordion')
+      };
+    })()""")
+    now = datetime.now(UTC).isoformat()
+    await publish({"phase": "retrying", "phaseStartedAt": now, "sampledAt": now, "etaSeconds": 9})
+    data["retry"] = await wait_for_interaction_state(
+        cdp,
+        label="retry without stale percentage",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const root=document.querySelector('.media-progress[data-phase="retrying"]');
+          const animation=root?.querySelector('.media-pulse');
+          const label=root?.querySelector('.media-time[data-estimate]')?.innerText;
+          const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+          return {ok:!!animation && !root.querySelector('[aria-valuenow], .media-percent') &&
+            !!label?.match(/Next attempt|Nächster Versuch/) &&
+            (!reduced || getComputedStyle(animation).animationName==='none'), label};
+        })()""",
+    )
+    data["ok"] = (
+        data["backwards"] == 0
+        and data["layoutShift"] < 1
+        and data["percent"] == str(final_percent)
+        and abs(data["last"] - counts[-1] * factor / initial["total"]) < 0.001
+        and (data["changes"] <= len(counts) if data["reduced"] else data["changes"] > len(counts))
+        and bool(data["forecast"])
+        and not data["staleContent"]
+        and data["retry"]["ok"]
+    )
+    return data
+
+
 async def inspect_layouts(
     cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
 ) -> dict[str, Any]:
@@ -10888,6 +11045,7 @@ async def inspect_layouts(
     output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
     samples = []
     for route in args.routes:
+        backend.media_examples.clear()
         # Seed the detail before the shell's compact active-meeting read. A
         # previous route must never provide a second, unrelated recording.
         backend.meeting = (
@@ -11234,6 +11392,15 @@ async def inspect_layouts(
                     cdp, output, f"{slug}-hover-{width}-{args.layout}"
                 )
                 state["ok"] = state["ok"] and state["navigationHover"]["ok"]
+            if (
+                route in {"/transcript/file-progress", "/transcript/youtube-progress"}
+                and last_width
+                and not args.layout_end
+            ):
+                state["motion"] = await exercise_progress_motion(
+                    cdp, backend, route.split("/")[-1].split("-")[0], timeout_sec=args.page_timeout_sec
+                )
+                state["ok"] = state["ok"] and state["motion"]["ok"]
             if route == "/transcript/file-long" and last_width and not args.layout_end:
                 state["reader"] = await exercise_long_reader(
                     cdp, output, f"{slug}-find-{width}-{args.layout}", args.page_timeout_sec

@@ -254,7 +254,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .youtube-history-card .video-original:not(:hover, :focus-visible) > svg {
+  :is(.youtube-history-card, .media-queue) .video-original:not(:hover, :focus-visible) > svg {
     display: none;
   }
 }
