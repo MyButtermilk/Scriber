@@ -9,6 +9,8 @@ class UploadRequest {
     onload?: () => void;
   } = {};
   onload?: () => void;
+  onerror?: () => void;
+  ontimeout?: () => void;
   status = 200;
   responseText = "";
   statusText = "";
@@ -117,10 +119,67 @@ describe("file upload queue", () => {
     UploadRequest.requests[2].finish("last");
     expect(await batch).toMatchObject({
       responses: [{ id: "second" }, { id: "last" }],
-      failures: [{ fileName: "bad.wav", error: "Upload failed", correlationId: request.correlationHeader }],
+      failures: [
+        {
+          fileName: "bad.wav",
+          error:
+            status === 200
+              ? "Check Recent files before uploading again. The transcription may already have started."
+              : "Upload failed",
+          unconfirmed: status === 200,
+          correlationId: request.correlationHeader,
+        },
+      ],
     });
     expect(isFileUploadActive()).toBe(false);
   });
+
+  it("withdraws only the chosen waiting file and settles its batch without an upload", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const { startFileUploadBatch, getFileUploadSnapshot, removeFileImport } = await import("./file-upload-store");
+    const running = startFileUploadBatch(files("one.wav", "two.wav", "same.wav"), options);
+    const extra = startFileUploadBatch(files("same.wav"), options);
+    const [one, two, kept, removed] = getFileUploadSnapshot().items;
+    expect(removeFileImport(one.id)).toBe(false);
+    UploadRequest.requests[1].upload.onload?.();
+    expect(removeFileImport(two.id)).toBe(false);
+    expect(removeFileImport(removed.id)).toBe(true);
+    expect(removeFileImport(removed.id)).toBe(false);
+    expect(await extra).toMatchObject({ responses: [], failures: [], canceled: 1 });
+    expect(getFileUploadSnapshot().items.map((i) => i.id)).toEqual([one.id, two.id, kept.id]);
+    UploadRequest.requests[0].finish("one");
+    await settle();
+    expect(UploadRequest.requests).toHaveLength(3);
+    expect(removeFileImport(kept.id)).toBe(false);
+    UploadRequest.requests[2].finish("third");
+    UploadRequest.requests[1].finish("two");
+    expect((await running).responses.map((r) => r.id)).toEqual(["one", "two", "third"]);
+    await settle();
+    expect(UploadRequest.requests).toHaveLength(3);
+  });
+
+  it.each(["onerror", "ontimeout"] as const)(
+    "keeps an ambiguous result separate after %s and never resends it",
+    async (event) => {
+      vi.stubGlobal("XMLHttpRequest", UploadRequest);
+      const { startFileUploadBatch, getFileUploadSnapshot, removeFileImport } = await import("./file-upload-store");
+      const batch = startFileUploadBatch(files("started.wav", "next.wav"), options);
+      const [first, second] = UploadRequest.requests;
+      first.upload.onload?.();
+      first[event]?.();
+      await settle();
+      const [item] = getFileUploadSnapshot().items;
+      expect(item.status).toBe("unconfirmed");
+      expect(removeFileImport(item.id)).toBe(true);
+      second.finish("next");
+      expect(await batch).toMatchObject({
+        responses: [{ id: "next" }],
+        failures: [{ fileName: "started.wav", unconfirmed: true }],
+      });
+      expect(UploadRequest.requests).toHaveLength(2);
+      expect(getFileUploadSnapshot().items.map((i) => i.fileName)).toEqual(["next.wav"]);
+    },
+  );
 
   it("prepares two files concurrently, accepts additions, and isolates failures and progress", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);

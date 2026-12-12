@@ -49,3 +49,38 @@ it("separates measured upload progress from audio preparation and shows failures
   expect(screen.getByRole("alert")).not.toHaveTextContent("0123456789abcdef0123456789abcdef");
   expect(screen.queryByText("finished.wav")).toBeNull();
 });
+
+it("renders a bounded preview and leaves waiting file labels alone when upload progress changes", () => {
+  let reads = 0;
+  const waiting: FileUploadQueueItem[] = Array.from({ length: 400 }, (_, index) => ({
+    id: String(index),
+    get fileName() {
+      reads++;
+      return "chart-" + index + ".wav";
+    },
+    status: "queued",
+    progress: 0,
+    statusText: "Queued",
+    response: null,
+    error: "",
+  }));
+  const first = { ...waiting[0], id: "first" };
+  const second = { ...waiting[1], id: "second" };
+  const rows = (progress: number) => (
+    <LocaleProvider>
+      <FileImportQueue
+        items={[
+          { ...first, status: "uploading", progress },
+          { ...second, status: "server_processing", progress: 100 },
+          ...waiting,
+        ]}
+      />
+    </LocaleProvider>
+  );
+  const { container, rerender } = render(rows(30));
+  const mounted = container.querySelectorAll(".file-import-row").length;
+  reads = 0;
+  for (let progress = 31; progress <= 35; progress++) rerender(rows(progress));
+  expect({ mounted, reads }).toEqual({ mounted: 4, reads: 0 });
+  expect(screen.getAllByRole("progressbar")[0]).toHaveAttribute("aria-valuenow", "35");
+});

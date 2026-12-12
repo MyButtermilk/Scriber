@@ -105,6 +105,7 @@
 }
 
 .file-history-card,
+.file-import-list,
 .file-queue-list {
   --file-inset: 0.75rem;
   --file-padding: calc(var(--file-inset) - 1px);
@@ -283,7 +284,48 @@
 }
 
 .file-import-list {
+  overflow: hidden;
   background: hsl(var(--card));
+}
+.file-import-list[data-expanded="true"] {
+  overflow-y: auto;
+  max-height: max(18rem, 44dvh);
+  overscroll-behavior: contain;
+}
+.file-import-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: var(--file-padding);
+}
+.file-import-remove,
+.file-import-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: hsl(var(--muted-foreground));
+  border-radius: calc(var(--radius-panel) - var(--file-inset));
+  min-height: 2.375rem;
+}
+.file-import-remove {
+  width: 2.375rem;
+  flex: none;
+}
+.file-import-more {
+  padding: 0 0.75rem;
+  font-size: 0.8125rem;
+  font-weight: 550;
+  margin-inline: auto;
+  gap: 0.5rem;
+  color: hsl(var(--primary));
+}
+.file-import-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.file-import-remove:hover,
+.file-import-more:hover {
+  background: hsl(var(--muted));
+  color: hsl(var(--foreground));
 }
 
 .file-import-progress {

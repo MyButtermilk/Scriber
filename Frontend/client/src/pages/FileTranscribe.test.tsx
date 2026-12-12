@@ -99,7 +99,10 @@ describe("File transcription recovery", () => {
     view.replacement = undefined;
     historyInputs.length = 0;
     request.mockReset();
-    request.mockResolvedValue({ ok: true, json: async () => ({ episode: null, resumeAvailable: false }) });
+    request.mockResolvedValue({
+      ok: true,
+      json: async () => ({ episode: null, type: "file", status: "failed", resumeAvailable: false }),
+    });
   });
 
   it("copy feedback preserves the row model and avoids rescanning 10,000 loaded records", async () => {
@@ -260,7 +263,9 @@ describe("File transcription recovery", () => {
   );
 
   it("admits only supported, nonempty files and identifies every rejection in a mixed selection", async () => {
-    const upload = vi.spyOn(uploads, "startFileUploadBatch").mockResolvedValue({ responses: [], failures: [] });
+    const upload = vi
+      .spyOn(uploads, "startFileUploadBatch")
+      .mockResolvedValue({ responses: [], failures: [], canceled: 0 });
     const { container } = mount({ status: "completed" });
     const good = new File(["audio"], "meeting.M4A");
     const wrong = new File(["audio"], "wrong.opus", { type: "audio/opus" });
@@ -278,7 +283,9 @@ describe("File transcription recovery", () => {
   });
 
   it("shows the raw import limit separately from the optimized provider audio limit", async () => {
-    const upload = vi.spyOn(uploads, "startFileUploadBatch").mockResolvedValue({ responses: [], failures: [] });
+    const upload = vi
+      .spyOn(uploads, "startFileUploadBatch")
+      .mockResolvedValue({ responses: [], failures: [], canceled: 0 });
     const { container } = mount(
       { status: "completed" },
       {
@@ -312,7 +319,10 @@ describe("File transcription recovery", () => {
 
   it.each(["grid", "list"] as const)("resumes saved paid progress from %s without another upload", async (mode) => {
     view.mode = mode;
-    request.mockResolvedValue({ ok: true, json: async () => ({ resumeAvailable: true }) });
+    request.mockResolvedValue({
+      ok: true,
+      json: async () => ({ type: "file", status: "failed", resumeAvailable: true }),
+    });
     mount({});
     expect(request).not.toHaveBeenCalled();
     const retry = screen.getByRole("button", { name: "Retry transcription" });

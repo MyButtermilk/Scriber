@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import { FileTranscriptRetryButton } from "./file-transcript-retry-button";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { forgetTranscript } from "@/lib/transcript-cache";
 import { startFileUploadBatch } from "@/lib/file-upload-store";
 
 const { navigate, toast } = vi.hoisted(() => ({ navigate: vi.fn(), toast: vi.fn() }));
@@ -19,7 +20,8 @@ function mount(props: { resumeAvailable?: boolean } = { resumeAvailable: false }
   if (cachedEligibility !== undefined) {
     client.setQueryData(["/api/transcripts", "a".repeat(32)], { resumeAvailable: cachedEligibility });
   }
-  return render(
+  const invalidate = vi.spyOn(client, "invalidateQueries");
+  const view = render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
         <div onClick={() => navigate("old-record")}>
@@ -28,6 +30,7 @@ function mount(props: { resumeAvailable?: boolean } = { resumeAvailable: false }
       </LocaleProvider>
     </QueryClientProvider>,
   );
+  return { ...view, client, invalidate };
 }
 
 describe("File transcript retry", () => {
@@ -36,9 +39,11 @@ describe("File transcript retry", () => {
     window.history.replaceState({}, "", "/file");
     vi.mocked(fetchWithTimeout).mockReset();
     vi.mocked(fetchWithTimeout).mockImplementation(
-      async () => new Response(JSON.stringify({ resumeAvailable: false })),
+      async () => new Response(JSON.stringify({ status: "failed", type: "file", resumeAvailable: false })),
     );
     vi.mocked(startFileUploadBatch).mockReset();
+    toast.mockReset();
+    navigate.mockReset();
   });
   it("queues the exact linked episode once and disables repeated clicks", async () => {
     const fetch = vi.mocked(fetchWithTimeout);
@@ -61,6 +66,97 @@ describe("File transcript retry", () => {
     expect(await screen.findByRole("button", { name: "Queued" })).toBeDisabled();
   });
 
+  it("does not keep detail or podcast cache observers for every failed history card", () => {
+    const { client } = mount({});
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+  });
+
+  async function chooseOriginal(onCheck: Promise<Response>) {
+    vi.mocked(fetchWithTimeout)
+      .mockResolvedValueOnce(Response.json({ episode: null }))
+      .mockReturnValueOnce(onCheck);
+    const view = mount();
+    fireEvent.click(screen.getByRole("button", { name: "Retry transcription" }));
+    await screen.findByRole("dialog");
+    fireEvent.change(screen.getByLabelText("Original audio or video file"), {
+      target: { files: [new File(["fixture"], "recording.mp4")] },
+    });
+    return view;
+  }
+
+  it.each(["canceled", "deleted", "unmounted"] as const)(
+    "never hands off a file if its pending recheck was %s",
+    async (reason) => {
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const { client, unmount } = await chooseOriginal(pending);
+      const signal = vi.mocked(fetchWithTimeout).mock.calls[1][1]?.signal;
+      if (reason === "canceled") fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      if (reason === "deleted") act(() => forgetTranscript(client, "a".repeat(32)));
+      if (reason === "unmounted") unmount();
+      await act(async () => {
+        finish(Response.json({ status: "failed", type: "file", resumeAvailable: false }));
+        await pending;
+      });
+      expect(startFileUploadBatch).not.toHaveBeenCalled();
+      expect(signal?.aborted).toBe(true);
+      expect(navigate).not.toHaveBeenCalled();
+      expect(toast).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["processing", "completed", "stopped"] as const)(
+    "does not restart a stale failed card which is now %s",
+    async (status) => {
+      const { invalidate } = await chooseOriginal(
+        Promise.resolve(Response.json({ status, type: "file", resumeAvailable: false })),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(startFileUploadBatch).not.toHaveBeenCalled();
+      expect(invalidate).toHaveBeenCalled();
+    },
+  );
+
+  it.each([{}, { episode: {} }, { episode: { id: "incomplete", status: "failed" } }])(
+    "never guesses a podcast or local file from an incomplete result %j",
+    async (response) => {
+      vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json(response));
+      mount();
+      fireEvent.click(screen.getByRole("button", { name: "Retry transcription" }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Retry failed" })));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+      expect(startFileUploadBatch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not reopen the reader after explicit background handoff", async () => {
+    let finish!: (result: Awaited<ReturnType<typeof startFileUploadBatch>>) => void;
+    vi.mocked(startFileUploadBatch).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await chooseOriginal(Promise.resolve(Response.json({ status: "failed", type: "file", resumeAvailable: false })));
+    const background = await screen.findByRole("button", { name: "Continue in background" });
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    fireEvent.click(background);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () =>
+      finish({
+        responses: [
+          { id: "saved", title: "recording.mp4", type: "file", status: "processing", date: "", duration: "" },
+        ],
+        failures: [],
+        canceled: 0,
+      }),
+    );
+    expect(navigate).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Retry started" }));
+  });
+
   it("keeps history mounting free of detail and podcast requests until explicit recovery", () => {
     mount({});
     expect(screen.getByRole("button", { name: "Retry transcription" })).toBeEnabled();
@@ -70,6 +166,7 @@ describe("File transcript retry", () => {
   it("opens file selection for an ordinary upload and admits one new attempt without opening the old card", async () => {
     vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response(JSON.stringify({ episode: null })));
     vi.mocked(startFileUploadBatch).mockResolvedValue({
+      canceled: 0,
       failures: [],
       responses: [
         { id: "new-file", title: "recording.mp4", type: "file", status: "processing", date: "", duration: "" },
@@ -93,6 +190,7 @@ describe("File transcript retry", () => {
   it("allows the same file to be selected again after an upload failure", async () => {
     vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response(JSON.stringify({ episode: null })));
     vi.mocked(startFileUploadBatch).mockResolvedValue({
+      canceled: 0,
       failures: [{ fileName: "recording.mp4", error: "Upload failed" }],
       responses: [],
     });
@@ -119,6 +217,7 @@ describe("File transcript retry", () => {
       toast.mockClear();
       vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response(JSON.stringify({ episode: null })));
       vi.mocked(startFileUploadBatch).mockResolvedValue({
+        canceled: 0,
         failures: [{ fileName: "recording.mp4", error: "Upload failed", correlationId }],
         responses: [],
       });
@@ -164,7 +263,11 @@ describe("File transcript retry", () => {
     vi.mocked(fetchWithTimeout).mockImplementation(
       async (url) =>
         new Response(
-          JSON.stringify(String(url).startsWith("/api/podcasts/") ? { episode: null } : { resumeAvailable: true }),
+          JSON.stringify(
+            String(url).startsWith("/api/podcasts/")
+              ? { episode: null }
+              : { status: "failed", type: "file", resumeAvailable: true },
+          ),
         ),
     );
     mount({}, false);
@@ -192,7 +295,7 @@ describe("File transcript retry", () => {
 
   it("rechecks stale positive eligibility instead of trapping a failed history card on Resume", async () => {
     vi.mocked(fetchWithTimeout)
-      .mockResolvedValueOnce(new Response(JSON.stringify({ resumeAvailable: false })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "failed", type: "file", resumeAvailable: false })))
       .mockResolvedValueOnce(new Response(JSON.stringify({ episode: null })));
     mount({}, true);
     expect(fetchWithTimeout).not.toHaveBeenCalled();
@@ -203,9 +306,9 @@ describe("File transcript retry", () => {
 
   it("rechecks eligibility after a rejected Resume before offering recovery again", async () => {
     vi.mocked(fetchWithTimeout)
-      .mockResolvedValueOnce(new Response(JSON.stringify({ resumeAvailable: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "failed", type: "file", resumeAvailable: true })))
       .mockResolvedValueOnce(new Response(JSON.stringify({ error: "Checkpoint no longer resumable" }), { status: 409 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ resumeAvailable: false })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "failed", type: "file", resumeAvailable: false })))
       .mockResolvedValueOnce(new Response(JSON.stringify({ episode: null })));
     mount({});
     fireEvent.click(screen.getByRole("button", { name: "Retry transcription" }));
@@ -219,7 +322,7 @@ describe("File transcript retry", () => {
   it("rechecks eligibility after file selection before admitting another upload", async () => {
     vi.mocked(fetchWithTimeout)
       .mockResolvedValueOnce(new Response(JSON.stringify({ episode: null })))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ resumeAvailable: true })));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "failed", type: "file", resumeAvailable: true })));
     mount();
     const button = screen.getByRole("button", { name: "Retry transcription" });
     await waitFor(() => expect(button).toBeEnabled());
@@ -250,8 +353,10 @@ describe("File transcript retry", () => {
     fireEvent.change(screen.getByLabelText("Original audio or video file"), {
       target: { files: [new File(["fixture"], "recording.mp4")] },
     });
+    await waitFor(() => expect(startFileUploadBatch).toHaveBeenCalledOnce());
     window.history.pushState({}, "", "/settings");
     finish({
+      canceled: 0,
       failures: [],
       responses: [
         { id: "new-file", title: "recording.mp4", type: "file", status: "processing", date: "", duration: "" },

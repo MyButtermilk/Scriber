@@ -252,10 +252,25 @@ const FileProcessingQueue = memo(function FileProcessingQueue({
   );
 });
 
-const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory: () => void }) {
-  const { formatNumber, t } = useI18n();
+function isPreparingFiles() {
+  const { status } = getFileUploadSnapshot();
+  return status === "uploading" || status === "server_processing";
+}
+
+function LiveFileImports({ refreshHistory }: { refreshHistory: () => void }) {
   const uploadSnapshot = useSyncExternalStore(subscribeFileUpload, getFileUploadSnapshot, getFileUploadSnapshot);
   const isUploading = uploadSnapshot.status === "uploading" || uploadSnapshot.status === "server_processing";
+  useEffect(() => {
+    // Surface early results while other files are still being prepared.
+    // The batch callback refreshes the terminal state even if the tab closes.
+    if (isUploading && uploadSnapshot.completedFiles > 0) refreshHistory();
+  }, [isUploading, uploadSnapshot.completedFiles, refreshHistory]);
+  return <FileImportQueue items={uploadSnapshot.items} />;
+}
+
+const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory: () => void }) {
+  const { formatNumber, t } = useI18n();
+  const isUploading = useSyncExternalStore(subscribeFileUpload, isPreparingFiles, isPreparingFiles);
   const fileUploadLimits = useRecordingSettings()?.fileUploadLimits;
   const rawAudioLimit = fileUploadLimits?.rawAudioIngestMaxBytes;
   const compressionThresholdBytes =
@@ -289,12 +304,6 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
     return { summary, details };
   }, [compressionThresholdBytes, fileUploadLimits, formatNumber, rawAudioLimit, t]);
 
-  useEffect(() => {
-    // Surface early results while other files are still being prepared.
-    // The batch callback refreshes the terminal state even if the tab closes.
-    if (isUploading && uploadSnapshot.completedFiles > 0) refreshHistory();
-  }, [isUploading, uploadSnapshot.completedFiles, refreshHistory]);
-
   const uploadFiles = useCallback(
     async (files: File[]) => {
       const selectedFiles = files.filter(Boolean);
@@ -303,8 +312,18 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
         const result = await startFileUploadBatch(selectedFiles, {
           getServerProcessingText: (file) => inferServerProcessingText(file, compressionThresholdBytes),
         });
-
-        if (result.failures.length > 0) {
+        if (!result.responses.length && !result.failures.length) return;
+        const unknown = result.failures.find((failure) => failure.unconfirmed);
+        if (unknown) {
+          toast({
+            title: translateNow("Upload not confirmed"),
+            description: translateNow("{{file}}: {{error}}", {
+              file: unknown.fileName,
+              error: translateNow(unknown.error),
+            }),
+            duration: 8000,
+          });
+        } else if (result.failures.length > 0) {
           const firstFailure = result.failures[0];
           toast({
             title: result.responses.length > 0 ? translateNow("Some uploads failed") : translateNow("Upload failed"),
@@ -325,9 +344,9 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
           });
         } else {
           toast({
-            title: selectedFiles.length === 1 ? translateNow("File uploaded") : translateNow("Files uploaded"),
+            title: result.responses.length === 1 ? translateNow("File uploaded") : translateNow("Files uploaded"),
             description:
-              selectedFiles.length === 1
+              result.responses.length === 1
                 ? translateNow("Transcription started…")
                 : translateNow("{{count}} transcriptions started…", {
                     count: formatNumberNow(result.responses.length),
@@ -337,10 +356,10 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
         }
 
         refreshHistory();
-      } catch (e: any) {
+      } catch {
         toast({
           title: translateNow("Upload failed"),
-          description: translateNow(String(e?.message || e)),
+          variant: "destructive",
           duration: 5000,
         });
       }
@@ -401,6 +420,7 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
         </div>
         <button
           type="button"
+          id="file-open"
           className="file-open ui-cta"
           aria-label={t("Upload file for transcription")}
           aria-describedby="file-upload-formats file-upload-limits"
@@ -432,7 +452,7 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
           </div>
         </ErrorShake>
       )}
-      <FileImportQueue items={uploadSnapshot.items} />
+      <LiveFileImports refreshHistory={refreshHistory} />
     </>
   );
 });

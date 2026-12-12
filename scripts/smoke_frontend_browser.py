@@ -1758,6 +1758,8 @@ class FrontendSmokeBackend:
         self.request_log.append({"path": "/api/file/transcribe", "filename": filename})
         if filename.startswith("parallel-import-") and self.file_preparation_gate is not None:
             await self.file_preparation_gate.wait()
+        if filename == "unknown-smoke.wav":
+            return web.json_response({"status": "processing"}, status=202)
         if filename == "too-large-smoke.wav":
             return web.json_response({"message": "Synthetic upload limit exceeded"}, status=413)
         return web.json_response(
@@ -7141,7 +7143,7 @@ async def exercise_parallel_file_imports(
                 && document.querySelectorAll('.file-import-row[data-status="queued"]').length === 1
             })""",
         )
-        await cdp.evaluate("window.__dropImportFiles(['parallel-import-4.mp4'])")
+        await cdp.evaluate("window.__dropImportFiles(['parallel-import-4.mp4','parallel-import-withdrawn.mp4'])")
         await wait_for_interaction_state(
             cdp,
             label="append-running-file-queue",
@@ -7150,6 +7152,38 @@ async def exercise_parallel_file_imports(
               ok: document.querySelectorAll('.file-import-row[data-status="queued"]').length === 2
                 && !document.querySelector('input[type="file"]').disabled
             })""",
+        )
+        await click_visible_target(
+            cdp,
+            label="show-all-preparations",
+            selector='.file-import-more[aria-expanded="false"]',
+            timeout_sec=timeout_sec,
+        )
+        expanded = await wait_for_interaction_state(
+            cdp,
+            label="waiting-file-actions",
+            timeout_sec=timeout_sec,
+            expression="""({
+                ok:document.querySelectorAll('.file-import-row').length===5
+                  && document.querySelectorAll('.file-import-row[data-status="queued"] button').length===3
+                  && !document.querySelector('.file-import-row[data-status="server_processing"] button')
+            })""",
+        )
+        await click_visible_target(
+            cdp,
+            label="withdraw-waiting-file",
+            selector='button[aria-label="Remove parallel-import-withdrawn.mp4 from queue"]',
+            timeout_sec=timeout_sec,
+        )
+        removed = await wait_for_interaction_state(
+            cdp,
+            label="withdrawn-file-focus",
+            timeout_sec=timeout_sec,
+            expression="""({
+            ok: document.querySelectorAll('.file-import-row').length===4
+             && !document.querySelector('.file-import-more')
+             && document.activeElement?.ariaLabel === "Remove parallel-import-4.mp4 from queue"
+        })""",
         )
         assert len(backend.file_uploads) - baseline == 2, "Import preparation concurrency exceeded two"
         await cdp.evaluate("document.querySelector('a[href=\"/settings\"]').click()")
@@ -7189,7 +7223,7 @@ async def exercise_parallel_file_imports(
               const rows = [...document.querySelectorAll('.file-import-row')];
               const bars = [...document.querySelectorAll('.file-import-progress')];
               return {
-                ok: rows.length === 4
+                ok: rows.length === 4 && bars.length === 2 && bars.every(bar=>!bar.hasAttribute('aria-valuenow'))
                   && rows.every(row => row.scrollWidth <= row.clientWidth + 1)
                   && bars.every(bar => getComputedStyle(bar).overflow === 'hidden')
                   && !document.querySelector('.file-import-list .wave-physics-loader'),
@@ -7234,6 +7268,7 @@ async def exercise_parallel_file_imports(
         expression="({ok: !document.querySelector('.file-import-row')})",
     )
     assert len(backend.file_uploads) - baseline == 4
+    assert all(row["filename"] != "parallel-import-withdrawn.mp4" for row in backend.file_uploads[baseline:])
     errors = await cdp.evaluate("window.__scriberSmoke")
     assert not errors.get("consoleErrors") and not errors.get("pageErrors") and not errors.get("unhandledRejections"), (
         errors
@@ -7245,6 +7280,7 @@ async def exercise_parallel_file_imports(
         "reducedMotion": reduced,
         "parallelPreparations": 2,
         "filesAccepted": 4,
+        "waitingFileWithdrawn": expanded["ok"] and removed["ok"],
         "queueSurvivesNavigation": True,
     }
 
@@ -7287,7 +7323,42 @@ async def exercise_file_upload_error_interaction(cdp: CdpClient, *, timeout_sec:
 })()
 """,
     )
-    return {"name": "file-upload-error", "ok": True, "state": state}
+    await click_visible_target(
+        cdp,
+        label="dismiss-upload-failure",
+        selector='.file-import-row[data-status="failed"] button',
+        timeout_sec=timeout_sec,
+    )
+    await cdp.evaluate("""(() => {
+        const input = document.querySelector('input[type="file"]');
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(['sample'], 'unknown-smoke.wav', {type:'audio/wav'}));
+        input.files=transfer.files;
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+    })()""")
+    uncertain = await wait_for_interaction_state(
+        cdp,
+        label="missing-upload-ack",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const row=document.querySelector('.file-import-row[data-status="unconfirmed"]');
+          return {ok:!!row && row.textContent.includes('Check Recent files') && !row.textContent.includes('Upload failed')
+            && row.querySelectorAll('button').length===1 && !row.querySelector('[role=progressbar]')};
+        })()""",
+    )
+    await click_visible_target(
+        cdp,
+        label="dismiss-unconfirmed-upload",
+        selector='button[aria-label="Dismiss notice for unknown-smoke.wav"]',
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="return-to-file-picker",
+        timeout_sec=timeout_sec,
+        expression="({ok: !document.querySelector('.file-import-row') && document.activeElement?.id==='file-open'})",
+    )
+    return {"name": "file-upload-error", "ok": True, "state": state, "unconfirmed": uncertain}
 
 
 async def exercise_file_drop_interaction(cdp: CdpClient, *, timeout_sec: float) -> dict[str, Any]:
