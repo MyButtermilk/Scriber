@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
@@ -777,8 +778,7 @@ def test_recovery_refuses_a_corrupted_normalized_stage_result(artifact_store):
         artifact_store.get_recovery_bundle(attempt.id)
 
 
-def test_canonical_commit_indexes_only_visible_summary_and_reuses_prepared_segments(artifact_store):
-    conn = artifact_store._connect()
+def _prepare_summary_index(conn: sqlite3.Connection) -> None:
     with conn:
         conn.execute("ALTER TABLE transcripts ADD COLUMN summary TEXT DEFAULT ''")
         conn.execute("ALTER TABLE transcripts ADD COLUMN summary_format TEXT DEFAULT 'html'")
@@ -789,6 +789,50 @@ def test_canonical_commit_indexes_only_visible_summary_and_reuses_prepared_segme
             ('<p title="HiddenMarker">VisibleMarker</p>',),
         )
         conn.execute("INSERT INTO transcripts_fts(rowid, id, content) SELECT rowid, id, content FROM transcripts")
+
+
+def test_canonical_commit_preserves_active_reader_on_reused_connection(artifact_store):
+    conn = artifact_store._connect()
+    _prepare_summary_index(conn)
+    attempts = [_ready_commit(artifact_store, transcript_id=f"transcript-{i}") for i in (1, 2)]
+    # Keep an unrelated SELECT active on this same worker across both commits.
+    # SQLite allows defining a new function here, but refuses replacing it.
+    with closing(
+        conn.execute("SELECT transcript_id FROM transcription_route_snapshots ORDER BY transcript_id")
+    ) as rows:
+        assert rows.fetchone()[0] == "transcript-1"
+        for attempt in attempts:
+            result = artifact_store.commit_canonical_artifact(
+                attempt.id,
+                expected_attempt_version=attempt.state_version,
+                expected_head_generation=0,
+                segments=_segments(),
+                duration="00:03",
+            )
+            assert result.committed
+        assert rows.fetchone()[0] == "transcript-2"
+    indexed = conn.execute("SELECT id, summary FROM transcripts_fts WHERE transcripts_fts MATCH 'Morgen'").fetchall()
+    assert dict(indexed) == {"transcript-1": "VisibleMarker", "transcript-2": ""}
+
+
+def test_summary_function_is_ready_on_each_worker_and_after_reopen(artifact_store):
+    def read_visible_summary():
+        return (
+            artifact_store._connect()
+            .execute("SELECT scriber_summary_text(?, 'html')", ('<p title="HiddenMarker">VisibleMarker</p>',))
+            .fetchone()[0]
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for _ in range(2):
+            assert read_visible_summary() == "VisibleMarker"
+            assert worker.submit(read_visible_summary).result(timeout=5) == "VisibleMarker"
+            artifact_store.close()
+
+
+def test_canonical_commit_indexes_only_visible_summary_and_reuses_prepared_segments(artifact_store):
+    conn = artifact_store._connect()
+    _prepare_summary_index(conn)
     attempt = _ready_commit(artifact_store)
     statements = []
     conn.set_trace_callback(statements.append)

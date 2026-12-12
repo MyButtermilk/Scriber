@@ -79,6 +79,11 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
         self._schema_lock = threading.Lock()
         self.init_schema()
 
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        # SQLite refuses to replace a function while a reader is active on
+        # this connection. The FTS projection needs it across multiple commits.
+        conn.create_function("scriber_summary_text", 2, summary_visible_text, deterministic=True)
+
     def _fault(self, name: str, conn: sqlite3.Connection) -> None:
         if self._fault_injector is not None:
             self._fault_injector(name, conn)
@@ -1032,7 +1037,6 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcripts_fts'"
             ).fetchone()
             if fts_exists is not None:
-                conn.create_function("scriber_summary_text", 2, summary_visible_text, deterministic=True)
                 sync_fts_row(conn, attempt.transcript_id)
             completed_row = conn.execute(
                 """

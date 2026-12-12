@@ -172,6 +172,9 @@ class ThreadLocalSQLiteStore:
         # A bound method would keep the store itself alive.
         weakref.finalize(self, _close_connections, self._connections)
 
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        """Apply store-specific setup once, before publishing a new worker connection."""
+
     def _connect(self) -> sqlite3.Connection:
         cached = getattr(self._local, "conn", None)
         if cached is not None:
@@ -187,6 +190,7 @@ class ThreadLocalSQLiteStore:
             if self._foreign_keys:
                 conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA cache_size=-512")
+            self._configure_connection(conn)
         except BaseException:
             conn.close()
             raise
