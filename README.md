@@ -78,8 +78,9 @@ Use the normal hotkey for fast, faithful speech-to-text. Use the separate post-p
   Settings → Recording control (off by default; five seconds when enabled)
 - Start another dictation while earlier text is transcribing or being polished.
   Each recording stays in history and text is inserted in recording order.
-- Native recording overlay with classic bars, an audio-reactive energy wave,
-  or a blue flame made of fine moving strands
+- Choose Bars, Blue Wave, Energy wave or Blue flame under Settings → Recording.
+  Preview all four recording indicators with a sample signal, without opening
+  the microphone or starting a transcription.
 - Raw dictation or cloud/local prompt-driven post-processing
 - Cloud post-processing keeps provider fallback inside a short bounded deadline
   and then inserts the raw transcript instead of delaying through a long serial

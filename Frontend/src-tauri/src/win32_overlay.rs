@@ -45,13 +45,11 @@ mod imp {
         build_capsule_mask, clamp_bar_count, overlay_visualizer_level_from_rms, point_inside_pill,
         render_pill_background_for_style, render_pill_dynamic_styled, status_label_bounds,
         OverlayContent, OverlayMotion, RenderFrameParams, VisualizerStyle,
-        DEFAULT_VISUALIZER_BAR_COUNT,
+        DEFAULT_VISUALIZER_BAR_COUNT, LOGICAL_BOTTOM_MARGIN, LOGICAL_PILL_HEIGHT,
+        LOGICAL_PILL_WIDTH,
     };
     use crate::win32_text::{draw_text_rect, make_font, utf16_null};
 
-    const LOGICAL_PILL_WIDTH: f32 = 244.0;
-    const LOGICAL_PILL_HEIGHT: f32 = 72.0;
-    const LOGICAL_BOTTOM_MARGIN: f32 = 12.0;
     const TARGET_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
     const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(12);
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -102,7 +100,11 @@ mod imp {
         let w = (LOGICAL_PILL_WIDTH * scale).round() as i32;
         let h = (LOGICAL_PILL_HEIGHT * scale).round() as i32;
         let margin = (LOGICAL_BOTTOM_MARGIN * scale).round() as i32;
-        (w.max(244), h.max(72), margin.max(12))
+        (
+            w.max(LOGICAL_PILL_WIDTH as i32),
+            h.max(LOGICAL_PILL_HEIGHT as i32),
+            margin.max(LOGICAL_BOTTOM_MARGIN as i32),
+        )
     }
 
     #[derive(Clone, Copy)]
@@ -234,7 +236,7 @@ mod imp {
                 self.width,
                 self.height,
                 self.style,
-                matches!(self.content, OverlayContent::Error(_)),
+                self.content,
             );
             let Some(label) = self.content.label() else {
                 return;

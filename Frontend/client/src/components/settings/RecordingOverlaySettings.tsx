@@ -3,6 +3,8 @@ import { useState } from "react";
 import { useI18n } from "@/i18n";
 import { RecordingVisualizer } from "@/components/RecordingVisualizer";
 import { overlayBackground } from "@/lib/overlay-palette";
+import { OVERLAY_VISUALIZER_STYLES } from "@/lib/api-types";
+import { OverlayPreview } from "./OverlayPreview";
 import { Slider } from "@/components/ui/slider";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
@@ -17,15 +19,24 @@ export function RecordingOverlaySettings({ ctrl }: { ctrl: SettingsController })
   const { t, formatNumber } = useI18n();
   const [draft, setDraft] = useState<number | null>(null);
   const count = draft ?? ctrl.visualizerBarCount;
-  const styles = [
-    ["bars", t("Bars")],
-    ["energy_wave", t("Energy wave")],
-    ["blue_flame", t("Blue flame")],
-  ] as const;
+  const labels = {
+    bars: t("Bars"),
+    blue_wave: t("Blue Wave"),
+    energy_wave: t("Energy wave"),
+    blue_flame: t("Blue flame"),
+  };
 
   return (
     <div id="setting-overlay" tabIndex={-1} className="settings-overlay">
-      <h4 className="settings-line-title">{t("Overlay visualization")}</h4>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <h4 className="settings-line-title">{t("Overlay visualization")}</h4>
+        <OverlayPreview
+          current={ctrl.overlayVisualizerStyle}
+          labels={labels}
+          barCount={count}
+          onApply={ctrl.handleOverlayVisualizerStyleChange}
+        />
+      </div>
       <ToggleGroup
         type="single"
         role="radiogroup"
@@ -34,7 +45,7 @@ export function RecordingOverlaySettings({ ctrl }: { ctrl: SettingsController })
         onValueChange={ctrl.handleOverlayVisualizerStyleChange}
         className="overlay-options"
       >
-        {styles.map(([style, label]) => (
+        {OVERLAY_VISUALIZER_STYLES.map((style) => (
           <ToggleGroupItem key={style} value={style}>
             <span className="overlay-sample" style={{ background: overlayBackground[style] }} aria-hidden="true">
               <RecordingVisualizer
@@ -43,7 +54,7 @@ export function RecordingOverlaySettings({ ctrl }: { ctrl: SettingsController })
                 barCount={style === "bars" ? count : DEFAULT_VISUALIZER_BAR_COUNT}
               />
             </span>
-            <span>{label}</span>
+            <span>{labels[style]}</span>
             <Check aria-hidden="true" />
           </ToggleGroupItem>
         ))}

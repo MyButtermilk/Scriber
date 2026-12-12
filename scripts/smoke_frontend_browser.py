@@ -5430,7 +5430,7 @@ async def exercise_settings_choices(cdp: CdpClient, *, timeout_sec: float) -> di
             const ctx = canvas.getContext("2d");
             return ctx.getImageData(0, 0, canvas.width, canvas.height).data.some(channel => channel > 0);
           }).length;
-          return {ok: active === "Energy wave" && bars === "46" && visible === 3, active, bars, visible};
+          return {ok: active === "Energy wave" && bars === "46" && visible === 4, active, bars, visible};
         })()""",
     )
     return {"ok": True, "provider": provider, "summaries": models, "visualizer": visualizer}
@@ -9331,22 +9331,94 @@ if (new URLSearchParams(location.search).has('tray')) {
                 && window.__trayFixture.calls.join() === 'open_settings', focused:document.activeElement?.className}})""",
         )
 
-    await size(255, 78, 2)
-    for mode, style in (
-        ("initializing", "bars"),
-        ("recording", "bars"),
-        ("recording", "energy_wave"),
-        ("recording", "blue_flame"),
-        ("transcribing", "bars"),
-        ("error", "bars"),
+    # Use the same entry point as the settings panel. Browsing samples must
+    # not persist a selection or require a real microphone.
+    trigger = '#setting-overlay button[aria-haspopup="dialog"]'
+    for width in args.widths:
+        await size(width, LAYOUT_HEIGHTS[width])
+        await arrive("/settings", trigger)
+        await click_visible_target(cdp, label="overlay-preview", selector=trigger, timeout_sec=args.page_timeout_sec)
+        await wait_for_interaction_state(
+            cdp,
+            label="preview-ready",
+            timeout_sec=args.page_timeout_sec,
+            expression="({ok:!!document.activeElement?.closest('[role=dialog]')?.querySelector('.overlay-demo canvas')})",
+        )
+        await press_key(cdp, "ArrowRight", 39)
+        state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  await new Promise(resolve=>setTimeout(resolve,560));
+  const dialog=document.querySelector('[role=dialog]');
+  const sample=dialog.querySelector('.overlay-sample');
+  const box=sample.getBoundingClientRect();
+  const canvas=sample.querySelector('canvas');
+  const offset=pill=>{
+    const cap=pill.getBoundingClientRect(), dot=pill.querySelector('svg circle:last-child')?.getBoundingClientRect();
+    if (!dot) return null;
+    return Math.max(Math.abs(dot.x+dot.width/2-cap.x-cap.height/2),Math.abs(dot.y+dot.height/2-cap.y-cap.height/2));
+  };
+  const still=document.querySelector('#setting-overlay canvas[data-visualizer-style=blue-wave]').parentElement;
+  const clipped=Array.from(dialog.querySelectorAll('button')).filter(button=>{
+    const b=button.getBoundingClientRect();
+    return b.top<0 || b.bottom>innerHeight || b.left<0 || b.right>innerWidth ||
+      !button.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
+  });
+  const image=canvas.toDataURL();
+  await new Promise(resolve=>setTimeout(resolve,200));
+  const {pageErrors,unhandledRejections}=window.__scriberSmoke;
+  return {width:innerWidth,style:canvas.dataset.visualizerStyle,animated:image!==canvas.toDataURL(),
+    previewWidth:box.width,previewHeight:box.height,stillOffset:offset(still),demoOffset:offset(sample),
+    overflow:dialog.scrollWidth-dialog.clientWidth,clipped:clipped.length,pageErrors,unhandledRejections};
+})()
+""")
+        state["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=output, label=f"overlay-preview-{width}-{args.layout}", reset_scroll=False
+        )
+        await press_key(cdp, "Escape", 27)
+        await wait_for_interaction_state(
+            cdp,
+            label="preview-restored",
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""({{ok:document.activeElement?.matches({json.dumps(trigger)}) &&
+               !!document.querySelector('#setting-overlay [role=radio][aria-checked=true] canvas[data-render-profile=static-sample]:not([data-visualizer-style])')}})""",
+        )
+        state["ok"] = (
+            state["style"] == "blue-wave"
+            and state["animated"]
+            and abs(state["previewWidth"] - 212) < 1
+            and abs(state["previewHeight"] - 44) < 1
+            and all(value is not None and value < 1 for value in (state["stillOffset"], state["demoOffset"]))
+            and state["overflow"] <= 1
+            and not state["clipped"]
+            and not state["pageErrors"]
+            and not state["unhandledRejections"]
+        )
+        samples.append({"route": "overlay-preview", **state})
+
+    await size(244, 72, 2)
+    for mode, style, rms in (
+        ("initializing", "bars", None),
+        ("recording", "bars", None),
+        ("recording", "energy_wave", None),
+        ("recording", "blue_flame", None),
+        ("recording", "blue_wave", None),
+        ("recording", "blue_wave", 0),
+        ("recording", "blue_wave", 0.003),
+        ("initializing", "blue_wave", None),
+        ("transcribing", "blue_wave", None),
+        ("transcribing", "bars", None),
+        ("error", "bars", None),
     ):
         await move_pointer(1, 1)
-        await arrive(f"/?overlay=1&overlayMode={mode}&overlayStyle={style}", ".native-recording-pill")
+        level_query = "" if rms is None else f"&overlayRms={rms}"
+        sample_name = style if rms is None else f"{style}-rms-{rms}"
+        await arrive(f"/?overlay=1&overlayMode={mode}&overlayStyle={style}{level_query}", ".native-recording-pill")
         idle_shot = None
         if mode == "recording":
             await cdp.evaluate("document.fonts.ready.then(() => new Promise(resolve => setTimeout(resolve, 300)))")
             idle_shot = await capture_page_screenshot(
-                cdp, output_dir=output, label=f"overlay-idle-{style}-{args.layout}", reset_scroll=False
+                cdp, output_dir=output, label=f"overlay-idle-{sample_name}-{args.layout}", reset_scroll=False
             )
         await move_pointer(47, 39)
         state = await cdp.evaluate(r"""
@@ -9355,20 +9427,29 @@ if (new URLSearchParams(location.search).has('tray')) {
   await new Promise(resolve=>setTimeout(resolve,240));
   const pill=document.querySelector('.native-recording-pill'),stop=pill.querySelector('button');
   const {left,top,width,height}=pill.getBoundingClientRect();
-  const target=document.elementFromPoint(47,39);
+  const targets=[left+22, left+width/2, left+width-10].map(x=>document.elementFromPoint(x,top+height/2));
+  const icon=pill.querySelector('.native-stop-icon')?.getBoundingClientRect();
+  const concentric=!icon || (icon.width===30 && icon.height===30 &&
+      icon.left+15===left+height/2 && icon.top+15===top+height/2);
+  const canvas=pill.querySelector('canvas[data-visualizer-style=blue-wave]');
+  const frame=canvas?.toDataURL();
+  if (canvas) await new Promise(resolve=>setTimeout(resolve,240));
+  const moving=frame!==canvas?.toDataURL();
   const clipped=[...pill.querySelectorAll('[role="status"] span')].filter(s=>s.scrollWidth-s.clientWidth>1);
   const hiddenAnimations=pill.getAnimations({subtree:true}).filter(animation=>animation.effect?.target?.closest('[aria-hidden=true].opacity-0'));
   const {pageErrors,unhandledRejections}=window.__scriberSmoke;
   return {left,top,width,height,locale:document.documentElement.lang,style:pill.dataset.visualizerStyle,
-    stopClickable:!!stop?.contains(target),stopTabbable:stop?.tabIndex===0,hiddenAnimations:hiddenAnimations.length,
+    concentric,moving,stopClickable:!!stop && targets.every(target=>stop.contains(target)),stopTabbable:stop?.tabIndex===0,hiddenAnimations:hiddenAnimations.length,
     clipped:clipped.length,pageErrors,unhandledRejections};
 })()
 """)
         state["ok"] = (
-            state["width"] == 203
-            and state["height"] == 41
+            state["width"] == 212
+            and state["height"] == 44
             and state["locale"] == locale
             and state["style"] == style
+            and state["concentric"]
+            and state["moving"] == (mode == "recording" and style == "blue_wave" and rms != 0)
             and state["stopClickable"] == (mode == "recording")
             and not state["hiddenAnimations"]
             and state["stopTabbable"] == (mode == "recording")
@@ -9377,7 +9458,7 @@ if (new URLSearchParams(location.search).has('tray')) {
             and not state["unhandledRejections"]
         )
         state["screenshot"] = await capture_page_screenshot(
-            cdp, output_dir=output, label=f"overlay-{mode}-{style}-{args.layout}", reset_scroll=False
+            cdp, output_dir=output, label=f"overlay-{mode}-{sample_name}-{args.layout}", reset_scroll=False
         )
         if idle_shot:
             state["idleScreenshot"] = idle_shot

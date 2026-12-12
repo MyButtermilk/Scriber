@@ -287,7 +287,7 @@ class _WebApiSettingsTranscriptsMixin:
             if not isinstance(payload["overlayVisualizerStyle"], str):
                 raise ValueError("Overlay visualizer style must be a string.")
             candidate_overlay_visualizer_style = payload["overlayVisualizerStyle"].strip().lower()
-            if candidate_overlay_visualizer_style not in {"bars", "energy_wave", "blue_flame"}:
+            if candidate_overlay_visualizer_style not in _wa().Config.OVERLAY_VISUALIZER_STYLES:
                 raise ValueError("Unsupported overlay visualizer style.")
             validated_overlay_visualizer_style = candidate_overlay_visualizer_style
 

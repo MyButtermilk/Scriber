@@ -414,34 +414,27 @@
 - `Frontend/client/src/contexts/WebSocketContext.tsx`: shared WebSocket.
 - `Frontend/client/src/lib/backend.ts`: backend URL and Tauri token bridge.
 - `Frontend/client/src/lib/api-types.ts`: shared REST-facing TS types.
-- The WebView fallback in `Frontend/client/src/components/NativeRecordingOverlay.tsx` owns recording
-  overlay state, settings, the static full-pill CSS gradient, and the classic
-  full-pill bar renderer. All three selectable styles begin at the far-left pill
-  edge, draw at most 60 FPS on their normal paths, cap DPR at 3, and keep their
-  per-frame buffers out of React state;
-  `MicrophoneEnergyField.tsx` owns the allocation-bounded transparent Canvas
-  renderer. Its normal path is capped at 60 FPS and DPR 3, samples 96 points per
-  strand, and keeps the core stroke one physical pixel wide. The energy wave
-  spans the full pill from its left edge. In the transparent Tauri window the
-  Canvas must use the normal alpha-composited 2D context, paint the same static
-  pill background itself, and keep its own rounded clip; WebView2 may otherwise
-  promote the low-latency `desynchronized` path into an opaque rectangular
-  layer. Keep the drop shadow on a static, isolated, pill-shaped sibling behind
-  the clipped surface so its spread and fade cannot become box-shaped. The stop
-  control exists only while recording in any of the three styles. Other states
-  mount just their own message or loader. Keep Stop available for an explicit
-  retry when the request fails and never resend it automatically. Bars reuse a
-  quiet frame after every bar has settled and respect reduced motion. For a fine
-  pointer, reveal the control on pill hover, keyboard focus or stop feedback;
-  the default remains visible for touch-only devices. Do not add an
-  `any-pointer: coarse` override:
-  hybrid Windows devices can report both coarse and fine pointers. Keep this
-  interaction CSS-only, keep per-frame RMS out of React state, and preserve the
-  listener-before-`native_overlay_renderer_ready` handshake described above.
-  `MicrophoneBlueFlame.tsx` and `blue-flame-visualizer.ts` own `blue_flame`:
-  16 fine strands with 96 samples each and one reused Float32 buffer, bounded
-  frame rate/DPR, reduced-motion behavior, normal alpha composition, and the
-  same static pill background, rounded clip, shadow, and stop interaction.
+- The Windows layered window in `Frontend/src-tauri/src/win32_overlay.rs`
+  and the fallback in `Frontend/client/src/components/NativeRecordingOverlay.tsx`
+  center a 212 × 44 capsule inside a 244 × 72 logical window. Only a recording
+  accepts Stop. The full capsule is the target. Exclude the shadow from Stop,
+  clear presses on a state change and keep the 30-pixel control concentric
+  with the left cap. Show it on hover or keyboard focus, by default for touch
+  and throughout Stop feedback. A failed Stop requires an explicit retry.
+- `win32_overlay_render.rs` draws Windows frames using a cached background.
+  WebView windows and settings samples share `RecordingVisualizer.tsx` and
+  `OverlayCanvas.tsx`. Keep normal alpha composition, the rounded clip and
+  a static, isolated, capsule-shaped shadow. A desynchronized canvas can
+  become an opaque rectangle in WebView2. Keep the listener-before-ready
+  handshake above and the fine-pointer hover rule on hybrid displays.
+- Keep existing style identifiers and the `bars` default. The classic bars,
+  `energy_wave` (9 strands) and `blue_flame` (16 strands) span the capsule,
+  fading only under the Stop control. The two strand renderers reuse
+  96 samples per strand. `blue_wave` reserves the left cap for a recording
+  light. Its three filled curves use 81 points each, with shared numerical
+  examples in the Rust and TypeScript tests. The style selector displays
+  static samples. Preview plays a finite synthetic signal locally, without
+  audio capture, IPC or persistence until the user applies a selection.
   `ui/info-tooltip.tsx` owns neutral supplementary information with hover,
   keyboard focus, tap, and Escape support. Contributor data-sharing information
   stays directly adjacent to its model choice as well as in its tooltip.

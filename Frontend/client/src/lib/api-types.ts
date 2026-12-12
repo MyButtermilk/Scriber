@@ -1116,7 +1116,8 @@ export interface SettingsApiKeys {
   youtubeApiKey?: string;
 }
 
-export type OverlayVisualizerStyle = "bars" | "energy_wave" | "blue_flame";
+export const OVERLAY_VISUALIZER_STYLES = ["bars", "blue_wave", "energy_wave", "blue_flame"] as const;
+export type OverlayVisualizerStyle = (typeof OVERLAY_VISUALIZER_STYLES)[number];
 
 interface SharedSettings {
   hotkey?: string;

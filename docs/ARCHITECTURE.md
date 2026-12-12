@@ -1662,18 +1662,16 @@ configuration.
   add only a bounded blue or red lower-right badge, generated together with
   their raw RGBA runtime pairs by `scripts/generate_tray_state_icons.py`. The
   WebView brand mark remains theme-aware and unboxed on light surfaces.
-- Render the recording overlay as a non-taskbar, non-focusable window; on
-  Windows it is shown without activation so hotkey recordings do not flash the
-  main taskbar icon while the user is working in another app. Prepare, show,
-  and hide mutations are dispatched to Tauri's UI thread through a bounded
-  result channel. Show and hide always go through Tauri's window API so its
-  deferred WebView state cannot race a raw Win32 `ShowWindow` call; Windows
-  `IsWindowVisible` remains the independent physical postcondition. The shell
-  disables cursor hit testing before hide, verifies the OS-visible state before
-  publishing the hidden renderer event, and exposes both requested and native
-  visibility through `overlayStatus`. Terminal backend WebSocket messages must
-  not independently blank the Tauri renderer before that native transition
-  completes. High-frequency audio-level updates remain off the blocking path.
+- Keep the recording overlay off the taskbar and leave the foreground
+  application focused. Windows owns a native layered window on a dedicated
+  message thread. Show it without activation, acknowledge physical visibility
+  through `IsWindowVisible` and keep level updates off the blocking path.
+  An actionable Stop press must begin and end inside the capsule in recording
+  mode. Hide and mode changes invalidate pending presses.
+- On WebView platforms the shell dispatches prepare, show and hide through
+  Tauri's window API and checks the physical state before publishing the
+  renderer event. Both paths expose requested and native visibility through
+  `overlayStatus`. Terminal WebSocket messages cannot confirm a native hide.
   Private shell IPC acknowledges every complete response before pipe
   reclamation, contains worker panics, and retains rollback semantics only for
   successful audio lifecycle starts.

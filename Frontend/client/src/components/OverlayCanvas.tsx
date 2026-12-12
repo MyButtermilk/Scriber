@@ -3,11 +3,11 @@ import { useEffect, useRef } from "react";
 import {
   advanceReducedMotionEnvelope,
   advanceVisualizerEnvelope,
-  overlayVisualizerLevelFromRms,
+  type OverlayMeter,
 } from "@/lib/native-overlay-visualizer";
 
 export type VisualizerInput =
-  { active: boolean; rmsRef: { current: number }; preview?: never } | { preview: true; active?: never; rmsRef?: never };
+  { active: boolean; meter: OverlayMeter; preview?: never } | { preview: true; active?: never; meter?: never };
 
 export type VisualizerProps = VisualizerInput & {
   width: number;
@@ -24,7 +24,7 @@ export type CreateRenderer = (surface: {
 }) => Draw;
 
 type Props = VisualizerProps & {
-  variant: "energy" | "flame" | "bars";
+  variant: "energy" | "flame" | "wave" | "bars";
   background?: string;
   createRenderer: CreateRenderer;
 };
@@ -35,7 +35,7 @@ const SETTLED_LEVEL = 0.002;
 export default function OverlayCanvas({
   active,
   preview,
-  rmsRef,
+  meter,
   width,
   height,
   variant,
@@ -66,17 +66,19 @@ export default function OverlayCanvas({
       return;
     }
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let frameId = 0;
+    let frameId: number | null = null;
     let lastFrame = performance.now();
     let nextFrame = lastFrame;
     let envelope = 0;
-    let quietFrame = false;
     let pixelRatio = 0;
     let render: Draw;
 
+    const schedule = () => {
+      if (frameId === null) frameId = requestAnimationFrame(draw);
+    };
     const refresh = () => {
       nextFrame = performance.now();
-      quietFrame = false;
+      schedule();
     };
     const resize = () => {
       const ratio = Math.min(window.devicePixelRatio || 1, 3);
@@ -86,46 +88,47 @@ export default function OverlayCanvas({
       refresh();
     };
     const draw = (now: number) => {
-      frameId = requestAnimationFrame(draw);
+      frameId = null;
       const deadline = now + FRAME_TOLERANCE_MS;
-      if (deadline < nextFrame) return;
+      if (deadline < nextFrame) return schedule();
 
       const deltaMs = Math.min(100, Math.max(0, now - lastFrame));
       lastFrame = now;
       const reduced = motion.matches;
-      const target = overlayVisualizerLevelFromRms(rmsRef.current);
+      const target = meter.level;
       const advance = reduced ? advanceReducedMotionEnvelope : advanceVisualizerEnvelope;
       // Bars already apply their own rise and fall to each individual level.
       envelope = bars ? target : advance(envelope, target, deltaMs);
       const settled = Math.abs(envelope - target) < SETTLED_LEVEL;
-      const interval = reduced ? (settled ? 250 : 100) : 1000 / 60;
+      if (settled) envelope = target;
+      const interval = reduced ? 100 : 1000 / 60;
       // Skip missed frames in constant time after the WebView was suspended.
       nextFrame += (Math.floor((deadline - nextFrame) / interval) + 1) * interval;
 
-      const quiet = variant === "flame" && !reduced && !target && envelope <= SETTLED_LEVEL;
-      if (quietFrame && (quiet || (bars && target === 0))) return;
       ctx.clearRect(0, 0, canvas.width / pixelRatio, canvas.height / pixelRatio);
-      // Bars report when their individual falls have reached the floor.
-      const settledBars = render(envelope, now, deltaMs, reduced);
-      quietFrame = quiet || settledBars === true;
+      const barsFalling = render(envelope, now, deltaMs, reduced) === false;
+      // After silence or a steady reduced-motion frame, wait for the next
+      // signal or display change instead of polling on every refresh.
+      if (!settled || (!reduced && (target > 0 || barsFalling))) schedule();
     };
 
     resize();
+    const unsubscribe = meter.subscribe(schedule);
     window.addEventListener("resize", resize);
     motion.addEventListener("change", refresh);
-    frameId = requestAnimationFrame(draw);
     return () => {
-      cancelAnimationFrame(frameId);
+      unsubscribe();
+      if (frameId !== null) cancelAnimationFrame(frameId);
       window.removeEventListener("resize", resize);
       motion.removeEventListener("change", refresh);
     };
-  }, [active, bars, createRenderer, height, preview, rmsRef, variant, width]);
+  }, [active, bars, createRenderer, height, preview, meter, width]);
 
   return (
     <canvas
       ref={canvasRef}
       data-testid={variant === "flame" ? "native-recording-blue-flame" : "native-recording-waveform"}
-      data-visualizer-style={variant === "energy" ? "energy-wave-field" : undefined}
+      data-visualizer-style={variant === "energy" ? "energy-wave-field" : variant === "wave" ? "blue-wave" : undefined}
       data-render-profile={preview ? "static-sample" : bars ? "typed-array-60hz-hidpi-bars" : "typed-array-60hz-hidpi"}
       aria-hidden="true"
       width={width}

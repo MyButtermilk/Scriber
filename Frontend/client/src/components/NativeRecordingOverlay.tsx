@@ -1,12 +1,14 @@
 "use client";
 
+import "@/styles/dictation-overlay.css";
+
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, Square } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { isTauriRuntime, loadBackendBaseUrlFromTauri, setTrayRecordingState } from "@/lib/backend";
 import { requestLiveMicStop } from "@/lib/live-mic-control";
 import { createLiveMicSessionMessageGate } from "@/lib/runtime-message-state";
 import { createNativeOverlayStateGate } from "@/lib/native-overlay-state";
+import { createOverlayMeter } from "@/lib/native-overlay-visualizer";
 import { RecordingVisualizer } from "./RecordingVisualizer";
 import { overlayBackground, PILL_HEIGHT, PILL_WIDTH } from "@/lib/overlay-palette";
 import type { OverlayVisualizerStyle } from "@/lib/api-types";
@@ -14,12 +16,11 @@ import {
   DEFAULT_OVERLAY_VISUALIZER_STYLE,
   DEFAULT_VISUALIZER_BAR_COUNT,
   loadVisualizerSettings,
+  isOverlayVisualizerStyle,
   normalizeOverlayVisualizerStyle,
 } from "@/lib/visualizer-settings";
 import { useBackendSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useI18n } from "@/i18n";
-import { TranscriptionShimmerText } from "@/components/ui/transcription-shimmer-text";
-import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 
 type OverlayMode = "hidden" | "initializing" | "recording" | "transcribing" | "error";
 
@@ -34,17 +35,11 @@ type OverlayEventPayload = {
   lastRms?: number;
 };
 
-const PILL_PADDING = 5;
-const STOP_BUTTON_SIZE = PILL_HEIGHT - PILL_PADDING * 2;
-const STOP_ICON_SIZE = 12;
-const OVERLAY_CONTENT_WIDTH = PILL_WIDTH - PILL_PADDING * 2;
 const PILL_RADIUS = PILL_HEIGHT / 2;
 const OVERLAY_DROP_SHADOW = "0 7px 15px -6px rgba(7, 19, 31, 0.42), 0 15px 28px -15px rgba(7, 19, 31, 0.30)";
-const OVERLAY_INSET_SHADOW = "inset 0 0 0 1px rgba(255, 255, 255, 0.10)";
 const NATIVE_RMS_FALLBACK_AFTER_MS = 250;
 
 const ERROR_PILL_BACKGROUND = "linear-gradient(90deg, #2a0a0e 0%, #3b0d14 50%, #26080c 100%)";
-const ERROR_INSET_SHADOW = "inset 0 0 0 1px rgba(248, 113, 113, 0.35)";
 
 function normalizeMode(value: unknown): OverlayMode {
   const mode = String(value || "")
@@ -108,42 +103,11 @@ function devOverlayRmsFromLocation(): number {
 function devOverlayStyleOverrideFromLocation(): OverlayVisualizerStyle | null {
   if (typeof window === "undefined") return null;
   const value = new URLSearchParams(window.location.search).get("overlayStyle");
-  return value === "bars" || value === "energy_wave" || value === "blue_flame" ? value : null;
+  return isOverlayVisualizerStyle(value) ? value : null;
 }
 
 function devOverlayStyleFromLocation(): OverlayVisualizerStyle {
   return devOverlayStyleOverrideFromLocation() ?? DEFAULT_OVERLAY_VISUALIZER_STYLE;
-}
-
-function StatusContent({
-  mode,
-  visualizerStyle,
-}: {
-  mode: "initializing" | "transcribing";
-  visualizerStyle: OverlayVisualizerStyle;
-}) {
-  const { t } = useI18n();
-  const label = mode === "initializing" ? t("Preparing...") : t("Transcribing...");
-
-  if (mode === "transcribing") {
-    return (
-      <div className="flex h-full w-full items-center justify-center">
-        <TranscriptionShimmerText
-          tone={visualizerStyle === "energy_wave" ? "energy" : visualizerStyle === "bars" ? "mint" : "blue"}
-          className="text-[12px] font-medium leading-none"
-        >
-          {label}
-        </TranscriptionShimmerText>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex h-full w-full items-center justify-center gap-1.5 text-[#e7fbf5]">
-      <WavePhysicsLoader size="inline" theme="dark" />
-      <span className="text-[12px] font-medium leading-none">{label}</span>
-    </div>
-  );
 }
 
 function RecordingStop() {
@@ -186,11 +150,8 @@ function RecordingStop() {
       aria-disabled={busy}
       onClick={stop}
       className="native-recording-stop"
-      style={{ height: STOP_BUTTON_SIZE }}
     >
-      <span className="native-stop-icon" style={{ width: STOP_BUTTON_SIZE }}>
-        <Square size={STOP_ICON_SIZE} fill="currentColor" aria-hidden="true" />
-      </span>
+      <span className="native-stop-icon" aria-hidden="true" />
       {state !== "idle" && <span role="status">{label}</span>}
     </button>
   );
@@ -205,7 +166,7 @@ export default function NativeRecordingOverlay() {
   const [overlayVisualizerStyle, setOverlayVisualizerStyle] = useState<OverlayVisualizerStyle>(() =>
     devOverlayStyleFromLocation(),
   );
-  const rmsRef = useRef(devOverlayRmsFromLocation());
+  const [meter] = useState(() => createOverlayMeter(devOverlayRmsFromLocation()));
   const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
   const lastWsRmsAtRef = useRef(Number.NEGATIVE_INFINITY);
   const visualizerSettingsRequestRef = useRef<AbortController | null>(null);
@@ -246,7 +207,7 @@ export default function NativeRecordingOverlay() {
 
       switch (msg.type) {
         case "audio_level":
-          rmsRef.current = Math.min(1, Math.max(0, Number(msg.rms) || 0));
+          meter.setRms(msg.rms);
           lastWsRmsAtRef.current = performance.now();
           break;
         case "state":
@@ -262,7 +223,7 @@ export default function NativeRecordingOverlay() {
           }
           break;
         case "session_started":
-          rmsRef.current = 0;
+          meter.setRms(0);
           setMode("initializing");
           break;
         case "transcribing":
@@ -282,7 +243,7 @@ export default function NativeRecordingOverlay() {
           break;
       }
     },
-    [acceptSessionMessage, refreshVisualizerSettings],
+    [acceptSessionMessage, meter, refreshVisualizerSettings],
   );
 
   useEffect(() => {
@@ -315,7 +276,7 @@ export default function NativeRecordingOverlay() {
       if (disposed || !acceptNativeState(event.payload)) return;
       const wsRmsIsStale = performance.now() - lastWsRmsAtRef.current >= NATIVE_RMS_FALLBACK_AFTER_MS;
       if (wsRmsIsStale && Number.isFinite(event.payload.rms)) {
-        rmsRef.current = Math.min(1, Math.max(0, Number(event.payload.rms)));
+        meter.setRms(event.payload.rms);
       }
       const nextMode = modeFromNativeOverlayState(event.payload);
       setMode((currentMode) => (currentMode === nextMode ? currentMode : nextMode));
@@ -336,7 +297,7 @@ export default function NativeRecordingOverlay() {
           const snapshot = await invoke<OverlayEventPayload>("native_overlay_renderer_ready");
           if (disposed || !acceptNativeState(snapshot)) return;
           if (Number.isFinite(snapshot.lastRms)) {
-            rmsRef.current = Math.min(1, Math.max(0, Number(snapshot.lastRms)));
+            meter.setRms(snapshot.lastRms);
           }
           const nextSnapshotMode = modeFromNativeOverlayState(snapshot);
           setMode(nextSnapshotMode);
@@ -350,7 +311,7 @@ export default function NativeRecordingOverlay() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [meter]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -393,48 +354,44 @@ export default function NativeRecordingOverlay() {
             data-testid="native-recording-pill"
             data-visualizer-style={overlayVisualizerStyle}
             className="native-recording-pill relative flex items-center"
+            data-mode={mode}
             style={{
               zIndex: 1,
               borderRadius: PILL_RADIUS,
-              padding: PILL_PADDING,
               overflow: "hidden",
-              boxShadow: mode === "error" ? ERROR_INSET_SHADOW : OVERLAY_INSET_SHADOW,
               width: PILL_WIDTH,
               height: PILL_HEIGHT,
               background: mode === "error" ? ERROR_PILL_BACKGROUND : overlayBackground[overlayVisualizerStyle],
             }}
           >
-            {mode === "recording" && (
-              <RecordingVisualizer
-                active
-                rmsRef={rmsRef}
-                style={overlayVisualizerStyle}
-                barCount={visualizerBarCount}
-              />
-            )}
-            <div
-              className="relative z-10 flex items-center"
-              style={{ width: OVERLAY_CONTENT_WIDTH, height: STOP_BUTTON_SIZE }}
-            >
-              {mode === "recording" ? (
+            {mode === "recording" ? (
+              <>
+                <RecordingVisualizer
+                  active
+                  meter={meter}
+                  style={overlayVisualizerStyle}
+                  barCount={visualizerBarCount}
+                />
                 <RecordingStop />
-              ) : mode === "error" ? (
-                <div
-                  data-testid="native-recording-error"
-                  role="status"
-                  className="flex w-full items-center justify-center gap-1.5 px-2.5 text-red-100"
-                >
-                  <AlertCircle size={14} className="shrink-0 text-red-400" aria-hidden="true" />
-                  <span className="truncate text-[12px] font-medium leading-none">
-                    {overlayErrorLabel(errorCategory, t)}
+              </>
+            ) : (
+              <div role="status" className="native-recording-status">
+                {mode === "error" ? (
+                  <span className="native-dictation-alert" data-testid="native-recording-error" aria-hidden="true">
+                    !
                   </span>
-                </div>
-              ) : (
-                <div role="status" className="h-full w-full">
-                  <StatusContent mode={mode} visualizerStyle={overlayVisualizerStyle} />
-                </div>
-              )}
-            </div>
+                ) : (
+                  <span className="native-dictation-progress" aria-hidden="true" />
+                )}
+                <span className="truncate">
+                  {mode === "error"
+                    ? overlayErrorLabel(errorCategory, t)
+                    : mode === "initializing"
+                      ? t("Preparing…")
+                      : t("Transcribing…")}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       )}

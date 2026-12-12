@@ -92,7 +92,12 @@ const destinations: Destination[] = [
   ["transcription", "Silero voice detection", "setting-silero", "pausen vad"],
   ["transcription", "Stop after silence", "setting-autostop", "automatisch auto stop dauer pause sekunden silence"],
   ["transcription", "Local dictation in Remote Desktop (experimental)", "setting-rdp", "remote desktop rdp mstsc"],
-  ["transcription", "Overlay visualization", "setting-overlay", "wave bars welle balken flamme"],
+  [
+    "transcription",
+    "Overlay visualization",
+    "setting-overlay",
+    "popup live dictation bubble blue wave bars blaue welle balken flamme diktierblase",
+  ],
   ["providers", "Speech-to-text provider", "setting-provider-filter", "transkription cloud modelle models stt"],
   ["providers", "ONNX model", "setting-onnx", "whisper parakeet local lokal offline download quantization"],
   ["cleanup", "Custom vocabulary", "setting-vocabulary", "fachbegriffe wörterbuch wortliste dictionary namen"],

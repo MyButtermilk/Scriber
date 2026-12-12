@@ -18,6 +18,30 @@ export function overlayVisualizerLevelFromRms(rms: unknown): number {
   return Math.min(1, Math.pow((level - OVERLAY_RMS_NOISE_FLOOR) * OVERLAY_RMS_DISPLAY_SCALE, 0.72));
 }
 
+/** Coalesce levels before scheduling a frame, including repeats below the
+ * noise floor. Input updates never render the React tree. */
+export function createOverlayMeter(initialRms = 0) {
+  let level = overlayVisualizerLevelFromRms(initialRms);
+  const listeners = new Set<() => void>();
+  return {
+    get level() {
+      return level;
+    },
+    setRms(rms: unknown) {
+      const next = overlayVisualizerLevelFromRms(rms);
+      if (next === level) return;
+      level = next;
+      for (const notify of listeners) notify();
+    },
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => listeners.delete(notify);
+    },
+  };
+}
+
+export type OverlayMeter = ReturnType<typeof createOverlayMeter>;
+
 function advanceEnvelope(
   current: number,
   target: number,

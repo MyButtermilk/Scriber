@@ -27,11 +27,11 @@ pub const OVERLAY_WINDOW_LABEL: &str = "recording-overlay";
 pub const OVERLAY_EVENT: &str = "scriber-overlay-state";
 
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
-const OVERLAY_WIDTH: f64 = 255.0;
+const OVERLAY_WIDTH: f64 = crate::win32_overlay_render::LOGICAL_PILL_WIDTH as f64;
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
-const OVERLAY_HEIGHT: f64 = 78.0;
+const OVERLAY_HEIGHT: f64 = crate::win32_overlay_render::LOGICAL_PILL_HEIGHT as f64;
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
-const OVERLAY_BOTTOM_MARGIN: f64 = 12.0;
+const OVERLAY_BOTTOM_MARGIN: f64 = crate::win32_overlay_render::LOGICAL_BOTTOM_MARGIN as f64;
 const MAX_FALLBACK_NOTIFICATION_EVENTS: usize = 100;
 #[cfg(all(not(test), windows))]
 const FALLBACK_NOTIFICATION_RESULT_TIMEOUT: Duration = Duration::from_millis(350);
@@ -1238,10 +1238,9 @@ fn overlay_position_for_work_area(
 }
 
 fn normalize_visualizer_style(raw: &str) -> Result<String, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "bars" | "energy_wave" | "blue_flame" => Ok(raw.trim().to_ascii_lowercase()),
-        other => Err(format!("unsupported overlay visualizer style: {other}")),
-    }
+    crate::win32_overlay_render::VisualizerStyle::try_parse(raw)
+        .map(|style| style.as_str().to_owned())
+        .ok_or_else(|| "unsupported overlay visualizer style".to_owned())
 }
 
 fn apply_visualizer_settings_from_payload(payload: &Value) -> Result<(), String> {

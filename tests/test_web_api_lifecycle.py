@@ -2392,7 +2392,7 @@ async def test_update_settings_disabling_vad_discards_unused_silero_warmup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("style", ["energy_wave", "blue_flame", "bars"])
+@pytest.mark.parametrize("style", ["energy_wave", "blue_flame", "blue_wave", "bars"])
 async def test_settings_round_trip_overlay_visualizer_style_without_partial_invalid_update(
     monkeypatch,
     tmp_path,

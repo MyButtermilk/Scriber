@@ -366,7 +366,7 @@
 }
 .overlay-options {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0.625rem;
   margin-block: 0.75rem 1rem;
 }
@@ -393,12 +393,42 @@
 .overlay-sample {
   display: block;
   position: relative;
-  width: min(100%, 12.6875rem);
-  aspect-ratio: 203 / 41;
+  width: min(100%, 13.25rem);
+  aspect-ratio: 212 / 44;
   grid-column: span 2;
   justify-self: center;
   border-radius: 999px;
   overflow: hidden;
+}
+.overlay-demo {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  min-height: 8.5rem;
+  overflow: hidden;
+  border-radius: 0.875rem;
+  background: radial-gradient(ellipse at 12% 0, #e1fbf2, transparent 75%), linear-gradient(125deg, #81c5dc, #6885c4);
+}
+.overlay-demo::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: 145%;
+  height: 145%;
+  top: 62%;
+  left: -9%;
+  border-radius: 50%;
+  transform: rotate(-12deg);
+  background: linear-gradient(170deg, rgb(41 86 137 / 18%), #304672);
+  box-shadow: 0 -18px 0 rgb(255 255 255 / 10%);
+}
+.overlay-demo .overlay-sample {
+  grid-column: auto;
+  width: min(212px, 100%);
+  box-shadow:
+    0 7px 15px -6px rgb(7 19 31 / 42%),
+    0 15px 28px -15px rgb(7 19 31 / 30%);
 }
 .overlay-count {
   display: grid;
@@ -409,7 +439,12 @@
 .overlay-count > :last-child {
   min-height: 2.5rem;
 }
-@container setting (max-width: 31rem) {
+@container setting (max-width: 39rem) {
+  .overlay-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container setting (max-width: 21rem) {
   .overlay-options {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.5rem;

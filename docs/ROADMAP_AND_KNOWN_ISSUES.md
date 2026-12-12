@@ -140,7 +140,8 @@ September runtime and workflow work:
   diagnostic-logging opt-out covers Python, shell output, and timing persistence.
 - Large-history writes use indexed FTS synchronization; frequent health checks
   avoid filesystem work. Reproducible measurements live in the performance guide.
-- The third pill visualization, Blue flame, preserves bars and energy wave.
+- Settings preview all four recording indicators with simulated input. Blue Wave
+  pairs an audio-responsive ribbon with a fixed recording light.
   Settings use accessible neutral tooltips for supplementary information.
 - Classic Word/Outlook insertion can leave the clipboard untouched. Verified
   standard Edit controls restore it promptly after consumption; unknown readers

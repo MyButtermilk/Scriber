@@ -95,15 +95,17 @@ def _overlay_state_matches(
     return native_visible is False
 
 
-_VALID_VISUALIZER_STYLES = frozenset({"bars", "energy_wave", "blue_flame"})
 _last_synced_visualizer_settings: tuple[str, int] | None = None
 
 
-def _configured_overlay_visualizer_settings() -> tuple[str, int]:
+def _configured_overlay_visualizer_settings(style_override: str | None = None) -> tuple[str, int]:
     from src.config import Config
 
-    raw_style = str(getattr(Config, "OVERLAY_VISUALIZER_STYLE", "bars") or "bars").strip().lower()
-    style = raw_style if raw_style in _VALID_VISUALIZER_STYLES else "bars"
+    style = (style_override or "").strip().lower()
+    if style not in Config.OVERLAY_VISUALIZER_STYLES:
+        style = str(Config.OVERLAY_VISUALIZER_STYLE).strip().lower()
+        if style not in Config.OVERLAY_VISUALIZER_STYLES:
+            style = "bars"
     try:
         bar_count = max(16, min(128, int(getattr(Config, "VISUALIZER_BAR_COUNT", 60))))
     except TypeError, ValueError:
@@ -152,12 +154,7 @@ def sync_overlay_visualizer_settings(
     global _last_synced_visualizer_settings
     if not _tauri_overlay_enabled():
         return None
-    default_style, default_count = _configured_overlay_visualizer_settings()
-    resolved_style = (
-        str(style).strip().lower()
-        if style is not None and str(style).strip().lower() in _VALID_VISUALIZER_STYLES
-        else default_style
-    )
+    resolved_style, default_count = _configured_overlay_visualizer_settings(style)
     resolved_count = max(16, min(128, int(bar_count))) if bar_count is not None else default_count
     response = _call_overlay_response(
         "overlayPrepare",

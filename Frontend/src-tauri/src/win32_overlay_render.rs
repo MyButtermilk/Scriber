@@ -1,15 +1,15 @@
 //! Pure-Rust HiDPI pixel renderer for the native Win32 recording overlay pill.
 //!
-//! Implements all three Scriber visualizer styles (`bars`, `energy_wave`,
-//! `blue_flame`) with pre-rendered static capsule backdrops, precomputed
-//! capsule alpha masks, 2x horizontal subpixel supersampling with crisp
-//! 1-physical-pixel retina filament cores, hover-only stop button fade, and
-//! zero per-frame heap allocations.
+//! Classic bars, Energy wave, Blue flame and Blue Wave share a cached
+//! backdrop and capsule mask. Drawing an animation frame never allocates.
 
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
 use std::f32::consts::{PI, TAU};
 
+pub const LOGICAL_PILL_WIDTH: f32 = 244.0;
+pub const LOGICAL_PILL_HEIGHT: f32 = 72.0;
+pub const LOGICAL_BOTTOM_MARGIN: f32 = 12.0;
 pub const DEFAULT_VISUALIZER_BAR_COUNT: usize = 45;
 pub const MIN_VISUALIZER_BAR_COUNT: usize = 16;
 pub const MAX_VISUALIZER_BAR_COUNT: usize = 128;
@@ -26,23 +26,30 @@ pub enum VisualizerStyle {
     #[default]
     Bars,
     EnergyWave,
+    BlueWave,
     BlueFlame,
 }
 
 impl VisualizerStyle {
     pub fn parse(raw: &str) -> Self {
+        Self::try_parse(raw).unwrap_or_default()
+    }
+
+    pub fn try_parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "energy_wave" => Self::EnergyWave,
-            "blue_flame" => Self::BlueFlame,
-            _ => Self::Bars,
+            "bars" => Some(Self::Bars),
+            "blue_wave" => Some(Self::BlueWave),
+            "energy_wave" => Some(Self::EnergyWave),
+            "blue_flame" => Some(Self::BlueFlame),
+            _ => None,
         }
     }
 
-    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bars => "bars",
             Self::EnergyWave => "energy_wave",
+            Self::BlueWave => "blue_wave",
             Self::BlueFlame => "blue_flame",
         }
     }
@@ -149,7 +156,7 @@ impl OverlayContent {
 /// Logical text bounds converted to physical pixels. Keep text and the
 /// progress emblem disjoint, even on a fractional DPI desktop.
 pub fn status_label_bounds(width: i32) -> [i32; 4] {
-    let scale = width as f32 / 244.0;
+    let scale = width as f32 / LOGICAL_PILL_WIDTH;
     [52.0, 21.0, 220.0, 48.0].map(|v| (v * scale).round() as i32)
 }
 
@@ -212,7 +219,6 @@ pub struct RenderFrameParams {
 #[derive(Clone, Copy)]
 struct PillGeometry {
     scale: f32,
-    pad_x: f32,
     pill_w: f32,
     pill_h: f32,
     cx: f32,
@@ -228,7 +234,7 @@ impl PillGeometry {
     fn from_dims(width: i32, height: i32) -> Self {
         let w = width as f32;
         let h = height as f32;
-        let scale = (w / 244.0).clamp(0.75, 3.5);
+        let scale = (w / LOGICAL_PILL_WIDTH).clamp(0.75, 3.5);
         let pad_x = 16.0_f32 * scale;
         let pad_y = 14.0_f32 * scale;
         let pill_w = (w - pad_x * 2.0).max(40.0 * scale);
@@ -239,7 +245,6 @@ impl PillGeometry {
         let half_h = pill_h * 0.5;
         Self {
             scale,
-            pad_x,
             pill_w,
             pill_h,
             cx,
@@ -250,6 +255,17 @@ impl PillGeometry {
             pill_left: cx - half_w,
             pill_top: cy - half_h,
         }
+    }
+
+    fn emblem_center_x(&self) -> f32 {
+        self.pill_left + self.radius
+    }
+
+    /// Keep a full-width trace until the stop control is shown. Fade the
+    /// signal at its edge without moving the peaks under the mouse pointer.
+    fn signal_alpha(&self, x: f32, hover: f32) -> f32 {
+        let local_x = (x - self.pill_left) / self.scale;
+        1.0 - hover * ((57.0 - local_x) / 18.0).clamp(0.0, 1.0)
     }
 
     #[inline]
@@ -372,6 +388,64 @@ fn mask_at(mask: Option<&[u8]>, g: &PillGeometry, width: i32, x: i32, y: i32) ->
     }
 }
 
+type Rgb = [f32; 3];
+
+#[inline]
+fn mix(left: Rgb, right: Rgb, t: f32) -> Rgb {
+    std::array::from_fn(|i| lerp_f32(left[i], right[i], t))
+}
+
+#[inline]
+fn gradient(x: f32, middle: f32, start: Rgb, center: Rgb, end: Rgb) -> Rgb {
+    if x < middle {
+        mix(start, center, x / middle)
+    } else {
+        mix(center, end, (x - middle) / (1.0 - middle))
+    }
+}
+
+fn pill_color(style: VisualizerStyle, x: f32, y: f32) -> Rgb {
+    match style {
+        VisualizerStyle::Bars => mix([9., 35., 39.], [15., 54., 59.], 1.0 - (x - 0.5).abs() * 2.0),
+        VisualizerStyle::BlueWave => {
+            gradient(x, 0.56, [9., 23., 54.], [13., 48., 102.], [16., 28., 72.])
+        }
+        VisualizerStyle::EnergyWave => {
+            let base = if x < 0.28 {
+                mix([7., 19., 31.], [10., 28., 45.], x / 0.28)
+            } else if x < 0.62 {
+                mix([10., 28., 45.], [13., 38., 59.], (x - 0.28) / 0.34)
+            } else {
+                mix([13., 38., 59.], [7., 21., 34.], (x - 0.62) / 0.38)
+            };
+            let gx = (x - 0.66) / 0.36;
+            let gy = (y - 0.50) / 0.88;
+            let glow = (1.0 - (gx * gx + gy * gy).sqrt()).max(0.0);
+            mix(base, [40., 91., 132.], glow * glow * 0.56)
+        }
+        VisualizerStyle::BlueFlame => gradient(
+            x * 0.92 + y * 0.08,
+            0.58,
+            [4., 12., 24.],
+            [8., 26., 48.],
+            [6., 16., 33.],
+        ),
+    }
+}
+
+// Baked into the backdrop only when Blue Wave is actually recording. No
+// extra per-frame work at silence, on hover, or while the level changes.
+fn recording_light(base: Rgb, g: &PillGeometry, px: f32, py: f32) -> Rgb {
+    let dx = px - g.emblem_center_x();
+    let dy = py - g.cy;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let disk = |r: f32| (r * g.scale + 0.5 - dist).clamp(0.0, 1.0);
+    let rim = disk(13.5) - disk(12.5);
+    let well = mix(base, [255.; 3], 0.06 * disk(13.0) + 0.15 * rim);
+    let coral = [255., 115., 109.];
+    mix(mix(well, coral, 0.13 * disk(8.0)), coral, disk(4.5))
+}
+
 /// Pre-render the static pill backdrop (drop shadow, style-matched gradient,
 /// and 1px specular rim) for a given style or error state.
 pub fn render_pill_background_for_style(
@@ -379,9 +453,11 @@ pub fn render_pill_background_for_style(
     width: i32,
     height: i32,
     style: VisualizerStyle,
-    is_error: bool,
+    content: OverlayContent,
 ) {
     let g = PillGeometry::from_dims(width, height);
+    let is_error = matches!(content, OverlayContent::Error(_));
+    let show_light = style == VisualizerStyle::BlueWave && content == OverlayContent::Recording;
     let shadow_max = 15.0 * g.scale;
     let shadow_blur = 13.0 * g.scale;
     let shadow_offset_y = 4.0 * g.scale;
@@ -421,88 +497,29 @@ pub fn render_pill_background_for_style(
             let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
             if fill_cov > 0.0 {
                 let norm_x = ((px - g.pill_left) / g.pill_w).clamp(0.0, 1.0);
-                let (mut bg_r, mut bg_g, mut bg_b) = if is_error {
-                    let mid = 1.0 - (norm_x - 0.5).abs() * 2.0;
-                    (
-                        lerp_f32(42.0, 59.0, mid),
-                        lerp_f32(10.0, 13.0, mid),
-                        lerp_f32(14.0, 20.0, mid),
+                let base = if is_error {
+                    gradient(
+                        norm_x,
+                        0.5,
+                        [42., 10., 14.],
+                        [59., 13., 20.],
+                        [38., 8., 12.],
                     )
                 } else {
-                    match style {
-                        VisualizerStyle::Bars => {
-                            let mid = 1.0 - (norm_x - 0.5).abs() * 2.0;
-                            (
-                                lerp_f32(9.0, 15.0, mid),
-                                lerp_f32(35.0, 54.0, mid),
-                                lerp_f32(39.0, 59.0, mid),
-                            )
-                        }
-                        VisualizerStyle::EnergyWave => {
-                            let (r, g_c, b) = if norm_x < 0.28 {
-                                let t = norm_x / 0.28;
-                                (
-                                    lerp_f32(7.0, 10.0, t),
-                                    lerp_f32(19.0, 28.0, t),
-                                    lerp_f32(31.0, 45.0, t),
-                                )
-                            } else if norm_x < 0.62 {
-                                let t = (norm_x - 0.28) / 0.34;
-                                (
-                                    lerp_f32(10.0, 13.0, t),
-                                    lerp_f32(28.0, 38.0, t),
-                                    lerp_f32(45.0, 59.0, t),
-                                )
-                            } else {
-                                let t = (norm_x - 0.62) / 0.38;
-                                (
-                                    lerp_f32(13.0, 7.0, t),
-                                    lerp_f32(38.0, 21.0, t),
-                                    lerp_f32(59.0, 34.0, t),
-                                )
-                            };
-                            let gx = (norm_x - 0.66) / 0.36;
-                            let gy = (norm_y - 0.50) / 0.88;
-                            let glow = (1.0 - (gx * gx + gy * gy).sqrt()).clamp(0.0, 1.0);
-                            let glow_a = glow * glow * 0.56;
-                            (
-                                lerp_f32(r, 40.0, glow_a),
-                                lerp_f32(g_c, 91.0, glow_a),
-                                lerp_f32(b, 132.0, glow_a),
-                            )
-                        }
-                        VisualizerStyle::BlueFlame => {
-                            let diag = (norm_x * 0.92 + norm_y * 0.08).clamp(0.0, 1.0);
-                            if diag < 0.58 {
-                                let t = diag / 0.58;
-                                (
-                                    lerp_f32(4.0, 8.0, t),
-                                    lerp_f32(12.0, 26.0, t),
-                                    lerp_f32(24.0, 48.0, t),
-                                )
-                            } else {
-                                let t = (diag - 0.58) / 0.42;
-                                (
-                                    lerp_f32(8.0, 6.0, t),
-                                    lerp_f32(26.0, 16.0, t),
-                                    lerp_f32(48.0, 33.0, t),
-                                )
-                            }
-                        }
-                    }
+                    pill_color(style, norm_x, norm_y)
                 };
-
                 let rim =
                     (1.0 - ((sdf + 0.75 * rim_width).abs() / rim_width)).clamp(0.0, 1.0) * fill_cov;
-                let (rim_r, rim_g, rim_b, rim_a) = if is_error {
-                    (248.0_f32, 113.0_f32, 113.0_f32, 0.38 * rim)
+                let color = if is_error {
+                    mix(base, [248., 113., 113.], 0.38 * rim)
                 } else {
-                    let top_boost = 0.09 + 0.09 * (1.0 - norm_y);
-                    (255.0_f32, 255.0_f32, 255.0_f32, top_boost * rim)
+                    mix(base, [255.; 3], (0.18 - 0.09 * norm_y) * rim)
                 };
-                bg_r = lerp_f32(bg_r, rim_r, rim_a);
-                bg_g = lerp_f32(bg_g, rim_g, rim_a);
-                bg_b = lerp_f32(bg_b, rim_b, rim_a);
+                let [bg_r, bg_g, bg_b] = if show_light && px < g.pill_left + g.pill_h {
+                    recording_light(color, &g, px, py)
+                } else {
+                    color
+                };
 
                 let body_a = fill_cov;
                 let inv = 1.0 - body_a;
@@ -525,12 +542,6 @@ pub fn render_pill_background_for_style(
             }
         }
     }
-}
-
-/// Backward-compatible helper using `EnergyWave` backdrop.
-#[allow(dead_code)]
-pub fn render_pill_background(buf: &mut [u8], width: i32, height: i32, is_error: bool) {
-    render_pill_background_for_style(buf, width, height, VisualizerStyle::EnergyWave, is_error);
 }
 
 #[inline]
@@ -707,10 +718,14 @@ fn render_energy_wave_field(
 
             let px = x as f32 + 0.5;
             let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+            let signal = g.signal_alpha(px, frame.stop_hover_alpha);
+            if signal == 0.0 {
+                continue;
+            }
             let (cr, cg, cb, ca) = energy_wave_color(p);
 
             for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y);
+                let m = mask_at(mask, g, width, x, y) * signal;
                 if m <= 0.002 {
                     continue;
                 }
@@ -874,6 +889,10 @@ fn render_blue_flame_field(
 
             let px = x as f32 + 0.5;
             let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+            let signal = g.signal_alpha(px, frame.stop_hover_alpha);
+            if signal == 0.0 {
+                continue;
+            }
             let (br, bg, bb) = blue_flame_blue_color(p);
             let (cr, cg, cb) = if is_cyan {
                 blue_flame_cyan_color(p)
@@ -882,7 +901,7 @@ fn render_blue_flame_field(
             };
 
             for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y);
+                let m = mask_at(mask, g, width, x, y) * signal;
                 if m <= 0.002 {
                     continue;
                 }
@@ -904,6 +923,118 @@ fn render_blue_flame_field(
     }
 }
 
+const BLUE_WAVE_POINTS: usize = 81;
+
+/// Three synchronized curves, also used in the settings sample. The number of
+/// trigonometric evaluations is independent of the desktop scale.
+fn blue_wave_points(height: f32, level: f32, seconds: f32) -> [[f32; 3]; BLUE_WAVE_POINTS] {
+    let mid = height * 0.5;
+    if level <= 0.002 {
+        return [[mid; 3]; BLUE_WAVE_POINTS];
+    }
+    let amplitude = height * 0.395 * level;
+    std::array::from_fn(|i| {
+        let x = PI * i as f32 / (BLUE_WAVE_POINTS - 1) as f32;
+        let window = x.sin();
+        let spread = amplitude * window * (1.32 - 0.32 * window);
+        let crest = x * 4.8 - 2.85 * seconds;
+        let drift = x * 2.0 + 1.4 * seconds;
+        let roll = drift.sin();
+        let (sine, cosine) = crest.sin_cos();
+        [
+            mid - spread * (0.87 * sine + 0.13 * (2.2 * crest + drift).sin()),
+            mid + spread * (0.7 * cosine + 0.12 * roll),
+            mid + spread * (0.65 * (crest + 0.7 * roll).sin() - 0.08 * roll),
+        ]
+    })
+}
+
+fn render_blue_wave_field(
+    buf: &mut [u8],
+    mask: Option<&[u8]>,
+    width: i32,
+    height: i32,
+    g: &PillGeometry,
+    frame: &RenderFrameParams,
+) {
+    // The light and stop button share the left cap. Never move a crest when
+    // the pointer enters the pill.
+    let left = g.pill_left + g.pill_h;
+    let span = g.pill_w - g.pill_h - 12.0 * g.scale;
+    if span <= 0.0 {
+        return;
+    }
+    let level = if frame.envelope <= 0.002 {
+        0.0
+    } else {
+        frame.envelope
+    };
+    let samples = blue_wave_points(g.pill_h, level, frame.phase);
+    let per_pixel = (BLUE_WAVE_POINTS - 1) as f32 / span;
+    let start = (left.floor() as i32).max(0);
+    let end = ((left + span).ceil() as i32).min(width);
+    for x in start..end {
+        let p = ((x as f32 + 0.5 - left) / span).clamp(0.0, 1.0);
+        let position = p * (BLUE_WAVE_POINTS - 1) as f32;
+        let index = (position as usize).min(BLUE_WAVE_POINTS - 2);
+        let a = samples[index];
+        let b = samples[index + 1];
+        let centers = mix(a, b, position - index as f32).map(|v| v + g.pill_top);
+        // Correct for the slope of each span so even steep strokes keep the
+        // same optical weight. Only visit rows touched by the two ribbons.
+        let normal: [f32; 3] = std::array::from_fn(|i| {
+            let slope = (b[i] - a[i]) * per_pixel;
+            1.0 / (1.0 + slope * slope).sqrt()
+        });
+        let margin = 3.5 * g.scale + 1.0;
+        let top = centers[0].min(centers[1]).min(centers[2]) - margin;
+        let bottom = centers[0].max(centers[1]).max(centers[2]) + margin;
+        let fade = (p.min(1.0 - p) / 0.13).min(1.0);
+        let t = ((p - 0.13) / 0.74).clamp(0.0, 1.0);
+        let ice = gradient(
+            t,
+            0.5,
+            [100., 223., 255.],
+            [203., 255., 255.],
+            [169., 186., 255.],
+        );
+        let water = gradient(
+            t,
+            0.5,
+            [19., 122., 247.],
+            [20., 186., 255.],
+            [65., 92., 254.],
+        );
+        let undertow = gradient(
+            t,
+            0.5,
+            [54., 107., 251.],
+            [85., 101., 255.],
+            [128., 103., 245.],
+        );
+        for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(height) {
+            let offset = ((y * width + x) * 4) as usize;
+            let alpha = fade * mask_at(mask, g, width, x, y);
+            let mut paint = |[r, green, blue]: Rgb, opacity: f32| {
+                blend_over_premul(buf, offset, r, green, blue, opacity * alpha);
+            };
+            let dy = centers.map(|center| y as f32 + 0.5 - center);
+            let stroke = |i: usize, weight: f32| {
+                (0.5 + weight * 0.5 * g.scale - dy[i].abs() * normal[i]).clamp(0.0, 1.0)
+            };
+            if level > 0.0 {
+                let fill = dy.map(|d| d.clamp(-0.5, 0.5));
+                paint(undertow, 0.9 * stroke(2, 1.5));
+                paint(undertow, 0.68 * (fill[2] - fill[1]).abs());
+                paint(water, stroke(1, 1.25));
+                paint(water, 0.66 * (fill[1] - fill[0]).abs());
+                paint(water, 0.16 * level * stroke(0, 5.0));
+            }
+            paint(ice, (0.52 + 0.48 * level) * stroke(0, 1.55));
+        }
+    }
+}
+
 fn render_bars_visualizer(
     buf: &mut [u8],
     width: i32,
@@ -914,7 +1045,7 @@ fn render_bars_visualizer(
     let phase = frame.phase;
     let envelope = frame.envelope;
     let count = clamp_bar_count(frame.bar_count);
-    let bars_left = g.pad_x + 16.0 * g.scale;
+    let bars_left = g.pill_left + 16.0 * g.scale;
     let bars_span = (g.pill_w - 32.0 * g.scale).max(60.0 * g.scale);
     let bar_step = bars_span / (count as f32);
     let bar_half_w = (bar_step * 0.36).clamp(0.55 * g.scale, 2.0 * g.scale);
@@ -922,6 +1053,11 @@ fn render_bars_visualizer(
     let max_half_h = (g.pill_h * 0.36).min(14.5 * g.scale);
 
     for idx in 0..count {
+        let bar_cx = bars_left + (idx as f32 + 0.5) * bar_step;
+        let signal = g.signal_alpha(bar_cx, frame.stop_hover_alpha);
+        if signal == 0.0 {
+            continue;
+        }
         let norm = idx as f32 / (count - 1).max(1) as f32;
         let center_dist = (norm - 0.5).abs() * 2.0;
         let weight = (1.0 - center_dist * center_dist * 0.60).clamp(0.30, 1.0);
@@ -931,27 +1067,18 @@ fn render_bars_visualizer(
         let h3 = (phase * 13.1 + idx as f32 * 1.17).sin();
         let harmonic = 0.5 + 0.5 * (h1 * 0.55 + h2 * 0.30 + h3 * 0.15);
         let amp = (0.10 + envelope * 0.90 * (0.38 + 0.62 * harmonic)) * weight;
-        let alpha = 0.86 + 0.14 * amp;
+        let alpha = (0.86 + 0.14 * amp) * signal;
 
         let min_half_h = 2.0 * g.scale;
         let half_h = (min_half_h + amp * (max_half_h - min_half_h)).max(bar_half_w);
-        let (br, bg, bb) = if amp < 0.45 {
-            let t = amp / 0.45;
-            (
-                lerp_f32(54.0, 85.0, t),
-                lerp_f32(164.0, 219.0, t),
-                lerp_f32(163.0, 201.0, t),
-            )
-        } else {
-            let t = (amp - 0.45) / 0.55;
-            (
-                lerp_f32(85.0, 180.0, t),
-                lerp_f32(219.0, 249.0, t),
-                lerp_f32(201.0, 215.0, t),
-            )
-        };
+        let [br, bg, bb] = gradient(
+            amp,
+            0.45,
+            [54., 164., 163.],
+            [85., 219., 201.],
+            [180., 249., 215.],
+        );
 
-        let bar_cx = bars_left + (idx as f32 + 0.5) * bar_step;
         let x0 = ((bar_cx - bar_half_w - 1.2).floor() as i32).max(0);
         let x1 = ((bar_cx + bar_half_w + 1.2).ceil() as i32).min(width - 1);
         let y0 = ((g.cy - half_h - 1.2).floor() as i32).max(0);
@@ -988,7 +1115,7 @@ fn render_left_emblem(
     }
 
     let phase = frame.phase;
-    let emblem_cx = g.pad_x + 21.0 * g.scale;
+    let emblem_cx = g.emblem_center_x();
     let emblem_cy = g.cy;
     // Smooth scale-in pop for hover-only stop button
     let ease = hover_a * hover_a * (3.0 - 2.0 * hover_a);
@@ -1017,7 +1144,7 @@ fn render_left_emblem(
                 OverlayContent::Recording => {
                     let btn_cov = (emblem_r + 0.5 - dist).clamp(0.0, 1.0);
                     if btn_cov > 0.0 {
-                        blend_over_premul(buf, offset, 198.0, 40.0, 64.0, ease * btn_cov);
+                        blend_over_premul(buf, offset, 217.0, 56.0, 80.0, ease * btn_cov);
                         let ring_w = (0.9 * g.scale).max(1.0);
                         let ring = (1.0 - ((dist - (emblem_r - 0.5 * ring_w)).abs() / ring_w))
                             .clamp(0.0, 1.0);
@@ -1033,7 +1160,7 @@ fn render_left_emblem(
                         emblem_cy,
                         sq_half,
                         sq_half,
-                        1.9 * g.scale * stop_scale,
+                        2.25 * g.scale * stop_scale,
                     );
                     let sq_cov = (0.5 - sq_sdf).clamp(0.0, 1.0);
                     if sq_cov > 0.0 {
@@ -1048,6 +1175,7 @@ fn render_left_emblem(
                         let arc = (0.5 + 0.5 * angle.cos()).powf(1.6);
                         let (rr, rg, rb) = match frame.style {
                             VisualizerStyle::Bars => (145.0, 244.0, 209.0),
+                            VisualizerStyle::BlueWave => (136.0, 234.0, 255.0),
                             VisualizerStyle::EnergyWave => (255.0, 238.0, 200.0),
                             VisualizerStyle::BlueFlame => (147.0, 197.0, 253.0),
                         };
@@ -1104,6 +1232,9 @@ pub fn render_pill_dynamic_styled(
     }
 
     match clamped.style {
+        VisualizerStyle::BlueWave => {
+            render_blue_wave_field(buf, mask, width, height, &g, &clamped);
+        }
         VisualizerStyle::EnergyWave => {
             render_energy_wave_field(buf, mask, width, height, &g, &clamped);
         }
@@ -1125,19 +1256,20 @@ pub fn render_pill_pixels_styled(
     height: i32,
     frame: &RenderFrameParams,
 ) {
-    render_pill_background_for_style(
-        buf,
-        width,
-        height,
-        frame.style,
-        matches!(frame.content, OverlayContent::Error(_)),
-    );
+    render_pill_background_for_style(buf, width, height, frame.style, frame.content);
     render_pill_dynamic_styled(buf, None, width, height, frame);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STYLES: [VisualizerStyle; 4] = [
+        VisualizerStyle::Bars,
+        VisualizerStyle::BlueWave,
+        VisualizerStyle::EnergyWave,
+        VisualizerStyle::BlueFlame,
+    ];
 
     #[test]
     fn only_a_recording_is_a_stop_target() {
@@ -1208,7 +1340,13 @@ mod tests {
             let height = (72.0 * scale).round() as i32;
             let [left, top, right, bottom] = status_label_bounds(width);
             let mut buf = vec![0_u8; (width * height * 4) as usize];
-            render_pill_background_for_style(&mut buf, width, height, VisualizerStyle::Bars, false);
+            render_pill_background_for_style(
+                &mut buf,
+                width,
+                height,
+                VisualizerStyle::Bars,
+                OverlayContent::Preparing("Wait"),
+            );
             let expected = buf.clone();
             for content in [
                 OverlayContent::Preparing("Wait"),
@@ -1245,6 +1383,11 @@ mod tests {
     fn visualizer_style_parsing_and_bar_count_clamping() {
         assert_eq!(VisualizerStyle::parse("bars"), VisualizerStyle::Bars);
         assert_eq!(
+            VisualizerStyle::parse(" BLUE_WAVE "),
+            VisualizerStyle::BlueWave
+        );
+        assert!(VisualizerStyle::try_parse("wave").is_none());
+        assert_eq!(
             VisualizerStyle::parse("ENERGY_WAVE"),
             VisualizerStyle::EnergyWave
         );
@@ -1272,12 +1415,8 @@ mod tests {
     }
 
     #[test]
-    fn all_three_styles_render_opaque_capsule_and_transparent_corners() {
-        for style in [
-            VisualizerStyle::Bars,
-            VisualizerStyle::EnergyWave,
-            VisualizerStyle::BlueFlame,
-        ] {
+    fn all_styles_render_opaque_capsule_and_transparent_corners() {
+        for style in STYLES {
             let mut buf = vec![0u8; 244 * 72 * 4];
             let frame = RenderFrameParams {
                 content: OverlayContent::Recording,
@@ -1294,6 +1433,93 @@ mod tests {
                 center_alpha > 200,
                 "center alpha was {center_alpha} for {style:?}"
             );
+        }
+    }
+
+    #[test]
+    fn blue_wave_matches_webview_preview_and_flattens_when_quiet() {
+        let sample = blue_wave_points(44.0, 0.9, 1.37);
+        for (i, expected) in [
+            (0, [22.0; 3]),
+            (12, [29.9806, 21.8591, 16.4331]),
+            (40, [27.4906, 10.5932, 24.8417]),
+            (58, [14.3533, 28.8797, 28.2079]),
+            (80, [22.0; 3]),
+        ] {
+            for (y, reference) in sample[i].iter().zip(expected) {
+                assert!((y - reference).abs() < 0.001);
+            }
+        }
+        let flat = [[22.0; 3]; BLUE_WAVE_POINTS];
+        assert_eq!(blue_wave_points(44.0, 0.0, 3.0), flat);
+        assert_eq!(blue_wave_points(44.0, 0.001, 8.0), flat);
+    }
+
+    #[test]
+    fn blue_wave_light_and_stop_share_the_cap_without_shifting_the_signal() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let width = (LOGICAL_PILL_WIDTH * scale).round() as i32;
+            let height = (LOGICAL_PILL_HEIGHT * scale).round() as i32;
+            let render = |hover| {
+                let mut buf = vec![0_u8; (width * height * 4) as usize];
+                render_pill_pixels_styled(
+                    &mut buf,
+                    width,
+                    height,
+                    &RenderFrameParams {
+                        content: OverlayContent::Recording,
+                        style: VisualizerStyle::BlueWave,
+                        bar_count: 45,
+                        phase: 1.37,
+                        envelope: 0.9,
+                        stop_hover_alpha: hover,
+                    },
+                );
+                buf
+            };
+            let light = render(0.0);
+            let stop = render(1.0);
+            let center = ((34.5 * scale) as usize * width as usize + (38.0 * scale) as usize) * 4;
+            assert!(light[center + 2] > 240 && light[center + 1] < 130);
+            assert!(stop[center..center + 3].iter().all(|v| *v > 240));
+            let stride = width as usize * 4;
+            let signal_start = (60.0 * scale) as usize * 4;
+            for (before, after) in light.chunks_exact(stride).zip(stop.chunks_exact(stride)) {
+                assert_eq!(&before[signal_start..], &after[signal_start..]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_stop_cap_stays_clear_of_full_width_traces() {
+        for style in STYLES {
+            let render = |phase| {
+                let mut buf = vec![0_u8; 244 * 72 * 4];
+                render_pill_pixels_styled(
+                    &mut buf,
+                    244,
+                    72,
+                    &RenderFrameParams {
+                        content: OverlayContent::Recording,
+                        style,
+                        bar_count: 60,
+                        phase,
+                        envelope: 1.0,
+                        stop_hover_alpha: 1.0,
+                    },
+                );
+                buf
+            };
+            let first = render(0.0);
+            let second = render(0.82);
+            assert_ne!(first, second);
+            for (a, b) in first
+                .chunks_exact(244 * 4)
+                .zip(second.chunks_exact(244 * 4))
+            {
+                // Through the far edge of the 30 px stop control.
+                assert_eq!(&a[..53 * 4], &b[..53 * 4]);
+            }
         }
     }
 
@@ -1344,16 +1570,10 @@ mod tests {
 
     #[test]
     fn styles_produce_distinct_visual_outputs() {
-        let mut bars = vec![0u8; 244 * 72 * 4];
-        let mut energy = vec![0u8; 244 * 72 * 4];
-        let mut flame = vec![0u8; 244 * 72 * 4];
-        for (buf, style) in [
-            (&mut bars, VisualizerStyle::Bars),
-            (&mut energy, VisualizerStyle::EnergyWave),
-            (&mut flame, VisualizerStyle::BlueFlame),
-        ] {
+        let renders = STYLES.map(|style| {
+            let mut buf = vec![0u8; 244 * 72 * 4];
             render_pill_pixels_styled(
-                buf,
+                &mut buf,
                 244,
                 72,
                 &RenderFrameParams {
@@ -1365,19 +1585,16 @@ mod tests {
                     stop_hover_alpha: 0.0,
                 },
             );
+            buf
+        });
+        for (i, rendered) in renders.iter().enumerate() {
+            assert!(!renders[..i].contains(rendered));
         }
-        assert_ne!(bars, energy);
-        assert_ne!(energy, flame);
-        assert_ne!(bars, flame);
     }
 
     #[test]
     fn precomputed_mask_and_split_render_stay_consistent_across_styles() {
-        for style in [
-            VisualizerStyle::Bars,
-            VisualizerStyle::EnergyWave,
-            VisualizerStyle::BlueFlame,
-        ] {
+        for style in STYLES {
             let mut full = vec![0u8; 318 * 94 * 4];
             let mut split = vec![0u8; 318 * 94 * 4];
             let mask = build_capsule_mask(318, 94);
@@ -1390,7 +1607,7 @@ mod tests {
                 stop_hover_alpha: 1.0,
             };
             render_pill_pixels_styled(&mut full, 318, 94, &frame);
-            render_pill_background_for_style(&mut split, 318, 94, style, false);
+            render_pill_background_for_style(&mut split, 318, 94, style, frame.content);
             render_pill_dynamic_styled(&mut split, Some(&mask), 318, 94, &frame);
             // Allow +/- 1 LSB rounding difference between u8 mask and f32 coverage.
             let max_diff = full

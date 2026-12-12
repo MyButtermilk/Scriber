@@ -764,6 +764,42 @@ it("dragging the bar-count slider updates only its control and saves once on com
   await waitFor(() => expect(settingsPuts()).toEqual([{ visualizerBarCount: 65 }]));
 });
 
+it("compares animated samples without saving until the chosen style is applied", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "bars" });
+  const button = (name: string) => screen.getByRole("button", { name });
+  const trigger = button("Preview");
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Recording indicator" });
+  expect(dialog).toHaveTextContent("Simulated signal without microphone access.");
+  fireEvent.keyDown(dialog, { key: "ArrowRight" });
+  expect(dialog).toHaveTextContent("Blue Wave");
+  fireEvent.click(button("Freeze"));
+  fireEvent.click(button("Replay"));
+  fireEvent.click(button("Next style"));
+  expect(dialog).toHaveTextContent("Energy wave");
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(settingsPuts()).toEqual([]);
+
+  fireEvent.click(trigger);
+  expect(await screen.findByRole("dialog")).toHaveTextContent("Bars");
+  fireEvent.click(button("Previous style"));
+  fireEvent.click(button("Next style"));
+  fireEvent.click(button("Next style"));
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(button("Use style"));
+  await waitFor(() => expect(settingsPuts()).toEqual([{ overlayVisualizerStyle: "blue_wave" }]));
+  expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
+});
+
+it("restores Blue Wave from settings and keeps it distinct from Blue flame", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "blue_wave" });
+  expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("radio", { name: "Blue flame" })).toHaveAttribute("aria-checked", "false");
+  expect(settingsPuts()).toEqual([]);
+});
+
 it("keeps the most recent overlay style and rolls a failed save back to the last success", async () => {
   await mountLoaded({ overlayVisualizerStyle: "bars" });
   const first = deferNextResponse();

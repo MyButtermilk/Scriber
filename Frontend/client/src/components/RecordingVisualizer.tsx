@@ -1,6 +1,7 @@
 import { memo, useCallback } from "react";
 import MicrophoneEnergyField from "@/components/MicrophoneEnergyField";
 import MicrophoneBlueFlame from "@/components/MicrophoneBlueFlame";
+import MicrophoneBlueWave from "./MicrophoneBlueWave";
 import type { OverlayVisualizerStyle } from "@/lib/api-types";
 import OverlayCanvas, { type CreateRenderer, type VisualizerProps, type VisualizerInput } from "./OverlayCanvas";
 import { barColor, overlayBackground, PILL_HEIGHT, PILL_WIDTH } from "@/lib/overlay-palette";
@@ -86,6 +87,8 @@ export const RecordingVisualizer = memo(function RecordingVisualizer({ style, ba
           plotHeight={PILL_HEIGHT - 12}
         />
       );
+    case "blue_wave":
+      return <MicrophoneBlueWave {...size} {...input} />;
     case "blue_flame":
       return <MicrophoneBlueFlame {...size} {...input} />;
     case "bars":

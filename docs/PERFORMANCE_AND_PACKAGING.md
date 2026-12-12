@@ -1253,35 +1253,22 @@ Live mic:
   they therefore do not establish an activation-to-visible-text speedup.
 - Audio-level UI work is throttled to about 60 Hz.
 - Live waveform uses Canvas/RAF instead of per-frame React state.
-- The recording overlay is prepared hidden so the first hotkey has immediate
-  visual feedback. WebSocket audio levels remain the primary 60 Hz path; a
-  coalesced 20 Hz native event fallback keeps the waveform responsive while the
-  WebView connects or recovers without blocking the audio reader.
-- The selectable overlay energy wave keeps its blue shading in a static,
-  full-pill CSS gradient and draws only the animated strands on a transparent
-  Canvas. The installed transparent WebView uses the standard alpha-composited
-  2D context rather than the `desynchronized` hint because WebView2 can promote
-  that low-latency path into an opaque rectangular compositor surface. The
-  Canvas repeats the static pill background and rounded clip, while an isolated
-  static rounded sibling owns the capsule-shaped shadow; neither adds per-frame
-  filters, layout, or allocations. The renderer reuses typed arrays for a fixed
-  9-by-96 strand/sample field, uses two stroke passes with a
-  one-physical-pixel core, caps DPR at 3, and draws at most 60 FPS in normal
-  operation. Reduced motion keeps its separately throttled, phase-frozen path.
-  The wave spans the full pill from its left edge; on fine-pointer devices the
-  stop control is revealed with a CSS-only opacity transition on pill hover or
-  keyboard focus, without changing Canvas geometry or creating React animation
-  state.
-- The classic black bar variant shares the same pill wrapper and static
-  capsule shadow. Its Canvas path also runs at most 60 FPS, caps DPR at 3,
-  reuses typed buffers, and reads colors from a module-level palette so the
-  draw loop performs no geometry reads, context lookup, or color-string
-  interpolation. It fills the same full-pill layer as the energy wave, so the
-  bars begin at the far-left edge and the hover-only stop can overlay them
-  without reserving an empty slot. On fine-pointer devices both selectable
-  variants keep the stop control hidden until pill hover or keyboard focus.
-- Overlay and live mic visualizers keep per-frame audio updates out of React
-  state; no animation frame is represented by a React render.
+- Prepare the recording overlay hidden. On Windows, the layered window caches
+  the capsule, mask, recording light and status text for the current state and
+  DPI. Only the signal, progress arc and hover transition animate. Once quiet,
+  the render thread waits for an input or state change. Reduced motion uses a
+  fixed phase. Keep pixel rendering allocation-free after initialization.
+- The WebView fallback uses WebSocket levels with a native event fallback
+  during connection loss. Keep the static background and shadow isolated
+  from the alpha-composited canvas. The overlay meter notifies a single
+  pending frame on level changes. Hold the last frame at silence and at
+  steady input in reduced motion. A device scale change also wakes the canvas.
+  Cap normal drawing at 60 FPS, reduced motion at 10 FPS and DPR at 3.
+- Classic bars reuse a color table and typed buffers. Energy wave and Blue
+  flame reuse 96 samples per strand. Blue Wave evaluates three 81-point
+  curves at every DPI and draws ribbons between them. The 212 × 44 capsule
+  reserves its left cap for the recording light in this style. Keep drawing
+  independent of React rendering, per-frame allocations and layout reads.
 
 Backend/WebSocket:
 
