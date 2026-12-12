@@ -449,9 +449,16 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
     assert "deletingRef.current = id;" in source
     assert "deleted?.success === false" in source
 
-    live_source = page_sources["LiveMic.tsx"]
-    assert "const toggleRequestInFlightRef = useRef(false);" in live_source
-    assert "if (toggleRequestInFlightRef.current) return;" in live_source
+    frontend = REPO_ROOT / "Frontend" / "client" / "src"
+    commands = (frontend / "contexts" / "LiveMicContext.tsx").read_text(encoding="utf-8")
+    assert "const inFlight = useRef(false);" in commands
+    assert "if (inFlight.current) return false;" in commands
+    assert "inFlight.current = true;" in commands
+    assert "inFlight.current = false;" in commands
+    for consumer in ("pages/LiveMic.tsx", "components/CommandPalette.tsx", "components/live-mic/DictationStop.tsx"):
+        source = (frontend / consumer).read_text(encoding="utf-8")
+        assert "useLiveMicCommand()" in source
+        assert "requestLiveMicStop(" not in source
 
     youtube_source = page_sources["Youtube.tsx"]
     assert "const searchRequestRef = useRef<AbortController | null>(null);" in youtube_source

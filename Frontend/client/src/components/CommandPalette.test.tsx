@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
+import { LiveMicProvider } from "@/contexts/LiveMicContext";
 import { CommandPalette } from "./CommandPalette";
 
 const { start, stop, socket } = vi.hoisted(() => ({
@@ -52,7 +53,9 @@ function mount(recent: TranscriptHistoryItem[] = []) {
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
-        <CommandPalette open onOpenChange={vi.fn()} />
+        <LiveMicProvider>
+          <CommandPalette open onOpenChange={vi.fn()} />
+        </LiveMicProvider>
       </LocaleProvider>
     </QueryClientProvider>,
   );

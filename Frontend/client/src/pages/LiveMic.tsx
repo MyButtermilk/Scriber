@@ -26,13 +26,7 @@ import { normalizeVisualizerBarCount } from "@/lib/visualizer-settings";
 import { LANGUAGE_OPTIONS } from "@/lib/transcription-options";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { transcriptHistoryPeriod } from "@/lib/transcript-history-period";
-import {
-  captureBenchmarkButtonActivationMarker,
-  presentLiveMicControlFailure,
-  requestLiveMicStart,
-  requestLiveMicStop,
-} from "@/lib/live-mic-control";
-import { useBackendActions } from "@/hooks/use-backend-status";
+import { useLiveMicCommand } from "@/contexts/LiveMicContext";
 import { createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useMicMeter } from "@/hooks/use-mic-meter";
@@ -164,7 +158,7 @@ interface LiveMicStageProps {
 // cadence; keep them inside this boundary so they never reconcile history.
 const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicStageProps) {
   const { t } = useI18n();
-  const { checkNow: checkBackendStatus } = useBackendActions();
+  const { pending: toggleAction, run } = useLiveMicCommand();
   const queryClient = useQueryClient();
   const settings = useRecordingSettings();
   const [recordingState, setRecordingState] = useState<LiveRecordingState>("idle");
@@ -178,8 +172,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const [finalText, setFinalText] = useState("");
   const [interimText, setInterimText] = useState("");
   const [lastTranscriptId, setLastTranscriptId] = useState("");
-  const [toggleAction, setToggleAction] = useState<"start" | "stop" | null>(null);
-  const toggleRequestInFlightRef = useRef(false);
   const recordingStartedAtMsRef = useRef<number | null>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const hasActiveSession =
@@ -532,32 +524,14 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     return hours > 0 ? `${hours.toString().padStart(2, "0")}:${clock}` : clock;
   };
 
-  const handleToggle = useCallback(async () => {
-    if (toggleRequestInFlightRef.current) return;
-    toggleRequestInFlightRef.current = true;
+  const handleToggle = () => {
     const action = isMicCaptureActive || micStartPending ? "stop" : "start";
-    setToggleAction(action);
     if (action === "start") {
       recordingStartedAtMsRef.current = Date.now();
       setElapsed(0);
     }
-    try {
-      if (action === "stop") {
-        await requestLiveMicStop();
-      } else {
-        const benchmarkActivationMarker = await captureBenchmarkButtonActivationMarker();
-        await requestLiveMicStart(benchmarkActivationMarker);
-      }
-    } catch (error) {
-      presentLiveMicControlFailure(error, {
-        toast,
-        checkBackendStatus,
-      });
-    } finally {
-      toggleRequestInFlightRef.current = false;
-      setToggleAction(null);
-    }
-  }, [checkBackendStatus, isMicCaptureActive, micStartPending]);
+    void run(action, true);
+  };
 
   const clock = formatTime(elapsed);
   const controlDisabled = toggleAction !== null || (!isConnected && !isMicCaptureActive && !micStartPending);
@@ -634,13 +608,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 
   return (
     <>
-      <RecordingHeader
-        active={isMicCaptureActive && !micStartPending}
-        control={toggleRef}
-        onStop={handleToggle}
-        disabled={controlDisabled}
-        elapsed={clock}
-      />
+      <RecordingHeader active={canStop} queued={micStartPending} control={toggleRef} elapsed={clock} />
       <section className="recorder" data-phase={phase} aria-label={t("Live transcription")}>
         <div className="recorder-console">
           <div className="recorder-readout">

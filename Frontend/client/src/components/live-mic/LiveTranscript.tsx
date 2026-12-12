@@ -62,6 +62,22 @@ export const LiveTranscript = memo(function LiveTranscript({
         </h2>
         {hasText && (
           <div className="flex shrink-0 items-center text-muted-foreground">
+            {reading && recording && (
+              <Button
+                size="sm"
+                type="button"
+                onClick={() => {
+                  setReading(false);
+                  viewport.current?.focus({ preventScroll: true });
+                }}
+                className="recorder-follow"
+                aria-label={t("Jump to latest text")}
+                title={t("Jump to latest text")}
+              >
+                <ArrowDown aria-hidden="true" />
+                <span>{t("Jump to latest text")}</span>
+              </Button>
+            )}
             {!active && lastId && (
               <Button variant="ghost" size="icon" asChild>
                 <Link
@@ -98,7 +114,7 @@ export const LiveTranscript = memo(function LiveTranscript({
           </div>
         )}
       </div>
-      <div className="relative flex min-w-0 flex-1">
+      <div className="flex min-w-0 flex-1">
         <div
           id="live-dictation-text"
           data-testid="live-mic-transcript-output"
@@ -126,20 +142,6 @@ export const LiveTranscript = memo(function LiveTranscript({
             <p className="recorder-placeholder">{placeholder}</p>
           )}
         </div>
-        {reading && recording && (
-          <Button
-            size="sm"
-            type="button"
-            onClick={() => {
-              setReading(false);
-              viewport.current?.focus({ preventScroll: true });
-            }}
-            className="absolute bottom-1 left-1/2 -translate-x-1/2 rounded-full shadow-md"
-          >
-            <ArrowDown />
-            {t("Jump to latest text")}
-          </Button>
-        )}
       </div>
     </>
   );

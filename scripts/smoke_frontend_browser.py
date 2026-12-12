@@ -156,6 +156,7 @@ class FrontendSmokeBackend:
             "micStartPending": False,
         }
         self.live_mic_controls: list[str] = []
+        self.live_mic_state_reads = 0
         self.runtime_logs_deleted = False
         self.support_bundle_count = 0
         self.file_uploads: list[dict[str, Any]] = []
@@ -2115,6 +2116,7 @@ class FrontendSmokeBackend:
         return web.json_response({"success": True})
 
     async def live_mic_get_state(self, request: web.Request) -> web.Response:
+        self.live_mic_state_reads += 1
         return web.json_response(self.live_mic_state)
 
     async def live_mic_start(self, request: web.Request) -> web.Response:
@@ -2125,6 +2127,8 @@ class FrontendSmokeBackend:
 
     async def live_mic_stop(self, request: web.Request) -> web.Response:
         self.live_mic_controls.append("stop")
+        if self.live_mic_state["listening"]:
+            self.live_mic_state.update(listening=False, recordingState="finalizing", transcribing=True)
         self.live_mic_state["micStartPending"] = False
         await self.broadcast_event(self.live_mic_state)
         return web.json_response({"apiVersion": "1", "stopAccepted": True})
@@ -5093,6 +5097,165 @@ async def exercise_live_mic_consecutive_recordings(
         "controls": list(backend.live_mic_controls),
         "screenshot": screenshot,
     }
+
+
+async def exercise_dictation_navigation(
+    cdp: CdpClient, *, backend: FrontendSmokeBackend, timeout_sec: float, screenshot_dir: Path | None
+) -> dict[str, Any]:
+    """Exercise a long synthetic live dictation without access to the user's microphone."""
+    original_state = dict(backend.live_mic_state)
+    session_id = "smoke-long-dictation"
+    results: dict[str, Any] = {"name": "dictation-navigation"}
+
+    async def check(name: str, expression: str) -> None:
+        results[name] = await wait_for_interaction_state(
+            cdp, label=f"dictation-{name}", timeout_sec=timeout_sec, expression=expression
+        )
+
+    async def click(selector: str) -> None:
+        await click_visible_target(cdp, label=selector, selector=selector, timeout_sec=timeout_sec)
+
+    async def picture(label: str) -> None:
+        if screenshot_dir:
+            await capture_page_screenshot(
+                cdp, output_dir=screenshot_dir, label=f"dictation-{label}", reset_scroll=False
+            )
+
+    async def size(width: int, height: int) -> None:
+        await cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+        )
+
+    content = "\n".join(f"Section {i}. Let's review the drawings with the client on Friday." for i in range(1, 66))
+    backend.live_mic_controls.clear()
+    backend.live_mic_state.update(
+        sessionId=session_id,
+        listening=True,
+        recordingState="recording",
+        current={"id": session_id, "content": content},
+        status="Listening",
+        micStartPending=False,
+    )
+    try:
+        await size(1280, 760)
+        await backend.broadcast_event(backend.live_mic_state)
+        await check(
+            "following",
+            """(() => {
+            const node = document.querySelector('#live-dictation-text');
+            return {ok: node?.textContent.includes('Section 65.') && node.scrollTop > 1000
+                && node.scrollHeight - node.clientHeight - node.scrollTop < 3};
+        })()""",
+        )
+        await cdp.evaluate("document.querySelector('#live-dictation-text').scrollTop = 90")
+        await check("reading", """({ok:document.body.innerText.includes('Jump to latest text')})""")
+        await backend.broadcast_event(
+            {
+                "apiVersion": "1",
+                "type": "transcript",
+                "sessionId": session_id,
+                "text": "The latest figures",
+                "isFinal": False,
+            }
+        )
+        await check(
+            "manualPosition",
+            """(() => {
+            const node = document.querySelector('#live-dictation-text');
+            const jump = document.querySelector('.recorder-follow');
+            return {ok: node.textContent.includes('The latest figures') && node.scrollTop === 90
+              && jump?.getBoundingClientRect().bottom <= node.getBoundingClientRect().top,
+                scrollTop:node.scrollTop};
+        })()""",
+        )
+        await picture("reading")
+        await click_visible_button(cdp, label="Jump to latest text", timeout_sec=timeout_sec)
+        await check(
+            "jump",
+            """(() => {
+            const node = document.querySelector('#live-dictation-text');
+            return {ok: document.activeElement === node && node.scrollHeight - node.scrollTop - node.clientHeight < 3};
+        })()""",
+        )
+        for width, height in ((1280, 760), (390, 560)):
+            await size(width, height)
+            await cdp.evaluate("document.querySelector('[data-app-scroll-container]').scrollTop = 1250")
+            await check(
+                f"scrolled{width}",
+                """(() => {
+                const node = document.querySelector('.recorder-stop');
+                if (!node) return {ok:false};
+                const rect = node.getBoundingClientRect();
+                const target = document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2);
+                return {ok:node.contains(target) && document.querySelector('#live-mic-toggle-button').getBoundingClientRect().bottom < 0
+                    && (innerWidth >= 768 || (node.closest('header') && rect.bottom <= document.querySelector('main').getBoundingClientRect().top)),
+                    y:rect.y, height:rect.height, target:target?.tagName};
+            })()""",
+            )
+            await picture(f"scroll-{width}")
+        await size(1280, 760)
+        await click('aside a[href="/file"]')
+        await check(
+            "file",
+            """({ok:!!document.querySelector('.active-dictation button:enabled')
+            && location.pathname === '/file' && !document.body.innerText.includes("Section 65.")})""",
+        )
+        await picture("file")
+        reads = backend.live_mic_state_reads
+        await press_key(cdp, "k", 75, modifiers=2)
+        await check(
+            "palette",
+            """({ok:!!document.querySelector('[role=dialog] [cmdk-input]')
+            && document.querySelector('[role=dialog]').innerText.includes('Stop recording')})""",
+        )
+        await press_key(cdp, "Escape", 27)
+        await check("closed", """({ok:!document.querySelector('[role=dialog]')})""")
+        results["paletteExtraReads"] = backend.live_mic_state_reads - reads
+        if results["paletteExtraReads"]:
+            raise RuntimeError("The palette fetched another full recording snapshot.")
+        await click(".active-dictation a")
+        await check(
+            "return",
+            """(() => {
+            const control = document.querySelector('#live-mic-toggle-button');
+            return {ok:control?.getAttribute('aria-label') === 'Stop recording'
+              && document.querySelector('#live-dictation-text').textContent.includes('Section 65.')
+              && !document.querySelector('.active-dictation')};
+        })()""",
+        )
+        await click('aside a[href="/file"]')
+        await click('[data-history-id="file-00001"] .history-card')
+        await size(390, 560)
+        await check("reader", """({ok:!!document.querySelector('.transcript-detail-header-sticky')})""")
+        await cdp.evaluate("window.scrollTo(0,document.documentElement.scrollHeight)")
+        await check(
+            "readerControls",
+            """(() => {
+            const stop = document.querySelector('.active-dictation button');
+            const toolbar = document.querySelector('.transcript-detail-header-sticky');
+            const hit = node => {
+                const rect = node.getBoundingClientRect();
+                return node.contains(document.elementFromPoint(rect.x + rect.width/2,rect.y+rect.height/2));
+            };
+            return {ok:scrollY > 500 && hit(stop) && hit(toolbar) &&
+                toolbar.getBoundingClientRect().top >= stop.getBoundingClientRect().bottom,
+                scrollY,stopBottom:stop.getBoundingClientRect().bottom, toolbarTop:toolbar.getBoundingClientRect().top};
+        })()""",
+        )
+        await picture("reader")
+        await click(".active-dictation button")
+        await check("stopped", """({ok: !document.querySelector('.active-dictation')})""")
+        if backend.live_mic_controls != ["stop"]:
+            raise RuntimeError(f"Unexpected recording controls: {backend.live_mic_controls}")
+        results["controls"] = list(backend.live_mic_controls)
+        results["ok"] = True
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride")
+        backend.live_mic_state = original_state
+        await backend.broadcast_event(original_state)
+    await click('aside a[href="/"]')
+    return results
 
 
 async def select_settings_section(cdp: CdpClient, section: str, *, timeout_sec: float) -> None:
@@ -9530,6 +9693,11 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                             backend=backend,
                             timeout_sec=args.page_timeout_sec,
                             screenshot_dir=screenshot_dir,
+                        )
+                    )
+                    interaction_checks.append(
+                        await exercise_dictation_navigation(
+                            cdp, backend=backend, timeout_sec=args.page_timeout_sec, screenshot_dir=screenshot_dir
                         )
                     )
                     interaction_checks.append(

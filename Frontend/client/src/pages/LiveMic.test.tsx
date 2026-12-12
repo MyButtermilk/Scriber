@@ -9,7 +9,8 @@ import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
-import { useBackendActions } from "@/hooks/use-backend-status";
+import { LiveMicCommandProvider } from "@/contexts/LiveMicContext";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
 import LiveMic from "./LiveMic";
 
@@ -23,7 +24,7 @@ const { start, stop, toast, socket, history, loadMore, recordingSettings } = vi.
   recordingSettings: { value: null as SettingsResponse | null },
 }));
 vi.mock("@/hooks/use-recording-settings", () => ({
-  useRecordingSettings: () => ({ visualizerBarCount: 32, ...recordingSettings.value }),
+  useRecordingSettings: vi.fn(() => ({ visualizerBarCount: 32, ...recordingSettings.value })),
 }));
 vi.mock("@/contexts/WebSocketContext", () => ({
   useSharedWebSocket: (listener: (message: ScriberWebSocketMessage) => void) => {
@@ -38,7 +39,7 @@ vi.mock("@/lib/live-mic-control", () => ({
   presentLiveMicControlFailure: vi.fn(),
 }));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
-// The live recording stage is the only consumer of backend actions, so calls
+// The live recording stage is the only consumer of recording settings, so calls
 // count its renders; toolbar calls count history-section renders.
 vi.mock("@/hooks/use-backend-status", () => {
   const actions = { checkNow: () => Promise.resolve(true) };
@@ -98,7 +99,9 @@ function mount() {
     <QueryClientProvider client={client}>
       <LocaleProvider>
         <div data-app-scroll-container>
-          <LiveMic />
+          <LiveMicCommandProvider>
+            <LiveMic />
+          </LiveMicCommandProvider>
         </div>
       </LocaleProvider>
     </QueryClientProvider>,
@@ -432,7 +435,7 @@ describe("Live Mic render isolation", () => {
     send({ type: "session_started", sessionId: "live", session: {} });
     send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
     vi.mocked(TranscriptionHistoryToolbar).mockClear();
-    vi.mocked(useBackendActions).mockClear();
+    vi.mocked(useRecordingSettings).mockClear();
 
     let interim = "";
     for (let index = 0; index < 20; index += 1) {
@@ -451,7 +454,7 @@ describe("Live Mic render isolation", () => {
     // whole page, including the history toolbar and virtualizer.
     expect(vi.mocked(TranscriptionHistoryToolbar).mock.calls.length).toBe(0);
     // The stage itself still renders every interim event, the batched clock tick and the final.
-    expect(vi.mocked(useBackendActions).mock.calls.length).toBeGreaterThanOrEqual(22);
+    expect(vi.mocked(useRecordingSettings).mock.calls.length).toBeGreaterThanOrEqual(22);
   });
 
   it("typing a history search does not re-render the recording stage", () => {
@@ -465,7 +468,7 @@ describe("Live Mic render isolation", () => {
       duration: "1:00",
     });
     mount();
-    vi.mocked(useBackendActions).mockClear();
+    vi.mocked(useRecordingSettings).mockClear();
     vi.mocked(TranscriptionHistoryToolbar).mockClear();
 
     const search = screen.getByRole("searchbox", { name: "Search recording history" });
@@ -477,7 +480,7 @@ describe("Live Mic render isolation", () => {
 
     expect(search).toHaveValue("meeting notes");
     expect(vi.mocked(TranscriptionHistoryToolbar).mock.calls.length).toBeGreaterThanOrEqual(13);
-    expect(vi.mocked(useBackendActions).mock.calls.length).toBe(0);
+    expect(vi.mocked(useRecordingSettings).mock.calls.length).toBe(0);
   });
 
   it("refreshes the visible history after the active session finishes", () => {

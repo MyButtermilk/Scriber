@@ -4,6 +4,7 @@ import { queryClient } from "./lib/queryClient";
 import { createTranscriptInvalidator } from "@/lib/transcript-cache";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
+import { LiveMicProvider } from "@/contexts/LiveMicContext";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { RouteDocumentTitle } from "@/components/RouteDocumentTitle";
@@ -523,7 +524,9 @@ function RuntimeShell() {
       <TrayRecordingStateBridge />
       <TauriNavigationBridge />
       <DesktopUpdateAutoCheckBridge />
-      <Router />
+      <LiveMicProvider>
+        <Router />
+      </LiveMicProvider>
     </WebSocketProvider>
   );
 }

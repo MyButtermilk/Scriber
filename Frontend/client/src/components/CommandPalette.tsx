@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -25,14 +25,10 @@ import {
 } from "lucide-react";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { toast } from "@/hooks/use-toast";
-import { presentLiveMicControlFailure, requestLiveMicStart, requestLiveMicStop } from "@/lib/live-mic-control";
-import { createLiveMicSessionMessageGate, createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
+import { micActivity, useLiveMicCommand, useMicActivity, type MicActivity } from "@/contexts/LiveMicContext";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { foldSearchText } from "@/lib/transcript-content";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
-import { useBackendActions } from "@/hooks/use-backend-status";
 import { useI18n } from "@/i18n";
 
 interface CommandPaletteProps {
@@ -65,75 +61,31 @@ function useDebouncedValue<T>(value: T, delayMs: number): T {
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const [, setLocation] = useLocation();
-  const [isRecording, setIsRecording] = useState(false);
-  const nativeCleanupPendingRef = useRef(false);
-  const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
-  const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
-  const { checkNow: checkBackendStatus } = useBackendActions();
+  const activity = useMicActivity();
+  const { pending, run } = useLiveMicCommand();
+  const [snapshot, setSnapshot] = useState<MicActivity | null>(null);
+  const phase = activity ?? snapshot;
+  const isRecording = phase !== "idle" && phase !== null;
   const { formatDate: formatLocalizedDate, t } = useI18n();
 
-  // Track recording state via WebSocket
-  const handleWsMessage = useCallback(
-    (msg: ScriberWebSocketMessage) => {
-      if (!msg || typeof msg !== "object") return;
-      if (!acceptSessionMessage(msg)) return;
-      pendingSnapshotRef.current?.observe(msg);
-
-      switch (msg.type) {
-        case "state":
-        case "status":
-          if (msg.type === "state" || typeof msg.nativeCleanupPending === "boolean") {
-            nativeCleanupPendingRef.current = msg.nativeCleanupPending === true;
-          }
-          setIsRecording(
-            !!msg.listening ||
-              !!msg.micStartPending ||
-              nativeCleanupPendingRef.current ||
-              msg.recordingState === "initializing",
-          );
-          break;
-        case "session_started":
-          setIsRecording(true);
-          break;
-        case "session_finished":
-        case "transcribing":
-        case "error":
-          setIsRecording(nativeCleanupPendingRef.current);
-          break;
-      }
-    },
-    [acceptSessionMessage],
-  );
-
-  useSharedWebSocket(handleWsMessage);
-
   useEffect(() => {
-    // The palette mounts lazily while the shared socket may already be open.
+    // The socket normally knows the mode before the palette opens. Only read
+    // /api/state on a cold open, and never let it override newer socket events.
+    if (activity !== null) return;
     const controller = new AbortController();
-    const snapshotFence = createLiveMicSnapshotFence();
-    pendingSnapshotRef.current = snapshotFence;
+    const { signal } = controller;
     void (async () => {
       try {
-        const response = await fetchWithTimeout(
-          apiUrl("/api/state"),
-          { credentials: "include", signal: controller.signal },
-          5_000,
-        );
+        const response = await fetchWithTimeout(apiUrl("/api/state"), { credentials: "include", signal }, 5_000);
         if (!response.ok) return;
         const state = (await response.json()) as BackendStateResponse;
-        if (controller.signal.aborted || !snapshotFence.acceptsSnapshot(state)) return;
-        handleWsMessage({ ...state, type: "state", apiVersion: "1" });
+        if (!signal.aborted) setSnapshot(micActivity({ ...state, type: "state", apiVersion: "1" }));
       } catch {
-        // Future socket snapshots remain authoritative after a failed read.
-      } finally {
-        if (pendingSnapshotRef.current === snapshotFence) pendingSnapshotRef.current = null;
+        // Keep navigation and search available until the first socket snapshot.
       }
     })();
-    return () => {
-      controller.abort();
-      if (pendingSnapshotRef.current === snapshotFence) pendingSnapshotRef.current = null;
-    };
-  }, [handleWsMessage]);
+    return () => controller.abort();
+  }, [activity]);
 
   const settings = useRecordingSettings();
   const recordingHotkey = settings?.hotkey || settings?.hotkeyRaw || "";
@@ -204,24 +156,13 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     { path: "/debug", label: t("Debug Console"), icon: Terminal, keywords: ["debug", "logs", "diagnose"] },
   ];
   const visibleNavigation = navigationItems.filter((item) => matchesSearch(item.label, item.keywords));
-  const recordingLabel = isRecording ? t("Stop recording") : t("Start recording");
-  const showRecordingAction = matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
+  const recordingLabel =
+    phase === "queued" ? t("Cancel next recording") : isRecording ? t("Stop recording") : t("Start recording");
+  const showRecordingAction =
+    phase !== null && matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
 
-  // Toggle recording
   const handleToggleRecording = async () => {
-    try {
-      if (isRecording) {
-        await requestLiveMicStop();
-      } else {
-        await requestLiveMicStart();
-      }
-      onOpenChange(false);
-    } catch (error) {
-      presentLiveMicControlFailure(error, {
-        toast,
-        checkBackendStatus,
-      });
-    }
+    if (phase !== null && (await run(isRecording ? "stop" : "start"))) onOpenChange(false);
   };
 
   // Format date for display
@@ -324,7 +265,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         {/* Actions */}
         {showRecordingAction && (
           <CommandGroup heading={t("Actions")}>
-            <CommandItem value="action:toggle-recording" onSelect={handleToggleRecording}>
+            <CommandItem disabled={pending !== null} value="action:toggle-recording" onSelect={handleToggleRecording}>
               {isRecording ? <Square className="size-[18px] text-red-500" /> : <Mic className="size-[18px]" />}
               <span>{recordingLabel}</span>
               {recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}

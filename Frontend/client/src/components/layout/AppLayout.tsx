@@ -26,6 +26,7 @@ import { preloadRouteChunk } from "@/lib/route-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 import { BrandMark } from "@/components/BrandMark";
 import { MeetingControlsContext } from "@/contexts/MeetingControlsContext";
+import { ActiveDictationBar } from "@/components/live-mic/ActiveDictationBar";
 import { ActiveMeetingPill } from "@/components/meeting/ActiveMeetingPill";
 import { LanguageToggle } from "@/components/language-toggle";
 import { useI18n } from "@/i18n";
@@ -211,6 +212,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
   const { t } = useI18n();
   const reader = currentKey.startsWith("/transcript/");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const captureBars = useRef<HTMLDivElement>(null);
   const [inlineMeeting, setInlineMeeting] = useState("");
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -237,6 +239,22 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
   }, []);
 
   useLayoutEffect(() => {
+    // The narrow reader scrolls the document. Its sticky toolbar must clear
+    // both capture controls, including when a meeting title wraps.
+    const bars = captureBars.current;
+    const frame = bars?.parentElement;
+    if (!reader || !bars || !frame || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      frame.style.setProperty("--capture-bar-height", entry.contentRect.height + "px");
+    });
+    observer.observe(bars);
+    return () => {
+      observer.disconnect();
+      frame.style.removeProperty("--capture-bar-height");
+    };
+  }, [reader]);
+
+  useLayoutEffect(() => {
     scrollContainerRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
   }, [currentKey]);
 
@@ -256,7 +274,10 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
         {t("Skip to main content")}
       </a>
 
-      <ActiveMeetingPill inlineMeeting={inlineMeeting} />
+      <div ref={captureBars} className="sticky top-0 z-40 shrink-0">
+        {currentKey !== "/" && <ActiveDictationBar />}
+        <ActiveMeetingPill inlineMeeting={inlineMeeting} />
+      </div>
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">
         <header className="sticky top-0 z-30 flex shrink-0 items-center justify-between border-b border-border bg-background px-2 py-1 md:hidden">
@@ -281,7 +302,10 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
                 <Navigation onNavigate={() => setMobileNavOpen(false)} onSearch={handleOpenCommandPalette} />
               </SheetContent>
             </Sheet>
-            <Brand />
+            <div className="peer empty:hidden" id="mobile-recording-control" />
+            <div className="hidden peer-empty:flex">
+              <Brand />
+            </div>
           </div>
           <Button
             type="button"
