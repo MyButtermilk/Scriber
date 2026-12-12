@@ -16,6 +16,7 @@
 .recorder-console {
   --signal: #91f2d9;
   --disc: 86px;
+  --halo-gap: 16px;
   position: relative;
   isolation: isolate;
   display: flex;
@@ -111,7 +112,7 @@
   max-width: 100%;
   flex-direction: column;
   align-items: center;
-  gap: 1.5rem;
+  gap: calc(var(--halo-gap) + 8px);
   padding: 0 0.75rem;
   color: white;
   font-size: 1rem;
@@ -146,7 +147,8 @@
 
 .recorder-halo {
   position: absolute;
-  inset: -16px;
+  inset: calc(-1 * var(--halo-gap));
+  pointer-events: none;
   border-radius: 50%;
   border: 1px solid rgb(187 255 245 / 0.28);
 }

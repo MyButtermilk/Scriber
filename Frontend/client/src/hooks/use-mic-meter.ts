@@ -23,8 +23,11 @@ function createWaveform(canvas: HTMLCanvasElement, barCount: number, onResize: (
     canvas.height = Math.floor(height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#8af1dc";
-    gap = Math.max(1, Math.min(4, width / (count * 6)));
-    barWidth = Math.max(1, (width - gap * (count - 1)) / count);
+    // At 128 bars there is less than 2 CSS px per bar. Reserve the gaps
+    // inside that budget so the final rounded cap stays on the canvas.
+    const pitch = width / count;
+    gap = Math.min(4, pitch * 0.4, Math.max(1, pitch / 6));
+    barWidth = (width - gap * (count - 1)) / count;
     maxHeight = Math.max(8, height - 8);
     onResize();
   };
@@ -40,7 +43,7 @@ function createWaveform(canvas: HTMLCanvasElement, barCount: number, onResize: (
       for (let i = 0; i < count; i++) {
         const motion = 0.78 + Math.sin(time * 0.008 + i * 0.7) * 0.22;
         const size = Math.max(3, level * maxHeight * shapes[i] * motion);
-        ctx.roundRect(i * (barWidth + gap), (height - size) / 2, barWidth, size, barWidth / 2);
+        ctx.roundRect(i * (barWidth + gap), (height - size) / 2, barWidth, size, Math.min(barWidth, size) / 2);
       }
       ctx.fill();
     },
@@ -94,7 +97,9 @@ export function useMicMeter(recording: boolean, barCount: number) {
       strength = minimal ? level : strength * 0.72 + level * 0.28;
       if (strength < 0.005) strength = 0;
       wave?.draw(minimal ? 0 : now, strength);
-      if (halo) halo.style.transform = minimal ? "" : `scale(${1 + strength * 0.38})`;
+      // The largest ring has a 59 px radius and 8 px to the label. Leave
+      // at least 3 px of clearance even at full scale, without reading layout.
+      if (halo) halo.style.transform = minimal ? "" : `scale(${1 + strength * 0.08})`;
       if (strength > 0) requestDraw();
     }
 

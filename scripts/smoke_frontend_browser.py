@@ -5192,6 +5192,34 @@ async def exercise_dictation_navigation(
             {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
         )
 
+    async def peak_halo(width: int) -> None:
+        await size(width, 760)
+        # Observe the real animation, including the loudest legal input. No microphone access.
+        readings = []
+        for _ in range(24):
+            await backend.broadcast_event(
+                {"apiVersion": "1", "type": "audio_level", "sessionId": session_id, "rms": 0.02}
+            )
+            readings.append(
+                await cdp.evaluate(r"""
+new Promise(resolve=>requestAnimationFrame(()=>{
+    const disc=document.querySelector('#live-mic-toggle-button .recorder-disc');
+    const inner=disc.getBoundingClientRect();
+    const ring=disc.querySelector('.recorder-halo').getBoundingClientRect();
+    const label=disc.nextElementSibling.getBoundingClientRect();
+    const centerError=Math.max(Math.abs(ring.width-ring.height), Math.abs(inner.width-inner.height),
+      Math.abs(inner.x+inner.width/2-ring.x-ring.width/2), Math.abs(inner.y+inner.height/2-ring.y-ring.height/2));
+    resolve({centerError,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom});
+}))
+""")
+            )
+        peak = max(readings, key=lambda row: row["ringRadius"])
+        results[f"halo{width}"] = peak
+        await picture(f"peak-{width}")
+        if peak["centerError"] > 0.1 or peak["clearance"] < 2 or peak["ringRadius"] <= peak["radius"] + 16:
+            raise RuntimeError(f"Dictation halo is not centered, responsive or clear of the action label: {peak}")
+        await backend.broadcast_event({"apiVersion": "1", "type": "audio_level", "sessionId": session_id, "rms": 0})
+
     content = "\n".join(f"Section {i}. Let's review the drawings with the client on Friday." for i in range(1, 66))
     backend.live_mic_controls.clear()
     backend.live_mic_state.update(
@@ -5213,6 +5241,8 @@ async def exercise_dictation_navigation(
                 && node.scrollHeight - node.clientHeight - node.scrollTop < 3};
         })()""",
         )
+        await peak_halo(390)
+        await peak_halo(1280)
         await cdp.evaluate("document.querySelector('#live-dictation-text').scrollTop = 90")
         await check("reading", """({ok:document.body.innerText.includes('Jump to latest text')})""")
         await backend.broadcast_event(
@@ -5292,7 +5322,12 @@ async def exercise_dictation_navigation(
         await click('aside a[href="/file"]')
         await click('[data-history-id="file-00001"] .history-card')
         await size(390, 560)
-        await check("reader", """({ok:!!document.querySelector('.transcript-detail-header-sticky')})""")
+        # The toolbar can mount before the separately loaded transcript.
+        # Wait for the long document before performing the one scroll action.
+        await check("reader", """(() => {
+            const range = document.scrollingElement.scrollHeight-innerHeight;
+            return {ok:!!document.querySelector('.transcript-detail-header-sticky') && range > 500, range};
+        })()""")
         await cdp.evaluate("window.scrollTo(0,document.documentElement.scrollHeight)")
         await check(
             "readerControls",
@@ -9217,8 +9252,17 @@ if (new URLSearchParams(location.search).has('tray')) {
   const stop = example.querySelector('button');
   const box = stop.getBoundingClientRect();
   const icon = stop.querySelector('.native-stop-icon').getBoundingClientRect();
-  const cap = example.querySelector('svg circle:first-child').getBoundingClientRect();
-  const centered = [icon,cap].every(b=>Math.abs(b.x+b.width/2-box.x-22)<0.1 && Math.abs(b.y+b.height/2-box.y-22)<0.1);
+  const mic = example.querySelector('svg circle:first-child');
+  const cap = mic.getBoundingClientRect();
+  const rim = parseFloat(getComputedStyle(mic).strokeWidth)/2;
+  const outer = parseFloat(getComputedStyle(stop).borderTopLeftRadius);
+  const lensRadius = cap.width/2+rim;
+  const micGap = cap.left-box.left-rim;
+  const stopRadius = icon.width/2;
+  const stopGap = icon.left-box.left;
+  const centered = [icon,cap].every(b=>Math.abs(b.width-b.height)<0.1
+    && Math.abs(b.x+b.width/2-box.x-outer)<0.1 && Math.abs(b.y+b.height/2-box.y-outer)<0.1);
+  const radii = {outer,lensRadius,micGap,stopRadius,stopGap};
   const clickable = [22,106,200].every(x=>stop.contains(document.elementFromPoint(box.x+x,box.y+22)));
   const board = document.createElement('div');
   board.style.cssText = 'position:fixed;inset:0;display:grid;grid-template-columns:repeat(3,1fr);z-index:10';
@@ -9273,13 +9317,14 @@ if (new URLSearchParams(location.search).has('tray')) {
   }
   times.sort((a,b)=>a-b);
   const {pageErrors,unhandledRejections} = window.__scriberSmoke;
-  return {scale,bounds,centered,clickable,pageErrors,unhandledRejections,medianDrawMs:times[5],slowDrawMs:times[9]};
+  return {scale,bounds,radii,centered,clickable,pageErrors,unhandledRejections,medianDrawMs:times[5],slowDrawMs:times[9]};
 })()
 """)
             quiet = state["bounds"][-1]
             state["ok"] = (
                 state["scale"] == scale
                 and state["centered"]
+                and state["radii"] == {"outer": 22, "lensRadius": 14, "micGap": 8, "stopRadius": 15, "stopGap": 7}
                 and state["clickable"]
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
@@ -9797,7 +9842,17 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
     return box.width > 2 && box.height > 2 && box.top < innerHeight && box.bottom > 0
       && (box.right > innerWidth + 2 || box.left < -2);
   });
+  const halo = document.querySelector('.recorder-halo');
+  let micRadii = null;
+  if (halo && halo.getBoundingClientRect().width) {
+    const ring = halo.getBoundingClientRect(), disc = halo.parentElement.getBoundingClientRect();
+    const gaps = [disc.left-ring.left, disc.top-ring.top, ring.right-disc.right, ring.bottom-disc.bottom];
+    micRadii = {inner:disc.width/2,outer:ring.width/2,padding:gaps[0],
+      concentric: gaps.every(gap=>Math.abs(gap-gaps[0])<0.1) && ring.height===ring.width && disc.height===disc.width
+        && getComputedStyle(halo).borderRadius==='50%' && getComputedStyle(halo.parentElement).borderRadius==='50%'};
+  }
   return {
+    micRadii,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -9825,6 +9880,13 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
             )
+            if radii := state["micRadii"]:
+                state["ok"] = (
+                    state["ok"]
+                    and radii["concentric"]
+                    and radii["padding"] == 16
+                    and radii["inner"] + radii["padding"] == radii["outer"]
+                )
             state["screenshot"] = await capture_page_screenshot(
                 cdp, output_dir=output, label=f"{slug}-{width}-{args.layout}", reset_scroll=not args.layout_end
             )
