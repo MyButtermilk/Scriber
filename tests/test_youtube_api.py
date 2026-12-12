@@ -28,6 +28,7 @@ def test_parse_iso8601_duration():
     assert parse_iso8601_duration("PT1H2M3S") == 1 * 3600 + 2 * 60 + 3
     assert parse_iso8601_duration("PT0S") == 0
     assert parse_iso8601_duration("not-a-duration") == 0
+    assert parse_iso8601_duration("PT" + "9" * 5000 + "S") == 0
 
 
 def test_extract_youtube_video_id_supports_live_urls():
@@ -86,6 +87,7 @@ async def test_search_youtube_videos_merges_duration_details():
                     "title": "First",
                     "description": "Desc",
                     "channelTitle": "Channel",
+                    "channelId": "UC" + "a" * 22,
                     "publishedAt": "2020-01-01T00:00:00Z",
                     "thumbnails": {"high": {"url": "https://example.com/a.jpg"}},
                 },
@@ -96,6 +98,7 @@ async def test_search_youtube_videos_merges_duration_details():
                     "title": "Second",
                     "description": "",
                     "channelTitle": "Other",
+                    "channelId": "UCbad-id",
                     "publishedAt": "2020-01-02T00:00:00Z",
                     "thumbnails": {"default": {"url": "https://example.com/b.jpg"}},
                 },
@@ -118,6 +121,8 @@ async def test_search_youtube_videos_merges_duration_details():
     assert out["nextPageToken"] == "NEXT"
     assert out["totalResults"] == 2
     assert [item["videoId"] for item in out["items"]] == ["abcdefghijk", "lmnopqrstuv"]
+    assert out["items"][0]["channelId"] == "UC" + "a" * 22
+    assert "channelId" not in out["items"][1]
     assert out["items"][0]["duration"] == "12:34"
     assert out["items"][0]["durationSeconds"] == 754
     assert out["items"][1]["duration"] == "1:02:03"
@@ -209,7 +214,12 @@ async def test_video_search_keeps_one_valid_row_per_video_in_original_order():
 async def test_direct_video_lookup_never_substitutes_another_video():
     requested = "abcdefghijk"
     other = {"id": "lmnopqrstuv", "snippet": {"title": "Unrelated"}}
-    matching = {"id": requested, "snippet": {"title": " Expected "}, "contentDetails": None, "statistics": []}
+    matching = {
+        "id": requested,
+        "snippet": {"title": " Expected ", "channelId": "UC" + "b" * 22},
+        "contentDetails": None,
+        "statistics": [],
+    }
     request = AsyncMock(side_effect=[{"items": [other]}, {"items": [None, other, matching]}])
     with patch("src.youtube_api._request_json", new=request):
         async with ClientSession() as session:
@@ -217,6 +227,7 @@ async def test_direct_video_lookup_never_substitutes_another_video():
             result = await get_video_by_id("k", requested, session=session)
     assert result["videoId"] == requested
     assert result["title"] == "Expected"
+    assert result["channelId"] == "UC" + "b" * 22
     assert result["durationSeconds"] == result["viewCount"] == 0
 
 
