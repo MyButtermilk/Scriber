@@ -21,7 +21,8 @@ import threading
 import time
 import wave
 import zipfile
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
 from pathlib import Path
@@ -42,6 +43,9 @@ _download_lock = threading.Lock()
 _download_state_lock = threading.Lock()
 _download_state: dict[tuple[str, str], dict[str, Any]] = {}
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="onnx_stt")
+_model_use_lock = threading.Lock()
+_model_users: Counter[str] = Counter()
+_removing_models: set[str] = set()
 
 # =============================================================================
 # Supported Models Configuration
@@ -912,6 +916,36 @@ async def download_model(
     return await asyncio.shield(worker)
 
 
+class ModelBusyError(RuntimeError):
+    """Model files are needed by a pipeline or are being removed."""
+
+
+@contextlib.contextmanager
+def model_session(model_name: str, *, removing: bool = False) -> Iterator[None]:
+    """Protect buffered speech until the last pipeline finishes its final flush.
+
+    Change ownership under a short lock. Never block capture on disk I/O or
+    prevent two local jobs from sharing the same model.
+    """
+    with _model_use_lock:
+        if model_name in _removing_models or (removing and _model_users[model_name]):
+            raise ModelBusyError("The local speech model is in use or being removed.")
+        if removing:
+            _removing_models.add(model_name)
+        else:
+            _model_users[model_name] += 1
+    try:
+        yield
+    finally:
+        with _model_use_lock:
+            if removing:
+                _removing_models.remove(model_name)
+            else:
+                _model_users[model_name] -= 1
+                if not _model_users[model_name]:
+                    del _model_users[model_name]
+
+
 def load_model(
     model_name: str = DEFAULT_MODEL,
     quantization: str | None = None,
@@ -1273,9 +1307,14 @@ def delete_model(model_name: str, quantization: str | None = None) -> bool:
         model_name: Name of the model to delete
         quantization: Format to delete. If None, delete all formats for this model.
 
-    Returns:
-        True if deleted, False otherwise
+    Raises:
+        ModelBusyError: A recording, recognition job or deletion still owns this model.
     """
+    with model_session(model_name, removing=True):
+        return _delete_model_files(model_name, quantization)
+
+
+def _delete_model_files(model_name: str, quantization: str | None) -> bool:
     if model_name not in ONNX_MODELS:
         return False
     if quantization:

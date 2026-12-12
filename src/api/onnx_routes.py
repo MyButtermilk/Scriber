@@ -301,18 +301,29 @@ async def delete_model_route(request: web.Request) -> web.Response:
     try:
 
         def delete_local_model() -> tuple[str, bool]:
-            from src.onnx_stt import delete_model, get_model_info, is_model_downloading
+            from src.onnx_stt import ModelBusyError, delete_model, get_model_info, is_model_downloading
 
             info = get_model_info(model_id)
             if not info:
                 return "unknown", False
             if is_model_downloading(model_id):
                 return "downloading", False
-            return "deleted", delete_model(model_id, quantization=quantization)
+            try:
+                return "deleted", delete_model(model_id, quantization=quantization)
+            except ModelBusyError:
+                return "in_use", False
 
         delete_state, success = await asyncio.to_thread(delete_local_model)
         if delete_state == "unknown":
             return web.json_response({"message": "Unknown model"}, status=404)
+        if delete_state == "in_use":
+            return web.json_response(
+                {
+                    "code": "model_in_use",
+                    "message": "Finish the local recording or transcription before removing this model.",
+                },
+                status=409,
+            )
         if delete_state == "downloading":
             return web.json_response(
                 {"message": "Cannot delete a model while it is downloading"},

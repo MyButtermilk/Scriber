@@ -47,6 +47,7 @@ def _install_onnx_stub(monkeypatch, **overrides):
             "progress": 0.0,
             "message": "",
         },
+        "ModelBusyError": BlockingIOError,
         "is_model_downloading": lambda _model_id: False,
         "delete_model": lambda _model_id, **_kwargs: True,
         "download_model": _unused_download,
@@ -377,6 +378,64 @@ async def test_delete_reports_unknown_busy_and_deleted_states(monkeypatch):
         assert busy.status == 409
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_and_file_pipelines_keep_their_own_model_until_the_last_flush(monkeypatch):
+    from src import cohere_model as cohere, onnx_stt
+    from src.config import Config
+    from src.pipeline import ScriberPipeline
+
+    removed = []
+    monkeypatch.setattr(onnx_stt, "_delete_model_files", lambda name, _format: removed.append(name) is None)
+    monkeypatch.setattr("src.onnx_local_service.is_onnx_available", lambda: True)
+    monkeypatch.setattr(Config, "ONNX_MODEL", cohere.MODEL_ID)
+    controller = _StubController()
+    client = await _client(controller)
+    url = f"/api/onnx/models/{cohere.MODEL_ID}?quantization=q4"
+    try:
+        # Even with an app transport the local pipeline must not request an HTTP session.
+        live = ScriberPipeline(service_name="onnx_local", provider_http_transport=object())
+        file = ScriberPipeline(service_name="onnx_local", execution_route={"model": cohere.MODEL_ID})
+        async with live._provider_session() as local:
+            assert local is None
+            monkeypatch.setattr(Config, "ONNX_MODEL", "parakeet-primeline")
+            assert live._create_stt_service(local)._model_name == cohere.MODEL_ID
+            async with file._provider_session() as frozen:
+                assert file._create_stt_service(frozen, for_file=True)._model_name == cohere.MODEL_ID
+                busy = await client.delete(url)
+                assert busy.status == 409
+                assert (await busy.json())["code"] == "model_in_use"
+            # Completing one of two jobs cannot release the other's protection.
+            assert (await client.delete(url)).status == 409
+            assert not controller.events
+            assert not removed
+        assert (await client.delete(url)).status == 200
+        assert removed == [cohere.MODEL_ID]
+        assert controller.events == [{"type": "onnx_models_updated", "modelId": cohere.MODEL_ID}]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_removal_cannot_race_a_new_local_job_or_block_an_unrelated_model(monkeypatch):
+    from src import cohere_model as cohere, onnx_stt
+    from src.config import Config
+    from src.pipeline import ScriberPipeline
+
+    monkeypatch.setattr(Config, "ONNX_MODEL", cohere.MODEL_ID)
+    pipeline = ScriberPipeline(service_name="onnx_local")
+    with onnx_stt.model_session(cohere.MODEL_ID, removing=True):
+        with pytest.raises(onnx_stt.ModelBusyError):
+            async with pipeline._provider_session():
+                pytest.fail("recording started during model removal")
+        with onnx_stt.model_session("parakeet-primeline"):
+            pass
+    with pytest.raises(asyncio.CancelledError):
+        async with pipeline._provider_session():
+            raise asyncio.CancelledError
+    with onnx_stt.model_session(cohere.MODEL_ID, removing=True):
+        pass
 
 
 def test_controller_adapter_matches_the_onnx_port(assert_protocol_contract):

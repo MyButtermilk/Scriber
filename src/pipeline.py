@@ -438,6 +438,16 @@ class ScriberPipeline(
         behavior and close it deterministically.
         """
 
+        if self.service_name == "onnx_local":
+            from src.onnx_stt import model_session
+
+            # The runner owns this lease through its final buffered flush, even
+            # after the controller detaches the stopping pipeline. No HTTP pool.
+            self.onnx_model_name = self._execution_model(Config.ONNX_MODEL)
+            with model_session(self.onnx_model_name):
+                yield None
+            return
+
         if self.provider_http_transport is not None:
 
             def on_http_marker(name: str, *, timestamp_ns: int | None = None) -> None:

@@ -971,7 +971,7 @@ class _ScriberPipelineSttFactoryMixin:
         elif self.service_name == "onnx_local":
             from src.onnx_local_service import OnnxLocalBufferedSTTService
 
-            model_name = self._execution_model(Config.ONNX_MODEL) if for_file else Config.ONNX_MODEL
+            model_name = self.onnx_model_name or self._execution_model(Config.ONNX_MODEL)
             self.onnx_model_name = model_name
             # A resumed job retains its frozen model even if the user switched
             # between Q4 and a different format while it was waiting.
