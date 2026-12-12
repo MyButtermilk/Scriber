@@ -7,6 +7,7 @@ import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { getAutostartStatus } from "@/lib/backend";
 import { defaultPostProcessingPrompt, type SettingsSectionKey } from "@/lib/settings-presentation";
+import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-section";
 import { SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
 import {
@@ -225,6 +226,37 @@ it("section nav scrolls only the app viewport, clamped to its range, so the layo
   expect(target).toHaveFocus();
   expect(scrollIntoView).not.toHaveBeenCalled();
   expect(viewport.scrollTop).toBe(2200);
+});
+
+it("opens the tray update destination immediately inside Settings without overwriting a later selection", async () => {
+  const original = window.location.href;
+  history.replaceState(null, "", "/settings");
+  onTestFinished(() => history.replaceState(null, "", original));
+  const view = mount("providers");
+  await waitFor(() => expect(view.container.querySelector("#settings-providers")).not.toBeNull());
+  const route = vi.fn();
+  act(() => openDesktopPath("/settings#settings-updates", route));
+  expect(view.container.querySelector("#settings-updates")).not.toBeNull();
+  expect(window.location.hash).toBe("#settings-updates");
+  expect(route).not.toHaveBeenCalled();
+  expect(sessionStorage.getItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY)).toBeNull();
+  navigate("language");
+  expect(view.container.querySelector("#settings-language")).not.toBeNull();
+  openDesktopPath("/meetings", route);
+  expect(route).toHaveBeenCalledWith("/meetings");
+});
+
+it("uses the section URL when session storage is disabled", () => {
+  const setter = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new Error("unavailable");
+  });
+  const route = vi.fn();
+  try {
+    openSettingsSection("updates", route);
+    expect(route).toHaveBeenCalledWith("/settings#settings-updates");
+  } finally {
+    setter.mockRestore();
+  }
 });
 
 it("reports only the primary settings error when settings and microphones both fail", async () => {

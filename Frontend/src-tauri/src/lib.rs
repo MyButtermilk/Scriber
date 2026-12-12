@@ -596,6 +596,8 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+const UPDATES_SETTINGS_PATH: &str = "/settings#settings-updates";
+
 fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
     if !is_shell_menu_item(item_id) {
         return;
@@ -648,7 +650,7 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
         MENU_ITEM_INSTALL_UPDATE => {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, "/settings");
+                let _ = show_main_window_path(&app, UPDATES_SETTINGS_PATH);
                 if let Err(err) = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(&app)) {
                     write_shell_log(&format!("tray update status emit failed: {err}"));
                 }
@@ -697,13 +699,7 @@ fn request_tray_panel_from_event<R: Runtime>(app: &AppHandle<R>) {
 
 #[cfg(all(not(test), windows))]
 fn show_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let model = build_tray_panel_model(app);
-    win32_tray_panel::toggle(model)?;
-    let bg_app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        refresh_tray_recent_cache_for_app(&bg_app);
-    });
-    Ok(())
+    win32_tray_panel::toggle(build_tray_panel_model(app))
 }
 
 #[cfg(any(test, not(windows)))]
@@ -777,7 +773,7 @@ fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<()
             Ok(())
         }
         "install_update" => {
-            show_main_window_path(app, "/settings")?;
+            show_main_window_path(app, UPDATES_SETTINGS_PATH)?;
             let _ = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(app));
             hide_tray_panel_for_app(app)
         }

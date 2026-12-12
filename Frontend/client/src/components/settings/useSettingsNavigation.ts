@@ -42,6 +42,7 @@ export function useSettingsNavigation(loaded: boolean) {
     const open = (event: Event) => {
       const section = (event as CustomEvent<{ section?: string }>).detail?.section;
       if (section && isSettingsSectionKey(section)) {
+        event.preventDefault();
         consume();
         requestSettingsSection(section);
       }

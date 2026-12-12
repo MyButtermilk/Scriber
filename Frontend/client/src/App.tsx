@@ -37,7 +37,7 @@ import { flushFrontendPerformanceReport, setFrontendPerformanceReportingEnabled 
 import { ToastAction } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
 import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
-import { openSettingsSection } from "@/lib/open-settings-section";
+import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-section";
 import {
   createLiveMicSessionMessageGate,
   isBusyForUpdatePrompt,
@@ -155,7 +155,6 @@ function PostProcessingFallbackToastBridge() {
       }
       openSettingsSection("apiKeys", setLocation);
       window.setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("scriber-open-settings-section", { detail: { section: "apiKeys" } }));
         window.dispatchEvent(
           new CustomEvent("scriber-open-settings-credential", { detail: { provider: request.provider } }),
         );
@@ -314,7 +313,7 @@ function TauriNavigationBridge() {
         }
         lastNavigationIdRef.current = navigationId;
       }
-      setLocation(path);
+      openDesktopPath(path, setLocation);
       if (Number.isSafeInteger(navigationId) && navigationId > 0) {
         void import("@tauri-apps/api/core")
           .then(({ invoke }) => invoke<boolean>("acknowledge_navigation", { navigationId }))
@@ -367,9 +366,6 @@ function DesktopUpdateAutoCheckBridge() {
 
   const openUpdateSettings = useCallback(() => {
     openSettingsSection("updates", setLocation);
-    window.setTimeout(() => {
-      window.dispatchEvent(new CustomEvent("scriber-open-settings-section", { detail: { section: "updates" } }));
-    }, 80);
     dismiss();
   }, [setLocation]);
 

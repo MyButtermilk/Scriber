@@ -1580,16 +1580,17 @@ work. Installed builds check the configured Tauri updater endpoint in the
 background after startup and then about once per week, cache the result in
 local storage, and suppress update prompts while recording or transcription is
 active. Users can install, defer for a day, skip the current version, or open
-release notes from Settings. The custom tray panel mirrors actionable update
-state in a single blue update banner and exposes a direct install-and-restart
-action when an update is available. The header omits its idle status during
-updates to avoid a duplicate indicator, but still shows active recording.
-It also shows the installed app version,
-links directly to the Meeting workspace, and displays the effective registered
-Meeting shortcut, including a Windows registration fallback when necessary.
-Both entry points call the same updater guest API and acquire a native
-cross-window installation gate. Its owner is released after cancellation or
-failure; a successful installation keeps it through restart. Both checked-in
+release notes from Settings. The Windows tray opens the Updates section via
+`/settings#settings-updates`. The user chooses installation in the main window.
+The WebView fallback offers installation directly. It keeps an available update
+below the recording controls and disables it until dictation has finished.
+Both tray surfaces show the installed version, link to Meetings and display the
+registered shortcuts, including the effective Windows fallback. A selection
+in an already mounted Settings page uses the same section navigation as the
+sidebar and saves the focused field before changing sections.
+WebView installation paths share the updater guest API and the native
+cross-window installation gate. Cancellation and failure release ownership.
+A successful installation holds the gate through restart. Both checked-in
 and generated updater configurations select quiet NSIS installation.
 Unsigned/dev builds keep the updater plugin wired but are expected to report
 that release updater configuration is missing.

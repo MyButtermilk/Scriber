@@ -2115,6 +2115,33 @@ fn shell_menu_item_filter_accepts_only_owned_items() {
 }
 
 #[test]
+fn tray_previews_stay_plain_and_only_current_available_text_can_be_copied() {
+    let payload = serde_json::json!({"items":[
+        {"id":"../unsafe","status":"completed","preview":"ignored"},
+        {"id":"waiting","status":"processing","preview":"ignored"},
+        {"id":"one","type":"mic","status":"completed","preview":"  Tea\n\t&\u{202e} Coffee\u{0}  ","duration":"00:12","contentAvailable":true},
+        {"id":"one","status":"completed","preview":"duplicate"},
+        {"id":"empty","status":"completed","contentAvailable":false,"title":"Do not substitute a title"},
+        {"id":"missing","status":"completed","contentUnavailable":true,"contentAvailable":true,"preview":"Stale cached text"},
+        {"id":"long","type":"youtube","status":"completed","preview":"🎤".repeat(90),"contentAvailable":true}
+    ]});
+    let items = super::recent_menu_entries(&payload, true).unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].id, "one");
+    assert_eq!(items[0].label, "Tea & Coffee");
+    assert_eq!(items[0].detail, "Mikrofon  ·  00:12");
+    assert!(items[0].available);
+    assert!(!items[1].available);
+    assert_eq!(items[1].label, "Leeres Transkript");
+    assert!(!items[2].available);
+    assert_eq!(items[2].label, "Transkript nicht verfügbar");
+    assert_eq!(items[3].label.chars().count(), 72);
+    assert!(items[3].label.ends_with('…'));
+    assert!(super::recent_menu_entries(&serde_json::json!({}), false).is_none());
+    assert_eq!(super::UPDATES_SETTINGS_PATH, "/settings#settings-updates");
+}
+
+#[test]
 fn recent_transcript_ids_filter_invalid_ids_status_and_limit() {
     let mut items = vec![
         serde_json::json!({

@@ -99,7 +99,14 @@
   Quit and app exit still use the bounded graceful backend/audio cleanup path.
 - The installed Windows app draws its tray panel in `win32_tray_panel.rs`
   and `win32_tray_panel_render.rs`. Its 344 logical pixel card and the Win32
-  layered recording overlay work while the main WebView is closed.
+  layered recording overlay work while the main WebView is closed. Fit the
+  panel to the selected monitor's work area at its DPI, preserving the top
+  action and footer when an update arrives. Keyboard selection follows the
+  action across refreshes. Mouse activation requires the same enabled target
+  on press and release. A copy completion and its dismissal timer belong to
+  the particular opening and selection. Empty and unavailable transcripts are
+  disabled, and a failed recent-history request offers a retry. The native
+  update action opens the Updates section without installing anything.
 - The separate tray WebView fallback keeps all actions visible without a scroll
   container. Create it asynchronously and serialize competing show requests.
   Rows share available height and supplementary descriptions collapse first.
