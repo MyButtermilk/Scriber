@@ -179,7 +179,7 @@ export default function TranscriptDetail() {
   }, [queryClient, readableFileTranscriptId]);
   // Podcast episodes are file transcripts; Back returns to their podcast.
   const podcastEpisodeQuery = useQuery<{
-    episode: { id: string; status: string; subscriptionId?: string | null } | null;
+    episode: { id: string; status: string; subscriptionId?: string | null; mediaVersion?: string } | null;
   }>({
     queryKey: ["/api/podcasts/transcripts", id],
     enabled: Boolean(id) && transcriptData?.type === "file",
@@ -481,6 +481,8 @@ export default function TranscriptDetail() {
                 <ListenInReader
                   id={podcastEpisode.id}
                   subscription={podcastEpisode.subscriptionId}
+                  mediaVersion={podcastEpisode.mediaVersion}
+                  readable={Boolean(readableFileTranscriptId)}
                   transcriptId={transcript.id}
                   title={title}
                 />

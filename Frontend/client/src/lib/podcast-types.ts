@@ -5,7 +5,14 @@ export interface PodcastSearchResult {
   feedUrl: string;
 }
 
+export interface PodcastRuleSet {
+  include: string[];
+  exclude: string[];
+  maxDurationMinutes: number | null;
+}
+
 export interface PodcastSubscription {
+  rules?: PodcastRuleSet | null;
   id: string;
   title: string;
   author: string;
@@ -45,6 +52,8 @@ export type PodcastEpisodeStatus =
 
 export interface PodcastEpisode {
   id: string;
+  subscriptionId?: string;
+  mediaVersion?: string;
   title: string;
   description: string;
   publishedAt: string;

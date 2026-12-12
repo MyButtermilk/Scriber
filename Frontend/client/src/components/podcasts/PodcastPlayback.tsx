@@ -1,6 +1,6 @@
-import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { BookOpen, ChevronDown, ChevronUp, Headphones, X } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronUp, Headphones, Play, RotateCcw, X } from "lucide-react";
 import { Link } from "wouter";
 import { AudioPlayer, type PlaybackSettings } from "@/components/audio-player";
 import { Button } from "@/components/ui/button";
@@ -14,8 +14,11 @@ import { useI18n } from "@/i18n";
 import { toast } from "@/hooks/use-toast";
 import { apiJson } from "@/lib/api-json";
 import { apiUrl } from "@/lib/backend";
+import { formatSeconds } from "@/lib/duration";
+import { podcastMedia, prunePodcastBookmarks } from "@/lib/podcast-bookmarks";
 import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
 import { isPodcastIdentifier } from "@/lib/podcast-types";
+import { podcastStart, usePodcastBookmark } from "@/hooks/use-podcast-bookmark";
 import { usePodcastFeedback } from "@/hooks/use-podcast-feedback";
 import "@/styles/podcast-reader-link.css";
 
@@ -40,39 +43,56 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
   const { showActionError } = usePodcastFeedback();
   const [player, setPlayer] = useState<PodcastSource | null>(null);
   const [compact, setCompact] = useState(false);
+  const [start, setStart] = useState<ReturnType<typeof podcastStart>>(null);
   const panel = useRef<HTMLElement>(null);
   const settings = useRef<PlaybackSettings | null>(null);
   const pendingPlayed = useRef(new Set<string>());
   usePlayingEpisodeUpdates(player, setPlayer);
   const id = player?.episode.id;
   const reader = player?.episode.transcriptId;
-  const inScope = path === "/podcasts" || (!!reader && path === `/transcript/${encodeURIComponent(reader)}`);
+  const inLibrary = path === "/podcasts";
+  const inScope = inLibrary || (!!reader && path === `/transcript/${encodeURIComponent(reader)}`);
+  useEffect(() => {
+    if (inLibrary) prunePodcastBookmarks();
+  }, [inLibrary]);
+  const version = player?.episode.mediaVersion;
+  const offer = start?.action === "choose" ? start : null;
+  const changedAudio = Boolean(start && start.media.mediaVersion !== version);
+  const changedOffer = Boolean(offer && changedAudio);
+  const audio = usePodcastBookmark(player && inScope ? start : null, version, () => setPlayer(null));
   // The backend reserves an attempt ID before it has any words to read.
   const canRead =
-    path === "/podcasts" &&
+    inLibrary &&
     reader &&
     isPodcastIdentifier(reader) &&
-    (player.episode.status === "completed" ||
+    ((!player.page && !player.episode.status && player.readable) ||
+      player.episode.status === "completed" ||
       player.episode.status === "summarizing" ||
       (player.episode.status === "failed" && player.episode.failureKind === "summary"));
 
   useLayoutEffect(() => {
     if (!inScope && player) setPlayer(null);
-  }, [inScope, player]);
+    // Keep an already playing track mounted, but never save its time as
+    // progress for replacement audio. A pending choice still needs a click.
+    if (!player || (changedAudio && !offer)) setStart(null);
+  }, [inScope, player, changedAudio, offer]);
 
   const focusPlayback = useCallback(() => {
-    panel.current?.querySelector<HTMLButtonElement>(".audio-toggle")?.focus({ preventScroll: true });
+    panel.current
+      ?.querySelector<HTMLButtonElement>(".audio-toggle, .podcast-resume button")
+      ?.focus({ preventScroll: true });
   }, []);
   useLayoutEffect(() => {
     if (!id) return;
     focusPlayback();
     // Opening the dock can reduce the list's viewport below the selected row.
     document.querySelector(".podcast-episode[data-active]")?.scrollIntoView?.({ block: "nearest" });
-  }, [id, focusPlayback]);
+  }, [id, focusPlayback, offer, changedOffer]);
 
   const listen = useCallback(
     (source: PodcastSource) => {
       if (source.episode.id === id) return focusPlayback();
+      setStart(podcastStart(source.subscription, source.episode));
       setCompact(false);
       setPlayer(source);
     },
@@ -145,16 +165,18 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
                   </Link>
                 </Button>
               )}
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label={resizeLabel}
-                title={resizeLabel}
-                aria-expanded={!compact}
-                onClick={() => setCompact(!compact)}
-              >
-                {compact ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
-              </Button>
+              {!offer && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={resizeLabel}
+                  title={resizeLabel}
+                  aria-expanded={!compact}
+                  onClick={() => setCompact(!compact)}
+                >
+                  {compact ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 size="icon"
@@ -165,20 +187,45 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
                 <X aria-hidden="true" />
               </Button>
             </div>
-            <AudioPlayer
-              settingsRef={settings}
-              autoPlay
-              label={player.episode.title}
-              src={apiUrl(`/api/podcasts/episodes/${id}/audio`)}
-              onError={() =>
-                toast({
-                  title: t("Podcast playback failed"),
-                  description: t("The audio stream is unavailable. Check your internet connection and try again."),
-                  variant: "destructive",
-                })
-              }
-              onPlaying={markPlayed}
-            />
+            {offer ? (
+              <div className="podcast-resume">
+                {changedAudio ? (
+                  <span role="status">{t("The episode audio changed.")}</span>
+                ) : (
+                  <Button size="sm" onClick={() => setStart({ ...offer, action: "resume" })}>
+                    <Play aria-hidden="true" fill="currentColor" />
+                    {t("Resume at {{position}}", { position: formatSeconds(offer.saved.position) })}
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    const media = podcastMedia(player.subscription, player.episode.id, version);
+                    setStart(media ? { media, action: "restart" } : null);
+                  }}
+                >
+                  <RotateCcw aria-hidden="true" />
+                  {t("Start from beginning")}
+                </Button>
+              </div>
+            ) : (
+              <AudioPlayer
+                audioRef={audio}
+                settingsRef={settings}
+                autoPlay
+                label={player.episode.title}
+                src={apiUrl(`/api/podcasts/episodes/${id}/audio`)}
+                onError={() =>
+                  toast({
+                    title: t("Podcast playback failed"),
+                    description: t("The audio stream is unavailable. Check your internet connection and try again."),
+                    variant: "destructive",
+                  })
+                }
+                onPlaying={markPlayed}
+              />
+            )}
           </div>
         </section>
       )}
@@ -189,11 +236,15 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
 export function ListenInReader({
   id,
   subscription,
+  mediaVersion,
+  readable,
   transcriptId,
   title,
 }: {
   id: string;
   subscription?: string | null;
+  mediaVersion?: string;
+  readable?: boolean;
   transcriptId: string;
   title: string;
 }) {
@@ -209,7 +260,7 @@ export function ListenInReader({
       size="icon"
       aria-label={label}
       title={label}
-      onClick={() => playback.listen({ episode: { id, title, transcriptId }, subscription })}
+      onClick={() => playback.listen({ episode: { id, title, transcriptId, mediaVersion }, subscription, readable })}
     >
       <Headphones aria-hidden="true" />
     </Button>

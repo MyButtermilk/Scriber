@@ -17,7 +17,8 @@ export type PodcastSource = { subscription: string } & (
   | { episode: PodcastEpisode; page: EpisodePage; index: number }
   | {
       episode: Pick<PodcastEpisode, "id" | "title" | "transcriptId"> &
-        Partial<Pick<PodcastEpisode, "playedAt" | "status" | "failureKind">>;
+        Partial<Pick<PodcastEpisode, "playedAt" | "status" | "failureKind" | "mediaVersion">>;
+      readable?: boolean;
       page?: never;
     }
 );
@@ -41,7 +42,7 @@ export function usePodcastPlayback() {
 }
 
 type ReadyEpisode = { subscriptionId: string; episodeId: string; transcriptId: string };
-type EpisodeUpdate = Pick<PodcastEpisode, "status" | "transcriptId" | "failureKind" | "error">;
+type EpisodeUpdate = Pick<PodcastEpisode, "status" | "transcriptId" | "failureKind" | "error" | "mediaVersion">;
 
 // The notification bridge lives above the router. A filtered-out episode
 // can finish without appearing on any currently observed page.
@@ -59,18 +60,21 @@ export function usePlayingEpisodeUpdates(player: PodcastSource | null, setPlayer
   const subscription = player?.subscription;
   useLayoutEffect(() => {
     if (!id || !subscription) return;
-    function update({ transcriptId, status, failureKind, error }: EpisodeUpdate) {
+    function update({ transcriptId, status, failureKind, error, mediaVersion }: EpisodeUpdate) {
       if (typeof transcriptId !== "string" || (transcriptId && !isPodcastIdentifier(transcriptId))) return;
       setPlayer((current) => {
         if (!current || current.subscription !== subscription || current.episode.id !== id) return current;
         const previous = current.episode;
+        // The ready event carries transcript metadata only.
+        const version = mediaVersion ?? previous.mediaVersion;
         if (
           previous.transcriptId === transcriptId &&
           previous.status === status &&
-          previous.failureKind === failureKind
+          previous.failureKind === failureKind &&
+          previous.mediaVersion === version
         )
           return current;
-        const next = { transcriptId, status, failureKind };
+        const next = { transcriptId, status, failureKind, mediaVersion: version };
         if (!current.page) return { ...current, episode: { ...current.episode, ...next } };
         return { ...current, episode: { ...current.episode, ...next, error } };
       });

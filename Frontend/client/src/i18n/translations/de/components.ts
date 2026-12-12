@@ -6,6 +6,12 @@ export const componentTranslations = {
   "Help with {{setting}}": "Hilfe zu {{setting}}",
   "Pause playback": "Wiedergabe pausieren",
   "Read along": "Mitlesen",
+  "Resume at {{position}}": "Bei {{position}} weiterhören",
+  "Start from beginning": "Von Anfang an",
+  "Saved position unavailable": "Gespeicherte Stelle nicht erreichbar",
+  "The episode audio changed.": "Die Audiodatei dieser Folge hat sich geändert.",
+  "The audio changed or cannot seek to this point. Playback starts at the beginning.":
+    "Die Audiodatei hat sich geändert oder der Stream erlaubt diesen Sprung nicht. Die Folge startet von vorn.",
   "Try stopping again": "Erneut stoppen",
   "Retry playback": "Wiedergabe erneut versuchen",
   "Play audio": "Audio abspielen",
