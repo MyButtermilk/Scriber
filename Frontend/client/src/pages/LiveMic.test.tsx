@@ -626,40 +626,53 @@ function setHistoryViewport() {
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
 }
 
-it("clears a deleted dictation from the stage and drops a late copy even without a socket event", async () => {
+function copyHistory(...titles: string[]) {
   setHistoryViewport();
   const writeText = vi.fn();
   vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
-  let finish!: (response: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    finish = resolve;
-  });
+  const requests: { signal?: AbortSignal | null; resolve: (response: Response) => void }[] = [];
+  const remove = vi.fn(async () => Response.json({ success: true }));
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
-    if (url !== "/api/transcripts/history-1") return Promise.reject(new Error("No state snapshot configured"));
-    return init?.method === "DELETE" ? Promise.resolve(Response.json({ success: true })) : pending;
+    if (!url.startsWith("/api/transcripts/history-")) return Promise.reject(new Error("No state snapshot configured"));
+    if (init?.method === "DELETE") return remove();
+    return new Promise<Response>((resolve) => requests.push({ signal: init?.signal, resolve }));
   });
+  titles.forEach((title, index) => {
+    history.push({
+      id: `history-${index + 1}`,
+      title,
+      type: "mic",
+      status: "completed",
+      date: "2026-10-06",
+      duration: "1:00",
+    });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const page = mount(false, client);
+  const copy = (index: number) => screen.getByRole("button", { name: `Copy transcript ${titles[index]}` });
+  const finish = (index: number, content: string) =>
+    act(async () => requests[index].resolve(Response.json({ content })));
+  return { page, client, writeText, requests, copy, remove, finish };
+}
+
+it("clears a deleted dictation from the stage and drops a late copy even without a socket event", async () => {
+  const { copy, remove, writeText, finish } = copyHistory("Saved dictation");
   const id = "history-1";
-  history.push({
-    id,
-    title: "Saved dictation",
-    type: "mic",
-    status: "completed",
-    date: "2026-10-06",
-    duration: "1:00",
-  });
-  mount();
   send({ type: "session_started", sessionId: id, session: { id } });
   send({ type: "session_finished", sessionId: id, session: { id, status: "completed", content: "Private words" } });
   const output = screen.getByTestId("live-mic-transcript-output");
   expect(output).toHaveTextContent("Private words");
-  const copy = screen.getByRole("button", { name: "Copy transcript Saved dictation" });
-  fireEvent.click(copy);
-  expect(copy).toBeDisabled();
-  const remove = screen.getByRole("button", { name: "Delete transcript Saved dictation" });
-  fireEvent.click(remove);
-  fireEvent.click(remove);
+  fireEvent.click(copy(0));
+  expect(copy(0)).toBeDisabled();
+  const button = screen.getByRole("button", { name: "Delete transcript Saved dictation" });
+  fireEvent.click(button);
+  act(() => {
+    button.click();
+    button.click();
+  });
   await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Deleted" })));
-  await act(async () => finish(Response.json({ id, content: "Private words" })));
+  expect(remove).toHaveBeenCalledTimes(1);
+  await finish(0, "Private words");
   expect.soft(writeText).not.toHaveBeenCalled();
   expect.soft(output).not.toHaveTextContent("Private words");
   expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
@@ -667,37 +680,35 @@ it("clears a deleted dictation from the stage and drops a late copy even without
 });
 
 it("drops late copy responses when leaving Live Mic and never shows success while loading", async () => {
-  setHistoryViewport();
-  const writeText = vi.fn();
-  vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
-  let finish!: (response: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    finish = resolve;
-  });
-  const load = vi.fn(() => pending);
-  vi.stubGlobal("fetch", (url: string) =>
-    url === "/api/transcripts/history-1" ? load() : Promise.reject(new Error("No state snapshot configured")),
-  );
-  history.push({
-    id: "history-1",
-    title: "Saved dictation",
-    type: "mic",
-    status: "completed",
-    date: "2026-10-06",
-    duration: "1:00",
-  });
-  const page = mount();
-  const button = screen.getByRole("button", { name: "Copy transcript Saved dictation" });
+  const { page, writeText, requests, copy, finish } = copyHistory("Saved dictation");
+  const button = copy(0);
   act(() => {
     button.click();
     button.click();
   });
-  expect(load).toHaveBeenCalledTimes(1);
+  expect(requests).toHaveLength(1);
   expect(button).toBeDisabled();
   expect(button).toHaveAccessibleName("Copy transcript Saved dictation");
   page.unmount();
-  await act(async () => finish(Response.json({ content: "Late dictation" })));
+  expect(requests[0].signal?.aborted).toBe(true);
+  await finish(0, "Late dictation");
   expect(writeText).not.toHaveBeenCalled();
+});
+
+it("never unlocks a newer copy when a cancelled request for another transcript settles", async () => {
+  const { client, copy, requests, writeText, finish } = copyHistory("Earlier", "Current");
+  fireEvent.click(copy(0));
+  act(() => forgetTranscript(client, "history-1"));
+  expect(requests[0].signal?.aborted).toBe(true);
+  fireEvent.click(copy(1));
+  expect(requests).toHaveLength(2);
+  await finish(0, "Deleted words");
+  expect(writeText).not.toHaveBeenCalled();
+  expect(copy(1)).toBeDisabled();
+  expect(requests[1].signal?.aborted).toBe(false);
+  await finish(1, "Current words");
+  expect(writeText).toHaveBeenCalledTimes(1);
+  expect(writeText).toHaveBeenCalledWith("Current words");
 });
 
 it("keeps the real history virtualizer idle while typing in the Live Mic search", () => {

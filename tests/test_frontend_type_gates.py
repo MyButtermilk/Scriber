@@ -436,20 +436,27 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
         assert "<TranscriptHistoryActions {...props}" in page_sources[page]
 
     source = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
-    assert "const copyRequestRef = useRef<AbortController | null>(null);" in source
-    assert "if (copyRequestRef.current) return;" in source
-    assert "copyRequestRef.current = request;" in source
-    assert "copyRequestRef.current?.abort()" in source
-    assert "copyRequestRef.current = null;" in source
+    # A delete can abort just one card. A late response for that card must
+    # never release the lock held by a newer copy on another card.
+    assert_source_contains_tokens(source, "if (copyRequestRef.current || deletingRef.current === id) return;")
+    assert_source_contains_tokens(source, "copyRequestRef.current = { id, controller: request };")
+    assert_source_contains_tokens(
+        source, "if (pending?.id === id) { copyRequestRef.current = null; pending.controller.abort();"
+    )
+    assert_source_contains_tokens(source, "copyRequestRef.current?.controller.abort()")
+    assert_source_contains_tokens(
+        source, "if (copyRequestRef.current?.controller === request) { copyRequestRef.current = null;"
+    )
     assert source.index("if (request.signal.aborted) return;") < source.index("await navigator.clipboard.writeText(")
-    assert source.index("await navigator.clipboard.writeText(") < source.index("setCopiedId(id)")
+    assert_source_contains_tokens(
+        source, "await navigator.clipboard.writeText(content); if (request.signal.aborted) return; setCopiedId(id);"
+    )
     assert "window.clearTimeout(timer)" in source
     assert "const deletingRef = useRef<string | null>(null);" in source
     assert "if (deletingRef.current) return;" in source
     assert "deletingRef.current = id;" in source
     assert "deleted?.success === false" in source
 
-    frontend = REPO_ROOT / "Frontend" / "client" / "src"
     commands = (frontend / "contexts" / "LiveMicContext.tsx").read_text(encoding="utf-8")
     assert "const inFlight = useRef(false);" in commands
     assert "if (inFlight.current) return false;" in commands
