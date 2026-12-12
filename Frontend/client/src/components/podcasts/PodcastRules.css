@@ -11,6 +11,11 @@
 }
 
 .podcast-rule-dialog {
+  /* Keep the editable fields in place as preview rows and warnings change. */
+  --rule-top: max(1rem, (100dvh - 43rem) / 2);
+  top: var(--rule-top);
+  max-height: calc(100dvh - var(--rule-top) - 1rem);
+  scrollbar-gutter: stable;
   grid-template-columns: minmax(0, 1fr);
   font-size: var(--font-size-ui-caption);
   line-height: 1.5;
@@ -113,6 +118,10 @@
 }
 
 @media (max-width: 35rem) {
+  .podcast-rule-dialog {
+    --rule-top: 1rem;
+  }
+
   .podcast-rule-titles,
   .podcast-rule-limit {
     grid-template-columns: minmax(0, 1fr);

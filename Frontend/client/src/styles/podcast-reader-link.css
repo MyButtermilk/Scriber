@@ -33,6 +33,15 @@
   font-size: 0.875rem;
 }
 
+/* The choice takes only two buttons, not a full waveform's width. */
+@container playback (min-width: 53rem) {
+  .podcast-player[data-compact="false"] .podcast-player-inner:has(.podcast-resume) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "title player actions";
+    padding-block: 0.75rem;
+  }
+}
+
 @container playback (max-width: 26rem) {
   .podcast-resume {
     display: grid;

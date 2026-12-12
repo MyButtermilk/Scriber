@@ -842,7 +842,10 @@ describe("Podcasts", () => {
     fireEvent.focus(screen.getByRole("button", { name: "How podcast subscriptions work" }));
     const tip = screen.getByRole("tooltip");
     expect(within(tip).getByText(/every 30 minutes while running/)).toBeVisible();
-    expect(within(tip).getByText(/normal usage charges may apply/)).toBeVisible();
+    expect(within(tip).getByText(/new episodes that match your rules/)).toHaveTextContent(
+      "normal usage charges may apply",
+    );
+    expect(within(tip).getByText(/remembers your place for up to 90 days/)).toBeVisible();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("tooltip")).toBeNull();
   });

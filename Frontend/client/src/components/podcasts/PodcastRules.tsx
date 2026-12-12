@@ -338,7 +338,7 @@ export function PodcastRules({ subscription, disabled }: Props) {
           {t(rules === null ? "Check rules" : filtered ? "Edit rules" : "Rules")}
         </Button>
       </DialogTrigger>
-      <DialogContent className="podcast-rule-dialog max-w-2xl">
+      <DialogContent className="podcast-rule-dialog max-w-2xl translate-y-0">
         <RuleEditor
           key={subscription.id}
           subscription={subscription}

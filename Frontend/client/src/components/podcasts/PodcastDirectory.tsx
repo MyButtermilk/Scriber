@@ -223,7 +223,7 @@ export function PodcastDirectory({
           </label>
           <p id="podcast-subscription-note" role="status">
             {automatic
-              ? t("Starts with the latest episode. Provider charges may apply.")
+              ? t("Starts with the latest episode if it can be identified. Provider charges may apply.")
               : t("Choose episodes yourself or preview rules after subscribing.")}
           </p>
         </div>

@@ -7,8 +7,8 @@ export const podcastTranslations: TranslationCatalog = {
   "The new attempt will appear in File history.": "Der neue Versuch erscheint im Dateiverlauf.",
   "Podcast retry failed": "Podcast konnte nicht erneut gestartet werden",
   "Retry transcription": "Transkription wiederholen",
-  "Audio is deleted after transcription and summary. Listen streams from the publisher and requires an internet connection.":
-    "Audio wird nach Transkription und Zusammenfassung gelöscht. Zum Anhören wird direkt vom Anbieter gestreamt; dafür ist eine Internetverbindung nötig.",
+  "Scriber removes audio after transcription and summary. Listening streams it again over the internet. This device remembers your place for up to 90 days.":
+    "Nach Transkription und Zusammenfassung löscht Scriber die Audiodatei. Zum Anhören brauchst du Internet. Dieses Gerät merkt sich deine Hörposition bis zu 90 Tage.",
   "Podcast playback failed": "Podcast-Wiedergabe fehlgeschlagen",
   "The audio stream is unavailable. Check your internet connection and try again.":
     "Der Audiostream ist nicht verfügbar. Prüfe deine Internetverbindung und versuche es erneut.",
@@ -41,8 +41,8 @@ export const podcastTranslations: TranslationCatalog = {
   "How podcast subscriptions work": "So funktionieren Podcast-Abos",
   "Scriber checks for new episodes every {{minutes}} minutes while running. Up to three episodes can be processed at once.":
     "Solange Scriber läuft, sucht die App alle {{minutes}} Minuten nach neuen Folgen. Bis zu drei Folgen können gleichzeitig verarbeitet werden.",
-  "Automatic transcription starts with the latest episode. You can transcribe older episodes individually. Your providers' normal usage charges may apply.":
-    "Die automatische Transkription beginnt mit der neuesten Folge. Ältere Folgen kannst du einzeln transkribieren. Dabei können die üblichen Kosten deiner Anbieter anfallen.",
+  "When you enable automatic processing, Scriber queues new episodes that match your rules. You can still start any episode yourself. Your providers' normal usage charges may apply.":
+    "Mit der Automatik verarbeitet Scriber neue Folgen, die zu deinen Regeln passen. Du kannst jede Folge auch selbst starten. Je nach Anbieter entstehen Kosten.",
   "Scriber searches your subscriptions locally. Add podcast searches Apple’s public directory. Audio comes directly from the publisher's public RSS feed. Downloads are limited to 256 MB per episode and 2 GB in total.":
     "Die Suche in deinen Abos bleibt auf diesem Gerät. Über „Podcast hinzufügen“ durchsuchst du Apples öffentliches Verzeichnis. Audio stammt direkt aus dem öffentlichen RSS-Feed des Anbieters. Downloads sind auf 256 MB je Folge und insgesamt 2 GB begrenzt.",
   "Podcast action failed": "Podcast-Aktion fehlgeschlagen",
@@ -82,8 +82,8 @@ export const podcastTranslations: TranslationCatalog = {
   "Check for episodes": "Neue Folgen suchen",
   "Find a podcast": "Podcast finden",
   "Transcribe new episodes automatically": "Neue Folgen automatisch transkribieren",
-  "Starts with the latest episode. Provider charges may apply.":
-    "Ab der neuesten Folge. Beim Anbieter können Kosten entstehen.",
+  "Starts with the latest episode if it can be identified. Provider charges may apply.":
+    "Scriber startet mit der neuesten Folge, wenn sie sich eindeutig erkennen lässt. Dabei können Kosten entstehen.",
   "Show subscriptions": "Abos anzeigen",
   "Hide subscriptions": "Abos ausblenden",
   "Podcast description": "Über den Podcast",

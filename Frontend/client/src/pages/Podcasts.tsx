@@ -106,7 +106,7 @@ function PodcastInfo({ interval }: { interval?: number }) {
       </p>
       <p>
         {t(
-          "Automatic transcription starts with the latest episode. You can transcribe older episodes individually. Your providers' normal usage charges may apply.",
+          "When you enable automatic processing, Scriber queues new episodes that match your rules. You can still start any episode yourself. Your providers' normal usage charges may apply.",
         )}
       </p>
       <p>
@@ -116,7 +116,7 @@ function PodcastInfo({ interval }: { interval?: number }) {
       </p>
       <p>
         {t(
-          "Audio is deleted after transcription and summary. Listen streams from the publisher and requires an internet connection.",
+          "Scriber removes audio after transcription and summary. Listening streams it again over the internet. This device remembers your place for up to 90 days.",
         )}
       </p>
     </InfoTooltip>

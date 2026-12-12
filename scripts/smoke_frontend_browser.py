@@ -30,7 +30,7 @@ from scripts.frontend_accessibility import (  # noqa: E402
     press_key,
     text_contrast,
 )
-from scripts.frontend_podcast_samples import PODCAST_TRANSCRIPT_ID, PodcastSamples  # noqa: E402
+from scripts.frontend_podcast_samples import MEDIA_VERSION, PODCAST_TRANSCRIPT_ID, PodcastSamples  # noqa: E402
 from scripts.measure_history_scroll_baseline import (  # noqa: E402
     CdpClient,
     connect_to_browser,
@@ -3498,7 +3498,41 @@ async def exercise_podcast_resume(
 
 
 async def prepare_podcast_sample(cdp: CdpClient, case: str, *, timeout_sec: float) -> None:
-    if case == "library":
+    # The skip-link check reaches the help button. Dismiss its explanatory
+    # panel before targeting controls it may cover at narrower sizes.
+    if await cdp.evaluate("!!document.querySelector('.info-tooltip-panel')"):
+        await press_key(cdp, "Escape", 27)
+    if case == "shelf":
+        if await cdp.evaluate("!!document.querySelector('.podcast-shelf-toggle')?.offsetWidth"):
+            await click_visible_target(
+                cdp, label="open-shelf", selector=".podcast-shelf-toggle", timeout_sec=timeout_sec
+            )
+        else:
+            await click_visible_target(
+                cdp, label="focus-shelf", selector=".podcast-subscription", timeout_sec=timeout_sec
+            )
+        await press_key(cdp, "End", 35)
+        await wait_for_interaction_state(
+            cdp,
+            label="last-subscription",
+            timeout_sec=timeout_sec,
+            expression="({ok:document.activeElement.matches('.podcast-subscription:last-child')})",
+        )
+    elif case == "resume":
+        await cdp.evaluate(f"""localStorage.setItem('scriber:podcast-bookmarks:v1',JSON.stringify([{{
+          subscriptionId:'{1:032x}', episodeId:'{10:032x}', mediaVersion:'{MEDIA_VERSION}',
+          position:51,duration:75,savedAt:Date.now()
+        }}]))""")
+        await click_visible_target(
+            cdp, label="resume-offer", selector=".podcast-episode .episode-play", timeout_sec=timeout_sec
+        )
+        await wait_for_interaction_state(
+            cdp,
+            label="resume-keyboard",
+            timeout_sec=timeout_sec,
+            expression="({ok: document.activeElement.matches('.podcast-resume button:first-child')})",
+        )
+    elif case == "library":
         await cdp.evaluate("""(() => {
             Object.defineProperty(navigator,'onLine',{configurable:true,value:false});
             window.dispatchEvent(new Event('offline'));
@@ -3531,22 +3565,80 @@ async def prepare_podcast_sample(cdp: CdpClient, case: str, *, timeout_sec: floa
             cdp, label="episode-limit", selector=".podcast-rule-limit input", timeout_sec=timeout_sec
         )
         await cdp.call("Input.insertText", {"text": "90"})
+        # Ignore scrolling inside the modal. The dialog itself should not
+        # jump vertically under the pointer when the local preview arrives.
+        position = """(() => {
+            const field = document.querySelector('.podcast-rule-titles textarea');
+            return field.getBoundingClientRect().top + field.closest('.podcast-rule-dialog').scrollTop;
+        })()"""
+        pending = await cdp.evaluate(position)
         await wait_for_interaction_state(
             cdp,
             label="podcast-rule-preview",
             timeout_sec=timeout_sec,
-            expression="""({
-               ok:document.querySelectorAll('.podcast-rule-preview li').length===3 &&
-                  document.querySelectorAll('.podcast-rule-preview [data-match=true]').length===1 &&
-                  !!document.querySelector('.podcast-rule-actions button:last-child:enabled')
-            })""",
+            expression="""(() => {
+               const rows = document.querySelectorAll('.podcast-rule-preview li').length;
+               const matches = document.querySelectorAll('.podcast-rule-preview [data-match=true]').length;
+               const included = document.querySelector('.podcast-rule-titles textarea')?.value==='Hafen';
+               const limited = document.querySelector('.podcast-rule-limit input')?.value==='90';
+               const ready = !!document.querySelector('.podcast-rule-actions button:last-child:enabled');
+               return {ok: rows===3 && matches===1 && included && limited && ready,
+                       rows,matches,included,limited,ready};
+            })()""",
         )
+        shift = abs(await cdp.evaluate(position) - pending)
+        if shift > 1:
+            raise RuntimeError(f"Podcast rule input shifted {shift:.1f}px while previewing")
         await cdp.evaluate("document.querySelector('.podcast-rule-dialog').scrollTop=0")
 
 
 async def finish_podcast_sample(
     cdp: CdpClient, case: str, samples: PodcastSamples, *, timeout_sec: float
 ) -> dict[str, Any]:
+    if case == "resume":
+        await press_key(cdp, "Escape", 27)
+        await wait_for_interaction_state(
+            cdp,
+            label="dismiss-without-playback",
+            timeout_sec=timeout_sec,
+            expression="({ok: !document.querySelector('.podcast-player') && document.activeElement.matches('.episode-play')})",
+        )
+        saved = await cdp.evaluate("JSON.parse(localStorage.getItem('scriber:podcast-bookmarks:v1'))?.[0]?.position")
+        await cdp.evaluate("localStorage.removeItem('scriber:podcast-bookmarks:v1')")
+        return {"ok": saved == 51 and not samples.streams and not samples.progress, "position": saved}
+    if case == "shelf":
+        compact = await cdp.evaluate("!!document.querySelector('.podcast-shelf-toggle')?.offsetWidth")
+        if compact:
+            await press_key(cdp, "Escape", 27)
+            await wait_for_interaction_state(
+                cdp,
+                label="collapse-shelf",
+                timeout_sec=timeout_sec,
+                expression="""({ok: !document.querySelector('.podcast-subscription').offsetWidth &&
+                  document.activeElement.matches('.podcast-shelf-toggle[aria-expanded=false]')})""",
+            )
+            await press_key(cdp, "Enter", 13)
+            await wait_for_interaction_state(
+                cdp,
+                label="reopen-shelf",
+                timeout_sec=timeout_sec,
+                expression="({ok:document.activeElement.matches('.podcast-subscription:last-child')})",
+            )
+        await press_key(cdp, "Enter", 13)
+        selected = await wait_for_interaction_state(
+            cdp,
+            label="select-subscription",
+            timeout_sec=timeout_sec,
+            expression="""(() => {
+              const show=document.querySelector('.podcast-show');
+              const compact=!!document.querySelector('.podcast-shelf-toggle')?.offsetWidth;
+              const focused=document.activeElement===show;
+              return {ok:show?.getAttribute('aria-label')==='Weitblick' &&
+                !!document.querySelector('.podcast-subscription:last-child[aria-current]') &&
+                (!compact || (focused && !document.querySelector('.podcast-subscription').offsetWidth)), focused};
+            })()""",
+        )
+        return {"ok": not samples.streams and not samples.progress, "compact": compact, "selection": selected}
     if case == "rules":
         if samples.changes:
             raise RuntimeError("Saving before explicit confirmation")
@@ -10014,6 +10106,8 @@ LAYOUT_PAGES = {
     "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
     "/podcasts#library": "main .podcast-library article",
     "/podcasts#rules": "main .podcast-rules-trigger",
+    "/podcasts#shelf": "main .podcast-subscription",
+    "/podcasts#resume": "main .podcast-episode .episode-play",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
     "/meetings/example-long": "main [data-testid='meeting-detail-stop']",
@@ -11427,7 +11521,7 @@ async def inspect_layouts(
             slug = f"live-{dictation_case}"
         backend.media_help_case = fragment if path in {"/file", "/youtube"} else ""
         cleanup_check = route == "/settings#setting-cleanup"
-        podcast_case = fragment if path == "/podcasts" and fragment in {"rules", "library"} else ""
+        podcast_case = fragment if path == "/podcasts" and fragment in {"rules", "library", "shelf", "resume"} else ""
         backend.cleanup_switch_fault = cleanup_check
         if cleanup_check:
             backend.settings["postProcessingEngine"] = "local"
@@ -11850,6 +11944,25 @@ async def inspect_layouts(
             if backend.media_help_case and last_width and not args.layout_end:
                 state["recovery"] = await exercise_media_help(cdp, backend, timeout_sec=args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["recovery"]["ok"]
+            if podcast_case in {"shelf", "resume"} and not args.layout_end:
+                state["podcastFocus"] = await cdp.evaluate("""(() => {
+                  const active=document.activeElement;
+                  const resume=document.querySelector('.podcast-resume');
+                  const toggle=document.querySelector('.podcast-shelf-toggle');
+                  const row=active.getBoundingClientRect();
+                  const hit=active.contains(document.elementFromPoint(row.x+row.width/2,row.y+row.height/2));
+                  const oneStop=document.querySelectorAll('.podcast-subscription[tabindex="0"]').length===1;
+                  if (!resume) {
+                    const open=!toggle.offsetWidth || toggle.getAttribute('aria-expanded')==='true';
+                    return {ok:active.matches('.podcast-subscription:last-child') && oneStop && hit && open,hit,oneStop,open};
+                  }
+                  const title=document.querySelector('.podcast-player h3');
+                  const clipped=title.scrollWidth>title.clientWidth;
+                  const width=resume.closest('.podcast-player').clientWidth;
+                  return {ok:active.matches('.podcast-resume button:first-child') && active.innerText.includes('00:51')
+                    && !document.querySelector('audio') && hit && !(width>=560 && clipped), hit,clipped,width};
+                })()""")
+                state["ok"] = state["ok"] and state["podcastFocus"]["ok"]
             if podcast_case and last_width and not args.layout_end:
                 state["podcastSample"] = await finish_podcast_sample(
                     cdp, podcast_case, backend.podcasts, timeout_sec=args.page_timeout_sec
