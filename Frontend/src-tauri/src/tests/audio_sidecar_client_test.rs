@@ -17,6 +17,46 @@ fn unique_test_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+fn status_request_writes_a_complete_packet_and_retries_partial_writes() {
+    struct Pipe {
+        bytes: Vec<u8>,
+        limit: usize,
+        writes: usize,
+        flushed: bool,
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let count = self.limit.min(data.len());
+            self.writes += 1;
+            self.bytes.extend_from_slice(&data[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed = true;
+            Ok(())
+        }
+    }
+
+    let request = sidecar_request("status-id", "status", json!({"captureId": "meeting\nä"}));
+    let mut expected = serde_json::to_vec(&request).unwrap();
+    expected.push(b'\n');
+    for limit in [usize::MAX, 7] {
+        let mut pipe = Pipe {
+            bytes: Vec::new(),
+            limit,
+            writes: 0,
+            flushed: false,
+        };
+        write_sidecar_json_line(&mut pipe, &request).unwrap();
+        assert_eq!(pipe.bytes, expected);
+        assert_eq!(pipe.writes, expected.len().div_ceil(limit));
+        assert!(pipe.flushed);
+    }
+}
+
+#[test]
 fn sidecar_response_reader_rejects_oversized_lines() {
     let mut input = io::Cursor::new(vec![b'x'; SIDECAR_JSON_LINE_MAX_BYTES + 1]);
     let mut line = String::new();
@@ -121,20 +161,22 @@ fn audio_lifecycle_holds_owner_lanes_until_operation_finishes() {
         // Concurrent shell shutdown can reject a queued start before its
         // operation runs. Retry only that defined cancellation outcome.
         let observed = (0..4)
-            .map(|_| with_audio_lifecycle_lane(command, || {
-            unavailable_result(
-                "testObservation",
-                "Owner lanes observed inside the protected operation",
-                json!({
-                    "microphoneHeld": matches!(microphone_audio_lifecycle_lane().try_lock(),
-                        Err(std::sync::TryLockError::WouldBlock)),
-                    "meetingHeld": matches!(meeting_audio_lifecycle_lane().try_lock(),
-                        Err(std::sync::TryLockError::WouldBlock)),
-                }),
-                None,
-                None,
-            )
-            }))
+            .map(|_| {
+                with_audio_lifecycle_lane(command, || {
+                    unavailable_result(
+                        "testObservation",
+                        "Owner lanes observed inside the protected operation",
+                        json!({
+                            "microphoneHeld": matches!(microphone_audio_lifecycle_lane().try_lock(),
+                                Err(std::sync::TryLockError::WouldBlock)),
+                            "meetingHeld": matches!(meeting_audio_lifecycle_lane().try_lock(),
+                                Err(std::sync::TryLockError::WouldBlock)),
+                        }),
+                        None,
+                        None,
+                    )
+                })
+            })
             .find(|result| result.error_code.as_deref() != Some("audioLifecycleStartInvalidated"))
             .expect("operation did not run after shutdown retries");
         // Other tests may own unrelated lanes; only require the lanes
@@ -645,8 +687,7 @@ fn sidecar_response_validation_rejects_request_id_mismatch() {
     })
     .to_string();
 
-    let result =
-        parse_sidecar_response(&response, "expected", Some("hash".to_string()), Some(1));
+    let result = parse_sidecar_response(&response, "expected", Some("hash".to_string()), Some(1));
 
     assert!(!result.success);
     assert_eq!(
