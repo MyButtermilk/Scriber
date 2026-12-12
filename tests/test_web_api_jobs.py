@@ -3404,7 +3404,7 @@ async def test_completed_youtube_detail_persists_probed_duration(
         ):
             rec = await ctl.start_youtube_transcription(
                 {
-                    "url": "https://youtube.com/watch?v=durationtest",
+                    "url": "https://youtube.com/watch?v=durTest_a01",
                     "duration": "--:--",
                     "preferCaptions": False,
                 }
@@ -4840,7 +4840,7 @@ def _completed_record(*, transcript_type: str, tmp_path) -> TranscriptRecord:
         type=transcript_type,
         language="auto",
         step="Queued",
-        source_url="https://youtube.com/watch?v=summaryfailure" if transcript_type == "youtube" else "",
+        source_url="https://youtube.com/watch?v=sumFail_b02" if transcript_type == "youtube" else "",
         created_at=now.isoformat(),
         updated_at=now.isoformat(),
         _youtube_prefer_captions=False if transcript_type == "youtube" else None,
@@ -5289,7 +5289,7 @@ async def test_late_youtube_download_progress_cannot_overwrite_transcription_ste
         type="youtube",
         language="auto",
         step="Queued",
-        source_url="https://youtube.com/watch?v=lateprogress",
+        source_url="https://youtube.com/watch?v=lateLog_c03",
         created_at=now.isoformat(),
         updated_at=now.isoformat(),
         _youtube_prefer_captions=False,

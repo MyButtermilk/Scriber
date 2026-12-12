@@ -7,6 +7,7 @@ import hashlib
 import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, TypedDict
 from uuid import uuid4
@@ -24,8 +25,8 @@ from src.core.media_progress import (
 )
 from src.core.provider_errors import ProviderTransportError
 from src.core.ws_contracts import transcript_progress_event
-from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource
-from src.data.job_store import JobType
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportAdmissionPending, ImportSource
+from src.data.job_store import JobStore, JobType
 from src.data.transcript_artifact_store import (
     ArtifactConflict,
     ArtifactInputDraft,
@@ -35,7 +36,7 @@ from src.data.transcript_artifact_store import (
     SourceAssetState,
     StageUnit,
 )
-from src.data.transcription_part_store import TranscriptionPartOutcomeUnknown
+from src.data.transcription_part_store import DurableTranscriptionCheckpoint, TranscriptionPartOutcomeUnknown
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.provider_http import ProviderRequestAcceptanceUnknown
 from src.transcript_artifacts import (
@@ -70,6 +71,26 @@ _PROVIDER_STEPS: tuple[tuple[str, MediaPhase, str], ...] = (
 
 def _wa() -> Any:
     return sys.modules["src.web_api"]
+
+
+_IMPORT_SETTLE_DELAYS = (0.0, 0.02, 0.05, 0.1, 0.2, 0.4)
+
+
+async def _check_settled_import(store: JobStore, operation: Callable[..., None]) -> None:
+    lookup = store.separate_import_lookup(_wa().db._DB_PATH)
+    if lookup is not None:
+        operation = partial(operation, job_lookup=lookup)
+    # Independent controllers do not share the resume lock. Only retry a
+    # provisional Queued parent, after its SQLite transaction has unwound.
+    for delay in _IMPORT_SETTLE_DELAYS:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            await asyncio.to_thread(operation)
+            return
+        except ImportAdmissionPending:
+            continue
+    raise DuplicateCheckUnavailable()
 
 
 class _WebApiFileMediaMixin:
@@ -313,15 +334,7 @@ class _WebApiFileMediaMixin:
 
     async def check_import_duplicate(self, source: ImportSource) -> None:
         """Check the durable history without warming the provider or loading transcript text."""
-        try:
-            await asyncio.to_thread(_wa().db.check_import_duplicate, source)
-        except DuplicateImport as match:
-            if match.metadata["status"] != "processing":
-                raise
-            # A local parent is visible before enqueue settles. Wait for its
-            # adoption or rollback, without serializing unrelated preflights.
-            async with self._resume_jobs_lock:
-                await asyncio.to_thread(_wa().db.check_import_duplicate, source)
+        await _check_settled_import(self._job_store, partial(_wa().db.check_import_duplicate, source))
 
     async def _ensure_artifact_transcript_row(
         self, rec: TranscriptRecord, *, import_source: ImportSource | None = None
@@ -336,7 +349,9 @@ class _WebApiFileMediaMixin:
                 if import_source is None:
                     await asyncio.to_thread(_wa().db.save_transcript, snapshot)
                 else:
-                    await asyncio.to_thread(_wa().db.save_transcript, snapshot, import_source=import_source)
+                    await _check_settled_import(
+                        self._job_store, partial(_wa().db.save_transcript, snapshot, import_source=import_source)
+                    )
                 rec._persistence_failed = False
                 return
             except DuplicateImport, DuplicateCheckUnavailable:
@@ -671,12 +686,51 @@ class _WebApiFileMediaMixin:
             **kwargs,
         )
 
+    async def _source_asset_registration(
+        self,
+        rec: TranscriptRecord,
+        path: Path,
+        route: FrozenTranscriptionRoute,
+        *,
+        asset_kind: str,
+    ) -> Callable[[DurableTranscriptionCheckpoint | None], Awaitable[str]]:
+        """Bind the asset to the fresh checkpoint read of the job source.
+
+        A failed setup still needs an asset for the two-phase source purge. Routes
+        without a checkpoint keep their original, immediate registration.
+        """
+        asset_id: str | None = None
+
+        async def register(checkpoint: DurableTranscriptionCheckpoint | None) -> str:
+            nonlocal asset_id
+            if asset_id is None:
+                asset_id = ""  # Do not retry a failed registration during cleanup.
+                asset_id = await self._register_transcript_source_asset(
+                    rec, path, asset_kind=asset_kind, checkpoint=checkpoint
+                )
+            return asset_id
+
+        if not self._file_checkpoint_job_id(rec, route):
+            await register(None)
+        return register
+
+    @staticmethod
+    async def _finish_pending_source_asset(
+        register: Callable[[DurableTranscriptionCheckpoint | None], Awaitable[str]],
+    ) -> None:
+        """Preserve the original setup failure and allow normal source cleanup to run."""
+        try:
+            await register(None)
+        except Exception as exc:
+            _wa().logger.warning("Source asset registration during cleanup failed ({})", type(exc).__name__)
+
     async def _register_transcript_source_asset(
         self,
         rec: TranscriptRecord,
         path: Path,
         *,
         asset_kind: str,
+        checkpoint: DurableTranscriptionCheckpoint | None = None,
     ) -> str:
         resolved = path.resolve()
         try:
@@ -697,7 +751,12 @@ class _WebApiFileMediaMixin:
                     byte_count += len(chunk)
             return digest.hexdigest(), byte_count
 
-        digest, byte_count = await asyncio.to_thread(digest_file)
+        if checkpoint is None:
+            digest, byte_count = await to_thread_cancellation_barrier(digest_file)
+        else:
+            if checkpoint.source_path != str(resolved) or checkpoint.job_id != self._job_ids_by_transcript.get(rec.id):
+                raise TranscriptPersistenceError("Transcription source changed before asset registration")
+            digest, byte_count = checkpoint.source_digest, resolved.stat().st_size
         asset = self._transcript_artifacts.add_source_asset(
             transcript_id=rec.id,
             source_track="mix",
@@ -1159,9 +1218,14 @@ class _WebApiFileMediaMixin:
             duration_seconds=duration_seconds,
             workflow_label="file",
         )
-        source_asset_id = await self._register_transcript_source_asset(rec, file_path, asset_kind="uploaded_audio")
-        attempt, owner, recovery = await self._begin_transcript_artifact_async(rec, route)
+        register_source = await self._source_asset_registration(rec, file_path, route, asset_kind="uploaded_audio")
+        try:
+            attempt, owner, recovery = await self._begin_transcript_artifact_async(rec, route)
+        except Exception, asyncio.CancelledError:
+            await self._finish_pending_source_asset(register_source)
+            raise
         if recovery is not None:
+            source_asset_id = await register_source(None)
             self._publish_media_progress(rec, "finalizing")
             content = await self._commit_transcript_artifact_async(
                 rec,
@@ -1206,7 +1270,9 @@ class _WebApiFileMediaMixin:
                 pipeline,
                 env_key="SCRIBER_TIMEOUT_FILE_TRANSCRIBE_SEC",
             )
-            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(rec, file_path, route)
+            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(
+                rec, file_path, route, register_source=register_source
+            )
             provider_request_fence_persisted = await self._mark_job_provider_request_may_be_committed(
                 rec,
                 provider=provider,
@@ -1285,6 +1351,8 @@ class _WebApiFileMediaMixin:
             await self._terminate_artifact_attempt_before_result_async(attempt, owner=owner, canceled=False)
             await self._check_provider_request_failure(rec, provider, pipeline, provider_request_fence_persisted, exc)
             raise
+        finally:
+            await self._finish_pending_source_asset(register_source)
 
         try:
             stage = self._provider_transcript(rec, provider, pipeline, duration_seconds)
@@ -1301,7 +1369,7 @@ class _WebApiFileMediaMixin:
                 provider=provider,
                 pipeline=pipeline,
                 audio_path=file_path,
-                source_asset_id=source_asset_id,
+                source_asset_id=await register_source(None),
             )
             if rec.id in self._job_ids_by_transcript:
                 await self._record_job_executed_route(rec, route, prepared=prepared_audio)

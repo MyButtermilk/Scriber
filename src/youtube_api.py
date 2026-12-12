@@ -6,7 +6,7 @@ import unicodedata
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
-from urllib.parse import ParseResult, parse_qs, unquote, urlparse, urlsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
@@ -62,17 +62,17 @@ def format_duration(seconds: int) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
-def _parse_youtube_url(value: str) -> ParseResult | None:
+def _parse_youtube_url(value: str) -> SplitResult | None:
     candidate = (value or "").strip()
     if candidate.startswith("//"):
         candidate = f"https:{candidate}"
-    elif "/" in candidate and "://" not in candidate:
+    elif ("/" in candidate or "?" in candidate) and not re.match(r"^[a-zA-Z][\w+.-]*://", candidate):
         candidate = f"https://{candidate}"
     try:
-        parsed = urlparse(candidate)
+        parsed = urlsplit(candidate)
         if parsed.scheme not in {"http", "https"} or parsed.username is not None:
             return None
-        host = (parsed.hostname or "").lower().rstrip(".")
+        host = (parsed.hostname or "").removesuffix(".")
     except ValueError:
         return None
     if host in _YOUTU_BE_HOSTS or any(
@@ -533,21 +533,55 @@ async def get_video_by_id(
     return None
 
 
-def extract_youtube_video_id(url: str) -> str | None:
-    """Extract video ID from various YouTube URL formats."""
-    parsed = _parse_youtube_url(url)
-    if not parsed:
-        return None
+def _youtube_video_token(url: str) -> str:
+    """Keep the same URL grammar as youtube-source.ts, including for old jobs."""
+    candidate = (url or "").strip()
+    if "\\" in candidate or any(c.isspace() or not c.isprintable() for c in candidate):
+        return ""
+    parsed = _parse_youtube_url(candidate)
+    if not parsed or not re.fullmatch(r"[\w.-]+(?::\d+)?", parsed.netloc, re.ASCII):
+        return ""
+    try:
+        if parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
+            return ""
+    except ValueError:
+        return ""
+    # yt-dlp can select another video from a hash route or a semicolon
+    # delimiter. A timestamp like #t=90 does not change the selected video.
+    if re.search(r"#!?/", candidate) or re.search(r"(?:^!?|[?&#;])v=", parsed.fragment):
+        return ""
 
-    host = (parsed.hostname or "").lower().rstrip(".")
-    path_parts = [part for part in parsed.path.split("/") if part]
-    # A path-based link selects the video itself. Never guess from a nested
-    # URL, an unrelated query parameter or an 11-character prefix.
+    host = (parsed.hostname or "").removesuffix(".")
+    path = parsed.path.removesuffix("/")
     if host in _YOUTU_BE_HOSTS:
-        video_id = path_parts[0] if path_parts else ""
-    elif path_parts and path_parts[0].lower() in {"embed", "v", "shorts", "live"}:
-        video_id = path_parts[1] if len(path_parts) >= 2 else ""
-    else:
-        values = parse_qs(parsed.query, keep_blank_values=True).get("v", [])
-        video_id = values[0] if len(values) == 1 else ""
-    return video_id if _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id) else None
+        return path.removeprefix("/")
+    # A video path takes precedence over unrelated sharing parameters.
+    match = re.fullmatch(r"/(?:embed|v|shorts|live)/([\w-]+)", path, re.IGNORECASE | re.ASCII)
+    if match:
+        token = match[1]
+        return "" if token in {"videoseries", "live_stream"} else token
+    if path not in {"", "/watch"} or ";v=" in parsed.query:
+        return ""
+    values = parse_qs(parsed.query, keep_blank_values=True).get("v", [])
+    return values[0] if len(values) == 1 else ""
+
+
+def is_youtube_transcription_url(url: str) -> bool:
+    """Allow a single short legacy token without treating it as a durable identity."""
+    token = _youtube_video_token(url)
+    if _YOUTUBE_VIDEO_ID_RE.fullmatch(token):
+        return True
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,10}", token):
+        return False
+    parsed = _parse_youtube_url(url)
+    if not parsed or parsed.fragment:
+        return False
+    if (parsed.hostname or "").removesuffix(".") in _YOUTU_BE_HOSTS:
+        return not parsed.query
+    return parsed.path == "/watch" and parsed.query == f"v={token}"
+
+
+def extract_youtube_video_id(url: str) -> str | None:
+    """Extract only a complete, unambiguous video ID."""
+    token = _youtube_video_token(url)
+    return token if _YOUTUBE_VIDEO_ID_RE.fullmatch(token) else None

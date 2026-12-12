@@ -29,7 +29,7 @@ from src.transcript_artifacts import (
     stage_units_from_captions,
 )
 from src.web_api_models import TranscriptPersistenceError, TranscriptRecord
-from src.youtube_api import UNSUPPORTED_YOUTUBE_URL_MESSAGE, is_youtube_url_like
+from src.youtube_api import UNSUPPORTED_YOUTUBE_URL_MESSAGE, is_youtube_transcription_url
 from src.youtube_download import DownloadProgress
 
 
@@ -47,16 +47,17 @@ class _WebApiYoutubeMixin:
             raise ValueError("Missing video URL")
         if len(url) > 2048:
             raise ValueError("Video URL is too long")
-        if not is_youtube_url_like(url):
+        if not is_youtube_transcription_url(url):
             raise ValueError(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
 
         source = None
-        if payload.get("duplicates") == "check":
+        if payload.get("duplicates") == "check" or "videoId" in payload:
             video_id = youtube_key(url)
-            if video_id is None:
+            if video_id is None or ("videoId" in payload and payload["videoId"] != video_id.decode("ascii")):
                 raise ValueError(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
-            source = ImportSource("youtube", video_id, check_duplicates=True)
-            await self.check_import_duplicate(source)
+            if payload.get("duplicates") == "check":
+                source = ImportSource("youtube", video_id, check_duplicates=True)
+                await self.check_import_duplicate(source)
 
         title = (payload.get("title") if isinstance(payload.get("title"), str) else "").strip()[:500] or "YouTube"
         channel = (payload.get("channelTitle") if isinstance(payload.get("channelTitle"), str) else "").strip()[:300]
@@ -411,6 +412,12 @@ class _WebApiYoutubeMixin:
                     source="audio",
                 )
                 return
+        # A queued job may predate URL validation. Preserve a recoverable
+        # result above, but never start new work for an ambiguous source.
+        if not is_youtube_transcription_url(rec.source_url):
+            rec.fail_media(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
+            await self._finish_media_job(rec, workflow="youtube", provider=provider or "", started_at=workflow_started)
+            return
         out_dir = self._downloads_dir / "youtube" / _wa()._safe_work_directory_component(rec.id)
         prefer_captions = (
             rec._youtube_prefer_captions
@@ -589,7 +596,6 @@ class _WebApiYoutubeMixin:
         provider_result_received = False
         provider_result_attempt_id = ""
         provider_request_fence_persisted = False
-        source_asset_id = ""
         try:
             audio_path = await self._youtube_audio_source(rec, provider, out_dir)
             workflow_phase = "preparing"
@@ -606,7 +612,8 @@ class _WebApiYoutubeMixin:
                 duration_seconds=duration_seconds,
                 workflow_label="YouTube",
             )
-            source_asset_id = await self._register_transcript_source_asset(rec, audio_path, asset_kind="youtube_audio")
+            register_source = await self._source_asset_registration(rec, audio_path, route, asset_kind="youtube_audio")
+            prepare_stack.push_async_callback(self._finish_pending_source_asset, register_source)
             if frozen_route is not None and _wa().supports_direct_file_upload(provider):
                 if not route.provider_audio_capability_id:
                     raise ValueError("The frozen provider/model route has no verified batch audio capability.")
@@ -659,7 +666,9 @@ class _WebApiYoutubeMixin:
                 provider_http_transport=getattr(self, "_provider_http_transport", None),
             )
 
-            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(rec, audio_path, route)
+            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(
+                rec, audio_path, route, register_source=register_source
+            )
 
             transcribe_timeout = self._pipeline_transcription_timeout_seconds(
                 pipeline,
@@ -700,7 +709,7 @@ class _WebApiYoutubeMixin:
                 provider=provider,
                 pipeline=pipeline,
                 audio_path=audio_path,
-                source_asset_id=source_asset_id,
+                source_asset_id=await register_source(None),
             )
             workflow_phase = "completed"
             if rec.id in self._job_ids_by_transcript:

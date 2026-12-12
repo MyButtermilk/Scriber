@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -23,6 +24,7 @@ from src.core.provider_audio_formats import (
 from src.core.provider_errors import ProviderTransportError, provider_user_error
 from src.data.job_store import PROVIDER_REQUEST_MAY_BE_COMMITTED, PROVIDER_REQUEST_RESULT_DURABLE, JobStatus, JobType
 from src.data.transcript_artifact_store import AttemptState, CanonicalArtifact, RecoveryBundle
+from src.data.transcription_part_store import DurableTranscriptionCheckpoint
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.provider_http import ProviderRequestAcceptanceUnknown
 from src.soniox_region import normalize_soniox_region, soniox_rest_api_base_url
@@ -305,28 +307,55 @@ class _WebApiJobsRoutesMixin:
             raise TranscriptPersistenceError("Could not persist the provider request acceptance boundary")
         return True
 
-    async def _file_transcription_checkpoint(
-        self, rec: TranscriptRecord, source_path: Path, route: FrozenTranscriptionRoute
-    ) -> Any | None:
+    def _file_checkpoint_job_id(self, rec: TranscriptRecord, route: FrozenTranscriptionRoute) -> str | None:
         if route.provider not in {"openrouter_stt", "azure_mai", "soniox", "soniox_async"}:
             return None
-        job_id = self._job_ids_by_transcript.get(rec.id)
+        return self._job_ids_by_transcript.get(rec.id)
+
+    async def _file_transcription_checkpoint(
+        self,
+        rec: TranscriptRecord,
+        source_path: Path,
+        route: FrozenTranscriptionRoute,
+        *,
+        register_source: Callable[[DurableTranscriptionCheckpoint | None], Awaitable[str]] | None = None,
+    ) -> DurableTranscriptionCheckpoint | None:
+        job_id = self._file_checkpoint_job_id(rec, route)
         if not job_id:
+            if register_source is not None:
+                await register_source(None)
             return None
         from src.data.transcription_part_store import source_sha256
 
-        digest = await to_thread_cancellation_barrier(source_sha256, source_path)
-        return await asyncio.to_thread(
-            self._job_store.transcription_checkpoint,
-            job_id,
-            source_digest=digest,
-            source_path=source_path,
-            execution_route={
-                "provider": route.provider,
-                "diarization_mode": route.diarization_mode,
-                **route.execution_route(),
-            },
-        )
+        def source_version() -> tuple[int, ...]:
+            stat = source_path.stat()
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+        def prepare_checkpoint() -> tuple[DurableTranscriptionCheckpoint, tuple[int, ...]]:
+            # Always hash the actual job source, including for retries and resume.
+            # Metadata can detect a concurrent change, never authorize skipping a read.
+            before = source_version()
+            digest = source_sha256(source_path)
+            checkpoint = self._job_store.transcription_checkpoint(
+                job_id,
+                source_digest=digest,
+                source_path=source_path,
+                execution_route={
+                    "provider": route.provider,
+                    "diarization_mode": route.diarization_mode,
+                    **route.execution_route(),
+                },
+            )
+            if source_version() != before:
+                raise TranscriptPersistenceError("Transcription source changed during verification")
+            return checkpoint, before
+
+        checkpoint, before = await to_thread_cancellation_barrier(prepare_checkpoint)
+        if register_source is not None:
+            await register_source(checkpoint)
+            if source_version() != before:
+                raise TranscriptPersistenceError("Transcription source changed during asset registration")
+        return checkpoint
 
     async def _retain_checkpoint_source(self, rec: TranscriptRecord) -> bool:
         if rec.status not in {"failed", "stopped"}:

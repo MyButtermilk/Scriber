@@ -9,6 +9,7 @@ from src.youtube_api import (
     _safe_nonnegative_count,
     extract_youtube_video_id,
     get_video_by_id,
+    is_youtube_transcription_url,
     is_youtube_url_like,
     parse_iso8601_duration,
     search_youtube_videos,
@@ -44,11 +45,18 @@ def test_extract_youtube_video_id_supports_live_urls():
         "www.youtube-nocookie.com/embed/-Ppvp4uM7Kw",
         "//www.youtube.com/watch?list=PLdemo&v=-Ppvp4uM7Kw",
         "https://youtube.com/shorts/-Ppvp4uM7Kw?v=abcdefghijk",
+        "https://music.youtube.com/watch/?v=-Ppvp4uM7Kw&list=PLdemo#t=35",
+        "youtube.com?v=-Ppvp4uM7Kw",
+        "www.youtube-nocookie.com/embed/-Ppvp4uM7Kw/?start=20#t=30",
+        "http://www.youtube.com/v/-Ppvp4uM7Kw",
+        "https://youtube.com/live/-Ppvp4uM7Kw?v=abcdefghijk",
+        "https://youtu.be/-Ppvp4uM7Kw?si=discard#comment",
     ],
 )
 def test_video_link_keeps_the_selected_video(link):
     assert is_youtube_url_like(link)
     assert extract_youtube_video_id(link) == "-Ppvp4uM7Kw"
+    assert is_youtube_transcription_url(link)
 
 
 @pytest.mark.parametrize(
@@ -60,10 +68,36 @@ def test_video_link_keeps_the_selected_video(link):
         "https://youtu.be/-Ppvp4uM7KwExtra",
         "https://youtube.com/watch?prev=-Ppvp4uM7Kw",
         "https://youtube.com/watch?v=-Ppvp4uM7Kw&v=abcdefghijk",
+        "https://youtube.com/watch?v=-Ppvp4uM7Kw&%76=abcdefghijk",
+        "https://youtube.com/watch?v=-Ppvp4uM7Kw#/watch?v=abcdefghijk",
+        "https://youtube.com/embed/-Ppvp4uM7Kw#/shorts/abcdefghijk",
+        "https://youtube.com/watch?v=-Ppvp4uM7Kw#!/embed/abcdefghijk",
+        "https://youtube.com/watch?x=1;v=abcdefghijk&v=-Ppvp4uM7Kw",
+        "https://youtube.com/watch?v=-Ppvp4uM7Kw#v=abcdefghijk",
+        "https://youtube.com/e/abcdefghijk?v=-Ppvp4uM7Kw",
+        "https://youtube.com/playlist?list=PLdemo&v=-Ppvp4uM7Kw",
+        "https://youtube.com/@channel/live?v=-Ppvp4uM7Kw",
+        "https://youtube.com/results?search_query=demo&v=-Ppvp4uM7Kw",
+        "https://youtube.com/embed/videoseries?list=PLdemo",
+        "https://youtube.com/embed/live_stream?channel=abc",
+        "https://youtube.com/shorts/-Ppvp4uM7Kw/extra",
+        "https://youtube.com/shorts/../watch?v=-Ppvp4uM7Kw",
+        "https://youtube.com/watch;redirect?v=-Ppvp4uM7Kw",
+        "https://youtube.com:8080/watch?v=-Ppvp4uM7Kw",
+        "https://youtu.be/-Ppvp4uM7Kw/extra",
+        "https://youtu.be/abc?v=-Ppvp4uM7Kw",
+        "https://youtu.be/-Ppvp\n4uM7Kw",
         "https://[broken/watch?v=-Ppvp4uM7Kw",
     ],
 )
 def test_video_link_does_not_guess_a_video_from_an_unrelated_or_ambiguous_url(link):
+    assert extract_youtube_video_id(link) is None
+    assert not is_youtube_transcription_url(link)
+
+
+@pytest.mark.parametrize("link", ["https://youtu.be/abc", "https://www.youtube.com/watch?v=abc"])
+def test_plain_short_legacy_link_has_no_reusable_identity(link):
+    assert is_youtube_transcription_url(link)
     assert extract_youtube_video_id(link) is None
 
 

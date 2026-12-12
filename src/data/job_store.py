@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -223,6 +223,41 @@ class JobRecord:
         )
 
 
+ImportJobLookup = Callable[[str, str, str], bool | None]
+
+
+def import_job_active(conn: sqlite3.Connection, transcript_id: str, kind: str, parent_status: str) -> bool | None:
+    """Return None only for a processing parent with no committed job."""
+    if parent_status == "processing":
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'jobs' AND type = 'table'").fetchone() is None:
+            # A legacy, history-only lookup cannot disprove an active job.
+            return True
+        job = conn.execute(
+            "SELECT status FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (transcript_id,),
+        ).fetchone()
+        return None if job is None else job["status"] not in {"failed", "canceled"}
+
+    # queue_checkpoint_resume commits before the failed/stopped parent changes
+    # back to processing. Verify the newest job without loading any payload,
+    # manifest or paid part text into Python.
+    tables = conn.execute(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('jobs', 'transcription_checkpoints')"
+    ).fetchone()
+    if tables[0] != 2:
+        return False
+    match = conn.execute(
+        """
+        SELECT 1 FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id
+        WHERE j.id = (SELECT id FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1)
+          AND j.type = ? AND j.status IN ('queued', 'running')
+          AND json_type(j.payload, '$.checkpointResumeRequested') = 'true'
+        """,
+        (transcript_id, kind),
+    )
+    return match.fetchone() is not None
+
+
 class JobStore(ThreadLocalSQLiteStore):
     """Persistence layer for resumable background jobs."""
 
@@ -230,6 +265,19 @@ class JobStore(ThreadLocalSQLiteStore):
         super().__init__(db_path or database_path())
         self._lock = threading.Lock()
         self.init_schema()
+
+    def separate_import_lookup(self, history_path: Path) -> ImportJobLookup | None:
+        """Shared stores must use the history transaction, including its writer reservation."""
+        if self._db_path == history_path:
+            return None
+
+        def lookup(transcript_id: str, kind: str, parent_status: str) -> bool | None:
+            # Read-only on this worker's connection. Never take the queue
+            # writer lock while holding a history reservation.
+            with self._connect() as conn:
+                return import_job_active(conn, transcript_id, kind, parent_status)
+
+        return lookup
 
     def init_schema(self) -> None:
         with self._lock, self._connect() as conn:

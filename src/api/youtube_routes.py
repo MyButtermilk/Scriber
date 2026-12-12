@@ -266,15 +266,17 @@ async def video(request: web.Request) -> web.Response:
     video_id = (request.query.get("id") or "").strip()
     url_param = (request.query.get("url") or "").strip()
 
-    # If URL provided, extract video ID from it
-    if url_param and not video_id:
-        video_id = extract_youtube_video_id(url_param) or ""
-        if not video_id and is_youtube_url_like(url_param):
-            logger.warning("Unsupported YouTube URL format sent to video endpoint")
-            return web.json_response(
-                {"message": UNSUPPORTED_YOUTUBE_URL_MESSAGE, "code": "unsupported_youtube_url"},
-                status=400,
-            )
+    selected = extract_youtube_video_id(url_param) if url_param else None
+    if (
+        len(request.query.getall("id", [])) > 1
+        or len(request.query.getall("url", [])) > 1
+        or (url_param and (not selected or (video_id and video_id != selected)))
+    ):
+        return web.json_response(
+            {"message": UNSUPPORTED_YOUTUBE_URL_MESSAGE, "code": "unsupported_youtube_url"},
+            status=400,
+        )
+    video_id = selected or video_id
 
     if not video_id:
         return web.json_response({"message": "Missing video ID or URL parameter"}, status=400)

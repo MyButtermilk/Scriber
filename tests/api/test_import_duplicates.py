@@ -465,6 +465,7 @@ async def test_skip_failed_stopped_deleting_and_empty_matches_and_select_newest_
                     "createdAt": f"2025-01-0{index + 1}T12:30:00",
                 }
             )
+        ctl._job_store.enqueue(transcript_id="entry-2", job_type="youtube", job_id="entry-2")
         for index, status in ((1, "completed"), (0, "completed"), (2, "processing")):
             await _match(await _video(client), kind="youtube", status=status, expected_id=f"entry-{index}")
             assert database.delete_transcript(f"entry-{index}")

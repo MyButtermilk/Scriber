@@ -7,11 +7,19 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Sequence
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 from loguru import logger
 
-from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource, youtube_key
+from src.data.import_identity import (
+    DuplicateCheckUnavailable,
+    DuplicateImport,
+    ImportAdmissionPending,
+    ImportSource,
+    youtube_key,
+)
+from src.data.job_store import ImportJobLookup, import_job_active
 from src.data.transcript_index import (
     sync_fts_row as _sync_fts_row,
     transcript_fts_query as _build_fts_query,
@@ -277,81 +285,70 @@ def _transcript_fields(data: dict[str, Any], status: str) -> tuple[Any, ...]:
     )
 
 
-def _check_import_duplicate(conn: sqlite3.Connection, source: ImportSource, *, exclude_id: str = "") -> None:
+# Match str.strip() inside SQLite so that old, blank transcripts (including
+# non-breaking spaces) never require loading the transcript body into Python.
+_TRANSCRIPT_WHITESPACE = (
+    " \t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _check_import_duplicate(
+    conn: sqlite3.Connection, source: ImportSource, *, exclude_id: str = "", job_lookup: ImportJobLookup | None = None
+) -> None:
     # Prefer the newest readable text over pending work. Project no bodies,
     # previews, source keys, URLs or job payloads, even for an active match.
     candidates = conn.execute(
         """
         SELECT id, type, status, COALESCE(title, '') AS title, COALESCE(date, '') AS date,
-               COALESCE(duration, '') AS duration, COALESCE(created_at, '') AS createdAt
+               COALESCE(duration, '') AS duration, COALESCE(created_at, '') AS createdAt, COALESCE(step, '') AS step
         FROM transcripts
         WHERE type = ? AND import_key = ? AND id <> ? AND id <> ''
+          -- Older builds indexed ambiguous links. Revalidate only matching
+          -- candidates so a stale key cannot identify the wrong video.
+          AND (type <> 'youtube' OR import_key = scriber_youtube_key(source_url))
           AND status IN ('completed', 'processing', 'failed', 'stopped')
           AND COALESCE(step, '') NOT IN ('Deleting', 'Stopping...', 'Cancellation pending')
-          AND (status <> 'completed' OR trim(content, char(9, 10, 13, 32)) <> '')
+          AND (status <> 'completed' OR trim(content, ?) <> '')
         ORDER BY (status = 'completed') DESC, created_at DESC, id DESC
         """,
-        (source.kind, source.key, exclude_id),
+        (source.kind, source.key, exclude_id, _TRANSCRIPT_WHITESPACE),
     )
+    lookup = job_lookup or partial(import_job_active, conn)
+    pending = None
     for row in candidates:
-        if row["status"] == "processing" and _job_failed_or_canceled(conn, row["id"]):
-            continue
-        if row["status"] in {"failed", "stopped"} and not _active_checkpoint_resume(conn, row["id"], source.kind):
-            continue
         if not all(isinstance(value, str) for value in row):
             raise DuplicateCheckUnavailable()
         metadata = dict(row)
-        if metadata["status"] in {"failed", "stopped"}:
+        step = metadata.pop("step")
+        if row["status"] != "completed":
+            active = lookup(row["id"], source.kind, row["status"])
+            if not active:
+                # Only a new Queued parent can precede its job. A later
+                # progress step without a job is an orphan, not a match.
+                if active is None and step == "Queued":
+                    pending = metadata
+                continue
             metadata["status"] = "processing"
         raise DuplicateImport(metadata)
+    if pending is not None:
+        raise ImportAdmissionPending(pending)
 
 
-def _active_checkpoint_resume(conn: sqlite3.Connection, transcript_id: str, kind: str) -> bool:
-    # queue_checkpoint_resume commits before the history projection. In that
-    # window only the newest job of this parent can prove an explicit resume.
-    # Do not deserialize job payloads, manifests or paid part text in Python.
-    tables = conn.execute(
-        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('jobs', 'transcription_checkpoints')"
-    ).fetchone()
-    if tables[0] != 2:
-        return False
-    match = conn.execute(
-        """
-        SELECT 1 FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id
-        WHERE j.id = (SELECT id FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1)
-          AND j.type = ? AND j.status IN ('queued', 'running')
-          AND json_type(j.payload, '$.checkpointResumeRequested') = 'true'
-        """,
-        (transcript_id, kind),
-    )
-    return match.fetchone() is not None
-
-
-def _job_failed_or_canceled(conn: sqlite3.Connection, transcript_id: str) -> bool:
-    # A failed/canceled job can have a pending parent projection during
-    # recovery. A missing job is different: we may be between parent insert
-    # and enqueue, or using a separate job store. Keep that admission protected.
-    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'jobs' AND type = 'table'").fetchone() is None:
-        return False
-    job = conn.execute(
-        "SELECT status FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-        (transcript_id,),
-    ).fetchone()
-    return job is not None and job["status"] in {"failed", "canceled"}
-
-
-def check_import_duplicate(source: ImportSource) -> None:
+def check_import_duplicate(source: ImportSource, *, job_lookup: ImportJobLookup | None = None) -> None:
     """Preflight before any media preparation. A failed read is never a miss."""
     try:
         with _get_connection() as conn:
-            _check_import_duplicate(conn, source)
+            _check_import_duplicate(conn, source, job_lookup=job_lookup)
     except DuplicateImport:
         raise
     except Exception:
         raise DuplicateCheckUnavailable() from None
 
 
-def save_transcript(record: Any, *, import_source: ImportSource | None = None) -> None:
+def save_transcript(
+    record: Any, *, import_source: ImportSource | None = None, job_lookup: ImportJobLookup | None = None
+) -> None:
     """Save or update a transcript record."""
     try:
         data = record if isinstance(record, dict) else record.to_public(include_content=True)
@@ -374,7 +371,7 @@ def save_transcript(record: Any, *, import_source: ImportSource | None = None) -
                 # this exact parent on a post-commit persistence retry.
                 try:
                     conn.execute("BEGIN IMMEDIATE")
-                    _check_import_duplicate(conn, import_source, exclude_id=transcript_id)
+                    _check_import_duplicate(conn, import_source, exclude_id=transcript_id, job_lookup=job_lookup)
                 except DuplicateImport:
                     raise
                 except Exception:

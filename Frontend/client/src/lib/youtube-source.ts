@@ -6,21 +6,25 @@ const VIDEO_ID = /^[a-zA-Z0-9_-]{11}$/;
 
 export function normalizeYoutubeSourceUrl(value: unknown): string {
   const rawValue = typeof value === "string" ? value.trim() : "";
-  if (!rawValue || /[\s\\]/.test(rawValue)) return "";
+  if (!rawValue || /[\s\\\p{C}]/u.test(rawValue)) return "";
 
+  const candidate = rawValue.startsWith("//")
+    ? "https:" + rawValue
+    : /^[a-z][\w+.-]*:\/\//i.test(rawValue)
+      ? rawValue
+      : "https://" + rawValue;
+  const parts = /^https?:\/\/[\w.-]+(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(candidate);
+  if (!parts) return "";
   let parsed: URL;
   try {
-    parsed = new URL(rawValue);
+    parsed = new URL(candidate);
   } catch {
-    try {
-      parsed = new URL(rawValue.startsWith("//") ? `https:${rawValue}` : `https://${rawValue}`);
-    } catch {
-      return "";
-    }
+    return "";
   }
 
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
-  if (parsed.username || parsed.password || parsed.port) return "";
+  // URL would silently resolve /../ and encoded dot segments before we
+  // select a video. The backend checks the original path.
+  if (parsed.port || parsed.pathname !== (parts[1] || "/")) return "";
   const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
   const trustedHost =
     hostname === "youtu.be" ||
@@ -36,14 +40,20 @@ export function normalizeYoutubeSourceUrl(value: unknown): string {
 export function youtubeVideoId(value: unknown): string {
   const url = normalizeYoutubeSourceUrl(value);
   if (!url) return "";
-  const { hostname, pathname, searchParams } = new URL(url);
-  const [path, id] = pathname.split("/").filter(Boolean);
+  const { hostname, pathname, search, searchParams, hash } = new URL(url);
+  // yt-dlp can select another video from a hash route or a semicolon
+  // delimiter. A timestamp like #t=90 does not change the selected video.
+  if (/#!?\//.test(hash) || /(?:^#!?|[?&#;])v=/.test(hash)) return "";
+  const path = pathname.replace(/\/$/, "");
+  if (/^(?:www\.)?youtu\.be\.?$/.test(hostname)) {
+    const id = path.slice(1);
+    return VIDEO_ID.test(id) ? id : "";
+  }
+  const match = /^\/(?:embed|v|shorts|live)\/([\w-]{11})$/i.exec(path);
+  if (match) return ["videoseries", "live_stream"].includes(match[1]) ? "" : match[1];
+  if ((path !== "" && path !== "/watch") || search.includes(";v=")) return "";
   const values = searchParams.getAll("v");
-  let selected = "";
-  if (/^(?:www\.)?youtu\.be\.?$/.test(hostname)) selected = path;
-  else if (/^(embed|v|shorts|live)$/i.test(path)) selected = id;
-  else if ((!path || path === "watch") && values.length === 1) selected = values[0];
-  return VIDEO_ID.test(selected) ? selected : "";
+  return values.length === 1 && VIDEO_ID.test(values[0]) ? values[0] : "";
 }
 
 export function youtubeWatchUrl(videoId: string): string {

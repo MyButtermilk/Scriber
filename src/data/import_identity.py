@@ -33,6 +33,10 @@ class DuplicateImport(Exception):
         self.metadata = metadata
 
 
+class ImportAdmissionPending(DuplicateImport):
+    """A provisional parent. Recheck after the transaction closes before offering a match."""
+
+
 class DuplicateCheckUnavailable(Exception):
     """Fail closed without exposing the underlying database or source details."""
 
