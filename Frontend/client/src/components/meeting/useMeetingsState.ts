@@ -1,6 +1,6 @@
 import type { MeetingLevelSink } from "./meeting-audio";
 import { useMeetingVisibility } from "./useMeetingVisibility";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTextDraftStore } from "@/lib/text-draft-store";
@@ -18,6 +18,7 @@ import {
   applyMeetingProgressEvent,
   applyMeetingSegmentEvent,
   applyMeetingTranscriptEditedEvent,
+  createLiveSegmentBatch,
   deferClosedMeetingUpdate,
   isMeetingWebSocketReconnect,
   isNewMeetingSetupEnabled,
@@ -152,9 +153,14 @@ export function useMeetingsState(selectedId: string) {
   const fallbackNoticeToastRef = useRef("");
 
   const deletingSelectedMeeting = Boolean(selectedId && meetingPendingDelete?.id === selectedId);
+  const batch = useMemo(() => createLiveSegmentBatch(queryClient, selectedId), [queryClient, selectedId]);
   const detailQuery = useQuery<MeetingDetail | null>({
     queryKey: ["/api/meetings", selectedId],
-    queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}`, signal, () => null),
+    queryFn: ({ signal }) => {
+      // Older drafts must never be replayed over a refreshed snapshot.
+      batch.flush();
+      return fetchJson<MeetingDetail | null>(`/api/meetings/${selectedId}`, signal, () => null);
+    },
     enabled: Boolean(selectedId && !deletingSelectedMeeting),
     select: selectWorkspace,
     staleTime: (query) => (query.state.data === null ? 0 : MEETING_DETAIL_STALE_TIME_MS),
@@ -163,6 +169,11 @@ export function useMeetingsState(selectedId: string) {
   const detail = detailQuery.data ?? undefined;
   const capturing = detail?.state === "recording" || detail?.state === "paused";
   const visible = useMeetingVisibility(capturing);
+  const deferSegments = capturing && (!visible || workspaceView === "notes");
+  useLayoutEffect(() => {
+    // Flush when showing the transcript, switching meetings or leaving.
+    if (deferSegments) return batch.flush;
+  }, [batch, deferSegments]);
   // Capture owns the workspace. Defer the hidden library until it can
   // render, including a cold opening where the state is still unknown.
   const deferHistory = Boolean(selectedId && (detailQuery.isPending || capturing));
@@ -517,12 +528,19 @@ export function useMeetingsState(selectedId: string) {
           }
         }
       }
-      if (isMeetingContentEvent(message) && message.meetingId !== selectedId) {
-        deferClosedMeetingUpdate(queryClient, message.meetingId);
+      if (
+        isMeetingContentEvent(message) &&
+        message.meetingId !== selectedId &&
+        deferClosedMeetingUpdate(queryClient, message.meetingId)
+      ) {
         return;
       }
       if (message.type === "meeting_segment") {
-        applyMeetingSegmentEvent(queryClient, message.meetingId, message.segment);
+        if (deferSegments && message.meetingId === selectedId && message.segment.revision === "live") {
+          batch.add(message.segment);
+        } else {
+          applyMeetingSegmentEvent(queryClient, message.meetingId, message.segment);
+        }
       }
       if (message.type === "meeting_checkpoint") {
         applyMeetingCheckpointEvent(queryClient, message.meetingId, message.checkpoint);
@@ -585,7 +603,7 @@ export function useMeetingsState(selectedId: string) {
         }
       }
     },
-    [meetingImportId, queryClient, refreshMeetingData, selectedId, setLocation, t],
+    [batch, deferSegments, meetingImportId, queryClient, refreshMeetingData, selectedId, setLocation, t],
   );
   useSharedWebSocket(handleWsMessage, visible && detail?.state === "recording" ? "meeting_audio_level" : "events");
 

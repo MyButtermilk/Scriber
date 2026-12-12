@@ -177,11 +177,15 @@ function nextActiveMeeting(current: MeetingSummary | null, incoming: MeetingSumm
 
 // Outside the workspace, keep the last usable snapshot and request one
 // fresh detail when it reopens. Ignore further events and unopened IDs.
-export function deferClosedMeetingUpdate(client: QueryClient, meetingId: string): void {
+export function deferClosedMeetingUpdate(client: QueryClient, meetingId: string): boolean {
   const queryKey = ["/api/meetings", meetingId];
   const cached = client.getQueryState(queryKey);
-  if (!cached?.data || cached.isInvalidated) return;
-  void client.invalidateQueries({ queryKey, exact: true, type: "inactive", refetchType: "none" });
+  // A speculative read already in flight must see the newer cache write.
+  if (cached?.fetchStatus === "fetching") return false;
+  if (cached?.data && !cached.isInvalidated) {
+    void client.invalidateQueries({ queryKey, exact: true, type: "inactive", refetchType: "none" });
+  }
+  return true;
 }
 
 // setQueryData treats a patch as a fresh response. A pause, title change
@@ -286,6 +290,51 @@ export function applyMeetingSegmentEvent(queryClient: QueryClient, meetingId: st
         }
       : current,
   );
+}
+
+// Merge only the small set of new rows into the sorted transcript. Repeated
+// interim words for the same turn have already been replaced in the map.
+function mergeLiveBatch(current: MeetingSegment[], pending: Map<string, MeetingSegment>) {
+  const incoming = [...pending.values()].sort(compareMeetingSegments);
+  const result: MeetingSegment[] = [];
+  let head = 0;
+  let previous: MeetingSegment | undefined;
+  for (const row of current) {
+    if (row.revision === "canonical") return current;
+    if (previous && compareMeetingSegments(previous, row) >= 0) {
+      // Older unsorted snapshots retain the individual merge semantics.
+      return [...pending.values()].reduce(mergeMeetingSegment, current);
+    }
+    previous = row;
+    if (pending.has(row.id)) continue;
+    while (head < incoming.length && compareMeetingSegments(incoming[head], row) < 0) result.push(incoming[head++]);
+    result.push(row);
+  }
+  while (head < incoming.length) result.push(incoming[head++]);
+  return result;
+}
+
+/** Unfinished words exist only in the socket events. Keep just the latest
+ * reference per turn while the selected transcript isn't being displayed. */
+export function createLiveSegmentBatch(client: QueryClient, meetingId: string) {
+  const pending = new Map<string, MeetingSegment>();
+  const flush = () => {
+    if (!pending.size) return;
+    patchMeetingDetail(client, meetingId, (current) => {
+      // The completed transcript may legitimately contain no speech.
+      if (!current || current.state === "ready" || current.state === "discarded") return;
+      const segments = mergeLiveBatch(current.segments, pending);
+      return segments === current.segments ? undefined : { ...current, segments };
+    });
+    pending.clear();
+  };
+  return {
+    flush,
+    add(segment: MeetingSegment) {
+      pending.set(segment.id, segment);
+      if (pending.size >= 32) flush();
+    },
+  };
 }
 
 export function applyMeetingCheckpointEvent(

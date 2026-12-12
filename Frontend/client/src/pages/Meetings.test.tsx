@@ -394,6 +394,10 @@ function level(source: "microphone" | "system", rms: number, meetingId = "meetin
   observed.receive!({ apiVersion: "1", type: "meeting_audio_level", source, rms, meetingId });
 }
 
+function receiveSegment(segment: MeetingSegment) {
+  observed.receive!({ apiVersion: "1", type: "meeting_segment", meetingId: segment.meetingId, segment });
+}
+
 function bar(inlineMeeting = "") {
   return (
     <QueryClientProvider client={client}>
@@ -818,11 +822,13 @@ it("skips the saved review index on a long live transcript, then builds it when 
   expect(indexReviewSegments).toHaveBeenCalledTimes(1);
 });
 
-it.each(["notes", "hidden"])("keeps every live passage in cache without projecting it in %s", async (view) => {
+it.each(["notes", "hidden"])("batches live text in %s and shows every passage immediately on return", async (view) => {
   vi.useFakeTimers();
   const show = documentVisibility();
-  const detail = liveMeeting();
+  const detail = liveMeeting(3_000);
   renderMeeting(detail);
+  const key = ["/api/meetings", detail.id];
+  const before = client.getQueryState(key)!.dataUpdateCount;
   if (view === "notes") fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
   else show(false);
   observed.transcriptRenders = 0;
@@ -833,21 +839,104 @@ it.each(["notes", "hidden"])("keeps every live passage in cache without projecti
         apiVersion: "1",
         type: "meeting_segment",
         meetingId: detail.id,
-        segment: { ...detail.segments[0], id: "new-" + i, startMs: 10_000 + i, text: "New passage " + i },
+        segment: { ...detail.segments[0], id: "new-" + i, startMs: 3_000_000 + i, text: "New passage " + i },
       });
       await vi.advanceTimersByTimeAsync(1);
     });
   }
-  const cached = client.getQueryData<MeetingDetail>(["/api/meetings", detail.id])!;
-  expect(cached.segments).toHaveLength(23);
-  expect(cached.segments.at(-1)?.text).toBe("New passage 19");
+  expect.soft(client.getQueryState(key)!.dataUpdateCount - before).toBe(0);
   expect.soft(observed.transcriptRenders).toBe(0);
   expect.soft(observed.i18nReads).toBe(0);
   if (view === "notes") fireEvent.click(screen.getByTestId("meeting-workspace-tab-transcript"));
   else show(true);
-  expect(screen.getByTestId("meeting-review-match-count")).toHaveTextContent("23 of 23");
+  expect(client.getQueryState(key)!.dataUpdateCount - before).toBe(1);
+  const cached = client.getQueryData<MeetingDetail>(key)!;
+  expect(cached.segments).toHaveLength(3_020);
+  expect(cached.segments.at(-1)?.text).toBe("New passage 19");
+  expect(screen.getByTestId("meeting-review-match-count")).toHaveTextContent("3,020 of 3,020");
   fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "New passage 19" } });
   expect(screen.getByTestId("meeting-transcript-segment-new-19")).toHaveTextContent("New passage 19");
+});
+
+it("coalesces at most 32 distinct lines, keeps the last revision and flushes before leaving", () => {
+  const show = documentVisibility();
+  const live = liveMeeting();
+  const { unmount } = renderMeeting(live);
+  const key = ["/api/meetings", live.id];
+  const before = client.getQueryState(key)!.dataUpdateCount;
+  const rows = liveMeeting(68).segments;
+  show(false);
+  act(() => {
+    for (const row of rows.slice(3).reverse()) {
+      receiveSegment({ ...row, isFinal: false, text: "Draft" });
+      receiveSegment(row);
+    }
+    receiveSegment({ ...rows[0], text: "Moved interim", startMs: 1_500, isFinal: false });
+  });
+  expect(client.getQueryState(key)!.dataUpdateCount - before).toBe(2);
+  unmount();
+  expect(client.getQueryState(key)!.dataUpdateCount - before).toBe(3);
+  const cached = client.getQueryData<MeetingDetail>(key)!;
+  expect(cached.segments.map((row) => row.id)).toEqual([rows[1], rows[0], ...rows.slice(2)].map((row) => row.id));
+  expect(cached.segments[1]).toMatchObject({ text: "Moved interim", isFinal: false });
+  expect(cached.segments.filter((row) => !row.isFinal)).toHaveLength(1);
+});
+
+it.each([true, false])("never restores pending live words over a final result (text present: %s)", async (hasText) => {
+  const show = documentVisibility();
+  const live = liveMeeting();
+  const final = meeting();
+  if (!hasText) final.segments = [];
+  const key = ["/api/meetings", live.id];
+  const page = renderMeeting(live);
+  show(false);
+  act(() => {
+    receiveSegment({ ...live.segments[0], text: "Old interim", isFinal: false });
+    client.setQueryData(key, final);
+  });
+  await screen.findByText(hasText ? "Review passage 0" : "No transcript is available.");
+  show(true);
+  expect(client.getQueryData<MeetingDetail>(key)?.segments).toEqual(final.segments);
+  const next = meeting("another");
+  client.setQueryData(["/api/meetings", next.id], next);
+  page.rerender(workspace(next.id));
+  expect(screen.queryByText("Old interim")).toBeNull();
+});
+
+it("reconciles pending live words on reconnect and keeps later revisions", async () => {
+  const show = documentVisibility();
+  const live = liveMeeting();
+  const server = serveMeeting(liveMeeting(4));
+  server.detail.segments[0].text = "Reconciled";
+  const page = renderMeeting(live);
+  show(false);
+  act(() => receiveSegment({ ...live.segments[0], text: "Old interim", isFinal: false }));
+  observed.connected = false;
+  page.rerender(workspace(live.id));
+  observed.connected = true;
+  page.rerender(workspace(live.id));
+  const key = ["/api/meetings", live.id];
+  await waitFor(() => expect(client.getQueryData<MeetingDetail>(key)?.segments).toHaveLength(4));
+  act(() => receiveSegment({ ...live.segments[1], text: "After reconnect" }));
+  show(true);
+  expect(screen.getByText("Reconciled")).toBeVisible();
+  expect(screen.getByText("After reconnect")).toBeVisible();
+  expect(screen.queryByText("Old interim")).toBeNull();
+  expect(server.paths.filter((path) => path === "/api/meetings/" + live.id)).toHaveLength(1);
+});
+
+it("keeps a manual refresh newer than pending live words while editing notes", async () => {
+  const live = liveMeeting();
+  live.segments[0].isFinal = false;
+  const server = serveMeeting(liveMeeting());
+  server.detail.segments[0].text = "Confirmed by refresh";
+  renderMeeting(live);
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
+  act(() => receiveSegment({ ...live.segments[0], text: "Older preview" }));
+  await act(() => client.refetchQueries({ queryKey: ["/api/meetings", live.id], exact: true }));
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-transcript"));
+  expect(screen.getByTestId("meeting-transcript-segment-segment-0")).toHaveTextContent("Confirmed by refresh");
+  expect(server.paths).toEqual(["/api/meetings/" + live.id]);
 });
 
 it("timeupdates within one segment do not rerender transcript rows; seeks still update and follow", () => {
@@ -1364,6 +1453,28 @@ it("Meeting intent prefetch deduplicates pointer/focus and reuses fresh detail d
   fireEvent.focus(row);
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(client.getQueryData(["/api/meetings", other.id])).toEqual(other);
+});
+
+it("keeps live events that arrive during an in-flight prefetch for an unselected meeting", async () => {
+  const live = liveMeeting();
+  const key = ["/api/meetings", live.id];
+  client.setQueryData(key, live, { updatedAt: Date.now() - 31_000 });
+  client.setQueryData(MEETING_HISTORY_QUERY_KEY, {
+    pages: [{ items: [live], total: 1, offset: 0, activeMeeting: live }],
+    pageParams: [0],
+  });
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn(() => new Promise<Response>((resolve) => (finish = resolve)));
+  vi.stubGlobal("fetch", fetch);
+  renderMeeting(meeting("another"));
+  fireEvent.focus(screen.getByText(live.title).closest("button")!);
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+  const fourth = liveMeeting(4).segments[3];
+  await act(async () => {
+    receiveSegment(fourth);
+    finish(Response.json(live));
+  });
+  expect(client.getQueryData<MeetingDetail>(key)?.segments.at(-1)).toEqual(fourth);
 });
 
 it("does not fetch details when the pointer crosses ten meeting rows without dwelling", async () => {

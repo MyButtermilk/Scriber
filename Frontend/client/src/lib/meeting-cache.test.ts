@@ -10,6 +10,7 @@ import {
   type MeetingDetail,
   type MeetingNote,
   type MeetingProcessingProgress,
+  type MeetingSegment,
   type MeetingSpeakerAssignmentsResponse,
   type MeetingState,
   type MeetingSummary,
@@ -23,10 +24,12 @@ import {
   applyMeetingSpeakerProfileSplit,
   applySavedVoiceName,
   applyMeetingSummaryEvent,
+  createLiveSegmentBatch,
   deferClosedMeetingUpdate,
   isMeetingWebSocketReconnect,
   isNewMeetingSetupEnabled,
   meetingDetailRefetchInterval,
+  mergeMeetingSegment,
   mergeMeetingProcessingProgress,
   MEETING_HISTORY_QUERY_KEY,
   MEETING_LIST_QUERY_KEY,
@@ -171,6 +174,50 @@ test("a missed live update survives pause and a pending note save until the next
   await refreshMeetingDetail(client, "live");
   assert.equal(reads, 2);
   unsubscribe();
+});
+
+test("batched live words agree with sequential updates for both tracks, ties and older snapshots", () => {
+  const client = new QueryClient();
+  const key = ["/api/meetings", "live"];
+  const batch = createLiveSegmentBatch(client, "live");
+  const row = (id: string, startMs: number, sequence: number): MeetingSegment => ({
+    id,
+    meetingId: "live",
+    revision: "live",
+    source: sequence % 2 ? "system" : "microphone",
+    speakerId: null,
+    speakerLabel: "",
+    startMs,
+    endMs: startMs + 500,
+    durationMs: 500,
+    text: id,
+    confidence: null,
+    alignmentQuality: "provider_segment",
+    isFinal: true,
+    sequence,
+    createdAt: "2026-07-12T10:00:00.000Z",
+    editVersion: 0,
+    editedAt: null,
+  });
+  const first = row("first", 0, 0);
+  const second = row("second", 1_000, 1);
+  const incoming = [
+    { ...row("third", 500, -1), isFinal: false },
+    row("fourth", 1_000, 1),
+    row("third", 1_000, 2),
+    row("second", 50, 1),
+    row("fifth", 1_000, 1),
+  ];
+  for (const segments of [
+    [first, second],
+    [second, first],
+    [first, { ...second, revision: "canonical" as const }],
+  ]) {
+    client.setQueryData(key, { segments });
+    incoming.forEach(batch.add);
+    batch.flush();
+    assert.deepEqual(client.getQueryData<MeetingDetail>(key)?.segments, incoming.reduce(mergeMeetingSegment, segments));
+  }
 });
 
 test("a delayed analysis or completion cannot replace a newer capture", () => {
