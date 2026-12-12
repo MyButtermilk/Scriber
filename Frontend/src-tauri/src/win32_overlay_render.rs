@@ -111,6 +111,8 @@ pub enum OverlayContent {
     #[default]
     Hidden,
     Recording,
+    Stopping(&'static str),
+    StopRetry(&'static str),
     Preparing(&'static str),
     Transcribing(&'static str),
     Error(&'static str),
@@ -148,12 +150,80 @@ impl OverlayContent {
     pub fn label(self) -> Option<&'static str> {
         match self {
             Self::Hidden | Self::Recording => None,
-            Self::Preparing(label) | Self::Transcribing(label) | Self::Error(label) => Some(label),
+            Self::Preparing(label)
+            | Self::Transcribing(label)
+            | Self::Stopping(label)
+            | Self::StopRetry(label)
+            | Self::Error(label) => Some(label),
         }
     }
 
+    pub fn can_stop(self) -> bool {
+        matches!(self, Self::Recording | Self::StopRetry(_))
+    }
+
     pub fn hit_stop(self, width: i32, height: i32, x: i32, y: i32) -> bool {
-        self == Self::Recording && point_inside_pill(width, height, x, y)
+        self.can_stop() && point_inside_pill(width, height, x, y)
+    }
+}
+
+/// A press belongs to the exact recording drawn under the pointer. Neither a
+/// late HTTP reply nor a mouse-up over a successor may stop the next capture.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub struct OverlayView {
+    pub content: OverlayContent,
+    pub owner: Option<uuid::Uuid>,
+    german: bool,
+    revision: u64,
+}
+
+impl OverlayView {
+    pub fn sync(
+        &mut self,
+        content: OverlayContent,
+        owner: Option<uuid::Uuid>,
+        locale: crate::UiLocale,
+    ) {
+        // A repeated "recording" snapshot is not a stop acknowledgement.
+        if content == OverlayContent::Recording
+            && owner.is_some()
+            && self.owner == owner
+            && matches!(
+                self.content,
+                OverlayContent::Stopping(_) | OverlayContent::StopRetry(_)
+            )
+        {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.owner = owner;
+        self.content = content;
+        self.german = locale == crate::UiLocale::De;
+    }
+
+    pub fn begin_stop(&mut self, displayed: Self) -> Option<Self> {
+        if *self != displayed || !self.content.can_stop() {
+            return None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.content = OverlayContent::Stopping(if self.german {
+            "Wird beendet …"
+        } else {
+            "Stopping…"
+        });
+        Some(*self)
+    }
+
+    pub fn offer_retry(&mut self, pending: Self) -> bool {
+        if *self != pending || !matches!(self.content, OverlayContent::Stopping(_)) {
+            return false;
+        }
+        self.content = OverlayContent::StopRetry(if self.german {
+            "Erneut stoppen"
+        } else {
+            "Try stopping again"
+        });
+        true
     }
 }
 
@@ -161,7 +231,8 @@ impl OverlayContent {
 /// progress emblem disjoint, even on a fractional DPI desktop.
 pub fn status_label_bounds(width: i32) -> [i32; 4] {
     let scale = width as f32 / LOGICAL_PILL_WIDTH;
-    [52.0, 21.0, 220.0, 48.0].map(|v| (v * scale).round() as i32)
+    // The full-size retry circle ends at x=53, leaving a 3 px gutter.
+    [56.0, 21.0, 220.0, 48.0].map(|v| (v * scale).round() as i32)
 }
 
 /// The overlay thread owns the animation state. Audio input only sets a target.
@@ -186,7 +257,9 @@ impl OverlayMotion {
             return !reduced
                 && matches!(
                     content,
-                    OverlayContent::Preparing(_) | OverlayContent::Transcribing(_)
+                    OverlayContent::Preparing(_)
+                        | OverlayContent::Transcribing(_)
+                        | OverlayContent::Stopping(_)
                 );
         }
         let target_hover = if hovered { 1.0_f32 } else { 0.0 };
@@ -1195,7 +1268,11 @@ fn render_left_emblem(
     g: &PillGeometry,
     frame: &RenderFrameParams,
 ) {
-    let hover_a = frame.stop_hover_alpha.clamp(0.0, 1.0);
+    let hover_a = if matches!(frame.content, OverlayContent::StopRetry(_)) {
+        1.0
+    } else {
+        frame.stop_hover_alpha.clamp(0.0, 1.0)
+    };
     if frame.content == OverlayContent::Hidden
         || (frame.content == OverlayContent::Recording && hover_a <= 0.005)
     {
@@ -1229,7 +1306,7 @@ fn render_left_emblem(
             let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
 
             match frame.content {
-                OverlayContent::Recording => {
+                OverlayContent::Recording | OverlayContent::StopRetry(_) => {
                     let btn_cov = (emblem_r + 0.5 - dist).clamp(0.0, 1.0);
                     if btn_cov > 0.0 {
                         blend_over_premul(buf, offset, 217.0, 56.0, 80.0, ease * btn_cov);
@@ -1255,7 +1332,9 @@ fn render_left_emblem(
                         blend_over_premul(buf, offset, 255.0, 255.0, 255.0, 0.98 * ease * sq_cov);
                     }
                 }
-                OverlayContent::Preparing(_) | OverlayContent::Transcribing(_) => {
+                OverlayContent::Preparing(_)
+                | OverlayContent::Transcribing(_)
+                | OverlayContent::Stopping(_) => {
                     let ring_dist = (dist - 8.5 * g.scale).abs();
                     let ring_cov = (1.6 * g.scale - ring_dist).clamp(0.0, 1.0);
                     if ring_cov > 0.0 {
@@ -1400,6 +1479,58 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_stop_can_change_its_feedback_or_be_retried() {
+        let first = Some(uuid::Uuid::from_u128(1));
+        let next = Some(uuid::Uuid::from_u128(2));
+        let mut view = OverlayView::default();
+        view.sync(OverlayContent::Recording, first, crate::UiLocale::De);
+        let displayed = view;
+        let pending = view.begin_stop(displayed).unwrap();
+        assert_eq!(view.content.label(), Some("Wird beendet …"));
+        assert!(!view.content.hit_stop(244, 72, 122, 34));
+        assert!(view.begin_stop(displayed).is_none());
+        assert!(view.begin_stop(pending).is_none());
+        view.sync(OverlayContent::Recording, first, crate::UiLocale::De);
+        assert!(view.offer_retry(pending));
+        assert_eq!(view.content.label(), Some("Erneut stoppen"));
+        assert!(view.content.hit_stop(244, 72, 122, 34));
+        assert!(!view.offer_retry(pending));
+        let retry = view.begin_stop(view).unwrap();
+        assert!(!view.offer_retry(pending));
+        view.sync(
+            OverlayContent::Transcribing("Wait"),
+            first,
+            crate::UiLocale::De,
+        );
+        assert!(!view.offer_retry(retry));
+
+        view.sync(OverlayContent::Recording, next, crate::UiLocale::En);
+        assert!(view.begin_stop(displayed).is_none());
+        assert!(!view.offer_retry(retry));
+        let current = view.begin_stop(view).unwrap();
+        assert_eq!(current.owner, next);
+        assert_eq!(current.content.label(), Some("Stopping…"));
+        view.sync(OverlayContent::Hidden, None, crate::UiLocale::En);
+        assert!(!view.offer_retry(current));
+    }
+
+    #[test]
+    fn repeated_unscoped_recordings_still_invalidate_an_earlier_press() {
+        let mut view = OverlayView::default();
+        view.sync(OverlayContent::Recording, None, crate::UiLocale::En);
+        let pressed = view;
+        view.sync(OverlayContent::Recording, None, crate::UiLocale::En);
+        assert!(view.begin_stop(pressed).is_none());
+        let current = view.begin_stop(view).unwrap();
+        assert!(view.offer_retry(current));
+        assert_eq!(view.content.label(), Some("Try stopping again"));
+        let mut motion = OverlayMotion::default();
+        assert!(motion.advance(current.content, 0.5, false, false, 16.0));
+        assert!(!motion.advance(current.content, 0.5, false, true, 16.0));
+        assert!(!motion.advance(view.content, 0.5, true, false, 16.0));
+    }
+
+    #[test]
     fn level_settles_and_reduced_motion_never_needs_a_frame_loop() {
         let mut motion = OverlayMotion::default();
         let recording = OverlayContent::Recording;
@@ -1440,6 +1571,8 @@ mod tests {
                 OverlayContent::Preparing("Wait"),
                 OverlayContent::Transcribing("Wait"),
                 OverlayContent::Error("Error"),
+                OverlayContent::Stopping("Wait"),
+                OverlayContent::StopRetry("Retry"),
             ] {
                 render_pill_dynamic_styled(
                     &mut buf,

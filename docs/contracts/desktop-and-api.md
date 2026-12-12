@@ -385,6 +385,16 @@
   their 90-second ceiling. A 90-second ceiling for whole-recording uploads
   cancelled long dictations and discarded them. Stop-path failure logs carry
   exception types only.
+- A Stop click in a recording overlay carrying a session owner sends that UUID
+  as `expectedSessionId` (lowercase hexadecimal or hyphenated). A malformed
+  value or combination with `pushToTalk` returns 400. A changed owner returns
+  409 before any side effects. Recheck ownership after waiting for the capture
+  lock. A scoped Stop must preserve queued successors, including when its
+  original recording is already finalizing. An ordinary unscoped Stop may
+  still cancel a queued start. The Win32 capsule and WebView both suppress a
+  duplicate click while waiting. A transport failure or four seconds without
+  a lifecycle event after acceptance offers an explicit retry. Reconcile
+  completion and retry feedback only against the same visible recording.
 - Meeting segments treat `startMs`, `endMs`, and `durationMs` as one contract.
   `durationMs` must equal `endMs - startMs` in REST and `meeting_segment`
   events; transcript and citation controls must preserve timestamp seeking.

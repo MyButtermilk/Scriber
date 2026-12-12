@@ -39,7 +39,9 @@ class _InMemoryLiveMicControl:
         self.stop_count += 1
         return LiveMicOutcome(status=200, payload={"listening": False, "apiVersion": "1"})
 
-    def request_live_mic_stop(self, push_to_talk: PushToTalkCommand | None = None) -> LiveMicOutcome:
+    def request_live_mic_stop(
+        self, push_to_talk: PushToTalkCommand | None = None, *, expected_session_id: str | None = None
+    ) -> LiveMicOutcome:
         self.stop_request_count += 1
         return LiveMicOutcome(status=202, payload={"stopAccepted": True, "apiVersion": "1"})
 
@@ -188,3 +190,21 @@ async def test_push_to_talk_marker_accepts_fragmented_json_and_rejects_invalid_r
         malformed = await client.post("/api/live-mic/stop-request", json={"pushToTalk": {**marker, "revision": True}})
         assert malformed.status == 400
         assert control.stop_request_count == 0
+
+
+@pytest.mark.asyncio
+async def test_invalid_overlay_stop_target_never_falls_back_to_an_unscoped_stop() -> None:
+    control = _InMemoryLiveMicControl()
+    app = web.Application()
+    register_live_mic_routes(app, control=control, replay=_InMemoryLiveMicReplay())
+    owner = "bdbe01ce-5633-4aef-80f9-543900c484c6"
+    async with TestClient(TestServer(app)) as client:
+        for payload in [
+            {"expectedSessionId": None},
+            {"expectedSessionId": False},
+            {"expectedSessionId": "invalid"},
+            {"expectedSessionId": owner, "pushToTalk": {"gestureId": owner, "revision": 1}},
+        ]:
+            response = await client.post("/api/live-mic/stop-request", json=payload)
+            assert response.status == 400
+    assert control.stop_request_count == 0

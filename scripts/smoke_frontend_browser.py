@@ -156,6 +156,7 @@ class FrontendSmokeBackend:
             "micStartPending": False,
         }
         self.live_mic_controls: list[str] = []
+        self.live_mic_stop_targets: list[str | None] = []
         self.live_mic_state_reads = 0
         self.runtime_logs_deleted = False
         self.support_bundle_count = 0
@@ -2127,6 +2128,8 @@ class FrontendSmokeBackend:
 
     async def live_mic_stop(self, request: web.Request) -> web.Response:
         self.live_mic_controls.append("stop")
+        payload = await request.json() if request.can_read_body else {}
+        self.live_mic_stop_targets.append(payload.get("expectedSessionId"))
         if self.live_mic_state["listening"]:
             self.live_mic_state.update(listening=False, recordingState="finalizing", transcribing=True)
         self.live_mic_state["micStartPending"] = False
@@ -5324,10 +5327,13 @@ new Promise(resolve=>requestAnimationFrame(()=>{
         await size(390, 560)
         # The toolbar can mount before the separately loaded transcript.
         # Wait for the long document before performing the one scroll action.
-        await check("reader", """(() => {
+        await check(
+            "reader",
+            """(() => {
             const range = document.scrollingElement.scrollHeight-innerHeight;
             return {ok:!!document.querySelector('.transcript-detail-header-sticky') && range > 500, range};
-        })()""")
+        })()""",
+        )
         await cdp.evaluate("window.scrollTo(0,document.documentElement.scrollHeight)")
         await check(
             "readerControls",
@@ -9164,7 +9170,7 @@ LAYOUT_HEIGHTS = {320: 720, 390: 844, 768: 900, 960: 640, 1024: 768, 1280: 860, 
 
 
 async def inspect_window_layouts(
-    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend_url: str
+    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
 ) -> dict[str, Any]:
     """Exercise the real window entry points, with simulated Tauri status and no native side effects."""
     locale, theme = args.layout.split("-")
@@ -9178,11 +9184,12 @@ localStorage.setItem('scriber-theme', '{theme}');
 localStorage.setItem('scriber-ui-locale', '{locale}');
 """
             + r"""
-if (new URLSearchParams(location.search).has('tray')) {
+const windowFlags = new URLSearchParams(location.search);
+if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   const handlers = new Map(), listeners = new Map();
   const status = {recordingActive:false, recordingMode:'idle', updateAvailable:false, updateInstalling:false};
   const calls = [];
-  window.__trayFixture = {
+  window.__nativeFixture = {
     calls,
     send(name, payload) {
       const callback=handlers.get(listeners.get(name));
@@ -9202,6 +9209,9 @@ if (new URLSearchParams(location.search).has('tray')) {
         case 'plugin:event|unlisten': listeners.delete(args.event); return;
         case 'global_hotkey_status': return {hotkey:'Ctrl+Space', meetingHotkey:'Ctrl+Shift+F9'};
         case 'tray_status': return status;
+        case 'set_tray_recording_state': return status;
+        case 'native_overlay_renderer_ready':
+          return {revision:1, mode:'recording', visible:true, ownerId:'61b1a206-56f6-456e-a709-ddbd4aacd221'};
         case 'tray_action':
           calls.push(args.action);
           if(args.action==='open_settings') throw new Error('Tray action failed.');
@@ -9212,7 +9222,7 @@ if (new URLSearchParams(location.search).has('tray')) {
     },
   };
 }
-""".replace("__BACKEND__", json.dumps(backend_url))
+""".replace("__BACKEND__", json.dumps(backend.base_url))
         },
     )
 
@@ -9398,7 +9408,7 @@ if (new URLSearchParams(location.search).has('tray')) {
     )
     await tray_view("main", 11)
     await cdp.evaluate(
-        """window.__trayFixture.send('scriber-tray-status',{recordingActive:false,recordingMode:'idle',meetingState:'paused',updateAvailable:true,updateVersion:'0.5.157'})"""
+        """window.__nativeFixture.send('scriber-tray-status',{recordingActive:false,recordingMode:'idle',meetingState:'paused',updateAvailable:true,updateVersion:'0.5.157'})"""
     )
     paused = "Pausiert" if locale == "de" else "Paused"
     open_meeting = "Meeting öffnen" if locale == "de" else "Open meeting"
@@ -9416,7 +9426,7 @@ if (new URLSearchParams(location.search).has('tray')) {
     )
     await tray_view("meeting", 12)
     await cdp.evaluate(
-        """window.__trayFixture.send('scriber-tray-status',{recordingActive:true,recordingMode:'recording',updateAvailable:true,updateVersion:'0.5.157'})"""
+        """window.__nativeFixture.send('scriber-tray-status',{recordingActive:true,recordingMode:'recording',updateAvailable:true,updateVersion:'0.5.157'})"""
     )
     await wait_for_interaction_state(
         cdp,
@@ -9467,7 +9477,7 @@ if (new URLSearchParams(location.search).has('tray')) {
             label="tray-keyboard-" + key,
             timeout_sec=args.page_timeout_sec,
             expression=f"""({{ok:document.activeElement?.matches({json.dumps(target)})
-                && window.__trayFixture.calls.join() === 'open_settings', focused:document.activeElement?.className}})""",
+                && window.__nativeFixture.calls.join() === 'open_settings', focused:document.activeElement?.className}})""",
         )
 
     # Use the same entry point as the settings panel. Browsing samples must
@@ -9602,6 +9612,61 @@ if (new URLSearchParams(location.search).has('tray')) {
         if idle_shot:
             state["idleScreenshot"] = idle_shot
         samples.append({"route": f"overlay-{mode}", **state})
+
+    # A missing native transition must never schedule another request. Exercise
+    # the real POST against the fixture, including the shell's hyphenated UUID.
+    owner = "61b1a206-56f6-456e-a709-ddbd4aacd221"
+    backend.settings["overlayVisualizerStyle"] = "blue_wave"
+    await arrive("/?overlay=1&shellFixture=1", ".native-recording-pill[data-visualizer-style=blue_wave] button")
+    await click_page_coordinates(cdp, x=38, y=36)
+    await click_page_coordinates(cdp, x=38, y=36)
+    for busy in (True, False):
+        name = "stopping" if busy else "stop-retry"
+        icon = ".native-dictation-progress" if busy else ".native-stop-icon"
+        feedback = await wait_for_interaction_state(
+            cdp,
+            label=name,
+            timeout_sec=max(8, args.page_timeout_sec),
+            expression=f"""(() => {{
+              const pill=document.querySelector('.native-recording-pill'), status=pill?.querySelector('[role=status]');
+              const icon=pill?.querySelector('{icon}')?.getBoundingClientRect();
+              if (!icon || !status) return {{ok:false}};
+              const rect=pill.getBoundingClientRect(), button=pill.querySelector('button');
+              return {{ok:button.getAttribute('aria-disabled')==='{str(busy).lower()}',
+                centered:icon.left+icon.width/2===rect.left+22 && icon.top+icon.height/2===rect.top+22,
+                clipped:status.scrollWidth>status.clientWidth+1, label:status.textContent,
+                hasCanvas:!!pill.querySelector('canvas'), hit:button.contains(document.elementFromPoint(38,36))}};
+            }})()""",
+        )
+        feedback["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=output, label=f"overlay-{name}-{args.layout}", reset_scroll=False
+        )
+        feedback["ok"] = (
+            feedback["centered"]
+            and feedback["hit"]
+            and feedback["label"]
+            and not feedback["clipped"]
+            and not feedback["hasCanvas"]
+            and backend.live_mic_stop_targets == [owner]
+        )
+        samples.append({"route": f"overlay-{name}", **feedback})
+    await click_page_coordinates(cdp, x=132, y=34)
+    await wait_for_interaction_state(
+        cdp,
+        label="explicit-stop-retry",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.native-recording-stop[aria-disabled=true]')})""",
+    )
+    await cdp.evaluate("""window.__nativeFixture.send('scriber-overlay-state',
+       {revision: 2, mode: 'transcribing', visible:true})""")
+    await wait_for_interaction_state(
+        cdp,
+        label="overlay-transcribing",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:!!document.querySelector('.native-recording-pill[data-mode=transcribing]') &&
+           !document.querySelector('.native-recording-stop')})""",
+    )
+    samples.append({"route": "overlay-stop-confirmed", "ok": backend.live_mic_stop_targets == [owner, owner]})
     return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
 
 
@@ -9941,7 +10006,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
             if args.connection_states:
                 return await inspect_connection_states(cdp, args, frontend_base_url, backend)
             if args.auxiliary_windows:
-                return await inspect_window_layouts(cdp, args, frontend_base_url, backend.base_url)
+                return await inspect_window_layouts(cdp, args, frontend_base_url, backend)
             if args.layout:
                 return await inspect_layouts(cdp, args, frontend_base_url)
             screenshot_dir = Path(args.evidence_dir).resolve() if args.evidence_dir else None

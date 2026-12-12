@@ -25,6 +25,14 @@ impl TrayMicCommand {
     }
 
     fn send<R: Runtime>(self, app: &AppHandle<R>) -> Result<(), String> {
+        self.send_with_body(app, None)
+    }
+
+    fn send_with_body<R: Runtime>(
+        self,
+        app: &AppHandle<R>,
+        body: Option<&Value>,
+    ) -> Result<(), String> {
         let manager = app.state::<BackendManager>();
         let backend_status = manager.ensure_started();
         if !backend_status.ready {
@@ -36,14 +44,18 @@ impl TrayMicCommand {
         // Never reinterpret a displayed Stop as Start by reading the current
         // state again. Overlay and socket events own the resulting tray state;
         // the HTTP acknowledgement may arrive after a later transition.
-        request_backend_json(&manager.access(), "POST", self.path())?;
+        request_backend_json_with_body(&manager.access(), "POST", self.path(), body)?;
         Ok(())
     }
 }
 
 #[cfg(all(not(test), windows))]
-pub(crate) fn stop_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    TrayMicCommand::Stop.send(app)
+pub(crate) fn stop_live_recording_from_shell<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: Option<uuid::Uuid>,
+) -> Result<(), String> {
+    let body = owner.map(|id| json!({"expectedSessionId": id.to_string()}));
+    TrayMicCommand::Stop.send_with_body(app, body.as_ref())
 }
 
 impl TrayStatusInner {

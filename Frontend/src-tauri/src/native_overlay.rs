@@ -47,8 +47,6 @@ static FALLBACK_NOTIFICATION_HISTORY: OnceLock<Mutex<FallbackNotificationHistory
     OnceLock::new();
 #[cfg(all(not(test), windows))]
 static FALLBACK_NOTIFICATION_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
-#[cfg(all(not(test), windows))]
-static PILL_STOP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Default)]
 struct FallbackNotificationHistory {
@@ -149,6 +147,8 @@ struct OverlayEventPayload {
     revision: u64,
     mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    owner_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error_category: Option<String>,
     visible: bool,
     rms: Option<f64>,
@@ -163,25 +163,13 @@ pub fn set_app_handle(app: tauri::AppHandle) {
 pub fn set_app_handle(_app: tauri::AppHandle) {}
 
 #[cfg(all(not(test), windows))]
-fn on_win32_overlay_click_stop() {
-    if PILL_STOP_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
+pub(crate) fn on_win32_overlay_click_stop(owner: Option<uuid::Uuid>) -> bool {
+    let sent = overlay_app_handle()
+        .is_ok_and(|app| crate::stop_live_recording_from_shell(&app, owner).is_ok());
+    if !sent {
+        crate::write_shell_log("native overlay stop was not acknowledged");
     }
-    struct StopLatchGuard;
-    impl Drop for StopLatchGuard {
-        fn drop(&mut self) {
-            PILL_STOP_IN_FLIGHT.store(false, Ordering::Release);
-        }
-    }
-    let _guard = StopLatchGuard;
-    if let Ok(app) = overlay_app_handle() {
-        if let Err(err) = crate::stop_live_recording_from_shell(&app) {
-            crate::write_shell_log(&format!("native overlay click stop failed: {err}"));
-        }
-    }
+    sent
 }
 
 #[cfg(all(not(test), windows))]
@@ -189,7 +177,7 @@ fn on_win32_overlay_click_stop() {
 pub fn create_overlay_window(_app: &tauri::App) -> tauri::Result<()> {
     // Native Win32 layered overlay is lazily initialized on first prepare/show,
     // avoiding any WebView2 process at startup or in tray-idle.
-    if let Err(err) = crate::win32_overlay::ensure_created(on_win32_overlay_click_stop) {
+    if let Err(err) = crate::win32_overlay::ensure_created() {
         crate::write_shell_log(&format!("win32 native overlay init warning: {err}"));
         return Ok(());
     }
@@ -774,7 +762,7 @@ fn prepare_overlay(payload: &Value) -> Result<Value, String> {
 
 #[cfg(all(not(test), windows))]
 fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
-    crate::win32_overlay::ensure_created(on_win32_overlay_click_stop)?;
+    crate::win32_overlay::ensure_created()?;
     let (style, bar_count) = update_state(|state| {
         state.window_created = true;
         state.renderer_ready = true;
@@ -825,12 +813,18 @@ fn show_overlay_mode(
         error_category.as_deref(),
         locale,
     );
+    let owner = owner_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|_| "invalid overlay identity".to_string())?;
     let visible = crate::win32_overlay::sync_visibility(
         content,
+        owner,
+        locale,
         rms,
         &visualizer_style,
         visualizer_bar_count,
-        on_win32_overlay_click_stop,
     )?;
     if !visible {
         return Err("overlay show failed: native Win32 window remained hidden".to_string());
@@ -876,6 +870,7 @@ fn show_overlay_mode(
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            owner_id: state.owner_id.clone(),
             error_category: state.error_category.clone(),
             visible: state.visible,
             rms: None,
@@ -946,10 +941,11 @@ fn hide_overlay() -> Result<Value, String> {
         update_state(|state| (state.visualizer_style.clone(), state.visualizer_bar_count));
     let visible = crate::win32_overlay::sync_visibility(
         crate::win32_overlay_render::OverlayContent::Hidden,
+        None,
+        crate::UiLocale::En,
         0.0,
         &visualizer_style,
         visualizer_bar_count,
-        on_win32_overlay_click_stop,
     )?;
     if visible {
         return Err("overlay hide failed: native Win32 window remained visible".to_string());
@@ -977,6 +973,7 @@ fn hide_overlay() -> Result<Value, String> {
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            owner_id: None,
             error_category: None,
             visible: state.visible,
             rms: None,
@@ -1022,6 +1019,7 @@ fn record_audio_level(payload: &Value) -> Result<Value, String> {
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            owner_id: state.owner_id.clone(),
             error_category: state.error_category.clone(),
             visible: state.visible,
             rms: Some(rms),

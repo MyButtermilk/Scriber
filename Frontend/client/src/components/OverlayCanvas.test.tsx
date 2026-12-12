@@ -10,6 +10,24 @@ import { DEFAULT_VISUALIZER_BAR_COUNT } from "@/lib/visualizer-settings";
 import { createOverlayMeter, ENERGY_WAVE_STRAND_COUNT } from "@/lib/native-overlay-visualizer";
 
 const stop = vi.hoisted(() => vi.fn());
+const desktop = vi.hoisted(() => ({
+  enabled: false,
+  listen: vi.fn(),
+  snapshot: vi.fn(),
+  socket: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: desktop.listen }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: desktop.snapshot }));
+vi.mock("@/lib/backend", () => ({
+  isTauriRuntime: () => desktop.enabled,
+  loadBackendBaseUrlFromTauri: async () => undefined,
+  setTrayRecordingState: async () => undefined,
+}));
+vi.mock("@/contexts/WebSocketContext", () => ({ useBackendSocket: desktop.socket }));
+vi.mock("@/lib/visualizer-settings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/visualizer-settings")>()),
+  loadVisualizerSettings: async () => ({ barCount: 48, overlayStyle: "bars" }),
+}));
 vi.mock("@/lib/live-mic-control", () => ({ requestLiveMicStop: stop }));
 vi.mock("@/i18n", () => ({ useI18n: () => ({ t: (label: string) => label }) }));
 
@@ -53,7 +71,11 @@ function drawingHarness(reducedMotion = false) {
   return { context, getContext, frame };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  desktop.enabled = false;
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("MicrophoneBlueFlame", () => {
   it("caps high-DPI rendering at 3 and high-refresh drawing at 60 fps, with rounded alpha composition", () => {
@@ -268,11 +290,64 @@ it("keeps the active overlay free of hidden animations and allows an explicit re
   });
   expect(stop).toHaveBeenCalledTimes(1);
   expect(view.getByRole("status")).toHaveTextContent("Try stopping again");
+  expect(view.container.querySelector("canvas")).toBeNull();
   expect(view.queryByText("private diagnostic detail")).toBeNull();
   await act(async () => fireEvent.click(button));
   expect(view.getByRole("status")).toHaveTextContent("Stopping…");
   fireEvent.click(button);
   expect(stop).toHaveBeenCalledTimes(2);
+  view.unmount();
+});
+
+it("offers a retry only after four seconds without a stop acknowledgement", async () => {
+  vi.useFakeTimers();
+  drawingHarness();
+  stop.mockReset().mockResolvedValue(undefined);
+  const view = showOverlay("recording");
+  const button = view.getByRole("button");
+  await act(async () => fireEvent.click(button));
+  expect(view.container.querySelector("canvas")).toBeNull();
+  act(() => vi.advanceTimersByTime(3999));
+  expect(button).toHaveAttribute("aria-disabled", "true");
+  act(() => vi.advanceTimersByTime(1));
+  expect(button).toHaveAccessibleName("Try stopping again");
+  expect(stop).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+it("keeps a pending stop on the visible session and discards late feedback for its successor", async () => {
+  drawingHarness();
+  desktop.enabled = true;
+  desktop.listen.mockResolvedValue(vi.fn());
+  const first = { mode: "recording", revision: 3, ownerId: "e35a0019-cfa6-4fef-a2cb-878c76f71356" };
+  const second = { ...first, revision: 6, ownerId: "5fcad1d2-a7f3-4f4a-b2b9-318034d8d194" };
+  desktop.snapshot.mockResolvedValue(first);
+  let reject!: () => void;
+  stop.mockReset().mockImplementationOnce(
+    () =>
+      new Promise((_resolve, fail) => {
+        reject = () => fail(new Error("delayed"));
+      }),
+  );
+  const view = render(<NativeRecordingOverlay />);
+  const button = await view.findByRole("button", { name: "Stop recording" });
+  const emit = desktop.listen.mock.calls.at(-1)![1];
+  fireEvent.click(button);
+  expect(stop).toHaveBeenCalledWith(first.ownerId);
+  act(() => {
+    emit({ payload: { ...first, revision: 4, rms: 0.3 } });
+    desktop.socket.mock.calls.at(-1)![0].onMessage({ type: "session_finished", sessionId: first.ownerId });
+  });
+  expect(button).toHaveAccessibleName("Stopping…");
+  act(() => emit({ payload: second }));
+  await act(async () => {
+    emit({ payload: first });
+    reject();
+  });
+  expect(view.queryByRole("status")).toBeNull();
+  expect(view.container.querySelector("canvas")).toBeInTheDocument();
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Stop recording" })));
+  expect(stop).toHaveBeenLastCalledWith(second.ownerId);
   view.unmount();
 });
 

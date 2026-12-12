@@ -4,7 +4,7 @@ export const componentTranslations = {
   Actions: "Aktionen",
   "Help with {{setting}}": "Hilfe zu {{setting}}",
   "Pause playback": "Wiedergabe pausieren",
-  "Try stopping again": "Stopp erneut versuchen",
+  "Try stopping again": "Erneut stoppen",
   "Retry playback": "Wiedergabe erneut versuchen",
   "Play audio": "Audio abspielen",
   "Back 15 seconds": "15 Sekunden zurück",

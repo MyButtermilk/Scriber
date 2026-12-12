@@ -2,7 +2,7 @@
 
 import "@/styles/dictation-overlay.css";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { isTauriRuntime, loadBackendBaseUrlFromTauri, setTrayRecordingState } from "@/lib/backend";
 import { requestLiveMicStop } from "@/lib/live-mic-control";
@@ -29,10 +29,18 @@ type OverlayEventPayload = {
   apiVersion?: string;
   renderer?: string;
   mode?: string;
+  ownerId?: string | null;
   errorCategory?: string | null;
   visible?: boolean;
   rms?: number;
   lastRms?: number;
+};
+
+type OverlayPresentation = {
+  mode: OverlayMode;
+  ownerId?: string;
+  revision?: number;
+  errorCategory?: string | null;
 };
 
 const PILL_RADIUS = PILL_HEIGHT / 2;
@@ -110,7 +118,7 @@ function devOverlayStyleFromLocation(): OverlayVisualizerStyle {
   return devOverlayStyleOverrideFromLocation() ?? DEFAULT_OVERLAY_VISUALIZER_STYLE;
 }
 
-function RecordingStop() {
+function RecordingSession({ ownerId, children }: { ownerId?: string; children: ReactNode }) {
   const { t } = useI18n();
   const [state, setState] = useState<"idle" | "sending" | "sent" | "retry">("idle");
   const pending = useRef(false);
@@ -131,7 +139,7 @@ function RecordingStop() {
     pending.current = true;
     setState("sending");
     try {
-      await requestLiveMicStop();
+      await requestLiveMicStop(ownerId);
       setState("sent");
     } catch {
       pending.current = false;
@@ -142,26 +150,34 @@ function RecordingStop() {
   const busy = state === "sending" || state === "sent";
   const label = state === "retry" ? t("Try stopping again") : busy ? t("Stopping…") : t("Stop recording");
   return (
-    <button
-      data-testid="native-recording-stop"
-      data-feedback={state !== "idle"}
-      type="button"
-      aria-label={label}
-      aria-disabled={busy}
-      onClick={stop}
-      className="native-recording-stop"
-    >
-      <span className="native-stop-icon" aria-hidden="true" />
-      {state !== "idle" && <span role="status">{label}</span>}
-    </button>
+    <>
+      {state === "idle" && children}
+      <button
+        data-testid="native-recording-stop"
+        data-feedback={state !== "idle"}
+        type="button"
+        aria-label={label}
+        aria-disabled={busy}
+        onClick={stop}
+        className="native-recording-stop"
+      >
+        <span className={busy ? "native-dictation-progress" : "native-stop-icon"} aria-hidden="true" />
+        {state !== "idle" && (
+          <span className="truncate" role="status">
+            {label}
+          </span>
+        )}
+      </button>
+    </>
   );
 }
 
 export default function NativeRecordingOverlay() {
   const { t } = useI18n();
   const [backendReady, setBackendReady] = useState(!isTauriRuntime());
-  const [mode, setMode] = useState<OverlayMode>(() => devOverlayModeFromLocation());
-  const [errorCategory, setErrorCategory] = useState<string | null>(null);
+  const [{ mode, errorCategory, ownerId, revision }, setPresentation] = useState<OverlayPresentation>(() => ({
+    mode: isTauriRuntime() ? "hidden" : devOverlayModeFromLocation(),
+  }));
   const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
   const [overlayVisualizerStyle, setOverlayVisualizerStyle] = useState<OverlayVisualizerStyle>(() =>
     devOverlayStyleFromLocation(),
@@ -205,41 +221,40 @@ export default function NativeRecordingOverlay() {
     (msg: ScriberWebSocketMessage) => {
       if (!acceptSessionMessage(msg)) return;
 
+      if (msg.type === "settings_updated") {
+        void refreshVisualizerSettings();
+        return;
+      }
+      if (msg.type === "audio_level") {
+        meter.setRms(msg.rms);
+        lastWsRmsAtRef.current = performance.now();
+        return;
+      }
+      if (msg.type === "session_started") meter.setRms(0);
+
+      // On desktop, only the shell knows which recording the visible window
+      // belongs to. An older WebSocket status cannot retarget its Stop button.
+      if (isTauriRuntime()) return;
       switch (msg.type) {
-        case "audio_level":
-          meter.setRms(msg.rms);
-          lastWsRmsAtRef.current = performance.now();
-          break;
         case "state":
         case "status":
-          if (msg.micStartPending) {
-            setMode("initializing");
+          if (msg.micStartPending || msg.recordingState === "initializing") {
+            setPresentation({ mode: "initializing" });
           } else if (msg.recordingState === "recording" || msg.listening) {
-            setMode("recording");
-          } else if (msg.recordingState === "initializing") {
-            setMode("initializing");
+            setPresentation({ mode: "recording", ownerId: msg.sessionId ?? undefined });
           } else if (msg.recordingState === "finalizing" || msg.transcribing) {
-            setMode("transcribing");
+            setPresentation({ mode: "transcribing" });
           }
           break;
         case "session_started":
-          meter.setRms(0);
-          setMode("initializing");
+          setPresentation({ mode: "initializing" });
           break;
         case "transcribing":
-          setMode("transcribing");
+          setPresentation({ mode: "transcribing" });
           break;
         case "session_finished":
         case "error":
-          // In the desktop runtime, only the native overlay event may hide the
-          // renderer. A terminal WebSocket message does not prove that the
-          // always-on-top native window has completed its physical hide.
-          if (!isTauriRuntime()) {
-            setMode("hidden");
-          }
-          break;
-        case "settings_updated":
-          void refreshVisualizerSettings();
+          setPresentation({ mode: "hidden" });
           break;
       }
     },
@@ -272,16 +287,24 @@ export default function NativeRecordingOverlay() {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     const acceptNativeState = createNativeOverlayStateGate();
-    void listen<OverlayEventPayload>("scriber-overlay-state", (event) => {
-      if (disposed || !acceptNativeState(event.payload)) return;
-      const wsRmsIsStale = performance.now() - lastWsRmsAtRef.current >= NATIVE_RMS_FALLBACK_AFTER_MS;
-      if (wsRmsIsStale && Number.isFinite(event.payload.rms)) {
-        meter.setRms(event.payload.rms);
+    let shownRevision: number | undefined;
+    function applyNativeState(payload: OverlayEventPayload) {
+      if (disposed || !acceptNativeState(payload)) return;
+      const rms = payload.rms ?? payload.lastRms;
+      if (performance.now() - lastWsRmsAtRef.current >= NATIVE_RMS_FALLBACK_AFTER_MS && Number.isFinite(rms)) {
+        meter.setRms(rms);
       }
-      const nextMode = modeFromNativeOverlayState(event.payload);
-      setMode((currentMode) => (currentMode === nextMode ? currentMode : nextMode));
-      setErrorCategory(nextMode === "error" ? (event.payload.errorCategory ?? null) : null);
-    })
+      // Level updates share a lifecycle revision and never need a React render.
+      if (payload.revision !== undefined && shownRevision === payload.revision) return;
+      shownRevision = payload.revision;
+      setPresentation({
+        mode: modeFromNativeOverlayState(payload),
+        ownerId: payload.ownerId ?? undefined,
+        revision: payload.revision,
+        errorCategory: payload.errorCategory,
+      });
+    }
+    void listen<OverlayEventPayload>("scriber-overlay-state", (event) => applyNativeState(event.payload))
       .then(async (cleanup) => {
         if (disposed) {
           cleanup();
@@ -295,13 +318,7 @@ export default function NativeRecordingOverlay() {
         try {
           const { invoke } = await import("@tauri-apps/api/core");
           const snapshot = await invoke<OverlayEventPayload>("native_overlay_renderer_ready");
-          if (disposed || !acceptNativeState(snapshot)) return;
-          if (Number.isFinite(snapshot.lastRms)) {
-            meter.setRms(snapshot.lastRms);
-          }
-          const nextSnapshotMode = modeFromNativeOverlayState(snapshot);
-          setMode(nextSnapshotMode);
-          setErrorCategory(nextSnapshotMode === "error" ? (snapshot.errorCategory ?? null) : null);
+          applyNativeState(snapshot);
         } catch (error) {
           console.debug("Native overlay renderer handshake failed.", error);
         }
@@ -365,15 +382,14 @@ export default function NativeRecordingOverlay() {
             }}
           >
             {mode === "recording" ? (
-              <>
+              <RecordingSession key={ownerId ?? revision} ownerId={ownerId}>
                 <RecordingVisualizer
                   active
                   meter={meter}
                   style={overlayVisualizerStyle}
                   barCount={visualizerBarCount}
                 />
-                <RecordingStop />
-              </>
+              </RecordingSession>
             ) : (
               <div role="status" className="native-recording-status">
                 {mode === "error" ? (

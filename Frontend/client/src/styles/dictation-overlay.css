@@ -52,7 +52,10 @@
   transition: opacity 110ms ease-in-out;
 }
 .native-recording-stop[data-feedback="true"] {
-  background: #101f2e;
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  gap: 0;
+  text-align: center;
 }
 .native-recording-stop[aria-disabled="true"] {
   cursor: wait;
