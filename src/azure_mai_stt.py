@@ -35,6 +35,7 @@ from pipecat.utils.time import time_now_iso8601
 
 from src.audio_prepare import PreparedProviderAudio
 from src.config import Config
+from src.core.media_progress import PartProgressCallback
 from src.core.provider_audio_formats import (
     AZURE_MAI_MAX_AUDIO_BYTES,
     AZURE_MAI_MAX_AUDIO_DURATION_MS,
@@ -256,6 +257,7 @@ async def transcribe_azure_mai_file_parts(
     custom_vocab: str | None = None,
     diarize: bool = False,
     on_progress: Callable[[str], None] | None = None,
+    on_part_progress: PartProgressCallback | None = None,
     timeout_secs: float = 900.0,
     raw_transport: AzureMaiRawTransport | None = None,
     checkpoint: Any = None,
@@ -314,6 +316,7 @@ async def transcribe_azure_mai_file_parts(
             ).hexdigest(),
         },
         transcribe=transcribe,
+        on_part_progress=on_part_progress,
         checkpoint=checkpoint,
         timeout_secs=timeout_secs,
         prepared_audio=prepared_audio,

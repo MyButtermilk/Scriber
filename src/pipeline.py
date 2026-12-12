@@ -27,6 +27,7 @@ from src.audio_prepare import (
 )
 from src.config import Config as Config
 from src.core.error_diagnostics import exception_diagnostics
+from src.core.media_progress import PartProgressCallback
 from src.core.provider_audio_formats import (
     SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
     AudioInputFormat,
@@ -302,6 +303,7 @@ class ScriberPipeline(
         on_silence_timeout: Callable[[], None] | None = None,
         on_capture_stopped: Callable[[], Awaitable[None]] | None = None,
         transcription_checkpoint: Any | None = None,
+        on_part_progress: PartProgressCallback | None = None,
     ):
         self.service_name = service_name
         self.on_status_change = on_status_change
@@ -316,6 +318,7 @@ class ScriberPipeline(
         self.on_text_injected = on_text_injected
         self.on_injection_marker = on_injection_marker
         self.on_progress = on_progress
+        self.on_part_progress = on_part_progress
         self.on_mic_ready = on_mic_ready
         self.on_last_audio_chunk_sent = on_last_audio_chunk_sent
         self.on_audio_start_marker = on_audio_start_marker

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -380,6 +381,52 @@ class _TranscriptArtifactAttemptsMixin:
 
     def require_attempt(self, attempt_id: str) -> AttemptRecord:
         return self._attempt_from_row(self._attempt_row(self._connect(), attempt_id))
+
+    def recent_file_timings(self, route: RouteSnapshotDraft) -> list[tuple[str, float]]:
+        """Bound the read before joining by indexed keys. Return no identifiers or content.
+
+        File attempts start after preparing the input and end at canonical commit.
+        YouTube attempts also include the download, so never use them as samples.
+        """
+        query = """
+            WITH recent AS MATERIALIZED (
+                SELECT id, transcript_id, workload, state, attempt_number, created_at, finished_at
+                FROM transcription_attempts ORDER BY rowid DESC LIMIT 64
+            )
+            SELECT t.duration, a.created_at, a.finished_at
+            FROM recent AS a
+            CROSS JOIN transcription_route_snapshots AS r ON r.attempt_id = a.id
+            CROSS JOIN transcripts AS t ON t.id = a.transcript_id
+            WHERE a.workload = 'file' AND a.attempt_number = 1 AND a.state = 'completed'
+              AND t.type = 'file' AND t.status = 'completed'
+              AND r.provider = ? AND r.model = ? AND r.transport = ? AND r.language = ?
+              AND r.response_shape = ? AND r.timestamp_mode = ? AND r.diarization_mode = ?
+              AND r.request_options_json = ? AND r.local_worker_manifest_json = ?
+            """
+        parameters = (
+            route.provider,
+            route.model,
+            route.transport,
+            route.language,
+            route.response_shape,
+            route.timestamp_mode,
+            route.diarization_mode,
+            _canonical_json(dict(route.request_options)),
+            _canonical_json(dict(route.local_worker_manifest)),
+        )
+        # A detached lookup must not occupy a worker for the normal write
+        # timeout. Only this worker owns and closes this one-shot reader.
+        uri = self._db_path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.0)) as reader:
+            rows = reader.execute(query, parameters).fetchall()
+        now = _now()
+        oldest = now - timedelta(days=30)
+        timings = []
+        for duration, start, finish in rows:
+            started, finished = _parse_iso(start), _parse_iso(finish)
+            if started and finished and oldest <= started < finished <= now:
+                timings.append((duration, (finished - started).total_seconds()))
+        return timings
 
     @staticmethod
     def _require_lease(row: sqlite3.Row, lease_owner: str, *, now: datetime) -> None:

@@ -17,6 +17,7 @@ from src.api.voice_component_routes import (
     VoiceEnrollmentLossHandler,
     VoiceEnrollmentUnavailable,
 )
+from src.core.media_progress import MediaProgress
 from src.core.provider_errors import ProviderTransportError
 from src.core.ws_contracts import state_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict, AudioAdmissionStore
@@ -67,6 +68,16 @@ class TranscriptRecord:
     _youtube_prefer_captions: bool | None = None
     _youtube_stt_provider_used: str = ""
     _persistence_failed: bool = False
+    # Kept outside to_public(), which is also used for durable parent writes.
+    _media_progress: MediaProgress = field(default_factory=MediaProgress, repr=False, compare=False)
+
+    @property
+    def media_progress_active(self) -> bool:
+        return (
+            self.type in ("file", "youtube")
+            and self.status == "processing"
+            and self.step not in ("Stopping...", "Cancellation pending", "Deleting")
+        )
 
     def content_text(self) -> str:
         if self._pending_content_segments:
@@ -198,6 +209,7 @@ class TranscriptRecord:
 
     def reset_transcription_attempt(self) -> None:
         """Discard provider output that belongs to an unsuccessful attempt."""
+        self._media_progress = MediaProgress()
         self.replace_content("")
         self.summary = ""
         self.summary_format = "markdown"

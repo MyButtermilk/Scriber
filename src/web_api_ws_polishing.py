@@ -351,6 +351,9 @@ class _WebApiWsPolishingMixin:
         if self._shutting_down or self._loop.is_closed():
             return
         event_type = str(payload.get("type") or "state")
+        if event_type == "transcript_progress":
+            # Concurrent imports must not evict each other's measurements.
+            event_type = f"transcript_progress:{payload['transcriptId']}"
         # Reinsert an updated type so dict order reflects the payload's latest
         # generation relative to other state-like event types.
         self._pending_control_payloads.pop(event_type, None)
@@ -371,6 +374,13 @@ class _WebApiWsPolishingMixin:
         while self._pending_control_payloads and not self._shutting_down:
             event_type = next(iter(self._pending_control_payloads))
             payload = self._pending_control_payloads.pop(event_type)
+            if payload.get("type") == "transcript_progress":
+                record = self._get_history_record(payload["transcriptId"])
+                if record is None or not record.media_progress_active:
+                    continue
+                current = record._media_progress.sample
+                if current is None or current.sampled_at != payload["progress"]["sampledAt"]:
+                    continue
             await self.broadcast(payload)
 
     def _on_control_broadcast_done(self, task: asyncio.Task) -> None:

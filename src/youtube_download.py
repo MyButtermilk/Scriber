@@ -90,6 +90,7 @@ class DownloadProgress:
         self.percent: float = 0.0
         self.downloaded_bytes: int = 0
         self.total_bytes: int = 0
+        self.total_is_estimate: bool = False
         self.speed: str = ""  # e.g., "1.5MiB/s"
         self.speed_bytes: float = 0.0  # bytes per second
         self.eta: str = ""  # e.g., "00:15"
@@ -773,6 +774,7 @@ async def download_youtube_audio(
                     eta = d.get("eta") or 0
 
                     progress.total_bytes = int(total)
+                    progress.total_is_estimate = bool(total and not d.get("total_bytes"))
                     progress.downloaded_bytes = int(downloaded)
                     progress.speed_bytes = float(speed) if speed else 0.0
                     progress.eta_seconds = int(eta) if eta else 0

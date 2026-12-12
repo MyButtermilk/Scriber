@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
+from datetime import datetime
+from typing import Any, get_args
+
+from src.core.media_progress import MediaPhase, MediaProgressSample
 
 
 class WSContractError(ValueError):
@@ -208,6 +211,20 @@ def error_event(
     if retryable is not None:
         payload["retryable"] = bool(retryable)
     return _optional_session(payload, session_id)
+
+
+def transcript_progress_event(
+    *, transcript_id: str, transcript_type: str, progress: MediaProgressSample
+) -> dict[str, Any]:
+    """A transient measurement, independent of durable history invalidation."""
+    return version_event_payload(
+        {
+            "type": "transcript_progress",
+            "transcriptId": transcript_id,
+            "transcriptType": transcript_type,
+            "progress": progress.public(),
+        }
+    )
 
 
 def history_updated_event(
@@ -547,6 +564,46 @@ def _require_number(payload: dict[str, Any], field: str, event_type: str) -> Non
         raise WSContractError(f"{event_type} event requires numeric '{field}'")
 
 
+def _validate_transcript_progress(payload: dict[str, Any]) -> None:
+    _require_string(payload, "transcriptId", "transcript_progress")
+    if payload.keys() - {"type", "apiVersion", "transcriptId", "transcriptType", "progress"}:
+        raise WSContractError("transcript_progress contains unsupported fields")
+    if not payload["transcriptId"].strip() or payload.get("transcriptType") not in ("file", "youtube"):
+        raise WSContractError("transcript_progress requires a File or YouTube transcript")
+    data = payload.get("progress")
+    if not isinstance(data, dict) or data.get("phase") not in get_args(MediaPhase):
+        raise WSContractError("transcript_progress requires a recognized phase")
+    if data.keys() - {
+        "phase",
+        "phaseStartedAt",
+        "sampledAt",
+        "unit",
+        "completed",
+        "total",
+        "etaSeconds",
+        "estimatedRemainingSeconds",
+    }:
+        raise WSContractError("transcript_progress contains unsupported metadata")
+    for key in ("phaseStartedAt", "sampledAt"):
+        try:
+            stamp = datetime.fromisoformat(data.get(key, ""))
+        except TypeError, ValueError:
+            raise WSContractError(f"transcript_progress requires ISO timestamp '{key}'") from None
+        if stamp.tzinfo is None:
+            raise WSContractError(f"transcript_progress requires timezone for '{key}'")
+    for key in ("completed", "total", "etaSeconds", "estimatedRemainingSeconds"):
+        if key in data and (type(data[key]) is not int or data[key] < (0 if key == "completed" else 1)):
+            raise WSContractError(f"transcript_progress has invalid '{key}'")
+    if {"unit", "completed", "total"} & data.keys():
+        unit = data.get("unit")
+        if "completed" not in data or (data["phase"], unit) not in (("download", "bytes"), ("transcribing", "parts")):
+            raise WSContractError("transcript_progress requires an appropriate unit and count")
+        if (unit == "parts" and "total" not in data) or ("total" in data and data["completed"] > data["total"]):
+            raise WSContractError("transcript_progress has inconsistent totals")
+    if "estimatedRemainingSeconds" in data and data["phase"] != "transcribing":
+        raise WSContractError("transcript_progress requires transcription for the overall estimate")
+
+
 def _validate_model_progress(payload: dict[str, Any], event_type: str) -> None:
     _require_string(payload, "modelId", event_type)
     _require_number(payload, "progress", event_type)
@@ -645,6 +702,8 @@ def validate_event_payload(payload: dict[str, Any]) -> None:
                 raise WSContractError(f"error event requires string '{field}' when present")
         if "retryable" in payload and not isinstance(payload.get("retryable"), bool):
             raise WSContractError("error event requires bool 'retryable' when present")
+    elif event_type == "transcript_progress":
+        _validate_transcript_progress(payload)
     elif event_type == "history_updated":
         for field in ("transcriptId", "transcriptType", "status", "step", "summaryStatus", "updatedAt", "reason"):
             if field in payload and not isinstance(payload.get(field), str):

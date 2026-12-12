@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from src.core.media_progress import PartProgressCallback
 from src.core.provider_errors import ProviderTransportError, provider_transport_error
 
 if TYPE_CHECKING:
@@ -43,6 +47,7 @@ async def transcribe_mp3_parts(
     max_duration_ms: int | None = None,
     target_audio_bytes: int | None = None,
     checkpoint: DurableTranscriptionCheckpoint | None = None,
+    on_part_progress: PartProgressCallback | None = None,
     request_start_managed: bool = False,
     timeout_secs: float = 900.0,
     prepared_audio: PreparedProviderAudio | None = None,
@@ -75,6 +80,20 @@ async def transcribe_mp3_parts(
         transcripts = []
         usage: dict[str, float] = {}
         fallback = False
+        measured_seconds = 0.0
+        measured_audio_ms = 0
+
+        def report_parts(completed: int, elapsed_audio_ms: int) -> None:
+            if on_part_progress is None or len(manifest.parts) <= 1:
+                return
+            remaining_ms = manifest.duration_ms - elapsed_audio_ms
+            eta = None
+            if measured_audio_ms and measured_seconds > 0 and remaining_ms > 0:
+                eta = math.ceil(measured_seconds * remaining_ms / measured_audio_ms)
+            # UI telemetry cannot change the paid request or its checkpoint.
+            with suppress(Exception):
+                on_part_progress(completed, len(manifest.parts), eta)
+
         async with mp3_audio_parts(
             source,
             max_audio_bytes=max_audio_bytes,
@@ -84,9 +103,13 @@ async def transcribe_mp3_parts(
         ) as parts:
             async for part in parts:
                 payload = await checkpoint.lookup(part.index) if checkpoint else None
+                reused = payload is not None
                 if payload is None:
+                    if part.index == 1 or measured_audio_ms == 0:
+                        report_parts(part.index - 1, part.core_start_ms)
                     if checkpoint and not request_start_managed:
                         await checkpoint.mark_started(part.index)
+                    started = monotonic()
                     try:
                         payload = await transcribe(part)
                         validate_part_result(provider, payload)
@@ -98,10 +121,14 @@ async def transcribe_mp3_parts(
                         raise
                     if checkpoint:
                         await checkpoint.save_success(part.index, payload)
+                    measured_seconds += monotonic() - started
+                    measured_audio_ms += part.core_end_ms - part.core_start_ms
                 else:
                     validate_part_result(provider, payload)
                 if part.count == 1:
                     return {**payload, "_scriberChunkCount": 1}
+                if not reused or part.index == part.count:
+                    report_parts(part.index, part.core_end_ms)
                 transcripts.append(
                     part_transcript_from_payload(
                         provider,

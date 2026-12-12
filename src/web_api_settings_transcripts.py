@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from src.api.transcript_routes import CancellationPersistenceUnavailable, SummaryOutcome
 from src.audio_devices import normalize_device_name
+from src.core.media_progress import MediaProgressSample
 from src.core.provider_capabilities import get_capabilities
 from src.core.provider_errors import provider_user_error
 from src.core.ws_contracts import local_polishing_model_progress_event
@@ -939,11 +941,31 @@ class _WebApiSettingsTranscriptsMixin:
     async def transcript_for_tray_copy(self, transcript_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._transcript_artifacts.read_for_tray_copy, transcript_id)
 
-    def _include_summary_owner(self, item: dict[str, Any]) -> None:
+    def _include_transcript_activity(self, item: dict[str, Any]) -> None:
+        # A search result may come from SQLite even for a running transcript.
+        # Overlay the current in-memory sample without persisting it.
+        media = item.get("type") in ("file", "youtube")
+        if media and item.get("status") == "processing":
+            record = self._get_history_record(item["id"])
+            if record and record.media_progress_active and record._media_progress.sample:
+                item["progress"] = record._media_progress.sample.public()
         # Pending is durable, the worker is process-local. A restart can
         # leave a retryable summary behind in both history and detail.
         if item.get("summaryStatus") == "pending":
             item["summaryRunning"] = self._summary_running(item["id"])
+            owner = self._summary_tasks.get(item["id"])
+            if media and item.get("status") == "completed" and owner is not None and not owner.done():
+                record = self._get_history_record(item["id"])
+                stamp = (
+                    record.summary_updated_at
+                    if record and record.summary_status == "pending"
+                    else item.get("summaryUpdatedAt")
+                )
+                try:
+                    started = datetime.fromisoformat(str(stamp)).astimezone(UTC).isoformat()
+                except ValueError, OverflowError, OSError:
+                    return
+                item["progress"] = MediaProgressSample("summary", started, started).public()
 
     async def list_transcripts(
         self,
@@ -999,7 +1021,7 @@ class _WebApiSettingsTranscriptsMixin:
             )
         items.extend(result.get("items", []))
         for item in items:
-            self._include_summary_owner(item)
+            self._include_transcript_activity(item)
         total = len(active) + int(result.get("total", 0))
         return {
             "items": items,
@@ -1067,5 +1089,5 @@ class _WebApiSettingsTranscriptsMixin:
             return None
         result = source.to_public(include_content=True) if isinstance(source, TranscriptRecord) else source
         result.update(fields)
-        self._include_summary_owner(result)
+        self._include_transcript_activity(result)
         return result

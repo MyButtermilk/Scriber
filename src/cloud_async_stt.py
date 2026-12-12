@@ -24,6 +24,7 @@ from loguru import logger
 from pipecat.transcriptions.language import Language
 
 from src.config import Config
+from src.core.media_progress import PartProgressCallback
 from src.core.provider_audio_formats import (
     OPENROUTER_MAI25_MAX_AUDIO_BYTES,
     OPENROUTER_MAI_STRUCTURED_MODELS,
@@ -974,6 +975,7 @@ async def transcribe_openrouter_file(
     language: Language | str | None,
     model: str = OPENROUTER_MAI_TRANSCRIBE_MODEL,
     on_progress: Callable[[str], None] | None = None,
+    on_part_progress: PartProgressCallback | None = None,
     timeout_secs: float = 900.0,
     request_word_timestamps: bool | None = None,
     checkpoint: Any = None,
@@ -1009,7 +1011,9 @@ async def transcribe_openrouter_file(
         def progress(message: str) -> None:
             report_progress(
                 on_progress,
-                f"Transcribing part {part.index} of {part.count}..." if part.count > 1 else message,
+                f"Transcribing part {part.index} of {part.count}..."
+                if part.count > 1 and not message.startswith("Waiting before retrying")
+                else message,
             )
 
         progress("Preparing audio...")
@@ -1070,6 +1074,7 @@ async def transcribe_openrouter_file(
             **({"enhanced_mode": True, "transcribe_style": "clean"} if model == _OPENROUTER_MAI25_MODEL else {}),
         },
         transcribe=transcribe,
+        on_part_progress=on_part_progress,
         checkpoint=checkpoint,
         request_start_managed=True,
         timeout_secs=timeout_secs,

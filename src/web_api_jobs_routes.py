@@ -780,6 +780,7 @@ class _WebApiJobsRoutesMixin:
         ):
             return None
         attempt_id = job.provider_result_attempt_id
+        self._publish_media_progress(rec, "finalizing")
         if not attempt_id:
             raise TranscriptPersistenceError("Durable provider result is missing its exact attempt binding")
         persisted = job.payload.get("executionRoute")
@@ -1158,6 +1159,7 @@ class _WebApiJobsRoutesMixin:
             rec.step = f"Retrying local completion in {retry_label}s ({attempts}/{self._job_max_attempts})"
             rec.updated_at = _wa().datetime.now().isoformat()
             rec.reset_transcription_attempt()
+            self._publish_media_progress(rec, "retrying", eta_seconds=retry_label or None)
             rec._persistence_failed = persistence_retry
             self._schedule_retry_scan(delay_seconds)
             self._emit_workflow_event(
@@ -1246,6 +1248,7 @@ class _WebApiJobsRoutesMixin:
         rec.step = f"Retrying in {retry_label}s ({attempts}/{self._job_max_attempts})"
         rec.updated_at = _wa().datetime.now().isoformat()
         rec.reset_transcription_attempt()
+        self._publish_media_progress(rec, "retrying", eta_seconds=retry_label or None)
         rec._persistence_failed = persistence_retry
         self._schedule_retry_scan(delay_seconds)
         self._emit_workflow_event(

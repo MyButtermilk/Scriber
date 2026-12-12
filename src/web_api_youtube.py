@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from src.transcript_artifacts import (
 )
 from src.web_api_models import TranscriptPersistenceError, TranscriptRecord
 from src.youtube_api import UNSUPPORTED_YOUTUBE_URL_MESSAGE, is_youtube_url_like
+from src.youtube_download import DownloadProgress
 
 
 def _wa() -> Any:
@@ -224,6 +226,7 @@ class _WebApiYoutubeMixin:
             return []
         rec.step = "Separating speakers locally..."
         rec.updated_at = _wa().datetime.now().isoformat()
+        self._publish_media_progress(rec, "speakers")
         await self._broadcast_history_updated(record=rec, reason="progress")
         try:
             segments, _turns = await self._speaker_diarizer.transcribe_with_fallback_speakers(
@@ -255,6 +258,119 @@ class _WebApiYoutubeMixin:
         if rendered:
             rec.replace_content(rendered)
         return segments
+
+    def _record_youtube_download_progress(self, rec: TranscriptRecord, progress: DownloadProgress) -> None:
+        """Keep the legacy step label and the structured measurement in sync on the loop."""
+        if progress.status == "finished":
+            step = "Download complete"
+            self._publish_media_progress(rec, "preparing")
+        elif progress.status == "retrying":
+            delay = f"{progress.retry_delay_seconds:g}"
+            step = f"Retrying audio download in {delay}s ({progress.retry_attempt}/{progress.retry_max_attempts})"
+            if rec.step == step:
+                return
+            self._publish_media_progress(rec, "retrying", eta_seconds=math.ceil(progress.retry_delay_seconds) or None)
+        elif progress.downloaded_bytes <= 0:
+            step = "Preparing audio download..."
+            self._publish_media_progress(rec, "download")
+        else:
+            completed = progress.downloaded_bytes
+            total = (
+                progress.total_bytes if not progress.total_is_estimate and progress.total_bytes >= completed else None
+            )
+            eta = progress.eta_seconds if progress.eta_seconds > 0 and completed != total else None
+            if not eta and total and completed < total and 0 < progress.speed_bytes < math.inf:
+                eta = math.ceil((total - completed) / progress.speed_bytes)
+            self._publish_media_progress(
+                rec, "download", unit="bytes", completed=completed, total=total, eta_seconds=eta
+            )
+            step = f"Downloading... {100 * completed // total}%" if total else "Downloading audio..."
+            if progress.speed:
+                step += f" • {progress.speed}"
+            if progress.eta and eta:
+                step += f" • ETA {progress.eta}"
+        rec.step = step
+        rec.updated_at = _wa().datetime.now().isoformat()
+        if progress.status == "retrying":
+            self._spawn_detached(
+                self._broadcast_history_updated(record=rec, reason="progress"),
+                name="youtube_download_progress_broadcast",
+            )
+
+    async def _youtube_audio_source(self, rec: TranscriptRecord, provider: str, out_dir: Path) -> Path:
+        """Reuse the frozen checkpoint source directly or report the actual download."""
+        job_id = self._job_ids_by_transcript.get(rec.id)
+        retained = await asyncio.to_thread(self._job_store.checkpoint_source_path, job_id) if job_id else None
+        if retained is not None:
+            if not retained.is_file():
+                raise ValueError("The original transcription source is no longer available")
+            return retained
+
+        rec.step = "Preparing audio download..."
+        rec.updated_at = _wa().datetime.now().isoformat()
+        self._publish_media_progress(rec, "download")
+        await self._broadcast_history_updated(record=rec, reason="progress")
+        self._emit_workflow_event(
+            message="YouTube download started",
+            event="youtube.download.started",
+            workflow="youtube",
+            stage="downloading",
+            component="youtube_download",
+            record=rec,
+            provider=provider,
+            milestone=True,
+            outcome="started",
+        )
+        started = _wa().time.monotonic()
+        owner = rec._media_progress
+        downloading = True
+        last_sample: float | None = None
+        retrying = False
+
+        def apply_progress(progress: DownloadProgress) -> None:
+            if downloading and rec.media_progress_active and rec._media_progress is owner:
+                self._record_youtube_download_progress(rec, progress)
+
+        def on_download_progress(progress: DownloadProgress) -> None:
+            # Throttle yt-dlp callbacks before they enter the controller loop.
+            nonlocal last_sample, retrying
+            if not downloading:
+                return
+            if progress.status == "downloading":
+                now = _wa().time.monotonic()
+                if last_sample is not None and now - last_sample < 0.25:
+                    return
+                if progress.downloaded_bytes <= 0 and not retrying:
+                    return  # The initial download phase has already been published.
+                retrying = False
+                if progress.downloaded_bytes > 0:
+                    last_sample = now
+            elif progress.status == "retrying":
+                last_sample = None
+                retrying = True
+            self._loop.call_soon_threadsafe(apply_progress, progress)
+
+        try:
+            audio_path = await self._await_with_timeout(
+                _wa().download_youtube_audio(rec.source_url, output_dir=out_dir, on_progress=on_download_progress),
+                timeout_seconds=self._timeout_seconds("SCRIBER_TIMEOUT_YOUTUBE_DOWNLOAD_SEC", 300.0),
+                timeout_label="YouTube download",
+            )
+        finally:
+            downloading = False
+        self._emit_workflow_event(
+            message="YouTube download completed",
+            event="youtube.download.completed",
+            workflow="youtube",
+            stage="download_done",
+            component="youtube_download",
+            record=rec,
+            provider=provider,
+            milestone=True,
+            duration_ms=(_wa().time.monotonic() - started) * 1000,
+            outcome="success",
+        )
+        return Path(audio_path)
 
     async def _run_youtube_transcription(
         self,
@@ -291,6 +407,7 @@ class _WebApiYoutubeMixin:
         if prefer_captions:
             rec.step = "Checking YouTube captions..."
             rec.updated_at = _wa().datetime.now().isoformat()
+            self._publish_media_progress(rec, "captions")
             await self._broadcast_history_updated(record=rec, reason="progress")
             captions_started = _wa().time.monotonic()
             try:
@@ -313,6 +430,7 @@ class _WebApiYoutubeMixin:
                     caption_error,
                 )
             if captions is not None and captions.cues:
+                self._publish_media_progress(rec, "finalizing")
                 rec.language = captions.language or rec.language
                 if captions.duration_seconds is not None:
                     rec.duration = _wa()._format_duration(captions.duration_seconds)
@@ -408,6 +526,7 @@ class _WebApiYoutubeMixin:
 
         attempt, owner, recovery = await self._begin_transcript_artifact_async(rec, route)
         if recovery is not None:
+            self._publish_media_progress(rec, "finalizing")
             content = await self._commit_transcript_artifact_async(
                 rec,
                 attempt=attempt,
@@ -452,88 +571,13 @@ class _WebApiYoutubeMixin:
         provider_result_received = False
         provider_result_attempt_id = ""
         provider_request_fence_persisted = False
-        rec.step = "Preparing audio download..."
-        rec.updated_at = _wa().datetime.now().isoformat()
-        await self._broadcast_history_updated(record=rec, reason="progress")
-        self._emit_workflow_event(
-            message="YouTube download started",
-            event="youtube.download.started",
-            workflow="youtube",
-            stage="downloading",
-            component="youtube_download",
-            record=rec,
-            provider=provider,
-            milestone=True,
-            outcome="started",
-        )
         source_asset_id = ""
         try:
-            download_started = _wa().time.monotonic()
-
-            # Track download progress with speed and ETA
-            last_broadcast_time = [0.0]  # Use list to allow mutation in closure
-
-            def on_download_progress(progress) -> None:
-                if workflow_phase != "downloading" or rec.status != "processing":
-                    return
-                now = _wa().time.monotonic()
-                # Throttle broadcasts to max 4 per second to avoid flooding
-                # BUT always allow "finished" status through to show 100%
-                if progress.status not in {"finished", "retrying"} and now - last_broadcast_time[0] < 0.25:
-                    return
-                last_broadcast_time[0] = now
-
-                # Build step message with speed and ETA
-                if progress.status == "finished":
-                    step = "Download complete"
-                elif progress.status == "retrying":
-                    delay = f"{progress.retry_delay_seconds:g}"
-                    step = (
-                        f"Retrying audio download in {delay}s ({progress.retry_attempt}/{progress.retry_max_attempts})"
-                    )
-                elif progress.downloaded_bytes <= 0:
-                    step = "Preparing audio download..."
-                elif progress.speed and progress.eta:
-                    step = f"Downloading... {progress.percent:.0f}% • {progress.speed} • ETA {progress.eta}"
-                elif progress.speed:
-                    step = f"Downloading... {progress.percent:.0f}% • {progress.speed}"
-                elif progress.percent > 0:
-                    step = f"Downloading... {progress.percent:.0f}%"
-                else:
-                    step = "Downloading audio..."
-
-                def apply_progress() -> None:
-                    if workflow_phase != "downloading" or rec.status != "processing":
-                        return
-                    rec.step = step
-                    rec.updated_at = _wa().datetime.now().isoformat()
-                    self._spawn_detached(
-                        self._broadcast_history_updated(record=rec, reason="progress"),
-                        name="youtube_download_progress_broadcast",
-                    )
-
-                self._loop.call_soon_threadsafe(apply_progress)
-
-            job_id = self._job_ids_by_transcript.get(rec.id)
-            retained_source = (
-                await asyncio.to_thread(self._job_store.checkpoint_source_path, job_id) if job_id else None
-            )
-            if retained_source is not None:
-                if not retained_source.is_file():
-                    raise ValueError("The original transcription source is no longer available")
-                audio_path = retained_source
-            else:
-                download_timeout = self._timeout_seconds("SCRIBER_TIMEOUT_YOUTUBE_DOWNLOAD_SEC", 300.0)
-                audio_path = await self._await_with_timeout(
-                    _wa().download_youtube_audio(
-                        rec.source_url,
-                        output_dir=out_dir,
-                        on_progress=on_download_progress,
-                    ),
-                    timeout_seconds=download_timeout,
-                    timeout_label="YouTube download",
-                )
-            audio_path = Path(audio_path)
+            audio_path = await self._youtube_audio_source(rec, provider, out_dir)
+            workflow_phase = "preparing"
+            rec.step = "Preparing transcription..."
+            rec.updated_at = _wa().datetime.now().isoformat()
+            self._publish_media_progress(rec, "preparing")
             probed_duration_seconds = await asyncio.to_thread(_wa()._probe_media_duration_seconds, audio_path)
             duration_seconds = _wa()._resolved_media_duration_seconds(probed_duration_seconds, rec.duration)
             if duration_seconds > 0.0:
@@ -559,22 +603,7 @@ class _WebApiYoutubeMixin:
                     )
                 )
                 route = await self._finalize_prepared_route(rec, route, prepared_audio)
-            workflow_phase = "preparing"
-            rec.step = "Preparing transcription..."
-            rec.updated_at = _wa().datetime.now().isoformat()
             await self._broadcast_history_updated(record=rec, reason="progress")
-            self._emit_workflow_event(
-                message="YouTube download completed",
-                event="youtube.download.completed",
-                workflow="youtube",
-                stage="download_done",
-                component="youtube_download",
-                record=rec,
-                provider=provider,
-                milestone=True,
-                duration_ms=(_wa().time.monotonic() - download_started) * 1000,
-                outcome="success",
-            )
 
             def on_transcription(text: str, is_final: bool) -> None:
                 if not is_final:
@@ -585,19 +614,7 @@ class _WebApiYoutubeMixin:
                     f"{len(text)} chars, buffered segments: {len(rec._pending_content_segments)}"
                 )
 
-            def on_progress(step: str) -> None:
-                if rec.status != "processing":
-                    return
-                rec.step = step
-                rec.updated_at = _wa().datetime.now().isoformat()
-                self._spawn_detached_threadsafe(
-                    lambda: self._broadcast_history_updated(record=rec, reason="progress"),
-                    name="youtube_transcription_progress_broadcast",
-                )
-
-            rec.step = "Transcribing..."
-            rec.updated_at = _wa().datetime.now().isoformat()
-            await self._broadcast_history_updated(record=rec, reason="progress")
+            on_progress, on_part_progress = self._media_provider_callbacks(rec, route, duration_seconds, attempt)
             transcribe_started = _wa().time.monotonic()
             self._emit_workflow_event(
                 message=f"YouTube transcription started ({provider})",
@@ -617,6 +634,7 @@ class _WebApiYoutubeMixin:
                 on_audio_level=None,
                 on_transcription=on_transcription,
                 on_progress=on_progress,
+                on_part_progress=on_part_progress,
                 enable_speaker_diarization=True,
                 execution_route=route.execution_route(),
                 direct_file_expected_duration_seconds=duration_seconds,
@@ -647,6 +665,7 @@ class _WebApiYoutubeMixin:
                 raise
 
             provider_result_received = True
+            self._publish_media_progress(rec, "finalizing")
             stage = self._provider_transcript(rec, provider, pipeline, duration_seconds)
             workflow_phase = "postprocessing"
             attempt = await self._persist_provider_stage_before_local_diarization_async(

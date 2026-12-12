@@ -102,6 +102,30 @@ Validate accepted authentication with a real download before reporting sign-in r
   resolution, and `executedRoute` must later match that selection. A successful
   caption run must never be reported as if the planned billable audio fallback
   executed.
+- File and YouTube progress belongs to the current in-memory attempt. Keep
+  status, summary ownership, cancellation, retry and paid-call fences authoritative.
+  Drop late callbacks after an attempt changes. A phase with no measurement has
+  no percentage or countdown. Report yt-dlp byte measurements at most four
+  times a second and omit an unverified total. For multipart STT, count a part
+  only after validation and any required durable checkpoint. Use elapsed time
+  for newly transcribed parts and their non-overlapping audio durations to
+  estimate remaining provider time. Reused parts count toward completion but
+  contribute no timing samples. Never poll a provider or persist an additional
+  checkpoint for progress. See [the transport contract](desktop-and-api.md#rest-and-websocket-contracts).
+- A separate estimate to canonical transcript completion excludes any summary.
+  On first attempts only, a read-only worker reads the latest 64 attempts
+  before indexed joins. It skips busy databases and discards results after
+  250 ms. It selects successful first File attempts from the past 30 days
+  with matching frozen provider, model, transport, language, response, timing,
+  diarization and request options. A File attempt spans the provider and local
+  finalization after input preparation. YouTube attempts include download time
+  and cannot supply samples.
+  Either workflow may use comparable File timings once its audio is ready.
+  Scale timings for recordings within 20% of the current duration. Require
+  at least three samples and at least 75% of candidates within 25% of the
+  median, then use the median of those inliers. Missing, stale, inconsistent
+  or unavailable evidence leaves this estimate absent. This lookup reads no
+  transcript text, filenames or source URLs and creates no new durable data.
 - Direct aiohttp provider calls created by the production controller share one
   `ProviderHttpTransport` on the owning asyncio event loop. Keep its bounded
   Happy-Eyeballs/DNS/connection pool and close it during backend shutdown.

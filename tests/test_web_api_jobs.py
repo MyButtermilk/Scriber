@@ -4917,6 +4917,7 @@ async def test_youtube_captions_skip_audio_download_and_stt_provider(monkeypatch
 async def test_youtube_audio_status_is_truthful_before_bytes_and_during_403_retry(
     monkeypatch,
     tmp_path,
+    isolated_youtube_database,
 ):
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._downloads_dir = tmp_path / "downloads"
@@ -4962,11 +4963,11 @@ async def test_youtube_audio_status_is_truthful_before_bytes_and_during_403_retr
     ):
         await ctl._run_youtube_transcription(rec, provider="soniox")
 
-    assert observed_steps[:3] == [
-        "Preparing audio download...",
+    assert observed_steps[:2] == [
         "Preparing audio download...",
         "Retrying audio download in 2s (1/3)",
     ]
+    assert observed_steps.count("Preparing audio download...") == 1
     assert "Downloading audio..." not in observed_steps
     assert rec.status == "failed"
     assert rec.step == "Failed"

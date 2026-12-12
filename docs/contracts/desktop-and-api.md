@@ -313,11 +313,29 @@
 - WebSocket events are versioned with `apiVersion`. The app and recording
   overlay each own their connection. Ignore stale callbacks after a token
   change. Only the app reports frontend readiness.
-- `useSharedWebSocket` delivers lifecycle events by default. Meter consumers
-  opt into `audio_level` or `meeting_audio_level`. The low-level `subscribe`
-  API still receives both by default. Refresh cached histories and details
+- `useSharedWebSocket` delivers lifecycle events by default. Consumers opt
+  into `audio_level`, `meeting_audio_level` or `transcript_progress`. The
+  low-level `subscribe` API receives all three by default. The main app
+  subscribes to transcript progress. Refresh cached histories and details
   after reconnect so missed changes do not leave a stale transcript.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
+- Active File and YouTube history, search and detail responses may include
+  `progress`. Each sample fully replaces the previous one. It contains `phase`
+  (`captions`, `download`, `preparing`, `uploading`, `transcribing`, `finalizing`,
+  `speakers`, `retrying` or `summary`) and UTC ISO timestamps `phaseStartedAt`
+  and `sampledAt`. Optional `unit` and `completed` describe downloaded `bytes`
+  or completed `parts`. Include `total` only when known. `etaSeconds` covers
+  the current phase only, including the delay until a scheduled retry.
+  `estimatedRemainingSeconds` covers time to the transcript during transcription.
+  Subtract the time since `sampledAt` once. Expiration never means success.
+  [Provider measurements](providers-and-media.md#provider-requests-and-media-processing)
+  explain when each estimate is available.
+- The versioned `transcript_progress` event carries `transcriptId`,
+  `transcriptType` and that same snapshot. Coalesce pending sends per transcript.
+  Update only the running item without invalidating queries per sample. Keep
+  `history_updated` for lifecycle changes and active summary ownership. Ignore
+  superseded samples and clear them on cancellation, deletion or a terminal
+  status. A pending summary only shows progress with a live worker.
 - `/api/health`, `/api/runtime`, and frontend-ready payloads are versioned and
   validated through `src/core/rest_contracts.py`.
 - Add or update contract tests when changing payload shape.
