@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronDown, Pencil, Play, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -234,7 +234,9 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   segments,
   search,
   activeSegmentId,
-  focusSegmentId,
+  focusTarget,
+  onResumeLive,
+  filtering,
   followPlayback,
   onFollowPlaybackChange,
   hasPlayableAudio,
@@ -250,7 +252,9 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   segments: DisplayMeetingSegment[];
   search: string;
   activeSegmentId: string | null;
-  focusSegmentId: string | null;
+  focusTarget: { id: string } | null;
+  onResumeLive: () => void;
+  filtering: boolean;
   followPlayback: boolean;
   onFollowPlaybackChange: (follow: boolean) => void;
   hasPlayableAudio: boolean;
@@ -267,6 +271,7 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   const scrollRef = useRef<HTMLDivElement>(null);
   const programmaticScrollRef = useRef(false);
   const [followLatest, setFollowLatest] = useState(true);
+  const alignedEnd = useRef(0);
   const [editingId, setEditingId] = useState("");
   const [draft, setDraft] = useState("");
   const beginEdit = useCallback((segment: DisplayMeetingSegment) => {
@@ -277,7 +282,10 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     setEditingId("");
     setDraft("");
   }, []);
-  const segmentIndexes = useMemo(() => new Map(segments.map((segment, index) => [segment.id, index])), [segments]);
+  const segmentIndexes = useMemo(
+    () => (hasPlayableAudio ? new Map(segments.map((segment, index) => [segment.id, index])) : null),
+    [hasPlayableAudio, segments],
+  );
   const getItemKey = useCallback((index: number) => segments[index]?.id ?? index, [segments]);
   const virtualizer = useVirtualizer({
     count: segments.length,
@@ -286,16 +294,37 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     overscan: 8,
     getItemKey,
   });
-  const scrollToLatest = useCallback(() => {
-    if (segments.length === 0) return;
-    virtualizer.scrollToIndex(segments.length - 1, { align: "end" });
+  const listHeight = virtualizer.getTotalSize();
+  const followLive = isLive && followLatest && !filtering;
+  // Row heights and the viewport can change independently. A small resize
+  // doesn't necessarily change the virtual range or cause another render.
+  useLayoutEffect(() => {
     const viewport = scrollRef.current;
-    if (viewport) viewport.scrollTop = viewport.scrollHeight;
-  }, [segments.length, virtualizer]);
+    const rows = viewport?.firstElementChild;
+    if (!followLive || !viewport || !rows) return;
+    // Do not also compensate for row resizes above the viewport. That
+    // adjustment can look like a manual scroll when the text rewraps.
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+    const align = () => {
+      alignedEnd.current = viewport.scrollHeight - viewport.clientHeight;
+      viewport.scrollTop = alignedEnd.current;
+    };
+    // Supersede any pending jump to a search result when leaving search.
+    virtualizer.scrollToEnd();
+    const observer = new ResizeObserver(align);
+    observer.observe(viewport);
+    observer.observe(rows);
+    return () => {
+      observer.disconnect();
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+    };
+  }, [followLive, virtualizer]);
   const scrollToSegment = useCallback(
     (segmentId: string) => {
-      const index = segmentIndexes.get(segmentId);
-      if (index === undefined) return;
+      const index = segmentIndexes
+        ? segmentIndexes.get(segmentId)
+        : segments.findIndex((segment) => segment.id === segmentId);
+      if (index === undefined || index < 0) return;
       programmaticScrollRef.current = true;
       virtualizer.scrollToIndex(index, { align: "center" });
       window.requestAnimationFrame(() => {
@@ -304,44 +333,46 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
         });
       });
     },
-    [segmentIndexes, virtualizer],
+    [segments, segmentIndexes, virtualizer],
   );
   useEffect(() => {
-    if (!isLive) setFollowLatest(true);
-  }, [isLive]);
-  useEffect(() => {
-    if (!isLive || !followLatest || search.trim() || editingId || segments.length === 0) return;
-    let settledFrame = 0;
-    const layoutFrame = window.requestAnimationFrame(() => {
-      scrollToLatest();
-      settledFrame = window.requestAnimationFrame(scrollToLatest);
-    });
-    return () => {
-      window.cancelAnimationFrame(layoutFrame);
-      if (settledFrame) window.cancelAnimationFrame(settledFrame);
-    };
-  }, [editingId, followLatest, isLive, scrollToLatest, search, segments]);
-  useEffect(() => {
-    if (focusSegmentId) scrollToSegment(focusSegmentId);
-  }, [focusSegmentId, scrollToSegment]);
+    if (!isLive || filtering) setFollowLatest(true);
+  }, [isLive, filtering]);
+  const lastJump = useRef<typeof focusTarget>(null);
+  useLayoutEffect(() => {
+    // Fulfil the command against the list it was issued for, once. New
+    // speech, filtering and measurement can all replace the index lookup.
+    if (!focusTarget || lastJump.current === focusTarget) return;
+    lastJump.current = focusTarget;
+    if (isLive && !filtering) setFollowLatest(false);
+    scrollToSegment(focusTarget.id);
+  }, [focusTarget, filtering, isLive, scrollToSegment]);
   useEffect(() => {
     if (!editingId && !isLive && followPlayback && activeSegmentId) scrollToSegment(activeSegmentId);
   }, [activeSegmentId, editingId, followPlayback, isLive, scrollToSegment]);
   return (
-    <div className="relative">
+    <div className="meeting-transcript-frame relative">
       <div
         ref={scrollRef}
         className="meeting-transcript-scroll"
         aria-label={t("Meeting transcript segments")}
-        onScroll={(event) => {
+        onScrollCapture={(event) => {
           if (!isLive && followPlayback && !programmaticScrollRef.current) onFollowPlaybackChange(false);
-          if (!isLive || search.trim()) return;
+          if (!isLive || filtering) return;
           const element = event.currentTarget;
-          const atLatest = element.scrollHeight - element.clientHeight - element.scrollTop <= 40;
-          setFollowLatest((current) => (current === atLatest ? current : atLatest));
+          // A resize can clamp the scroll position before ResizeObserver
+          // runs. Only a change within the aligned range is a manual scroll.
+          const end = element.scrollHeight - element.clientHeight;
+          const atLatest = end - element.scrollTop <= 40;
+          if (!followLatest && atLatest) {
+            onResumeLive();
+            setFollowLatest(true);
+          } else if (followLatest && !atLatest && end === alignedEnd.current) {
+            setFollowLatest(false);
+          }
         }}
       >
-        <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+        <div className="relative w-full" style={{ height: listHeight }}>
           {virtualizer.getVirtualItems().map((virtualRow) => {
             const segment = segments[virtualRow.index];
             if (!segment) return null;
@@ -379,14 +410,14 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
           })}
         </div>
       </div>
-      {isLive && !search.trim() && !followLatest && (
+      {isLive && !filtering && !followLatest && (
         <Button
           type="button"
           size="sm"
           className="absolute bottom-3 right-4 h-8 rounded-full px-3 text-[11px] shadow-lg active:scale-[0.97]"
           onClick={() => {
+            onResumeLive();
             setFollowLatest(true);
-            scrollToLatest();
           }}
         >
           <ChevronDown className="mr-1.5 h-3.5 w-3.5" />

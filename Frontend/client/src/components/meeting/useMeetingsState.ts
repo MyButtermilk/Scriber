@@ -71,8 +71,6 @@ export function useMeetingsState(selectedId: string) {
   const queryClient = useQueryClient();
   const { isConnected: meetingWsConnected } = useWebSocketContext();
   const [title, setTitle] = useState("");
-  const [editingMeetingTitle, setEditingMeetingTitle] = useState(false);
-  const [meetingTitleDraft, setMeetingTitleDraft] = useState("");
   const [selectedCalendarEventId, setSelectedCalendarEventId] = useState("");
   const [calendarSelectionNeedsReview, setCalendarSelectionNeedsReview] = useState(false);
   const calendarSelectionInitializedRef = useRef(false);
@@ -92,8 +90,8 @@ export function useMeetingsState(selectedId: string) {
   const [transcriptSearch, setTranscriptSearch] = useState("");
   const [reviewSpeakerId, setReviewSpeakerId] = useState("");
   const [reviewTimeRange, setReviewTimeRange] = useState<ReviewTimeRange>("all");
-  const [reviewMatchId, setReviewMatchId] = useState<string | null>(null);
-  const [reviewFocusSegmentId, setReviewFocusSegmentId] = useState<string | null>(null);
+  // A new request can intentionally revisit the same passage.
+  const [reviewTarget, setReviewTarget] = useState<{ id: string } | null>(null);
   const [followPlayback, setFollowPlayback] = useState(true);
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
   const [reprocessDialogOpen, setReprocessDialogOpen] = useState(false);
@@ -384,8 +382,7 @@ export function useMeetingsState(selectedId: string) {
     setLastExport(null);
     setReviewSpeakerId("");
     setReviewTimeRange("all");
-    setReviewMatchId(null);
-    setReviewFocusSegmentId(null);
+    setReviewTarget(null);
     setFollowPlayback(true);
     fallbackNoticeToastRef.current = "";
     setEmailDialogOpen(false);
@@ -404,8 +401,6 @@ export function useMeetingsState(selectedId: string) {
     setChatAnswer(null);
     setTranscriptSearch("");
     setRetryFinalProvider("");
-    setEditingMeetingTitle(false);
-    setMeetingTitleDraft("");
   }, [chatQuestionStore, selectedId]);
 
   useEffect(() => {
@@ -629,10 +624,6 @@ export function useMeetingsState(selectedId: string) {
     meetingWsConnected,
     title,
     setTitle,
-    editingMeetingTitle,
-    setEditingMeetingTitle,
-    meetingTitleDraft,
-    setMeetingTitleDraft,
     selectedCalendarEventId,
     setSelectedCalendarEventId,
     calendarSelectionNeedsReview,
@@ -659,10 +650,8 @@ export function useMeetingsState(selectedId: string) {
     setReviewSpeakerId,
     reviewTimeRange,
     setReviewTimeRange,
-    reviewMatchId,
-    setReviewMatchId,
-    reviewFocusSegmentId,
-    setReviewFocusSegmentId,
+    reviewTarget,
+    setReviewTarget,
     followPlayback,
     setFollowPlayback,
     emailDialogOpen,

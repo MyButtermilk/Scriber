@@ -3,8 +3,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import { MeetingNotesEditor } from "./MeetingNotesEditor";
-import { formatOffset, processingComponentLabel, processingComponentModeLabel } from "./meeting-helpers";
+import { MeetingNotesEditor, MeetingNoteList } from "./MeetingNotesEditor";
+import { processingComponentLabel, processingComponentModeLabel } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
 
 export function MeetingDetailSidebar({ ctrl }: { ctrl: MeetingsController }) {
@@ -49,16 +49,7 @@ export function MeetingDetailSidebar({ ctrl }: { ctrl: MeetingsController }) {
             <h3 className="text-sm font-semibold">{t("Live notes")}</h3>
           </div>
           <MeetingNotesEditor autosave={ctrl.noteAutosave} />
-          <div className="mt-5 space-y-2">
-            {detail.notes
-              .filter((savedNote) => savedNote.id !== "workspace")
-              .map((savedNote) => (
-                <div key={savedNote.id} className="rounded-xl bg-muted/60 px-3 py-2.5">
-                  <p className="text-xs font-medium text-primary">{formatOffset(savedNote.atMs)}</p>
-                  <p className="mt-1 text-sm leading-5">{savedNote.body}</p>
-                </div>
-              ))}
-          </div>
+          <MeetingNoteList notes={detail.notes} onPlay={ctrl.playNote} />
         </section>
       )}
       <details className="group rounded-xl border border-border/60 bg-background/35">

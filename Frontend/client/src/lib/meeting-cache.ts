@@ -301,6 +301,9 @@ export function applyMeetingNoteEvent(queryClient: QueryClient, meetingId: strin
   queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) => {
     if (!current) return current;
     const index = current.notes.findIndex((item) => item.id === note.id);
+    // Writer generations are scoped to one client. Use server time across
+    // writers when HTTP and websocket delivery reach us out of order.
+    if (index >= 0 && Date.parse(note.updatedAt) < Date.parse(current.notes[index].updatedAt)) return current;
     const notes =
       index >= 0
         ? current.notes.map((item, itemIndex) => (itemIndex === index ? note : item))

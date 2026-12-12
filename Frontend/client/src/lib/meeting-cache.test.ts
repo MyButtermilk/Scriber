@@ -333,6 +333,8 @@ test("note events patch only the detail and preserve ephemeral speaker suggestio
   client.setQueryData(["/api/meetings", "a", "speaker-assignments"], assignments);
 
   applyMeetingNoteEvent(client, "a", note);
+  // A delayed socket event for the previous save must not undo the current one.
+  applyMeetingNoteEvent(client, "a", { ...note, updatedAt: note.createdAt, body: "Outdated note" });
 
   assert.equal(client.getQueryData<MeetingDetail>(["/api/meetings", "a"])?.notes[0].body, "Updated note");
   assert.deepEqual(

@@ -39,6 +39,7 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
     <div
       className="app-page-shell meetings-page"
       data-meeting-view={selectedId ? "detail" : "setup"}
+      data-live-meeting={capturing || undefined}
       data-page-accent="meetings"
       data-page-shell="meetings"
       data-websocket-connected={meetingWsConnected ? "true" : "false"}

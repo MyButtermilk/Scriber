@@ -60,6 +60,7 @@ vi.mock("@tanstack/react-virtual", () => {
     getVirtualItems: () => [0, 1, 2].map((index) => ({ index, start: index * 88 })),
     measureElement: () => undefined,
     scrollToIndex: observed.scrollToIndex,
+    scrollToEnd: vi.fn(),
   };
   return {
     useVirtualizer: (options: { getItemKey: (index: number) => string | number }) => {
@@ -421,7 +422,7 @@ function samplePlayers(ready = true) {
     seekable: { value: { length: 1, start: () => 0, end: () => 30 } },
   });
   fireEvent.durationChange(audio);
-  fireEvent.click(screen.getByText("Speaker names and samples"));
+  fireEvent.click(screen.getByRole("button", { name: "Speaker names and samples" }));
   const mixButtons = screen.getAllByText("Meeting sample").map((node) => node.closest("button")!);
   const savedButtons = screen.getAllByText("Saved sample").map((node) => node.closest("button")!);
   return { audio, mixButtons, savedButtons, samples, play, unmount };
@@ -702,6 +703,73 @@ it("keeps unfiltered match navigation and restores all rows after clearing a fil
   expect(screen.getByText("Review passage 2")).toBeInTheDocument();
 });
 
+it("treats a match jump as a single action when live speech arrives, including a repeated Enter", async () => {
+  const detail = { ...meeting(), state: "recording" as const, audioAssets: [] };
+  renderMeeting(detail);
+  const search = screen.getByTestId("meeting-review-search");
+  fireEvent.change(search, { target: { value: "passage" } });
+  observed.scrollToIndex.mockClear();
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(observed.scrollToIndex).toHaveBeenLastCalledWith(0, { align: "center" });
+  act(() => {
+    const next = { ...detail.segments[2], id: "segment-3", sequence: 3, startMs: 30_000, endMs: 39_000 };
+    client.setQueryData(["/api/meetings", detail.id], { ...detail, segments: [...detail.segments, next] });
+  });
+  await screen.findByText("1 of 4");
+  expect(observed.scrollToIndex).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(observed.scrollToIndex).toHaveBeenCalledTimes(2);
+  fireEvent.change(search, { target: { value: "" } });
+  expect(screen.getByTestId("meeting-review-match-count")).toHaveTextContent("4 of 4");
+});
+
+it("opens only one of filters and speaker names at a time and returns focus on Escape", () => {
+  const detail = meeting();
+  detail.speakers = [
+    {
+      id: "speaker-1",
+      meetingId: detail.id,
+      label: "Anna",
+      displayName: "Anna",
+      sourceHint: "microphone",
+      profileId: null,
+      confidence: 1,
+      createdAt: detail.createdAt,
+      updatedAt: detail.updatedAt,
+    },
+  ];
+  renderMeeting({ ...detail, state: "recording", audioAssets: [] });
+  const filter = screen.getByRole("button", { name: "Filters" });
+  const names = screen.getByRole("button", { name: "Speaker names" });
+  expect(screen.queryByTestId("meeting-speaker-name-speaker-1")).toBeNull();
+  fireEvent.click(filter);
+  fireEvent.click(names);
+  expect(filter).toHaveAttribute("aria-expanded", "false");
+  expect(names).toHaveAttribute("aria-expanded", "true");
+  expect(screen.queryByText("Meeting sample")).toBeNull();
+  fireEvent.keyDown(screen.getByTestId("meeting-speaker-name-speaker-1"), { key: "Escape" });
+  expect(names).toHaveFocus();
+  expect(names).toHaveAttribute("aria-expanded", "false");
+});
+
+it("keeps active time filters discoverable, handles empty results and restores the transcript", () => {
+  renderMeeting();
+  const filters = screen.getByRole("button", { name: "Filters" });
+  fireEvent.click(filters);
+  const range = screen.getByRole("combobox", { name: "Filter transcript by time" });
+  fireEvent.change(range, { target: { value: "after-60" } });
+  expect(screen.getByText("No passages match these filters.")).toBeInTheDocument();
+  expect(screen.queryByText(/No transcript text matches/)).toBeNull();
+  fireEvent.keyDown(range, { key: "Escape" });
+  expect(filters).toHaveFocus();
+  expect(filters).toHaveAttribute("aria-expanded", "false");
+  expect(filters).toHaveTextContent("1");
+  fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+  expect(screen.getByTestId("meeting-review-search")).toHaveFocus();
+  expect(screen.getByText("Review passage 2")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Reset filters" })).toBeNull();
+});
+
 it("typing a meeting question renders only the composer and keeps the draft across views", async () => {
   renderMeeting();
   fireEvent.click(screen.getByTestId("meeting-workspace-tab-chat"));
@@ -858,9 +926,20 @@ it("shows the imports block only while imports need attention and counts meeting
   const inbox = await screen.findByTestId("meeting-import-inbox");
   expect(inbox).toHaveTextContent("Imports");
   expect(inbox).toHaveTextContent("Weekly sync recording");
+  expect(inbox).not.toHaveTextContent("Continues after you restart Scriber");
   const updated = inbox.querySelector("time")!;
   expect(updated).toHaveAttribute("datetime", "2026-10-01T12:05:00Z");
   expect(updated.getAttribute("title")).toBeTruthy();
+});
+
+it("limits restart guidance to the specific durable import in a mixed inbox", () => {
+  const jobs = (["received", "receiving", "cancel_requested", "canceled", "failed"] as const).map((state, index) =>
+    importJob({ id: String(index), state, title: "Import " + index, status: state }),
+  );
+  client.setQueryData(MEETING_IMPORTS_QUERY_KEY, { apiVersion: "1", items: jobs, total: jobs.length, limit: 24 });
+  renderMeeting();
+  const guidance = screen.getByText("Continues after you restart Scriber");
+  expect(guidance.closest("article")).toHaveTextContent("Import 0");
 });
 
 it("hides the ready state in history rows but keeps deviating states and accessible names", () => {
@@ -894,6 +973,60 @@ it("shows store-generated titles as untitled without changing the stored title",
   expect(client.getQueryData<MeetingDetail>(["/api/meetings", "meeting-1"])?.title).toBe("Meeting 2026-10-01");
 });
 
+it("cancels a title edit with Escape and keeps typing local to the title", () => {
+  renderMeeting();
+  fireEvent.click(screen.getByTestId("meeting-title-edit"));
+  const field = screen.getByTestId("meeting-title-input");
+  observed.i18nReads = 0;
+  for (const value of ["A", "Ab", "Abc"]) fireEvent.change(field, { target: { value } });
+  expect(observed.i18nReads).toBeLessThan(10);
+  fireEvent.keyDown(field, { key: "Escape" });
+  expect(screen.getByTestId("meeting-title-edit")).toHaveFocus();
+  expect(screen.getByTestId("meeting-detail-title")).toHaveTextContent("Review meeting-1");
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+});
+
+it("keeps a second title editable during a late save and ignores an older title response", async () => {
+  const first = meeting("first");
+  const next = meeting("next");
+  const view = renderMeeting(first);
+  let resolve!: (response: Response) => void;
+  observed.apiRequest.mockImplementationOnce(
+    () =>
+      new Promise<Response>((done) => {
+        resolve = done;
+      }),
+  );
+  fireEvent.click(screen.getByTestId("meeting-title-edit"));
+  fireEvent.change(screen.getByTestId("meeting-title-input"), { target: { value: "Outdated title" } });
+  fireEvent.click(screen.getByTestId("meeting-title-save"));
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledTimes(1));
+  client.setQueryData(["/api/meetings", next.id], next);
+  client.setQueryData(["/api/meetings", next.id, "deliveries"], { items: [] });
+  client.setQueryData(["/api/meetings", first.id], {
+    ...first,
+    title: "Newer title",
+    updatedAt: "2026-10-04T12:00:00Z",
+  });
+  view.rerender(
+    <QueryClientProvider client={client}>
+      <LocaleProvider>
+        <Meetings params={{ id: next.id }} />
+      </LocaleProvider>
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByTestId("meeting-title-edit"));
+  const field = screen.getByTestId("meeting-title-input");
+  expect(field).toBeEnabled();
+  fireEvent.change(field, { target: { value: "Draft for the second meeting" } });
+  await act(async () =>
+    resolve(Response.json({ ...first, title: "Outdated title", updatedAt: "2026-10-02T12:00:00Z" })),
+  );
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(screen.getByTestId("meeting-title-input")).toHaveValue("Draft for the second meeting");
+  expect(client.getQueryData<MeetingDetail>(["/api/meetings", first.id])?.title).toBe("Newer title");
+});
+
 it("filters loaded meeting titles, restores the list on Escape and never deletes active audio", () => {
   const active = { ...meeting("meeting-open"), state: "recording" as const, title: "Budgetrunde" };
   seedHistory([active, { ...meeting("meeting-other"), title: "Workshop" }]);
@@ -911,6 +1044,89 @@ it("filters loaded meeting titles, restores the list on Escape and never deletes
   fireEvent.keyDown(search, { key: "Escape" });
   expect(screen.getByText("Workshop")).toBeInTheDocument();
   expect(search).toHaveFocus();
+});
+
+it("only confirms fresh, complete audio saves and treats a paused meeting separately", async () => {
+  const startedAt = new Date(Date.now() - 181_000).toISOString();
+  const detail = {
+    ...meeting(),
+    state: "recording" as const,
+    audioAssets: [],
+    startedAt,
+    aecEnabled: true,
+    transcriptionMode: "live_final" as const,
+  };
+  const save: MeetingDetail["transcriptCheckpoints"][number] = {
+    id: "save",
+    meetingId: detail.id,
+    sequence: 6,
+    cutoffMs: 180_000,
+    segmentCount: 3,
+    sources: ["microphone", "system"],
+    frontiers: {},
+    commitOrdinal: 5,
+    snapshotSha256: "hash",
+    createdAt: startedAt,
+    updatedAt: new Date().toISOString(),
+  };
+  const { container } = renderMeeting(detail);
+  expect(screen.getByText("First save not yet confirmed")).toBeVisible();
+  const show = async (checkpoint: typeof save, status: string, paused = false) => {
+    act(() => {
+      client.setQueryData(["/api/meetings", detail.id], {
+        ...detail,
+        state: paused ? "paused" : "recording",
+        transcriptCheckpoints: [checkpoint],
+      });
+    });
+    await waitFor(() => expect(container.querySelector(".meeting-checkpoint")).toHaveAttribute("data-save", status));
+  };
+  await show(save, "partial");
+  expect(screen.getByText("2/3 audio tracks saved")).toBeVisible();
+  const all = { ...save, sources: [...save.sources, "mic_clean" as const] };
+  await show(all, "saved");
+  const heading = screen.getByText(/Saved through 3:00/);
+  fireEvent.click(heading.closest("summary")!);
+  expect(screen.getByText("3/3 audio tracks · 3 transcript parts saved")).toBeVisible();
+  await show({ ...all, cutoffMs: 30_000 }, "late");
+  expect(screen.getByText("Last confirmed save at 0:30")).toBeVisible();
+  await show({ ...all, updatedAt: startedAt }, "saved", true);
+  expect(screen.getByText(/capture paused/)).toBeVisible();
+});
+
+function detailWithNotes() {
+  const detail = meeting();
+  detail.notes = [0, 12_500, null].map((atMs, index) => ({
+    meetingId: detail.id,
+    id: "note-" + index,
+    body: "Note " + index,
+    atMs,
+    createdAt: detail.createdAt,
+    updatedAt: detail.updatedAt,
+  }));
+  return detail;
+}
+
+it("plays note timecodes from the sidebar and the notes tab, including the first moment", () => {
+  const { audio } = renderMeeting(detailWithNotes());
+  Object.defineProperty(audio, "readyState", { value: 4 });
+  audio.play = vi.fn().mockResolvedValue(undefined);
+  fireEvent.click(screen.getByRole("button", { name: "Play note at 0:12" }));
+  expect(audio.currentTime).toBe(12.5);
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
+  fireEvent.click(screen.getByRole("button", { name: "Play note at 0:00" }));
+  expect(audio.currentTime).toBe(0);
+  expect(audio.play).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("Note 2")).toBeVisible();
+  expect(screen.queryByText("Now")).toBeNull();
+});
+
+it("retains timestamps without offering playback after audio has been removed", () => {
+  renderMeeting({ ...detailWithNotes(), audioAssets: [] });
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
+  expect(screen.getByText("0:12")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Play note/ })).toBeNull();
+  expect(screen.queryByText("Now")).toBeNull();
 });
 
 it("keeps live review free of missing-audio errors and duplicate notes editors", async () => {

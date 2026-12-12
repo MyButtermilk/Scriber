@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { readMeetingLevel, type createMeetingLevels } from "./meeting-audio";
-import { ChevronDown, PanelsTopLeft, Headphones, Mic2 } from "lucide-react";
+import { AlertTriangle, ChevronDown, Clock3, ShieldCheck, PanelsTopLeft, Headphones, Mic2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AnimatedCheckbox } from "@/components/ui/animated-checkbox";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +9,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
 import { alphabeticalLabel } from "@/lib/meeting-display";
-import { calculateMeetingElapsedMs, formatMeetingOffset, meetingCheckpointFreshness } from "@/lib/meeting-playback";
+import {
+  CHECKPOINT_STALE_SECONDS,
+  calculateMeetingElapsedMs,
+  formatMeetingOffset,
+  meetingCheckpointFreshness,
+} from "@/lib/meeting-playback";
 import { useI18n } from "@/i18n";
 import type { MeetingActionItem, MeetingDetail } from "@/lib/api-types";
 import { MEETING_WORKSPACE_VIEWS, formatOffset, type MeetingWorkspaceView } from "./meeting-helpers";
@@ -165,16 +170,7 @@ export function ActionItems({
   );
 }
 
-export const MeetingElapsedTime = memo(function MeetingElapsedTime({
-  startedAt,
-  audioGaps,
-  paused,
-  pausedAtTimelineMs,
-  pausedAtUtc,
-  recordingTimelineOffsetMs,
-  recordingTimelineStartedAtUtc,
-  finalProviderMaxDurationSeconds,
-}: {
+interface CaptureClock {
   startedAt: string | null;
   audioGaps: MeetingDetail["audioGaps"];
   paused: boolean;
@@ -182,15 +178,26 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
   pausedAtUtc?: unknown;
   recordingTimelineOffsetMs?: unknown;
   recordingTimelineStartedAtUtc?: unknown;
-  finalProviderMaxDurationSeconds?: number | null;
-}) {
-  const { t } = useI18n();
-  const [now, setNow] = useState(() => Date.now());
+}
+
+function useCaptureClock(
+  {
+    startedAt,
+    audioGaps,
+    paused,
+    pausedAtTimelineMs,
+    pausedAtUtc,
+    recordingTimelineOffsetMs,
+    recordingTimelineStartedAtUtc,
+  }: CaptureClock,
+  refreshMs: number,
+) {
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (paused) return;
-    const handle = window.setInterval(() => setNow(Date.now()), 1_000);
+    const handle = window.setInterval(() => setNow(Date.now()), refreshMs);
     return () => window.clearInterval(handle);
-  }, [paused]);
+  }, [paused, refreshMs]);
   const elapsedMs = calculateMeetingElapsedMs(
     startedAt,
     now,
@@ -200,6 +207,16 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
     paused ? undefined : recordingTimelineOffsetMs,
     paused ? undefined : recordingTimelineStartedAtUtc,
   );
+  return { elapsedMs, now };
+}
+
+export const MeetingElapsedTime = memo(function MeetingElapsedTime({
+  finalProviderMaxDurationSeconds,
+  ...clock
+}: CaptureClock & { finalProviderMaxDurationSeconds?: number | null }) {
+  const { t } = useI18n();
+  const { paused } = clock;
+  const { elapsedMs } = useCaptureClock(clock, 1_000);
   const providerRemainingMs =
     finalProviderMaxDurationSeconds == null ? null : finalProviderMaxDurationSeconds * 1_000 - elapsedMs;
   const showProviderLimit = providerRemainingMs != null && providerRemainingMs <= 30 * 60 * 1_000;
@@ -226,37 +243,65 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
 export const MeetingCheckpointStatus = memo(function MeetingCheckpointStatus({
   checkpoint,
   expectedTrackCount,
-  paused,
-}: {
+  intervalSeconds,
+  liveText,
+  ...clock
+}: CaptureClock & {
   checkpoint: MeetingDetail["transcriptCheckpoints"][number] | undefined;
   expectedTrackCount: number;
-  paused: boolean;
+  intervalSeconds: number;
+  liveText: boolean;
 }) {
   const { t, formatNumber } = useI18n();
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!checkpoint || paused) return;
-    setNow(Date.now());
-    const handle = window.setInterval(() => setNow(Date.now()), 5_000);
-    return () => window.clearInterval(handle);
-  }, [checkpoint, paused]);
+  const { now, elapsedMs } = useCaptureClock(clock, 5_000);
+  const overdue = !clock.paused && elapsedMs - (checkpoint?.cutoffMs ?? 0) > CHECKPOINT_STALE_SECONDS * 1_000;
   if (!checkpoint) {
-    return <span>{t("First safety save at 0:30")}</span>;
+    return (
+      <div className="meeting-checkpoint" role="status" data-save={overdue ? "late" : "pending"}>
+        {overdue ? <AlertTriangle /> : <Clock3 />}
+        {overdue
+          ? t("First save not yet confirmed")
+          : t("First save at {{time}}", { time: formatOffset(intervalSeconds * 1_000) })}
+      </div>
+    );
   }
-  const freshness = meetingCheckpointFreshness(checkpoint.updatedAt, now, paused);
-  const ageLabel = /^([0-9]+) s ago$/.exec(freshness.ageLabel);
-  const localizedAge = ageLabel
-    ? t("{{seconds}} s ago", { seconds: formatNumber(Number(ageLabel[1])) })
-    : t(freshness.ageLabel);
+  const { ageSeconds, ageLabel, stale } = meetingCheckpointFreshness(checkpoint.updatedAt, now, clock.paused);
+  const late = stale || overdue;
+  // Each track is committed separately. Wait for all of them before showing a check.
+  const complete = checkpoint.sources.length >= expectedTrackCount;
+  const age =
+    !clock.paused && ageSeconds !== null && ageSeconds >= 5
+      ? t("{{seconds}} s ago", { seconds: formatNumber(ageSeconds) })
+      : t(ageLabel);
+  const time = formatOffset(checkpoint.cutoffMs);
+  const tracks = t("{{current}}/{{expected}} audio tracks", {
+    current: formatNumber(checkpoint.sources.length),
+    expected: formatNumber(expectedTrackCount),
+  });
+  const state = late ? "late" : complete ? "saved" : "partial";
   return (
-    <span className={freshness.stale ? "text-warning" : undefined}>
-      {t("Protected through {{time}} · {{age}} · {{current}}/{{expected}} audio sources", {
-        time: formatOffset(checkpoint.cutoffMs),
-        age: localizedAge,
-        current: formatNumber(checkpoint.sources.length),
-        expected: formatNumber(expectedTrackCount),
-      })}
-    </span>
+    <details className="meeting-checkpoint" data-save={state}>
+      <summary>
+        {late ? <AlertTriangle /> : complete ? <ShieldCheck className="text-success" /> : <Clock3 />}
+        <span>
+          {late
+            ? t("Last confirmed save at {{time}}", { time })
+            : complete
+              ? t("Saved through {{time}} · {{age}}", { time, age })
+              : t("{{tracks}} saved", { tracks })}
+        </span>
+        <ChevronDown />
+      </summary>
+      <p>
+        {complete && !late ? tracks : t("{{time}} · {{age}} · {{tracks}}", { time, age, tracks })}
+        {" · "}
+        {liveText
+          ? t(checkpoint.segmentCount === 1 ? "{{count}} transcript part saved" : "{{count}} transcript parts saved", {
+              count: formatNumber(checkpoint.segmentCount),
+            })
+          : t("Transcript starts after you stop")}
+      </p>
+    </details>
   );
 });
 

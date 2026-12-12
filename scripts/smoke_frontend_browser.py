@@ -322,6 +322,7 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/meetings/{meeting_id}/deliveries", self.meeting_delivery_list)
         app.router.add_post("/api/meetings/{meeting_id}/deliveries", self.meeting_delivery)
         app.router.add_put("/api/meetings/{meeting_id}/notes", self.meeting_note)
+        app.router.add_post("/api/meetings/{meeting_id}/notes", self.meeting_note)
         app.router.add_patch("/api/meetings/{meeting_id}/action-items/{item_id}", self.meeting_action_item)
         app.router.add_patch("/api/meetings/{meeting_id}/speakers/{speaker_id}", self.meeting_speaker)
         app.router.add_patch("/api/meetings/{meeting_id}/segments/{segment_id}", self.meeting_segment_edit)
@@ -1001,7 +1002,36 @@ class FrontendSmokeBackend:
         meeting["transcriptionMode"] = "live_final"
         meeting["segments"][0]["text"] = "Wir können die fertigen Entwürfe am Freitag vorstellen."
         meeting["segments"][1]["text"] = "Das passt. Ich reserviere den Raum für 10 Uhr und schicke die Einladung."
-        if meeting_id == "example-live":
+        if meeting_id == "example-long":
+            base = meeting["segments"]
+            meeting["segments"] = [
+                {
+                    **base[i % 2],
+                    "id": f"paragraph-{i}",
+                    "sequence": i + 1,
+                    "startMs": i * 6_000,
+                    "endMs": i * 6_000 + base[i % 2]["durationMs"],
+                    "text": f"{i + 1}. " + base[i % 2]["text"],
+                }
+                for i in range(260)
+            ]
+            now = datetime.now(UTC).isoformat()
+            meeting["transcriptCheckpoints"] = [
+                {
+                    "id": "save-52",
+                    "meetingId": meeting_id,
+                    "sequence": 52,
+                    "cutoffMs": 1_560_000,
+                    "segmentCount": 260,
+                    "sources": ["microphone", "mic_clean", "system"],
+                    "frontiers": {},
+                    "commitOrdinal": 52,
+                    "snapshotSha256": "a" * 64,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+            ]
+        if meeting_id in {"example-live", "example-long"}:
             meeting["state"] = "recording"
             meeting["startedAt"] = (datetime.now(UTC) - timedelta(minutes=26, seconds=17)).isoformat()
             meeting["endedAt"] = None
@@ -1011,9 +1041,6 @@ class FrontendSmokeBackend:
         return meeting
 
     async def meeting_detail(self, request: web.Request) -> web.Response:
-        meeting_id = request.match_info["meeting_id"]
-        if self.layout_examples and meeting_id in {"example-0", "example-live"}:
-            self.meeting = self._example_meeting(meeting_id)
         if not self.meeting or request.match_info["meeting_id"] != self.meeting["id"]:
             return web.json_response({"message": "Meeting not found"}, status=404)
         return web.json_response(self.meeting)
@@ -1197,17 +1224,18 @@ class FrontendSmokeBackend:
 
     async def meeting_note(self, request: web.Request) -> web.Response:
         payload = await request.json()
+        bookmark = request.method == "POST"
         note = {
-            "id": str(payload.get("id") or "workspace"),
+            "id": "bookmark-smoke" if bookmark else "workspace",
             "meetingId": request.match_info["meeting_id"],
             "body": str(payload.get("body") or ""),
-            "atMs": None,
+            "atMs": payload.get("atMs") if bookmark else None,
             "createdAt": datetime.now(UTC).isoformat(),
             "updatedAt": datetime.now(UTC).isoformat(),
         }
         assert self.meeting is not None
-        self.meeting["notes"] = [note]
-        self.meeting_requests.append("note")
+        self.meeting["notes"] = [item for item in self.meeting["notes"] if item["id"] != note["id"]] + [note]
+        self.meeting_requests.append("bookmark" if bookmark else "note")
         return web.json_response({"apiVersion": "1", **note})
 
     async def meeting_action_item(self, request: web.Request) -> web.Response:
@@ -3094,20 +3122,21 @@ async def exercise_dark_boot_shell(
 (() => {
   if (!document.body) return { ok: false, reason: 'body-not-ready' };
   const shell = document.querySelector('.boot-shell');
-  const darkLogo = document.querySelector('.boot-logo-dark');
-  const lightLogo = document.querySelector('.boot-logo-light');
-  const darkLogoStyle = darkLogo ? getComputedStyle(darkLogo) : null;
-  const lightLogoStyle = lightLogo ? getComputedStyle(lightLogo) : null;
+  const logos = [...document.querySelectorAll('.boot-mark img')];
+  const [logo] = logos;
+  const logoVisible = logos.length === 1 && logo.checkVisibility({opacityProperty: true, visibilityProperty: true});
+  const logoLoaded = !!logo?.complete && logo.naturalWidth > 0;
+  const darkFilter = logo && getComputedStyle(logo).filter.includes('invert(1)');
   const background = getComputedStyle(document.body).backgroundColor;
   const foreground = shell ? getComputedStyle(shell).color : '';
   const darkClass = document.documentElement.classList.contains('dark');
   return {
-    ok: !!shell && darkClass && darkLogoStyle?.display !== 'none' && lightLogoStyle?.display === 'none'
-      && darkLogo?.complete && Number(darkLogo?.naturalWidth || 0) > 0,
+    ok: !!shell && darkClass && logoVisible && logoLoaded && darkFilter
+      && background === 'rgb(7, 17, 29)' && foreground === 'rgb(229, 229, 223)',
     darkClass,
-    darkLogoVisible: darkLogoStyle?.display !== 'none',
-    lightLogoHidden: lightLogoStyle?.display === 'none',
-    darkLogoLoaded: !!darkLogo?.complete && Number(darkLogo?.naturalWidth || 0) > 0,
+    logoVisible,
+    logoLoaded,
+    darkFilter,
     background,
     foreground,
   };
@@ -3964,8 +3993,10 @@ async def exercise_meeting_end_to_end(
 (() => {
   const body = document.body?.innerText || '';
   const hasError = body.includes('Imports could not be loaded.');
-  const hasInbox = body.includes('Imports') && body.includes('Continues after you restart Scriber');
-  return { ok: hasInbox && !hasError, hasInbox, hasError };
+  const inbox = document.querySelector('[data-testid="meeting-import-inbox"]');
+  const hasInbox = !!inbox && inbox.innerText.includes('Durable interview') && inbox.innerText.includes('Canceled');
+  const falseResume = !!inbox?.innerText.includes('Continues after you restart Scriber');
+  return { ok: hasInbox && !hasError && !falseResume, hasInbox, hasError, falseResume };
 })()
 """,
         timeout=5,
@@ -4142,9 +4173,7 @@ async def exercise_meeting_end_to_end(
     await click_visible_target(
         cdp,
         label="speaker-sample-list",
-        selector="details > summary",
-        text="Speaker names and samples",
-        exact_text=False,
+        selector="[data-testid='meeting-speaker-toggle']",
         timeout_sec=timeout_sec,
     )
     await click_visible_target(
@@ -4173,6 +4202,25 @@ async def exercise_meeting_end_to_end(
     )
     await click_visible_target(
         cdp, label="pause-meeting-mix", selector=".meeting-playback .audio-toggle", timeout_sec=timeout_sec
+    )
+    await cdp.evaluate("document.querySelector('.meeting-playback audio').currentTime = 3.5")
+    await wait_for_interaction_state(
+        cdp,
+        label="meeting-bookmark-position",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const button = document.querySelector('[data-testid="meeting-review-bookmark"]');
+            return {ok: button?.innerText.includes('0:03'), text: button?.innerText};
+        })()""",
+    )
+    await click_visible_target(
+        cdp, label="create-bookmark", selector="[data-testid='meeting-review-bookmark']", timeout_sec=timeout_sec
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="meeting-bookmark-stored",
+        timeout_sec=timeout_sec,
+        expression="""({ok:!!document.querySelector('button[aria-label="Play note at 0:03"]')})""",
     )
     await click_visible_button(
         cdp,
@@ -4274,6 +4322,33 @@ async def exercise_meeting_end_to_end(
         )
         raise RuntimeError(f"Meeting edits did not reach backend: {backend.meeting_requests}; browser={state}")
 
+    await cdp.evaluate("document.querySelector('.meeting-playback audio').currentTime = 0")
+    await click_visible_target(
+        cdp,
+        label="play-meeting-note",
+        selector='.meeting-note-list button[aria-label="Play note at 0:03"]',
+        timeout_sec=timeout_sec,
+    )
+    note_playback = await wait_for_interaction_state(
+        cdp,
+        label="meeting-note-playback",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const mix = document.querySelector('.meeting-playback audio');
+          const editor = document.querySelector('[data-testid="meeting-workspace-note"]');
+          return {
+            ok: !mix.paused && !mix.seeking && mix.currentTime >= 3.48 && mix.currentTime < 4.5
+                && editor?.value === 'Customer approval is still required.',
+            seconds: mix.currentTime,
+            bookmarks: document.querySelectorAll('.meeting-note-list button').length,
+          };
+        })()""",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-notes", reset_scroll=False)
+    await click_visible_target(
+        cdp, label="pause-after-note", selector=".meeting-playback .audio-toggle", timeout_sec=timeout_sec
+    )
     await click_button("Ask meeting")
     chat_prepared = await cdp.evaluate(
         r"""
@@ -4585,7 +4660,7 @@ async def exercise_meeting_end_to_end(
     await wait_text("meeting-delete-complete", "Your first meeting will appear here")
 
     # fmt: off
-    expected_requests = ["dismiss-detection", "device-test", "start", "resume", "pause", "resume", "stop", "analyze", "action-item", "speaker-profile-preview", "segment-edit", "segment-undo", "speaker", "note", "chat", "webhook", "delete"]
+    expected_requests = ["dismiss-detection", "device-test", "start", "resume", "pause", "resume", "stop", "analyze", "action-item", "speaker-profile-preview", "bookmark", "segment-edit", "segment-undo", "speaker", "note", "chat", "webhook", "delete"]
     # fmt: on
     start_payload_ok = (
         backend.meeting_start_payload.get("microphoneNativeEndpointIdHash") == "a" * 32
@@ -4611,6 +4686,7 @@ async def exercise_meeting_end_to_end(
         and bool(speaker_sample_playback and speaker_sample_playback.get("ok"))
         and bool(transcript_correction and transcript_correction.get("ok"))
         and bool(transcript_undo and transcript_undo.get("ok"))
+        and note_playback["bookmarks"] == 1
         and bool(import_dialog and import_dialog.get("ok"))
         and bool(durable_import_state and durable_import_state.get("ok"))
         and bool(import_inbox_state and import_inbox_state.get("ok"))
@@ -4639,6 +4715,7 @@ async def exercise_meeting_end_to_end(
         "manualPlayback": manual,
         "transcriptCorrection": transcript_correction,
         "transcriptUndo": transcript_undo,
+        "notePlayback": note_playback,
         "meetingImportDialog": import_dialog,
         "durableMeetingImport": durable_import_state,
         "meetingImportInboxRecovery": import_inbox_state,
@@ -9455,6 +9532,7 @@ LAYOUT_PAGES = {
     "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
+    "/meetings/example-long": "main [data-testid='meeting-detail-stop']",
 }
 LAYOUT_HEIGHTS = {320: 720, 390: 844, 768: 900, 960: 640, 1024: 768, 1280: 860, 1440: 960, 1920: 1080}
 
@@ -10156,7 +10234,104 @@ async def inspect_connection_states(
     }
 
 
-async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: str) -> dict[str, Any]:
+async def exercise_live_meeting_scroll(
+    cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float
+) -> dict[str, Any]:
+    """Append a real socket message while a reader has scrolled into the previous turn."""
+    before = await cdp.evaluate("""(async () => {
+        const node = document.querySelector('.meeting-transcript-scroll');
+        node.scrollTop -= 190;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return {offset: node.scrollTop, distance: node.scrollHeight - node.clientHeight - node.scrollTop};
+    })()""")
+    if not backend.meeting or before["distance"] < 100:
+        return {"ok": False, "before": before}
+    segment = {
+        **backend.meeting["segments"][0],
+        "id": "paragraph-260",
+        "sequence": 261,
+        "startMs": 1_560_000,
+        "endMs": 1_564_200,
+        "text": "Den Raum habe ich reserviert.",
+    }
+    await backend.broadcast_event(
+        {"apiVersion": "1", "type": "meeting_segment", "meetingId": backend.meeting["id"], "segment": segment}
+    )
+    after = await wait_for_interaction_state(
+        cdp,
+        label="meeting-live-reading",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            return {ok: !!node.querySelector('[data-index="260"]'), offset: node.scrollTop,
+                jump: !!node.parentElement.querySelector(':scope > button')};
+        })()""",
+    )
+    if not after["jump"]:
+        return {"ok": False, "before": before, "after": after}
+    await click_visible_target(
+        cdp,
+        label="meeting-jump-to-latest",
+        selector=".meeting-transcript-scroll + button",
+        timeout_sec=timeout_sec,
+    )
+    end = await wait_for_interaction_state(
+        cdp,
+        label="meeting-last-turn",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            const missing = node.scrollHeight - node.scrollTop - node.clientHeight;
+            return {ok: missing < 2 && node.innerText.includes('Den Raum habe ich reserviert.'), missing};
+        })()""",
+    )
+    await press_key(cdp, "f", 70, modifiers=2)
+    await wait_for_interaction_state(
+        cdp,
+        label="live-search-focused",
+        timeout_sec=timeout_sec,
+        expression="""({ok:document.activeElement?.dataset.testid === 'meeting-review-search'})""",
+    )
+    await cdp.call("Input.insertText", {"text": "Freitag"}, timeout=5)
+    await press_key(cdp, "Enter", 13)
+    match = await wait_for_interaction_state(
+        cdp,
+        label="meeting-live-first-match",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            const total = document.querySelector('[data-testid="meeting-review-match-count"]');
+            return {ok:node?.scrollTop < 2 && !!node?.querySelector('[data-index="0"] mark') &&
+              total?.innerText.includes('130'), label:total?.innerText, offset:node?.scrollTop};
+        })()""",
+    )
+    await press_key(cdp, "Escape", 27)
+    resumed = await wait_for_interaction_state(
+        cdp,
+        label="meeting-live-search-back-to-end",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const node = document.querySelector('.meeting-transcript-scroll');
+            const missing = node?.scrollHeight - node?.scrollTop - node?.clientHeight;
+            return {ok: missing < 2 && !!node?.querySelector('[data-index="260"]')
+              && document.activeElement?.value === '', missing, offset:node?.scrollTop,
+              jump: !!node?.parentElement.querySelector(':scope > button'),
+              focus:document.activeElement?.dataset.testid, label:document.querySelector('[data-testid="meeting-review-match-count"]')?.innerText};
+        })()""",
+    )
+    return {
+        "ok": abs(after["offset"] - before["offset"]) < 2,
+        "before": before,
+        "after": after,
+        "end": end,
+        "match": match,
+        "resumed": resumed,
+    }
+
+
+async def inspect_layouts(
+    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
+) -> dict[str, Any]:
     """Reproduce responsive layouts with synthetic records in an isolated Chrome profile."""
     locale, theme = args.layout.split("-")
     if args.accessibility:
@@ -10178,6 +10353,13 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
     output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
     samples = []
     for route in args.routes:
+        # Seed the detail before the shell's compact active-meeting read. A
+        # previous route must never provide a second, unrelated recording.
+        backend.meeting = (
+            backend._example_meeting(route.removeprefix("/meetings/"))
+            if route.startswith("/meetings/example-")
+            else None
+        )
         slug = route.strip("/").replace("/", "-").replace("#settings-", "-") or "live"
         # A hash change alone keeps the previous document's focus and scroll position.
         # Load each settings sample from a fresh page, as for all other workspaces.
@@ -10194,7 +10376,8 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
               text: document.body?.innerText.slice(0, 180)
             }}))()""",
         )
-        for width in args.widths:
+        for width_index, width in enumerate(args.widths):
+            last_width = width_index == len(args.widths) - 1
             await cdp.call(
                 "Emulation.setDeviceMetricsOverride",
                 {
@@ -10282,8 +10465,21 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
       cornerErrors.push({controlHeights:[search.offsetHeight,toggle.offsetHeight]});
     }
   }
+  const transcript = document.querySelector('.meeting-transcript-scroll');
+  const liveTranscript = transcript && document.querySelector('[data-testid="meeting-detail-stop"]') && {
+    top: transcript.getBoundingClientRect().top,
+    height: transcript.clientHeight,
+    visible: Math.min(transcript.getBoundingClientRect().bottom, innerHeight) - transcript.getBoundingClientRect().top,
+    secondBar: !!document.querySelector('.active-meeting-bar'),
+    canJump: !!transcript.parentElement.querySelector(":scope > button"),
+    last: transcript.querySelector('[data-index]:last-child')?.dataset.index,
+    missing: Math.max(0, transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight),
+    lastTextBottom: transcript.querySelector('[data-index]:last-child .meeting-segment-body')?.getBoundingClientRect().bottom,
+    mounted: transcript.querySelectorAll('.meeting-segment-body').length,
+    sticky: document.querySelector('[data-testid="meeting-detail-actions"]').offsetHeight,
+  };
   return {
-    palette, micRadii, nestedCorners, cornerErrors,
+    palette, micRadii, nestedCorners, cornerErrors, liveTranscript,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -10318,6 +10514,19 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
                 ratio = text_contrast(palette["text"], palette["background"], 1)
                 palette["contrast"] = round(ratio, 2) if ratio else None
                 state["ok"] = state["ok"] and ratio is not None and ratio >= 4.5
+            if route == "/meetings/example-long" and not args.layout_end:
+                live = state["liveTranscript"]
+                state["ok"] = (
+                    state["ok"]
+                    and bool(live)
+                    and live["visible"] >= 160
+                    and live["missing"] < 2
+                    and live["last"] == "259"
+                    and live["lastTextBottom"] <= state["height"] - 3
+                    and not live["canJump"]
+                    and not live["secondBar"]
+                    and 0 < live["mounted"] < 40
+                )
             if radii := state["micRadii"]:
                 state["ok"] = (
                     state["ok"]
@@ -10343,9 +10552,12 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
                     and report["reducedMotion"]
                     and report["forcedColors"] == (args.accessibility == "contrast")
                 )
-                if width == args.widths[-1] and not args.layout_end:
+                if last_width and not args.layout_end:
                     state["keyboard"] = await inspect_keyboard(cdp)
                     state["ok"] = state["ok"] and state["keyboard"]["ok"]
+            if route == "/meetings/example-long" and last_width and not (args.accessibility or args.layout_end):
+                state["liveReading"] = await exercise_live_meeting_scroll(cdp, backend, args.page_timeout_sec)
+                state["ok"] = state["ok"] and state["liveReading"]["ok"]
             samples.append({"route": route, **state})
     return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
 
@@ -10381,7 +10593,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
             if args.auxiliary_windows:
                 return await inspect_window_layouts(cdp, args, frontend_base_url, backend)
             if args.layout:
-                return await inspect_layouts(cdp, args, frontend_base_url)
+                return await inspect_layouts(cdp, args, frontend_base_url, backend)
             screenshot_dir = Path(args.evidence_dir).resolve() if args.evidence_dir else None
             dark_boot_check = await exercise_dark_boot_shell(
                 cdp,
@@ -10871,7 +11083,7 @@ def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:
     dark_boot_check = {
         "name": "dark-boot-shell",
         "ok": True,
-        "state": {"darkClass": True, "darkLogoVisible": True, "lightLogoHidden": True},
+        "state": {"darkClass": True, "logoVisible": True, "logoLoaded": True, "darkFilter": True},
         "screenshot": None,
         "validateOnly": True,
     }

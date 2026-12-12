@@ -6,7 +6,7 @@ export const meetingsTranslations = {
   "Speak now. Listen for the test sound.": "Sprich jetzt und achte auf den Testton.",
   "Speak and play audio on the selected output.": "Sprich jetzt und spiele Ton über das gewählte Gerät ab.",
   Quiet: "Leise",
-  "No recent level": "Keine aktuellen Pegeldaten",
+  "No recent level": "Kein Messwert",
   "Waiting for audio": "Warte auf Audio",
   "Return to recording": "Zurück zur Aufnahme",
   "Checking audio for three seconds…": "Audiotest läuft für drei Sekunden…",
@@ -188,7 +188,8 @@ export const meetingsTranslations = {
   "Finish the Live Mic recording first.": "Beende zuerst die Live-Mikrofon-Aufnahme.",
   "Finish “{{title}}” first.": "Beende zuerst „{{title}}“.",
   "Finishing the recording safely": "Aufnahme wird sicher abgeschlossen",
-  "First safety save at 0:30": "Erste Sicherung bei 0:30",
+  "First save at {{time}}": "Erste Sicherung bei {{time}}",
+  "First save not yet confirmed": "Erste Sicherung noch nicht bestätigt",
   "Folder could not be opened": "Der Ordner konnte nicht geöffnet werden",
   "For example: Project team or Berlin room": "Zum Beispiel: Projektteam oder Raum Berlin",
   "For meetings over 60 minutes, choose a transcription option that includes speaker names.":
@@ -328,8 +329,10 @@ export const meetingsTranslations = {
   Notes: "Notizen",
   "Notes are timestamped and retained with this meeting.":
     "Notizen erhalten Zeitstempel und werden mit diesem Meeting aufbewahrt.",
-  "Notes autosave and AI regeneration never overwrites them.":
-    "Automatisch gespeichert. Deine Notizen bleiben bei einer neuen Zusammenfassung erhalten.",
+  "Notes save automatically.": "Notizen werden automatisch gespeichert.",
+  "Play note at {{time}}": "Zur Notiz bei {{time}} springen und abspielen",
+  "Unsaved. Shorten this note to 48 KiB or copy the text before leaving.":
+    "Nicht gespeichert. Kürze die Notiz auf 48 KiB oder kopiere den Text, bevor du diese Ansicht verlässt.",
   "Nothing clear enough was found in the transcript.": "Im Transkript wurde nichts ausreichend Eindeutiges gefunden.",
   "Nothing was changed. Try again.": "Es wurde nichts geändert. Versuche es erneut.",
   "Only the first calendar entries for today are shown. Refresh after Outlook changes to get the latest list.":
@@ -377,8 +380,11 @@ export const meetingsTranslations = {
   "Process again": "Erneut verarbeiten",
   "Process this meeting again": "Dieses Meeting erneut verarbeiten",
   "Profile unavailable": "Profil nicht verfügbar",
-  "Protected through {{time}} · {{age}} · {{current}}/{{expected}} audio sources":
-    "Bis {{time}} gesichert · {{age}} · {{current}}/{{expected}} Audioquellen",
+  "Saved through {{time}} · {{age}}": "Gesichert bis {{time}} · {{age}}",
+  "Last confirmed save at {{time}}": "Letzte Sicherung bei {{time}}",
+  "{{tracks}} saved": "{{tracks}} gesichert",
+  "{{current}}/{{expected}} audio tracks": "{{current}}/{{expected}} Tonspuren",
+  "{{time}} · {{age}} · {{tracks}}": "{{time}} · {{age}} · {{tracks}}",
   "Raw-to-clean microphone energy while system audio was active · {{seconds}}s measured.":
     "Energieverhältnis vom unbearbeiteten zum bereinigten Mikrofon bei aktivem Systemaudio · {{seconds}} s gemessen.",
   "Ready for a long meeting": "Bereit für ein langes Meeting",
@@ -455,8 +461,14 @@ export const meetingsTranslations = {
   "Search match": "Suchtreffer",
   "Open full brief": "Vollständige Zusammenfassung öffnen",
   "Speaker names and samples": "Sprechernamen und Hörproben",
+  "{{count}} speaker": "{{count}} Sprecher",
   "{{count}} speakers": "{{count}} Sprecher",
   "Search transcript, speaker, or phrase": "Text oder Sprecher suchen",
+  Filters: "Filter",
+  "No passages match these filters.": "Für diese Filter gibt es keine Textstellen.",
+  "save time unavailable": "Speicherzeit unbekannt",
+  "capture paused": "Aufnahme pausiert",
+  "just now": "gerade eben",
   "All speakers": "Alle Sprecher",
   "After 60 minutes": "Nach 60 Minuten",
   Bookmark: "Marke",
@@ -647,7 +659,7 @@ export const meetingsTranslations = {
     "Nimm ein Meeting auf oder importiere eine vorhandene Aufnahme.",
   "No matching meetings in the loaded list": "Kein Treffer in den geladenen Meetings",
   "Your microphone": "Dein Mikrofon",
-  "Your notes remain separate from generated outputs.": "Deine Notizen bleiben von erzeugten Ergebnissen getrennt.",
+  "Your notes remain separate from generated outputs.": "Deine Notizen bleiben erhalten, wenn du eine neue Zusammenfassung erstellst.",
   "Your recording is saved every 30 seconds and can continue for up to 5 hours. The final transcript starts after you stop.":
     "Deine Aufnahme wird alle 30 Sekunden gesichert und kann bis zu 5 Stunden dauern. Das endgültige Transkript wird nach dem Beenden erstellt.",
   "about ${{cost}} per meeting hour": "etwa {{cost}} $ pro Meetingstunde",

@@ -46,6 +46,11 @@ describe("MeetingReviewToolbar", () => {
       </LocaleProvider>,
     );
 
+    const filters = screen.getByRole("button", { name: "Filters" });
+    expect(filters).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("group", { name: "Transcript filters" })).toBeNull();
+    fireEvent.click(filters);
+    expect(filters).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("group", { name: "Transcript filters" })).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Playback review actions" })).toBeInTheDocument();
     expect(screen.getByText("2 of 3")).toBeInTheDocument();

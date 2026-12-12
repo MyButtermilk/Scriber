@@ -40,7 +40,6 @@ import type { MeetingReviewTimelineMarker } from "./MeetingReviewToolbar";
 import { createMeetingSegmentProjector, type DisplayMeetingSegment } from "@/lib/meeting-segment-display";
 import type {
   MeetingActionItem,
-  MeetingDetail,
   MeetingDeviceTestResponse,
   MeetingImportJob,
   MeetingNote,
@@ -63,7 +62,6 @@ export function useMeetingsController(selectedId: string) {
     queryClient,
     title,
     setTitle,
-    setEditingMeetingTitle,
     selectedCalendarEventId,
     setSelectedCalendarEventId,
     calendarSelectionNeedsReview,
@@ -81,9 +79,8 @@ export function useMeetingsController(selectedId: string) {
     transcriptSearch,
     reviewSpeakerId,
     reviewTimeRange,
-    reviewMatchId,
-    setReviewMatchId,
-    setReviewFocusSegmentId,
+    reviewTarget,
+    setReviewTarget,
     setEmailDialogOpen,
     setReprocessDialogOpen,
     setReprocessMode,
@@ -365,20 +362,6 @@ export function useMeetingsController(selectedId: string) {
   });
 
   const controlMutation = useMeetingControl();
-
-  const titleMutation = useMutation({
-    mutationFn: ({ id, title: nextTitle }: { id: string; title: string }) =>
-      apiJson<MeetingSummary>("PATCH", `/api/meetings/${id}`, { title: nextTitle }),
-    onSuccess: (meeting) => {
-      applyMeetingSummaryEvent(queryClient, meeting);
-      queryClient.setQueryData<MeetingDetail>(["/api/meetings", meeting.id], (current) =>
-        current ? { ...current, title: meeting.title } : current,
-      );
-      setEditingMeetingTitle(false);
-      toast({ title: t("Meeting title updated") });
-    },
-    onError: (error) => actionError(t("Meeting title was not saved"), error),
-  });
 
   const deleteMeetingMutation = useMutation({
     mutationFn: async (id: string) => {
@@ -871,10 +854,15 @@ export function useMeetingsController(selectedId: string) {
     [filterReview, groupedSegments, reviewSpeakerId, reviewTimeRange, transcriptSearch],
   );
   const reviewFiltersActive = visibleTranscriptSegments !== groupedSegments;
-  const reviewMatchIndex = useMemo(
-    () => (reviewMatchId ? visibleTranscriptSegments.findIndex((segment) => segment.id === reviewMatchId) : -1),
-    [reviewMatchId, visibleTranscriptSegments],
-  );
+  const reviewingLive = detail?.state === "recording" || detail?.state === "paused";
+  const reviewMatchIndex = useMemo(() => {
+    if (!visibleTranscriptSegments.length) return -1;
+    if (reviewTarget) {
+      const match = visibleTranscriptSegments.findIndex((segment) => segment.id === reviewTarget.id);
+      if (match >= 0) return match;
+    }
+    return reviewingLive && !reviewFiltersActive ? visibleTranscriptSegments.length - 1 : 0;
+  }, [reviewTarget, visibleTranscriptSegments, reviewingLive, reviewFiltersActive]);
   const canEditVisibleTranscript = useMemo(
     () => detail?.state === "ready" && visibleTranscriptSegments.every((segment) => segment.revision === "canonical"),
     [detail?.state, visibleTranscriptSegments],
@@ -886,16 +874,13 @@ export function useMeetingsController(selectedId: string) {
     });
     return Array.from(speakers, ([id, label]) => ({ id, label }));
   }, [groupedSegments]);
-  useEffect(() => {
-    if (reviewMatchIndex < 0) setReviewMatchId(visibleTranscriptSegments[0]?.id ?? null);
-  }, [reviewMatchIndex, visibleTranscriptSegments, setReviewMatchId]);
+  const clearReviewTarget = useCallback(() => setReviewTarget(null), [setReviewTarget]);
   const moveReviewMatch = useCallback(
     (direction: 1 | -1) => {
       const nextId = nextReviewMatchId(visibleTranscriptSegments, reviewMatchIndex, direction);
-      setReviewMatchId(nextId);
-      setReviewFocusSegmentId(nextId);
+      if (nextId) setReviewTarget({ id: nextId });
     },
-    [reviewMatchIndex, visibleTranscriptSegments, setReviewFocusSegmentId, setReviewMatchId],
+    [reviewMatchIndex, visibleTranscriptSegments, setReviewTarget],
   );
   const analysisOutput = detail?.outputs.find((output) => output.kind === "analysis" && output.status === "completed");
   const currentAnalysisOutput = detail?.outputs.find(
@@ -1062,7 +1047,6 @@ export function useMeetingsController(selectedId: string) {
     meetingImportMutation,
     meetingImportCancelMutation,
     controlMutation,
-    titleMutation,
     deleteMeetingMutation,
     exportMutation,
     runSavedExportAction,
@@ -1122,12 +1106,14 @@ export function useMeetingsController(selectedId: string) {
     canEditVisibleTranscript,
     reviewSpeakers,
     moveReviewMatch,
+    clearReviewTarget,
     technicalAnalysisModel,
     analysis,
     hasCanonicalTranscript,
     outputsStale,
     generateAnalysis,
     hasPlayableAudio,
+    playNote: hasPlayableAudio && detail?.segments.length ? playSegment : undefined,
     activePlaybackSegmentId,
     playbackMixEndMs,
     reviewTimelineMarkers,
