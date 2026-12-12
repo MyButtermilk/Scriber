@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
-import { apiUrl, isTauriRuntime } from "@/lib/backend";
+import { apiUrl } from "@/lib/backend";
 import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import { useTextDraftStore } from "@/lib/text-draft-store";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -23,7 +23,6 @@ import type {
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useSettingsQueries } from "./useSettingsQueries";
 import {
-  checkDesktopUpdateIfDue,
   initialDesktopUpdateStatus,
   subscribeDesktopUpdateStatus,
   type DesktopUpdateProgress,
@@ -210,25 +209,6 @@ export function useSettingsState() {
 
   useEffect(() => {
     return subscribeDesktopUpdateStatus(setDesktopUpdate);
-  }, []);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    let cancelled = false;
-    void checkDesktopUpdateIfDue({ force: true })
-      .then((result) => {
-        if (!cancelled) {
-          setDesktopUpdate(result.status);
-        }
-      })
-      .catch((error) => {
-        console.debug("Settings update background check failed.", error);
-      });
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   useEffect(() => {
@@ -905,6 +885,8 @@ export function useSettingsState() {
     return "outline";
   })();
   const desktopUpdateBadgeLabel = (() => {
+    if (desktopUpdate.phase === "error") return t("Check failed");
+    if (desktopUpdate.phase === "installing") return t("Installing update");
     if (desktopUpdate.available && desktopUpdate.dismissed) return t("Skipped");
     if (desktopUpdate.available && desktopUpdate.deferred) return t("Later");
     if (desktopUpdate.available) return t("Available");
@@ -917,9 +899,11 @@ export function useSettingsState() {
   const desktopUpdateLastChecked = formatTimestamp(desktopUpdate.lastCheckedAt);
   const desktopUpdateNextCheck: SettingsTimestamp = !desktopUpdate.autoCheckEnabled
     ? { label: t("Automatic checks disabled") }
-    : desktopUpdate.lastCheckedAt && desktopUpdate.nextCheckAt
-      ? formatTimestamp(desktopUpdate.nextCheckAt)
-      : { label: t("When Scriber starts") };
+    : desktopUpdate.phase === "error"
+      ? { label: t("When Scriber reconnects or starts") }
+      : desktopUpdate.lastCheckedAt && desktopUpdate.nextCheckAt
+        ? formatTimestamp(desktopUpdate.nextCheckAt)
+        : { label: t("When Scriber starts") };
   // Install is offered only for an actionable update or one already underway;
   // otherwise "Check for updates" is the single action, with no disabled CTA.
   const showDesktopUpdateInstall =

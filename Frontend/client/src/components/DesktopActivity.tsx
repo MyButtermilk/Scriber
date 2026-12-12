@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useLocation } from "wouter";
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
 import { useI18n } from "@/i18n";
@@ -7,6 +7,7 @@ import { dismiss, toast } from "@/hooks/use-toast";
 import { openSettingsSection } from "@/lib/open-settings-section";
 import { setTrayRecordingState } from "@/lib/backend";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
+import { setDesktopUpdateActivity } from "@/lib/desktop-update-activity";
 import {
   createLiveMicSessionMessageGate,
   isBusyForUpdatePrompt,
@@ -15,6 +16,7 @@ import {
 } from "@/lib/runtime-message-state";
 import {
   checkDesktopUpdateIfDue,
+  desktopUpdateInstallErrorMessage,
   getCachedDesktopUpdateStatus,
   installDesktopUpdate,
   publishDesktopUpdateStatusToTray,
@@ -28,29 +30,41 @@ const DESKTOP_UPDATE_BACKGROUND_POLL_MS = 6 * 60 * 60 * 1000;
 
 function useDesktopCaptureActivity(onBusyChange: (busy: boolean) => void) {
   const [accept] = useState(createLiveMicSessionMessageGate);
-  const mic = useRef({ mode: "", busy: true });
-  const meetingBusy = useRef(true);
+  const mic = useRef({ mode: "", busy: true, confirmed: false });
+  const meetingBusy = useRef<boolean | undefined>(undefined);
   const meeting = useActiveMeeting();
   const phase = meeting === null ? null : meeting?.state;
 
-  useEffect(() => {
-    if (phase === undefined) return;
+  const publish = useCallback(() => {
+    const confirmed = mic.current.confirmed && meetingBusy.current !== undefined;
+    const busy = !confirmed || Boolean(meetingBusy.current) || mic.current.busy;
+    setDesktopUpdateActivity(!confirmed ? "unconfirmed" : busy ? "busy" : "idle");
+    onBusyChange(busy);
+  }, [onBusyChange]);
+
+  useLayoutEffect(() => {
+    if (phase === undefined) {
+      meetingBusy.current = undefined;
+      publish();
+      return;
+    }
     const status = trayMeetingState(phase);
     meetingBusy.current = status.busy;
-    onBusyChange(status.busy || mic.current.busy);
+    publish();
     void setTrayRecordingState(status.active, status.mode).catch(() => {
       console.debug("Meeting tray status sync failed.");
     });
-  }, [phase, onBusyChange]);
+  }, [phase, publish]);
 
-  useSharedWebSocket((msg) => {
+  const { isConnected } = useSharedWebSocket((msg) => {
     if (!accept(msg)) return;
     // A final transcript can arrive before the audio device is released.
     if (mic.current.mode === "cleanup" && msg.type !== "state" && msg.type !== "status") return;
     const busy = isBusyForUpdatePrompt(msg);
-    if (busy !== null && busy !== mic.current.busy) {
+    if (busy !== null && (busy !== mic.current.busy || msg.type === "state")) {
+      if (msg.type === "state") mic.current.confirmed = Boolean(msg.recordingState);
       mic.current.busy = busy;
-      onBusyChange(busy || meetingBusy.current);
+      publish();
     }
     const next = trayRecordingStateFromMessage(msg);
     if (!next || next.mode === mic.current.mode) return;
@@ -60,6 +74,14 @@ function useDesktopCaptureActivity(onBusyChange: (busy: boolean) => void) {
       console.debug("Dictation tray status sync failed.");
     });
   });
+
+  useLayoutEffect(() => {
+    if (!isConnected) {
+      mic.current = { mode: "", busy: true, confirmed: false };
+      publish();
+    }
+  }, [isConnected, publish]);
+  useLayoutEffect(() => () => setDesktopUpdateActivity("unconfirmed"), []);
 }
 
 export function DesktopActivity() {
@@ -69,6 +91,7 @@ export function DesktopActivity() {
   const updateNotice = useRef<string | null>(null);
   const installingFromToastRef = useRef(false);
   const notifiedVersionRef = useRef<string | null>(null);
+  const deferredCheck = useRef(false);
 
   const openUpdateSettings = useCallback(() => {
     openSettingsSection("updates", setLocation);
@@ -105,7 +128,7 @@ export function DesktopActivity() {
         toast({
           variant: "destructive",
           title: t("Update failed"),
-          description: error instanceof Error ? error.message : String(error || t("Update installation failed.")),
+          description: t(desktopUpdateInstallErrorMessage(error)),
           duration: 7000,
         });
       } finally {
@@ -117,9 +140,12 @@ export function DesktopActivity() {
 
   const maybeNotify = useCallback(
     (status: DesktopUpdateStatus) => {
-      if (busyRef.current || !shouldNotifyDesktopUpdate(status) || !status.version) {
+      if (!shouldNotifyDesktopUpdate(status) || !status.version) {
+        if (updateNotice.current) dismiss(updateNotice.current);
+        updateNotice.current = null;
         return;
       }
+      if (busyRef.current) return;
       if (notifiedVersionRef.current === status.version) {
         return;
       }
@@ -152,7 +178,9 @@ export function DesktopActivity() {
   );
 
   const checkIfDue = useCallback(() => {
-    void checkDesktopUpdateIfDue({ isBusy: busyRef.current })
+    deferredCheck.current = busyRef.current;
+    if (busyRef.current) return;
+    void checkDesktopUpdateIfDue()
       .then((result) => maybeNotify(result.status))
       .catch((error) => console.debug("Desktop update background check failed.", error));
   }, [maybeNotify]);
@@ -163,12 +191,13 @@ export function DesktopActivity() {
       busyRef.current = busy;
       if (!busy) {
         maybeNotify(getCachedDesktopUpdateStatus());
+        if (deferredCheck.current) checkIfDue();
       } else if (updateNotice.current) {
         dismiss(updateNotice.current);
         updateNotice.current = null;
       }
     },
-    [maybeNotify],
+    [checkIfDue, maybeNotify],
   );
 
   useDesktopCaptureActivity(setBusy);
@@ -180,9 +209,11 @@ export function DesktopActivity() {
     const unsubscribe = subscribeDesktopUpdateStatus(maybeNotify);
     const startupTimer = window.setTimeout(checkIfDue, DESKTOP_UPDATE_STARTUP_DELAY_MS);
     const interval = window.setInterval(checkIfDue, DESKTOP_UPDATE_BACKGROUND_POLL_MS);
+    window.addEventListener("online", checkIfDue);
     return () => {
       window.clearTimeout(startupTimer);
       window.clearInterval(interval);
+      window.removeEventListener("online", checkIfDue);
       unsubscribe();
     };
   }, [checkIfDue, maybeNotify]);

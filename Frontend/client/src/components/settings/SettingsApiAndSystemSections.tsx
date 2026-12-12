@@ -1,4 +1,11 @@
+import { useSyncExternalStore } from "react";
 import { Download, ExternalLink, Key, Languages, RefreshCw, Shield, Sparkles } from "lucide-react";
+import { isTauriRuntime } from "@/lib/backend";
+import {
+  desktopUpdateActivity,
+  desktopUpdateBlockReason,
+  subscribeDesktopUpdateActivity,
+} from "@/lib/desktop-update-activity";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -268,6 +275,10 @@ function SummarySettings({ ctrl }: PanelProps) {
 function SystemSettings({ ctrl }: PanelProps) {
   const { t, formatNumber, desktopUpdate, desktopUpdateProgress, isCheckingDesktopUpdate, isInstallingDesktopUpdate } =
     ctrl;
+  const activity = useSyncExternalStore(subscribeDesktopUpdateActivity, desktopUpdateActivity);
+  const installing = isInstallingDesktopUpdate || desktopUpdate.phase === "installing";
+  const blocked =
+    isTauriRuntime() && desktopUpdate.available && !installing ? desktopUpdateBlockReason(activity) : null;
   return (
     <SectionPanel
       id="settings-updates"
@@ -306,7 +317,7 @@ function SystemSettings({ ctrl }: PanelProps) {
           ))}
         </div>
 
-        {desktopUpdateProgress && (
+        {installing && desktopUpdateProgress && (
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-3 text-ui-micro text-muted-foreground">
               <span>{t(desktopUpdateProgress.message)}</span>
@@ -314,7 +325,11 @@ function SystemSettings({ ctrl }: PanelProps) {
                 <span>{formatNumber(desktopUpdateProgress.percent)}%</span>
               )}
             </div>
-            <Progress value={desktopUpdateProgress.percent ?? 0} />
+            {desktopUpdateProgress.percent === undefined ? (
+              <WavePhysicsLoader size="inline" />
+            ) : (
+              <Progress aria-label={t("Downloading update.")} value={desktopUpdateProgress.percent} />
+            )}
           </div>
         )}
 
@@ -337,9 +352,10 @@ function SystemSettings({ ctrl }: PanelProps) {
               <Button
                 className="h-8 text-ui-micro"
                 onClick={ctrl.handleInstallDesktopUpdate}
-                disabled={!desktopUpdate.available || isCheckingDesktopUpdate || isInstallingDesktopUpdate}
+                disabled={!desktopUpdate.available || isCheckingDesktopUpdate || installing || Boolean(blocked)}
+                aria-describedby={blocked ? "desktop-update-wait" : undefined}
               >
-                {isInstallingDesktopUpdate ? (
+                {installing ? (
                   <WavePhysicsLoader className="mr-2" size="inline" />
                 ) : (
                   <Download className="mr-2 h-4 w-4" />
@@ -348,6 +364,11 @@ function SystemSettings({ ctrl }: PanelProps) {
               </Button>
             )}
           </div>
+          {blocked && (
+            <p id="desktop-update-wait" role="status" className="text-ui-micro text-muted-foreground">
+              {t(blocked)}
+            </p>
+          )}
           {desktopUpdate.available && (
             <div className="grid grid-cols-2 gap-2">
               <Button

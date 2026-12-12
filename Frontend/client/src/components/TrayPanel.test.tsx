@@ -116,6 +116,32 @@ it("allows a tray retry when another WebView owned the failed update", async () 
   }
 });
 
+it("keeps install unavailable until the local service is ready and the native capture is idle", async () => {
+  let connect!: () => void;
+  mocks.access.mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      connect = resolve;
+    }),
+  );
+  mocks.install.mockClear();
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    const install = await view.findByRole("button", { name: /Install update/ });
+    expect(install).toBeDisabled();
+    await act(async () => connect());
+    expect(install).toBeEnabled();
+    for (const recordingMode of ["initializing", "cleanup", "new-unknown-state"]) {
+      act(() => mocks.listeners.get("scriber-tray-status")?.({ payload: { ...mocks.ready, recordingMode } }));
+      expect(install).toBeDisabled();
+      fireEvent.click(install);
+    }
+    expect(mocks.install).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+  }
+});
+
 it("refreshes on every native opening and recent-view entry, keeping visible IDs attached to previews", async () => {
   let items = [item("mic-1", "First dictation")];
   mocks.fetch.mockImplementation(async () => response(items));

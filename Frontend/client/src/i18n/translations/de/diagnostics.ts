@@ -21,6 +21,20 @@ export const diagnosticsTranslations = {
   "Other activity": "Weitere Aktivitäten",
   "Meeting imports": "Meeting-Importe",
   "App runtime": "App-Laufzeit",
+  "Wait for recording and transcription to finish before installing the update.":
+    "Warte, bis Aufnahme und Transkription abgeschlossen sind. Dann kannst du das Update installieren.",
+  "Wait for Scriber to reconnect and confirm that recording has stopped.":
+    "Warte, bis Scriber wieder verbunden ist und bestätigt, dass keine Aufnahme läuft.",
+  "Waiting for Scriber to reconnect.": "Warte auf die Verbindung mit Scriber.",
+  "When Scriber reconnects or starts": "Bei der nächsten Verbindung oder beim Start",
+  "Updates are unavailable for this build. Contact Scriber support.":
+    "Für diese Version sind keine automatischen Updates verfügbar. Wende dich an den Scriber-Support.",
+  "Scriber could not check for updates. Check your internet connection and try again.":
+    "Scriber konnte nicht nach Updates suchen. Prüfe deine Internetverbindung und versuche es erneut.",
+  "Scriber could not verify the update. Check for updates again or contact support.":
+    "Scriber konnte die Echtheit des Updates nicht bestätigen. Suche erneut nach Updates oder kontaktiere den Support.",
+  "The update could not be downloaded. Check your internet connection and try again.":
+    "Der Download des Updates ist fehlgeschlagen. Prüfe deine Internetverbindung und versuche es erneut.",
   "Audio devices": "Audiogeräte",
   "Filter by workflow": "Nach Funktion filtern",
   "Latest pipeline timings": "Letzte Laufzeiten",

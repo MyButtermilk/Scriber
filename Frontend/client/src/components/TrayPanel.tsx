@@ -35,7 +35,13 @@ import {
   type TrayStatus,
 } from "@/lib/backend";
 import type { TrayTranscriptItem, TranscriptType } from "@/lib/api-types";
-import { checkDesktopUpdate, installDesktopUpdate, type DesktopUpdateProgress } from "@/lib/desktop-updates";
+import {
+  checkDesktopUpdate,
+  desktopUpdateInstallErrorMessage,
+  installDesktopUpdate,
+  type DesktopUpdateProgress,
+} from "@/lib/desktop-updates";
+import { setDesktopUpdateActivity } from "@/lib/desktop-update-activity";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { cn } from "@/lib/utils";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -617,11 +623,19 @@ export default function TrayPanel() {
   const micAction = status.recordingActive ? "stop_live" : "start_live";
   const meetingOwnsMic = Boolean(status.meetingState) && !status.recordingActive;
   const liveBusy =
-    Boolean(status.meetingState) || status.recordingActive || status.recordingMode === "transcribing" || micPending;
+    Boolean(status.meetingState) || status.recordingActive || status.recordingMode !== "idle" || micPending;
   const updating = installing || status.updateInstalling;
+  const installDisabled = !backendReady || updating || checkingUpdates || liveBusy || !status.updateAvailable;
+
+  // The fallback tray has its own WebView and native status feed. The same
+  // pre-install REST checks still run here even if its native event is old.
+  useLayoutEffect(() => {
+    setDesktopUpdateActivity(!backendReady ? "unconfirmed" : liveBusy ? "busy" : "idle");
+  }, [backendReady, liveBusy]);
+  useLayoutEffect(() => () => setDesktopUpdateActivity("unconfirmed"), []);
 
   const installUpdate = async () => {
-    if (updating || liveBusy || !status.updateAvailable) return;
+    if (installDisabled) return;
     const id = supersedeAction();
     setInstalling(true);
     setProgress(null);
@@ -629,9 +643,9 @@ export default function TrayPanel() {
     try {
       await installDesktopUpdate(setProgress);
     } catch (err) {
-      if (id === actionIdRef.current)
-        setError(err instanceof Error ? err.message : String(err || t("Update installation failed.")));
+      if (id === actionIdRef.current) setError(t(desktopUpdateInstallErrorMessage(err)));
     } finally {
+      setProgress(null);
       setInstalling(false);
     }
   };
@@ -644,13 +658,17 @@ export default function TrayPanel() {
     setError("");
     try {
       const nextStatus = await checkDesktopUpdate();
+      if (id !== actionIdRef.current) return;
+      if (nextStatus.phase === "error") {
+        setError(t(nextStatus.message, nextStatus.messageValues));
+        return;
+      }
       setUpdateCheckMessage({
         source: nextStatus.message || "Update check finished.",
         values: nextStatus.messageValues,
       });
-    } catch (err) {
-      if (id === actionIdRef.current)
-        setError(err instanceof Error ? err.message : String(err || t("Update check failed.")));
+    } catch {
+      if (id === actionIdRef.current) setError(t("Update check failed."));
     } finally {
       setCheckingUpdates(false);
     }
@@ -662,6 +680,7 @@ export default function TrayPanel() {
     : updateCheckMessage && t(updateCheckMessage.source, updateCheckMessage.values);
 
   function installDetail() {
+    if (!backendReady) return t("Waiting for Scriber to reconnect.");
     if (!updating && status.meetingState) return t("Install after the meeting");
     if (!updating)
       return liveBusy ? t("Install after dictation finishes") : t("Download, install, and restart Scriber.");
@@ -834,7 +853,7 @@ export default function TrayPanel() {
                 }
                 detail={installDetail()}
                 onClick={() => void installUpdate()}
-                disabled={updating || liveBusy || !status.updateAvailable}
+                disabled={installDisabled}
               />
             )}
             <footer className="tray-panel-footer">

@@ -5,6 +5,7 @@ import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import type { MeetingSummary } from "@/lib/api-types";
 import { applyMeetingSummaryEvent, MEETING_LIST_QUERY_KEY } from "@/lib/meeting-cache";
 import { activeMeetingQuery } from "@/lib/active-meeting-query";
+import { desktopUpdateActivity } from "@/lib/desktop-update-activity";
 import { DesktopActivity } from "./DesktopActivity";
 
 const mocks = vi.hoisted(() => ({
@@ -12,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   setTray: vi.fn().mockResolvedValue(null),
   fetch: vi.fn(),
   install: vi.fn(),
+  isConnected: true,
+  check: vi.fn().mockResolvedValue({ status: {} }),
   toast: vi.fn().mockReturnValue({ id: "update-toast" }),
   dismiss: vi.fn(),
   t: (key: string) => key,
@@ -21,6 +24,7 @@ vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: mocks.fetch }));
 vi.mock("@/i18n", () => ({ useI18n: () => ({ t: mocks.t }) }));
 vi.mock("@/hooks/use-toast", () => ({ toast: mocks.toast, dismiss: mocks.dismiss }));
 vi.mock("@/lib/desktop-updates", () => ({
+  checkDesktopUpdateIfDue: mocks.check,
   installDesktopUpdate: mocks.install,
   getCachedDesktopUpdateStatus: () => ({ version: "9.0.0" }),
   publishDesktopUpdateStatusToTray: vi.fn(),
@@ -30,6 +34,7 @@ vi.mock("@/lib/desktop-updates", () => ({
 vi.mock("@/contexts/WebSocketContext", () => ({
   useSharedWebSocket: (handler: typeof mocks.receive) => {
     mocks.receive = handler;
+    return { isConnected: mocks.isConnected };
   },
 }));
 
@@ -40,9 +45,42 @@ function receive(message: object) {
 }
 
 afterEach(() => {
+  mocks.isConnected = true;
   cleanup();
   client.clear();
   vi.clearAllMocks();
+});
+
+it("invalidates stale idle on disconnect and waits for a new state before acting on reconnect", async () => {
+  client.setQueryData(MEETING_LIST_QUERY_KEY, { items: [], activeMeeting: null });
+  const tree = () => (
+    <QueryClientProvider client={client}>
+      <DesktopActivity />
+    </QueryClientProvider>
+  );
+  const view = render(tree());
+  receive({ type: "state", recordingState: "idle" });
+  expect(desktopUpdateActivity()).toBe("idle");
+  const notice = mocks.toast.mock.calls[0][0];
+  mocks.isConnected = false;
+  view.rerender(tree());
+  expect(desktopUpdateActivity()).toBe("unconfirmed");
+  expect(mocks.dismiss).toHaveBeenCalledWith("update-toast");
+  await act(async () => notice.action.props.onClick());
+  expect(mocks.install).not.toHaveBeenCalled();
+  mocks.isConnected = true;
+  view.rerender(tree());
+  receive({ type: "status", recordingState: "idle" });
+  expect(desktopUpdateActivity()).toBe("unconfirmed");
+  window.dispatchEvent(new Event("online"));
+  receive({ type: "state", recordingState: "recording", listening: true });
+  expect(desktopUpdateActivity()).toBe("busy");
+  expect(mocks.check).not.toHaveBeenCalled();
+  receive({ type: "state", recordingState: "idle" });
+  expect(desktopUpdateActivity()).toBe("idle");
+  expect(mocks.check).toHaveBeenCalledOnce();
+  view.unmount();
+  expect(desktopUpdateActivity()).toBe("unconfirmed");
 });
 
 it("uses the current meeting on startup and holds update prompts until both audio paths are idle", async () => {

@@ -16,6 +16,7 @@ import type {
 } from "@/lib/api-types";
 import {
   checkDesktopUpdate,
+  desktopUpdateInstallErrorMessage,
   installDesktopUpdate,
   openDesktopUpdateReleaseNotes,
   remindDesktopUpdateLater,
@@ -955,7 +956,12 @@ export function useSettingsController() {
       const status = await checkDesktopUpdate();
       setDesktopUpdate(status);
       toast({
-        title: status.available ? t("Update available") : t("Update check finished"),
+        title:
+          status.phase === "error"
+            ? t("Update check failed")
+            : status.available
+              ? t("Update available")
+              : t("Update check finished"),
         description: t(status.message, status.messageValues),
         duration: 3500,
       });
@@ -980,25 +986,28 @@ export function useSettingsController() {
 
   const handleInstallDesktopUpdate = async () => {
     setIsInstallingDesktopUpdate(true);
+    setDesktopUpdateProgress(null);
     try {
       const status = await installDesktopUpdate((progress) => {
         setDesktopUpdateProgress(progress);
       });
       setDesktopUpdate(status);
     } catch (e) {
-      const message = localizedSettingsError(e, "The requested settings action failed.", locale, t);
+      const message = desktopUpdateInstallErrorMessage(e);
       setDesktopUpdate((prev) => ({
         ...prev,
-        phase: "error",
-        message: "Update installation failed.",
+        phase: prev.available ? "available" : "error",
+        message,
+        messageValues: undefined,
       }));
       toast({
         title: t("Update failed"),
-        description: message,
+        description: t(message),
         duration: 5000,
       });
     } finally {
       setIsInstallingDesktopUpdate(false);
+      setDesktopUpdateProgress(null);
     }
   };
 
