@@ -12,6 +12,16 @@ from scripts import smoke_frontend_browser
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_layout_evidence_preserves_unicode_on_a_windows_console(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    report = {"labels": ["↑ ↓", "↵", "Tür schließen", "🎙️"]}
+    path = tmp_path / "layout.json"
+    smoke_frontend_browser.write_result(report, str(path))
+
+    assert json.loads(capsys.readouterr().out.encode("ascii")) == report
+    assert "↑ ↓" in path.read_text(encoding="utf-8")
+    assert json.loads(path.read_text(encoding="utf-8")) == report
+
+
 @pytest.mark.parametrize("fast_tab_switch", [False, True])
 def test_frontend_browser_smoke_validate_only_writes_requested_plan(tmp_path: Path, fast_tab_switch: bool) -> None:
     output_path = tmp_path / "nested" / "frontend-browser-smoke.json"

@@ -453,12 +453,7 @@ export default function FileTranscribe() {
       data-page-accent="file"
       data-page-shell="file"
     >
-      <PageIntro
-        eyebrow={t("Media import")}
-        title={t("File transcription")}
-        description={t("Drop in audio or video; Scriber prepares, transcribes, and summarizes it in a structured way.")}
-        accent="file"
-      />
+      <PageIntro title={t("File transcription")} />
 
       {/* The picker remains usable while imports run in the shared queue. */}
       <div

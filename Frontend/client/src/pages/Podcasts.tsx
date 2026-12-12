@@ -657,12 +657,7 @@ export default function Podcasts() {
       data-page-shell="podcasts"
     >
       <PageIntro
-        eyebrow={t("A listening library that reads itself")}
         title={t("Podcasts")}
-        description={t(
-          "Follow the conversations you care about. New episodes become searchable transcripts and concise summaries.",
-        )}
-        accent="podcasts"
         actions={
           <>
             <PodcastInfo />

@@ -47,12 +47,7 @@ export default function Settings() {
       )}
 
       <PageIntro
-        eyebrow={t("Workspace controls")}
         title={t("Settings")}
-        description={t(
-          "Configure capture, transcription providers, AI processing, credentials, updates, and language behavior.",
-        )}
-        accent="settings"
         bottomContent={
           <nav aria-label={t("Settings sections")} className="settings-sticky-nav settings-section-nav overflow-x-auto">
             <div className="flex w-max items-center gap-1">

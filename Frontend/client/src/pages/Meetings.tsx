@@ -34,13 +34,7 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
       data-websocket-connected={meetingWsConnected ? "true" : "false"}
     >
       <PageIntro
-        className={selectedId ? "meetings-detail-intro" : undefined}
-        eyebrow={t("Meeting workspace")}
         title={t("Meetings")}
-        description={t(
-          "Choose the output you use in Teams. Scriber saves both audio tracks locally without accessing video.",
-        )}
-        accent="meetings"
         titleAccessory={
           activeMeeting && activeMeeting.id !== selectedId ? (
             <Badge variant="outline" className={stateTone(activeMeeting.state)}>
@@ -99,6 +93,12 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
           ) : null
         }
       />
+
+      {!selectedId && !activeMeeting && (
+        <p className="mb-5 text-sm text-muted-foreground">
+          {t("Choose the output you use in Teams. Scriber saves both audio tracks locally without accessing video.")}
+        </p>
+      )}
 
       {!capabilitiesQuery.isLoading && !capabilitiesQuery.data?.nativeMeetingCapture && (
         <div

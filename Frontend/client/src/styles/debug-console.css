@@ -10,7 +10,7 @@
   display: flex;
   height: calc(100dvh - 1.5rem);
   min-height: 0;
-  padding: 1.5rem 1.5rem 1rem;
+  padding-bottom: 1rem;
   flex-direction: column;
   gap: 0.75rem;
   overflow: hidden;
@@ -1125,7 +1125,7 @@
     height: auto;
     min-height: calc(100dvh - 4.5rem);
     overflow: visible;
-    padding: 1.25rem 0.9rem 1.5rem;
+    padding-bottom: 1.5rem;
   }
 
   .debug-console-overview,
@@ -1162,10 +1162,7 @@
 @media (max-width: 600px) {
   .debug-console-page {
     gap: 0.65rem;
-    padding-inline: 0.7rem;
   }
-
-  
 
   .debug-console-title-row h1 {
     font-size: 2rem;

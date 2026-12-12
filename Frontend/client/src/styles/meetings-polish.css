@@ -114,11 +114,6 @@
   border: none;
 }
 
-.meetings-page .meetings-detail-intro .page-intro__description,
-.meetings-page .meetings-detail-intro .page-intro__eyebrow {
-  display: none;
-}
-
 .meetings-page .meetings-level-bar {
   background: hsl(var(--page-accent));
 }

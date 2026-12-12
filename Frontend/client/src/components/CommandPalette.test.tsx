@@ -150,6 +150,37 @@ it("encodes the query and filters local commands while server results load", asy
   expect(optionNames()).toEqual(["Podcasts"]);
 });
 
+it("does not arm a recording as the default result of opening search", async () => {
+  routeFetch();
+  mount();
+  const recording = await screen.findByRole("option", { name: "Start recording" });
+  await waitFor(() =>
+    expect(screen.getAllByRole("option").some((option) => option.getAttribute("aria-selected") === "true")).toBe(true),
+  );
+  expect(recording).toHaveAttribute("aria-selected", "false");
+});
+
+it("immediately removes selectable results for an obsolete term, even during debounce", async () => {
+  const searches = routeFetch();
+  mount([item("d".repeat(32), "Last recording")]);
+  const input = screen.getByPlaceholderText("Type a command or search transcripts...");
+  fireEvent.change(input, { target: { value: "alpha" } });
+  await waitFor(() => expect(searches).toHaveLength(1), { timeout: 2_000 });
+  await act(async () => {
+    searches[0].resolve(Response.json({ items: [item("a".repeat(32), "Alpha result")] }));
+  });
+  expect(await screen.findByText("Alpha result")).toBeInTheDocument();
+  fireEvent.change(input, { target: { value: "beta" } });
+  expect(screen.queryByText("Alpha result")).toBeNull();
+  expect(screen.getByText("Searching transcripts…")).toBeInTheDocument();
+  await waitFor(() => expect(searches).toHaveLength(2), { timeout: 2_000 });
+  expect(screen.queryByText("Alpha result")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("");
+  expect(await screen.findByText("Last recording")).toBeInTheDocument();
+});
+
 it("never shows a slower response for an older query", async () => {
   const searches = routeFetch();
   mount();

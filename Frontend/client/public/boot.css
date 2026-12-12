@@ -1,11 +1,16 @@
 :root {
+  --window-light: 204 23% 98%;
+  --window-dark: 210 23% 10.5%;
+  --background: var(--window-light);
+  --boot-accent: 177 81% 23%;
   color-scheme: light;
-  background: #f5f6f8;
+  background: hsl(var(--background));
 }
 
 :root.dark {
+  --background: var(--window-dark);
+  --boot-accent: 171 62% 66%;
   color-scheme: dark;
-  background: #202225;
 }
 
 html,
@@ -16,11 +21,7 @@ body,
 }
 
 body {
-  background: #f5f6f8;
-}
-
-.dark body {
-  background: #202225;
+  background: hsl(var(--background));
 }
 
 .boot-shell {
@@ -30,12 +31,12 @@ body {
   place-content: center;
   justify-items: center;
   gap: 22px;
-  color: #16191f;
+  color: hsl(209 35% 15%);
   font-family: Inter, "Segoe UI", sans-serif;
 }
 
 .dark .boot-shell {
-  color: #f5f3ee;
+  color: hsl(204 21% 94%);
 }
 
 .boot-brand {
@@ -91,7 +92,7 @@ body {
   width: 42%;
   height: 100%;
   border-radius: inherit;
-  background: #526fd4;
+  background: hsl(var(--boot-accent));
   animation: boot-progress 1.2s cubic-bezier(0.32, 0.72, 0, 1) infinite alternate;
 }
 

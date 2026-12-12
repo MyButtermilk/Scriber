@@ -960,12 +960,7 @@ export function sortProviderOptionsByErrorRate(
 
 export function settingsStickyOffset(): number {
   const intro = document.querySelector<HTMLElement>(".settings-page [data-page-intro]");
-  const condensedHeight = Number(intro?.dataset.condensedHeight);
-  const height =
-    Number.isFinite(condensedHeight) && condensedHeight > 0
-      ? condensedHeight
-      : (intro?.getBoundingClientRect().height ?? 0);
-  return Math.ceil(height) + 16;
+  return Math.ceil(intro?.getBoundingClientRect().height ?? 0) + 16;
 }
 
 export function revealRequestedSettingsSection(section: string) {

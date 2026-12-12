@@ -564,12 +564,7 @@ export default function Youtube() {
       data-page-accent="youtube"
       data-page-shell="youtube"
     >
-      <PageIntro
-        eyebrow={t("Media capture")}
-        title={t("YouTube transcription")}
-        description={t("Search YouTube or paste a YouTube link to create a transcript and a structured summary.")}
-        accent="youtube"
-      />
+      <PageIntro title={t("YouTube transcription")} />
 
       {/* Media discovery command bar */}
       <div className="youtube-search-shell mb-7">

@@ -7,6 +7,8 @@ import {
   Youtube,
   FolderOpen,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Terminal,
   type LucideIcon,
@@ -28,6 +30,7 @@ import { useI18n } from "@/i18n";
 import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext";
 import { AppOverlayScrollbar } from "@/components/layout/AppOverlayScrollbar";
 import { useHistoryNavigation } from "@/hooks/use-history-navigation";
+import { useSidebar } from "@/hooks/use-sidebar";
 
 const CommandPalette = lazy(async () => {
   const module = await import("@/components/CommandPalette");
@@ -46,7 +49,7 @@ type NavigationItem = {
 };
 
 /** Episodes that are new or ready but unread; podcast events refresh it immediately. */
-function PodcastAttentionBadge() {
+function PodcastAttentionBadge({ collapsed }: { collapsed: boolean }) {
   const { t, formatNumber } = useI18n();
   const { data } = useQuery<PodcastLibrary, Error, Pick<PodcastLibrary, "attentionCount" | "newCount" | "unreadCount">>(
     {
@@ -73,13 +76,118 @@ function PodcastAttentionBadge() {
   });
   return (
     <span
-      className="ml-auto shrink-0 rounded-full bg-primary px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums text-primary-foreground"
+      className={cn(
+        "rounded-full bg-primary text-center text-[11px] font-semibold leading-4 tabular-nums text-primary-foreground",
+        collapsed ? "absolute -right-0.5 top-0 min-w-4 px-1 ring-2 ring-sidebar" : "ml-auto min-w-5 px-1.5 py-0.5",
+      )}
       aria-label={label}
       aria-description={details}
       title={details}
     >
       {count > 99 ? "99+" : formatNumber(count)}
     </span>
+  );
+}
+
+function Brand() {
+  return (
+    <div className="flex items-center gap-1.5">
+      <BrandMark className="size-9" decorative />
+      <span className="font-heading text-[1.375rem] font-semibold tracking-[-0.035em]">Scriber</span>
+    </div>
+  );
+}
+
+interface NavigationProps {
+  collapsed?: boolean;
+  onToggle?: () => void;
+  onNavigate?: () => void;
+  onSearch: () => void;
+}
+
+function Navigation({ collapsed = false, onToggle, onNavigate, onSearch }: NavigationProps) {
+  const { t } = useI18n();
+  const [location] = useLocation();
+  const toggleLabel = collapsed ? t("Expand sidebar") : t("Collapse sidebar");
+  const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
+
+  function item({ href, icon: Icon, label }: NavigationItem, className?: string) {
+    const active = location === href || location.startsWith(`${href}/`);
+    const preload = () => void preloadRouteChunk(href);
+    return (
+      <li className={className}>
+        <Link
+          href={href}
+          onPointerEnter={preload}
+          onPointerDown={preload}
+          onFocus={preload}
+          onClick={onNavigate}
+          title={collapsed ? label : undefined}
+          aria-current={active ? "page" : undefined}
+          data-active={active}
+          className={cn(
+            "neu-nav-item relative flex min-h-11 items-center gap-3 rounded-[10px] text-sm font-medium no-underline",
+            collapsed ? "justify-center" : "px-3",
+            active ? "neu-nav-active font-semibold" : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          <Icon className="size-[19px] shrink-0" strokeWidth={active ? 2 : 1.75} aria-hidden="true" />
+          <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>{label}</span>
+          {href === "/podcasts" && <PodcastAttentionBadge collapsed={collapsed} />}
+        </Link>
+      </li>
+    );
+  }
+
+  function section(label: string) {
+    return (
+      <li
+        aria-hidden="true"
+        className={
+          collapsed ? "mx-2 my-3 border-t border-border" : "px-3 pb-1 pt-5 text-xs font-medium text-muted-foreground"
+        }
+      >
+        {!collapsed && label}
+      </li>
+    );
+  }
+
+  return (
+    <>
+      <div className={cn("flex min-h-16 shrink-0 items-center", collapsed ? "justify-center" : "justify-between pl-1")}>
+        {!collapsed && <Brand />}
+        {onToggle && (
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            aria-label={toggleLabel}
+            title={toggleLabel}
+            onClick={onToggle}
+            className="ui-hit-target grid place-items-center rounded-lg text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+          >
+            <ToggleIcon className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      <SidebarSearch compact={collapsed} onOpenCommandPalette={onSearch} />
+      <nav className="flex flex-1 flex-col" aria-label={t("Main navigation")}>
+        <ul className="flex flex-1 flex-col gap-0.5">
+          {section(t("Recordings"))}
+          {item({ href: "/", icon: Mic, label: t("Live Mic") })}
+          {item({ href: "/meetings", icon: CalendarClock, label: t("Meetings") })}
+          {section(t("Media"))}
+          {item({ href: "/file", icon: FolderOpen, label: t("File") })}
+          {item({ href: "/youtube", icon: Youtube, label: t("YouTube") })}
+          {item({ href: "/podcasts", icon: Radio, label: t("Podcasts") })}
+          {item({ href: "/settings", icon: Settings, label: t("Settings") }, "mt-auto pt-5")}
+        </ul>
+        <ul className="mt-0.5">{item({ href: "/debug", icon: Terminal, label: t("Console") })}</ul>
+      </nav>
+      <div className={cn("mt-3 flex shrink-0 items-center gap-2 border-t border-border pt-4", collapsed && "flex-col")}>
+        <LanguageToggle compact={collapsed} />
+        <ThemeToggle />
+      </div>
+    </>
   );
 }
 
@@ -91,12 +199,14 @@ export function AppLayout({ children, path }: AppLayoutProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const { collapsed, toggle } = useSidebar();
 
-  // Global Strg+K handler for Command Palette
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
+        setMobileNavOpen(false);
         void import("@/components/CommandPalette");
         setCommandOpen((open) => !open);
       }
@@ -105,102 +215,18 @@ export function AppLayout({ children, path }: AppLayoutProps) {
     return () => document.removeEventListener("keydown", down);
   }, []);
 
-  // Callback for SidebarSearch to open Command Palette
   const handleOpenCommandPalette = useCallback(() => {
-    void import("@/components/CommandPalette");
-    setCommandOpen(true);
-  }, []);
-
-  const handleOpenCommandPaletteFromSheet = useCallback(() => {
     setMobileNavOpen(false);
     void import("@/components/CommandPalette");
     setCommandOpen(true);
-  }, []);
-
-  // Preload route chunks on intent to keep navigation responsive.
-  const handleNavIntent = useCallback((href: string) => {
-    void preloadRouteChunk(href);
   }, []);
 
   useEffect(() => {
     scrollContainerRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
   }, [currentKey]);
 
-  const primaryTabs: NavigationItem[] = [
-    { href: "/", icon: Mic, label: t("Live Mic") },
-    { href: "/meetings", icon: CalendarClock, label: t("Meetings") },
-    { href: "/youtube", icon: Youtube, label: t("YouTube") },
-    { href: "/file", icon: FolderOpen, label: t("File") },
-    { href: "/podcasts", icon: Radio, label: t("Podcasts") },
-    { href: "/settings", icon: Settings, label: t("Settings") },
-  ];
-
-  const navigationItemClassName = (isActive: boolean) =>
-    cn(
-      "neu-nav-item flex min-h-10 min-w-0 cursor-pointer items-center gap-3 rounded-xl border border-transparent",
-      "px-3 py-2.5 text-sm font-medium no-underline outline-none",
-      isActive ? "neu-nav-active text-foreground" : "text-muted-foreground hover:text-foreground",
-    );
-
-  const renderTabItem = (tab: NavigationItem, onNavigate?: () => void) => {
-    const isActive = location === tab.href || (tab.href !== "/" && location.startsWith(tab.href));
-    const Icon = tab.icon;
-
-    return (
-      <li key={tab.href}>
-        <Link
-          href={tab.href}
-          onPointerEnter={() => handleNavIntent(tab.href)}
-          onPointerDown={() => handleNavIntent(tab.href)}
-          onFocus={() => handleNavIntent(tab.href)}
-          onClick={onNavigate}
-          aria-current={isActive ? "page" : undefined}
-          data-active={isActive ? "true" : "false"}
-          className={navigationItemClassName(isActive)}
-        >
-          <Icon className={cn("h-5 w-5 shrink-0 stroke-[1.5px]", isActive && "stroke-[2px]")} aria-hidden="true" />
-          <span className="min-w-0 truncate">{tab.label}</span>
-          {tab.href === "/podcasts" && <PodcastAttentionBadge />}
-        </Link>
-      </li>
-    );
-  };
-
-  const renderConsoleUtility = (onNavigate?: () => void) => {
-    const isActive = location.startsWith("/debug");
-
-    return (
-      <li key="console">
-        <Link
-          href="/debug"
-          onPointerEnter={() => handleNavIntent("/debug")}
-          onPointerDown={() => handleNavIntent("/debug")}
-          onFocus={() => handleNavIntent("/debug")}
-          onClick={onNavigate}
-          aria-current={isActive ? "page" : undefined}
-          data-active={isActive ? "true" : "false"}
-          className={navigationItemClassName(isActive)}
-        >
-          <Terminal className={cn("h-5 w-5 shrink-0 stroke-[1.5px]", isActive && "stroke-[2px]")} aria-hidden="true" />
-          <span className="min-w-0 truncate">{t("Console")}</span>
-        </Link>
-      </li>
-    );
-  };
-
-  const renderTabList = (tabs: NavigationItem[], onNavigate?: () => void) => (
-    <ul className="space-y-1">{tabs.map((tab) => renderTabItem(tab, onNavigate))}</ul>
-  );
-
-  const renderNav = (onNavigate?: () => void) => (
-    <nav className="flex min-h-0 flex-1 flex-col px-3 pt-1" aria-label={t("Main navigation")}>
-      {renderTabList(primaryTabs, onNavigate)}
-      <ul className="mt-auto space-y-1 border-t border-border/60 pt-3">{renderConsoleUtility(onNavigate)}</ul>
-    </nav>
-  );
-
   return (
-    <div className="app-window-frame flex min-h-[100dvh] flex-col overflow-hidden bg-sidebar font-sans md:h-[100dvh]">
+    <div className="app-window-frame flex min-h-[100dvh] flex-col overflow-clip bg-background font-sans md:h-[100dvh]">
       <a
         href="#main-content"
         className={cn(
@@ -214,9 +240,8 @@ export function AppLayout({ children, path }: AppLayoutProps) {
       <DesktopTitleBar />
       <ActiveMeetingPill />
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-sidebar md:flex-row">
-        {/* Mobile Header */}
-        <header className="flex items-center justify-between border-b border-border/60 bg-sidebar px-3 py-2 md:hidden">
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">
+        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-background px-2 py-1 md:hidden">
           <div className="flex min-w-0 items-center gap-1.5">
             <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
               <SheetTrigger asChild>
@@ -230,26 +255,15 @@ export function AppLayout({ children, path }: AppLayoutProps) {
                   <Menu className="h-5 w-5" />
                 </Button>
               </SheetTrigger>
-              <SheetContent side="left" className="w-[280px] border-r border-border/60 bg-sidebar p-0">
+              <SheetContent
+                side="left"
+                className="flex h-full w-[280px] flex-col gap-0 overflow-y-auto border-r border-border bg-sidebar px-4 pb-5 pt-1"
+              >
                 <SheetTitle className="sr-only">{t("Main navigation")}</SheetTitle>
-                <div className="flex h-full flex-col">
-                  <div className="flex items-center gap-2.5 px-4 pb-3 pt-5">
-                    <BrandMark className="h-9 w-9" />
-                    <span className="font-heading text-lg font-semibold tracking-tight text-foreground">Scriber</span>
-                  </div>
-                  <div className="px-3 pb-3">
-                    <SidebarSearch placeholder={t("Search")} onOpenCommandPalette={handleOpenCommandPaletteFromSheet} />
-                  </div>
-                  {renderNav(() => setMobileNavOpen(false))}
-                  <div className="mx-3 flex items-center gap-2 px-1 pb-5 pt-3">
-                    <LanguageToggle />
-                    <ThemeToggle align="edge" />
-                  </div>
-                </div>
+                <Navigation onNavigate={() => setMobileNavOpen(false)} onSearch={handleOpenCommandPalette} />
               </SheetContent>
             </Sheet>
-            <BrandMark className="h-8 w-8 shrink-0" decorative />
-            <span className="truncate font-heading text-base font-semibold tracking-tight">Scriber</span>
+            <Brand />
           </div>
           <Button
             type="button"
@@ -263,31 +277,21 @@ export function AppLayout({ children, path }: AppLayoutProps) {
           </Button>
         </header>
 
-        {/* Left Sidebar */}
-        <aside className="hidden w-64 shrink-0 flex-col bg-sidebar md:flex">
-          <div className="flex items-center gap-2.5 px-4 pb-3 pt-5">
-            <BrandMark className="h-9 w-9" />
-            <span className="font-heading text-lg font-semibold tracking-tight text-foreground">Scriber</span>
-          </div>
-
-          <div className="px-3 pb-3">
-            <SidebarSearch placeholder={t("Search")} onOpenCommandPalette={handleOpenCommandPalette} />
-          </div>
-
-          {renderNav()}
-
-          <div className="mx-3 flex items-center gap-2 px-1 pb-5 pt-3">
-            <LanguageToggle />
-            <ThemeToggle align="edge" />
-          </div>
+        <aside
+          data-collapsed={collapsed}
+          className={cn(
+            "hidden shrink-0 flex-col overflow-y-auto border-r border-border bg-sidebar pb-4 md:flex",
+            collapsed ? "w-[72px] px-3" : "w-[222px] px-3.5",
+          )}
+        >
+          <Navigation collapsed={collapsed} onToggle={toggle} onSearch={handleOpenCommandPalette} />
         </aside>
 
-        {/* Main Content Area */}
-        <main id="main-content" className="flex min-h-0 min-w-0 flex-1 flex-col pb-3 md:py-3 md:pr-3">
-          <div className="relative min-w-0 flex-1 overflow-hidden bg-background md:rounded-xl md:border md:border-border/80 md:shadow-sm">
+        <main id="main-content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+          <div className="relative min-w-0 flex-1 bg-background md:overflow-hidden">
             <div
               ref={scrollContainerRef}
-              className="app-scroll-viewport h-full min-w-0 overflow-x-hidden overflow-y-auto"
+              className="app-scroll-viewport h-full min-w-0 md:overflow-x-hidden md:overflow-y-auto"
               data-app-scroll-container="true"
             >
               <div className="min-h-full min-w-0 bg-background">

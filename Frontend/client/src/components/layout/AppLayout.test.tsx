@@ -1,6 +1,6 @@
-import { render, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 
@@ -61,6 +61,8 @@ function renderLayout(path: string, attentionCount = 0, newCount = 0, unreadCoun
 
 describe("AppLayout navigation", () => {
   beforeEach(() => {
+    localStorage.removeItem("scriber-sidebar-wide");
+    localStorage.removeItem("scriber-sidebar-narrow");
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     Object.defineProperty(HTMLElement.prototype, "scrollTo", {
       configurable: true,
@@ -68,7 +70,52 @@ describe("AppLayout navigation", () => {
     });
   });
 
-  it("restores the raised active state, keeps settings in the main tabs, and exposes the current page", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the active page mounted and remembers rail choices separately across window sizes", () => {
+    const query = Object.assign(new EventTarget(), { matches: true });
+    vi.stubGlobal("matchMedia", () => query);
+    const view = renderLayout("/file");
+    const rail = view.getByRole("complementary");
+    const page = view.getByText("Page");
+    expect(rail).toHaveAttribute("data-collapsed", "true");
+    expect(within(rail).getByRole("link", { name: "File" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(within(rail).getByRole("button", { name: "Expand sidebar" }));
+    expect(rail).toHaveAttribute("data-collapsed", "false");
+    expect(localStorage.getItem("scriber-sidebar-narrow")).toBe("expanded");
+    query.matches = false;
+    act(() => {
+      query.dispatchEvent(new Event("change"));
+    });
+    const close = within(rail).getByRole("button", { name: "Collapse sidebar" });
+    fireEvent.click(close);
+    expect(close).toHaveAttribute("aria-expanded", "false");
+    expect(localStorage.getItem("scriber-sidebar-wide")).toBe("collapsed");
+    query.matches = true;
+    act(() => {
+      query.dispatchEvent(new Event("change"));
+    });
+    expect(rail).toHaveAttribute("data-collapsed", "false");
+    expect(view.getByText("Page")).toBe(page);
+    view.unmount();
+    const next = renderLayout("/file");
+    expect(next.getByRole("complementary")).toHaveAttribute("data-collapsed", "false");
+  });
+
+  it("can still switch widths if preferences cannot be saved", () => {
+    const { getByRole } = renderLayout("/file");
+    const rail = getByRole("complementary");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    fireEvent.click(within(rail).getByRole("button", { name: "Collapse sidebar" }));
+    expect(rail).toHaveAttribute("data-collapsed", "true");
+  });
+
+  it("keeps settings in the main tabs and exposes the current page", () => {
     const { container, getAllByRole } = renderLayout("/meetings/42");
 
     const navigations = getAllByRole("navigation", { name: "Main navigation" });

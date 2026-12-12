@@ -1091,12 +1091,7 @@ export default function LiveMic() {
       data-page-accent="voice"
       data-page-shell="live-mic"
     >
-      <PageIntro
-        eyebrow={t("Voice capture")}
-        title={t("Live transcription")}
-        description={t("Capture thoughts or longer dictation and watch the transcript appear as you speak.")}
-        accent="voice"
-      />
+      <PageIntro title={t("Live transcription")} />
 
       <div className="space-y-7">
         <LiveMicStage onSessionFinished={refreshHistory} />

@@ -7462,6 +7462,7 @@ async def exercise_command_palette(
     *,
     frontend_base_url: str,
     timeout_sec: float,
+    screenshot_dir: Path | None = None,
 ) -> dict[str, Any]:
     await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/"}, timeout=10)
     await wait_for_route_ready(
@@ -7495,6 +7496,8 @@ async def exercise_command_palette(
   const text = dialog ? dialog.innerText : '';
   return {
     ok: !!dialog
+      && dialog.querySelector('[cmdk-input]') === document.activeElement
+      && dialog.querySelector('[cmdk-item][aria-selected="true"]')?.dataset.value?.startsWith('nav:')
       && text.includes('Actions')
       && text.includes('Navigation')
       && text.includes('Start recording')
@@ -7505,6 +7508,9 @@ async def exercise_command_palette(
 })()
 """,
     )
+
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="command-palette")
 
     debug_clicked = await cdp.evaluate(
         r"""
@@ -7634,6 +7640,7 @@ async def exercise_mobile_navigation(
     *,
     frontend_base_url: str,
     timeout_sec: float,
+    screenshot_dir: Path | None = None,
 ) -> dict[str, Any]:
     await cdp.call(
         "Emulation.setDeviceMetricsOverride",
@@ -7706,13 +7713,18 @@ async def exercise_mobile_navigation(
     .filter(Boolean);
   return {
     ok: !!dialog
-      && ['Live Mic', 'YouTube', 'File', 'Console', 'Settings'].every((label) => links.includes(label)),
+      && Math.abs(dialog.getBoundingClientRect().left) < 0.5
+      && dialog.getBoundingClientRect().right <= innerWidth
+      && ['Live Mic', 'Meetings', 'YouTube', 'File', 'Console', 'Settings'].every((label) => links.includes(label)),
     hasDialog: !!dialog,
     links
   };
 })()
 """,
     )
+
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="mobile-navigation")
 
     settings_clicked = await cdp.evaluate(
         r"""
@@ -8511,6 +8523,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 cdp,
                 frontend_base_url=frontend_base_url,
                 timeout_sec=args.page_timeout_sec,
+                screenshot_dir=screenshot_dir,
             )
 
             transcript_detail_actions_check = await exercise_transcript_detail_actions(
@@ -8555,6 +8568,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 cdp,
                 frontend_base_url=frontend_base_url,
                 timeout_sec=args.page_timeout_sec,
+                screenshot_dir=screenshot_dir,
             )
 
             mobile_route_layouts_check = await exercise_mobile_route_layouts(
@@ -8731,12 +8745,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def write_result(result: dict[str, Any], output_path: str) -> None:
-    output = json.dumps(result, indent=2, ensure_ascii=False)
     if output_path:
         path = Path(output_path).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(output + "\n", encoding="utf-8")
-    print(output)
+        path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # A redirected Windows console can use cp1252, even for a German test.
+    # Keep readable UTF-8 evidence on disk and use JSON escapes on stdout.
+    print(json.dumps(result, indent=2))
 
 
 def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:

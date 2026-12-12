@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useLocation } from "wouter";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   CommandDialog,
   CommandInput,
@@ -17,7 +17,7 @@ import {
   Settings,
   Youtube,
   FolderOpen,
-  Home,
+  CircleX,
   Terminal,
   CalendarClock,
   Radio,
@@ -154,6 +154,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
   // Get display hotkey from settings
   const recordingHotkey = settings?.hotkey || settings?.hotkeyRaw || "";
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const [search, setSearch] = useState("");
   useEffect(() => {
@@ -161,40 +162,28 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   }, [open]);
   const trimmedSearch = search.trim();
   const debouncedSearch = useDebouncedValue(trimmedSearch, SEARCH_DEBOUNCE_MS);
-  // Clearing the input returns to recent transcripts immediately.
-  const serverSearch = trimmedSearch ? debouncedSearch : "";
-
-  const fetchTranscriptPage = async (path: string, signal: AbortSignal) => {
-    const res = await fetchWithTimeout(apiUrl(path), { credentials: "include", signal }, 10_000);
-    if (!res.ok) throw new Error(t("Failed to load transcripts"));
-    return (await res.json()) as TranscriptPage;
-  };
-
-  // Recent transcripts while the input is empty.
-  const recentQuery = useQuery<TranscriptPage>({
-    queryKey: ["/api/transcripts", { limit: RECENT_LIMIT }],
-    queryFn: ({ signal }) => fetchTranscriptPage(`/api/transcripts?limit=${RECENT_LIMIT}`, signal),
-    enabled: open && !serverSearch,
-    staleTime: 30_000,
+  const isSearching = trimmedSearch.length > 0;
+  const debouncing = isSearching && trimmedSearch !== debouncedSearch;
+  // Never leave an obsolete result selectable, including during the debounce.
+  const term = isSearching ? debouncedSearch : "";
+  const params = term ? { q: term, limit: SEARCH_LIMIT } : { limit: RECENT_LIMIT };
+  const query = useQuery<TranscriptPage>({
+    queryKey: ["/api/transcripts", params],
+    queryFn: async ({ signal }) => {
+      const prefix = term ? `q=${encodeURIComponent(term)}&` : "";
+      const res = await fetchWithTimeout(
+        apiUrl(`/api/transcripts?${prefix}limit=${params.limit}`),
+        { credentials: "include", signal },
+        10_000,
+      );
+      if (!res.ok) throw new Error(t("Failed to load transcripts"));
+      return (await res.json()) as TranscriptPage;
+    },
+    enabled: open && !debouncing,
+    staleTime: isSearching ? 15_000 : 30_000,
   });
-
-  // Server full-text search (title, content, channel) once typing pauses.
-  const searchQuery = useQuery<TranscriptPage>({
-    queryKey: ["/api/transcripts", { q: serverSearch, limit: SEARCH_LIMIT }],
-    queryFn: ({ signal }) =>
-      fetchTranscriptPage(`/api/transcripts?q=${encodeURIComponent(serverSearch)}&limit=${SEARCH_LIMIT}`, signal),
-    enabled: open && Boolean(serverSearch),
-    placeholderData: keepPreviousData,
-    staleTime: 15_000,
-  });
-
-  const isSearching = Boolean(trimmedSearch);
-  const transcripts = (isSearching ? searchQuery.data?.items : recentQuery.data?.items) ?? [];
-  const searchPending =
-    isSearching &&
-    (trimmedSearch !== debouncedSearch ||
-      searchQuery.isPending ||
-      (searchQuery.isPlaceholderData && searchQuery.isFetching));
+  const transcripts = debouncing ? [] : (query.data?.items ?? []);
+  const searchPending = debouncing || query.isPending;
 
   // Navigation helper
   const navigate = (path: string) => {
@@ -213,13 +202,23 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   };
 
   const navigationItems: Array<{ path: string; label: string; icon: LucideIcon; keywords: string[] }> = [
-    { path: "/", label: t("Live Mic"), icon: Home, keywords: ["live mic", "home", "dictation"] },
-    { path: "/youtube", label: "YouTube", icon: Youtube, keywords: ["video"] },
-    { path: "/file", label: t("File upload"), icon: FolderOpen, keywords: ["file", "upload"] },
-    { path: "/podcasts", label: t("Podcasts"), icon: Radio, keywords: ["podcast", "feed", "rss"] },
-    { path: "/meetings", label: t("Meetings"), icon: CalendarClock, keywords: ["meeting"] },
-    { path: "/debug", label: t("Debug Console"), icon: Terminal, keywords: ["debug", "logs"] },
-    { path: "/settings", label: t("Settings"), icon: Settings, keywords: ["settings", "preferences"] },
+    { path: "/", label: t("Live Mic"), icon: Mic, keywords: ["live mic", "home", "dictation", "diktat", "mikrofon"] },
+    {
+      path: "/meetings",
+      label: t("Meetings"),
+      icon: CalendarClock,
+      keywords: ["meeting", "besprechung", "teams", "zoom", "protokoll"],
+    },
+    { path: "/file", label: t("File upload"), icon: FolderOpen, keywords: ["file", "upload", "datei", "import"] },
+    { path: "/youtube", label: t("YouTube"), icon: Youtube, keywords: ["video"] },
+    { path: "/podcasts", label: t("Podcasts"), icon: Radio, keywords: ["podcast", "feed", "rss", "folge"] },
+    {
+      path: "/settings",
+      label: t("Settings"),
+      icon: Settings,
+      keywords: ["settings", "preferences", "optionen", "konfiguration"],
+    },
+    { path: "/debug", label: t("Debug Console"), icon: Terminal, keywords: ["debug", "logs", "diagnose"] },
   ];
   const visibleNavigation = navigationItems.filter((item) => matchesSearch(item.label, item.keywords));
   const recordingLabel = isRecording ? t("Stop recording") : t("Start recording");
@@ -276,46 +275,77 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   };
 
   const showTranscriptsGroup = transcripts.length > 0;
-  const searchFailed = isSearching && !searchPending && searchQuery.isError;
+  const searchFailed = !searchPending && query.isError;
   const hasStaticItems = showRecordingAction || visibleNavigation.length > 0;
 
   return (
-    <CommandDialog open={open} onOpenChange={onOpenChange} commandProps={{ shouldFilter: false }}>
-      <CommandInput
-        value={search}
-        onValueChange={setSearch}
-        placeholder={t("Type a command or search transcripts...")}
-      />
-      <CommandList>
+    <CommandDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      commandProps={{ shouldFilter: false, loop: true, label: t("Search Scriber") }}
+    >
+      <div className="relative">
+        <CommandInput
+          ref={inputRef}
+          value={search}
+          onValueChange={setSearch}
+          aria-label={t("Search Scriber")}
+          placeholder={t("Type a command or search transcripts...")}
+          className={search ? "pr-11" : undefined}
+        />
+        {search && (
+          <button
+            type="button"
+            className="absolute right-12 top-2 grid size-10 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+            aria-label={t("Clear search")}
+            onKeyDown={(event) => event.stopPropagation()}
+            onClick={() => {
+              setSearch("");
+              inputRef.current?.focus();
+            }}
+          >
+            <CircleX className="size-4" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      <CommandList aria-busy={searchPending}>
         {!searchPending && !searchFailed && <CommandEmpty>{t("No results found.")}</CommandEmpty>}
         {searchFailed && (
-          <div role="alert" className="py-6 text-center text-sm text-destructive">
+          <div role="alert" className="flex items-center justify-center gap-3 p-3 text-sm text-destructive">
             {t("Failed to load transcripts")}
+            <button
+              type="button"
+              className="min-h-10 rounded-lg px-2 font-medium text-primary hover:bg-muted"
+              onKeyDown={(event) => event.stopPropagation()}
+              onClick={() => void query.refetch()}
+            >
+              {t("Retry")}
+            </button>
           </div>
         )}
-
-        {/* Actions */}
-        {showRecordingAction && (
-          <CommandGroup heading={t("Actions")}>
-            <CommandItem value="action:toggle-recording" onSelect={handleToggleRecording}>
-              {isRecording ? <Square className="mr-2 h-4 w-4 text-red-500" /> : <Mic className="mr-2 h-4 w-4" />}
-              <span>{recordingLabel}</span>
-              {recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}
-            </CommandItem>
-          </CommandGroup>
-        )}
-
-        {showRecordingAction && visibleNavigation.length > 0 && <CommandSeparator />}
 
         {/* Navigation */}
         {visibleNavigation.length > 0 && (
           <CommandGroup heading={t("Navigation")}>
             {visibleNavigation.map(({ path, label, icon: Icon }) => (
               <CommandItem key={path} value={`nav:${path}`} onSelect={() => navigate(path)}>
-                <Icon className="mr-2 h-4 w-4" />
+                <Icon className="size-[18px] text-muted-foreground" />
                 <span>{label}</span>
               </CommandItem>
             ))}
+          </CommandGroup>
+        )}
+
+        {showRecordingAction && visibleNavigation.length > 0 && <CommandSeparator />}
+
+        {/* Actions */}
+        {showRecordingAction && (
+          <CommandGroup heading={t("Actions")}>
+            <CommandItem value="action:toggle-recording" onSelect={handleToggleRecording}>
+              {isRecording ? <Square className="size-[18px] text-red-500" /> : <Mic className="size-[18px]" />}
+              <span>{recordingLabel}</span>
+              {recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}
+            </CommandItem>
           </CommandGroup>
         )}
 
@@ -325,7 +355,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             {hasStaticItems && <CommandSeparator />}
             <CommandGroup
               heading={isSearching ? t("Transcripts") : t("Recent Transcripts")}
-              aria-busy={searchPending || undefined}
               data-command-transcripts={isSearching ? "search" : "recent"}
             >
               {transcripts.map((transcript) => {
@@ -338,14 +367,13 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                     key={transcript.id}
                     value={`transcript:${transcript.id}`}
                     onSelect={() => navigate(`/transcript/${transcript.id}`)}
-                    className={searchPending ? "opacity-70" : undefined}
                   >
-                    <Icon className="mr-2 h-4 w-4" />
+                    <Icon className="size-[18px] text-primary" aria-hidden="true" />
                     <span className="flex min-w-0 flex-1 flex-col">
                       <span className="truncate">{displayTitle}</span>
                       {preview && <span className="truncate text-xs text-muted-foreground">{preview}</span>}
                     </span>
-                    <span className="ml-2 shrink-0 text-xs text-muted-foreground">
+                    <span className="ml-auto hidden shrink-0 text-xs tabular-nums text-muted-foreground sm:inline">
                       {formatDate(transcript.createdAt || "")}
                     </span>
                   </CommandItem>
@@ -361,6 +389,20 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           </div>
         )}
       </CommandList>
+      <div
+        className="hidden items-center gap-4 border-t border-border bg-muted/50 px-4 py-2.5 text-xs text-muted-foreground sm:flex"
+        aria-hidden="true"
+      >
+        <span>
+          <kbd>↑ ↓</kbd> {t("Move selection")}
+        </span>
+        <span>
+          <kbd>↵</kbd> {t("Run command")}
+        </span>
+        <span className="ml-auto">
+          <kbd>Esc</kbd> {t("Close")}
+        </span>
+      </div>
     </CommandDialog>
   );
 }
