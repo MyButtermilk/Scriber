@@ -337,6 +337,12 @@
   `GET /api/podcasts/subscriptions/{id}/episodes` also accepts `q` and `filter`
   and preserves its existing `view=unread` contract. Searches never mark
   episodes seen or read, schedule work or call the external directory.
+- Both episode lists and the episode in `GET /api/podcasts/transcripts/{id}`
+  include `mediaVersion` for local playback positions. Use the first 16 lowercase
+  hex characters of SHA-256 over the UTF-8 enclosure URL including the query,
+  excluding the fragment. Treat it as an opaque change detector. A rotated
+  signature can invalidate a position even for unchanged audio. Never return
+  the media URL itself. A missing transcript link still returns `{episode: null}`.
 - `GET /api/transcripts/{id}?view=recovery` checks saved progress on demand.
   The response contains only `id`, `type`, `status` and the boolean
   `resumeAvailable`. Read the live record or just its type and status in SQLite.

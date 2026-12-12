@@ -150,9 +150,17 @@ def episode_failure_kind(row: dict[str, Any]) -> str:
     return _FAILURE_KINDS.get(row["error"], "processing")
 
 
+def _media_version(row: dict[str, Any]) -> str:
+    # A stable episode GUID can point at a new enclosure. Include signed query
+    # parameters conservatively, but omit fragments the HTTP server never sees.
+    source = (row.get("media_url") or "").partition("#")[0]
+    return sha256(source.encode()).hexdigest()[:16] if source else ""
+
+
 def _episode(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": row["id"],
+        "mediaVersion": _media_version(row),
         "title": row["title"],
         "description": row["description"],
         "publishedAt": row["published_at"],
@@ -279,6 +287,7 @@ async def podcast_transcript_episode(request: web.Request) -> web.Response:
                 "id": episode["id"],
                 "status": episode["status"],
                 "subscriptionId": episode["subscription_id"],
+                "mediaVersion": _media_version(episode),
             }
         }
     )

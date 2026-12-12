@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import ssl
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -299,7 +300,14 @@ async def test_transcript_episode_route_projects_camel_case_subscription_identit
     register_podcast_routes(app, factory=lambda: service)
     async with TestClient(TestServer(app)) as client:
         found = await (await client.get(f"/api/podcasts/transcripts/{'c' * 32}")).json()
-        assert found == {"episode": {"id": "e" * 32, "status": "completed", "subscriptionId": "s" * 32}}
+        assert found == {
+            "episode": {
+                "id": "e" * 32,
+                "status": "completed",
+                "subscriptionId": "s" * 32,
+                "mediaVersion": sha256(raw["media_url"].encode()).hexdigest()[:16],
+            }
+        }
         assert await (await client.get(f"/api/podcasts/transcripts/{'d' * 32}")).json() == {"episode": None}
         assert (await client.get("/api/podcasts/transcripts/invalid")).status == 404
     assert [call.args for call in service.episode_for_transcript.await_args_list] == [("c" * 32,), ("d" * 32,)]

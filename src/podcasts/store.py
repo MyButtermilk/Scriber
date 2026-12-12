@@ -477,7 +477,8 @@ class PodcastStore:
     def episode_for_transcript(self, transcript_id: str) -> dict[str, Any] | None:
         with self._connect() as con:
             row = con.execute(
-                "SELECT id,status,subscription_id FROM episodes WHERE transcript_id=? AND transcript_id<>'' LIMIT 1",
+                """SELECT id,status,subscription_id,media_url FROM episodes
+                   WHERE transcript_id=? AND transcript_id<>'' LIMIT 1""",
                 (transcript_id,),
             ).fetchone()
             return dict(row) if row else None

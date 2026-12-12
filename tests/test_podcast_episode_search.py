@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import asynccontextmanager, closing
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -39,6 +41,30 @@ async def _library(root: Path):
         yield client, service._store
     assert transport.method_calls == [call.close()]
     assert processor.method_calls == []
+
+
+@pytest.mark.asyncio
+async def test_episode_and_reader_share_opaque_version_after_enclosure_changes(tmp_path: Path) -> None:
+    async with _library(tmp_path) as (client, store):
+        store.initialize()
+        feed = _feed("Podcast", "Interview")
+        subscription = store.add("https://a.example/feed", feed, auto_process=False)
+        episode = store.episodes(subscription)["items"][0]
+        transcript_id = "a" * 32
+        store.update(episode["id"], status="completed", transcript_id=transcript_id)
+        versions = []
+        for suffix in ("?token=private", "?token=private#t=50", "?token=rotated"):
+            source = feed.episodes[0].media_url + suffix
+            store.refresh(subscription, replace(feed, episodes=(replace(feed.episodes[0], media_url=source),)))
+            version = sha256(source.partition("#")[0].encode()).hexdigest()[:16]
+            search = await (await client.get(EPISODES, params={"q": "Interview"})).json()
+            page = await (await client.get(f"/api/podcasts/subscriptions/{subscription}/episodes")).json()
+            detail = await (await client.get(f"/api/podcasts/transcripts/{transcript_id}")).json()
+            for item in (search["items"][0], page["items"][0], detail["episode"]):
+                assert item["id"] == episode["id"] and item["mediaVersion"] == version
+                assert "audio.example" not in repr(item) and "token=" not in repr(item)
+            versions.append(version)
+        assert versions[0] == versions[1] != versions[2]
 
 
 @pytest.mark.asyncio

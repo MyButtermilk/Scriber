@@ -1519,6 +1519,7 @@ async def test_failed_transcript_retry_uses_new_identity_and_retained_download(t
         "id": episode["id"],
         "status": "failed",
         "subscription_id": subscription,
+        "media_url": episode["media_url"],
     }
     assert sorted(await asyncio.gather(service.queue(episode["id"]), service.queue(episode["id"]))) == [False, True]
     assert await service.episode_for_transcript(old_id) is None
@@ -1814,7 +1815,12 @@ async def test_podcast_http_contract_strict_inputs_and_redacted_projection(tmp_p
         episode_id = page["items"][0]["id"]
         service._store.update(episode_id, status="failed", transcript_id=transcript_id)
         assert await (await client.get(f"/api/podcasts/transcripts/{transcript_id}")).json() == {
-            "episode": {"id": episode_id, "status": "failed", "subscriptionId": identifier}
+            "episode": {
+                "id": episode_id,
+                "status": "failed",
+                "subscriptionId": identifier,
+                "mediaVersion": first["mediaVersion"],
+            }
         }
 
         async def oversized_chunked_json():
