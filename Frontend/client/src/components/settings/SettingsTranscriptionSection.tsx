@@ -13,6 +13,7 @@ import { isTauriRuntime } from "@/lib/backend";
 import { localizeOnnxDownloadMessage } from "@/lib/onnx-download-message";
 import { modelDownloadHelp } from "@/lib/local-polishing-help";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
+import { COHERE_TRANSCRIBE_2, spokenLanguageOption, transcriptionLanguageOptions } from "@/lib/transcription-options";
 import { LocalPolishingSettings } from "@/components/settings/LocalPolishingSettings";
 import { LiveMicAutoStopSettings } from "@/components/settings/LiveMicAutoStopSettings";
 import { RecordingOverlaySettings } from "./RecordingOverlaySettings";
@@ -276,19 +277,39 @@ function TextSettings({ ctrl }: PanelProps) {
 }
 
 function LocalModelSettings({ ctrl }: PanelProps) {
-  const { t, selectedOnnxModel, supportedQuantizations, formatNumber } = ctrl;
+  const { t, selectedOnnxModel, supportedQuantizations, formatNumber, onnxSelectionPending, onnxReady } = ctrl;
+  const local = ctrl.transcriptionModel === "onnx_local";
+  const cohere = selectedOnnxModel?.id === COHERE_TRANSCRIBE_2.id;
+  const status = onnxSelectionPending
+    ? undefined
+    : (selectedOnnxModel?.status ?? (selectedOnnxModel?.downloaded ? "ready" : undefined));
+  const verifying = status === "downloading" && selectedOnnxModel.message === "Verifying model files...";
+  const provider = ctrl.compactTranscriptionModelLabel;
   return (
-    <div id="setting-onnx" tabIndex={-1} className="rounded-xl bg-background/70 p-3 ring-1 ring-inset ring-border/80">
+    <div
+      id="setting-onnx"
+      role="group"
+      aria-label={t("ONNX model")}
+      aria-describedby="onnx-provider-hint"
+      tabIndex={-1}
+      className="rounded-xl bg-background/70 p-3 ring-1 ring-inset ring-border/80"
+    >
       <div className="mb-3 flex items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="text-ui-caption font-bold text-foreground">{t("ONNX model")}</p>
-          <p className="mt-0.5 text-ui-micro leading-4 text-muted-foreground">
-            {t("Whisper / Parakeet local ONNX Runtime")}
+          <p id="onnx-provider-hint" className="mt-0.5 text-ui-micro leading-4 text-muted-foreground">
+            {local
+              ? t("Download a model once for offline speech recognition.")
+              : ctrl.onnxModel === COHERE_TRANSCRIBE_2.id && !onnxReady
+                ? t("{{provider}} is still selected. Once Cohere is installed and verified, choose Local ONNX.", {
+                    provider,
+                  })
+                : t("{{provider}} is still selected. Choose Local ONNX to transcribe on this device.", { provider })}
           </p>
         </div>
         {ctrl.onnxAvailable && selectedOnnxModel ? (
-          <Badge variant={ctrl.getStatusVariant(selectedOnnxModel.status)}>
-            {ctrl.getStatusLabel(selectedOnnxModel.status)}
+          <Badge variant={ctrl.getStatusVariant(status)} aria-live="polite">
+            {onnxSelectionPending ? t("Checking…") : verifying ? t("Verifying") : ctrl.getStatusLabel(status)}
           </Badge>
         ) : null}
       </div>
@@ -306,7 +327,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
         <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <FieldShell controlId="onnx-model" label={t("Model")}>
-              <Select value={ctrl.onnxModel} onValueChange={ctrl.handleOnnxModelChange}>
+              <Select value={ctrl.onnxModel} onValueChange={ctrl.handleOnnxModelChange} disabled={onnxSelectionPending}>
                 <SelectTrigger id="onnx-model" className="h-9">
                   {selectedOnnxModel ? (
                     <span className="min-w-0 truncate text-left text-ui-micro font-semibold">
@@ -334,20 +355,20 @@ function LocalModelSettings({ ctrl }: PanelProps) {
               </Select>
             </FieldShell>
             <FieldShell controlId="onnx-quantization" label={t("Quantization")}>
-              <Select value={ctrl.onnxQuantization} onValueChange={ctrl.handleOnnxQuantizationChange}>
+              <Select
+                value={ctrl.onnxQuantization}
+                onValueChange={ctrl.handleOnnxQuantizationChange}
+                disabled={onnxSelectionPending}
+              >
                 <SelectTrigger id="onnx-quantization" className="h-9">
                   <SelectValue placeholder={t("Select quantization")} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="int8" disabled={!supportedQuantizations.includes("int8")}>
-                    int8
-                  </SelectItem>
-                  <SelectItem value="fp16" disabled={!supportedQuantizations.includes("fp16")}>
-                    fp16
-                  </SelectItem>
-                  <SelectItem value="fp32" disabled={!supportedQuantizations.includes("fp32")}>
-                    fp32
-                  </SelectItem>
+                  {supportedQuantizations.map((precision) => (
+                    <SelectItem key={precision} value={precision}>
+                      {precision}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </FieldShell>
@@ -355,14 +376,28 @@ function LocalModelSettings({ ctrl }: PanelProps) {
           {selectedOnnxModel?.description ? (
             <div className="space-y-0.5 text-ui-micro leading-4 text-muted-foreground">
               <p>{t(selectedOnnxModel.description)}</p>
-              <p>
+              {cohere && (
+                <p>
+                  {transcriptionLanguageOptions(selectedOnnxModel.id, selectedOnnxModel.languages)
+                    .filter(({ value }) => value !== "auto")
+                    .map(({ label }) => t(label))
+                    .join(", ")}
+                </p>
+              )}
+              <p className="break-words">
                 {ctrl.formatOnnxRuntime(selectedOnnxModel.runtime)}
                 {ctrl.selectedOnnxSize ? ` · ${ctrl.formatSize(ctrl.selectedOnnxSize)}` : ""}
                 {ctrl.selectedOnnxRepo ? ` · ${ctrl.selectedOnnxRepo}` : ""}
               </p>
+              {cohere && (
+                <p>
+                  {t("Unofficial export for local CPU transcription.")}{" "}
+                  {selectedOnnxModel.supportsTimestamps === false && t("No word timestamps.")}
+                </p>
+              )}
             </div>
           ) : null}
-          {selectedOnnxModel?.status === "downloading" && (
+          {status === "downloading" && (
             <div className="space-y-1.5">
               <Progress
                 value={selectedOnnxModel.progress || 0}
@@ -371,22 +406,62 @@ function LocalModelSettings({ ctrl }: PanelProps) {
               <p className="flex items-center gap-2 text-ui-micro text-muted-foreground">
                 <WavePhysicsLoader size="micro" />
                 {localizeOnnxDownloadMessage(selectedOnnxModel.message, t, formatNumber)}
-                <span className="ml-auto">{formatNumber(Math.round(selectedOnnxModel.progress || 0))}%</span>
+                <span className="ml-auto">
+                  {formatNumber(Math.min(99, Math.round(selectedOnnxModel.progress || 0)))}%
+                </span>
               </p>
             </div>
           )}
-          {selectedOnnxModel?.status === "error" && (
+          {status === "error" && (
             <p role="alert" className="text-ui-micro leading-4 text-destructive">
               {modelDownloadHelp(selectedOnnxModel.message, t)}
             </p>
           )}
+          {selectedOnnxModel && (
+            <div className="space-y-1 text-ui-micro leading-4 text-muted-foreground">
+              {cohere && !spokenLanguageOption(ctrl.language) && (
+                <p role="status">
+                  {t(
+                    "Cohere uses auto-detect for your current setting. Speech outside the 14 supported languages may be transcribed incorrectly.",
+                  )}
+                </p>
+              )}
+              {ctrl.postProcessingEnabled && ctrl.postProcessingEngine === "cloud" && (
+                <p>
+                  {t("The separate cleanup shortcut still sends dictated text to the cloud.")}{" "}
+                  <button
+                    type="button"
+                    className="font-semibold text-primary underline"
+                    onClick={() => ctrl.requestSettingsSection("cleanup", "setting-cleanup")}
+                  >
+                    {t("Live post-processing")}
+                  </button>
+                </p>
+              )}
+            </div>
+          )}
           <div className="flex flex-wrap gap-2">
+            {!local && onnxReady && (
+              <Button size="sm" onClick={() => void ctrl.handleTranscriptionModelChange("onnx_local")}>
+                {t("Use Local ONNX")}
+              </Button>
+            )}
+            {local && cohere && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => ctrl.requestSettingsSection("language", "setting-language")}
+              >
+                {t("Transcription language")}
+              </Button>
+            )}
             <Button
               size="sm"
               onClick={() => selectedOnnxModel && ctrl.handleOnnxDownload(selectedOnnxModel.id)}
               disabled={
                 !selectedOnnxModel ||
-                selectedOnnxModel.status === "downloading" ||
+                onnxSelectionPending ||
+                status === "downloading" ||
                 selectedOnnxModel.downloaded ||
                 !ctrl.quantizationSupported
               }
@@ -398,7 +473,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
               size="sm"
               variant="outline"
               onClick={() => selectedOnnxModel && ctrl.handleOnnxDelete(selectedOnnxModel.id)}
-              disabled={!selectedOnnxModel?.downloaded || selectedOnnxModel.status === "downloading"}
+              disabled={!onnxReady}
             >
               <Trash2 className="mr-2 h-4 w-4" />
               {t("Delete")}
@@ -413,18 +488,34 @@ function LocalModelSettings({ ctrl }: PanelProps) {
 function ProviderSettings({ ctrl }: PanelProps) {
   const { t, formatNumber, missingCredentialReason, selectedProviderModelOption } = ctrl;
   const [query, setQuery] = useState("");
+  const term = query.trim().toLowerCase();
+  const matchedModels = term
+    ? ctrl.onnxModels.filter((model) =>
+        [model.id, model.name, ...(model.supportedQuantizations ?? [])].some((text) =>
+          text?.toLowerCase().includes(term),
+        ),
+      )
+    : [];
+  const matchesLocalModel = matchedModels.length > 0;
+  // A search for a different local model must not activate the old selection.
+  const configureFirst =
+    ctrl.onnxSelectionPending ||
+    (ctrl.onnxModel === COHERE_TRANSCRIBE_2.id && !ctrl.onnxReady) ||
+    (matchesLocalModel && !matchedModels.includes(ctrl.selectedOnnxModel));
   const groups = useMemo(() => {
-    const term = query.trim().toLowerCase();
     if (!term) return ctrl.displayedProviderGroups;
+    const matches = (text?: string) => text?.toLowerCase().includes(term);
     return ctrl.displayedProviderGroups
       .map((group) => ({
         ...group,
-        items: group.items.filter((option) =>
-          [option.label, option.value, option.model, group.label].some((text) => text?.toLowerCase().includes(term)),
+        items: group.items.filter(
+          (option) =>
+            [option.label, option.value, option.model, group.label].some(matches) ||
+            (option.value === "onnx_local" && matchesLocalModel),
         ),
       }))
       .filter((group) => group.items.length > 0);
-  }, [ctrl.displayedProviderGroups, query]);
+  }, [ctrl.displayedProviderGroups, matchesLocalModel, term]);
   return (
     <SectionPanel
       id="settings-providers"
@@ -512,7 +603,11 @@ function ProviderSettings({ ctrl }: PanelProps) {
                     option={option}
                     selected={ctrl.transcriptionModel === option.value}
                     disabledReason={missingCredentialReason(requiredCredentialForTranscriptionModel(option.value))}
-                    onSelect={ctrl.handleTranscriptionModelChange}
+                    onSelect={
+                      option.value === "onnx_local" && configureFirst
+                        ? () => ctrl.requestSettingsSection("providers", "setting-onnx")
+                        : ctrl.handleTranscriptionModelChange
+                    }
                   />
                 ))}
               </div>

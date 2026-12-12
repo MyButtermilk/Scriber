@@ -684,7 +684,7 @@ export function createProviderModelOptions(
     benchmarkOption("deepgram-async", "Deepgram", 4.3, 5.18, "cloud_async", "deepgram"),
     {
       value: "onnx_local",
-      label: "Local ONNX",
+      label: t("Local ONNX"),
       model: providerModels.onnx_local || "",
       detail: t("{{price}}/h · model-dependent WER", { price: formatCurrency(0, "EUR", localeTag) }),
       group: "local",

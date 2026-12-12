@@ -22,6 +22,7 @@ export const SETTINGS_SECTION_KEYS = Object.keys(SETTINGS_SECTION_IDS) as Settin
 const RECORDING_FIELDS = {
   "setting-mic": "transcription",
   "setting-provider-filter": "providers",
+  "setting-onnx": "providers",
   "setting-language": "language",
   "setting-cleanup": "cleanup",
 } as const satisfies Record<string, SettingsSectionKey>;

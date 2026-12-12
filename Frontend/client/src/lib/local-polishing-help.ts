@@ -6,6 +6,9 @@ type Translate = (source: string, values?: TranslationValues) => string;
 // Extract only recognizable causes and a numeric HTTP status for display.
 export function modelDownloadHelp(error: unknown, t: Translate) {
   const detail = typeof error === "string" ? error.slice(0, 2048) : "";
+  if (detail === "Download failed. Check your internet connection and available disk space.")
+    return t("Download failed. Check your internet connection and available disk space.");
+  if (detail.includes("Model verification failed.")) return t("Model verification failed. Download the model again.");
   if (
     /\b(?:ENOSPC|Errno 28|WinError 112|storage_full|disk_full|no space left|not enough (?:free )?disk space|disk is full)\b/i.test(
       detail,

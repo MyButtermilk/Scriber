@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
+import { dictationHelp } from "@/lib/dictation-help";
+import { DictationNotice } from "./DictationNotice";
 import { LiveTranscript } from "./LiveTranscript";
 import { createLiveTranscript } from "./live-transcript-store";
 import { RecordingPreferences } from "./RecordingPreferences";
@@ -121,5 +123,50 @@ it("links to the correct settings sections without displaying device IDs or maki
   ]) {
     expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", "/settings#" + target);
   }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("shows the configured Cohere model only for local speech recognition without reading the catalog", () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const preferences = (service: string, language: string) => (
+    <LocaleProvider>
+      <RecordingPreferences settings={{ defaultSttService: service, language, onnxModel: "cohere-transcribe-2" }} />
+    </LocaleProvider>
+  );
+  const view = render(preferences("onnx_local", "pt-BR"));
+  expect(screen.getByRole("link", { name: "Provider · Cohere Transcribe 2 · Local ONNX" })).toHaveAttribute(
+    "href",
+    "/settings#setting-onnx",
+  );
+  expect(screen.getByRole("link", { name: "Language · Portuguese" })).toBeVisible();
+  view.rerender(preferences("nemo_local", "ru"));
+  expect(screen.getByRole("link", { name: "Language · Auto" })).toBeVisible();
+  view.rerender(preferences("soniox", "ja"));
+  expect(screen.getByRole("link", { name: "Provider · Soniox STT Streaming" })).toBeVisible();
+  expect(screen.queryByText(/Cohere/)).toBeNull();
+  expect(screen.getByRole("link", { name: "Language · Japanese" })).toBeVisible();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("links a missing Cohere installation to the local model selector without downloading", async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
+  const help = dictationHelp({
+    provider: "onnx_local",
+    code: "onnx_model_missing",
+    message: "Download Cohere Transcribe 2 in Settings before using it offline.",
+  });
+  render(
+    <LocaleProvider>
+      <DictationNotice help={help} partial={false} />
+    </LocaleProvider>,
+  );
+  expect(await screen.findByRole("link", { name: "Lokale Modelle öffnen" })).toHaveAttribute(
+    "href",
+    "/settings#setting-onnx",
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("Lade Cohere Transcribe 2 in den Einstellungen herunter");
   expect(fetch).not.toHaveBeenCalled();
 });

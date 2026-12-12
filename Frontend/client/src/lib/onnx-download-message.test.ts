@@ -45,6 +45,32 @@ test("preserves the English source forms and safely falls back for unknown messa
   assert.equal(localizeOnnxDownloadMessage(undefined, german, germanNumber), "Wird heruntergeladen ...");
 });
 
+test("localizes Q4 checks and public Cohere files without exposing arbitrary paths", () => {
+  const progress = (message: string) => localizeOnnxDownloadMessage(message, german, germanNumber);
+  assert.equal(
+    progress("Downloading model files (q4). This can take a while..."),
+    "Modelldateien werden heruntergeladen (q4). Dies kann eine Weile dauern ...",
+  );
+  assert.equal(progress("Checking local files..."), "Lokale Dateien werden geprüft ...");
+  assert.equal(progress("Verifying model files..."), "Modelldateien werden geprüft ...");
+  assert.equal(
+    progress("Download failed. Check your internet connection and available disk space."),
+    "Download fehlgeschlagen. Prüfe deine Internetverbindung und den freien Speicherplatz.",
+  );
+  for (const file of ["onnx/encoder_q4.onnx", "decoder_q4.onnx", "processor_config.json", "tokenizer.json"]) {
+    assert.equal(
+      progress(`Downloading ${file} (1.2 MB/3.5 MB)`),
+      `${file.split("/").at(-1)} wird heruntergeladen (1,2 MB/3,5 MB)`,
+    );
+  }
+  for (const file of ["private.json", "onnx/private.onnx", "onnx/../tokenizer.json", "private/encoder_q4.onnx"]) {
+    assert.equal(progress(`Downloading ${file} (1 MB/5 MB)`), "Wird heruntergeladen ...");
+  }
+  const failed = progress("Model verification failed. Download the model again.");
+  assert.match(failed, /Prüfung/);
+  assert.equal(progress("Download failed: Model verification failed. C:/private"), failed);
+});
+
 test("keeps actionable host status codes but never prints arbitrary exception text, URLs or local paths", () => {
   for (const status of [401, 403, 404, 429, 503]) {
     const raw = `Download failed: ${status} Client Error at https://private.invalid/?key=secret`;

@@ -20,6 +20,33 @@ export const LANGUAGE_OPTIONS = [
   { value: "it", label: "Italian" },
 ] as const;
 
+// The language page and Live Mic only read the compact settings snapshot.
+// Keep their labels available without fetching the ONNX installation catalog.
+export const COHERE_TRANSCRIBE_2 = { id: "cohere-transcribe-2", name: "Cohere Transcribe 2" } as const;
+const SPOKEN_LANGUAGES = [
+  ...LANGUAGE_OPTIONS,
+  { value: "ar", label: "Arabic" },
+  { value: "el", label: "Greek" },
+  { value: "ja", label: "Japanese" },
+  { value: "ko", label: "Korean" },
+  { value: "nl", label: "Dutch" },
+  { value: "pl", label: "Polish" },
+  { value: "pt", label: "Portuguese" },
+  { value: "vi", label: "Vietnamese" },
+  { value: "zh", label: "Chinese" },
+] as const;
+
+export function spokenLanguageOption(tag?: string | null) {
+  const code = tag?.trim().toLowerCase().split(/[-_]/, 1)[0];
+  return SPOKEN_LANGUAGES.find((option) => option.value === code);
+}
+
+export function transcriptionLanguageOptions(onnxModel?: string, languages?: readonly string[]) {
+  if (onnxModel !== COHERE_TRANSCRIBE_2.id) return LANGUAGE_OPTIONS;
+  if (!languages?.length) return SPOKEN_LANGUAGES;
+  return SPOKEN_LANGUAGES.filter(({ value }) => value === "auto" || languages.includes(value));
+}
+
 export const TRANSCRIPTION_MODEL_OPTIONS = [
   { value: "onnx_local", label: "Local (ONNX) - No API Key" },
   { value: "soniox-realtime", label: "Soniox STT Streaming" },

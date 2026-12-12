@@ -99,6 +99,15 @@ export const settingsTranslations = {
   Spanish: "Spanisch",
   French: "Französisch",
   Italian: "Italienisch",
+  Arabic: "Arabisch",
+  Greek: "Griechisch",
+  Japanese: "Japanisch",
+  Korean: "Koreanisch",
+  Dutch: "Niederländisch",
+  Polish: "Polnisch",
+  Portuguese: "Portugiesisch",
+  Vietnamese: "Vietnamesisch",
+  Chinese: "Chinesisch",
   Never: "Nie",
   Unknown: "Unbekannt",
   "Not set": "Nicht festgelegt",
@@ -494,6 +503,9 @@ export const settingsTranslations = {
     "Die geprüfte lokale Laufzeit konnte nicht starten. Installiere Scriber neu oder verwende die Cloud-Bereinigung.",
   "{{model}} download progress": "Downloadfortschritt für {{model}}",
   "Verifying model files...": "Modelldateien werden geprüft ...",
+  "Checking local files...": "Lokale Dateien werden geprüft ...",
+  "Download failed. Check your internet connection and available disk space.":
+    "Download fehlgeschlagen. Prüfe deine Internetverbindung und den freien Speicherplatz.",
   "Downloading model files...": "Modelldateien werden heruntergeladen ...",
   "Canceling download...": "Download wird abgebrochen ...",
   "About {{minutes}} min remaining": "Noch etwa {{minutes}} Min.",
@@ -522,7 +534,22 @@ export const settingsTranslations = {
     "Fasse die wichtigsten Punkte, Entscheidungen und Aufgaben knapp und strukturiert zusammen.",
   "ONNX model": "ONNX-Modell",
   "ONNX Runtime": "ONNX Runtime",
-  "Whisper / Parakeet local ONNX Runtime": "Whisper / Parakeet mit lokaler ONNX Runtime",
+  "Download a model once for offline speech recognition.":
+    "Lade einmalig ein Modell für die Offline-Spracherkennung herunter.",
+  "Cohere Transcribe 2 – 14 languages with automatic language detection (Q4)":
+    "Cohere Transcribe 2 – 14 Sprachen mit automatischer Spracherkennung (Q4)",
+  "Unofficial export for local CPU transcription.": "Inoffizieller Export für die lokale Transkription auf der CPU.",
+  "No word timestamps.": "Keine Zeitmarken für einzelne Wörter.",
+  "{{provider}} is still selected. Choose Local ONNX to transcribe on this device.":
+    "{{provider}} ist weiterhin ausgewählt. Wähle „Lokal (ONNX)“, um auf diesem Gerät zu transkribieren.",
+  "{{provider}} is still selected. Once Cohere is installed and verified, choose Local ONNX.":
+    "{{provider}} ist weiterhin ausgewählt. Wähle „Lokal (ONNX)“, sobald Cohere installiert und geprüft ist.",
+  "Cohere uses auto-detect for your current setting. Speech outside the 14 supported languages may be transcribed incorrectly.":
+    "Bei dieser Einstellung erkennt Cohere die Sprache automatisch. Außerhalb der 14 unterstützten Sprachen ist die Transkription unzuverlässig.",
+  "The separate cleanup shortcut still sends dictated text to the cloud.":
+    "Der separate Hotkey für die Nachbearbeitung sendet den diktierten Text weiterhin in die Cloud.",
+  "Use Local ONNX": "Lokal (ONNX) verwenden",
+  "Local speech recognition was not confirmed.": "Die lokale Spracherkennung wurde nicht bestätigt.",
   "Loading local models...": "Lokale Modelle werden geladen ...",
   "onnx-asr is not installed.": "onnx-asr ist nicht installiert.",
   Model: "Modell",
@@ -532,6 +559,7 @@ export const settingsTranslations = {
   int8: "int8",
   fp16: "fp16",
   fp32: "fp32",
+  q4: "q4",
   "Downloading...": "Wird heruntergeladen ...",
   Download: "Herunterladen",
   "Speech-to-text provider": "Spracherkennungsanbieter",

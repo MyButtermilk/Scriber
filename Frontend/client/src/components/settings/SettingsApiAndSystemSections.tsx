@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { Download, ExternalLink, Key, Languages, RefreshCw, Shield, Sparkles } from "lucide-react";
 import { isTauriRuntime } from "@/lib/backend";
+import { COHERE_TRANSCRIBE_2, spokenLanguageOption } from "@/lib/transcription-options";
 import {
   desktopUpdateActivity,
   desktopUpdateBlockReason,
@@ -447,6 +448,7 @@ function SystemSettings({ ctrl }: PanelProps) {
 
 function LanguageSettings({ ctrl }: PanelProps) {
   const { t } = ctrl;
+  const cohere = ctrl.transcriptionModel === "onnx_local" && ctrl.onnxModel === COHERE_TRANSCRIBE_2.id;
   return (
     <SectionPanel
       id="settings-language"
@@ -461,7 +463,13 @@ function LanguageSettings({ ctrl }: PanelProps) {
       <SettingLine
         id="setting-language"
         label={t("Transcription language")}
-        description={t("With auto-detect, your provider identifies the spoken language.")}
+        description={
+          cohere && !spokenLanguageOption(ctrl.language)
+            ? t(
+                "Cohere uses auto-detect for your current setting. Speech outside the 14 supported languages may be transcribed incorrectly.",
+              )
+            : t("With auto-detect, your provider identifies the spoken language.")
+        }
       >
         <LanguagePicker ctrl={ctrl} />
       </SettingLine>

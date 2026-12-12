@@ -5,8 +5,9 @@ import { useI18n } from "@/i18n";
 import type { SettingsResponse } from "@/lib/api-types";
 import { recordingSettingPath, type RecordingField } from "@/lib/settings-presentation";
 import {
-  LANGUAGE_OPTIONS,
+  COHERE_TRANSCRIBE_2,
   serviceToTranscriptionModel,
+  spokenLanguageOption,
   TRANSCRIPTION_MODEL_OPTIONS,
 } from "@/lib/transcription-options";
 
@@ -17,7 +18,9 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
     ? serviceToTranscriptionModel(settings.defaultSttService, settings.sonioxMode ?? "realtime")
     : null;
   const provider = TRANSCRIPTION_MODEL_OPTIONS.find((option) => option.value === model);
-  const language = LANGUAGE_OPTIONS.find((option) => option.value === settings?.language);
+  const language = spokenLanguageOption(settings?.language);
+  const onnxModel = settings?.onnxModel || settings?.transcriptionProviderModels?.onnx_local;
+  const cohere = model === "onnx_local" && onnxModel === COHERE_TRANSCRIBE_2.id;
 
   const mic =
     settings?.favoriteMic && settings.favoriteMicAvailable
@@ -25,9 +28,22 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
       : settings?.micDevice === "default"
         ? t("Default")
         : t("Choose input");
-  const providerName = provider ? t(provider.label) : t("Choose model");
-  const shortName = model === "onnx_local" ? t("Local") : provider?.label.split(" ")[0] || providerName;
-  const preferred = language?.value === "auto" ? t("Auto") : language ? t(language.label) : t("Choose language");
+  const providerName = cohere
+    ? `${COHERE_TRANSCRIBE_2.name} · ${t("Local ONNX")}`
+    : provider
+      ? t(provider.label)
+      : t("Choose model");
+  const shortName = cohere
+    ? `Cohere · ${t("Local")}`
+    : model === "onnx_local"
+      ? t("Local")
+      : provider?.label.split(" ")[0] || providerName;
+  const preferred =
+    language?.value === "auto" || (cohere && !language)
+      ? t("Auto")
+      : language
+        ? t(language.label)
+        : t("Choose language");
 
   function shortcut(target: RecordingField, Icon: LucideIcon, label: string, value: string, brief?: string) {
     return (
@@ -51,7 +67,13 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
   return (
     <div className="recorder-preferences" role="group" aria-label={t("Recording settings")}>
       {shortcut("setting-mic", Mic, t("Microphone"), mic)}
-      {shortcut("setting-provider-filter", AudioLines, t("Provider"), providerName, shortName)}
+      {shortcut(
+        cohere ? "setting-onnx" : "setting-provider-filter",
+        AudioLines,
+        t("Provider"),
+        providerName,
+        shortName,
+      )}
       {shortcut("setting-language", Languages, t("Language"), preferred)}
     </div>
   );

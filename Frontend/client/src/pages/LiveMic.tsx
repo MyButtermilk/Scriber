@@ -37,8 +37,8 @@ import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-p
 import { formatDurationLikeYoutube } from "@/lib/duration";
 import { normalizeVisualizerBarCount } from "@/lib/visualizer-settings";
 import {
-  LANGUAGE_OPTIONS,
   serviceToTranscriptionModel,
+  spokenLanguageOption,
   TRANSCRIPTION_MODEL_OPTIONS,
 } from "@/lib/transcription-options";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
@@ -85,8 +85,7 @@ function liveStatus(value: unknown): string {
 function localizedTranscriptLanguage(value: string | null | undefined, t: ReturnType<typeof useI18n>["t"]): string {
   const source = String(value || "").trim();
   if (!source) return t("Unknown language");
-  const baseCode = source.toLowerCase().split(/[-_]/, 1)[0];
-  return t(LANGUAGE_OPTIONS.find((option) => option.value === baseCode)?.label || source);
+  return t(spokenLanguageOption(source)?.label || source);
 }
 
 // Memoized TranscriptCard to prevent unnecessary re-renders

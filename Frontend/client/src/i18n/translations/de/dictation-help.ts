@@ -35,6 +35,11 @@ export const dictationHelpDe = {
   "Check the provider’s recording limit and dictate in shorter sections.":
     "Prüfe die Aufnahmegrenze des Anbieters und diktiere in kürzeren Abschnitten.",
   "Check the local speech model": "Lokales Sprachmodell prüfen",
+  "Open local models": "Lokale Modelle öffnen",
+  "Download Cohere Transcribe 2 in Settings before using it offline.":
+    "Lade Cohere Transcribe 2 in den Einstellungen herunter, bevor du es offline verwendest.",
+  "Model verification failed. Download the model again.":
+    "Die Prüfung des Modells ist fehlgeschlagen. Lade es erneut herunter.",
   "In Settings, open Providers and check that the selected local model is installed.":
     "Öffne in den Einstellungen „Anbieter“ und prüfe, ob das ausgewählte lokale Modell installiert ist.",
   "Check the Azure key and region": "Azure-Schlüssel und Region prüfen",

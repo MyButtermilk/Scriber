@@ -103,10 +103,6 @@ function withOnnxProgress(model: OnnxModelInfo, event: OnnxProgress): OnnxModelI
 export function useSettingsState() {
   const { t, locale, localeTag, formatDate, formatNumber, formatRelativeDate, formatFullDateTime } = useI18n();
   const [transcriptionProviderModels, setTranscriptionProviderModels] = useState<Record<string, string>>({});
-  const providerModelOptions = useMemo(
-    () => createProviderModelOptions(localeTag, t, transcriptionProviderModels),
-    [localeTag, t, transcriptionProviderModels],
-  );
   const summarizationModelOptions = useMemo(() => createSummarizationModelOptions(localeTag, t), [localeTag, t]);
   const postProcessingModelOptions = useMemo(() => createPostProcessingModelOptions(localeTag, t), [localeTag, t]);
   // Bootstrap runs once. Model codes are locale-invariant even though their
@@ -221,6 +217,7 @@ export function useSettingsState() {
   const [onnxModels, setOnnxModels] = useState<OnnxModelInfo[]>([]);
   const [onnxModel, setOnnxModel] = useState("");
   const [onnxQuantization, setOnnxQuantization] = useState("int8");
+  const [onnxSelectionPending, setOnnxSelectionPending] = useState(false);
   const onnxModelActionInFlightRef = useRef<Set<string>>(new Set());
   const [localPolishingCatalog, setLocalPolishingCatalog] = useState<LocalPolishingModelsResponse | null>(null);
   const [localPolishingLoading, setLocalPolishingLoading] = useState(false);
@@ -548,6 +545,7 @@ export function useSettingsState() {
         setRemoteDesktopHotkeys(settings.remoteDesktopHotkeys === true);
         setSonioxRealtimeModel(settings.sonioxRealtimeModel || "stt-rt-v6");
         setTranscriptionProviderModels(settings.transcriptionProviderModels || {});
+        setOnnxModel(settings.onnxModel || settings.transcriptionProviderModels?.onnx_local || "");
         setSonioxRegion(settings.sonioxRegion === "eu" ? "eu" : "us");
         setMeetingTranscriptionMode(settings.meetingTranscriptionMode === "final_only" ? "final_only" : "live_final");
         setMeetingFinalProvider(settings.meetingFinalProvider || "soniox_async");
@@ -653,6 +651,14 @@ export function useSettingsState() {
   const updateSettings = useCallback(
     async (patch: SettingsUpdatePayload): Promise<SettingsResponse> => {
       const updatedSettings = await writer.update(patch);
+      // Only a confirmed local provider can replace the cloud selection.
+      if (
+        patch.defaultSttService === "onnx_local" &&
+        updatedSettings.defaultSttService !== "onnx_local" &&
+        updatedSettings.defaultSttService !== "nemo_local"
+      ) {
+        throw new Error("Local speech recognition was not confirmed.");
+      }
       if (updatedSettings.transcriptionProviderModels) {
         setTranscriptionProviderModels(updatedSettings.transcriptionProviderModels);
       }
@@ -859,6 +865,11 @@ export function useSettingsState() {
   }, [modelSection, isConnected, loadModels]);
 
   const selectedOnnxModel = onnxModels.find((m) => m.id === onnxModel) || onnxModels[0];
+  const onnxLabel = selectedOnnxModel?.name || onnxModel;
+  const providerModelOptions = useMemo(
+    () => createProviderModelOptions(localeTag, t, { ...transcriptionProviderModels, onnx_local: onnxLabel }),
+    [localeTag, t, transcriptionProviderModels, onnxLabel],
+  );
   const savedSpeakerCount = speakerProfilesQuery.data?.items.length ?? 0;
   const selectedTranscriptionModelOption = TRANSCRIPTION_MODEL_OPTIONS.find(
     (option) => option.value === transcriptionModel,
@@ -867,6 +878,12 @@ export function useSettingsState() {
   const sileroDisabledForSelectedProvider = selectedProviderModelOption?.group === "cloud_streaming";
   const supportedQuantizations = selectedOnnxModel?.supportedQuantizations || ["int8", "fp32"];
   const quantizationSupported = supportedQuantizations.includes(onnxQuantization);
+  const onnxReady =
+    onnxAvailable === true &&
+    !onnxSelectionPending &&
+    quantizationSupported &&
+    selectedOnnxModel?.downloaded === true &&
+    (!selectedOnnxModel.status || selectedOnnxModel.status === "ready");
   const formatSize = (sizeMb?: number) => {
     if (!sizeMb) return "";
     if (sizeMb >= 1024)
@@ -876,7 +893,7 @@ export function useSettingsState() {
     return t("{{size}} MB", { size: formatNumber(sizeMb) });
   };
   const formatOnnxRuntime = (runtime?: string) => {
-    if (!runtime || runtime === "onnx_asr") return t("ONNX Runtime");
+    if (!runtime || runtime === "onnx_asr" || runtime === "onnxruntime") return t("ONNX Runtime");
     return runtime.replace(/_/g, " ");
   };
   const selectedOnnxSize = selectedOnnxModel?.sizeMbByQuantization?.[onnxQuantization] ?? selectedOnnxModel?.sizeMb;
@@ -954,10 +971,12 @@ export function useSettingsState() {
     () =>
       new Set(
         providerModelOptions.filter((option) =>
-          isCredentialReady(requiredCredentialForTranscriptionModel(option.value)),
+          option.value === "onnx_local"
+            ? onnxReady
+            : isCredentialReady(requiredCredentialForTranscriptionModel(option.value)),
         ),
       ),
-    [providerModelOptions, isCredentialReady],
+    [providerModelOptions, isCredentialReady, onnxReady],
   );
   const displayedProviderGroups = useMemo(
     () =>
@@ -1149,6 +1168,9 @@ export function useSettingsState() {
     setOnnxModel,
     onnxQuantization,
     setOnnxQuantization,
+    onnxSelectionPending,
+    setOnnxSelectionPending,
+    onnxReady,
     onnxModelActionInFlightRef,
     localPolishingCatalog,
     setLocalPolishingCatalog,

@@ -277,6 +277,7 @@ it("opens a shareable section link without writing temporary state", () => {
 it.each([
   ["setting-mic", "settings-transcription"],
   ["setting-provider-filter", "settings-providers"],
+  ["setting-onnx", "settings-providers"],
   ["setting-language", "settings-language"],
   ["setting-cleanup", "settings-cleanup"],
 ])("opens %s after the settings response and keeps focus there", async (target, section) => {
@@ -445,6 +446,33 @@ it("preserves an existing language outside the short list and restores it when a
   await act(async () => fireEvent.click(screen.getByRole("radio", { name: "French" })));
   expect(screen.getByRole("radio", { name: "pt-BR" })).toBeChecked();
   expect(settingsPuts()).toEqual([{ language: "fr" }]);
+});
+
+const cohereSelection = { onnxModel: "cohere-transcribe-2", onnxQuantization: "q4" };
+const cohereLanguages = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
+
+it("offers Cohere's 14 languages plus automatic detection from settings alone and preserves regional tags", async () => {
+  await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local", language: "pt-BR" }, "language");
+  expect(screen.getByRole("radio", { name: "Portuguese" })).toBeChecked();
+  const codes = Array.from(
+    document.querySelectorAll<HTMLInputElement>(".settings-languages input"),
+    (input) => input.value,
+  );
+  expect(codes.sort()).toEqual([...cohereLanguages, "auto"].sort());
+  expect(settingsPuts()).toEqual([]);
+  await act(async () => fireEvent.click(screen.getByRole("radio", { name: "Japanese" })));
+  expect(settingsPuts()).toEqual([{ language: "ja" }]);
+  expect(modelReads()).toEqual([]);
+});
+
+it("explains unsupported Cohere languages without silently rewriting the saved preference", async () => {
+  await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local", language: "ru" }, "language");
+  expect(screen.getByText(/Cohere uses auto-detect/)).toBeVisible();
+  expect(screen.getByRole("radio", { name: "ru" })).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  await act(async () => fireEvent.click(screen.getByRole("radio", { name: "Auto-detect" })));
+  expect(screen.queryByText(/Cohere uses auto-detect/)).toBeNull();
+  expect(settingsPuts()).toEqual([{ language: "auto" }]);
 });
 
 it("cancels the voice sample if settings change during download", async () => {
@@ -743,12 +771,16 @@ it("recovers a missed ONNX failure on reconnect and drops it on a fresh transfer
   expect(settingsPuts()).toEqual([]);
 });
 
-it("loads the matching ONNX download state when selecting a model without the previous quantization", async () => {
+function allowSelectScrolling() {
   const original = Element.prototype.scrollIntoView;
   Element.prototype.scrollIntoView = vi.fn();
   onTestFinished(() => {
     Element.prototype.scrollIntoView = original;
   });
+}
+
+it("loads the matching ONNX download state when selecting a model without the previous quantization", async () => {
+  allowSelectScrolling();
   await mountLoaded({}, "language");
   const first = { id: "first", name: "First", supportedQuantizations: ["int8", "fp16"], status: "not_downloaded" };
   const second = { id: "second", name: "Second", supportedQuantizations: ["int8"] };
@@ -778,6 +810,185 @@ it("loads the matching ONNX download state when selecting a model without the pr
   await waitFor(() => expect(settingsPuts()).toEqual([change]));
   await waitFor(() => expect(modelReads()).toHaveLength(2));
   expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+});
+
+const parakeetSelection = { onnxModel: "nemo-parakeet-tdt-0.6b-v3", onnxQuantization: "int8" };
+function speechCatalog(selection: typeof cohereSelection, installed: boolean) {
+  return Response.json({
+    available: true,
+    currentModel: selection.onnxModel,
+    quantization: selection.onnxQuantization,
+    models: [
+      {
+        id: parakeetSelection.onnxModel,
+        name: "Parakeet",
+        supportedQuantizations: ["int8", "fp32"],
+        status: "ready",
+        downloaded: true,
+      },
+      {
+        id: cohereSelection.onnxModel,
+        name: "Cohere Transcribe 2",
+        description: "Cohere Transcribe 2 – 14 languages with automatic language detection (Q4)",
+        languages: cohereLanguages,
+        runtime: "onnxruntime",
+        supportedQuantizations: ["q4"],
+        supportsTimestamps: false,
+        sizeMbByQuantization: { q4: 1420 },
+        hfRepo: "ryusei-46/cohere-transcribe-2-ONNX",
+        status: installed ? "ready" : "not_downloaded",
+        downloaded: installed,
+      },
+    ],
+  });
+}
+
+it("finds Cohere, confirms the Q4 pair before enabling actions and requires explicit download and provider choices", async () => {
+  allowSelectScrolling();
+  await mountLoaded({ ...parakeetSelection, defaultSttService: "soniox" }, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(parakeetSelection, false));
+  const search = screen.getByRole("combobox", { name: "Search settings" });
+  fireEvent.change(search, { target: { value: "Cohere Q4" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  const trigger = await screen.findByRole("combobox", { name: "Model" });
+  expect(trigger).toHaveTextContent("Parakeet");
+  fireEvent.change(screen.getByRole("searchbox", { name: "Filter providers and models" }), {
+    target: { value: "Cohere" },
+  });
+  const local = screen.getByRole("radio", { name: /Local ONNX/ });
+  expect(local).toHaveAttribute("aria-checked", "false");
+  fireEvent.click(local);
+  expect(screen.getByRole("group", { name: "ONNX model" })).toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  const option = await screen.findByRole("option", { name: /Cohere Transcribe 2/ });
+  expect(option).toHaveTextContent("ONNX Runtime · 1.4 GB");
+  settingsFetch.mockResolvedValueOnce(Response.json(cohereSelection));
+  const refresh = deferNextResponse();
+  fireEvent.keyDown(option, { key: "Enter" });
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(settingsPuts()).toEqual([cohereSelection]);
+  const download = screen.getByRole("button", { name: "Download" });
+  expect(download).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+  await act(async () => refresh(speechCatalog(cohereSelection, false)));
+  expect(download).toBeEnabled();
+  fireEvent.click(screen.getByRole("radio", { name: /Local ONNX/ }));
+  const setup = screen.getByRole("group", { name: "ONNX model" });
+  expect(setup).toHaveFocus();
+  expect(setup).toHaveAccessibleDescription(/Soniox STT Streaming is still selected.*installed and verified/);
+  expect(settingsPuts()).toEqual([cohereSelection]);
+  expect(screen.getByText(/separate cleanup shortcut still sends/)).toBeVisible();
+  expect(screen.getByText(/No word timestamps/)).toBeVisible();
+  expect(screen.getByText(/ryusei-46\/cohere-transcribe-2-ONNX/)).toBeVisible();
+  const precision = screen.getByRole("combobox", { name: "Quantization" });
+  expect(precision).toHaveTextContent("q4");
+  fireEvent.keyDown(precision, { key: "ArrowDown" });
+  const q4 = await screen.findByRole("option", { name: "q4" });
+  expect(screen.getAllByRole("option")).toHaveLength(1);
+  fireEvent.keyDown(q4, { key: "Escape" });
+
+  const downloads = () => settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/onnx/download"));
+  expect(downloads()).toHaveLength(0);
+  const finishDownload = deferNextResponse();
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  fireEvent.click(download);
+  act(() =>
+    receiveModel()({
+      apiVersion: "1",
+      type: "onnx_download_progress",
+      modelId: cohereSelection.onnxModel,
+      quantization: "q4",
+      status: "downloading",
+      progress: 99.9,
+      message: "Verifying model files...",
+    }),
+  );
+  expect(screen.getByText("Verifying")).toBeVisible();
+  expect(screen.getByText("99%")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Use Local ONNX" })).toBeNull();
+  await act(async () => finishDownload(Response.json({ success: true })));
+  const activate = await screen.findByRole("button", { name: "Use Local ONNX" });
+  expect(downloads()).toHaveLength(1);
+  expect(downloads()[0][1]?.method).toBe("POST");
+  expect(JSON.parse(String(downloads()[0][1]?.body))).toEqual({
+    modelId: cohereSelection.onnxModel,
+    quantization: "q4",
+  });
+  expect(settingsPuts()).toEqual([cohereSelection]);
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cohereSelection, defaultSttService: "onnx_local" }));
+  await act(async () => fireEvent.click(activate));
+  expect(settingsPuts()).toEqual([cohereSelection, { defaultSttService: "onnx_local" }]);
+  expect(screen.getByText(/separate cleanup shortcut still sends/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Transcription language" }));
+  expect(screen.getByRole("radio", { name: "Chinese" })).toBeVisible();
+});
+
+it("keeps the cloud provider visible if the response does not confirm local activation", async () => {
+  const saved = { ...cohereSelection, defaultSttService: "soniox" };
+  await mountLoaded(saved, "language");
+  expect(screen.queryByRole("radio", { name: "Japanese" })).toBeNull();
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  const activate = await screen.findByRole("button", { name: "Use Local ONNX" });
+  settingsFetch.mockResolvedValueOnce(Response.json(saved));
+  await act(async () => fireEvent.click(activate));
+  expect(screen.getByText(/Soniox STT Streaming is still selected/)).toBeVisible();
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: "Local speech recognition was not confirmed." }),
+  );
+  expect(settingsPuts()).toEqual([{ defaultSttService: "onnx_local" }]);
+});
+
+it("removes only the explicit Q4 installation and drops it from the ready filter without changing provider", async () => {
+  localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
+  await mountLoaded(
+    { ...cohereSelection, defaultSttService: "onnx_local", postProcessingPrompt: "Saved custom cleanup ${output}" },
+    "language",
+  );
+  await screen.findByRole("radio", { name: "Japanisch" });
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  expect(await screen.findByText(/14 Sprachen mit automatischer Spracherkennung/)).toBeVisible();
+  expect(screen.getByText(/Niederländisch, Polnisch, Portugiesisch, Vietnamesisch, Chinesisch/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Nur einsatzbereite" }));
+  expect(screen.getByRole("radio", { name: /Cohere Transcribe 2/ })).toHaveAttribute("aria-checked", "true");
+  settingsFetch.mockResolvedValueOnce(Response.json({ success: true }));
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, false));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Löschen" })));
+  const deletes = settingsFetch.mock.calls.filter(([, init]) => init?.method === "DELETE");
+  expect(deletes).toHaveLength(1);
+  expect(String(deletes[0][0])).toMatch(/\/api\/onnx\/models\/cohere-transcribe-2\?quantization=q4$/);
+  expect(screen.queryByRole("radio", { name: /Cohere Transcribe 2/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Herunterladen" })).toBeEnabled();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("keeps the active local Q4 pair on failure and restores the other model's precision on retry", async () => {
+  allowSelectScrolling();
+  await mountLoaded({ ...localCleanup, ...cohereSelection, defaultSttService: "onnx_local" }, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  const trigger = await screen.findByRole("combobox", { name: "Model" });
+  const precision = screen.getByRole("combobox", { name: "Quantization" });
+  expect(screen.queryByText(/separate cleanup shortcut still sends/)).toBeNull();
+  const chooseParakeet = async () => {
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const option = await screen.findByRole("option", { name: /Parakeet/ });
+    await act(async () => fireEvent.keyDown(option, { key: "Enter" }));
+  };
+  settingsFetch.mockResolvedValueOnce(new Response(null, { status: 400 }));
+  await chooseParakeet();
+  expect(trigger).toHaveTextContent("Cohere Transcribe 2");
+  expect(precision).toHaveTextContent("q4");
+  settingsFetch.mockResolvedValueOnce(Response.json(parakeetSelection));
+  settingsFetch.mockResolvedValueOnce(speechCatalog(parakeetSelection, true));
+  await chooseParakeet();
+  expect(precision).toHaveTextContent("int8");
+  expect(trigger).toHaveTextContent("Parakeet");
+  expect(settingsPuts()).toEqual([parakeetSelection, parakeetSelection]);
+  navigate("language");
+  expect(screen.queryByRole("radio", { name: "Japanese" })).toBeNull();
 });
 
 it("keeps live ONNX progress for the catalog quantization during a slow status read", async () => {

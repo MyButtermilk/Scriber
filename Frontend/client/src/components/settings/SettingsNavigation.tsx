@@ -99,7 +99,12 @@ const destinations: Destination[] = [
     "popup live dictation bubble blue wave bars blaue welle balken flamme diktierblase",
   ],
   ["providers", "Speech-to-text provider", "setting-provider-filter", "transkription cloud modelle models stt"],
-  ["providers", "ONNX model", "setting-onnx", "whisper parakeet local lokal offline download quantization"],
+  [
+    "providers",
+    "ONNX model",
+    "setting-onnx",
+    "whisper canary parakeet cohere transcribe 2 q4 local lokal offline download quantization",
+  ],
   ["cleanup", "Custom vocabulary", "setting-vocabulary", "fachbegriffe wörterbuch wortliste dictionary namen"],
   [
     "cleanup",

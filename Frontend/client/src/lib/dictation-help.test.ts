@@ -39,6 +39,20 @@ test("the failing provider takes precedence over current defaults, including off
   check({ ...failure, code: "NET-0000", category: "transient_provider" }, "timeout");
 });
 
+test("directs Cohere installation and verification failures to local models without guessing the model", () => {
+  const missing = { provider: "onnx_local", code: "onnx_model_missing", offline: true };
+  const message = "Download Cohere Transcribe 2 in Settings before using it offline.";
+  const help = dictationHelp({ ...missing, message });
+  assert.equal(help.action, "localModels");
+  assert.equal(help.guidance, message);
+  assert.match(dictationHelpDe[message], /Cohere Transcribe 2.*herunter/);
+  check({ ...missing, message: "Other local model not installed" }, "localModel");
+  const failed = dictationHelp({ ...missing, code: "onnx_model_verification_failed", message: "C:/private" });
+  assert.equal(failed.action, "localModels");
+  assert.equal(failed.guidance, "Model verification failed. Download the model again.");
+  assert.equal(dictationTranscriptHelp({ status: "failed", step: message }).kind, help.kind);
+});
+
 test("credentials, project access, usage limits and temporary provider problems have separate next steps", () => {
   check({ category: "config_invalid", code: "missing_api_key" }, "missingKey");
   check({ category: "auth_invalid" }, "rejectedKey");
@@ -118,6 +132,8 @@ test("dictation notices use translated app text even when no transcript exists",
     "offline",
     "backOnline",
     "localModel",
+    "cohereDownload",
+    "localVerification",
     "rejectedKey",
     "quota",
     "failed",

@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { Check, ChevronDown, Star } from "lucide-react";
 import { LanguageFlag } from "./SettingsPrimitives";
-import { LANGUAGE_OPTIONS } from "./settings-catalog";
+import { COHERE_TRANSCRIBE_2, spokenLanguageOption, transcriptionLanguageOptions } from "@/lib/transcription-options";
 import type { SettingsController } from "./useSettingsController";
 
 // Let people browse without saving every intermediate choice to the backend.
@@ -22,18 +22,24 @@ function browseChoices(event: KeyboardEvent<HTMLDivElement>) {
 
 export function LanguagePicker({ ctrl }: { ctrl: SettingsController }) {
   const id = useId();
-  const options: { value: string; label: string }[] = LANGUAGE_OPTIONS.map(({ value, label }) => ({
+  const localModel = ctrl.transcriptionModel === "onnx_local" ? ctrl.onnxModel : undefined;
+  const choices = transcriptionLanguageOptions(localModel, ctrl.selectedOnnxModel?.languages);
+  const selected =
+    localModel === COHERE_TRANSCRIBE_2.id
+      ? (spokenLanguageOption(ctrl.language)?.value ?? ctrl.language)
+      : ctrl.language;
+  const options: { value: string; label: string }[] = choices.map(({ value, label }) => ({
     value,
     label: ctrl.t(label),
   }));
   // Other clients can store language tags outside the quick choices.
-  if (!options.some(({ value }) => value === ctrl.language)) {
+  if (!options.some(({ value }) => value === selected)) {
     options.push({ value: ctrl.language, label: ctrl.language });
   }
   return (
     <div className="settings-languages" onKeyDown={browseChoices}>
       {options.map(({ value, label }, index) => {
-        const checked = ctrl.language === value;
+        const checked = selected === value;
         const choiceId = id + "-" + index;
         return (
           <div className="settings-picker-row" key={value}>

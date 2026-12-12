@@ -13,7 +13,7 @@ export interface DictationFailure {
 interface HelpText {
   title: string;
   guidance: string;
-  action?: "microphone" | "providers" | "keys";
+  action?: "microphone" | "providers" | "localModels" | "keys";
 }
 
 const help = {
@@ -67,6 +67,16 @@ const help = {
     title: "Check the local speech model",
     guidance: "In Settings, open Providers and check that the selected local model is installed.",
     action: "providers",
+  },
+  cohereDownload: {
+    title: "Check the local speech model",
+    guidance: "Download Cohere Transcribe 2 in Settings before using it offline.",
+    action: "localModels",
+  },
+  localVerification: {
+    title: "Check the local speech model",
+    guidance: "Model verification failed. Download the model again.",
+    action: "localModels",
   },
   model: {
     title: "Check the transcription model",
@@ -187,7 +197,14 @@ function classify(input: DictationFailure): Issue {
     return "audio";
   if (code === "missing_provider_runtime" || /runtime is missing from this scriber build/.test(message))
     return "runtime";
-  if (isLocalSpeechModel(provider || input.model) || /onnx[_ ]local|nemo_local|local \(onnx\)/.test(message))
+  if (code === "onnx_model_verification_failed" || message === help.localVerification.guidance.toLowerCase())
+    return "localVerification";
+  if (message === help.cohereDownload.guidance.toLowerCase()) return "cohereDownload";
+  if (
+    code === "onnx_model_missing" ||
+    isLocalSpeechModel(provider || input.model) ||
+    /onnx[_ ]local|nemo_local|local \(onnx\)/.test(message)
+  )
     return "localModel";
 
   if (code === "missing_api_key" || /missing api key|api key (?:is )?missing/.test(message)) return "missingKey";

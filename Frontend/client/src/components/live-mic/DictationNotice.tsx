@@ -8,6 +8,7 @@ import { recordingSettingPath, SETTINGS_SECTION_IDS } from "@/lib/settings-prese
 const destinations = {
   microphone: { href: recordingSettingPath("setting-mic"), label: "Open microphone settings" },
   providers: { href: recordingSettingPath("setting-provider-filter"), label: "Open providers" },
+  localModels: { href: recordingSettingPath("setting-onnx"), label: "Open local models" },
   keys: { href: `/settings#${SETTINGS_SECTION_IDS.apiKeys}`, label: "Open API keys" },
 };
 

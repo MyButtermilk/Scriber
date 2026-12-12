@@ -347,40 +347,40 @@ export function useSettingsController() {
   const saveLanguage = useOptimisticSetting(state, state.language, state.setLanguage);
   const handleLanguageChange = (language: string) => saveLanguage(language, { language });
 
-  const handleOnnxModelChange = async (value: string) => {
-    const previousModel = onnxModel;
-    const previousQuantization = onnxQuantization;
-    setOnnxModel(value);
+  const saveOnnxSelection = async (model: string, quantization: string) => {
+    const modelChanged = model !== onnxModel;
+    const precisionChanged = quantization !== onnxQuantization;
+    if (state.onnxSelectionPending || !quantization || (!modelChanged && !precisionChanged)) return;
+    // Installation status belongs to a model/quantization pair. While saving
+    // and refreshing, never offer actions on the previous precision's files.
+    state.setOnnxSelectionPending(true);
+    setOnnxModel(model);
+    setOnnxQuantization(quantization);
     try {
-      const selected = onnxModels.find((m) => m.id === value);
-      const supported = selected?.supportedQuantizations || ["int8", "fp32"];
-      if (!supported.includes(onnxQuantization)) {
-        const nextQuant = supported[0];
-        setOnnxQuantization(nextQuant);
-        await updateSettings({ onnxModel: value, onnxQuantization: nextQuant });
-        await loadModels("providers", "changed");
-      } else {
-        await updateSettings({ onnxModel: value });
-      }
-      saved(t("Local model selection updated."));
+      await updateSettings({
+        ...(modelChanged && { onnxModel: model }),
+        ...(precisionChanged && { onnxQuantization: quantization }),
+      });
+      if (precisionChanged) await loadModels("providers", "changed");
+      saved(modelChanged ? t("Local model selection updated.") : t("Quantization updated."));
     } catch (e) {
-      setOnnxModel(previousModel);
-      setOnnxQuantization(previousQuantization);
+      setOnnxModel(onnxModel);
+      setOnnxQuantization(onnxQuantization);
       settingsError(e);
+    } finally {
+      state.setOnnxSelectionPending(false);
     }
   };
 
-  const handleOnnxQuantizationChange = async (value: string) => {
-    const previousValue = onnxQuantization;
-    setOnnxQuantization(value);
-    try {
-      await updateSettings({ onnxQuantization: value });
-      await loadModels("providers", "changed");
-      saved(t("Quantization updated."));
-    } catch (e) {
-      setOnnxQuantization(previousValue);
-      settingsError(e);
-    }
+  const handleOnnxModelChange = (value: string) => {
+    const selected = onnxModels.find((m) => m.id === value);
+    if (!selected) return;
+    const supported = selected.supportedQuantizations || ["int8", "fp32"];
+    return saveOnnxSelection(value, supported.includes(onnxQuantization) ? onnxQuantization : supported[0]);
+  };
+
+  const handleOnnxQuantizationChange = (value: string) => {
+    if (state.supportedQuantizations.includes(value)) return saveOnnxSelection(onnxModel, value);
   };
 
   const handleOnnxDownload = async (modelId: string) => {
@@ -417,6 +417,7 @@ export function useSettingsController() {
   const handleOnnxDelete = async (modelId: string) => {
     if (!modelId || onnxModelActionInFlightRef.current.has(modelId)) return;
     onnxModelActionInFlightRef.current.add(modelId);
+    state.setOnnxSelectionPending(true);
     try {
       await confirmModelAction(
         apiUrl(`/api/onnx/models/${encodeURIComponent(modelId)}?quantization=${encodeURIComponent(onnxQuantization)}`),
@@ -432,6 +433,7 @@ export function useSettingsController() {
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
       await loadModels("providers", "changed");
+      state.setOnnxSelectionPending(false);
     }
   };
 
