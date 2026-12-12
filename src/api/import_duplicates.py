@@ -24,7 +24,9 @@ def check_requested(request: web.Request) -> bool:
 
 def check_unavailable() -> web.Response:
     return web.json_response(
-        {"message": str(DuplicateCheckUnavailable())}, status=503, headers={"Cache-Control": "no-store"}
+        {"code": "duplicate_check_unavailable", "message": str(DuplicateCheckUnavailable())},
+        status=503,
+        headers={"Cache-Control": "no-store"},
     )
 
 

@@ -81,6 +81,14 @@ class PublicRecordPort(Protocol):
     def to_public(self, *, include_content: bool) -> dict[str, Any]: ...
 
 
+class FileProviderUnavailable(RuntimeError):
+    """Only a bounded identity check is possible. No route was admitted."""
+
+    def __init__(self, *, ingest: UploadLimit | None) -> None:
+        super().__init__("File transcription provider unavailable")
+        self.ingest = ingest
+
+
 @dataclass(frozen=True, slots=True)
 class FileUploadPlan:
     """One route and one immutable size-policy snapshot for an upload."""
@@ -326,6 +334,19 @@ async def extract_audio_from_video(video_path: Path, output_dir: Path) -> Path:
     return audio_path
 
 
+async def _hash_unadmitted_upload(
+    file_field: Any, *, max_bytes: int | None, update: Callable[[bytes], None]
+) -> tuple[int, bool]:
+    """Compute only the local lookup key without retaining the upload."""
+    bytes_read = 0
+    while chunk := await file_field.read_chunk(size=1024 * 1024):
+        bytes_read += len(chunk)
+        if max_bytes is not None and bytes_read > max_bytes:
+            return bytes_read, True
+        await asyncio.to_thread(update, chunk)
+    return bytes_read, False
+
+
 async def write_upload_stream_to_disk(
     file_field: Any,
     save_path: Path,
@@ -472,38 +493,48 @@ async def transcribe_file(request: web.Request) -> web.Response:
             )
 
         source_is_video = extension in VIDEO_EXTENSIONS
-        plan = controller.plan_file_upload(source_is_video=source_is_video)
+        try:
+            plan = controller.plan_file_upload(source_is_video=source_is_video)
+            ingest = plan.limits.ingest
+        except FileProviderUnavailable as exc:
+            if not check_duplicates:
+                raise
+            plan = None
+            ingest = exc.ingest
+        max_bytes = ingest.max_bytes if ingest else None
+        limit_label = ingest.label if ingest else None
         if _multipart_request_is_definitely_oversized(
             request.content_length,
-            file_limit=plan.ingest_max_bytes,
+            file_limit=max_bytes,
         ):
             return reject(
-                f"File too large (max raw upload {plan.ingest_limit_label}).",
+                f"File too large (max raw upload {limit_label}).",
                 status_code=413,
                 reason="raw_upload_too_large",
             )
 
-        _upload_event(
-            "admission", "accepted", started=started, meta={"source_kind": "video" if source_is_video else "audio"}
-        )
+        if plan is not None:
+            _upload_event(
+                "admission", "accepted", started=started, meta={"source_kind": "video" if source_is_video else "audio"}
+            )
         phase = "streaming"
         phase_started = perf_counter()
         _upload_event("streaming", "started")
-        save_dir = controller.file_upload_root / correlation_id
-        save_dir.mkdir(parents=True, exist_ok=True)
-        save_path = save_dir / safe_filename
         digest = hashlib.sha256()
-        bytes_read, too_large = await write_upload_stream_to_disk(
-            file_field,
-            save_path,
-            max_bytes=plan.ingest_max_bytes,
-            on_write=digest.update,
-        )
+        if plan is None:
+            bytes_read, too_large = await _hash_unadmitted_upload(file_field, max_bytes=max_bytes, update=digest.update)
+        else:
+            save_dir = controller.file_upload_root / correlation_id
+            save_dir.mkdir(parents=True, exist_ok=True)
+            save_path = save_dir / safe_filename
+            bytes_read, too_large = await write_upload_stream_to_disk(
+                file_field, save_path, max_bytes=max_bytes, on_write=digest.update
+            )
         if bytes_read == 0:
             return reject("Uploaded file is empty", status_code=400, reason="empty_upload")
         if too_large:
             return reject(
-                f"File too large (max raw upload {plan.ingest_limit_label}).",
+                f"File too large (max raw upload {limit_label}).",
                 status_code=413,
                 reason="raw_upload_too_large",
             )
@@ -518,6 +549,10 @@ async def transcribe_file(request: web.Request) -> web.Response:
             await lock.acquire()
             acquired = lock
             await controller.check_import_duplicate(source)
+        if plan is None or save_dir is None:
+            # A miss cannot authorize preparation, a second provider choice
+            # or a paid upload. Preserve the existing redacted failure.
+            raise FileProviderUnavailable(ingest=ingest)
         phase = "preparation"
         phase_started = perf_counter()
         _upload_event("preparation", "started")

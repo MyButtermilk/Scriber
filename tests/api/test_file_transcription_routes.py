@@ -882,6 +882,71 @@ async def test_original_digest_updates_in_each_write_worker_without_reopening_th
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_length, chunks, expected_status, read_count",
+    [
+        (2 * 1024**2, [], 413, 0),
+        (None, [b"1234", b"56789", b"not reached"], 413, 2),
+        (None, [b""], 400, 1),
+        (None, [b"1234", b"5678", b""], 500, 3),
+    ],
+)
+async def test_providerless_check_only_hashes_bounded_chunks_off_loop(
+    monkeypatch, tmp_path, content_length, chunks, expected_status, read_count
+):
+    class Unavailable(_Controller):
+        def plan_file_upload(self, *, source_is_video):
+            raise file_transcription_routes.FileProviderUnavailable(ingest=UploadLimit(8, "eight bytes"))
+
+    controller = Unavailable(tmp_path / "files")
+    read = AsyncMock(side_effect=chunks)
+    loop_thread = threading.get_ident()
+    hashed = []
+    digest = hashlib.sha256()
+
+    def update(chunk):
+        hashed.append((threading.get_ident(), chunk))
+        digest.update(chunk)
+
+    monkeypatch.setattr(
+        file_transcription_routes,
+        "hashlib",
+        SimpleNamespace(sha256=lambda: SimpleNamespace(update=update, digest=digest.digest)),
+    )
+
+    async def fields():
+        yield SimpleNamespace(name="file", filename="same.wav", read_chunk=read)
+
+    request = SimpleNamespace(
+        query=MultiDict(duplicates="check"),
+        content_type="multipart/form-data",
+        content_length=content_length,
+        multipart=AsyncMock(return_value=fields()),
+        app={
+            file_transcription_routes.APP_FILE_TRANSCRIPTION_SERVICE: file_transcription_routes.FileTranscriptionRoutesService(
+                controller=controller
+            )
+        },
+    )
+    response = await file_transcription_routes.transcribe_file(request)
+    assert response.status == expected_status
+    assert read.await_count == read_count
+    assert all(0 < call.kwargs["size"] <= 1024**2 for call in read.await_args_list)
+    assert all(thread != loop_thread for thread, _ in hashed)
+    assert not controller.file_upload_root.exists()
+    assert not controller.started
+    if expected_status == 500:
+        assert [chunk for _, chunk in hashed] == [b"1234", b"5678"]
+        controller.check_import_duplicate.assert_awaited_once_with(
+            ImportSource("file", hashlib.sha256(b"12345678").digest(), check_duplicates=True)
+        )
+    else:
+        controller.check_import_duplicate.assert_not_awaited()
+    if expected_status == 413:
+        assert "eight bytes" in response.text
+
+
+@pytest.mark.asyncio
 async def test_cancelled_duplicate_waiter_cleans_only_its_upload_without_unlocking_the_owner(tmp_path):
     waiting = asyncio.Event()
 

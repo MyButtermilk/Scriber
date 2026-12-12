@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 from uuid import uuid4
 
-from src.api.file_transcription_routes import FileUploadPlan
+from src.api.file_transcription_routes import FileProviderUnavailable, FileUploadPlan
 from src.api.upload_policy import file_upload_limits
 from src.audio_prepare import PreparedProviderAudio
 from src.core.error_taxonomy import ErrorCategory, classify_error_message
@@ -734,8 +734,15 @@ class _WebApiFileMediaMixin:
     def plan_file_upload(self, *, source_is_video: bool) -> FileUploadPlan:
         """Select one provider route and every byte limit used by this upload."""
 
-        provider = self._select_available_provider()
-        _wa()._validate_provider_ready(provider)
+        provider = None
+        try:
+            provider = self._select_available_provider()
+            _wa()._validate_provider_ready(provider)
+        except RuntimeError as exc:
+            # An explicit duplicate check can still read the original bytes
+            # under the selected provider's raw limit (the default if none).
+            limits = file_upload_limits(provider, source_is_video=source_is_video)
+            raise FileProviderUnavailable(ingest=limits.ingest) from exc
         route = self._freeze_background_provider_route(
             workload="file",
             provider=provider,

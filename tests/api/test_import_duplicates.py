@@ -18,12 +18,12 @@ from aiohttp.test_utils import TestClient, TestServer
 from loguru import logger
 
 from src import database, web_api
-from src.api import file_transcription_routes as files
+from src.api import file_transcription_routes as files, upload_policy
 from src.api.operation_diagnostics import operation_diagnostics_middleware
 from src.api.transcript_routes import register_transcript_routes
 from src.api.youtube_routes import register_youtube_routes
 from src.core import logging_setup
-from src.data.import_identity import DuplicateImport, ImportSource
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource
 from src.data.job_store import JobStore
 from src.youtube_download import YouTubeCaptionCue, YouTubeTranscript
 
@@ -255,6 +255,120 @@ async def test_original_video_bytes_survive_purge_restart_and_rename_without_rep
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename, provider", [("renamed.wav", "assemblyai"), ("renamed.mp4", None), ("renamed.mp3", "onnx_local")]
+)
+async def test_checked_files_can_find_existing_text_without_an_available_provider(
+    backend, monkeypatch, diagnostics, filename, provider
+):
+    async with backend() as (client, ctl):
+        first = await _upload(client)
+        assert first.status == 200
+        original = _complete(ctl, (await first.json())["id"])
+        assert await ctl._cleanup_owned_file_source(original.source_url, reason="completed")
+        unavailable = RuntimeError("private-provider-details")
+        select = Mock(return_value=provider, side_effect=None if provider else unavailable)
+        monkeypatch.setattr(ctl, "_select_available_provider", select)
+        monkeypatch.setattr(web_api, "_validate_provider_ready", Mock(side_effect=unavailable))
+        monkeypatch.setattr(ctl, "_freeze_background_provider_route", Mock(side_effect=AssertionError("route")))
+        monkeypatch.setattr(files, "write_upload_stream_to_disk", AsyncMock(side_effect=AssertionError("disk")))
+        monkeypatch.setattr(files, "extract_audio_from_video", AsyncMock(side_effect=AssertionError("ffmpeg")))
+        check = AsyncMock(wraps=ctl.check_import_duplicate)
+        monkeypatch.setattr(ctl, "check_import_duplicate", check)
+
+        match = await _upload(client, filename)
+        await _match(match, kind="file", status="completed", expected_id=original.id)
+        assert match.headers["X-Scriber-Correlation-Id"] != original.id
+        for query, body in ((_CHECK, b"different"), (_ALLOW, _MEDIA), ("", _MEDIA)):
+            response = await _upload(client, filename, body, query=query)
+            assert response.status == 500
+            assert await response.json() == {
+                "message": "Failed to process file upload",
+                "correlationId": response.headers["X-Scriber-Correlation-Id"],
+            }
+        assert "private-provider-details" not in "".join(diagnostics)
+        assert select.call_count == 4
+        assert check.await_count == 2
+        ctl._freeze_background_provider_route.assert_not_called()
+        files.write_upload_stream_to_disk.assert_not_awaited()
+        files.extract_audio_from_video.assert_not_awaited()
+        ctl._schedule_file_job.assert_called_once()
+        web_api._probe_media_duration_seconds.assert_called_once()
+        assert not list(ctl.file_upload_root.iterdir())
+        assert not ctl._job_store.list_pending()
+        assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider, ceiling", [("assemblyai", 8), (None, 4)])
+async def test_providerless_check_keeps_selected_or_default_raw_audio_limit(backend, monkeypatch, provider, ceiling):
+    async with backend() as (client, ctl):
+        # Exercise the production policy at a small scale, with no disk writes.
+        monkeypatch.delenv("SCRIBER_UPLOAD_MAX_BYTES", raising=False)
+        monkeypatch.delenv("SCRIBER_UPLOAD_MAX_MB", raising=False)
+        monkeypatch.setattr(upload_policy, "_DEFAULT_AUDIO_INGEST_MAX_BYTES", 4)
+        monkeypatch.setitem(upload_policy._PROVIDER_AUDIO_UPLOAD_LIMITS, "assemblyai", (8, "eight bytes"))
+        unavailable = RuntimeError("unavailable")
+        select = Mock(return_value=provider, side_effect=None if provider else unavailable)
+        monkeypatch.setattr(ctl, "_select_available_provider", select)
+        monkeypatch.setattr(web_api, "_validate_provider_ready", Mock(side_effect=unavailable))
+        check = AsyncMock(side_effect=DuplicateCheckUnavailable())
+        monkeypatch.setattr(ctl, "check_import_duplicate", check)
+        assert (await _upload(client, body=b"x" * (ceiling + 1))).status == 413
+        check.assert_not_awaited()
+        response = await _upload(client, body=b"x" * ceiling)
+        assert response.status == 503
+        assert (await response.json())["code"] == "duplicate_check_unavailable"
+        check.assert_awaited_once()
+        ctl._schedule_file_job.assert_not_called()
+        assert not ctl._job_store.list_pending()
+
+
+@pytest.mark.asyncio
+async def test_checked_miss_keeps_the_only_provider_plan_frozen_before_streaming(backend, monkeypatch):
+    async with backend() as (client, ctl):
+        select = Mock(side_effect=["assemblyai", "smallest"])
+        validate = Mock()
+        freeze = Mock(wraps=ctl._freeze_background_provider_route)
+        monkeypatch.setattr(ctl, "_select_available_provider", select)
+        monkeypatch.setattr(web_api, "_validate_provider_ready", validate)
+        monkeypatch.setattr(ctl, "_freeze_background_provider_route", freeze)
+        monkeypatch.setenv("SCRIBER_UPLOAD_MAX_BYTES", "8192")
+        stream = files.write_upload_stream_to_disk
+
+        async def change_policy_while_streaming(*args, **kwargs):
+            select.assert_called_once_with()
+            validate.assert_called_once_with("assemblyai")
+            assert freeze.call_count == 1
+            monkeypatch.setenv("SCRIBER_UPLOAD_MAX_BYTES", "1")
+            return await stream(*args, **kwargs)
+
+        monkeypatch.setattr(files, "write_upload_stream_to_disk", change_policy_while_streaming)
+        response = await _upload(client)
+        assert response.status == 200
+        job = ctl._job_store.get((await response.json())["id"])
+        assert job.payload["executionRoute"]["provider"] == "assemblyai"
+        assert job.payload["fileUploadPlan"]["provider"] == "assemblyai"
+        assert job.payload["fileUploadPlan"]["finalAudioMaxBytes"] == 8192
+        assert select.call_count == freeze.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_checked_files_still_fail_closed_on_unrelated_planning_errors(backend, monkeypatch):
+    async with backend() as (client, ctl):
+        first = await _upload(client)
+        assert first.status == 200
+        _complete(ctl, (await first.json())["id"])
+        monkeypatch.setattr(ctl, "_freeze_background_provider_route", Mock(side_effect=RuntimeError("route failed")))
+        monkeypatch.setattr(ctl, "check_import_duplicate", AsyncMock())
+        monkeypatch.setattr(files, "write_upload_stream_to_disk", AsyncMock(side_effect=AssertionError("disk")))
+        assert (await _upload(client)).status == 500
+        ctl.check_import_duplicate.assert_not_awaited()
+        files.write_upload_stream_to_disk.assert_not_awaited()
+        ctl._schedule_file_job.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_youtube_aliases_check_before_provider_planning_and_allow_a_new_job(backend, monkeypatch, diagnostics):
     async with backend() as (client, ctl):
         first = await _video(client, query="", title="First video", duration="12:34", duplicates="check")
@@ -442,6 +556,7 @@ async def test_unavailable_lookup_fails_closed_and_redacts_errors(backend, monke
         submit = _upload if kind == "file" else _video
         response = await submit(client)
         assert response.status == 503
+        assert (await response.json())["code"] == "duplicate_check_unavailable"
         assert response.headers["Cache-Control"] == "no-store"
         assert calls == failure_on
         assert not ctl._history
