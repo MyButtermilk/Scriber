@@ -93,8 +93,9 @@ function state(overrides: Partial<Extract<ScriberWebSocketMessage, { type: "stat
   });
 }
 
-function mount() {
+function mount(withMeeting = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (withMeeting) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "current", state: "paused" } });
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
@@ -116,6 +117,17 @@ describe("Live Mic consecutive recordings", () => {
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  });
+
+  it("takes the user to the meeting that owns the input without masking a pending mic stop", () => {
+    mount(true);
+    state({ recordingState: "idle", transcribing: false });
+    expect(screen.getByRole("link", { name: "Open meeting" })).toHaveAttribute("href", "/meetings/current");
+    expect(screen.queryByRole("button", { name: "Start recording" })).toBeNull();
+    expect(screen.queryByTestId("live-mic-hotkey-hint")).toBeNull();
+    state({ recordingState: "idle", nativeCleanupPending: true });
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+    expect(start).not.toHaveBeenCalled();
   });
 
   it("starts another recording while the previous transcript is being processed", async () => {

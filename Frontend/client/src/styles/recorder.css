@@ -167,7 +167,7 @@
 }
 
 @media (hover: hover) {
-  .recorder-trigger:enabled:hover .recorder-disc {
+  .recorder-trigger:not(:disabled):hover .recorder-disc {
     filter: brightness(1.09);
   }
 }
@@ -178,7 +178,7 @@
       filter 140ms,
       transform 140ms;
   }
-  .recorder-trigger:enabled:active .recorder-disc {
+  .recorder-trigger:not(:disabled):active .recorder-disc {
     transform: scale(0.94);
   }
 }

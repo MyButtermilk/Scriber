@@ -1,68 +1,82 @@
-fn backend_is_recording_from_state(value: &Value) -> bool {
-    if value.get("listening").and_then(Value::as_bool) == Some(true)
-        || value.get("micStartPending").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
-    value
-        .get("recordingState")
-        .and_then(Value::as_str)
-        .map(|s| {
-            let norm = s.trim().to_ascii_lowercase();
-            !norm.is_empty() && norm != "idle" && norm != "error"
-        })
-        .unwrap_or(false)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrayMicCommand {
+    Start,
+    Stop,
+    Toggle,
 }
 
-fn toggle_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let manager = app.state::<BackendManager>();
-    let backend_status = manager.ensure_started();
-    if !backend_status.ready {
-        return Err(format!(
-            "backend is not ready for live recording: {}",
-            backend_status.message
-        ));
+impl TrayMicCommand {
+    fn from_action(action: &str) -> Option<Self> {
+        match action.trim() {
+            "start_live" => Some(Self::Start),
+            "stop_live" => Some(Self::Stop),
+            // Retain the original command for clients that explicitly request a toggle.
+            "toggle_live" => Some(Self::Toggle),
+            _ => None,
+        }
     }
 
-    let backend_recording = request_backend_json(&manager.access(), "GET", "/api/state")
-        .ok()
-        .map(|value| backend_is_recording_from_state(&value))
-        .unwrap_or_else(|| tray_status_for_app(app).recording_active);
-    let (path, active, mode) = if backend_recording {
-        ("/api/live-mic/stop-request", false, "transcribing")
-    } else {
-        ("/api/live-mic/start", true, "initializing")
-    };
-    request_backend_json(&manager.access(), "POST", path)?;
-    update_tray_status_for_app(app, |state| {
-        state.recording_active = active;
-        state.recording_mode = mode.to_string();
-    });
-    Ok(())
+    fn path(self) -> &'static str {
+        match self {
+            Self::Start => "/api/live-mic/start",
+            Self::Stop => "/api/live-mic/stop-request",
+            Self::Toggle => "/api/live-mic/toggle",
+        }
+    }
+
+    fn send<R: Runtime>(self, app: &AppHandle<R>) -> Result<(), String> {
+        let manager = app.state::<BackendManager>();
+        let backend_status = manager.ensure_started();
+        if !backend_status.ready {
+            return Err(format!(
+                "backend is not ready for live recording: {}",
+                backend_status.message
+            ));
+        }
+        // Never reinterpret a displayed Stop as Start by reading the current
+        // state again. Overlay and socket events own the resulting tray state;
+        // the HTTP acknowledgement may arrive after a later transition.
+        request_backend_json(&manager.access(), "POST", self.path())?;
+        Ok(())
+    }
 }
 
 #[cfg(all(not(test), windows))]
 pub(crate) fn stop_live_recording_from_shell<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let manager = app.state::<BackendManager>();
-    let backend_status = manager.ensure_started();
-    if !backend_status.ready {
-        return Err(format!(
-            "backend is not ready to stop live recording: {}",
-            backend_status.message
-        ));
+    TrayMicCommand::Stop.send(app)
+}
+
+impl TrayStatusInner {
+    fn apply_overlay_status(&mut self, active: bool, mode: &str) {
+        // Only a backend status can confirm a pending device release. The
+        // overlay may already have hidden itself after its error timeout.
+        if self.recording_mode != "cleanup" {
+            self.recording_active = active;
+            self.recording_mode = mode.to_string();
+        }
     }
-    request_backend_json(&manager.access(), "POST", "/api/live-mic/stop-request")?;
-    update_tray_status_for_app(app, |state| {
-        state.recording_active = false;
-        state.recording_mode = "transcribing".to_string();
-    });
-    Ok(())
+
+    fn apply_recording_status(&mut self, active: bool, mode: Option<&str>) {
+        if let Some(phase) = mode.and_then(|m| m.strip_prefix("meeting-")) {
+            self.meeting_state = match phase {
+                "starting" => Some(TrayMeetingState::Starting),
+                "recording" => Some(TrayMeetingState::Recording),
+                "paused" => Some(TrayMeetingState::Paused),
+                "stopping" | "finalizing" | "analyzing" => Some(TrayMeetingState::Processing),
+                "idle" => None,
+                _ => return,
+            };
+            return;
+        }
+        self.recording_active = active;
+        self.recording_mode = normalize_tray_recording_mode(mode, active);
+    }
 }
 
 fn normalize_tray_recording_mode(raw: Option<&str>, active: bool) -> String {
     let mode = raw.unwrap_or_default().trim().to_ascii_lowercase();
     match mode.as_str() {
-        "initializing" | "recording" | "transcribing" | "idle" | "hidden" => mode,
+        "initializing" | "recording" | "transcribing" | "idle" | "cleanup" | "hidden" => mode,
         _ if active => "recording".to_string(),
         _ => "idle".to_string(),
     }

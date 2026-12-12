@@ -46,8 +46,9 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function mount(recent: TranscriptHistoryItem[] = []) {
+function mount(recent: TranscriptHistoryItem[] = [], withMeeting = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (withMeeting) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "live", state: "recording" } });
   client.setQueryData(["/api/settings"], {});
   client.setQueryData(["/api/transcripts", { limit: 8 }], { items: recent });
   return render(
@@ -92,6 +93,15 @@ function routeFetch() {
 function optionNames(): string[] {
   return screen.getAllByRole("option").map((option) => option.textContent || "");
 }
+
+it("links directly to the active meeting without offering an inadmissible start", async () => {
+  routeFetch();
+  mount([], true);
+  expect(await screen.findByText("Open meeting")).toBeInTheDocument();
+  await waitFor(() => expect(fetch).toHaveBeenCalled());
+  expect(screen.queryByText("Start recording")).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+});
 
 it("lists Podcasts in navigation and shows the preview of untitled recent transcripts", async () => {
   routeFetch();

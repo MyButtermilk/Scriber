@@ -1,4 +1,6 @@
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import type { MeetingState } from "./api-types";
+import { isActiveMeetingState } from "./meeting-cache";
 
 /** Keep only lifecycle changes received during one bounded state request. */
 export function createLiveMicSnapshotFence() {
@@ -39,6 +41,8 @@ export function createLiveMicSessionMessageGate(): (message: ScriberWebSocketMes
     ) {
       return true;
     }
+    // A rejected second Start has no session. It cannot end a different capture.
+    if (message.type === "error" && !sessionId && activeSessionId) return false;
     if (sessionId && activeSessionId && sessionId !== activeSessionId) {
       return false;
     }
@@ -51,12 +55,13 @@ export function createLiveMicSessionMessageGate(): (message: ScriberWebSocketMes
   };
 }
 
+export function trayMeetingState(phase: MeetingState | null) {
+  const busy = phase !== null && isActiveMeetingState(phase);
+  return { busy, active: phase === "recording", mode: busy ? `meeting-${phase}` : "meeting-idle" };
+}
+
+// Meeting updates are reconciled separately through the compact meeting cache.
 export function isBusyForUpdatePrompt(message: ScriberWebSocketMessage): boolean | null {
-  if (message.type === "meeting_state") {
-    return ["starting", "recording", "paused", "stopping", "finalizing", "analyzing"].includes(
-      String(message.meeting.state || "").toLowerCase(),
-    );
-  }
   if (message.type === "transcribing" || message.type === "session_started") {
     return true;
   }
@@ -68,6 +73,7 @@ export function isBusyForUpdatePrompt(message: ScriberWebSocketMessage): boolean
     return Boolean(
       message.listening ||
       message.micStartPending ||
+      message.nativeCleanupPending ||
       (message.type === "state" && message.backgroundProcessing) ||
       (message.type === "state" && message.voiceEnrollmentActive) ||
       message.transcribing ||
@@ -80,16 +86,6 @@ export function isBusyForUpdatePrompt(message: ScriberWebSocketMessage): boolean
 export function trayRecordingStateFromMessage(
   message: ScriberWebSocketMessage,
 ): { active: boolean; mode: string } | null {
-  if (message.type === "meeting_state") {
-    const meetingState = String(message.meeting.state || "").toLowerCase();
-    if (["starting", "recording", "paused"].includes(meetingState)) {
-      return { active: true, mode: `meeting-${meetingState}` };
-    }
-    if (["stopping", "finalizing", "analyzing"].includes(meetingState)) {
-      return { active: false, mode: `meeting-${meetingState}` };
-    }
-    return { active: false, mode: "idle" };
-  }
   if (message.type === "session_started") {
     return { active: true, mode: "initializing" };
   }
@@ -104,10 +100,8 @@ export function trayRecordingStateFromMessage(
   }
 
   const recordingState = String(message.recordingState || "").toLowerCase();
-  if (message.micStartPending) {
-    return { active: true, mode: "initializing" };
-  }
-  if (recordingState === "initializing") {
+  if (message.nativeCleanupPending) return { active: true, mode: "cleanup" };
+  if (message.micStartPending || recordingState === "initializing") {
     return { active: true, mode: "initializing" };
   }
   if (recordingState === "recording" || message.listening) {

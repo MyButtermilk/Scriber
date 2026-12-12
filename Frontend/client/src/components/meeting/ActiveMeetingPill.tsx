@@ -5,11 +5,9 @@ import { CirclePause, CirclePlay, Headphones, Mic2, Square } from "lucide-react"
 import { Button } from "@/components/ui/button";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useI18n } from "@/i18n";
-import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { activeMeetingQuery } from "@/lib/active-meeting-query";
 import { useMeetingControl } from "./useMeetingControl";
 import {
-  ACTIVE_MEETING_QUERY_PATH,
   applyMeetingSummaryEvent,
   isActiveMeetingState,
   isMeetingWebSocketReconnect,
@@ -19,16 +17,7 @@ import {
 import { meetingControlVisibility, meetingTimerNowMs } from "@/lib/meeting-controls";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
 import { calculateMeetingElapsedMs, formatMeetingOffset } from "@/lib/meeting-playback";
-import type { MeetingState, MeetingsResponse } from "@/lib/api-types";
-
-const VISIBLE_STATES = new Set<MeetingState>([
-  "starting",
-  "recording",
-  "paused",
-  "stopping",
-  "finalizing",
-  "analyzing",
-]);
+import type { MeetingState } from "@/lib/api-types";
 
 export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) {
   const { t } = useI18n();
@@ -41,19 +30,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
   const wsHasConnectedRef = useRef(false);
   const wsWasConnectedRef = useRef(false);
   const [liveIssue, setLiveIssue] = useState<"" | "reconnecting" | "degraded">("");
-  const meetingsQuery = useQuery<MeetingsResponse>({
-    queryKey: ["/api/meetings"],
-    queryFn: async ({ signal }) => {
-      const response = await fetchWithTimeout(
-        apiUrl(ACTIVE_MEETING_QUERY_PATH),
-        { credentials: "include", signal },
-        15_000,
-      );
-      if (!response.ok) throw new Error(`Meeting status failed (${response.status})`);
-      return response.json() as Promise<MeetingsResponse>;
-    },
-    staleTime: 10_000,
-  });
+  const meetingsQuery = useQuery(activeMeetingQuery(queryClient));
   const meeting = meetingsQuery.data?.activeMeeting;
   const handledInline = !!meeting && meeting.id === inlineMeeting;
 
@@ -90,7 +67,6 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
         applyMeetingSummaryEvent(queryClient, message.meeting);
         if (!isActiveMeetingState(message.meeting.state)) {
           void refreshMeetingDetail(queryClient, message.meeting.id);
-          setLiveIssue("");
         }
         return;
       }
@@ -117,7 +93,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
   }, [isConnected, queryClient]);
 
   const controlMutation = useMeetingControl();
-  if (!meeting || handledInline || !VISIBLE_STATES.has(meeting.state)) return null;
+  if (!meeting || handledInline || !isActiveMeetingState(meeting.state)) return null;
   const staleSource =
     meeting.state === "recording" &&
     (now - lastFrameAtRef.current.microphone > 5_000 || now - lastFrameAtRef.current.system > 5_000);

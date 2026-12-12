@@ -68,7 +68,8 @@ type FormatDate = (value: Date | number | string, options?: Intl.DateTimeFormatO
 type FormatLegacyDate = (value: string) => string;
 
 type TrayActionId =
-  | "toggle_live"
+  | "start_live"
+  | "stop_live"
   | "open_meetings"
   | "open_youtube"
   | "open_file"
@@ -120,8 +121,19 @@ function compactTranscriptDetail(
 }
 
 function statusLabel(status: TrayStatus, ready: boolean, t: Translate): string {
+  if (status.recordingMode === "cleanup") return t("Stopping");
   if (status.recordingMode === "initializing") return t("Starting");
   if (status.recordingActive) return t("Recording");
+  switch (status.meetingState) {
+    case "starting":
+      return t("Starting");
+    case "recording":
+      return t("Meeting");
+    case "paused":
+      return t("Paused");
+    case "processing":
+      return t("Processing");
+  }
   if (status.recordingMode === "transcribing") return t("Transcribing");
   return ready ? t("Ready") : t("Starting");
 }
@@ -247,8 +259,8 @@ export default function TrayPanel() {
   const [recentError, setRecentError] = useState("");
   const [copiedTranscriptId, setCopiedTranscriptId] = useState("");
   const [copyPending, setCopyPending] = useState(false);
-  const [togglePending, setTogglePending] = useState(false);
-  const togglePendingRef = useRef<"sending" | "sent" | null>(null);
+  const [micPending, setMicPending] = useState(false);
+  const micPendingRef = useRef<"sending" | "sent" | null>(null);
   const actionIdRef = useRef(0);
   const lastView = useRef(view);
   const shortcutLoadRequestRef = useRef(0);
@@ -327,6 +339,7 @@ export default function TrayPanel() {
       setStatus((previous) =>
         previous.recordingActive === next.recordingActive &&
         previous.recordingMode === next.recordingMode &&
+        previous.meetingState === next.meetingState &&
         previous.updateAvailable === next.updateAvailable &&
         previous.updateInstalling === next.updateInstalling &&
         previous.updateVersion === next.updateVersion &&
@@ -399,26 +412,26 @@ export default function TrayPanel() {
       clearTimeout(hideTimerRef.current);
       hideTimerRef.current = undefined;
     }
-    if (togglePendingRef.current === "sent") {
-      togglePendingRef.current = null;
-      setTogglePending(false);
+    if (micPendingRef.current === "sent") {
+      micPendingRef.current = null;
+      setMicPending(false);
     }
     return ++actionIdRef.current;
   }, []);
 
   const runAction = async (action: TrayActionId) => {
-    const toggle = action === "toggle_live";
-    if (toggle && togglePendingRef.current) return;
+    const micCommand = action === "start_live" || action === "stop_live";
+    if (micCommand && micPendingRef.current) return;
     const id = supersedeAction();
-    if (toggle) {
-      togglePendingRef.current = "sending";
-      setTogglePending(true);
+    if (micCommand) {
+      micPendingRef.current = "sending";
+      setMicPending(true);
     }
     setError("");
     try {
       await trayAction(action);
-      if (toggle && id === actionIdRef.current) {
-        togglePendingRef.current = "sent";
+      if (micCommand && id === actionIdRef.current) {
+        micPendingRef.current = "sent";
         hideTimerRef.current = setTimeout(() => {
           supersedeAction();
           dismissTray();
@@ -430,9 +443,9 @@ export default function TrayPanel() {
         setError(err instanceof Error ? err.message : String(err || t("Tray action failed.")));
       }
     }
-    if (toggle) {
-      togglePendingRef.current = null;
-      setTogglePending(false);
+    if (micCommand) {
+      micPendingRef.current = null;
+      setMicPending(false);
     }
   };
 
@@ -592,7 +605,10 @@ export default function TrayPanel() {
     }
   };
 
-  const liveBusy = status.recordingActive || status.recordingMode === "transcribing" || togglePending;
+  const micAction = status.recordingActive ? "stop_live" : "start_live";
+  const meetingOwnsMic = Boolean(status.meetingState) && !status.recordingActive;
+  const liveBusy =
+    Boolean(status.meetingState) || status.recordingActive || status.recordingMode === "transcribing" || micPending;
   const updating = installing || status.updateInstalling;
 
   const installUpdate = async () => {
@@ -636,6 +652,7 @@ export default function TrayPanel() {
     : updateCheckMessage && t(updateCheckMessage.source, updateCheckMessage.values);
 
   function installDetail() {
+    if (!updating && status.meetingState) return t("Install after the meeting");
     if (!updating)
       return liveBusy ? t("Install after dictation finishes") : t("Download, install, and restart Scriber.");
     return progress?.percent != null
@@ -650,7 +667,11 @@ export default function TrayPanel() {
           <img src={isDark ? "/favicon-dark.svg" : "/favicon.svg"} alt="" draggable={false} width="36" height="36" />
           <h1>Scriber</h1>
           {appVersion && <span className="tray-version">v{appVersion.replace(/^v/i, "")}</span>}
-          <span className="tray-state" data-recording={status.recordingActive} role="status">
+          <span
+            className="tray-state"
+            data-recording={status.recordingActive || status.meetingState === "recording"}
+            role="status"
+          >
             {statusLabel(status, backendReady, t)}
           </span>
         </header>
@@ -659,17 +680,27 @@ export default function TrayPanel() {
           {view === "main" ? (
             <div className="tray-panel-actions">
               <TrayRow
+                key={micAction}
                 icon={status.recordingActive ? Square : Mic}
-                label={status.recordingActive ? t("Stop Recording") : t("Start Live Transcription")}
-                shortcut={recordingShortcut}
-                variant={status.recordingActive ? "danger" : "primary"}
-                disabled={!backendReady || togglePending}
-                loading={togglePending}
-                onClick={() => void runAction("toggle_live")}
+                label={
+                  status.recordingMode === "cleanup"
+                    ? t("Retry stop")
+                    : status.recordingActive
+                      ? t("Stop dictation")
+                      : meetingOwnsMic
+                        ? t("Dictation after meeting")
+                        : t("Start dictation")
+                }
+                shortcut={meetingOwnsMic ? undefined : recordingShortcut}
+                variant={status.recordingActive ? "danger" : meetingOwnsMic ? "default" : "primary"}
+                disabled={!backendReady || micPending || meetingOwnsMic}
+                loading={micPending}
+                onClick={() => void runAction(micAction)}
               />
               <TrayRow
                 icon={CalendarClock}
-                label={t("Meetings")}
+                label={status.meetingState ? t("Open meeting") : t("Meetings")}
+                variant={meetingOwnsMic ? "primary" : "default"}
                 shortcut={meetingShortcut}
                 onClick={() => void runAction("open_meetings")}
               />

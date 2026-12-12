@@ -1,4 +1,5 @@
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import { REST_API_VERSION } from "./api-types";
 import type {
   MeetingActionItem,
   MeetingCapabilities,
@@ -160,22 +161,45 @@ export function applyMeetingProgressEvent(
   );
 }
 
+// The server exposes the newest active meeting. A background analysis of an
+// older one must not take over the controls for a newer recording.
+function nextActiveMeeting(current: MeetingSummary | null, incoming: MeetingSummary) {
+  if (!isActiveMeetingState(incoming.state)) return current?.id === incoming.id ? null : current;
+  if (current && current.id !== incoming.id && Date.parse(current.createdAt) > Date.parse(incoming.createdAt)) {
+    return current;
+  }
+  return incoming;
+}
+
 export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: MeetingSummary): void {
-  const activeMeeting = isActiveMeetingState(meeting.state) ? meeting : null;
   queryClient.setQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY, (current) => {
-    if (!current) return current;
-    if (hasNewerMeetingSummary(meeting, [current.items.find((item) => item.id === meeting.id), current.activeMeeting]))
-      return current;
+    if (!current) {
+      // A socket event may arrive while the first compact read is pending.
+      if (
+        !isActiveMeetingState(meeting.state) &&
+        !queryClient.isFetching({ queryKey: MEETING_LIST_QUERY_KEY, exact: true })
+      )
+        return;
+      return {
+        apiVersion: REST_API_VERSION,
+        items: [meeting],
+        total: 1,
+        limit: 1,
+        offset: 0,
+        activeMeeting: nextActiveMeeting(null, meeting),
+      };
+    }
     const index = current.items.findIndex((item) => item.id === meeting.id);
+    if (hasNewerMeetingSummary(meeting, [current.items[index], current.activeMeeting])) return current;
     const items =
       index >= 0
         ? current.items.map((item, itemIndex) => (itemIndex === index ? meeting : item))
-        : [meeting, ...current.items];
+        : [meeting, ...current.items].slice(0, current.limit);
     return {
       ...current,
       items,
       total: Math.max(current.total, current.items.length) + (index >= 0 ? 0 : 1),
-      activeMeeting: activeMeeting ?? (current.activeMeeting?.id === meeting.id ? null : current.activeMeeting),
+      activeMeeting: nextActiveMeeting(current.activeMeeting, meeting),
     };
   });
   queryClient.setQueryData<InfiniteData<MeetingsResponse, number>>(MEETING_HISTORY_QUERY_KEY, (current) => {
@@ -203,7 +227,7 @@ export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: Meet
         items: pageItems,
         total,
         offset,
-        activeMeeting: activeMeeting ?? (page.activeMeeting?.id === meeting.id ? null : page.activeMeeting),
+        activeMeeting: nextActiveMeeting(page.activeMeeting, meeting),
       };
     });
     return {
@@ -215,7 +239,7 @@ export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: Meet
     if (!current || isOlderMeetingSummary(meeting, current.activeMeeting)) return current;
     return {
       ...current,
-      activeMeeting: activeMeeting ?? (current.activeMeeting?.id === meeting.id ? null : current.activeMeeting),
+      activeMeeting: nextActiveMeeting(current.activeMeeting, meeting),
     };
   });
   queryClient.setQueryData<MeetingDetail>(["/api/meetings", meeting.id], (current) => {

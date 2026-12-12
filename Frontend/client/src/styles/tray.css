@@ -139,13 +139,13 @@
   border-color: color-mix(in srgb, currentColor 26%, transparent);
   border-radius: 5px;
 }
-.tray-panel-actions .tray-action-row:first-child {
+.tray-panel-actions .tray-action-row:is([data-variant="primary"], [data-variant="danger"]) {
   flex-grow: 1.21;
   font-weight: 600;
   color: #f7fffe;
   background: linear-gradient(115deg, #112f43, #095856);
 }
-.tray-panel-actions .tray-action-row:first-child > svg {
+.tray-panel-actions .tray-action-row[data-variant="primary"] > svg {
   color: #9af4dd;
 }
 .tray-panel-actions .tray-action-row[data-variant="danger"] {
@@ -154,10 +154,10 @@
 .tray-panel-actions .tray-action-row[data-variant="danger"] > svg {
   color: white;
 }
-.tray-panel-actions .tray-action-row:first-child:enabled:hover {
+.tray-panel-actions .tray-action-row:is([data-variant="primary"], [data-variant="danger"]):enabled:hover {
   box-shadow: inset 0 0 0 100px rgb(255 255 255 / 0.1);
 }
-.tray-panel-actions .tray-action-row:first-child:focus-visible {
+.tray-panel-actions .tray-action-row:is([data-variant="primary"], [data-variant="danger"]):focus-visible {
   outline-color: #b7ffef;
   outline-offset: -4px;
 }
@@ -199,6 +199,11 @@
 }
 .tray-panel .tray-panel-update .tray-action-detail {
   color: inherit;
+}
+.tray-panel .tray-panel-update:disabled {
+  color: hsl(var(--muted-foreground));
+  background: hsl(var(--muted) / 0.6);
+  cursor: default;
 }
 .tray-panel .tray-panel-update:enabled:hover {
   background: hsl(var(--primary));

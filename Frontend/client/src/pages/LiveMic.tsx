@@ -1,6 +1,8 @@
 import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { AudioLines, Clock, Globe, Mic, Square } from "lucide-react";
+import { Link } from "wouter";
+import { AudioLines, CalendarClock, Clock, Globe, Mic, Square } from "lucide-react";
+import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { Button } from "@/components/ui/button";
 import {
   TranscriptHistoryActions,
@@ -161,6 +163,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const { pending: toggleAction, run } = useLiveMicCommand();
   const queryClient = useQueryClient();
   const settings = useRecordingSettings();
+  const meeting = useActiveMeeting();
   const [recordingState, setRecordingState] = useState<LiveRecordingState>("idle");
   const isRecording = recordingState === "recording";
   const [micStartPending, setMicStartPending] = useState(false);
@@ -534,7 +537,9 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   };
 
   const clock = formatTime(elapsed);
-  const controlDisabled = toggleAction !== null || (!isConnected && !isMicCaptureActive && !micStartPending);
+  const canStop = isMicCaptureActive || micStartPending;
+  const meetingInUse = !canStop && !toggleAction && meeting;
+  const controlDisabled = toggleAction !== null || (!isConnected && !canStop);
   const controlBusy = toggleAction !== null || micStartPending || isPreparing;
 
   function recordingPrompt() {
@@ -569,6 +574,12 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         action: t("Stop recording"),
         hint: t("Connecting to your input device"),
       };
+    if (meetingInUse)
+      return {
+        status: t("Active meeting"),
+        action: t("Open meeting"),
+        hint: t("Dictation is available after the meeting."),
+      };
     if (isTranscribing)
       return {
         status: t("Transcribing"),
@@ -594,7 +605,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   }
 
   const prompt = recordingPrompt();
-  const canStop = isMicCaptureActive || micStartPending;
   const phase = isRecording
     ? "recording"
     : controlBusy || isTranscribing
@@ -613,33 +623,44 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         <div className="recorder-console">
           <div className="recorder-readout">
             <span className="recorder-status">{prompt.status}</span>
-            <span role="timer" className="recorder-clock">
-              {clock}
-            </span>
+            {!meetingInUse && (
+              <span role="timer" className="recorder-clock">
+                {clock}
+              </span>
+            )}
           </div>
           <div className="recorder-switch">
             <SoundRibbon />
-            <button
-              ref={toggleRef}
-              type="button"
-              id="live-mic-toggle-button"
-              className="recorder-trigger"
-              onClick={handleToggle}
-              disabled={controlDisabled}
-              aria-busy={controlBusy}
-              aria-label={prompt.action}
-              data-stop={canStop}
-            >
-              <span className="recorder-disc">
-                <span className="recorder-halo" ref={haloRef} />
-                {canStop ? (
-                  <Square className="size-7 fill-current" aria-hidden="true" />
-                ) : (
-                  <Mic className="size-9" aria-hidden="true" />
-                )}
-              </span>
-              <span>{prompt.action}</span>
-            </button>
+            {meetingInUse ? (
+              <Link href={meetingInUse.path} className="recorder-trigger">
+                <span className="recorder-disc">
+                  <CalendarClock className="size-9" aria-hidden="true" />
+                </span>
+                <span>{prompt.action}</span>
+              </Link>
+            ) : (
+              <button
+                ref={toggleRef}
+                type="button"
+                id="live-mic-toggle-button"
+                className="recorder-trigger"
+                onClick={handleToggle}
+                disabled={controlDisabled}
+                aria-busy={controlBusy}
+                aria-label={prompt.action}
+                data-stop={canStop}
+              >
+                <span className="recorder-disc">
+                  <span className="recorder-halo" ref={haloRef} />
+                  {canStop ? (
+                    <Square className="size-7 fill-current" aria-hidden="true" />
+                  ) : (
+                    <Mic className="size-9" aria-hidden="true" />
+                  )}
+                </span>
+                <span>{prompt.action}</span>
+              </button>
+            )}
           </div>
           <div className="recorder-hint">
             {isRecording ? (

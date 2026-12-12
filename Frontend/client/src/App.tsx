@@ -1,5 +1,7 @@
 import { Switch, Route, useLocation } from "wouter";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { DesktopActivity } from "@/components/DesktopActivity";
+import { activeMeetingPath } from "@/lib/active-meeting-query";
 import { queryClient } from "./lib/queryClient";
 import { createTranscriptInvalidator } from "@/lib/transcript-cache";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
@@ -22,17 +24,8 @@ import {
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
 import { dismiss, toast } from "@/hooks/use-toast";
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type MouseEvent as ReactMouseEvent,
-} from "react";
-import { isTauriRuntime, setTrayRecordingState } from "@/lib/backend";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauriRuntime } from "@/lib/backend";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
 import { flushFrontendPerformanceReport, setFrontendPerformanceReportingEnabled } from "@/lib/frontend-performance";
@@ -40,21 +33,7 @@ import { ToastAction } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
 import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-section";
-import {
-  createLiveMicSessionMessageGate,
-  isBusyForUpdatePrompt,
-  trayRecordingStateFromMessage,
-} from "@/lib/runtime-message-state";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import {
-  checkDesktopUpdateIfDue,
-  getCachedDesktopUpdateStatus,
-  installDesktopUpdate,
-  publishDesktopUpdateStatusToTray,
-  shouldNotifyDesktopUpdate,
-  subscribeDesktopUpdateStatus,
-  type DesktopUpdateStatus,
-} from "@/lib/desktop-updates";
 
 // All six primary product tabs stay eager so every navigation path is immediate.
 import LiveMic from "@/pages/LiveMic";
@@ -255,48 +234,6 @@ function MeetingDetectionBridge() {
   return null;
 }
 
-const DESKTOP_UPDATE_STARTUP_DELAY_MS = 12_000;
-const DESKTOP_UPDATE_BACKGROUND_POLL_MS = 6 * 60 * 60 * 1000;
-
-function TrayRecordingStateBridge() {
-  const lastStateRef = useRef("");
-  const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
-
-  const publish = useCallback((active: boolean, mode: string) => {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    const key = `${active}:${mode}`;
-    if (lastStateRef.current === key) {
-      return;
-    }
-    lastStateRef.current = key;
-    void setTrayRecordingState(active, mode).catch((error) => {
-      console.debug("Tray recording state sync failed.", error);
-    });
-  }, []);
-
-  const handleWsMessage = useCallback(
-    (msg: ScriberWebSocketMessage) => {
-      if (!acceptSessionMessage(msg)) return;
-      const next = trayRecordingStateFromMessage(msg);
-      if (!next) {
-        return;
-      }
-      publish(next.active, next.mode);
-    },
-    [acceptSessionMessage, publish],
-  );
-
-  useSharedWebSocket(handleWsMessage);
-
-  useEffect(() => {
-    publish(false, "idle");
-  }, [publish]);
-
-  return null;
-}
-
 type TauriNavigationRequest = {
   navigationId?: number;
   path?: string;
@@ -319,7 +256,8 @@ function TauriNavigationBridge() {
         }
         lastNavigationIdRef.current = navigationId;
       }
-      openDesktopPath(path, setLocation);
+      const target = path === "/meetings" ? (activeMeetingPath(queryClient) ?? path) : path;
+      openDesktopPath(target, setLocation);
       if (Number.isSafeInteger(navigationId) && navigationId > 0) {
         void import("@tauri-apps/api/core")
           .then(({ invoke }) => invoke<boolean>("acknowledge_navigation", { navigationId }))
@@ -362,142 +300,6 @@ function TauriNavigationBridge() {
   return null;
 }
 
-function DesktopUpdateAutoCheckBridge() {
-  const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
-  const [, setLocation] = useLocation();
-  const { t } = useI18n();
-  const busyRef = useRef(false);
-  const installingFromToastRef = useRef(false);
-  const notifiedVersionRef = useRef<string | null>(null);
-
-  const openUpdateSettings = useCallback(() => {
-    openSettingsSection("updates", setLocation);
-    dismiss();
-  }, [setLocation]);
-
-  const handleUpdateToastClick = useCallback(
-    (event: ReactMouseEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("button,a,[role='button']")) {
-        return;
-      }
-      openUpdateSettings();
-    },
-    [openUpdateSettings],
-  );
-
-  const installUpdateFromToast = useCallback(
-    async (event?: ReactMouseEvent) => {
-      event?.stopPropagation();
-      if (installingFromToastRef.current) {
-        return;
-      }
-      installingFromToastRef.current = true;
-      toast({
-        variant: "update",
-        title: t("Installing update"),
-        description: t("Scriber is downloading the update and will restart when it is ready."),
-        duration: 30000,
-      });
-      try {
-        await installDesktopUpdate();
-      } catch (error) {
-        toast({
-          variant: "destructive",
-          title: t("Update failed"),
-          description: error instanceof Error ? error.message : String(error || t("Update installation failed.")),
-          duration: 7000,
-        });
-      } finally {
-        installingFromToastRef.current = false;
-      }
-    },
-    [t],
-  );
-
-  const maybeNotify = useCallback(
-    (status: DesktopUpdateStatus) => {
-      if (busyRef.current || !shouldNotifyDesktopUpdate(status) || !status.version) {
-        return;
-      }
-      if (notifiedVersionRef.current === status.version) {
-        return;
-      }
-      notifiedVersionRef.current = status.version;
-      toast({
-        variant: "update",
-        title: (
-          <button type="button" className="font-semibold hover:underline" onClick={openUpdateSettings}>
-            {t("Update ready")}
-          </button>
-        ),
-        description: (
-          <span>
-            {t("Scriber {{version}} is available. Click this notice to open update settings.", {
-              version: status.version,
-            })}
-          </span>
-        ),
-        duration: 12000,
-        className: "cursor-pointer select-none",
-        onClick: handleUpdateToastClick,
-        action: (
-          <ToastAction altText={t("Install update now")} onClick={(event) => void installUpdateFromToast(event)}>
-            {t("Install now")}
-          </ToastAction>
-        ),
-      });
-    },
-    [handleUpdateToastClick, installUpdateFromToast, openUpdateSettings, t],
-  );
-
-  const checkIfDue = useCallback(() => {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    void checkDesktopUpdateIfDue({ isBusy: busyRef.current })
-      .then((result) => maybeNotify(result.status))
-      .catch((error) => console.debug("Desktop update background check failed.", error));
-  }, [maybeNotify]);
-
-  const handleWsMessage = useCallback(
-    (msg: ScriberWebSocketMessage) => {
-      if (!acceptSessionMessage(msg)) return;
-      const busy = isBusyForUpdatePrompt(msg);
-      if (busy === null) {
-        return;
-      }
-      const wasBusy = busyRef.current;
-      busyRef.current = busy;
-      if (wasBusy && !busy) {
-        maybeNotify(getCachedDesktopUpdateStatus());
-      }
-    },
-    [acceptSessionMessage, maybeNotify],
-  );
-
-  useSharedWebSocket(handleWsMessage);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    const cached = getCachedDesktopUpdateStatus();
-    publishDesktopUpdateStatusToTray(cached);
-    maybeNotify(cached);
-    const unsubscribe = subscribeDesktopUpdateStatus(maybeNotify);
-    const startupTimer = window.setTimeout(checkIfDue, DESKTOP_UPDATE_STARTUP_DELAY_MS);
-    const interval = window.setInterval(checkIfDue, DESKTOP_UPDATE_BACKGROUND_POLL_MS);
-    return () => {
-      window.clearTimeout(startupTimer);
-      window.clearInterval(interval);
-      unsubscribe();
-    };
-  }, [checkIfDue, maybeNotify]);
-
-  return null;
-}
-
 function RuntimeShell() {
   const isOnline = useBackendOnline();
   const queryClient = useQueryClient();
@@ -521,9 +323,8 @@ function RuntimeShell() {
       <QueryInvalidationBridge />
       <MeetingDetectionBridge />
       <PodcastNotificationBridge />
-      <TrayRecordingStateBridge />
+      {isTauriRuntime() && <DesktopActivity />}
       <TauriNavigationBridge />
-      <DesktopUpdateAutoCheckBridge />
       <LiveMicProvider>
         <Router />
       </LiveMicProvider>

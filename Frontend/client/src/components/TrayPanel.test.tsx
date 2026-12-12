@@ -290,11 +290,11 @@ it("serializes the live toggle and ignores its late dismissal after reopening", 
   const view = render(<TrayPanel />);
   try {
     await view.findByText("Ctrl+F9");
-    const start = view.getByRole("button", { name: /Start Live Transcription/ });
+    const start = view.getByRole("button", { name: /Start dictation/ });
     fireEvent.click(start);
     fireEvent.click(start);
     expect(mocks.action).toHaveBeenCalledTimes(1);
-    expect(mocks.action).toHaveBeenCalledWith("toggle_live");
+    expect(mocks.action).toHaveBeenCalledWith("start_live");
     vi.useFakeTimers();
     await act(async () => opened());
     await act(async () => finish());
@@ -318,12 +318,12 @@ it("cancels the scheduled hide when switching to recent transcripts after a live
   try {
     await view.findByText("Ctrl+F9");
     vi.useFakeTimers();
-    await act(async () => fireEvent.click(view.getByRole("button", { name: /Start Live Transcription/ })));
+    await act(async () => fireEvent.click(view.getByRole("button", { name: /Start dictation/ })));
     await act(async () => fireEvent.click(view.getByRole("button", { name: /Recent Transcripts/ })));
     await act(async () => vi.advanceTimersByTime(200));
     expect(mocks.hide).not.toHaveBeenCalled();
     fireEvent.click(view.getByRole("button", { name: "Back to tray menu" }));
-    expect(view.getByRole("button", { name: /Start Live Transcription/ })).toBeEnabled();
+    expect(view.getByRole("button", { name: /Start dictation/ })).toBeEnabled();
   } finally {
     view.unmount();
   }
@@ -346,11 +346,11 @@ it("navigates with arrow keys, skips disabled results and restores focus on retu
     key("ArrowLeft");
     expect(view.getByRole("button", { name: /Recent Transcripts/ })).toHaveFocus();
     key("Home");
-    expect(view.getByRole("button", { name: /Start Live Transcription/ })).toHaveFocus();
+    expect(view.getByRole("button", { name: /Start dictation/ })).toHaveFocus();
     key("End");
     expect(view.getByRole("button", { name: /Quit Application/ })).toHaveFocus();
     key("ArrowDown");
-    expect(view.getByRole("button", { name: /Start Live Transcription/ })).toHaveFocus();
+    expect(view.getByRole("button", { name: /Start dictation/ })).toHaveFocus();
     key("Escape");
     expect(mocks.hide).toHaveBeenCalledTimes(1);
     expect(mocks.action).not.toHaveBeenCalled();
@@ -453,9 +453,46 @@ it("defers installer restarts during dictation and transcription without hiding 
         expect(install).toBeDisabled();
         fireEvent.click(install);
       }
-      if (recordingActive) expect(view.getByRole("button", { name: /Stop Recording/ })).toBeEnabled();
+      if (recordingActive) expect(view.getByRole("button", { name: /Stop dictation/ })).toBeEnabled();
     }
     expect(mocks.install).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps meetings distinct from dictation even across pause, processing and an overlapping stop", async () => {
+  mocks.status.mockResolvedValue({ ...mocks.ready, meetingState: "recording" });
+  const { default: TrayPanel } = await import("./TrayPanel");
+  const view = render(<TrayPanel />);
+  try {
+    await view.findByRole("button", { name: /Open meeting/ });
+    const install = view.getByRole("button", { name: /Install update/ });
+    const start = view.getByRole("button", { name: /Dictation after meeting/ });
+    expect(start).toBeDisabled();
+    expect(view.getByRole("status")).toHaveTextContent("Meeting");
+    expect(install).toBeDisabled();
+    await act(async () => fireEvent.click(view.getByRole("button", { name: /Open meeting/ })));
+    expect(mocks.action.mock.calls).toEqual([["open_meetings"]]);
+
+    for (const meetingState of ["paused", "processing"] as const) {
+      await act(async () =>
+        mocks.listeners.get("scriber-tray-status")?.({
+          payload: { ...mocks.ready, meetingState },
+        }),
+      );
+      expect(install).toBeDisabled();
+      expect(view.getByRole("status")).toHaveTextContent(meetingState === "paused" ? "Paused" : "Processing");
+      expect(start).toBeDisabled();
+    }
+    await act(async () =>
+      mocks.listeners.get("scriber-tray-status")?.({
+        payload: { ...mocks.ready, meetingState: "processing", recordingActive: true, recordingMode: "recording" },
+      }),
+    );
+    expect(start.isConnected).toBe(false);
+    await act(async () => fireEvent.click(view.getByRole("button", { name: /Stop dictation/ })));
+    expect(mocks.action.mock.calls).toEqual([["open_meetings"], ["stop_live"]]);
   } finally {
     view.unmount();
   }
@@ -505,7 +542,7 @@ it("subscribes once before the status read and preserves a newer event across ac
     finishStatus(mocks.ready);
     finishAccess();
   });
-  await view.findByRole("button", { name: /Stop Recording/ });
+  await view.findByRole("button", { name: /Stop dictation/ });
   expect(mocks.status).toHaveBeenCalledTimes(1);
   expect(mocks.cleanups).not.toContain("scriber-tray-status");
 });
@@ -537,7 +574,7 @@ it("falls back to a status read when listener registration fails", async () => {
   mocks.status.mockResolvedValue({ ...mocks.ready, recordingActive: true });
   const { default: TrayPanel } = await import("./TrayPanel");
   const view = render(<TrayPanel />);
-  await view.findByRole("button", { name: /Stop Recording/ });
+  await view.findByRole("button", { name: /Stop dictation/ });
   expect(mocks.status).toHaveBeenCalledTimes(1);
 });
 
@@ -621,7 +658,7 @@ it("renders the dark tray surface and white-disc mark when the shared theme reso
     expect(document.documentElement).toHaveClass("dark");
     expect(trayMark(view)?.getAttribute("src")).toBe("/favicon-dark.svg");
     const surface = view.container.querySelector(".tray-panel-surface");
-    const primary = view.getByRole("button", { name: /Start Live Transcription/ });
+    const primary = view.getByRole("button", { name: /Start dictation/ });
     expect(surface).toContainElement(primary);
     expect(primary).toHaveAttribute("data-variant", "primary");
     expect(view.getByRole("button", { name: /Quit Application/ })).toHaveAttribute("data-variant", "default");

@@ -6,6 +6,7 @@ import {
   createLiveMicSessionMessageGate,
   isBusyForUpdatePrompt,
   trayRecordingStateFromMessage,
+  trayMeetingState,
 } from "./runtime-message-state";
 
 function message(value: object): ScriberWebSocketMessage {
@@ -28,6 +29,8 @@ test("new captures supersede the previous session before its finalizer completes
     assert.equal(accept(message({ type, sessionId: "old" })), false, type);
   }
   assert.equal(accept(message({ type: "status", sessionId: "new", recordingState: "recording" })), true);
+  assert.equal(accept(message({ type: "error", message: "Another start was rejected" })), false);
+  assert.equal(accept(message({ type: "session_finished", sessionId: "old" })), false);
   assert.equal(accept(message({ type: "history_updated", sessionId: "old" })), true);
   assert.equal(accept(message({ type: "post_processing_fallback_used", sessionId: "old" })), true);
 });
@@ -51,17 +54,12 @@ test("pending starts remain busy and expose a stoppable initializing state to th
 });
 
 test("update prompts stay hidden for every active recording phase", () => {
-  for (const state of ["starting", "recording", "paused", "stopping", "finalizing", "analyzing"]) {
-    assert.equal(
-      isBusyForUpdatePrompt(
-        message({
-          type: "meeting_state",
-          meeting: { state },
-        }),
-      ),
-      true,
-    );
+  for (const state of ["starting", "recording", "paused", "stopping", "finalizing", "analyzing"] as const) {
+    assert.equal(trayMeetingState(state).busy, true);
   }
+  const cleanup = message({ type: "status", recordingState: "idle", nativeCleanupPending: true });
+  assert.equal(isBusyForUpdatePrompt(cleanup), true);
+  assert.deepEqual(trayRecordingStateFromMessage(cleanup), { active: true, mode: "cleanup" });
 
   assert.equal(isBusyForUpdatePrompt(message({ type: "session_started" })), true);
   assert.equal(isBusyForUpdatePrompt(message({ type: "transcribing" })), true);
@@ -70,24 +68,15 @@ test("update prompts stay hidden for every active recording phase", () => {
 });
 
 test("tray state follows live mic and meeting lifecycle messages", () => {
-  assert.deepEqual(
-    trayRecordingStateFromMessage(
-      message({
-        type: "meeting_state",
-        meeting: { state: "recording" },
-      }),
-    ),
-    { active: true, mode: "meeting-recording" },
-  );
-  assert.deepEqual(
-    trayRecordingStateFromMessage(
-      message({
-        type: "meeting_state",
-        meeting: { state: "finalizing" },
-      }),
-    ),
-    { active: false, mode: "meeting-finalizing" },
-  );
+  assert.deepEqual(trayMeetingState("recording"), { busy: true, active: true, mode: "meeting-recording" });
+  assert.deepEqual(trayMeetingState("paused"), { busy: true, active: false, mode: "meeting-paused" });
+  assert.deepEqual(trayMeetingState("finalizing"), { busy: true, active: false, mode: "meeting-finalizing" });
+  for (const phase of [null, "ready", "capture_failed", "interrupted", "discarded"] as const) {
+    assert.deepEqual(trayMeetingState(phase), { busy: false, active: false, mode: "meeting-idle" });
+  }
+  const meetingEvent = message({ type: "meeting_state", meeting: { state: "ready" } });
+  assert.equal(trayRecordingStateFromMessage(meetingEvent), null);
+  assert.equal(isBusyForUpdatePrompt(meetingEvent), null);
   assert.deepEqual(
     trayRecordingStateFromMessage(
       message({

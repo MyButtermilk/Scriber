@@ -9194,6 +9194,24 @@ if (new URLSearchParams(location.search).has('tray')) {
     )
     await tray_view("main", 11)
     await cdp.evaluate(
+        """window.__trayFixture.send('scriber-tray-status',{recordingActive:false,recordingMode:'idle',meetingState:'paused',updateAvailable:true,updateVersion:'0.5.157'})"""
+    )
+    paused = "Pausiert" if locale == "de" else "Paused"
+    open_meeting = "Meeting öffnen" if locale == "de" else "Open meeting"
+    blocked = "Diktat nach dem Meeting" if locale == "de" else "Dictation after meeting"
+    await wait_for_interaction_state(
+        cdp,
+        label="tray-meeting",
+        timeout_sec=args.page_timeout_sec,
+        expression=f"""(() => {{
+          const buttons=document.querySelectorAll('.tray-panel-actions button');
+          return {{ok:document.querySelector('.tray-state')?.textContent === {json.dumps(paused)} &&
+            buttons[0]?.disabled && buttons[0].textContent.includes({json.dumps(blocked)}) && !buttons[1].disabled &&
+            buttons[1]?.textContent.includes({json.dumps(open_meeting)})}};
+        }})()""",
+    )
+    await tray_view("meeting", 12)
+    await cdp.evaluate(
         """window.__trayFixture.send('scriber-tray-status',{recordingActive:true,recordingMode:'recording',updateAvailable:true,updateVersion:'0.5.157'})"""
     )
     await wait_for_interaction_state(

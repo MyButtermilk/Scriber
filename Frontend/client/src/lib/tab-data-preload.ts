@@ -1,10 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { transcriptHistoryOptions, type TranscriptHistoryType } from "@/hooks/use-transcript-history-query";
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
-import type { MeetingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
-import { ACTIVE_MEETING_QUERY_PATH } from "@/lib/meeting-cache";
-import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import type { TranscriptHistoryItem } from "@/lib/api-types";
+import { activeMeetingQuery } from "@/lib/active-meeting-query";
 
 const PRIMARY_HISTORY_TYPES = ["mic", "youtube", "file"] as const satisfies readonly TranscriptHistoryType[];
 
@@ -31,7 +29,7 @@ async function warmPrimaryTabData(queryClient: QueryClient, isCancelled: () => b
   // slow device or Meeting response block every primary tab's history cache.
   await Promise.all([
     warmSettings(queryClient, isCancelled),
-    warmActiveMeeting(queryClient, isCancelled),
+    queryClient.prefetchQuery(activeMeetingQuery(queryClient)),
     warmTranscriptHistories(queryClient, isCancelled),
   ]);
 }
@@ -45,29 +43,6 @@ async function warmSettings(queryClient: QueryClient, isCancelled: () => boolean
   // this read. Compare state identity, not millisecond timestamps.
   if (settings && !isCancelled() && resources.isCurrent() && queryClient.getQueryState(queryKey) === initialState) {
     queryClient.setQueryData(queryKey, settings);
-  }
-}
-
-async function warmActiveMeeting(queryClient: QueryClient, isCancelled: () => boolean) {
-  if (!isCancelled()) {
-    await queryClient
-      .prefetchQuery({
-        queryKey: ["/api/meetings"],
-        queryFn: async ({ signal }) => {
-          const response = await fetchWithTimeout(
-            apiUrl(ACTIVE_MEETING_QUERY_PATH),
-            {
-              credentials: "include",
-              signal,
-            },
-            10_000,
-          );
-          if (!response.ok) throw new Error("Failed to preload meetings");
-          return response.json() as Promise<MeetingsResponse>;
-        },
-        staleTime: 10_000,
-      })
-      .catch(() => undefined);
   }
 }
 

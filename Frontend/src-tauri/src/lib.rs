@@ -621,12 +621,17 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
                 show_main_window(&app);
             });
         }
-        MENU_ITEM_START_LIVE => {
+        MENU_ITEM_START_LIVE | MENU_ITEM_STOP_LIVE => {
+            let command = if item_id == MENU_ITEM_STOP_LIVE {
+                TrayMicCommand::Stop
+            } else {
+                TrayMicCommand::Start
+            };
             // Menu events run on the main UI thread; the supervisor check and
             // backend HTTP must not block it.
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if let Err(err) = toggle_live_recording_from_shell(&app) {
+                if let Err(err) = command.send(&app) {
                     write_shell_log(&format!("live recording tray action failed: {err}"));
                 }
             });
@@ -752,8 +757,10 @@ fn show_main_window_path<R: Runtime>(app: &AppHandle<R>, path: &str) -> Result<(
 }
 
 fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<(), String> {
+    if let Some(command) = TrayMicCommand::from_action(action) {
+        return command.send(app);
+    }
     match action.trim() {
-        "toggle_live" | "start_live" => toggle_live_recording_from_shell(app),
         "open_meetings" => {
             show_main_window_path(app, "/meetings")?;
             hide_tray_panel_for_app(app)

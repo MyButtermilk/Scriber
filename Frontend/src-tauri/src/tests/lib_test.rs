@@ -175,6 +175,7 @@ fn blocking_backend_and_hotkey_commands_never_run_on_the_main_ui_thread() {
     assert!(super::tray_action_blocks_on_backend("restart_backend"));
     assert!(super::tray_action_blocks_on_backend(" toggle_live "));
     assert!(super::tray_action_blocks_on_backend("start_live"));
+    assert!(super::tray_action_blocks_on_backend("stop_live"));
     assert!(!super::tray_action_blocks_on_backend("hide"));
 }
 
@@ -2357,6 +2358,67 @@ fn ico_frame_parser_rejects_out_of_bounds_resource_data() {
 
     let error = ico_resource_bits_for_size(&ico, 32).expect_err("invalid resource range");
     assert!(error.contains("outside the ICO resource"));
+}
+
+#[test]
+fn tray_mic_actions_never_reinterpret_a_stop_as_a_start() {
+    use super::TrayMicCommand;
+    for (action, path) in [
+        ("start_live", "/api/live-mic/start"),
+        (" stop_live ", "/api/live-mic/stop-request"),
+        ("toggle_live", "/api/live-mic/toggle"),
+    ] {
+        assert_eq!(TrayMicCommand::from_action(action).unwrap().path(), path);
+    }
+    assert!(TrayMicCommand::from_action("open_meetings").is_none());
+    assert!(super::is_shell_menu_item(super::MENU_ITEM_STOP_LIVE));
+}
+
+#[test]
+fn meeting_and_mic_status_clear_only_their_own_activity() {
+    use super::TrayMeetingState;
+    let mut state = TrayStatusInner::default();
+    state.apply_recording_status(true, Some("meeting-recording"));
+    state.apply_recording_status(false, Some("idle"));
+    let meeting = TrayStatus::from(&state);
+    assert!(!meeting.recording_active);
+    assert_eq!(meeting.meeting_state, Some(TrayMeetingState::Recording));
+    assert_eq!(tray_icon_kind(&meeting), TrayIconKind::Recording);
+    assert_eq!(
+        tray_tooltip(&meeting, UiLocale::De),
+        "Scriber zeichnet das Meeting auf"
+    );
+    let payload = serde_json::to_value(&meeting).unwrap();
+    assert_eq!(payload["meetingState"], "recording");
+    assert_eq!(payload["recordingActive"], false);
+
+    state.apply_recording_status(true, Some("meeting-paused"));
+    state.apply_recording_status(false, Some("meeting-unknown"));
+    let paused = TrayStatus::from(&state);
+    assert_eq!(tray_icon_kind(&paused), TrayIconKind::Normal);
+    assert_eq!(tray_tooltip(&paused, UiLocale::En), "Scriber · Meeting paused");
+
+    state.apply_recording_status(true, Some("recording"));
+    state.apply_recording_status(false, Some("meeting-finalizing"));
+    assert_eq!(state.meeting_state, Some(TrayMeetingState::Processing));
+    state.apply_recording_status(false, Some("meeting-idle"));
+    assert_eq!(state.meeting_state, None);
+    assert!(state.recording_active);
+    assert_eq!(state.recording_mode, "recording");
+}
+
+#[test]
+fn a_hidden_overlay_does_not_remove_the_stop_retry() {
+    let mut state = TrayStatusInner::default();
+    state.apply_recording_status(true, Some("cleanup"));
+    state.apply_overlay_status(false, "idle");
+    assert_eq!(state.recording_mode, "cleanup");
+    assert!(state.recording_active);
+
+    state.apply_recording_status(false, Some("idle"));
+    assert!(!state.recording_active);
+    state.apply_overlay_status(true, "recording");
+    assert_eq!(state.recording_mode, "recording");
 }
 
 #[test]

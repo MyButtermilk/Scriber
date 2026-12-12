@@ -172,6 +172,7 @@ const TRAY_PANEL_HEIGHT: f64 = 668.0;
 const TRAY_PANEL_MARGIN: f64 = 14.0;
 const MENU_ITEM_SHOW_WINDOW: &str = "scriber-show-window";
 const MENU_ITEM_START_LIVE: &str = "scriber-start-live";
+const MENU_ITEM_STOP_LIVE: &str = "scriber-stop-live";
 const MENU_ITEM_YOUTUBE: &str = "scriber-open-youtube";
 const MENU_ITEM_FILE: &str = "scriber-open-file";
 const MENU_ITEM_SETTINGS: &str = "scriber-open-settings";
@@ -219,10 +220,20 @@ impl Default for UiLocaleState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TrayMeetingState {
+    Starting,
+    Recording,
+    Paused,
+    Processing,
+}
+
 #[derive(Debug, Clone)]
 struct TrayStatusInner {
     recording_active: bool,
     recording_mode: String,
+    meeting_state: Option<TrayMeetingState>,
     update_available: bool,
     update_installing: bool,
     update_version: Option<String>,
@@ -234,6 +245,7 @@ impl Default for TrayStatusInner {
         Self {
             recording_active: false,
             recording_mode: "idle".to_string(),
+            meeting_state: None,
             update_available: false,
             update_installing: false,
             update_version: None,
@@ -247,6 +259,7 @@ impl Default for TrayStatusInner {
 pub struct TrayStatus {
     recording_active: bool,
     recording_mode: String,
+    meeting_state: Option<TrayMeetingState>,
     update_available: bool,
     update_installing: bool,
     update_version: Option<String>,
@@ -258,6 +271,7 @@ impl From<&TrayStatusInner> for TrayStatus {
         Self {
             recording_active: value.recording_active,
             recording_mode: value.recording_mode.clone(),
+            meeting_state: value.meeting_state,
             update_available: value.update_available,
             update_installing: value.update_installing,
             update_version: value.update_version.clone(),

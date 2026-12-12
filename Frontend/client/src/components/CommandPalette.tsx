@@ -24,6 +24,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { apiUrl } from "@/lib/backend";
+import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { micActivity, useLiveMicCommand, useMicActivity, type MicActivity } from "@/contexts/LiveMicContext";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
@@ -62,6 +63,7 @@ function useDebouncedValue<T>(value: T, delayMs: number): T {
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const [, setLocation] = useLocation();
   const activity = useMicActivity();
+  const meeting = useActiveMeeting();
   const { pending, run } = useLiveMicCommand();
   const [snapshot, setSnapshot] = useState<MicActivity | null>(null);
   const phase = activity ?? snapshot;
@@ -139,10 +141,10 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const navigationItems: Array<{ path: string; label: string; icon: LucideIcon; keywords: string[] }> = [
     { path: "/", label: t("Live Mic"), icon: Mic, keywords: ["live mic", "home", "dictation", "diktat", "mikrofon"] },
     {
-      path: "/meetings",
-      label: t("Meetings"),
+      path: meeting?.path ?? "/meetings",
+      label: meeting ? t("Open meeting") : t("Meetings"),
       icon: CalendarClock,
-      keywords: ["meeting", "besprechung", "teams", "zoom", "protokoll"],
+      keywords: ["meeting", "meetings", "besprechung", "teams", "zoom", "protokoll"],
     },
     { path: "/file", label: t("File upload"), icon: FolderOpen, keywords: ["file", "upload", "datei", "import"] },
     { path: "/youtube", label: t("YouTube"), icon: Youtube, keywords: ["video"] },
@@ -159,7 +161,9 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const recordingLabel =
     phase === "queued" ? t("Cancel next recording") : isRecording ? t("Stop recording") : t("Start recording");
   const showRecordingAction =
-    phase !== null && matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
+    phase !== null &&
+    (isRecording || !meeting) &&
+    matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
 
   const handleToggleRecording = async () => {
     if (phase !== null && (await run(isRecording ? "stop" : "start"))) onOpenChange(false);

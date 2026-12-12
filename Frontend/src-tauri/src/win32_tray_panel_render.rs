@@ -5,6 +5,8 @@
 
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
+use crate::TrayMeetingState;
+
 pub const LOGICAL_WIDTH: f32 = 344.0;
 pub const SHADOW_PAD: f32 = 12.0;
 pub const CARD_RADIUS: f32 = 18.0;
@@ -42,6 +44,7 @@ pub struct TrayPanelModel {
     pub app_version: String,
     pub recording_active: bool,
     pub recording_mode: String,
+    pub(crate) meeting_state: Option<TrayMeetingState>,
     pub update_available: bool,
     pub update_installing: bool,
     pub update_version: Option<String>,
@@ -62,6 +65,7 @@ impl TrayPanelModel {
         self.is_german = next.is_german;
         self.recording_active = next.recording_active;
         self.recording_mode = next.recording_mode;
+        self.meeting_state = next.meeting_state;
         self.update_available = next.update_available;
         self.update_installing = next.update_installing;
         self.update_version = next.update_version;
@@ -70,19 +74,33 @@ impl TrayPanelModel {
     }
 
     pub fn status_label(&self) -> &'static str {
-        match (
-            self.recording_mode.as_str(),
-            self.recording_active,
-            self.is_german,
-        ) {
-            ("initializing", _, true) => "Wird gestartet",
-            ("initializing", _, false) => "Starting",
-            (_, true, true) => "Aufnahme",
-            (_, true, false) => "Recording",
-            ("transcribing", _, true) => "Transkription",
-            ("transcribing", _, false) => "Transcribing",
-            (_, _, true) => "Bereit",
-            _ => "Ready",
+        let de = self.is_german;
+        if self.recording_mode == "cleanup" {
+            return if de { "Wird beendet" } else { "Stopping" };
+        }
+        if self.recording_mode == "initializing" {
+            return if de { "Wird gestartet" } else { "Starting" };
+        }
+        if self.recording_active {
+            return if de { "Aufnahme" } else { "Recording" };
+        }
+        match (self.meeting_state, de) {
+            (Some(TrayMeetingState::Starting), true) => "Startet",
+            (Some(TrayMeetingState::Starting), false) => "Starting",
+            (Some(TrayMeetingState::Recording), _) => "Meeting",
+            (Some(TrayMeetingState::Paused), true) => "Pausiert",
+            (Some(TrayMeetingState::Paused), false) => "Paused",
+            (Some(TrayMeetingState::Processing), true) => "Verarbeitung",
+            (Some(TrayMeetingState::Processing), false) => "Processing",
+            (None, _) if self.recording_mode == "transcribing" => {
+                if de {
+                    "Transkription"
+                } else {
+                    "Transcribing"
+                }
+            }
+            (None, true) => "Bereit",
+            (None, false) => "Ready",
         }
     }
 
@@ -114,6 +132,7 @@ impl TrayPanelModel {
         self.update_available
             && !self.update_installing
             && !self.recording_active
+            && self.meeting_state.is_none()
             && !matches!(
                 self.recording_mode.as_str(),
                 "initializing" | "transcribing"
@@ -392,17 +411,18 @@ fn main_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
     let de = model.is_german;
     let mut live = if model.recording_active {
         PanelRow::new(
-            "toggle_live",
+            "stop_live",
             Stop,
-            if de {
-                "Aufnahme stoppen"
-            } else {
-                "Stop recording"
+            match (model.recording_mode.as_str(), de) {
+                ("cleanup", true) => "Stopp wiederholen",
+                ("cleanup", false) => "Retry stop",
+                (_, true) => "Diktat stoppen",
+                (_, false) => "Stop dictation",
             },
         )
     } else {
         PanelRow::new(
-            "toggle_live",
+            "start_live",
             Mic,
             if de {
                 "Diktat starten"
@@ -417,8 +437,25 @@ fn main_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
     } else {
         RowVariant::Primary
     };
-    let mut meetings = PanelRow::new("open_meetings", Calendar, "Meetings");
+    let meeting_label = match (model.meeting_state, de) {
+        (None, _) => "Meetings",
+        (Some(_), true) => "Zum Meeting",
+        (Some(_), false) => "Open meeting",
+    };
+    let mut meetings = PanelRow::new("open_meetings", Calendar, meeting_label);
     meetings.shortcut = format_shortcut_label(&model.meeting_shortcut, de);
+    if model.meeting_state.is_some() && !model.recording_active {
+        live.enabled = false;
+        live.label = if de {
+            "Diktat nach dem Meeting"
+        } else {
+            "Dictation after meeting"
+        }
+        .into();
+        live.shortcut.clear();
+        live.variant = RowVariant::Muted;
+        meetings.variant = RowVariant::Primary;
+    }
     let mut recent = PanelRow::new(
         "__view_recent",
         Clock,
@@ -528,10 +565,11 @@ fn main_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
             RowVariant::Muted
         };
         if !update.enabled && !model.update_installing {
-            update.detail = if de {
-                "Nach Abschluss des Diktats"
-            } else {
-                "Available after dictation"
+            update.detail = match (model.meeting_state, de) {
+                (Some(_), true) => "Nach dem Meeting",
+                (Some(_), false) => "Available after the meeting",
+                (None, true) => "Nach Abschluss des Diktats",
+                (None, false) => "Available after dictation",
             }
             .into();
         }
@@ -1025,7 +1063,9 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         } else {
             (164, 86, 0)
         }
-    } else if ctx.model.recording_active {
+    } else if ctx.model.recording_active
+        || ctx.model.meeting_state == Some(TrayMeetingState::Recording)
+    {
         pal.danger
     } else {
         pal.accent
@@ -1135,7 +1175,7 @@ mod tests {
         let layout = build_layout(&sample_model(), TrayPanelView::Main, MAIN_HEIGHT);
         assert_eq!(layout.width, LOGICAL_WIDTH);
         assert!(layout.height > 440.0 && layout.height < 680.0);
-        assert_eq!(layout.rows[0].action, "toggle_live");
+        assert_eq!(layout.rows[0].action, "start_live");
         assert_eq!(layout.rows[0].shortcut, "Strg+Shift+D");
         assert!(layout.rows.iter().any(|r| r.action == "check_updates"));
         assert_eq!(layout.rows.last().unwrap().action, "quit");
@@ -1224,6 +1264,11 @@ mod tests {
         assert_eq!(live.rows[0].y, initial.rows[0].y);
         assert_eq!(live.rows[0].h, initial.rows[0].h);
         assert_eq!(live.rows[0].variant, RowVariant::DangerPrimary);
+        assert_eq!(live.rows[0].action, "stop_live");
+        assert_eq!(
+            live.restored_target(&initial, initial.target_for("start_live")),
+            HoverTarget::None
+        );
         assert_eq!(live.target_for("install_update"), HoverTarget::None);
         let restored = live.restored_target(&initial, selected);
         assert_eq!(live.action(restored), Some("restart_app"));
@@ -1243,6 +1288,38 @@ mod tests {
         assert!(model.update_enabled());
         model.update_installing = true;
         assert!(!model.update_enabled());
+    }
+
+    #[test]
+    fn meeting_changes_leave_dictation_actions_independent() {
+        let mut model = sample_model();
+        for (phase, label) in [
+            (TrayMeetingState::Starting, "Startet"),
+            (TrayMeetingState::Recording, "Meeting"),
+            (TrayMeetingState::Paused, "Pausiert"),
+            (TrayMeetingState::Processing, "Verarbeitung"),
+        ] {
+            model.replace_status(TrayPanelModel {
+                meeting_state: Some(phase),
+                update_available: true,
+                ..sample_model()
+            });
+            assert_eq!(model.status_label(), label);
+            let layout = build_layout(&model, TrayPanelView::Main, MAIN_HEIGHT);
+            assert_eq!(layout.rows[0].action, "start_live");
+            assert_eq!(layout.target_for("start_live"), HoverTarget::None);
+            assert_eq!(layout.rows[1].variant, RowVariant::Primary);
+            assert_eq!(layout.rows[1].action, "open_meetings");
+            assert_eq!(layout.rows[1].label, "Zum Meeting");
+            assert_eq!(layout.target_for("install_update"), HoverTarget::None);
+            assert_eq!(layout.target_for("stop_live"), HoverTarget::None);
+        }
+        model.replace_status(TrayPanelModel {
+            update_available: true,
+            ..sample_model()
+        });
+        assert!(model.update_enabled());
+        assert_eq!(model.status_label(), "Bereit");
     }
 
     #[test]

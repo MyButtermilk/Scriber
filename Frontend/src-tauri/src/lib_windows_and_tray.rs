@@ -414,6 +414,7 @@ fn is_shell_menu_item(item_id: &str) -> bool {
         item_id,
         MENU_ITEM_SHOW_WINDOW
             | MENU_ITEM_START_LIVE
+            | MENU_ITEM_STOP_LIVE
             | MENU_ITEM_YOUTUBE
             | MENU_ITEM_FILE
             | MENU_ITEM_SETTINGS
@@ -488,9 +489,13 @@ fn build_native_tray_menu<R: Runtime>(
     )?)?;
     menu.append(&MenuItem::with_id(
         app,
-        MENU_ITEM_START_LIVE,
+        if status.recording_active {
+            MENU_ITEM_STOP_LIVE
+        } else {
+            MENU_ITEM_START_LIVE
+        },
         live_label,
-        true,
+        status.recording_active || status.meeting_state.is_none(),
         None::<&str>,
     )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -554,7 +559,7 @@ fn build_native_tray_menu<R: Runtime>(
             app,
             MENU_ITEM_INSTALL_UPDATE,
             update_label,
-            true,
+            !status.recording_active && status.meeting_state.is_none(),
             None::<&str>,
         )?)?;
     }
@@ -714,6 +719,7 @@ fn build_tray_panel_model<R: Runtime>(app: &AppHandle<R>) -> win32_tray_panel::T
         app_version,
         recording_active: status.recording_active,
         recording_mode: status.recording_mode,
+        meeting_state: status.meeting_state,
         update_available: status.update_available,
         update_version: status.update_version,
         update_installing: status.update_installing,
@@ -1116,7 +1122,7 @@ fn apply_desktop_window_icon_to_window<R: Runtime>(window: &WebviewWindow<R>, re
 }
 
 fn tray_icon_kind(status: &TrayStatus) -> TrayIconKind {
-    if status.recording_active {
+    if status.recording_active || status.meeting_state == Some(TrayMeetingState::Recording) {
         return TrayIconKind::Recording;
     }
     if status.update_available || status.update_installing {
@@ -1126,11 +1132,31 @@ fn tray_icon_kind(status: &TrayStatus) -> TrayIconKind {
 }
 
 fn tray_tooltip(status: &TrayStatus, locale: UiLocale) -> String {
+    if status.recording_mode == "cleanup" {
+        return match locale {
+            UiLocale::De => "Scriber · Mikrofonstopp wiederholen",
+            UiLocale::En => "Scriber · Retry stopping the microphone",
+        }
+        .to_string();
+    }
     if status.recording_active {
         return match locale {
             UiLocale::De => "Scriber nimmt auf".to_string(),
             UiLocale::En => "Scriber is recording".to_string(),
         };
+    }
+    if let Some(meeting) = status.meeting_state {
+        return match (meeting, locale) {
+            (TrayMeetingState::Starting, UiLocale::De) => "Scriber startet das Meeting",
+            (TrayMeetingState::Starting, UiLocale::En) => "Scriber is starting the meeting",
+            (TrayMeetingState::Recording, UiLocale::De) => "Scriber zeichnet das Meeting auf",
+            (TrayMeetingState::Recording, UiLocale::En) => "Scriber is recording the meeting",
+            (TrayMeetingState::Paused, UiLocale::De) => "Scriber · Meeting pausiert",
+            (TrayMeetingState::Paused, UiLocale::En) => "Scriber · Meeting paused",
+            (TrayMeetingState::Processing, UiLocale::De) => "Scriber verarbeitet das Meeting",
+            (TrayMeetingState::Processing, UiLocale::En) => "Scriber is processing the meeting",
+        }
+        .to_string();
     }
     if status.update_installing {
         return match locale {
@@ -1218,15 +1244,11 @@ pub(crate) fn sync_tray_recording_from_overlay<R: Runtime>(
         _ => (false, "idle"),
     };
     let app = app.clone();
-    let tray_mode = tray_mode.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         if revision != 0 && LAST_SYNCED_OVERLAY_REV.load(Ordering::Acquire) > revision {
             return;
         }
-        update_tray_status_for_app(&app, |state| {
-            state.recording_active = active;
-            state.recording_mode = tray_mode;
-        });
+        update_tray_status_for_app(&app, |state| state.apply_overlay_status(active, tray_mode));
     });
 }
 

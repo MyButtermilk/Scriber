@@ -132,6 +132,22 @@ test("flat active-meeting cache and paginated history never share a data shape",
   assert.equal(client.getQueryData(MEETING_HISTORY_QUERY_KEY), undefined);
 });
 
+test("a delayed analysis or completion cannot replace a newer capture", () => {
+  const client = new QueryClient();
+  const active = { ...meeting("live", "recording"), createdAt: "2026-07-12T10:30:00Z" };
+  applyMeetingSummaryEvent(client, active);
+  const initial = client.getQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY);
+  assert.equal(initial?.activeMeeting?.id, active.id);
+  for (const phase of ["analyzing", "ready"] as const) {
+    applyMeetingSummaryEvent(client, meeting("old", phase));
+    const current = client.getQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY);
+    assert.equal(current?.activeMeeting?.id, active.id);
+    assert.equal(current?.items.length, 1);
+  }
+  applyMeetingSummaryEvent(client, { ...active, state: "ready" });
+  assert.equal(client.getQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY)?.activeMeeting, null);
+});
+
 test("older meeting summaries cannot regress any cache surface", () => {
   const client = new QueryClient();
   const newer = {
