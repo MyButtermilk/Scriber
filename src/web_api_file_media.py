@@ -24,6 +24,7 @@ from src.core.media_progress import (
 )
 from src.core.provider_errors import ProviderTransportError
 from src.core.ws_contracts import transcript_progress_event
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource
 from src.data.job_store import JobType
 from src.data.transcript_artifact_store import (
     ArtifactConflict,
@@ -310,16 +311,36 @@ class _WebApiFileMediaMixin:
             raise pending_cancel
         return result
 
-    async def _ensure_artifact_transcript_row(self, rec: TranscriptRecord) -> None:
+    async def check_import_duplicate(self, source: ImportSource) -> None:
+        """Check the durable history without warming the provider or loading transcript text."""
+        try:
+            await asyncio.to_thread(_wa().db.check_import_duplicate, source)
+        except DuplicateImport as match:
+            if match.metadata["status"] != "processing":
+                raise
+            # A local parent is visible before enqueue settles. Wait for its
+            # adoption or rollback, without serializing unrelated preflights.
+            async with self._resume_jobs_lock:
+                await asyncio.to_thread(_wa().db.check_import_duplicate, source)
+
+    async def _ensure_artifact_transcript_row(
+        self, rec: TranscriptRecord, *, import_source: ImportSource | None = None
+    ) -> None:
         """Persist the FK parent before an artifact attempt can be scheduled."""
         last_error: Exception | None = None
         for delay in _wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS:
             if delay:
                 await asyncio.sleep(delay)
             try:
-                await asyncio.to_thread(_wa().db.save_transcript, rec.to_public(include_content=True))
+                snapshot = rec.to_public(include_content=True)
+                if import_source is None:
+                    await asyncio.to_thread(_wa().db.save_transcript, snapshot)
+                else:
+                    await asyncio.to_thread(_wa().db.save_transcript, snapshot, import_source=import_source)
                 rec._persistence_failed = False
                 return
+            except DuplicateImport, DuplicateCheckUnavailable:
+                raise
             except Exception as exc:
                 last_error = exc
         rec._persistence_failed = True
@@ -759,6 +780,7 @@ class _WebApiFileMediaMixin:
         *,
         plan: FileUploadPlan,
         transcript_id: str | None = None,
+        import_source: ImportSource | None = None,
     ) -> TranscriptRecord:
         """Adopt an upload and bind it atomically to one durable queued job.
 
@@ -860,7 +882,9 @@ class _WebApiFileMediaMixin:
 
             async with self._resume_jobs_lock:
                 try:
-                    _, pending_cancel = await await_with_delayed_cancellation(self._ensure_artifact_transcript_row(rec))
+                    _, pending_cancel = await await_with_delayed_cancellation(
+                        self._ensure_artifact_transcript_row(rec, import_source=import_source)
+                    )
                     if pending_cancel is not None:
                         raise pending_cancel
 

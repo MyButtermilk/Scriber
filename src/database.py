@@ -11,6 +11,7 @@ from typing import Any
 
 from loguru import logger
 
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource, youtube_key
 from src.data.transcript_index import (
     sync_fts_row as _sync_fts_row,
     transcript_fts_query as _build_fts_query,
@@ -56,6 +57,7 @@ def _get_connection() -> sqlite3.Connection:
             summary_visible_text,
             deterministic=True,
         )
+        conn.create_function("scriber_youtube_key", 1, youtube_key, deterministic=True)
         _thread_local.conn = conn
         # Track all connections for cleanup on exit
         with _connections_lock:
@@ -132,11 +134,25 @@ def init_database() -> None:
                 summary_status TEXT DEFAULT 'idle',
                 summary_error TEXT DEFAULT '',
                 summary_updated_at TEXT DEFAULT '',
-                media_error TEXT DEFAULT ''
+                media_error TEXT DEFAULT '',
+                import_key BLOB
             )
         """)
         # Migration: add columns for existing databases.
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(transcripts)").fetchall()}
+        if "import_key" not in cols:
+            conn.execute("ALTER TABLE transcripts ADD COLUMN import_key BLOB")
+        # This private column lives and dies with the parent. The job's path and
+        # checkpoint digest may identify *prepared* audio, never the original upload.
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_transcripts_import_key
+            ON transcripts(type, import_key, status, created_at DESC, id DESC)
+            WHERE import_key IS NOT NULL OR type = 'youtube'
+        """)
+        conn.execute("""
+            UPDATE transcripts SET import_key = scriber_youtube_key(source_url)
+            WHERE type = 'youtube' AND import_key IS NULL AND source_url <> ''
+        """)
         if "media_error" not in cols:
             conn.execute("ALTER TABLE transcripts ADD COLUMN media_error TEXT DEFAULT ''")
         if "preview" not in cols:
@@ -261,20 +277,89 @@ def _transcript_fields(data: dict[str, Any], status: str) -> tuple[Any, ...]:
     )
 
 
-def save_transcript(record: Any) -> None:
+def _check_import_duplicate(conn: sqlite3.Connection, source: ImportSource, *, exclude_id: str = "") -> None:
+    # Prefer the newest readable text over pending work. Project no bodies,
+    # previews, source keys, URLs or job payloads, even for an active match.
+    candidates = conn.execute(
+        """
+        SELECT id, type, status, COALESCE(title, '') AS title, COALESCE(date, '') AS date,
+               COALESCE(duration, '') AS duration, COALESCE(created_at, '') AS createdAt
+        FROM transcripts
+        WHERE type = ? AND import_key = ? AND id <> ? AND id <> ''
+          AND status IN ('completed', 'processing')
+          AND COALESCE(step, '') NOT IN ('Deleting', 'Stopping...', 'Cancellation pending')
+          AND (status = 'processing' OR trim(content, char(9, 10, 13, 32)) <> '')
+        ORDER BY status, created_at DESC, id DESC
+        """,
+        (source.kind, source.key, exclude_id),
+    )
+    for row in candidates:
+        if row["status"] == "processing" and _job_failed_or_canceled(conn, row["id"]):
+            continue
+        if not all(isinstance(value, str) for value in row):
+            raise DuplicateCheckUnavailable()
+        raise DuplicateImport(dict(row))
+
+
+def _job_failed_or_canceled(conn: sqlite3.Connection, transcript_id: str) -> bool:
+    # A failed/canceled job can have a pending parent projection during
+    # recovery. A missing job is different: we may be between parent insert
+    # and enqueue, or using a separate job store. Keep that admission protected.
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'jobs' AND type = 'table'").fetchone() is None:
+        return False
+    job = conn.execute(
+        "SELECT status FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        (transcript_id,),
+    ).fetchone()
+    return job is not None and job["status"] in {"failed", "canceled"}
+
+
+def check_import_duplicate(source: ImportSource) -> None:
+    """Preflight before any media preparation. A failed read is never a miss."""
+    try:
+        with _get_connection() as conn:
+            _check_import_duplicate(conn, source)
+    except DuplicateImport:
+        raise
+    except Exception:
+        raise DuplicateCheckUnavailable() from None
+
+
+def save_transcript(record: Any, *, import_source: ImportSource | None = None) -> None:
     """Save or update a transcript record."""
     try:
         data = record if isinstance(record, dict) else record.to_public(include_content=True)
         transcript_id = data.get("id")
         fields = _transcript_fields(data, data.get("status", ""))
+        if import_source is not None and import_source.kind != data.get("type"):
+            raise ValueError("Media identity does not match the transcript type")
+        import_key = import_source.key if import_source else None
+        if data.get("type") == "youtube":
+            import_key = youtube_key(data.get("sourceUrl", ""))
+            if import_source is not None and import_source.key != import_key:
+                raise DuplicateCheckUnavailable()
         with _get_connection() as conn:
+            if import_source is not None and import_source.check_duplicates:
+                if not isinstance(transcript_id, str) or not transcript_id:
+                    raise DuplicateCheckUnavailable()
+                # Another controller may have admitted this source during
+                # preparation. Reserve the SQLite writer before the final
+                # lookup and keep it through the parent insert. Ignore only
+                # this exact parent on a post-commit persistence retry.
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    _check_import_duplicate(conn, import_source, exclude_id=transcript_id)
+                except DuplicateImport:
+                    raise
+                except Exception:
+                    raise DuplicateCheckUnavailable() from None
             conn.execute(
                 """
                 INSERT INTO transcripts
                 (id, title, date, duration, status, type, language, step,
                  source_url, channel, thumbnail_url, content, preview, created_at, updated_at,
-                 summary, summary_format, summary_status, summary_error, summary_updated_at, media_error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 summary, summary_format, summary_status, summary_error, summary_updated_at, media_error, import_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     date = excluded.date,
@@ -295,15 +380,19 @@ def save_transcript(record: Any) -> None:
                     summary_status = excluded.summary_status,
                     summary_error = excluded.summary_error,
                     summary_updated_at = excluded.summary_updated_at,
-                    media_error = excluded.media_error
+                    media_error = excluded.media_error,
+                    import_key = CASE WHEN transcripts.type = 'file' AND excluded.type = 'file'
+                                      THEN transcripts.import_key ELSE excluded.import_key END
             """,
-                (transcript_id, *fields),
+                (transcript_id, *fields, import_key),
             )
             if transcript_id:
                 _sync_fts_row(conn, transcript_id)
             conn.commit()
+    except DuplicateImport, DuplicateCheckUnavailable:
+        raise
     except Exception as e:
-        logger.error(f"Failed to save transcript: {e}")
+        logger.error("Failed to save transcript (error_type={})", type(e).__name__)
         raise
 
 

@@ -9,17 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import errno
-from collections.abc import Mapping
+import hashlib
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Protocol
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from aiohttp import web
 from loguru import logger
 
+from src.api.import_duplicates import check_requested, check_unavailable, duplicate_response
 from src.api.upload_policy import (
     ALLOWED_UPLOAD_EXTENSIONS,
     VIDEO_EXTENSIONS,
@@ -29,6 +32,7 @@ from src.api.upload_policy import (
     safe_upload_filename,
 )
 from src.core.logging_setup import emit_event
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource
 from src.runtime.cancellation import await_with_delayed_cancellation, remove_tree_if_exists
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, webm_opus_transcode_args
 from src.runtime.media_tools import require_media_tool
@@ -190,6 +194,8 @@ class FileTranscriptionControllerPort(Protocol):
 
     def plan_file_upload(self, *, source_is_video: bool) -> FileUploadPlan: ...
 
+    async def check_import_duplicate(self, source: ImportSource) -> None: ...
+
     async def start_file_transcription(
         self,
         file_path: Path,
@@ -197,6 +203,7 @@ class FileTranscriptionControllerPort(Protocol):
         *,
         plan: FileUploadPlan,
         transcript_id: str | None = None,
+        import_source: ImportSource | None = None,
     ) -> PublicRecordPort: ...
 
     async def resume_checkpointed_transcription(self, transcript_id: str) -> bool: ...
@@ -205,6 +212,9 @@ class FileTranscriptionControllerPort(Protocol):
 @dataclass(frozen=True, slots=True)
 class FileTranscriptionRoutesService:
     controller: FileTranscriptionControllerPort
+    preparations: WeakValueDictionary[bytes, asyncio.Lock] = field(
+        default_factory=WeakValueDictionary, repr=False, compare=False
+    )
 
 
 APP_FILE_TRANSCRIPTION_SERVICE: web.AppKey[FileTranscriptionRoutesService] = web.AppKey(
@@ -321,6 +331,7 @@ async def write_upload_stream_to_disk(
     save_path: Path,
     *,
     max_bytes: int | None,
+    on_write: Callable[[bytes], None] | None = None,
     chunk_size: int = 1024 * 1024,
     write_batch_size: int = 8 * 1024 * 1024,
 ) -> tuple[int, bool]:
@@ -330,6 +341,13 @@ async def write_upload_stream_to_disk(
     pending_cancel: asyncio.CancelledError | None = None
     effective_batch_size = max(chunk_size, int(write_batch_size))
     file_obj, pending_cancel = await await_with_delayed_cancellation(asyncio.to_thread(open, save_path, "wb"))
+
+    def write(batch: bytes) -> None:
+        if file_obj.write(batch) != len(batch):
+            raise OSError("Incomplete upload write")
+        if on_write is not None:
+            on_write(batch)
+
     try:
         while pending_cancel is None:
             try:
@@ -347,7 +365,7 @@ async def write_upload_stream_to_disk(
             if len(pending) >= effective_batch_size:
                 batch = bytes(pending)
                 pending.clear()
-                _, write_cancel = await await_with_delayed_cancellation(asyncio.to_thread(file_obj.write, batch))
+                _, write_cancel = await await_with_delayed_cancellation(asyncio.to_thread(write, batch))
                 if write_cancel is not None:
                     pending_cancel = write_cancel
     finally:
@@ -355,7 +373,7 @@ async def write_upload_stream_to_disk(
             if pending and pending_cancel is None:
                 batch = bytes(pending)
                 pending.clear()
-                _, write_cancel = await await_with_delayed_cancellation(asyncio.to_thread(file_obj.write, batch))
+                _, write_cancel = await await_with_delayed_cancellation(asyncio.to_thread(write, batch))
                 if write_cancel is not None:
                     pending_cancel = write_cancel
         finally:
@@ -395,11 +413,13 @@ async def _cleanup_unowned_workspace(save_dir: Path) -> None:
 
 async def transcribe_file(request: web.Request) -> web.Response:
     correlation_id = uuid4().hex
-    controller = request.app[APP_FILE_TRANSCRIPTION_SERVICE].controller
+    service = request.app[APP_FILE_TRANSCRIPTION_SERVICE]
+    controller = service.controller
     scope = _UPLOAD_CORRELATION_ID.set(correlation_id)
     started = perf_counter()
     phase_started = started
     save_dir: Path | None = None
+    acquired: asyncio.Lock | None = None
     source_owned_by_controller = False
     phase = "admission"
     status = 500
@@ -427,6 +447,7 @@ async def transcribe_file(request: web.Request) -> web.Response:
 
     try:
         _upload_event("admission", "started")
+        check_duplicates = check_requested(request)
         if not request.content_type.startswith("multipart/"):
             return reject("Expected multipart/form-data", status_code=400, reason="invalid_content_type")
 
@@ -471,10 +492,12 @@ async def transcribe_file(request: web.Request) -> web.Response:
         save_dir = controller.file_upload_root / correlation_id
         save_dir.mkdir(parents=True, exist_ok=True)
         save_path = save_dir / safe_filename
+        digest = hashlib.sha256()
         bytes_read, too_large = await write_upload_stream_to_disk(
             file_field,
             save_path,
             max_bytes=plan.ingest_max_bytes,
+            on_write=digest.update,
         )
         if bytes_read == 0:
             return reject("Uploaded file is empty", status_code=400, reason="empty_upload")
@@ -486,6 +509,15 @@ async def transcribe_file(request: web.Request) -> web.Response:
             )
 
         _upload_event("streaming", "success", started=phase_started)
+        source = ImportSource("file", digest.digest(), check_duplicates)
+        if check_duplicates:
+            phase = "duplicate_check"
+            # Keep unrelated media parallel. A waiter must see either the first
+            # admission's durable parent or its complete rollback before ffmpeg.
+            lock = service.preparations.setdefault(source.key, asyncio.Lock())
+            await lock.acquire()
+            acquired = lock
+            await controller.check_import_duplicate(source)
         phase = "preparation"
         phase_started = perf_counter()
         _upload_event("preparation", "started")
@@ -545,6 +577,7 @@ async def transcribe_file(request: web.Request) -> web.Response:
             safe_filename,
             plan=plan,
             transcript_id=correlation_id,
+            import_source=source,
         )
         response = web.json_response(
             record.to_public(include_content=True), headers={_CORRELATION_HEADER: correlation_id}
@@ -552,6 +585,13 @@ async def transcribe_file(request: web.Request) -> web.Response:
         status = response.status
         outcome = "success"
         _upload_event("handoff", "success", started=phase_started)
+        return response
+    except (DuplicateImport, DuplicateCheckUnavailable) as exc:
+        response = duplicate_response(exc) if isinstance(exc, DuplicateImport) else check_unavailable()
+        response.headers[_CORRELATION_HEADER] = correlation_id
+        status = response.status
+        outcome = "rejected" if status == 409 else "failure"
+        error_category = "duplicate" if status == 409 else "duplicate_check_failed"
         return response
     except asyncio.CancelledError:
         status = 499
@@ -568,6 +608,8 @@ async def transcribe_file(request: web.Request) -> web.Response:
     except Exception:
         return reject("Failed to process file upload", status_code=500, reason="upload_failed")
     finally:
+        if acquired is not None:
+            acquired.release()
         try:
             if save_dir is not None and not source_owned_by_controller:
                 await _cleanup_unowned_workspace(save_dir)

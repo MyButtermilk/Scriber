@@ -1,0 +1,625 @@
+"""Real HTTP admission and SQLite persistence with synthetic media and no external providers."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sqlite3
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from aiohttp import FormData, web
+from aiohttp.test_utils import TestClient, TestServer
+from loguru import logger
+
+from src import database, web_api
+from src.api import file_transcription_routes as files
+from src.api.operation_diagnostics import operation_diagnostics_middleware
+from src.api.transcript_routes import register_transcript_routes
+from src.api.youtube_routes import register_youtube_routes
+from src.core import logging_setup
+from src.data.import_identity import DuplicateImport, ImportSource
+from src.data.job_store import JobStore
+from src.youtube_download import YouTubeCaptionCue, YouTubeTranscript
+
+_VIDEO = "Ab12_-Cd345"
+_URL = f"https://www.youtube.com/watch?v={_VIDEO}"
+_FILE = "/api/file/transcribe"
+_YOUTUBE = "/api/youtube/transcribe"
+_CHECK = "?duplicates=check"
+_ALLOW = "?duplicates=allow"
+_MEDIA = b"\x00\x01private-original-video\xff\xfe" * 17
+_DIGEST = hashlib.sha256(_MEDIA).digest()
+
+
+@pytest.fixture
+def backend(tmp_path, monkeypatch):
+    database._close_all_connections()
+    path = tmp_path / "transcripts.db"
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(path))
+    monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(tmp_path / "downloads"))
+    monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
+    monkeypatch.delenv("SCRIBER_SESSION_TOKEN", raising=False)
+    monkeypatch.setattr(database, "_DB_PATH", path)
+    monkeypatch.setattr(web_api, "_validate_provider_ready", lambda _: None)
+    monkeypatch.setattr(web_api, "_probe_media_duration_seconds", Mock(return_value=65.0))
+    monkeypatch.setattr(web_api.Config, "AUTO_SUMMARIZE", False)
+    monkeypatch.setattr(web_api.ScriberWebController, "_select_available_provider", lambda _: "assemblyai")
+    monkeypatch.setattr(web_api.ScriberWebController, "_provider_candidates", lambda _: ["assemblyai"])
+
+    @asynccontextmanager
+    async def open_backend(*, run_jobs=False):
+        controller = web_api.ScriberWebController(asyncio.get_running_loop(), job_store=JobStore(path))
+        if not run_jobs:
+            controller._schedule_file_job = Mock()
+            controller._schedule_youtube_job = Mock()
+        controller._broadcast_history_updated = AsyncMock()
+        controller._request_soniox_cleanup = AsyncMock()
+        app = web.Application(
+            middlewares=[web_api.cors_middleware, web_api.session_token_middleware, operation_diagnostics_middleware]
+        )
+        files.register_file_transcription_routes(app, controller=controller)
+        register_youtube_routes(app, controller=controller)
+        register_transcript_routes(app, controller=controller, renderer=Mock())
+        try:
+            async with TestClient(TestServer(app)) as client:
+                yield client, controller
+        finally:
+            if run_jobs:
+                await controller.drain_background_tasks_for_shutdown(timeout_seconds=2.0)
+            controller.shutdown()
+            controller.close_persistence_stores()
+
+    try:
+        yield open_backend
+    finally:
+        database._close_all_connections()
+
+
+@pytest.fixture
+def diagnostics(monkeypatch):
+    monkeypatch.setattr(logging_setup, "_LOGGING_ENABLED", True)
+    logs: list[str] = []
+    sink = logger.add(lambda message: logs.append(str(message)), serialize=True)
+    try:
+        yield logs
+    finally:
+        logger.remove(sink)
+
+
+def _upload(client, name="recording.wav", body=_MEDIA, query=_CHECK, **kwargs):
+    form = FormData()
+    form.add_field("file", body, filename=name, content_type="application/octet-stream")
+    return client.post(_FILE + query, data=form, **kwargs)
+
+
+def _video(client, url=_URL, query=_CHECK, **metadata):
+    return client.post(_YOUTUBE + query, json={"url": url, **metadata})
+
+
+async def _match(response, *, kind, status, expected_id):
+    assert response.status == 409, await response.text()
+    assert response.headers["Cache-Control"] == "no-store"
+    data = await response.json()
+    assert set(data) == {"duplicate"}
+    match = data["duplicate"]
+    assert set(match) == {"id", "type", "status", "title", "date", "duration"}
+    assert all(isinstance(value, str) for value in match.values())
+    assert (match["id"], match["type"], match["status"]) == (expected_id, kind, status)
+    return match
+
+
+def _complete(controller, transcript_id):
+    rec = controller._get_history_record(transcript_id)
+    rec.status = "completed"
+    rec.step = "Completed"
+    rec.content = "private-transcript-text"
+    rec.summary = "private-summary"
+    assert database.save_transcript_terminal_transition(rec)
+    assert controller._job_store.mark_completed(rec.id)
+    return rec
+
+
+async def _extract(_path: Path, root: Path) -> Path:
+    # Distinct uploads can produce identical provider inputs.
+    output = root / "prepared.webm"
+    output.write_bytes(b"identical-prepared-audio")
+    return output
+
+
+@pytest.mark.asyncio
+async def test_real_queue_and_canonical_commits_do_not_lose_keys_or_repeat_provider_work(backend, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    def fake_pipeline(*, on_transcription, **_kwargs):
+        async def transcribe_file(_path):
+            entered.set()
+            await release.wait()
+            on_transcription("Synthetic file speech.", True)
+
+        return SimpleNamespace(transcribe_file=transcribe_file, last_structured_transcript_payload=None)
+
+    pipeline = AsyncMock(side_effect=fake_pipeline)
+    captions = AsyncMock(
+        return_value=YouTubeTranscript(
+            text="Timed caption.",
+            language="en",
+            is_automatic=False,
+            duration_seconds=10.0,
+            cues=(YouTubeCaptionCue(start_ms=0, end_ms=1000, text="Timed caption."),),
+        )
+    )
+    audio = AsyncMock(side_effect=AssertionError("unexpected audio download"))
+    monkeypatch.setattr(web_api, "_create_scriber_pipeline_off_loop", pipeline)
+    monkeypatch.setattr(web_api, "supports_direct_file_upload", lambda _: False)
+    monkeypatch.setattr(web_api, "download_youtube_transcript", captions)
+    monkeypatch.setattr(web_api, "download_youtube_audio", audio)
+    async with backend(run_jobs=True) as (client, ctl), asyncio.timeout(30):
+        ctl._apply_speaker_diarization_fallback = AsyncMock(return_value=[])
+        file_id = (await (await _upload(client)).json())["id"]
+        try:
+            await entered.wait()
+            await _match(await _upload(client, "renamed.wav"), kind="file", status="processing", expected_id=file_id)
+        finally:
+            release.set()
+        video_id = (await (await _video(client, preferCaptions=True)).json())["id"]
+        await asyncio.gather(*ctl._running_tasks.values())
+        assert database.get_transcript(file_id)["content"] == "[0:00] Synthetic file speech."
+        assert database.get_transcript(video_id)["content"] == "[0:00] Timed caption."
+        assert not list(ctl.file_upload_root.iterdir())
+        assert not ctl._job_store.list_pending()
+        await _match(await _upload(client), kind="file", status="completed", expected_id=file_id)
+        await _match(
+            await _video(client, preferCaptions=False), kind="youtube", status="completed", expected_id=video_id
+        )
+        assert not ctl._running_tasks
+        pipeline.assert_awaited_once()
+        captions.assert_awaited_once()
+        audio.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_original_video_bytes_survive_purge_restart_and_rename_without_repreparing(
+    backend, diagnostics, monkeypatch
+):
+    extract = AsyncMock(side_effect=_extract)
+    monkeypatch.setattr(files, "extract_audio_from_video", extract)
+    async with backend() as (client, ctl):
+        response = await _upload(client, "original.mp4", query="")
+        assert response.status == 200
+        record = await response.json()
+        original = _complete(ctl, record["id"])
+        assert await ctl._cleanup_owned_file_source(original.source_url, reason="completed")
+        assert not list(ctl.file_upload_root.iterdir())
+        assert (
+            database._get_connection()
+            .execute("SELECT import_key FROM transcripts WHERE id = ?", (original.id,))
+            .fetchone()[0]
+            == _DIGEST
+        )
+        for projection in (
+            record,
+            database.get_transcript(original.id),
+            database.load_transcript_metadata_page(),
+            database.search_transcript_metadata("original"),
+            ctl._job_store.get(original.id).payload,
+        ):
+            assert _DIGEST.hex() not in json.dumps(projection)
+            assert "import_key" not in projection
+
+    async with backend() as (client, ctl):
+        assert not ctl._history
+        response = await _upload(client, "private-renamed.mov")
+        found = await _match(response, kind="file", status="completed", expected_id=original.id)
+        assert (found["title"], found["duration"]) == ("original.mp4", "01:05")
+        assert response.headers["X-Scriber-Correlation-Id"] != original.id
+        assert not list(ctl.file_upload_root.iterdir())
+        assert not ctl._history
+        ctl._schedule_file_job.assert_not_called()
+        ctl._broadcast_history_updated.assert_not_awaited()
+        assert not ctl._job_store.list_pending()
+        extract.assert_awaited_once()
+        web_api._probe_media_duration_seconds.assert_called_once()
+        assert (await _upload(client, "original.mp4", _MEDIA[:-1] + b"!")).status == 200
+        repeated = await _upload(client, "again.mp4", query=_ALLOW)
+        assert repeated.status == 200 and (await repeated.json())["id"] != original.id
+        assert len(ctl._job_store.list_pending()) == 2
+        # A newer pending duplicate must not obscure the already readable text.
+        await _match(await _upload(client, "new.mov"), kind="file", status="completed", expected_id=original.id)
+        assert extract.await_count == 3
+        assert len(list(ctl.file_upload_root.iterdir())) == 2
+        assert (await client.delete(f"/api/transcripts/{original.id}")).status == 200
+        assert database.get_transcript(original.id) is None
+        await _match(
+            await _upload(client),
+            kind="file",
+            status="processing",
+            expected_id=(await repeated.json())["id"],
+        )
+    for private in (
+        _DIGEST.hex(),
+        "private-original-video",
+        "private-transcript-text",
+        "private-summary",
+        "private-renamed",
+    ):
+        assert private not in "".join(diagnostics)
+        assert private not in json.dumps(found)
+
+
+@pytest.mark.asyncio
+async def test_youtube_aliases_check_before_provider_planning_and_allow_a_new_job(backend, monkeypatch, diagnostics):
+    async with backend() as (client, ctl):
+        first = await _video(client, query="", title="First video", duration="12:34", duplicates="check")
+        assert first.status == 200
+        transcript_id = (await first.json())["id"]
+        row = _complete(ctl, transcript_id)
+        # The preflight must not require a ready fallback provider.
+        with monkeypatch.context() as blocked:
+            blocked.setattr(ctl, "_provider_candidates", Mock(side_effect=AssertionError("provider planning")))
+            for url in (
+                f"https://youtu.be/{_VIDEO}?si=private-token&t=30",
+                f"https://m.youtube.com/shorts/{_VIDEO}?feature=share",
+                f"https://www.youtube-nocookie.com/embed/{_VIDEO}#t=15",
+                f"https://youtube.com/live/{_VIDEO}?v=Other_ID123",
+                f"https://www.youtube.com/watch?list=xyz&v={_VIDEO}&t=20s",
+            ):
+                response = await _video(client, url, duplicates="allow", preferCaptions=False)
+                found = await _match(response, kind="youtube", status="completed", expected_id=row.id)
+                assert (found["title"], found["duration"]) == ("First video", "12:34")
+            ctl._provider_candidates.assert_not_called()
+        ctl._schedule_youtube_job.assert_called_once()
+        assert (await _video(client, query=_ALLOW)).status == 200
+        assert (await _video(client, query="", duplicates="check")).status == 200
+        assert (await _video(client, _URL.replace(_VIDEO, _VIDEO.lower()))).status == 200
+        assert ctl._schedule_youtube_job.call_count == 4
+        assert len(ctl._job_store.list_pending()) == 3
+    for private in (_VIDEO, "private-token", "private-transcript-text", "private-summary", "https://"):
+        assert private not in json.dumps(found)
+        assert private not in "".join(diagnostics)
+
+
+@pytest.mark.asyncio
+async def test_migration_indexes_proven_legacy_video_ids_only_and_deletion_releases_identity(backend):
+    with database._get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE transcripts (
+                id TEXT PRIMARY KEY, title TEXT, date TEXT, duration TEXT, status TEXT, type TEXT,
+                language TEXT, step TEXT, source_url TEXT, channel TEXT, thumbnail_url TEXT,
+                content TEXT, created_at TEXT, updated_at TEXT, summary TEXT
+            )
+        """)
+        conn.executemany(
+            """INSERT INTO transcripts VALUES (
+                ?, ?, 'Yesterday', '05:40', 'completed', ?, 'en', 'Completed', ?, '', '',
+                'private-transcript-text', '2020-03-05T09:10:00', '2020-03-05T09:11:00', ''
+            )""",
+            (
+                ("old-file", "recording.wav", "file", r"C:\private\recording.wav"),
+                ("old-video", "Recovered title", "youtube", f"https://youtu.be/{_VIDEO}?t=90"),
+                ("not-a-video", "Same title", "youtube", f"https://example.test/?v={_VIDEO}"),
+                ("ambiguous", "Same title", "youtube", f"{_URL}&v={_VIDEO}"),
+            ),
+        )
+
+    async with backend() as (client, ctl):
+        found = await _match(await _video(client), kind="youtube", status="completed", expected_id="old-video")
+        assert found["date"] == "2020-03-05"
+        assert found["title"] == "Recovered title"
+        assert (await _upload(client)).status == 200
+        assert (await client.delete("/api/transcripts/old-video")).status == 200
+        assert (await _video(client)).status == 200
+        assert len(ctl._job_store.list_pending()) == 2
+        assert database.get_transcript("old-file")["content"] == "private-transcript-text"
+        assert database.search_transcript_metadata("Recovered")["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_skip_failed_stopped_deleting_and_empty_matches_and_select_newest_real_text(backend):
+    async with backend() as (client, ctl):
+        for index, (status, step, content) in enumerate(
+            (
+                ("completed", "Completed", "first"),
+                ("completed", "Completed", "second"),
+                ("processing", "Queued", ""),
+                ("completed", "Completed", "  \r\n\t"),
+                ("completed", "Deleting", "deleted text"),
+                ("failed", "Failed", "legacy failure"),
+                ("stopped", "Stopped", "canceled text"),
+                ("processing", "Stopping...", ""),
+                ("processing", "Cancellation pending", ""),
+            )
+        ):
+            database.save_transcript(
+                {
+                    "id": f"entry-{index}",
+                    "type": "youtube",
+                    "title": f"item {index}",
+                    "duration": "01:40",
+                    "sourceUrl": _URL,
+                    "status": status,
+                    "step": step,
+                    "content": content,
+                    "createdAt": f"2025-01-0{index + 1}T12:30:00",
+                }
+            )
+        for index, status in ((1, "completed"), (0, "completed"), (2, "processing")):
+            await _match(await _video(client), kind="youtube", status=status, expected_id=f"entry-{index}")
+            assert database.delete_transcript(f"entry-{index}")
+        assert (await _video(client)).status == 200
+        ctl._schedule_youtube_job.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_file_preparations_only_serialize_identical_input(backend, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    prepared = []
+
+    async def gated_extract(path, root):
+        prepared.append(path.name)
+        if path.name == "first.mp4":
+            started.set()
+            await release.wait()
+        return await _extract(path, root)
+
+    monkeypatch.setattr(files, "extract_audio_from_video", gated_extract)
+    async with backend() as (client, ctl), asyncio.timeout(10):
+        first = asyncio.create_task(_upload(client, "first.mp4"))
+        await started.wait()
+        second = asyncio.create_task(_upload(client, "renamed.mp4"))
+        try:
+            other = await _upload(client, "other.mp4", _MEDIA + b"!")
+            assert other.status == 200
+            assert not second.done()
+        finally:
+            release.set()
+        admitted, rejected = await asyncio.gather(first, second)
+        assert admitted.status == 200
+        await _match(rejected, kind="file", status="processing", expected_id=(await admitted.json())["id"])
+        assert prepared == ["first.mp4", "other.mp4"]
+        assert len(ctl._job_store.list_pending()) == 2
+        assert ctl._schedule_file_job.call_count == 2
+        assert len(list(ctl.file_upload_root.iterdir())) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["file", "youtube"])
+async def test_two_controllers_both_miss_preflight_but_only_one_can_admit(backend, kind, monkeypatch):
+    # Separate HTTP apps, lock registries and resume lanes share one durable DB.
+    # Force both through the preflight miss before allowing either parent insert.
+    both_checked = asyncio.Barrier(2)
+    check = web_api.ScriberWebController.check_import_duplicate
+
+    async def race(controller, source: ImportSource):
+        await check(controller, source)
+        await both_checked.wait()
+
+    monkeypatch.setattr(web_api.ScriberWebController, "check_import_duplicate", race)
+    async with backend() as (a, first), backend() as (b, second), asyncio.timeout(10):
+        submit = _upload if kind == "file" else _video
+        responses = await asyncio.gather(submit(a), submit(b))
+        winner, loser = sorted(responses, key=lambda response: response.status)
+        assert winner.status == 200
+        admitted_id = (await winner.json())["id"]
+        await _match(loser, kind=kind, status="processing", expected_id=admitted_id)
+        assert [job.id for job in first._job_store.list_pending()] == [admitted_id]
+        assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 1
+        assert len(first._history) + len(second._history) == 1
+        assert (
+            sum(ctl._schedule_file_job.call_count + ctl._schedule_youtube_job.call_count for ctl in (first, second))
+            == 1
+        )
+        if kind == "file":
+            assert [path.name for path in first.file_upload_root.iterdir()] == [admitted_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["file", "youtube"])
+@pytest.mark.parametrize("failure_on", [1, 2], ids=["preflight", "parent-transaction"])
+async def test_unavailable_lookup_fails_closed_and_redacts_errors(backend, monkeypatch, diagnostics, kind, failure_on):
+    original = database._check_import_duplicate
+    loop_thread = threading.get_ident()
+    calls = 0
+
+    def broken_lookup(*args, **kwargs):
+        nonlocal calls
+        assert threading.get_ident() != loop_thread
+        calls += 1
+        if calls == failure_on:
+            raise sqlite3.OperationalError(f"private-exception {_DIGEST.hex()} {_URL} C:/private/source")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(database, "_check_import_duplicate", broken_lookup)
+    async with backend() as (client, ctl):
+        submit = _upload if kind == "file" else _video
+        response = await submit(client)
+        assert response.status == 503
+        assert response.headers["Cache-Control"] == "no-store"
+        assert calls == failure_on
+        assert not ctl._history
+        assert not ctl._job_store.list_pending()
+        assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 0
+        ctl._schedule_file_job.assert_not_called()
+        ctl._schedule_youtube_job.assert_not_called()
+        if kind == "file":
+            assert not list(ctl.file_upload_root.iterdir())
+        if failure_on == 1:
+            web_api._probe_media_duration_seconds.assert_not_called()
+        for private in ("private-exception", _DIGEST.hex(), _VIDEO, "C:/private/source"):
+            assert private not in await response.text()
+            assert private not in "".join(diagnostics)
+        # A failed check is not a permanent reservation or an implicit retry.
+        assert (await submit(client)).status == 200
+        assert len(ctl._job_store.list_pending()) == 1
+
+
+@pytest.mark.asyncio
+async def test_authentication_and_explicit_query_policy_precede_admission(backend, monkeypatch):
+    async with backend() as (client, ctl):
+        monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "test-token")
+        for endpoint in (_FILE, _YOUTUBE):
+            denied = await client.post(endpoint + _CHECK)
+            assert denied.status == 401
+            blocked = await client.post(
+                endpoint + _CHECK, headers={"X-Scriber-Token": "test-token", "Origin": "https://example.test"}
+            )
+            assert blocked.status == 403
+        monkeypatch.delenv("SCRIBER_SESSION_TOKEN")
+        for query in ("?duplicates=", "?duplicates=unexpected", "?duplicates=allow&duplicates=check"):
+            assert (await _upload(client, query=query)).status == 400
+            assert (await _video(client, query=query)).status == 400
+        for url in (
+            f"{_URL}&v={_VIDEO}",
+            f"https://example.test/?v={_VIDEO}",
+            f"https://youtube.com/watch?next={_URL}",
+            "https://youtube.com/channel/abc",
+        ):
+            assert (await _video(client, url)).status == 400
+        assert not ctl.file_upload_root.exists()
+        assert not ctl._job_store.list_pending()
+        ctl._schedule_file_job.assert_not_called()
+        ctl._schedule_youtube_job.assert_not_called()
+        # Older callers have always been able to submit a YouTube URL without
+        # a provable video identity. Only the opt-in check needs one.
+        assert (await _video(client, "https://youtu.be/abc", query="")).status == 200
+
+
+@pytest.mark.asyncio
+async def test_legacy_client_metadata_cannot_smuggle_paths_hashes_or_urls_into_the_match(backend, diagnostics):
+    async with backend() as (client, ctl):
+        for index, title in enumerate((r"C:\private\title", f"video {_URL}", _DIGEST.hex(), "dir/secret/audio.wav")):
+            row_id = f"old-{index}"
+            database.save_transcript(
+                {
+                    "id": row_id,
+                    "type": "youtube",
+                    "title": title,
+                    "duration": "https://private",
+                    "date": "C:/private",
+                    "sourceUrl": _URL,
+                    "status": "completed",
+                    "content": "private text",
+                }
+            )
+            match = await _match(await _video(client), kind="youtube", status="completed", expected_id=row_id)
+            assert match["title"] == "YouTube"
+            assert match["duration"] == "--:--"
+            assert "private" not in json.dumps(match)
+            assert title not in "".join(diagnostics)
+            assert database.delete_transcript(row_id)
+        ctl._schedule_youtube_job.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_enqueuing_failure_releases_the_key_and_unowned_workspace(backend, monkeypatch):
+    async with backend() as (client, ctl):
+        with monkeypatch.context() as failed:
+            failed.setattr(ctl._job_store, "enqueue", Mock(side_effect=OSError("private-enqueue-failure")))
+            rejected = await _upload(client)
+            assert rejected.status == 500
+            assert "private-enqueue-failure" not in await rejected.text()
+        assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 0
+        assert not list(ctl.file_upload_root.iterdir())
+        assert not ctl._job_store.list_pending()
+        ctl._schedule_file_job.assert_not_called()
+        accepted = await _upload(client)
+        assert accepted.status == 200
+        assert len(ctl._job_store.list_pending()) == 1
+        ctl._schedule_file_job.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_or_cancel_before_parent_projection_is_not_offered(backend):
+    async with backend() as (client, ctl):
+        first = await _video(client)
+        first_id = (await first.json())["id"]
+        assert ctl._job_store.mark_failed(first_id, last_error="failed")
+        # This crash window leaves the parent marked as processing until recovery.
+        assert database.get_transcript_state(first_id) == ("youtube", "processing")
+        second = await _video(client)
+        assert second.status == 200
+        assert ctl._job_store.mark_canceled((await second.json())["id"])
+        third = await _video(client)
+        assert third.status == 200
+        await _match(await _video(client), kind="youtube", status="processing", expected_id=(await third.json())["id"])
+        assert ctl._schedule_youtube_job.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_youtube_waits_for_a_visible_but_uncommitted_parent_to_roll_back(backend, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    seen = threading.Event()
+    check = database.check_import_duplicate
+
+    def observe(source):
+        try:
+            check(source)
+        except DuplicateImport:
+            seen.set()
+            raise
+
+    monkeypatch.setattr(database, "check_import_duplicate", observe)
+    async with backend() as (client, ctl), asyncio.timeout(10):
+        enqueue = ctl._job_store.enqueue
+
+        def fail_first(**kwargs):
+            if not started.is_set():
+                started.set()
+                assert release.wait(timeout=5)
+                raise OSError("no queue commit")
+            return enqueue(**kwargs)
+
+        monkeypatch.setattr(ctl._job_store, "enqueue", fail_first)
+        first = asyncio.create_task(_video(client))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            second = asyncio.create_task(_video(client))
+            assert await asyncio.to_thread(seen.wait, 3)
+            assert not second.done()
+        finally:
+            release.set()
+        assert (await first).status == 500
+        assert (await second).status == 200
+        assert len(ctl._job_store.list_pending()) == 1
+        ctl._schedule_youtube_job.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_checked_upload_retries_parent_writes_without_matching_itself(backend, monkeypatch):
+    # Lose one write before commit and one acknowledgement after commit.
+    # Neither recovery may create a second parent or suppress the only enqueue.
+    write = database.save_transcript
+    synchronize = database._sync_fts_row
+    writes = []
+
+    def failing_sync(conn, transcript_id):
+        if len(writes) == 1:
+            raise sqlite3.OperationalError("temporary write failure")
+        synchronize(conn, transcript_id)
+
+    def save_then_fail(record, **kwargs):
+        writes.append(record["id"])
+        write(record, **kwargs)
+        if len(writes) == 2:
+            raise OSError("acknowledgement lost")
+
+    async with backend() as (client, ctl):
+        monkeypatch.setattr(web_api, "_TRANSCRIPT_PERSIST_RETRY_DELAYS", (0, 0, 0))
+        monkeypatch.setattr(database, "_sync_fts_row", failing_sync)
+        monkeypatch.setattr(database, "save_transcript", save_then_fail)
+        admitted = await _upload(client)
+        assert admitted.status == 200
+        job_id = (await admitted.json())["id"]
+        assert writes == [job_id] * 3
+        assert [job.id for job in ctl._job_store.list_pending()] == [job_id]
+        await _match(await _upload(client), kind="file", status="processing", expected_id=job_id)
+        ctl._schedule_file_job.assert_called_once()

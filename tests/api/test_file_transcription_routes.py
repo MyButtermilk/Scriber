@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
 import threading
 from dataclasses import dataclass, replace
@@ -16,6 +17,7 @@ import pytest
 from aiohttp import FormData, web
 from aiohttp.test_utils import TestClient, TestServer
 from loguru import logger
+from multidict import MultiDict
 
 from src.api import file_transcription_routes
 from src.api.file_transcription_routes import (
@@ -25,6 +27,7 @@ from src.api.file_transcription_routes import (
 )
 from src.api.upload_policy import FileUploadLimits, UploadLimit, file_upload_limits
 from src.core import logging_setup
+from src.data.import_identity import ImportSource
 from src.data.job_store import JobStore
 from src.transcript_artifacts import FrozenTranscriptionRoute
 
@@ -70,6 +73,8 @@ class _Controller:
         self._plan = plan or _plan()
         self.started: list[tuple[Path, str, FileUploadPlan]] = []
         self.started_ids: list[str | None] = []
+        self.sources: list[ImportSource | None] = []
+        self.check_import_duplicate = AsyncMock()
         self.resume_checkpointed_transcription = AsyncMock(return_value=True)
 
     @property
@@ -87,9 +92,11 @@ class _Controller:
         *,
         plan: FileUploadPlan,
         transcript_id: str | None = None,
+        import_source: ImportSource | None = None,
     ) -> _PublicRecord:
         self.started.append((file_path, original_filename, plan))
         self.started_ids.append(transcript_id)
+        self.sources.append(import_source)
         return _PublicRecord(id=transcript_id or "file-record")
 
 
@@ -151,6 +158,8 @@ async def test_file_upload_reaches_durable_admission_through_the_domain_route(
     assert admitted_path.read_bytes() == b"RIFF-WAVE"
     assert admitted_name == "admitted.wav"
     assert admitted_plan is controller._plan
+    assert controller.sources == [ImportSource("file", hashlib.sha256(b"RIFF-WAVE").digest())]
+    controller.check_import_duplicate.assert_not_awaited()
     assert admitted_path.parent.name == correlation_id
     events = _assert_upload_events(captured_file_logs, correlation_id)
     assert events[-1]["event"] == "file.upload.completed"
@@ -204,6 +213,7 @@ async def test_large_video_is_admitted_by_its_extracted_audio(monkeypatch, tmp_p
     # A large declared video must reach the bounded stream writer, not the old
     # Content-Length pre-rejection. No multi-GB allocation is needed by the test.
     request = SimpleNamespace(
+        query=MultiDict(),
         content_type="multipart/form-data",
         content_length=3 * 1024**3,
         multipart=AsyncMock(return_value=fields()),
@@ -454,6 +464,7 @@ async def test_upload_cancellation_is_correlated_through_workspace_cleanup(tmp_p
         )
 
     request = SimpleNamespace(
+        query=MultiDict(),
         content_type="multipart/form-data",
         content_length=None,
         multipart=AsyncMock(return_value=fields()),
@@ -630,9 +641,18 @@ def test_file_route_port_matches_the_production_controller(assert_protocol_contr
     assert_protocol_contract(
         FileTranscriptionControllerPort,
         ScriberWebController,
-        methods={"plan_file_upload", "start_file_transcription", "resume_checkpointed_transcription"},
+        methods={
+            "plan_file_upload",
+            "check_import_duplicate",
+            "start_file_transcription",
+            "resume_checkpointed_transcription",
+        },
         properties={"file_upload_root"},
-        returns={"plan_file_upload": FileUploadPlan, "resume_checkpointed_transcription": bool},
+        returns={
+            "plan_file_upload": FileUploadPlan,
+            "check_import_duplicate": type(None),
+            "resume_checkpointed_transcription": bool,
+        },
     )
 
 
@@ -818,6 +838,85 @@ async def test_write_upload_stream_batches_disk_dispatches(monkeypatch, tmp_path
     assert too_large is False
     assert target.read_bytes() == b"".join(chunks)
     assert write_calls == 4
+
+
+@pytest.mark.asyncio
+async def test_original_digest_updates_in_each_write_worker_without_reopening_the_upload(monkeypatch, tmp_path):
+    digest = hashlib.sha256()
+    chunks = [b"a\x00", b"\xffb", b"cd", b"ef", b"gh"]
+    events = []
+    loop_thread = threading.get_ident()
+
+    class Writer:
+        def write(self, data):
+            events.append(("write", threading.get_ident(), data))
+            return len(data)
+
+        def close(self):
+            events.append(("close", threading.get_ident(), None))
+
+    def open_once(path, mode):
+        assert path == tmp_path / "source.mp4" and mode == "wb"
+        assert not events
+        return Writer()
+
+    def update(data):
+        events.append(("hash", threading.get_ident(), data))
+        digest.update(data)
+
+    monkeypatch.setattr(file_transcription_routes, "open", open_once, raising=False)
+    result = await file_transcription_routes.write_upload_stream_to_disk(
+        _ChunkUploadField(chunks.copy()),
+        tmp_path / "source.mp4",
+        max_bytes=None,
+        chunk_size=2,
+        write_batch_size=4,
+        on_write=update,
+    )
+    assert result == (10, False)
+    assert digest.digest() == hashlib.sha256(b"".join(chunks)).digest()
+    assert [op for op, _, _ in events] == ["write", "hash"] * 3 + ["close"]
+    for (_, worker, batch), (_, updating, hashed) in zip(events[:-1:2], events[1::2], strict=True):
+        assert worker == updating != loop_thread
+        assert batch is hashed and len(batch) <= 4
+
+
+@pytest.mark.asyncio
+async def test_cancelled_duplicate_waiter_cleans_only_its_upload_without_unlocking_the_owner(tmp_path):
+    waiting = asyncio.Event()
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    controller = _Controller(tmp_path / "files")
+    service = file_transcription_routes.FileTranscriptionRoutesService(controller=controller)
+    lock = ObservedLock()
+    service.preparations[hashlib.sha256(b"same").digest()] = lock
+
+    async def fields():
+        yield SimpleNamespace(name="file", filename="same.wav", read_chunk=AsyncMock(side_effect=[b"same", b""]))
+
+    request = SimpleNamespace(
+        query=MultiDict(duplicates="check"),
+        content_type="multipart/form-data",
+        content_length=None,
+        multipart=AsyncMock(return_value=fields()),
+        app={file_transcription_routes.APP_FILE_TRANSCRIPTION_SERVICE: service},
+    )
+    async with lock, asyncio.timeout(5):
+        waiter = asyncio.create_task(file_transcription_routes.transcribe_file(request))
+        await waiting.wait()
+        assert len(list(controller.file_upload_root.iterdir())) == 1
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert lock.locked()
+        assert not list(controller.file_upload_root.iterdir())
+    assert controller.started == []
+    controller.check_import_duplicate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ from typing import Protocol
 
 from src.api.file_transcription_routes import FileUploadPlan, PublicRecordPort, maybe_compress_audio_upload
 from src.api.transcript_routes import SummaryOutcome, TranscriptView
+from src.data.import_identity import ImportSource
 from src.podcasts.feeds import PodcastError
 from src.runtime.cancellation import (
     await_with_delayed_cancellation,
@@ -25,7 +26,13 @@ class PodcastControllerPort(Protocol):
     def plan_file_upload(self, *, source_is_video: bool) -> FileUploadPlan: ...
 
     async def start_file_transcription(
-        self, file_path: Path, original_filename: str, *, plan: FileUploadPlan, transcript_id: str | None = None
+        self,
+        file_path: Path,
+        original_filename: str,
+        *,
+        plan: FileUploadPlan,
+        transcript_id: str | None = None,
+        import_source: ImportSource | None = None,
     ) -> PublicRecordPort: ...
 
     async def transcript_view(self, transcript_id: str) -> TranscriptView | None: ...

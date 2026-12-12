@@ -18,6 +18,7 @@ from src.core.provider_audio_formats import (
     resolve_batch_provider_audio_capabilities,
     select_audio_input_format,
 )
+from src.data.import_identity import ImportSource, youtube_key
 from src.data.job_store import JobType
 from src.provider_transcript import azure_mai_used_text_fallback, has_speaker_evidence, normalize_provider_segments
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
@@ -48,6 +49,14 @@ class _WebApiYoutubeMixin:
             raise ValueError("Video URL is too long")
         if not is_youtube_url_like(url):
             raise ValueError(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
+
+        source = None
+        if payload.get("duplicates") == "check":
+            video_id = youtube_key(url)
+            if video_id is None:
+                raise ValueError(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
+            source = ImportSource("youtube", video_id, check_duplicates=True)
+            await self.check_import_duplicate(source)
 
         title = (payload.get("title") if isinstance(payload.get("title"), str) else "").strip()[:500] or "YouTube"
         channel = (payload.get("channelTitle") if isinstance(payload.get("channelTitle"), str) else "").strip()[:300]
@@ -104,7 +113,7 @@ class _WebApiYoutubeMixin:
             self._add_to_history(rec)
             try:
                 self._emit_workflow_event(
-                    message=f"YouTube job queued: {rec.title}",
+                    message="YouTube job queued",
                     event="api.job.created",
                     workflow="youtube",
                     stage="job_created",
@@ -132,7 +141,12 @@ class _WebApiYoutubeMixin:
                 _wa().logger.exception("Failed to broadcast durable YouTube job {}", rec.id)
 
         async with self._resume_jobs_lock:
-            _, parent_cancel = await await_with_delayed_cancellation(self._ensure_artifact_transcript_row(rec))
+            parent = (
+                self._ensure_artifact_transcript_row(rec, import_source=source)
+                if source is not None
+                else self._ensure_artifact_transcript_row(rec)
+            )
+            _, parent_cancel = await await_with_delayed_cancellation(parent)
             if parent_cancel is not None:
                 await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
                 raise parent_cancel

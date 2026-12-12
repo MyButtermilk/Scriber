@@ -369,6 +369,9 @@ async def thumbnail(request: web.Request) -> web.Response:
 
 
 async def transcribe(request: web.Request) -> web.Response:
+    from src.api.import_duplicates import check_requested, check_unavailable, duplicate_response
+    from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport
+
     controller = request.app[APP_YOUTUBE_SERVICE].controller
     try:
         payload = await request.json()
@@ -376,12 +379,21 @@ async def transcribe(request: web.Request) -> web.Response:
         return web.json_response({"message": "Invalid JSON"}, status=400)
 
     try:
-        rec = await controller.start_youtube_transcription(payload if isinstance(payload, dict) else {})
+        command = payload if isinstance(payload, dict) else {}
+        # Only the query selects the policy. Never let a JSON field silently override it.
+        command.pop("duplicates", None)
+        if check_requested(request):
+            command["duplicates"] = "check"
+        rec = await controller.start_youtube_transcription(command)
+    except DuplicateImport as exc:
+        return duplicate_response(exc)
+    except DuplicateCheckUnavailable:
+        return check_unavailable()
     except ValueError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     except Exception as exc:
-        logger.exception("Failed to start YouTube transcription")
-        return web.json_response({"message": str(exc) or "Failed to start YouTube transcription"}, status=500)
+        logger.error("Failed to start YouTube transcription (error_type={})", type(exc).__name__)
+        return web.json_response({"message": "Failed to start YouTube transcription"}, status=500)
 
     return web.json_response(rec.to_public(include_content=True))
 
