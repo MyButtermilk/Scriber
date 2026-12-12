@@ -19,7 +19,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { DesktopTitleBar } from "@/components/DesktopTitleBar";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { preloadRouteChunk } from "@/lib/route-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
@@ -224,7 +224,7 @@ export function AppLayout({ children, path }: AppLayoutProps) {
     setCommandOpen(true);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     scrollContainerRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
   }, [currentKey]);
 

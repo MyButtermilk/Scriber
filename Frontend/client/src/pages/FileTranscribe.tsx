@@ -300,6 +300,7 @@ export default function FileTranscribe() {
   const isUploading = uploadSnapshot.status === "uploading" || uploadSnapshot.status === "server_processing";
   const {
     debouncedSearch,
+    searchPending,
     searchValue: searchQuery,
     setSearchValue: setSearchQuery,
     setViewMode,
@@ -591,12 +592,10 @@ export default function FileTranscribe() {
       <div className="transcription-history space-y-4">
         <TranscriptionHistoryToolbar
           title={t("Recent files")}
-          description={t("Search, copy, or reopen your imported transcripts.")}
           total={transcriptsQuery.total}
           itemLabel={transcriptsQuery.total === 1 ? t("file") : t("files")}
           searchValue={searchQuery}
           onSearchChange={setSearchQuery}
-          searchPlaceholder={t("Search files…")}
           searchAriaLabel={t("Search file transcript history")}
           clearSearchLabel={t("Clear file search")}
           viewMode={viewMode}
@@ -605,6 +604,7 @@ export default function FileTranscribe() {
         <TranscriptHistoryPanel
           viewMode={viewMode}
           isLoading={transcriptsQuery.isLoading}
+          isUpdating={searchPending || transcriptsQuery.isPlaceholderData}
           isError={transcriptsQuery.isError}
           isEmpty={completedItems.length === 0 && !transcriptsQuery.hasNextPage && !transcriptsQuery.isFetchingNextPage}
           searchTerm={debouncedSearch}

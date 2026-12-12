@@ -6,6 +6,7 @@ import {
   calculateHistoryRowTranslateY,
   calculateHistoryScrollMargin,
 } from "@/lib/virtual-transcript-history-layout";
+import { forgetHistoryCard, readHistoryCard } from "@/lib/transcript-history-navigation";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 
@@ -51,9 +52,9 @@ type VirtualRow<TItem> =
 
 function defaultGroupHeader(group: TranscriptHistoryGroup, itemCount: number) {
   return (
-    <div className="flex items-baseline gap-2 px-1 pb-3 pt-2">
+    <div className="flex items-baseline gap-2 px-0.5 pb-2.5 pt-1.5">
       <h3 className="font-heading text-[13px] font-semibold tracking-[-0.01em] text-foreground">{group.label}</h3>
-      <span className="text-[11px] tabular-nums text-muted-foreground">{itemCount}</span>
+      <span className="text-ui-micro tabular-nums text-muted-foreground">{itemCount}</span>
     </div>
   );
 }
@@ -181,6 +182,14 @@ function VirtualTranscriptHistoryView<TItem>({
     [rows, getItemKey],
   );
 
+  const [anchor] = useState(readHistoryCard);
+  const scrollPaddingStart = useMemo(
+    () => (anchor && scrollElement ? Math.max(0, Math.min(anchor.top, scrollElement.clientHeight - 96)) : 0),
+    [anchor, scrollElement],
+  );
+  const positionRestored = useRef(false);
+  const focusRestored = useRef(false);
+
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
     getScrollElement: () => scrollElement,
@@ -191,12 +200,39 @@ function VirtualTranscriptHistoryView<TItem>({
     },
     overscan: 6,
     scrollMargin,
+    scrollPaddingStart,
     getItemKey: getRowKey,
   });
 
   useEffect(() => {
     virtualizer.measure();
   }, [gridColumns, items.length, rows.length, viewMode, virtualizer]);
+
+  const virtualRows = virtualizer.getVirtualItems();
+
+  // Let the virtualizer keep the item aligned as it measures the rows above
+  // it. The saved row index may be stale after a resize or new recordings.
+  useLayoutEffect(() => {
+    if (!anchor || focusRestored.current || !scrollElement || !containerWidth || !virtualRows.length) return;
+    if (!positionRestored.current) {
+      positionRestored.current = true;
+      forgetHistoryCard();
+      const row = rows.findIndex(
+        (entry) =>
+          entry.kind === "items" && entry.items.some(({ item, index }) => getItemKey(item, index) === anchor.id),
+      );
+      if (row < 0) {
+        focusRestored.current = true;
+        return;
+      }
+      virtualizer.scrollToIndex(row, { align: "start" });
+    }
+    const cards = containerRef.current?.querySelectorAll<HTMLElement>("[data-history-id]") ?? [];
+    const frame = Array.from(cards).find((element) => element.dataset.historyId === anchor.id);
+    if (!frame) return;
+    focusRestored.current = true;
+    frame.querySelector<HTMLElement>("h3 button")?.focus({ preventScroll: true });
+  }, [anchor, containerWidth, getItemKey, rows, scrollElement, virtualizer, virtualRows]);
 
   const loadNextPage = useCallback(() => {
     if (!hasMore || isLoadingMore || loadInFlightRef.current) return;
@@ -241,7 +277,6 @@ function VirtualTranscriptHistoryView<TItem>({
     return () => observer.disconnect();
   }, [hasMore, loadNextPage, scrollElement]);
 
-  const virtualRows = virtualizer.getVirtualItems();
   const lastVirtualIndex = virtualRows.length ? virtualRows[virtualRows.length - 1].index : -1;
 
   useEffect(() => {
@@ -295,7 +330,7 @@ function VirtualTranscriptHistoryView<TItem>({
                 </div>
               ) : (
                 row.items.map(({ item, index }) => (
-                  <div key={getItemKey(item, index)} className="pb-4 [&>*]:!mb-0">
+                  <div key={getItemKey(item, index)} className="pb-2 [&>*]:!mb-0">
                     {renderItem(item, index)}
                   </div>
                 ))
@@ -305,14 +340,16 @@ function VirtualTranscriptHistoryView<TItem>({
         })}
       </div>
 
-      <div ref={loadMoreRef} className="flex h-12 items-center justify-center" aria-live="polite">
-        {isLoadingMore && (
-          <>
-            <WavePhysicsLoader size="inline" />
-            <span className="sr-only">{t("Loading more transcripts")}</span>
-          </>
-        )}
-      </div>
+      {hasMore && (
+        <div ref={loadMoreRef} className="flex h-12 items-center justify-center" aria-live="polite">
+          {isLoadingMore && (
+            <>
+              <WavePhysicsLoader size="inline" />
+              <span className="sr-only">{t("Loading more transcripts")}</span>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

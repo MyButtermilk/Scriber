@@ -1,7 +1,6 @@
 import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { Clock, Globe, Mic, Square } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { AudioLines, Clock, Globe, Mic, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   TranscriptHistoryActions,
@@ -83,15 +82,10 @@ function localizedTranscriptLanguage(value: string | null | undefined, t: Return
 
 // Memoized TranscriptCard to prevent unnecessary re-renders
 const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCardProps) {
-  const { item, viewMode } = props;
+  const { item } = props;
   const { t } = useI18n();
   const languageLabel = localizedTranscriptLanguage(item.language, t);
   const failed = item.status === "failed";
-  const failedBadge = failed ? (
-    <Badge variant="outline" className="border-red-200 bg-red-50 text-ui-micro text-red-600">
-      {t("Failed")}
-    </Badge>
-  ) : null;
   const snippet = (item.preview || "").trim();
   const visibleSnippet =
     snippet && snippet !== item.title
@@ -101,86 +95,26 @@ const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCard
         : item.title.trim() || t("No transcript preview available");
 
   return (
-    <TranscriptHistoryCard
-      {...props}
-      className={`live-recording-card ${viewMode === "grid" ? "perf-scroll-grid p-[18px]" : "p-3.5 sm:p-4"} h-full rounded-[18px]`}
-    >
-      {viewMode === "list" ? (
-        // List View
-        <div className="flex min-h-[72px] flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 flex-1 items-center gap-3.5">
-            <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
-              <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <h3>
-                <button
-                  type="button"
-                  className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14.5px] font-medium leading-[1.45] tracking-[-0.006em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none sm:min-h-0"
-                >
-                  {visibleSnippet}
-                </button>
-              </h3>
-              <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                <TranscriptHistoryDate item={item} className="font-medium" />
-                <span aria-hidden="true" className="text-foreground/20">
-                  •
-                </span>
-                <span className="inline-flex items-center gap-1.5 tabular-nums">
-                  <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
-                  {formatDurationLikeYoutube(item.duration)}
-                </span>
-                <span aria-hidden="true" className="text-foreground/20">
-                  •
-                </span>
-                <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
-                  <span className="truncate">{languageLabel}</span>
-                </span>
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center justify-end gap-1">
-            {failedBadge}
-            <TranscriptHistoryActions {...props} />
-          </div>
-        </div>
-      ) : (
-        // Grid View
-        <div className="flex min-h-[178px] h-full flex-col">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
-              <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
-            </div>
-            <TranscriptHistoryDate
-              item={item}
-              className="live-recording-date block min-w-0 truncate text-[12px] font-semibold leading-4 tracking-[-0.005em] tabular-nums text-foreground/75 transition-opacity duration-[var(--duration-quick)] motion-reduce:transition-none"
-            />
-          </div>
-          <h3 className="mt-[18px] flex-1">
-            <button
-              type="button"
-              className="line-clamp-3 w-full rounded-sm text-left font-heading text-[15px] font-medium leading-[1.52] tracking-[-0.009em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none"
-            >
-              {visibleSnippet}
-            </button>
-          </h3>
-          <div className="mt-[18px] flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-foreground/[0.07] pt-3 text-ui-micro text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
-              <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
-              {formatDurationLikeYoutube(item.duration)}
-            </span>
-            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium" title={languageLabel}>
-              <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
-              <span className="truncate">{languageLabel}</span>
-            </span>
-            {failedBadge}
-            <div className="live-recording-actions live-recording-actions--grid ml-auto flex items-center gap-1">
-              <TranscriptHistoryActions {...props} />
-            </div>
-          </div>
-        </div>
-      )}
+    <TranscriptHistoryCard {...props} className="live-recording-card">
+      <div className="history-date">
+        <AudioLines className="size-4 shrink-0 text-primary" aria-hidden="true" />
+        <TranscriptHistoryDate item={item} className="live-recording-date tabular-nums" />
+        {failed && <span className="history-failed">{t("Failed")}</span>}
+      </div>
+      <h3 className="history-title">
+        <button type="button">{visibleSnippet}</button>
+      </h3>
+      <div className="history-meta">
+        <span className="inline-flex items-center gap-1.5 tabular-nums">
+          <Clock className="size-3.5" aria-hidden="true" />
+          {formatDurationLikeYoutube(item.duration)}
+        </span>
+        <span className="inline-flex min-w-0 items-center gap-1.5" title={languageLabel}>
+          <Globe className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{languageLabel}</span>
+        </span>
+      </div>
+      <TranscriptHistoryActions {...props} />
     </TranscriptHistoryCard>
   );
 });
@@ -813,6 +747,7 @@ export default function LiveMic() {
   const { t } = useI18n();
   const {
     debouncedSearch,
+    searchPending,
     searchValue: searchQuery,
     setSearchValue: setSearchQuery,
     setViewMode,
@@ -844,54 +779,50 @@ export default function LiveMic() {
     >
       <LiveMicStage onSessionFinished={refreshHistory} />
 
-      <div className="mt-7">
-        {/* History Section */}
-        <section className="live-mic-history space-y-4 pb-2">
-          <TranscriptionHistoryToolbar
-            title={t("Recent recordings")}
-            description={t("Search, copy, or reopen your latest dictations.")}
-            total={transcriptsQuery.total}
-            itemLabel={transcriptsQuery.total === 1 ? t("recording") : t("recordings")}
-            searchValue={searchQuery}
-            onSearchChange={setSearchQuery}
-            searchPlaceholder={t("Search recordings…")}
-            searchAriaLabel={t("Search recording history")}
-            clearSearchLabel={t("Clear recording search")}
-            viewMode={viewMode}
-            onViewModeChange={setViewMode}
-          />
+      <section className="live-mic-history mt-7 space-y-3 pb-2">
+        <TranscriptionHistoryToolbar
+          title={t("Recent recordings")}
+          total={transcriptsQuery.total}
+          itemLabel={transcriptsQuery.total === 1 ? t("recording") : t("recordings")}
+          searchValue={searchQuery}
+          onSearchChange={setSearchQuery}
+          searchAriaLabel={t("Search recording history")}
+          clearSearchLabel={t("Clear recording search")}
+          viewMode={viewMode}
+          onViewModeChange={setViewMode}
+        />
 
-          <TranscriptHistoryPanel
+        <TranscriptHistoryPanel
+          viewMode={viewMode}
+          isLoading={transcriptsQuery.isLoading}
+          isUpdating={searchPending || transcriptsQuery.isPlaceholderData}
+          isError={transcriptsQuery.isError}
+          isEmpty={transcripts.length === 0}
+          searchTerm={debouncedSearch}
+          errorTitle={t("Could not load recordings")}
+          errorDescription={t("Please retry loading your recording history.")}
+          onRetry={() => void transcriptsQuery.refetch()}
+          noMatchesState={
+            <p className="py-8 text-center text-muted-foreground">
+              {t("No recordings match “{{query}}”", { query: debouncedSearch })}
+            </p>
+          }
+          emptyState={<EmptyState type="mic" />}
+        >
+          <VirtualTranscriptHistory
+            items={transcripts}
             viewMode={viewMode}
-            isLoading={transcriptsQuery.isLoading}
-            isError={transcriptsQuery.isError}
-            isEmpty={transcripts.length === 0}
-            searchTerm={debouncedSearch}
-            errorTitle={t("Could not load recordings")}
-            errorDescription={t("Please retry loading your recording history.")}
-            onRetry={() => void transcriptsQuery.refetch()}
-            noMatchesState={
-              <p className="py-8 text-center text-muted-foreground">
-                {t("No recordings match “{{query}}”", { query: debouncedSearch })}
-              </p>
-            }
-            emptyState={<EmptyState type="mic" />}
-          >
-            <VirtualTranscriptHistory
-              items={transcripts}
-              viewMode={viewMode}
-              getItemKey={transcriptHistoryItemKey}
-              getItemGroup={getTranscriptHistoryGroup}
-              estimateListRowHeight={108}
-              estimateGridRowHeight={230}
-              hasMore={transcriptsQuery.hasNextPage}
-              isLoadingMore={transcriptsQuery.isFetchingNextPage}
-              onLoadMore={transcriptsQuery.fetchNextPage}
-              renderItem={renderHistoryItem}
-            />
-          </TranscriptHistoryPanel>
-        </section>
-      </div>
+            getItemKey={transcriptHistoryItemKey}
+            getItemGroup={getTranscriptHistoryGroup}
+            estimateListRowHeight={88}
+            estimateGridRowHeight={192}
+            hasMore={transcriptsQuery.hasNextPage}
+            isLoadingMore={transcriptsQuery.isFetchingNextPage}
+            onLoadMore={transcriptsQuery.fetchNextPage}
+            renderItem={renderHistoryItem}
+          />
+        </TranscriptHistoryPanel>
+      </section>
     </div>
   );
 }

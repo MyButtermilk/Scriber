@@ -12,6 +12,7 @@ import type {
 } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
 import { invalidateTranscripts } from "@/lib/transcript-cache";
 import { friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
 
@@ -23,7 +24,7 @@ export interface TranscriptHistoryCardProps {
   copied: boolean;
   onDelete: (event: MouseEvent, id: string) => void;
   onCopy: (event: MouseEvent, id: string) => void;
-  onNavigate: (id: string) => void;
+  onNavigate: (id: string, card: HTMLElement) => void;
   onHover: (id: string) => void;
   onTranscriptChange: (id: string) => void;
 }
@@ -117,7 +118,16 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
     [t],
   );
 
-  const navigateToTranscript = useCallback((id: string) => setLocation(`/transcript/${id}`), [setLocation]);
+  const navigateToTranscript = useCallback(
+    (id: string, card?: HTMLElement) => {
+      const fromHistory = card && rememberHistoryCard(id, card);
+      setLocation(
+        `/transcript/${encodeURIComponent(id)}`,
+        fromHistory ? { state: { fromTranscriptHistory: true } } : undefined,
+      );
+    },
+    [setLocation],
+  );
   const preloadTranscript = useCallback(
     (id: string) => {
       void import("@/pages/TranscriptDetail");

@@ -208,7 +208,7 @@ describe("completed transcript", () => {
     mountRoute({ p: completed("p", "Podcast words.") }, "/transcript/p");
     await screen.findByText("Podcast words.");
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Go back" }).closest("a")).toHaveAttribute(
+      expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute(
         "href",
         `/podcasts?subscription=${encodeURIComponent("sub 1/2")}`,
       ),
@@ -224,7 +224,7 @@ describe("completed transcript", () => {
     await waitFor(() =>
       expect(vi.mocked(fetchWithTimeout).mock.calls.some(([url]) => String(url).includes("/api/podcasts/"))).toBe(true),
     );
-    expect(screen.getByRole("button", { name: "Go back" }).closest("a")).toHaveAttribute("href", "/file");
+    expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute("href", "/file");
   });
 
   it("Ctrl+F expands the transcript, focuses search, cycles matches, and Escape clears them", async () => {

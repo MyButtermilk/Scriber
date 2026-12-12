@@ -112,7 +112,12 @@ Already implemented and should not be regressed:
 - Shared history virtualizers and the Live Mic/YouTube/File callers keep stable
   item-key functions. Scrolling must not reconstruct every loaded row's key.
   Bound the history viewport on narrow windows too. The transcript reader
-  retains document scrolling below 768 px.
+  retains document scrolling below 768 px. Returning from a history card
+  resolves the saved ID to a virtual row once, then lets the virtualizer
+  keep the row aligned as the items above it are measured. Keep this lookup
+  out of ordinary scroll and typing paths. The browser entry stores only
+  the card ID and vertical offset. Clearing a query clears its URL parameter
+  immediately and pending search results remain inert.
   Completed summary renderers skip unrelated UI updates but invalidate when
   content or locale changes. Intl formatter caches are bounded to 32 instances
   per kind, retain no rendered text, and reset date formatters on window focus.

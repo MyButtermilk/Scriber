@@ -5771,8 +5771,7 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const input = Array.from(document.querySelectorAll('input'))
-    .find((node) => (node.getAttribute('placeholder') || '').includes('Search files'));
+  const input = document.querySelector('input[aria-label="Search file transcript history"]');
   if (!input) return { ok: false, reason: 'missing file search input' };
   if (input.value !== '00002') {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -5864,8 +5863,7 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const input = Array.from(document.querySelectorAll('input'))
-    .find((node) => (node.getAttribute('placeholder') || '').includes('Search files'));
+  const input = document.querySelector('input[aria-label="Search file transcript history"]');
   if (!input) return { ok: false, reason: 'missing file history search input' };
   if (input.value !== '') {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -7208,6 +7206,83 @@ async def exercise_rapid_theme_change(
     }
 
 
+async def exercise_history_return(
+    cdp: CdpClient, *, timeout_sec: float, filtered: bool
+) -> dict[str, Any]:
+    """Reopen a filtered result or a row several virtual screens down and go back."""
+    suffix = "filtered" if filtered else "scrolled"
+    await wait_for_interaction_state(
+        cdp,
+        label=f"history-open-{suffix}",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const scroller = document.querySelector('[data-app-scroll-container]');
+  if (!scroller) return { ok: false };
+  const filtered = new URLSearchParams(location.search).has('q');
+  if (!filtered && scroller.scrollTop < 3000) {
+    scroller.scrollTop = 3200;
+    return { ok: false, waitingForScroll: true };
+  }
+  const top = scroller.getBoundingClientRect().top;
+  const card = Array.from(scroller.querySelectorAll('[data-history-id]')).find((node) => {
+    const rect = node.getBoundingClientRect();
+    return rect.top >= top + 120 && rect.bottom < scroller.getBoundingClientRect().bottom;
+  });
+  const button = card?.querySelector("h3 button");
+  if (!button || card.closest("[inert]")) return { ok: false };
+  window.__scriberReturnTarget = {
+    id: card.dataset.historyId,
+    top: card.getBoundingClientRect().top - top
+  };
+  button.focus({ preventScroll: true });
+  button.click();
+  return { ok: true };
+})()
+""",
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label=f"history-go-back-{suffix}",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const back = document.querySelector('a[aria-label="Go back"]');
+  if (!back || location.pathname !== "/transcript/" + window.__scriberReturnTarget.id) return { ok: false };
+  back.click();
+  return { ok: true };
+})()
+""",
+    )
+    return await wait_for_interaction_state(
+        cdp,
+        label=f"history-restored-{suffix}",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const expected = window.__scriberReturnTarget;
+  const card = document.activeElement?.closest('[data-history-id]');
+  const scroller = document.querySelector('[data-app-scroll-container]');
+  const search = document.querySelector('input[aria-label="Search recording history"]');
+  const view = card?.closest('[data-history-view]')?.dataset.historyView;
+  const delta = scroller && card
+    ? Math.abs(card.getBoundingClientRect().top - scroller.getBoundingClientRect().top - expected.top)
+    : null;
+  if (delta !== null && !expected.measured) {
+    requestAnimationFrame(() => { expected.measured = true; });
+    return { ok: false, waitingForMeasurement: true };
+  }
+  return {
+    ok: location.pathname === '/' && card?.dataset.historyId === expected.id && view === 'list'
+      && search?.value === EXPECTED_QUERY && delta !== null && delta <= 3,
+    view, delta, scrollTop: scroller?.scrollTop, focusedId: card?.dataset.historyId,
+    query: search?.value, expected, route: location.pathname
+  };
+})()
+""".replace("EXPECTED_QUERY", json.dumps("00002" if filtered else "")),
+    )
+
+
 async def exercise_history_interactions(
     cdp: CdpClient,
     *,
@@ -7294,14 +7369,15 @@ async def exercise_history_interactions(
 """,
     )
 
+    scrolled_return = await exercise_history_return(cdp, timeout_sec=timeout_sec, filtered=False)
+
     search_state = await wait_for_interaction_state(
         cdp,
         label="history-search",
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const input = Array.from(document.querySelectorAll('input'))
-    .find((node) => (node.getAttribute('placeholder') || '').includes('Search recordings'));
+  const input = document.querySelector('input[aria-label="Search recording history"]');
   if (!input) return { ok: false, reason: 'missing recording search input' };
   if (input.value !== '00002') {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -7385,6 +7461,8 @@ async def exercise_history_interactions(
 """,
     )
 
+    filtered_return = await exercise_history_return(cdp, timeout_sec=timeout_sec, filtered=True)
+
     grid_clicked = await cdp.evaluate(
         r"""
 (() => {
@@ -7450,6 +7528,8 @@ async def exercise_history_interactions(
         "reconnect": reconnect_state,
         "listView": list_state,
         "search": search_state,
+        "scrolledReturn": scrolled_return,
+        "filteredReturn": filtered_return,
         "copy": clipboard_state,
         "gridView": grid_state,
         "delete": delete_state,

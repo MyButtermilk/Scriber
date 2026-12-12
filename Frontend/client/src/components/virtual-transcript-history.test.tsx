@@ -139,3 +139,35 @@ it("unrelated parent input does not revisit visible history rows or reconnect pa
   expect(disconnect).not.toHaveBeenCalled();
   expect(loadMore).not.toHaveBeenCalled();
 });
+
+it("returns focus to an opened result once, preserving other history state", async () => {
+  const prior = window.history.state;
+  window.history.replaceState({ other: true, historyCard: { id: "two", top: 220 } }, "");
+  try {
+    const view = render(
+      <LocaleProvider>
+        <div data-app-scroll-container>
+          <VirtualTranscriptHistory
+            items={["one", "two", "three"]}
+            viewMode="list"
+            getItemKey={(item) => item}
+            renderItem={(item) => (
+              <div data-history-id={item}>
+                <h3>
+                  <button type="button">{item}</button>
+                </h3>
+              </div>
+            )}
+          />
+        </div>
+      </LocaleProvider>,
+    );
+    expect(screen.getByText("two")).toHaveFocus();
+    expect(window.history.state).toEqual({ other: true });
+    screen.getByText("one").focus();
+    fireEvent.scroll(view.container.querySelector("[data-app-scroll-container]")!);
+    expect(screen.getByText("one")).toHaveFocus();
+  } finally {
+    window.history.replaceState(prior, "");
+  }
+});

@@ -4,7 +4,6 @@
    Live mic (voice), YouTube and file pages tint their own marks with
    --page-accent; semantic states (errors, progress, stopped) keep theirs. */
 
-.live-recording-icon,
 .file-history-icon--media {
   color: hsl(var(--page-accent, var(--primary)));
   background: hsl(var(--page-accent, var(--primary)) / 0.09);

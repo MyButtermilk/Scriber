@@ -1,3 +1,4 @@
+import { useFindShortcut } from "@/hooks/use-find-shortcut";
 import { useParams, Link, useLocation } from "wouter";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
 import { TranscriptionBoundaryNotice } from "@/components/transcription-boundary-notice";
@@ -117,11 +118,6 @@ function prefersReducedMotion(): boolean {
   } catch {
     return false;
   }
-}
-
-function findShortcutLabel(t: ReturnType<typeof useI18n>["t"]): string {
-  const platform = typeof navigator === "undefined" ? "" : String(navigator.platform || navigator.userAgent || "");
-  return /Mac|iPhone|iPad/i.test(platform) ? "⌘F" : t("Ctrl+F");
 }
 
 function formatElapsedDuration(seconds: number): string {
@@ -689,18 +685,7 @@ export default function TranscriptDetail() {
     findToggleRef.current?.focus();
   }, [findOpen]);
 
-  useEffect(() => {
-    if (!canFindInTranscript) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
-      if (event.key.toLowerCase() !== "f" && event.code !== "KeyF") return;
-      if (document.querySelector('[role="dialog"][data-state="open"]')) return;
-      event.preventDefault();
-      openFind();
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [canFindInTranscript, openFind]);
+  const findShortcut = useFindShortcut(openFind, canFindInTranscript);
 
   useEffect(() => {
     if (activeMatchIndex < 0) return;
@@ -757,11 +742,19 @@ export default function TranscriptDetail() {
           className={`transcript-detail-header-shell flex min-h-16 items-center justify-between gap-4 backdrop-blur-xl${showSummaryToc ? " has-summary-toc" : ""}`}
         >
           <div className="flex min-w-0 flex-1 items-center gap-4">
-            <Link href={getBackLink()}>
-              <Button variant="ghost" size="icon" className="-ml-2 shrink-0" aria-label={t("Go back")}>
-                <ArrowLeft className="w-5 h-5 text-muted-foreground" />
-              </Button>
-            </Link>
+            <Button asChild variant="ghost" size="icon" className="-ml-2 shrink-0">
+              <Link
+                href={getBackLink()}
+                aria-label={t("Go back")}
+                onClick={(event) => {
+                  if (!window.history.state?.fromTranscriptHistory || window.history.length < 2) return;
+                  event.preventDefault();
+                  window.history.back();
+                }}
+              >
+                <ArrowLeft className="w-5 h-5 text-muted-foreground" aria-hidden="true" />
+              </Link>
+            </Button>
             <div className="min-w-0 flex-1">
               <h1
                 className="truncate font-heading text-[18px] font-semibold tracking-[-0.025em] text-foreground md:text-[24px]"
@@ -1047,7 +1040,7 @@ export default function TranscriptDetail() {
                         className="mr-2 h-8 w-8 shrink-0 rounded-full text-muted-foreground"
                         onClick={openFind}
                         aria-label={t("Find in transcript")}
-                        title={t("Find in transcript ({{shortcut}})", { shortcut: findShortcutLabel(t) })}
+                        title={t("Find in transcript ({{shortcut}})", { shortcut: findShortcut })}
                         data-transcript-find-toggle=""
                       >
                         <Search className="h-4 w-4" aria-hidden="true" />

@@ -295,6 +295,7 @@ export default function Youtube() {
   const queryClient = useQueryClient();
   const {
     debouncedSearch: debouncedHistorySearch,
+    searchPending,
     searchValue: historySearch,
     setSearchValue: setHistorySearch,
     setViewMode,
@@ -801,12 +802,10 @@ export default function Youtube() {
       <div className="transcription-history space-y-4">
         <TranscriptionHistoryToolbar
           title={t("Recent videos")}
-          description={t("Search, copy, or reopen your latest video transcripts.")}
           total={transcriptsQuery.total}
           itemLabel={transcriptsQuery.total === 1 ? t("video") : t("videos")}
           searchValue={historySearch}
           onSearchChange={setHistorySearch}
-          searchPlaceholder={t("Search videos…")}
           searchAriaLabel={t("Search YouTube transcript history")}
           clearSearchLabel={t("Clear YouTube history search")}
           viewMode={viewMode}
@@ -817,6 +816,7 @@ export default function Youtube() {
           className="w-full py-2"
           viewMode={viewMode}
           isLoading={transcriptsQuery.isLoading}
+          isUpdating={searchPending || transcriptsQuery.isPlaceholderData}
           isError={transcriptsQuery.isError}
           isEmpty={recentVideos.length === 0}
           searchTerm={debouncedHistorySearch}

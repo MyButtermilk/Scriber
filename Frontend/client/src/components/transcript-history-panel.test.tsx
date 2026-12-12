@@ -17,7 +17,7 @@ const baseProps = {
 };
 
 describe("TranscriptHistoryPanel", () => {
-  it("pulses a stable skeleton and reveals loaded content through the shared hooks", () => {
+  it("unmounts loading placeholders when the results are ready", () => {
     const { container, rerender } = render(
       <LocaleProvider>
         <TranscriptHistoryPanel {...baseProps} isLoading>
@@ -26,7 +26,7 @@ describe("TranscriptHistoryPanel", () => {
       </LocaleProvider>,
     );
 
-    expect(screen.getByRole("status", { name: "Loading transcripts" })).toHaveClass("is-pulsing");
+    expect(screen.getByRole("status", { name: "Loading transcripts" })).toHaveAttribute("aria-busy", "true");
     expect(container.querySelector(".transcript-history-skeleton-item")).not.toBeNull();
     expect(screen.queryByText("Transcript row")).not.toBeInTheDocument();
 
@@ -39,9 +39,24 @@ describe("TranscriptHistoryPanel", () => {
     );
 
     expect(screen.getByText("Transcript row")).toBeInTheDocument();
-    expect(container.querySelector(".transcript-history-reveal")).toHaveClass("is-revealed");
-    expect(container.querySelector(".t-skel-skeleton")).toHaveAttribute("aria-hidden", "true");
-    expect(container.querySelector(".t-skel-content")).toHaveAttribute("aria-hidden", "false");
+    expect(container.querySelector(".transcript-history-skeleton-item")).toBeNull();
+    expect(container.querySelector(".transcript-history-reveal")).toHaveAttribute("aria-busy", "false");
+  });
+
+  it("keeps previous rows mounted but inert while filtering", () => {
+    const panel = (updating: boolean) => (
+      <LocaleProvider>
+        <TranscriptHistoryPanel {...baseProps} isLoading={false} isUpdating={updating}>
+          <button type="button">Sample</button>
+        </TranscriptHistoryPanel>
+      </LocaleProvider>
+    );
+    const { rerender } = render(panel(true));
+    const action = screen.getByText("Sample");
+    expect(action.closest("[inert]")).toHaveAttribute("aria-busy", "true");
+    rerender(panel(false));
+    expect(screen.getByRole("button")).toBe(action);
+    expect(action.closest("[inert]")).toBeNull();
   });
 
   it("preserves error retry and search-aware empty branches", () => {

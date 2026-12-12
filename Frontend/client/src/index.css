@@ -3,6 +3,7 @@
 @import "./components/ui/info-tooltip.css";
 @import "./styles/page-intro.css";
 @import "./styles/recorder.css";
+@import "./styles/history.css";
 @import "./styles/controls.css";
 @import "./styles/dropdowns.css";
 @import "./styles/summary-document.css";
@@ -121,18 +122,6 @@
   --shake-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --revert-hold: 3000ms;
   --revert-dur: 280ms;
-  --pulse-dur: 1000ms;
-  --pulse-count: 1;
-  --pulse-min: 0.5;
-  --reveal-dur: 400ms;
-  --reveal-blur: 2px;
-  --reveal-ease: ease-in-out;
-  --tabs-dur: 250ms;
-  --tabs-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --tabs-text-muted: rgba(15, 15, 15, 0.8);
-  --tabs-text-active: #0f0f0f;
-  --tabs-bar-bg: #f1f1f1;
-  --tabs-pill-bg: #ffffff;
   --tt-in-dur: 150ms;
   --tt-out-dur: 50ms;
   --tt-scale: 0.98;

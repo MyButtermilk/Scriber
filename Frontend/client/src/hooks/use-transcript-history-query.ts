@@ -70,10 +70,11 @@ export function transcriptHistoryOptions<TItem>({ type, q, pageSize }: Transcrip
 export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptions) {
   // Read only the fields used by the tabs so background status changes don't
   // subscribe the whole page to every property of the query observer.
-  const { data, isLoading, isError, refetch, hasNextPage, fetchNextPage, isFetchingNextPage } = useInfiniteQuery({
-    ...transcriptHistoryOptions<TItem>(options),
-    placeholderData: keepPreviousData,
-  });
+  const { data, isLoading, isPlaceholderData, isError, refetch, hasNextPage, fetchNextPage, isFetchingNextPage } =
+    useInfiniteQuery({
+      ...transcriptHistoryOptions<TItem>(options),
+      placeholderData: keepPreviousData,
+    });
   const items = useMemo(() => {
     const pages = data?.pages ?? [];
     return pages.length === 1 ? pages[0].items : pages.flatMap((page) => page.items);
@@ -82,6 +83,7 @@ export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptio
     items,
     total: data?.pages[0]?.total ?? 0,
     isLoading,
+    isPlaceholderData,
     isError,
     refetch,
     hasNextPage,
