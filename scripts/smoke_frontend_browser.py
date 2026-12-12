@@ -13,7 +13,7 @@ import tempfile
 import time
 import wave
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,7 @@ class FrontendSmokeBackend:
     def __init__(self, *, port: int, item_count: int) -> None:
         self.port = port
         self.item_count = item_count
+        self.layout_examples = False
         self.runner: web.AppRunner | None = None
         self.request_log: list[dict[str, Any]] = []
         self.settings = self._default_settings()
@@ -234,6 +235,8 @@ class FrontendSmokeBackend:
         app = web.Application(middlewares=[cors_middleware])
         app.router.add_get("/api/health", self.health)
         app.router.add_get("/api/settings", self.get_settings)
+        app.router.add_get("/api/podcasts", self.podcasts)
+        app.router.add_get("/api/podcasts/subscriptions/{id}/episodes", self.podcast_episodes)
         app.router.add_put("/api/settings", self.put_settings)
         app.router.add_get("/api/state", self.live_mic_get_state)
         app.router.add_post("/api/live-mic/start", self.live_mic_start)
@@ -402,6 +405,63 @@ class FrontendSmokeBackend:
 
     async def frontend_ready(self, request: web.Request) -> web.Response:
         return web.json_response({"apiVersion": "1", "ready": True})
+
+    async def podcasts(self, request: web.Request) -> web.Response:
+        shows = (("Stadt im Wandel", "Studio West"), ("Zwischen den Zeilen", "Mira Vogt"), ("Weitblick", "Radio Nord"))
+        subscriptions = [
+            {
+                "id": f"{index:032x}",
+                "title": title,
+                "author": author,
+                "description": "",
+                "feedUrl": f"https://example.invalid/{index}/feed",
+                "autoProcess": index == 1,
+                "lastCheckedAt": self.processing_started_at,
+                "error": "",
+                "episodeCount": 3,
+                "completedCount": 1,
+                "newCount": 0,
+                "unreadCount": 1,
+                "attentionCount": 1,
+            }
+            for index, (title, author) in enumerate(shows, 1)
+        ]
+        return web.json_response(
+            {
+                "subscriptions": subscriptions,
+                "newCount": 0,
+                "unreadCount": len(shows),
+                "attentionCount": len(shows),
+                "activeCount": 0,
+                "refreshIntervalMinutes": 60,
+                "cacheLimitBytes": 0,
+                "running": True,
+                "refreshing": False,
+            }
+        )
+
+    async def podcast_episodes(self, request: web.Request) -> web.Response:
+        titles = ("Der Markt am alten Hafen", "Wie Innenhöfe im Sommer kühl bleiben", "Ein Bahnhof wird zum Kulturhaus")
+        items = [
+            {
+                "id": f"{int(request.match_info['id'], 16) * 10 + index:032x}",
+                "title": title,
+                "description": "Gespräche mit den Menschen, die das Viertel verändern.",
+                "publishedAt": f"2026-11-{24 - 7 * index}T09:00:00Z",
+                "durationSeconds": 1359 + index * 235,
+                "status": "completed" if index == 0 else "available",
+                "transcriptId": "file-00001" if index == 0 else "",
+                "downloadedBytes": 0,
+                "error": "",
+                "isNew": False,
+                "readAt": "",
+                "playedAt": "",
+                "isUnread": index == 0,
+            }
+            for index, title in enumerate(titles)
+            if not index or request.query.get("view") != "unread"
+        ]
+        return web.json_response({"items": items, "total": len(items)})
 
     async def get_settings(self, request: web.Request) -> web.Response:
         self.settings_get_count += 1
@@ -1581,6 +1641,15 @@ class FrontendSmokeBackend:
         total = len(indexes)
         page_indexes = indexes[offset : offset + limit]
         items = [transcript_item(transcript_type, index) for index in page_indexes]
+        if self.layout_examples:
+            now = datetime.fromisoformat(self.processing_started_at)
+            for item, index in zip(items, page_indexes, strict=True):
+                item["createdAt"] = (now - timedelta(minutes=19 + index * 137)).isoformat()
+                if index < len(LAYOUT_EXAMPLES.get(transcript_type, ())):
+                    item["title"] = LAYOUT_EXAMPLES[transcript_type][index]
+                    item.pop("preview", None)
+                    if transcript_type == "youtube":
+                        item["channelTitle"] = item["channel"] = "Atelier für Gestaltung"
         if transcript_type == "file" and not query and offset == 0:
             processing_item = {
                 "id": "file-processing-smoke",
@@ -8141,11 +8210,114 @@ async def inspect_token_required_browser_state(
     return {"name": "token-required-browser-state", "ok": True, "state": state}
 
 
+LAYOUT_EXAMPLES = {
+    "mic": (
+        "Vielen Dank für das Gespräch. Im Anhang finden Sie die besprochenen Grundrisse für den zweiten Bauabschnitt.",
+        "Für Freitag bitte die neuen Angebote und die Kostenübersicht mitbringen.",
+        "Notiz zur Ortsbesichtigung am Marktplatz. Der Eingang zum Innenhof bleibt während des Umbaus geöffnet.",
+        "Bitte bestätigen Sie den Termin am Dienstag um zehn Uhr.",
+        "Die nächste Projektbesprechung findet im Konferenzraum am Hafen statt.",
+        "Entwurf für die Einladung zur Eröffnung im September",
+    ),
+    "file": (
+        "Rundgang durch die Altstadt.m4a",
+        "Entwurfsvorstellung.mp4",
+        "Interview mit Lea Brandt.wav",
+        "Notizen.mp3",
+    ),
+    "youtube": (
+        "Wie eine Stadt ans Wasser zurückkehrt",
+        "Werkstattbesuch im Norden",
+        "Ein Haus aus Holz",
+        "Form und Farbe",
+    ),
+}
+LAYOUT_PAGES = {
+    **dict.fromkeys(ROUTE_EXPECTATIONS, "main h1"),
+    "/podcasts": "main audio, main [data-page-shell='podcasts'] article",
+}
+LAYOUT_HEIGHTS = {320: 720, 390: 844, 768: 900, 960: 640, 1024: 768, 1280: 860, 1440: 960, 1920: 1080}
+
+
+async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: str) -> dict[str, Any]:
+    """Reproduce responsive layouts with synthetic records in an isolated Chrome profile."""
+    locale, theme = args.layout.split("-")
+    await cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+            "source": f"localStorage.setItem('scriber-theme', '{theme}'); localStorage.setItem('scriber-ui-locale', '{locale}');"
+        },
+    )
+    output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
+    samples = []
+    for route in args.routes:
+        slug = route.strip("/").replace("/", "-") or "live"
+        await cdp.call("Page.navigate", {"url": base_url + route})
+        await wait_for_interaction_state(
+            cdp,
+            label=route,
+            timeout_sec=args.page_timeout_sec,
+            expression=f"""(() => ({{
+              ok: location.pathname === {json.dumps(route)} && document.readyState === 'complete'
+                && !!document.querySelector({json.dumps(LAYOUT_PAGES[route])}),
+              text: document.body?.innerText.slice(0, 180)
+            }}))()""",
+        )
+        for width in args.widths:
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": width,
+                    "height": LAYOUT_HEIGHTS[width],
+                    "mobile": False,
+                    "deviceScaleFactor": 1,
+                },
+            )
+            state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  await new Promise(resolve => setTimeout(resolve, 420));
+  const root = document.documentElement;
+  const viewport = document.querySelector('[data-app-scroll-container]');
+  const header = document.querySelector('main [data-page-intro]');
+  const firstItem = document.querySelector('main .perf-scroll-item');
+  const overflow = Math.max(root.scrollWidth - innerWidth, viewport.scrollWidth - viewport.clientWidth);
+  const { pageErrors, unhandledRejections } = window.__scriberSmoke;
+  const controls = Array.from(document.querySelectorAll('main button, main a, main input, main select'));
+  const clipped = controls.filter(node => {
+    const box = node.getBoundingClientRect();
+    return box.width > 2 && box.height > 2 && box.top < innerHeight && box.bottom > 0
+      && (box.right > innerWidth + 2 || box.left < -2);
+  });
+  return {
+    width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
+    introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
+    clipped: clipped.map(n => (n.ariaLabel || n.innerText || '').slice(0, 64)),
+    pageErrors, unhandledRejections,
+  };
+})()
+""")
+            state["ok"] = (
+                state["width"] == width
+                and state["theme"] == theme
+                and state["locale"] == locale
+                and state["overflow"] <= 2
+                and not state["pageErrors"]
+                and not state["unhandledRejections"]
+            )
+            state["screenshot"] = await capture_page_screenshot(
+                cdp, output_dir=output, label=f"{slug}-{width}-{args.layout}"
+            )
+            samples.append({"route": route, **state})
+    return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
+
+
 async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
     backend_port = find_free_port()
     frontend_port = find_free_port()
     debug_port = find_free_port()
     backend = FrontendSmokeBackend(port=backend_port, item_count=args.items)
+    backend.layout_examples = bool(args.layout)
     vite = None
     browser = None
     cdp: CdpClient | None = None
@@ -8166,6 +8338,8 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
             await install_page_error_capture(cdp)
 
             frontend_base_url = f"http://127.0.0.1:{frontend_port}"
+            if args.layout:
+                return await inspect_layouts(cdp, args, frontend_base_url)
             screenshot_dir = Path(args.evidence_dir).resolve() if args.evidence_dir else None
             dark_boot_check = await exercise_dark_boot_shell(
                 cdp,
@@ -8513,7 +8687,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Smoke test Scriber React routes in a real browser with a synthetic backend."
     )
-    parser.add_argument("--routes", default=",".join(ROUTE_EXPECTATIONS))
+    parser.add_argument("--routes")
+    parser.add_argument(
+        "--layout",
+        choices=("de-light", "de-dark", "en-light", "en-dark"),
+        help="Measure localized route layouts and save PNGs instead of exercising interactions.",
+    )
+    parser.add_argument("--widths", nargs="+", type=int, choices=sorted(LAYOUT_HEIGHTS), default=[1280, 960, 390])
     parser.add_argument("--items", type=int, default=120)
     parser.add_argument("--browser", default="")
     parser.add_argument("--headed", action="store_true")
@@ -8525,7 +8705,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-tab-max-ms", type=float, default=2000.0)
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
-    args.routes = parse_routes(args.routes)
+    if args.layout:
+        args.routes = (
+            parse_routes(args.routes)
+            if args.routes
+            else [
+                "/",
+                "/meetings",
+                "/file",
+                "/youtube",
+                "/podcasts",
+                "/settings",
+                "/transcript/file-00001",
+                "/debug",
+            ]
+        )
+        if any(route not in LAYOUT_PAGES for route in args.routes):
+            parser.error("Unknown layout route")
+        if args.validate_only or args.fast_tab_switch:
+            parser.error("Layout inspection is a separate browser run")
+    else:
+        args.routes = parse_routes(args.routes or "")
     args.items = max(1, int(args.items))
     return args
 

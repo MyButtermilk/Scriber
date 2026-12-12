@@ -51,6 +51,23 @@ def test_frontend_browser_smoke_validate_only_writes_requested_plan(tmp_path: Pa
         assert payload["fastTabSwitchCheck"] is None
 
 
+def test_layout_smoke_covers_every_workspace_and_only_navigates_known_routes():
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark"])
+    assert set(args.routes) == {
+        "/",
+        "/file",
+        "/youtube",
+        "/podcasts",
+        "/settings",
+        "/meetings",
+        "/debug",
+        "/transcript/file-00001",
+    }
+    assert args.widths == [1280, 960, 390]
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "en-light", "--routes", "//example.invalid"])
+
+
 class _SummaryReadingTrackCdp:
     def __init__(self, *, fail_phase: str = "", sticky_clear: bool = False) -> None:
         self.fail_phase = fail_phase
