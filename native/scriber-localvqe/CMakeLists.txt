@@ -68,13 +68,14 @@ endforeach()
 file(READ "${vqe}/localvqe_api.cpp" api)
 # stdout is the sidecar JSON protocol. Model construction must remain quiet.
 string(REPLACE "backend_name, device_index, true, n_threads" "backend_name, device_index, false, n_threads" api "${api}")
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/localvqe_api.cpp" "${api}")
+# The private context exposes the graph backend only in this translation unit.
+# Compile it once, alongside the bridge that attaches the per-session CPU pool.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/scriber_localvqe_api.inc" "${api}")
 add_library(scriber_localvqe STATIC bridge.cpp
-    "${CMAKE_CURRENT_BINARY_DIR}/localvqe_api.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/localvqe_graph.cpp"
     "${CMAKE_CURRENT_BINARY_DIR}/model_hash.cpp"
     "${vqe}/common.cpp" "${vqe}/daf_frontend.cpp")
-target_include_directories(scriber_localvqe PRIVATE "${vqe}")
+target_include_directories(scriber_localvqe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${vqe}")
 target_compile_definitions(scriber_localvqe PRIVATE LOCALVQE_BUILD NOMINMAX)
 target_link_libraries(scriber_localvqe PRIVATE ggml)
 if(MSVC)
