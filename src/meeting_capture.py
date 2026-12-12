@@ -26,6 +26,27 @@ from src.runtime.audio_frame_pipe import (
 )
 from src.runtime.pcm_audio import pcm16le_metrics
 
+# One complete 10 ms, mono 16 kHz PCM16 packet. A byte-mode pipe can still
+# return a short read, an older split packet, a longer frame or header-only EOS.
+_MEETING_PACKET_BYTES = AUDIO_FRAME_HEADER_LEN + 160 * 2
+
+
+def _read_exact(reader: BinaryIO, size: int) -> bytes:
+    if size == 0:
+        return b""
+    data = reader.read(size)
+    if not data:
+        raise EOFError("meeting frame pipe closed")
+    if len(data) == size:
+        return data
+    partial = bytearray(data)
+    while len(partial) < size:
+        data = reader.read(size - len(partial))
+        if not data:
+            raise EOFError("meeting frame pipe closed")
+        partial.extend(data)
+    return bytes(partial)
+
 
 @dataclass
 class MeetingCaptureStats:
@@ -136,18 +157,14 @@ class MeetingDeviceLevelProbe:
                 for source, stats in self._stats.items()
             }
 
-    @staticmethod
-    def _read_exact(reader: BinaryIO, size: int) -> bytes:
-        return MeetingAudioRecorder._read_exact(reader, size)
-
     def _consume(self, source: str, pipe: str) -> None:
         guard = AudioFrameSequenceGuard()
         try:
             with self.reader_factory(pipe, "rb", buffering=0) as reader:
                 while not self._stop.is_set():
-                    header = decode_audio_frame_header(self._read_exact(reader, AUDIO_FRAME_HEADER_LEN))
+                    header = decode_audio_frame_header(_read_exact(reader, AUDIO_FRAME_HEADER_LEN))
                     guard.verify_and_advance(header)
-                    payload = self._read_exact(reader, header.payload_len)
+                    payload = _read_exact(reader, header.payload_len)
                     metrics = pcm16le_metrics(payload)
                     with self._lock:
                         stats = self._stats[source]
@@ -339,23 +356,11 @@ class MeetingAudioRecorder:
                 for source, stats in self._stats.items()
             }
 
-    @staticmethod
-    def _read_exact(reader: BinaryIO, size: int) -> bytes:
-        chunks: list[bytes] = []
-        remaining = size
-        while remaining > 0:
-            data = reader.read(remaining)
-            if not data:
-                raise EOFError("meeting frame pipe closed")
-            chunks.append(data)
-            remaining -= len(data)
-        return b"".join(chunks)
-
     def _open_reader(self, pipe: str) -> BinaryIO:
         deadline = time.monotonic() + self.reader_open_timeout_seconds
         while True:
             try:
-                return self.reader_factory(pipe, "rb", buffering=0)
+                return self.reader_factory(pipe, "rb", buffering=_MEETING_PACKET_BYTES)
             except OSError:
                 if self._stop.is_set() or time.monotonic() >= deadline:
                     raise
@@ -373,19 +378,27 @@ class MeetingAudioRecorder:
         writer: wave.Wave_write | None = None
         writer_handle: BinaryIO | None = None
         path: Path | None = None
-        sequence = self.store.next_audio_chunk_sequence(self.meeting_id, source)
-        persisted_offset_ms = self.store.next_audio_offset_ms(self.meeting_id, source)
-        chunk_start_frame = round(max(persisted_offset_ms, timeline_offset_ms) * self.sample_rate / 1000)
         chunk_frames = 0
         failed = False
+        reading_pipe = False
         try:
+            sequence = self.store.next_audio_chunk_sequence(self.meeting_id, source)
+            persisted_offset_ms = self.store.next_audio_offset_ms(self.meeting_id, source)
+            chunk_start_frame = round(max(persisted_offset_ms, timeline_offset_ms) * self.sample_rate / 1000)
+            reading_pipe = True
             with self._open_reader(pipe) as reader:
                 opened.set()
                 settled.set()
                 while not self._stop.is_set():
-                    header = decode_audio_frame_header(self._read_exact(reader, AUDIO_FRAME_HEADER_LEN))
+                    reading_pipe = True
+                    header = decode_audio_frame_header(_read_exact(reader, AUDIO_FRAME_HEADER_LEN))
                     guard.verify_and_advance(header)
-                    payload = self._read_exact(reader, header.payload_len)
+                    payload = _read_exact(reader, header.payload_len)
+                    reading_pipe = False
+                    if not payload:
+                        # Only a validated, header-only end marker is empty.
+                        # Never create a new WAV or wake the live provider for it.
+                        break
                     if writer is None:
                         path = self.root / f"{source}-{sequence:06d}.partial.wav"
                         final_path = path.with_name(path.name.removesuffix(".partial.wav") + ".wav")
@@ -434,10 +447,10 @@ class MeetingAudioRecorder:
                         chunk_frames = 0
                     if header.flags & AUDIO_FRAME_FLAG_END_OF_STREAM:
                         break
-        except EOFError:
-            pass
-        except (OSError, BrokenPipeError) as exc:
-            if self._expected_disconnect.is_set():
+        except Exception as exc:
+            if reading_pipe and isinstance(exc, EOFError):
+                return
+            if reading_pipe and isinstance(exc, OSError) and self._expected_disconnect.is_set():
                 logger.debug(
                     "Meeting {} frame reader observed expected native disconnect: {}",
                     source,
@@ -445,7 +458,7 @@ class MeetingAudioRecorder:
                 )
             else:
                 failed = True
-                self._record_error(source, exc)
+                self._record_error(source, exc, reading_pipe=reading_pipe)
                 logger.warning(
                     "Meeting {} frame reader stopped: {} errno={} winerror={}",
                     source,
@@ -453,16 +466,6 @@ class MeetingAudioRecorder:
                     getattr(exc, "errno", None),
                     getattr(exc, "winerror", None),
                 )
-        except Exception as exc:
-            failed = True
-            self._record_error(source, exc)
-            logger.warning(
-                "Meeting {} frame reader stopped: {} errno={} winerror={}",
-                source,
-                type(exc).__name__,
-                getattr(exc, "errno", None),
-                getattr(exc, "winerror", None),
-            )
         finally:
             settled.set()
             if writer is not None and path is not None:
@@ -491,8 +494,13 @@ class MeetingAudioRecorder:
                             with suppress(Exception):
                                 writer_handle.close()
 
-    def _record_error(self, source: str, exc: BaseException) -> None:
-        error_code = "disk_full" if isinstance(exc, OSError) and exc.errno == errno.ENOSPC else type(exc).__name__
+    def _record_error(self, source: str, exc: BaseException, *, reading_pipe: bool = False) -> None:
+        error_code = type(exc).__name__
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            error_code = "disk_full"
+        elif not reading_pipe and error_code in {"OSError", "BrokenPipeError"}:
+            # Expected pipe closure must not clear an actual filesystem error.
+            error_code = "audio_storage_error"
         with self._lock:
             self._stats[source].error_code = error_code
 
@@ -518,11 +526,8 @@ class MeetingAudioRecorder:
             path.unlink(missing_ok=True)
             return
         final_path = path.with_name(path.name.removesuffix(".partial.wav") + ".wav")
-        digest_state = hashlib.sha256()
         with path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest_state.update(block)
-        digest = digest_state.hexdigest()
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
         relative_path = final_path.relative_to(self.root.parent.parent).as_posix()
         self.store.prepare_audio_chunk(
             self.meeting_id,

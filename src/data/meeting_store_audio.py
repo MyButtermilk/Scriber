@@ -509,11 +509,8 @@ class _MeetingStoreAudioMixin:
 
     @staticmethod
     def _sha256_file(path: Path) -> str:
-        digest = hashlib.sha256()
         with path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-        return digest.hexdigest()
+            return hashlib.file_digest(handle, "sha256").hexdigest()
 
     @staticmethod
     def _pcm_wav_duration_ms(path: Path) -> int | None:
