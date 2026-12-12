@@ -47,6 +47,27 @@ def model_cache(monkeypatch, tmp_path):
     return root, hub
 
 
+def test_idle_release_waits_for_both_pipelines_and_preserves_a_replacement(monkeypatch):
+    key = onnx_stt._session_key(MODEL, "q4", False)
+    cache = {key: object(), "parakeet-primeline_int8_False": object()}
+    monkeypatch.setattr(onnx_stt, "_model_cache", cache)
+    submitted = Mock()
+    monkeypatch.setattr(onnx_stt, "_executor", submitted)
+    with onnx_stt.model_session(MODEL):
+        with onnx_stt.model_session(MODEL):
+            onnx_stt.release_idle_model(MODEL)
+            onnx_stt.release_idle_model(MODEL)
+        submitted.submit.assert_not_called()
+    submitted.submit.assert_called_once_with(onnx_stt._evict_if_idle, MODEL)
+    # A new command arrived between scheduling eviction and worker execution.
+    with onnx_stt.model_session(MODEL):
+        assert not onnx_stt._evict_if_idle(MODEL)
+        assert key in cache
+    assert onnx_stt._evict_if_idle(MODEL)
+    assert list(cache) == ["parakeet-primeline_int8_False"]
+    assert not onnx_stt._evict_if_idle(MODEL)
+
+
 def test_catalog_is_pinned_data_only_and_reports_the_size_of_the_required_files():
     info = onnx_stt.get_model_info(MODEL)
     assert info and info["runtime"] == "onnxruntime" and info["supports_language_param"]

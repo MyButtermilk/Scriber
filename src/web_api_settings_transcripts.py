@@ -16,6 +16,7 @@ from src.core.provider_errors import provider_user_error
 from src.core.ws_contracts import local_polishing_model_progress_event
 from src.device_monitor import get_device_guard_lock
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.web_api_helpers import release_idle_cohere
 from src.web_api_models import TranscriptRecord, _BackgroundCleanupOutcome
 
 if TYPE_CHECKING:
@@ -199,6 +200,7 @@ class _WebApiSettingsTranscriptsMixin:
         old_post_processing_hotkey = _wa().Config.POST_PROCESSING_HOTKEY
         old_meeting_hotkey = _wa().Config.MEETING_HOTKEY
         old_mode = _wa().Config.MODE
+        previous_stt = (_wa().Config.DEFAULT_STT_SERVICE, _wa().Config.ONNX_MODEL)
         old_mic_device = str(getattr(_wa().Config, "MIC_DEVICE", "default") or "default")
         old_favorite_mic = str(getattr(_wa().Config, "FAVORITE_MIC", "") or "")
         if "remoteDesktopHotkeys" in payload and not isinstance(payload["remoteDesktopHotkeys"], bool):
@@ -592,6 +594,12 @@ class _WebApiSettingsTranscriptsMixin:
             or old_mode != _wa().Config.MODE
         ):
             self.register_hotkeys()
+
+        if previous_stt == ("onnx_local", cohere.MODEL_ID) and previous_stt != (
+            _wa().Config.DEFAULT_STT_SERVICE,
+            _wa().Config.ONNX_MODEL,
+        ):
+            release_idle_cohere()
 
         if mic_runtime_changed:
             await self._sync_idle_mic_prewarm_after_settings(

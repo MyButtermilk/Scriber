@@ -3258,7 +3258,10 @@ async def test_meeting_start_keeps_durable_capture_when_live_preview_fails(monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["onnx_local", "soniox_async"])
 async def test_meeting_start_pins_local_model_before_calendar_lookup(monkeypatch, tmp_path, provider):
-    from src import cohere_model as cohere
+    from src import cohere_model as cohere, onnx_stt
+
+    releases = []
+    monkeypatch.setattr(onnx_stt, "release_idle_model", releases.append)
 
     monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", provider)
     monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere.MODEL_ID)
@@ -3266,6 +3269,7 @@ async def test_meeting_start_pins_local_model_before_calendar_lookup(monkeypatch
     class Calendar:
         def current_event(self):
             # The user changes Settings while capture admission is still in progress.
+            assert bool(onnx_stt._model_users[cohere.MODEL_ID]) is (provider == "onnx_local")
             web_api.Config.ONNX_MODEL = "nemo-parakeet-tdt-0.6b-v3"
             return None
 
@@ -3289,6 +3293,8 @@ async def test_meeting_start_pins_local_model_before_calendar_lookup(monkeypatch
             )
         )
         assert response.status == 201
+        assert releases == [cohere.MODEL_ID]
+        assert not onnx_stt._model_users[cohere.MODEL_ID]
         meeting = store.active()
         assert meeting["state"] == "recording"
         assert meeting["finalProvider"] == provider
@@ -4477,7 +4483,13 @@ async def test_meeting_import_keeps_local_model_across_restart_and_workspace_com
         record = imports.require(import_id)
         assert record.profile_snapshot["initialOnnxModel"] == cohere.MODEL_ID
         monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
+        assert not controller.is_onnx_model_in_use(cohere.MODEL_ID)
+        controller._meeting_import_upload_tasks[import_id] = asyncio.current_task()
+        assert controller.is_onnx_model_in_use(cohere.MODEL_ID)
+        assert not controller.is_onnx_model_in_use(web_api.Config.ONNX_MODEL)
+        controller._meeting_import_upload_tasks.clear()
         _prepare_synthetic_import(tmp_path, imports, record)
+        assert controller.is_onnx_model_in_use(cohere.MODEL_ID)
         imports.close()
         imports = MeetingImportStore(db_path)
         worker = _durable_import_controller(store, imports)
@@ -4489,9 +4501,28 @@ async def test_meeting_import_keeps_local_model_across_restart_and_workspace_com
         assert meeting["finalProvider"] == "onnx_local"
         assert meeting["captureMetadata"]["initialOnnxModel"] == cohere.MODEL_ID
         assert meeting["captureMetadata"]["importId"] == import_id
+        assert worker.is_onnx_model_in_use(cohere.MODEL_ID)
     finally:
         imports.close()
         database._close_all_connections()
+
+
+@pytest.mark.parametrize("state", ["starting", "recording", "paused", "stopping", "finalizing", "analyzing"])
+def test_active_local_meeting_reserves_only_its_frozen_recognizer_until_analysis(state):
+    from src import cohere_model as cohere
+
+    meeting = {
+        "state": state,
+        "finalProvider": "onnx_local",
+        "captureMetadata": {"initialOnnxModel": cohere.MODEL_ID},
+    }
+    controller = web_api.ScriberWebController.__new__(web_api.ScriberWebController)
+    controller._meeting_store = SimpleNamespace(active=lambda: meeting)
+    controller._meeting_import_store = SimpleNamespace(list_unfinished=lambda: [])
+    assert controller.is_onnx_model_in_use(cohere.MODEL_ID) is (state != "analyzing")
+    assert not controller.is_onnx_model_in_use("parakeet-primeline")
+    meeting["finalProvider"] = "soniox_async"
+    assert not controller.is_onnx_model_in_use(cohere.MODEL_ID)
 
 
 @pytest.mark.asyncio

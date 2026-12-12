@@ -18,6 +18,9 @@ class _StubController:
     def __init__(self) -> None:
         self.events: list[dict] = []
 
+    def is_onnx_model_in_use(self, model_id: str) -> bool:
+        return False
+
     async def broadcast(self, event: dict) -> None:
         self.events.append(event)
 
@@ -47,7 +50,6 @@ def _install_onnx_stub(monkeypatch, **overrides):
             "progress": 0.0,
             "message": "",
         },
-        "ModelBusyError": BlockingIOError,
         "is_model_downloading": lambda _model_id: False,
         "delete_model": lambda _model_id, **_kwargs: True,
         "download_model": _unused_download,
@@ -410,6 +412,10 @@ async def test_live_and_file_pipelines_keep_their_own_model_until_the_last_flush
             assert (await client.delete(url)).status == 409
             assert not controller.events
             assert not removed
+        monkeypatch.setattr(controller, "is_onnx_model_in_use", lambda name: name == cohere.MODEL_ID)
+        assert (await client.delete(url)).status == 409
+        assert not controller.events and not removed
+        monkeypatch.setattr(controller, "is_onnx_model_in_use", lambda _name: False)
         assert (await client.delete(url)).status == 200
         assert removed == [cohere.MODEL_ID]
         assert controller.events == [{"type": "onnx_models_updated", "modelId": cohere.MODEL_ID}]
@@ -444,7 +450,7 @@ def test_controller_adapter_matches_the_onnx_port(assert_protocol_contract):
     assert_protocol_contract(
         OnnxControllerPort,
         ScriberWebController,
-        methods={"broadcast"},
+        methods={"broadcast", "is_onnx_model_in_use"},
     )
 
 

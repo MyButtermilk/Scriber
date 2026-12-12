@@ -541,6 +541,13 @@ def _service_label(provider: str) -> str:
     )
 
 
+def release_idle_cohere() -> None:
+    """Let cloud-only sessions keep the local recognition stack unimported."""
+    release = getattr(sys.modules.get("src.onnx_stt"), "release_idle_model", None)
+    if release is not None:
+        release(cohere.MODEL_ID)
+
+
 def _provider_readiness_error(provider: str, *, model: str | None = None) -> str | None:
     provider = (provider or "").strip().lower()
     if provider == "onnx_local":
@@ -643,10 +650,10 @@ def _validate_post_processing_fallback_model(raw_model: str) -> str:
 
 
 def _validate_onnx_selection(raw_model: str, raw_quantization: str) -> tuple[str, str]:
-    from src.onnx_stt import get_model_info
+    from src.onnx_catalog import ONNX_MODELS
 
     model = (raw_model or "").strip()
-    info = get_model_info(model)
+    info = ONNX_MODELS.get(model)
     if not info:
         raise ValueError(f"Unknown ONNX model '{raw_model}'")
     quantization = (raw_quantization or "").strip().lower()

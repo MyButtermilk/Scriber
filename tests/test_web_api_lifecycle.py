@@ -1792,6 +1792,8 @@ async def test_cohere_settings_select_q4_atomically_and_reject_a_missing_model_b
     monkeypatch.setattr(web_api.Config, "persist_settings_files", MagicMock())
     monkeypatch.setattr(onnx_stt, "get_model_cache_dir", lambda: tmp_path)
     monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+    release = MagicMock()
+    monkeypatch.setattr(onnx_stt, "release_idle_model", release)
     ctl = ScriberWebController(asyncio.get_running_loop())
     try:
         with pytest.raises(ValueError, match="is not supported"):
@@ -1806,8 +1808,10 @@ async def test_cohere_settings_select_q4_atomically_and_reject_a_missing_model_b
         with pytest.raises(ValueError, match="is not supported"):
             await ctl.update_settings({"onnxModel": "parakeet-primeline", "onnxQuantization": "q4"})
         assert web_api.Config.ONNX_MODEL == cohere.MODEL_ID and web_api.Config.ONNX_QUANTIZATION == "q4"
+        release.assert_not_called()
         restored = await ctl.update_settings({"onnxModel": "parakeet-primeline"})
         assert restored["onnxQuantization"] == "int8"
+        release.assert_called_once_with(cohere.MODEL_ID)
     finally:
         ctl.shutdown()
 

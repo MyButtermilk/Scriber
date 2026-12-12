@@ -31,6 +31,7 @@ from typing import Any
 from loguru import logger
 
 from src import cohere_model as cohere
+from src.onnx_catalog import DEFAULT_MODEL, ONNX_MODELS, ModelBusyError, model_metadata
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, wav_pcm_transcode_args
 from src.runtime.media_tools import require_media_tool
 from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
@@ -45,126 +46,8 @@ _download_state: dict[tuple[str, str], dict[str, Any]] = {}
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="onnx_stt")
 _model_use_lock = threading.Lock()
 _model_users: Counter[str] = Counter()
+_release_on_idle: set[str] = set()
 _removing_models: set[str] = set()
-
-# =============================================================================
-# Supported Models Configuration
-# =============================================================================
-
-_NEMO_LANGUAGES = [
-    "bg",
-    "hr",
-    "cs",
-    "da",
-    "nl",
-    "en",
-    "et",
-    "fi",
-    "fr",
-    "de",
-    "el",
-    "hu",
-    "it",
-    "lv",
-    "lt",
-    "mt",
-    "pl",
-    "pt",
-    "ro",
-    "sk",
-    "sl",
-    "es",
-    "sv",
-    "ru",
-    "uk",
-]
-
-ONNX_MODELS: dict[str, dict[str, Any]] = {
-    "nemo-canary-1b-v2": {
-        "name": "Canary 1B v2",
-        "description": "NVIDIA Canary - Best accuracy, multilingual (25 European languages)",
-        "languages": _NEMO_LANGUAGES.copy(),
-        # Approx sizes from HF repo file list (int8 vs full precision)
-        "size_mb": 1030,
-        "size_mb_by_quantization": {
-            "int8": 1030,
-            "fp32": 3961,
-        },
-        "supported_quantizations": ["int8", "fp32"],
-        "supports_timestamps": True,
-        "supports_language_param": True,
-        "hf_repo": "istupakov/canary-1b-v2-onnx",
-    },
-    "nemo-parakeet-tdt-0.6b-v3": {
-        "name": "Parakeet TDT v3",
-        "description": "NVIDIA Parakeet - Fast, 25 European languages incl. German",
-        "languages": _NEMO_LANGUAGES.copy(),
-        # Approx sizes from HF repo file list (int8 vs full precision)
-        "size_mb": 670,
-        "size_mb_by_quantization": {
-            "int8": 670,
-            "fp16": 1280,
-            "fp32": 2555,
-        },
-        "supported_quantizations": ["int8", "fp16", "fp32"],
-        "supports_timestamps": True,
-        "supports_language_param": False,  # Parakeet auto-detects language
-        "hf_repo": "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "hf_repo_by_quantization": {
-            "fp16": "grikdotnet/parakeet-tdt-0.6b-fp16",
-        },
-    },
-    "parakeet-primeline": {
-        "name": "Parakeet Primeline (DE)",
-        "description": "German-focused Primeline Parakeet ONNX export",
-        "languages": ["de"],
-        "size_mb": 2432,
-        "size_mb_by_quantization": {
-            "int8": 890,
-            "fp32": 2432,
-        },
-        "supported_quantizations": ["int8", "fp32"],
-        "supports_timestamps": True,
-        "supports_language_param": False,
-        "hf_repo": "geier/deskscribe-parakeet-primeline-onnx",
-        "hf_repo_by_quantization": {
-            "int8": "Buttermilk03/parakeet-primeline-onnx",
-        },
-        "source_hf_repo": "primeline/parakeet-primeline",
-        "load_from_archive": True,
-        "archive_quantizations": ["fp32"],
-        "load_from_snapshot_quantizations": ["int8"],
-        "archive": "parakeet-primeline-onnx-v1.zip",
-        "manifest": "parakeet-primeline-onnx-v1.manifest.json",
-        "sha256_file": "parakeet-primeline-onnx-v1.zip.sha256",
-        "sha256": "a75a87c815f8cd6cb66de1d9462db6b719b97070e6e6a5716408bf4b5c1c46aa",
-        "archive_version": "v1",
-        "archive_model_files": [
-            "encoder-model.onnx",
-            "decoder_joint-model.onnx",
-        ],
-        "archive_common_files": [
-            "vocab.txt",
-            "config.json",
-            "MODEL_LICENSE.md",
-            "mel_fbanks_nemo128.bin",
-        ],
-    },
-    cohere.MODEL_ID: {
-        "name": "Cohere Transcribe 2",
-        "description": "Cohere Transcribe 2 – 14 languages with automatic language detection (Q4)",
-        "languages": cohere.LANGUAGES.copy(),
-        "size_mb": 1420,
-        "size_mb_by_quantization": {cohere.QUANTIZATION: 1420},
-        "supported_quantizations": [cohere.QUANTIZATION],
-        "supports_timestamps": False,
-        "supports_language_param": True,
-        "hf_repo": cohere.REPO,
-        "runtime": "onnxruntime",
-    },
-}
-
-DEFAULT_MODEL = "nemo-parakeet-tdt-0.6b-v3"
 
 
 def get_model_cache_dir() -> Path:
@@ -673,24 +556,9 @@ def get_model_info(model_name: str) -> dict | None:
 
 
 def model_details(model_id: str, quantization: str | None = None) -> dict[str, Any] | None:
-    """Common public fields for the catalog and single-model status endpoints."""
-    info = get_model_info(model_id)
-    if not info:
+    if model_id not in ONNX_MODELS:
         return None
-    return {
-        "id": model_id,
-        "name": info["name"],
-        "description": info["description"],
-        "languages": info["languages"],
-        "runtime": info.get("runtime", "onnx_asr"),
-        "hfRepo": info.get("hf_repo", ""),
-        "hfRepoByQuantization": info.get("hf_repo_by_quantization", {}),
-        "localDirName": info.get("local_dir_name", ""),
-        "sizeMb": info["size_mb"],
-        "sizeMbByQuantization": info.get("size_mb_by_quantization", {}),
-        "supportedQuantizations": info.get("supported_quantizations", ["int8", "fp32"]),
-        **get_model_status(model_id, quantization=quantization),
-    }
+    return {**model_metadata(model_id), **get_model_status(model_id, quantization=quantization)}
 
 
 def list_available_models(quantization: str | None = None) -> list[dict]:
@@ -916,10 +784,6 @@ async def download_model(
     return await asyncio.shield(worker)
 
 
-class ModelBusyError(RuntimeError):
-    """Model files are needed by a pipeline or are being removed."""
-
-
 @contextlib.contextmanager
 def model_session(model_name: str, *, removing: bool = False) -> Iterator[None]:
     """Protect buffered speech until the last pipeline finishes its final flush.
@@ -937,6 +801,7 @@ def model_session(model_name: str, *, removing: bool = False) -> Iterator[None]:
     try:
         yield
     finally:
+        release = False
         with _model_use_lock:
             if removing:
                 _removing_models.remove(model_name)
@@ -944,6 +809,36 @@ def model_session(model_name: str, *, removing: bool = False) -> Iterator[None]:
                 _model_users[model_name] -= 1
                 if not _model_users[model_name]:
                     del _model_users[model_name]
+                    if model_name in _release_on_idle:
+                        _release_on_idle.remove(model_name)
+                        release = True
+        if release:
+            release_idle_model(model_name)
+
+
+def _evict_if_idle(model_name: str) -> bool:
+    # Construct and destroy native sessions on a worker. A new job can have
+    # arrived while this eviction was waiting behind a preload.
+    with _model_load_lock, _model_use_lock:
+        if _model_users[model_name]:
+            return False
+        keys = [key for key in _model_cache if key.startswith(f"{model_name}_")]
+        removed = [_model_cache.pop(key) for key in keys]
+    # Drop references after releasing both locks.
+    return bool(removed)
+
+
+def release_idle_model(model_name: str) -> None:
+    """Free an unused model without delaying an active file job or audio capture."""
+    with _model_use_lock:
+        if _model_users[model_name]:
+            _release_on_idle.add(model_name)
+            return
+    # Browsing the catalog alone must not create an executor thread.
+    if not _model_cache and not _model_load_lock.locked():
+        return
+    with contextlib.suppress(RuntimeError):  # executor shutdown
+        _executor.submit(_evict_if_idle, model_name)
 
 
 def load_model(
@@ -1303,7 +1198,12 @@ def _delete_cohere_model() -> bool:
         _download_lock.release()
 
 
-def delete_model(model_name: str, quantization: str | None = None) -> bool:
+def delete_model(
+    model_name: str,
+    quantization: str | None = None,
+    *,
+    reserved: Callable[[str], bool] | None = None,
+) -> bool:
     """
     Delete a downloaded model from the cache.
 
@@ -1315,6 +1215,8 @@ def delete_model(model_name: str, quantization: str | None = None) -> bool:
         ModelBusyError: A recording, recognition job or deletion still owns this model.
     """
     with model_session(model_name, removing=True):
+        if reserved is not None and reserved(model_name):
+            raise ModelBusyError("This model is reserved for an active recording or import.")
         return _delete_model_files(model_name, quantization)
 
 

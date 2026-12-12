@@ -172,7 +172,19 @@ async def start_meeting(request: web.Request) -> web.Response:
         command = MeetingStartCommand.parse(raw)
     except TypeError, ValueError:
         return web.json_response({"message": "Invalid meeting capture payload."}, status=400)
-    outcome = await _control(request).start_meeting_capture(command)
+    if command.initial_onnx_model:
+        from src.onnx_catalog import ModelBusyError
+        from src.onnx_stt import model_session
+
+        # Protect the frozen choice across calendar lookup and native startup.
+        # The durable meeting then owns it until the final pass is complete.
+        try:
+            with model_session(command.initial_onnx_model):
+                outcome = await _control(request).start_meeting_capture(command)
+        except ModelBusyError:
+            return web.json_response({"message": "The local speech model is being removed."}, status=409)
+    else:
+        outcome = await _control(request).start_meeting_capture(command)
     return web.json_response(dict(outcome.payload), status=outcome.status)
 
 

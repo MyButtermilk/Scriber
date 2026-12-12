@@ -24,9 +24,11 @@ _PROGRESS_BROADCAST_DRAIN_SECONDS = 2.0
 
 
 class OnnxControllerPort(Protocol):
-    """Only the WebSocket broadcast seam consumed by ONNX routes."""
+    """WebSocket notifications and durable recording reservations."""
 
     async def broadcast(self, payload: dict[str, Any]) -> None: ...
+
+    def is_onnx_model_in_use(self, model_id: str) -> bool: ...
 
 
 @dataclass
@@ -298,10 +300,12 @@ async def delete_model_route(request: web.Request) -> web.Response:
         return web.json_response({"message": "Missing model ID"}, status=400)
     quantization = request.query.get("quantization") or cohere.default_quantization(model_id, Config.ONNX_QUANTIZATION)
 
+    controller = _service(request).controller
     try:
 
         def delete_local_model() -> tuple[str, bool]:
-            from src.onnx_stt import ModelBusyError, delete_model, get_model_info, is_model_downloading
+            from src.onnx_catalog import ModelBusyError
+            from src.onnx_stt import delete_model, get_model_info, is_model_downloading
 
             info = get_model_info(model_id)
             if not info:
@@ -309,7 +313,9 @@ async def delete_model_route(request: web.Request) -> web.Response:
             if is_model_downloading(model_id):
                 return "downloading", False
             try:
-                return "deleted", delete_model(model_id, quantization=quantization)
+                return "deleted", delete_model(
+                    model_id, quantization=quantization, reserved=controller.is_onnx_model_in_use
+                )
             except ModelBusyError:
                 return "in_use", False
 
@@ -332,7 +338,7 @@ async def delete_model_route(request: web.Request) -> web.Response:
 
         if success:
             logger.info(f"Deleted ONNX model: {model_id}")
-            await _service(request).controller.broadcast(
+            await controller.broadcast(
                 {
                     "type": "onnx_models_updated",
                     "modelId": model_id,
