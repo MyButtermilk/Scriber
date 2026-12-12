@@ -374,6 +374,37 @@ it("allows arrow-key exploration without changing the saved microphone", async (
   expect(picker).toHaveFocus();
 });
 
+it("lets people choose a spoken language directly without guessing English or changing the interface", async () => {
+  await mountLoaded({ language: "auto" }, "language");
+  expect(screen.queryByRole("switch", { name: "Auto-detect language" })).toBeNull();
+  const detect = screen.getByRole("radio", { name: "Auto-detect" });
+  const german = screen.getByRole("radio", { name: "German" });
+  expect(detect).toBeChecked();
+  detect.focus();
+  fireEvent.keyDown(detect, { key: "ArrowRight" });
+  expect(german).toHaveFocus();
+  expect(detect).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  await act(async () => fireEvent.keyDown(german, { key: "Enter" }));
+  expect(german).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "de" }]);
+  expect(screen.getByRole("radio", { name: "Switch interface to English" })).toHaveAttribute("aria-checked", "true");
+  await act(async () => fireEvent.click(detect));
+  expect(detect).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "de" }, { language: "auto" }]);
+});
+
+it("preserves an existing language outside the short list and restores it when a save fails", async () => {
+  await mountLoaded({ language: "pt-BR" }, "language");
+  const existing = screen.getByRole("radio", { name: "pt-BR" });
+  expect(existing).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  await act(async () => fireEvent.click(screen.getByRole("radio", { name: "French" })));
+  expect(screen.getByRole("radio", { name: "pt-BR" })).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "fr" }]);
+});
+
 it("cancels the voice sample if settings change during download", async () => {
   await mountLoaded({ voiceprintLibraryOptIn: true });
   const requests = vi.mocked(fetchWithTimeout);

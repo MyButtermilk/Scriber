@@ -5607,16 +5607,18 @@ async def exercise_settings_choices(cdp: CdpClient, *, timeout_sec: float) -> di
         })()""",
     )
     await open_section("language")
-    await click('button[aria-label="Select default transcription language"]')
-    await click("#setting-language .settings-picker-row label", "German")
-    await wait_for_interaction_state(
+    await click("#setting-language label", "German")
+    await press_key(cdp, "ArrowRight", 39)
+    language = await wait_for_interaction_state(
         cdp,
         label="settings-language-choice",
         timeout_sec=timeout_sec,
         expression="""(() => {
-          const trigger = document.querySelector('#setting-language button');
-          return {ok: trigger?.textContent.trim()==='German' && trigger.getAttribute('aria-expanded')==='false',
-            choice: trigger?.textContent };
+          const group = document.querySelector('#setting-language');
+          const selected = group?.querySelector('input:checked')?.value;
+          const focused = group?.querySelector('input:focus')?.value;
+          return {ok: selected === 'de' && focused === 'en' && !group.querySelector('[role=switch]'),
+            selected, focused };
         })()""",
     )
     await open_section("summarization")
@@ -5660,7 +5662,7 @@ async def exercise_settings_choices(cdp: CdpClient, *, timeout_sec: float) -> di
           return {ok: active === "Energy wave" && bars === "46" && visible === 4, active, bars, visible};
         })()""",
     )
-    return {"ok": True, "provider": provider, "summaries": models, "visualizer": visualizer}
+    return {"ok": True, "provider": provider, "language": language, "summaries": models, "visualizer": visualizer}
 
 
 async def exercise_settings_interactions(

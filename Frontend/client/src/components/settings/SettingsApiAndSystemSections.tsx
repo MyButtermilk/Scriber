@@ -425,58 +425,40 @@ function SystemSettings({ ctrl }: PanelProps) {
 }
 
 function LanguageSettings({ ctrl }: PanelProps) {
-  const { t, locale, language } = ctrl;
+  const { t, locale } = ctrl;
   return (
     <SectionPanel
       id="settings-language"
       title={t("Language")}
-      description={t("Auto-detect or choose a preferred transcription language.")}
+      description={t("Choose the interface and spoken languages separately.")}
       icon={Languages}
     >
-      <div className="flex flex-1 flex-col justify-evenly gap-4">
-        <SettingLine
-          id="setting-interface"
-          label={t("Interface language")}
-          description={t("The interface language applies immediately and is saved on this device.")}
+      <SettingLine id="setting-interface" label={t("Interface language")}>
+        <ToggleGroup
+          type="single"
+          value={locale}
+          onValueChange={(value) => {
+            ctrl.setLocale(value === "de" || value === "en" ? value : locale);
+          }}
+          aria-label={t("Interface language")}
+          className="segmented-control w-full"
         >
-          <ToggleGroup
-            type="single"
-            value={locale}
-            onValueChange={(value) => {
-              if (value === "de" || value === "en") ctrl.setLocale(value);
-            }}
-            aria-label={t("Interface language")}
-            className="segmented-control w-full"
-          >
-            <ToggleGroupItem value="de" aria-label={t("Switch interface to German")} className="h-9 px-3 text-xs">
-              Deutsch
-            </ToggleGroupItem>
-            <ToggleGroupItem value="en" aria-label={t("Switch interface to English")} className="h-9 px-3 text-xs">
-              English
-            </ToggleGroupItem>
-          </ToggleGroup>
-        </SettingLine>
+          <ToggleGroupItem value="de" aria-label={t("Switch interface to German")} className="h-9 px-3 text-xs">
+            Deutsch
+          </ToggleGroupItem>
+          <ToggleGroupItem value="en" aria-label={t("Switch interface to English")} className="h-9 px-3 text-xs">
+            English
+          </ToggleGroupItem>
+        </ToggleGroup>
+      </SettingLine>
 
-        <SettingLine
-          id="setting-detect"
-          label={t("Auto-detect language")}
-          description={t("Let the provider infer spoken language.")}
-        >
-          <Switch
-            aria-label={t("Auto-detect language")}
-            checked={language === "auto"}
-            onCheckedChange={(enabled) => void ctrl.handleLanguageChange(enabled ? "auto" : "en")}
-          />
-        </SettingLine>
-
-        <SettingLine
-          id="setting-language"
-          label={t("Preferred language")}
-          description={t("Used when auto-detect is off.")}
-        >
-          <LanguagePicker ctrl={ctrl} />
-        </SettingLine>
-      </div>
+      <SettingLine
+        id="setting-language"
+        label={t("Transcription language")}
+        description={t("With auto-detect, your provider identifies the spoken language.")}
+      >
+        <LanguagePicker ctrl={ctrl} />
+      </SettingLine>
     </SectionPanel>
   );
 }

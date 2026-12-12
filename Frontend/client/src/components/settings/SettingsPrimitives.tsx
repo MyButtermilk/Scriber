@@ -22,6 +22,7 @@ import {
   credentialAnchor,
   META_MUSE_SPARK_CONTRIBUTOR_MODEL,
   PROVIDER_ICON_PATHS,
+  LANGUAGE_OPTIONS,
   SONIOX_DATA_RESIDENCY_URL,
   SONIOX_REGION_SUPPORT_URL,
   hasValue,
@@ -56,7 +57,7 @@ export function ApiKeyLink({ helpKey, children }: { helpKey: ApiKeyHelpKey; chil
 }
 
 export function LanguageFlag({ value, className }: { value: string; className?: string }) {
-  if (value === "auto") {
+  if (value === "auto" || !LANGUAGE_OPTIONS.some((option) => option.value === value)) {
     return (
       <span className={cn("language-flag-icon", className)} aria-hidden="true">
         <Globe className="globe-svg" />

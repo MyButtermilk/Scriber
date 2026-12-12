@@ -94,7 +94,7 @@ export const settingsTranslations = {
   "Native speaker labels and approximate turn timestamps. Maximum 10 minutes per recording.":
     "Native Sprechertrennung und ungefähre Zeitstempel je Äußerung. Maximal 10 Minuten pro Aufnahme.",
   // Languages and shared settings states.
-  "Auto-detect": "Automatisch erkennen",
+  "Auto-detect": "Automatisch",
   German: "Deutsch",
   Spanish: "Spanisch",
   French: "Französisch",
@@ -893,14 +893,11 @@ export const settingsTranslations = {
   "Remind tomorrow": "Morgen erinnern",
   "Skip version": "Version überspringen",
   "Release notes": "Versionshinweise",
-  "Auto-detect or choose a preferred transcription language.":
-    "Transkriptionssprache automatisch erkennen oder eine bevorzugte Sprache auswählen.",
-  "Auto-detect language": "Sprache automatisch erkennen",
-  "Let the provider infer spoken language.": "Der Anbieter erkennt die gesprochene Sprache.",
-  "Preferred language": "Bevorzugte Sprache",
-  "Used when auto-detect is off.": "Wird verwendet, wenn die automatische Erkennung deaktiviert ist.",
-  "Select default transcription language": "Standard-Transkriptionssprache auswählen",
-  "Select {{language}} as default transcription language": "{{language}} als Standard-Transkriptionssprache auswählen",
+  "Choose the interface and spoken languages separately.":
+    "Oberfläche und gesprochene Sprache lassen sich getrennt einstellen.",
+  "Transcription language": "Transkriptionssprache",
+  "With auto-detect, your provider identifies the spoken language.":
+    "Mit „Automatisch“ erkennt dein Anbieter die gesprochene Sprache.",
 
   // Voice enrollment and destructive confirmations.
   "Teach Scriber a voice": "Scriber eine Stimme beibringen",

@@ -82,8 +82,6 @@ export const coreTranslations = {
   "Skip to main content": "Zum Hauptinhalt springen",
   "Switch interface to English": "Oberfläche auf Englisch umstellen",
   "Switch interface to German": "Oberfläche auf Deutsch umstellen",
-  "The interface language applies immediately and is saved on this device.":
-    "Die Oberflächensprache wird sofort angewendet und auf diesem Gerät gespeichert.",
   "The rest of Scriber is still available. Try opening this section again.":
     "Der Rest von Scriber ist weiterhin verfügbar. Versuche, diesen Bereich erneut zu öffnen.",
   "The page you requested does not exist or may have moved.":
