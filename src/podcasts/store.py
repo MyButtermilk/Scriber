@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
+import unicodedata
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from src.podcasts.feeds import PodcastError, PodcastFeed
+from src.runtime.paths import database_path
 
 # A ready episode is unread until its transcript is opened or its audio played.
 _UNREAD = "status='completed' AND read_at='' AND played_at=''"
 _NEEDS_ATTENTION = f"(seen_at='' OR ({_UNREAD}))"
 MAX_SEEN_BATCH = 200
+
+
+def _search_key(value: str) -> str:
+    # SQLite's built-in lower() and NOCASE only fold ASCII.
+    return unicodedata.normalize("NFC", value).casefold()
 
 
 def now_iso() -> str:
@@ -296,18 +303,68 @@ class PodcastStore:
             return [dict(row) for row in con.execute("SELECT * FROM episodes WHERE status='completed'")]
 
     def episodes(
-        self, subscription_id: str, *, offset: int = 0, limit: int = 50, unread_only: bool = False
+        self,
+        subscription_id: str | None,
+        *,
+        offset: int = 0,
+        limit: int = 50,
+        unread_only: bool = False,
+        query: str = "",
+        transcript_only: bool = False,
     ) -> dict[str, Any]:
-        # Seeing an episode never removes it from the unread view; reading or playing does.
-        condition = f"subscription_id=? AND {_UNREAD}" if unread_only else "subscription_id=?"
-        with self._connect() as con:
+        if not self.path.is_file():
+            return {"items": [], "total": 0}
+        uri = self.path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as con:
+            con.row_factory = sqlite3.Row
+            conditions = []
+            params: dict[str, Any] = {"limit": limit, "offset": offset}
+            if subscription_id is not None:
+                conditions.append("e.subscription_id=:subscription")
+                params["subscription"] = subscription_id
+            if unread_only:
+                # Seeing an episode never removes it from the unread view.
+                conditions.append(_UNREAD)
+            if query:
+                con.create_function("podcast_casefold", 1, _search_key, deterministic=True)
+                params["query"] = _search_key(query)
+                conditions.append("""(e.subscription_id IN (
+                    SELECT id FROM subscriptions WHERE instr(podcast_casefold(title), :query)
+                ) OR instr(podcast_casefold(e.title), :query))""")
+            if transcript_only:
+                # An attempt ID is reserved before admission. Confirm a durable,
+                # still-present text even if its subsequent summary failed.
+                history = database_path()
+                if not history.is_file():
+                    return {"items": [], "total": 0}
+                con.execute("ATTACH DATABASE ? AS history", (history.absolute().as_uri() + "?mode=ro",))
+                conditions.append("""e.transcript_id<>'' AND EXISTS (
+                    SELECT 1 FROM history.transcripts t WHERE t.id=e.transcript_id
+                    AND t.type='file' AND t.status='completed' AND t.step IS NOT 'Deleting'
+                )""")
+            if not conditions:
+                raise PodcastError("Choose a podcast, enter a search term or select a filter.")
+            source = "FROM episodes e JOIN subscriptions s ON s.id=e.subscription_id WHERE " + " AND ".join(conditions)
+            order = "ORDER BY e.published_at DESC, e.discovered_at DESC, e.id DESC"
+            # Match once on a single snapshot. Only the requested page needs
+            # descriptions and media metadata. Keep the count even past the last page.
             rows = con.execute(
-                f"SELECT * FROM episodes WHERE {condition} "
-                "ORDER BY published_at DESC, discovered_at DESC LIMIT ? OFFSET ?",
-                (subscription_id, limit, offset),
+                f"""
+                WITH matches AS MATERIALIZED (
+                    SELECT e.id, e.published_at, e.discovered_at {source}
+                ), page AS (
+                    SELECT e.id FROM matches e {order} LIMIT :limit OFFSET :offset
+                )
+                SELECT e.*, counts.total FROM (SELECT COUNT(*) total FROM matches) counts
+                LEFT JOIN page ON TRUE LEFT JOIN episodes e ON e.id=page.id
+                {order}
+                """,
+                params,
             ).fetchall()
-            total = con.execute(f"SELECT COUNT(*) FROM episodes WHERE {condition}", (subscription_id,)).fetchone()[0]
-            return {"items": [dict(row) for row in rows], "total": total}
+            items = [dict(row) for row in rows if row["id"] is not None]
+            for item in items:
+                del item["total"]
+            return {"items": items, "total": rows[0]["total"]}
 
     def mark_seen(self, identifiers: list[str]) -> int:
         """Record that the user has seen these episodes in their list."""

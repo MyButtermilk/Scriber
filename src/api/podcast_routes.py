@@ -36,6 +36,10 @@ class PodcastServicePort(Protocol):
 
     async def episodes(self, identifier: str, *, offset: int = 0, unread_only: bool = False) -> dict[str, Any]: ...
 
+    async def search_episodes(
+        self, identifier: str | None, *, query: str, episode_filter: str, offset: int
+    ) -> dict[str, Any]: ...
+
     async def mark_seen(self, identifiers: list[str]) -> int: ...
 
     async def set_episode_progress(
@@ -60,7 +64,15 @@ class PodcastServicePort(Protocol):
 
 
 APP_PODCASTS: web.AppKey[PodcastServicePort] = web.AppKey("podcasts", PodcastServicePort)
+_LAZY_PODCASTS: web.AppKey[Callable[[bool], PodcastServicePort]] = web.AppKey("lazy_podcasts")
 _ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _service(request: web.Request, *, start: bool = True) -> PodcastServicePort:
+    running = request.app.get(APP_PODCASTS)
+    if running is not None:
+        return running
+    return request.app[_LAZY_PODCASTS](start)
 
 
 def _id(request: web.Request) -> str:
@@ -158,20 +170,20 @@ def _episode(row: dict[str, Any]) -> dict[str, Any]:
 
 
 async def podcast_library(request: web.Request) -> web.Response:
-    result = await request.app[APP_PODCASTS].library()
+    result = await _service(request).library()
     result["subscriptions"] = [_subscription(row) for row in result["subscriptions"]]
     return web.json_response(result)
 
 
 async def podcast_search(request: web.Request) -> web.Response:
-    return web.json_response({"items": await request.app[APP_PODCASTS].search(request.query.get("q", ""))})
+    return web.json_response({"items": await _service(request).search(request.query.get("q", ""))})
 
 
 async def podcast_subscribe(request: web.Request) -> web.Response:
     body = await _body(request, {"feedUrl", "autoProcess"})
     if not isinstance(body.get("feedUrl"), str) or type(body.get("autoProcess", True)) is not bool:
         raise PodcastError("Provide a feed URL and a valid automatic-processing preference.")
-    identifier = await request.app[APP_PODCASTS].subscribe(body["feedUrl"], auto_process=body.get("autoProcess", True))
+    identifier = await _service(request).subscribe(body["feedUrl"], auto_process=body.get("autoProcess", True))
     return web.json_response({"id": identifier}, status=201)
 
 
@@ -179,13 +191,13 @@ async def podcast_subscription_update(request: web.Request) -> web.Response:
     body = await _body(request, {"autoProcess"})
     if type(body.get("autoProcess")) is not bool:
         raise PodcastError("Provide a valid automatic-processing preference.")
-    if not await request.app[APP_PODCASTS].set_subscription(_id(request), auto_process=body["autoProcess"]):
+    if not await _service(request).set_subscription(_id(request), auto_process=body["autoProcess"]):
         raise web.HTTPNotFound()
     return web.json_response({"ok": True})
 
 
 async def podcast_unsubscribe(request: web.Request) -> web.Response:
-    if not await request.app[APP_PODCASTS].unsubscribe(_id(request)):
+    if not await _service(request).unsubscribe(_id(request)):
         raise web.HTTPNotFound()
     return web.json_response({"ok": True})
 
@@ -200,9 +212,28 @@ async def podcast_episodes(request: web.Request) -> web.Response:
     view = request.query.get("view", "all")
     if view not in {"all", "unread"}:
         raise PodcastError("Invalid episode filter.")
-    result = await request.app[APP_PODCASTS].episodes(_id(request), offset=offset, unread_only=view == "unread")
-    result["items"] = [_episode(row) for row in result["items"]]
-    return web.json_response(result)
+    if "id" in request.match_info and "q" not in request.query and "filter" not in request.query:
+        result = await _service(request).episodes(_id(request), offset=offset, unread_only=view == "unread")
+        result["items"] = [_episode(row) for row in result["items"]]
+        return web.json_response(result)
+
+    identifier = _id(request) if "id" in request.match_info else request.query.get("subscription")
+    if identifier is not None and not _ID.fullmatch(identifier):
+        raise PodcastError("Invalid podcast subscription.")
+    query = request.query.get("q", "").strip()
+    if len(query) > 500:
+        raise PodcastError("Episode search query is too long.")
+    episode_filter = request.query.get("filter", view)
+    if episode_filter not in {"all", "transcript", "unread"} or ("view" in request.query and view != episode_filter):
+        raise PodcastError("Invalid episode filter.")
+    if identifier is None and not query and episode_filter == "all":
+        raise PodcastError("Choose a podcast, enter a search term or select a filter.")
+    # Local title searches must not wake a dormant feed checker or queue.
+    result = await _service(request, start=False).search_episodes(
+        identifier, query=query, episode_filter=episode_filter, offset=offset
+    )
+    result["items"] = [{**_episode(row), "subscriptionId": row["subscription_id"]} for row in result["items"]]
+    return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
 async def podcast_episodes_seen(request: web.Request) -> web.Response:
@@ -215,14 +246,14 @@ async def podcast_episodes_seen(request: web.Request) -> web.Response:
         or not all(isinstance(value, str) and _ID.fullmatch(value) for value in identifiers)
     ):
         raise PodcastError("Provide the episode IDs that were shown.")
-    return web.json_response({"updated": await request.app[APP_PODCASTS].mark_seen(identifiers)})
+    return web.json_response({"updated": await _service(request).mark_seen(identifiers)})
 
 
 async def podcast_episode_progress(request: web.Request) -> web.Response:
     body = await _body(request, {"read", "played"})
     if not body or any(type(value) is not bool for value in body.values()):
         raise PodcastError("Provide a valid read or played state.")
-    updated = await request.app[APP_PODCASTS].set_episode_progress(
+    updated = await _service(request).set_episode_progress(
         _id(request), read=body.get("read"), played=body.get("played")
     )
     if not updated:
@@ -231,15 +262,15 @@ async def podcast_episode_progress(request: web.Request) -> web.Response:
 
 
 async def podcast_subscription_read(request: web.Request) -> web.Response:
-    return web.json_response({"updated": await request.app[APP_PODCASTS].mark_subscription_read(_id(request))})
+    return web.json_response({"updated": await _service(request).mark_subscription_read(_id(request))})
 
 
 async def podcast_transcript_read(request: web.Request) -> web.Response:
-    return web.json_response({"updated": await request.app[APP_PODCASTS].mark_transcript_read(_id(request))})
+    return web.json_response({"updated": await _service(request).mark_transcript_read(_id(request))})
 
 
 async def podcast_transcript_episode(request: web.Request) -> web.Response:
-    episode = await request.app[APP_PODCASTS].episode_for_transcript(_id(request))
+    episode = await _service(request).episode_for_transcript(_id(request))
     if episode is None:
         return web.json_response({"episode": None})
     return web.json_response(
@@ -254,18 +285,18 @@ async def podcast_transcript_episode(request: web.Request) -> web.Response:
 
 
 async def podcast_queue(request: web.Request) -> web.Response:
-    if not await request.app[APP_PODCASTS].queue(_id(request)):
+    if not await _service(request).queue(_id(request)):
         return web.json_response({"message": "This episode is already queued or processed."}, status=409)
     return web.json_response({"ok": True}, status=202)
 
 
 async def podcast_refresh(request: web.Request) -> web.Response:
-    await request.app[APP_PODCASTS].request_refresh()
+    await _service(request).request_refresh()
     return web.json_response({"ok": True}, status=202)
 
 
 async def podcast_audio(request: web.Request) -> web.StreamResponse:
-    upstream = await request.app[APP_PODCASTS].open_audio(_id(request), range_header=request.headers.get("Range"))
+    upstream = await _service(request).open_audio(_id(request), range_header=request.headers.get("Range"))
     if upstream is None:
         raise web.HTTPNotFound()
     response = web.StreamResponse(status=upstream.status)
@@ -305,7 +336,7 @@ def artwork_version(url: str) -> str:
 async def podcast_artwork(request: web.Request) -> web.Response:
     # Covers arrive through the authenticated local backend because the
     # desktop CSP only admits same-origin and loopback images.
-    found = await request.app[APP_PODCASTS].artwork(_id(request))
+    found = await _service(request).artwork(_id(request))
     if found is None:
         raise web.HTTPNotFound()
     payload, content_type = found
@@ -322,7 +353,7 @@ async def podcast_artwork(request: web.Request) -> web.Response:
 
 
 async def podcast_remove_download(request: web.Request) -> web.Response:
-    if not await request.app[APP_PODCASTS].remove_download(_id(request)):
+    if not await _service(request).remove_download(_id(request)):
         raise web.HTTPNotFound()
     return web.json_response({"ok": True})
 
@@ -360,28 +391,33 @@ def register_podcast_routes(
     # Construction is deferred until the aiohttp lifecycle starts (or until the
     # first podcast request when should_start_immediately() returns False);
     # create_app remains safe with narrow route fakes and does no disk or network work.
-    def ensure_service(application: web.Application) -> PodcastServicePort:
-        service = application.get(APP_PODCASTS)
+    service: PodcastServicePort | None = None
+    started = False
+
+    def ensure_service(start: bool) -> PodcastServicePort:
+        nonlocal service, started
         if service is None:
             service = factory()
-            application[APP_PODCASTS] = service
+        if start and not started:
             service.start()
+            started = True
         return service
 
     async def lifecycle(application: web.Application):
         if should_start_immediately is None or should_start_immediately():
-            ensure_service(application)
+            application[APP_PODCASTS] = ensure_service(True)
+        else:
+            # Install the resolver before aiohttp freezes application state.
+            application[_LAZY_PODCASTS] = ensure_service
         try:
             yield
         finally:
-            service = application.get(APP_PODCASTS)
             if service is not None:
                 await service.close()
 
     def guarded(handler):
         async def call(request: web.Request):
             try:
-                ensure_service(request.app)
                 return await handler(request)
             except PodcastError as exc:
                 return _failure_response(request, exc, message=str(exc), status=400)
@@ -412,6 +448,7 @@ def register_podcast_routes(
     app.router.add_delete("/api/podcasts/subscriptions/{id}", guarded(podcast_unsubscribe))
     app.router.add_get("/api/podcasts/subscriptions/{id}/episodes", guarded(podcast_episodes))
     app.router.add_post("/api/podcasts/subscriptions/{id}/read", guarded(podcast_subscription_read))
+    app.router.add_get("/api/podcasts/episodes", guarded(podcast_episodes))
     app.router.add_post("/api/podcasts/episodes/seen", guarded(podcast_episodes_seen))
     app.router.add_patch("/api/podcasts/episodes/{id}", guarded(podcast_episode_progress))
     app.router.add_post("/api/podcasts/episodes/{id}/queue", guarded(podcast_queue))

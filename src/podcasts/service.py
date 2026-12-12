@@ -191,6 +191,21 @@ class PodcastService:
         await self._ensure_ready()
         return await asyncio.to_thread(self._store.episodes, identifier, offset=offset, unread_only=unread_only)
 
+    async def search_episodes(
+        self, identifier: str | None, *, query: str, episode_filter: str, offset: int
+    ) -> dict[str, Any]:
+        # A local search must not trigger recovery or completed-audio cleanup.
+        if self._closed:
+            raise PodcastError("Podcast processing is shutting down.")
+        return await asyncio.to_thread(
+            self._store.episodes,
+            identifier,
+            offset=offset,
+            query=query,
+            unread_only=episode_filter == "unread",
+            transcript_only=episode_filter == "transcript",
+        )
+
     async def mark_seen(self, identifiers: list[str]) -> int:
         await self._ensure_ready()
         return await to_thread_cancellation_barrier(self._store.mark_seen, identifiers)
