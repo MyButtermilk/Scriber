@@ -2,6 +2,7 @@ import type { TranslationCatalog } from "@/i18n/types";
 
 export const componentTranslations = {
   Actions: "Aktionen",
+  "Could not load the German interface.": "Die deutsche Oberfläche konnte nicht geladen werden.",
   "Help with {{setting}}": "Hilfe zu {{setting}}",
   "Pause playback": "Wiedergabe pausieren",
   "Try stopping again": "Erneut stoppen",

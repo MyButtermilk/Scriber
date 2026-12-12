@@ -344,6 +344,25 @@ function FrontendPerformanceFlushBridge() {
   return null;
 }
 
+function LocaleLoadNotice() {
+  const { t, setLocale, localeLoadFailed } = useI18n();
+  useEffect(() => {
+    if (!localeLoadFailed) return;
+    const label = t("Try again");
+    const notice = toast({
+      title: t("Could not load the German interface."),
+      action: (
+        <ToastAction altText={label} onClick={() => setLocale("de")}>
+          {label}
+        </ToastAction>
+      ),
+      variant: "destructive",
+    });
+    return notice.dismiss;
+  }, [localeLoadFailed, setLocale, t]);
+  return null;
+}
+
 function App() {
   const [backendBaseReady, setBackendBaseReady] = useState(isInitialBackendAccessReady);
 
@@ -372,6 +391,7 @@ function App() {
       <QueryClientProvider client={queryClient}>
         <BackendStatusProvider>
           <Toaster />
+          <LocaleLoadNotice />
           <RuntimeShell />
         </BackendStatusProvider>
       </QueryClientProvider>
