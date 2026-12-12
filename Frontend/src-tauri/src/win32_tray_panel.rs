@@ -46,8 +46,8 @@ mod imp {
         build_layout, hit_test_layout, icon_glyph, palette_for_theme, panel_scale,
         render_panel_chrome, restore_text_alpha, shortcut_badge_rect, CopyState, HoverTarget,
         Navigation, PanelDrawContext, PanelLayout, RecentState, RowIcon, RowVariant,
-        TrayPanelModel, TrayPanelRecentItem, TrayPanelView, CHEVRON_RIGHT_GLYPH, LOGICAL_WIDTH,
-        PAD_X, PAD_Y, SHADOW_PAD,
+        TrayPanelModel, TrayPanelRecentItem, TrayPanelView, CARD_INSET, CHEVRON_RIGHT_GLYPH,
+        LOGICAL_WIDTH, SHADOW_PAD,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -283,7 +283,7 @@ mod imp {
             f_title,
             pal.text_primary,
             "Scriber",
-            text_rect(PAD_X + 43.0, PAD_Y, 129.0, PAD_Y + 40.0),
+            text_rect(CARD_INSET + 43.0, CARD_INSET, 129.0, CARD_INSET + 40.0),
             row_flags,
         );
         if !model.app_version.is_empty() {
@@ -295,9 +295,9 @@ mod imp {
                 &ver,
                 text_rect(
                     131.0,
-                    PAD_Y + 2.0,
-                    LOGICAL_WIDTH - PAD_X - 115.0,
-                    PAD_Y + 40.0,
+                    CARD_INSET + 2.0,
+                    LOGICAL_WIDTH - CARD_INSET - 115.0,
+                    CARD_INSET + 40.0,
                 ),
                 row_flags,
             );
@@ -308,10 +308,10 @@ mod imp {
             pal.text_primary,
             model.status_label(),
             text_rect(
-                LOGICAL_WIDTH - PAD_X - 90.0,
-                PAD_Y,
-                LOGICAL_WIDTH - PAD_X,
-                PAD_Y + 40.0,
+                LOGICAL_WIDTH - CARD_INSET - 90.0,
+                CARD_INSET,
+                LOGICAL_WIDTH - CARD_INSET,
+                CARD_INSET + 40.0,
             ),
             row_flags,
         );
@@ -343,7 +343,7 @@ mod imp {
                     RECT {
                         left: ox + ((bx + bw + 8.0) * s).round() as i32,
                         top: oy + (by * s).round() as i32,
-                        right: ox + ((LOGICAL_WIDTH - PAD_X - 38.0) * s).round() as i32,
+                        right: ox + ((LOGICAL_WIDTH - CARD_INSET - 38.0) * s).round() as i32,
                         bottom: oy + ((by + bh) * s).round() as i32,
                     },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,

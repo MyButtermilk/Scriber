@@ -9,9 +9,9 @@ use crate::TrayMeetingState;
 
 pub const LOGICAL_WIDTH: f32 = 344.0;
 pub const SHADOW_PAD: f32 = 12.0;
-pub const CARD_RADIUS: f32 = 18.0;
-pub const PAD_X: f32 = 12.0;
-pub const PAD_Y: f32 = 11.0;
+pub const CARD_INSET: f32 = 11.0;
+const ROW_RADIUS: f32 = 9.0;
+const CARD_RADIUS: f32 = ROW_RADIUS + CARD_INSET;
 pub const HEADER_H: f32 = 48.0;
 pub const CHEVRON_RIGHT_GLYPH: &str = "\u{E76C}";
 
@@ -353,9 +353,9 @@ impl PanelRow {
             shortcut: String::new(),
             trailing_chevron: false,
             enabled: true,
-            x: PAD_X,
+            x: CARD_INSET,
             y: 0.0,
-            w: LOGICAL_WIDTH - 2.0 * PAD_X,
+            w: LOGICAL_WIDTH - 2.0 * CARD_INSET,
             h: 0.0,
         }
     }
@@ -661,7 +661,7 @@ pub fn panel_scale(dpi_scale: f32, width: i32, height: i32) -> f32 {
 }
 
 pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView, max_height: f32) -> PanelLayout {
-    let top = PAD_Y + HEADER_H;
+    let top = CARD_INSET + HEADER_H;
     let available = max_height.max(MIN_CARD_HEIGHT);
     let mut layout = PanelLayout {
         width: LOGICAL_WIDTH,
@@ -674,9 +674,9 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView, max_height: f32
     match view {
         TrayPanelView::Main => {
             layout.rows = main_actions(model);
-            let footer_y = layout.height - PAD_Y - 36.0;
+            let footer_y = layout.height - CARD_INSET - 36.0;
             let footer_idx = layout.rows.len() - 2;
-            let footer_w = (LOGICAL_WIDTH - PAD_X * 2.0 - 4.0) / 2.0;
+            let footer_w = (LOGICAL_WIDTH - CARD_INSET * 2.0 - 4.0) / 2.0;
             for (i, row) in layout.rows[footer_idx..].iter_mut().enumerate() {
                 row.x += i as f32 * (footer_w + 4.0);
                 row.w = footer_w;
@@ -701,14 +701,15 @@ pub fn build_layout(model: &TrayPanelModel, view: TrayPanelView, max_height: f32
             layout.dividers.push(footer_y - GROUP_GAP * 0.5);
         }
         TrayPanelView::Recent => {
-            layout.back_rect = Some((PAD_X, top, 32.0, 32.0));
-            layout.refresh_rect = Some((LOGICAL_WIDTH - PAD_X - 32.0, top, 32.0, 32.0));
+            layout.back_rect = Some((CARD_INSET, top, 32.0, 32.0));
+            layout.refresh_rect = Some((LOGICAL_WIDTH - CARD_INSET - 32.0, top, 32.0, 32.0));
             layout.dividers.push(top + 39.0);
             let start = top + 46.0;
             layout.rows = recent_actions(model);
             let count = layout.rows.len() as f32;
-            layout.height = (start + count * 51.0 + PAD_Y).clamp(195.0, available);
-            let step = ((layout.height - PAD_Y - start) / count).min(60.0);
+            layout.height = (start + count * 51.0 + CARD_INSET).clamp(195.0, available);
+            // Row gaps separate neighbours. Leave only the card inset below the last row.
+            let step = ((layout.height - CARD_INSET - start + ROW_GAP) / count).min(60.0);
             for (idx, row) in layout.rows.iter_mut().enumerate() {
                 row.set_rect(start + idx as f32 * step, step - ROW_GAP);
             }
@@ -951,13 +952,19 @@ impl<'a> DibCanvas<'a> {
 /// ClearType clears the alpha byte of touched pixels. All text rectangles
 /// lie fully inside the opaque card, so no full-surface alpha copy is needed.
 pub fn restore_text_alpha(buf: &mut [u8], width: usize, height: usize, scale: f32) {
-    let x = ((SHADOW_PAD + PAD_X - 1.0) * scale).floor() as usize;
-    let y = ((SHADOW_PAD + PAD_Y - 1.0) * scale).floor() as usize;
-    if width <= 2 * x || height <= 2 * y {
+    let inset = ((SHADOW_PAD + CARD_INSET - 1.0) * scale).floor() as usize;
+    if width <= 2 * inset || height <= 2 * inset {
         return;
     }
-    for row in buf.chunks_exact_mut(width * 4).take(height - y).skip(y) {
-        for alpha in row[x * 4 + 3..(width - x) * 4].iter_mut().step_by(4) {
+    for row in buf
+        .chunks_exact_mut(width * 4)
+        .take(height - inset)
+        .skip(inset)
+    {
+        for alpha in row[inset * 4 + 3..(width - inset) * 4]
+            .iter_mut()
+            .step_by(4)
+        {
             *alpha = 255;
         }
     }
@@ -1054,7 +1061,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
     }
     let mut canvas = DibCanvas { buf, w, h };
 
-    let logo_center = (ox + (PAD_X + 19.0) * s, oy + (PAD_Y + 20.0) * s);
+    let logo_center = (ox + (CARD_INSET + 19.0) * s, oy + (CARD_INSET + 20.0) * s);
     canvas.blit_app_logo(logo_center, 35.0 * s);
 
     let status_rgb = if ctx.model.recording_mode == "initializing" {
@@ -1071,16 +1078,16 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         pal.accent
     };
     let center = (
-        ox + (LOGICAL_WIDTH - PAD_X - 101.0) * s,
-        oy + (PAD_Y + 20.0) * s,
+        ox + (LOGICAL_WIDTH - CARD_INSET - 101.0) * s,
+        oy + (CARD_INSET + 20.0) * s,
     );
     canvas.draw_circle(center, 7.0 * s, status_rgb, 0.12);
     canvas.draw_circle(center, 3.5 * s, status_rgb, 1.0);
 
     for div_y in &ctx.layout.dividers {
         let py = (oy + *div_y * s).round() as i32;
-        let x0 = (ox + PAD_X * s).round() as i32;
-        let x1 = (ox + card_w - PAD_X * s).round().max(x0 as f32) as i32;
+        let x0 = (ox + CARD_INSET * s).round() as i32;
+        let x1 = (ox + card_w - CARD_INSET * s).round().max(x0 as f32) as i32;
         for x in x0..x1 {
             canvas.blend_px(x, py, pal.divider, 1.0);
         }
@@ -1090,7 +1097,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         if ctx.hover == HoverTarget::Back {
             canvas.fill_rounded_rect(
                 (ox + bx * s, oy + by * s, bw * s, bh * s),
-                9.0 * s,
+                ROW_RADIUS * s,
                 pal.row_hover,
                 1.0,
             );
@@ -1100,7 +1107,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         if ctx.hover == HoverTarget::Refresh {
             canvas.fill_rounded_rect(
                 (ox + rx * s, oy + ry * s, rw * s, rh * s),
-                9.0 * s,
+                ROW_RADIUS * s,
                 pal.row_hover,
                 1.0,
             );
@@ -1114,7 +1121,7 @@ pub fn render_panel_chrome(buf: &mut [u8], w: i32, h: i32, ctx: &PanelDrawContex
         let rw = row.w * s;
         let rh = row.h * s;
         if let Some(bg) = row.background(is_hovered, pal) {
-            canvas.fill_rounded_rect((rx, ry, rw, rh), 9.0 * s, bg, 1.0);
+            canvas.fill_rounded_rect((rx, ry, rw, rh), ROW_RADIUS * s, bg, 1.0);
         }
 
         if let Some((bx, by, bw, bh)) = shortcut_badge_rect(row, s) {
@@ -1220,6 +1227,12 @@ mod tests {
                     let layout = build_layout(&model, view, budget);
                     assert!(((layout.height + SHADOW_PAD * 2.0) * scale).round() <= height as f32);
                     assert!(((layout.width + SHADOW_PAD * 2.0) * scale).round() <= width as f32);
+                    let last = layout.rows.last().unwrap();
+                    let right_gap = layout.width - last.x - last.w;
+                    let bottom_gap = layout.height - last.y - last.h;
+                    for gap in [right_gap, bottom_gap] {
+                        assert!((CARD_RADIUS - ROW_RADIUS - gap).abs() * scale < 0.001);
+                    }
                     for (index, row) in layout.rows.iter().enumerate() {
                         assert!(row.h >= 24.0, "target too short for {}", row.action);
                         assert!(row.x >= 0.0 && row.x + row.w <= layout.width);

@@ -157,6 +157,7 @@ class FrontendSmokeBackend:
         }
         self.live_mic_controls: list[str] = []
         self.live_mic_stop_targets: list[str | None] = []
+        self.live_mic_stop_received = asyncio.Event()
         self.live_mic_state_reads = 0
         self.runtime_logs_deleted = False
         self.support_bundle_count = 0
@@ -2130,6 +2131,7 @@ class FrontendSmokeBackend:
         self.live_mic_controls.append("stop")
         payload = await request.json() if request.can_read_body else {}
         self.live_mic_stop_targets.append(payload.get("expectedSessionId"))
+        self.live_mic_stop_received.set()
         if self.live_mic_state["listening"]:
             self.live_mic_state.update(listening=False, recordingState="finalizing", transcribing=True)
         self.live_mic_state["micStartPending"] = False
@@ -9363,7 +9365,16 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   const body = document.querySelector('.tray-panel-body');
   const labelOverflow = [...document.querySelectorAll('.tray-panel-actions .tray-action-label, .tray-panel-footer .tray-action-label, kbd')]
     .filter(label => label.scrollWidth > label.clientWidth + 1);
-  const surface = getComputedStyle(document.querySelector('.tray-panel-surface')).backgroundColor;
+  const pane = document.querySelector('.tray-panel-surface');
+  const edge = pane.querySelector('.tray-panel-error') ?? pane.querySelector('.tray-panel-footer button:last-child');
+  const panel = getComputedStyle(pane);
+  const surface = panel.backgroundColor;
+  let aligned=true;
+  if (edge) {
+    const outer=pane.getBoundingClientRect(), inner=edge.getBoundingClientRect();
+    const inset=parseFloat(panel.borderRadius)-parseFloat(getComputedStyle(edge).borderRadius);
+    aligned=Math.abs(outer.bottom-inner.bottom-inset)<0.25 && Math.abs(outer.right-inner.right-inset)<0.25;
+  }
   const [red,green,blue] = surface.match(/[\d.]+/g).map(Number);
   const clipped = buttons.filter(button=>{
     const box = button.getBoundingClientRect();
@@ -9372,7 +9383,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
       box.height<24 || box.width<24 || (!button.disabled && !button.contains(center));
   });
   const {pageErrors,unhandledRejections}=window.__scriberSmoke;
-  return {count:buttons.length, width:innerWidth,height:innerHeight,
+  return {aligned, count:buttons.length, width:innerWidth,height:innerHeight,
     labelOverflow:labelOverflow.map(item=>item.innerText),darkSurface:(red+green+blue)/3<128,
     installerEnabled:!!document.querySelector('.tray-panel-update:enabled'),
     theme:document.documentElement.classList.contains('dark')?'dark':'light',locale:document.documentElement.lang,
@@ -9382,6 +9393,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
 """)
             state["ok"] = (
                 state["count"] == count
+                and state["aligned"]
                 and state["height"] == height
                 and state["theme"] == theme
                 and state["locale"] == locale
@@ -9620,6 +9632,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
     await arrive("/?overlay=1&shellFixture=1", ".native-recording-pill[data-visualizer-style=blue_wave] button")
     await click_page_coordinates(cdp, x=38, y=36)
     await click_page_coordinates(cdp, x=38, y=36)
+    await asyncio.wait_for(backend.live_mic_stop_received.wait(), timeout=args.page_timeout_sec)
     for busy in (True, False):
         name = "stopping" if busy else "stop-retry"
         icon = ".native-dictation-progress" if busy else ".native-stop-icon"
@@ -9633,7 +9646,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
               if (!icon || !status) return {{ok:false}};
               const rect=pill.getBoundingClientRect(), button=pill.querySelector('button');
               return {{ok:button.getAttribute('aria-disabled')==='{str(busy).lower()}',
-                centered:icon.left+icon.width/2===rect.left+22 && icon.top+icon.height/2===rect.top+22,
+                centerOffset:Math.hypot(icon.left+icon.width/2-rect.left-22, icon.top+icon.height/2-rect.top-22),
                 clipped:status.scrollWidth>status.clientWidth+1, label:status.textContent,
                 hasCanvas:!!pill.querySelector('canvas'), hit:button.contains(document.elementFromPoint(38,36))}};
             }})()""",
@@ -9641,8 +9654,9 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
         feedback["screenshot"] = await capture_page_screenshot(
             cdp, output_dir=output, label=f"overlay-{name}-{args.layout}", reset_scroll=False
         )
+        # Rotation can round the transformed DOMRect by a fraction of a layout unit.
         feedback["ok"] = (
-            feedback["centered"]
+            feedback["centerOffset"] < 0.001
             and feedback["hit"]
             and feedback["label"]
             and not feedback["clipped"]
@@ -9650,7 +9664,10 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             and backend.live_mic_stop_targets == [owner]
         )
         samples.append({"route": f"overlay-{name}", **feedback})
+    # The pending state is optimistic. Only the server can confirm receipt.
+    backend.live_mic_stop_received.clear()
     await click_page_coordinates(cdp, x=132, y=34)
+    await asyncio.wait_for(backend.live_mic_stop_received.wait(), timeout=args.page_timeout_sec)
     await wait_for_interaction_state(
         cdp,
         label="explicit-stop-retry",
