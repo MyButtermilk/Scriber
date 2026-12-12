@@ -80,6 +80,50 @@
   accent-color: hsl(var(--primary));
 }
 
+.audio-track[data-scrubbing="true"] span:first-child {
+  color: hsl(var(--primary));
+  font-weight: 600;
+}
+
+@media (forced-colors: none) {
+  @supports selector(input::-webkit-slider-thumb) {
+    .audio-track input[type="range"] {
+      appearance: none;
+      background: transparent;
+      touch-action: pan-y;
+    }
+
+    .audio-track input::-webkit-slider-runnable-track {
+      height: 6px;
+      border-radius: 6px;
+      background: linear-gradient(
+        to right,
+        hsl(var(--primary)) var(--played),
+        hsl(var(--foreground) / 0.26) var(--played) var(--seekable),
+        hsl(var(--foreground) / 0.09) var(--seekable)
+      );
+    }
+
+    .audio-track input::-webkit-slider-thumb {
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      margin-top: -4px;
+      border-radius: 50%;
+      background: hsl(var(--primary));
+      border: 2px solid hsl(var(--card));
+      box-shadow: 0 0 0 1px hsl(var(--primary) / 0.38);
+    }
+
+    .audio-track input:disabled::-webkit-slider-thumb {
+      visibility: hidden;
+    }
+    .audio-track input:enabled:is(:hover, :focus-visible, :active)::-webkit-slider-thumb {
+      box-shadow: 0 0 0 5px hsl(var(--primary) / 0.18);
+    }
+  }
+}
+
 .audio-controls input[type="range"]:enabled,
 .audio-speed select {
   cursor: pointer;
@@ -143,6 +187,19 @@
 }
 
 @container audio (max-width: 20rem) {
+  .audio-controls button {
+    min-width: 2rem;
+    height: 2.25rem;
+  }
+  .audio-speed select {
+    width: 3.75rem;
+  }
+  .audio-track {
+    gap: 0.45rem;
+  }
+}
+
+@container audio (max-width: 15.5rem) {
   .audio-controls {
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));

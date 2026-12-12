@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { AudioPlayer } from "@/components/audio-player";
+import { AudioPlayer, type PlaybackSettings } from "@/components/audio-player";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
@@ -128,6 +128,7 @@ export default function Podcasts() {
   const [view, setView] = useState<PodcastEpisodeView>("all");
   const [player, setPlayer] = useState<ActiveEpisode | null>(null);
   const playerRef = useRef<HTMLElement>(null);
+  const playbackSettings = useRef<PlaybackSettings | null>(null);
   const listenRef = useRef<HTMLButtonElement>(null);
   const [removeId, setRemoveId] = useState<string | null>(null);
   const episodeSectionRef = useRef<HTMLElement>(null);
@@ -562,6 +563,7 @@ export default function Podcasts() {
             </Button>
           </div>
           <AudioPlayer
+            settingsRef={playbackSettings}
             autoPlay
             label={player.episode.title}
             src={apiUrl(`/api/podcasts/episodes/${playingId}/audio`)}

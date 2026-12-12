@@ -3278,6 +3278,63 @@ async def exercise_podcast_player(
           };
         })()""",
     )
+    # Drag across the stream without spending a range request on every pixel.
+    track = await cdp.evaluate(
+        """(() => {
+          const slider = document.querySelector('[aria-label="Playback position"]');
+          const {x,y,width,height} = slider.getBoundingClientRect();
+          window.__scriberSmoke.seeks = 0;
+          window.__podcastStream.addEventListener('seeking', () => window.__scriberSmoke.seeks++);
+          return {x,y:y+height/2,width};
+        })()""",
+        timeout=5,
+    )
+
+    async def drag(event_type: str, fraction: float) -> None:
+        await cdp.call(
+            "Input.dispatchMouseEvent",
+            {
+                "type": event_type,
+                "button": "left",
+                "buttons": 0 if event_type == "mouseReleased" else 1,
+                "clickCount": 1 if event_type != "mouseMoved" else 0,
+                "x": track["x"] + fraction * track["width"],
+                "y": track["y"],
+            },
+            timeout=5,
+        )
+
+    await drag("mousePressed", 0.25)
+    for target in (0.32, 0.46, 0.53, 0.67):
+        await drag("mouseMoved", target)
+    preview = await cdp.evaluate(
+        """(() => ({
+          value: document.querySelector('[aria-label="Playback position"]').valueAsNumber,
+          position: window.__podcastStream.currentTime, seeks: window.__scriberSmoke.seeks
+        }))()""",
+        timeout=5,
+    )
+    await drag("mouseReleased", 0.67)
+    if preview["seeks"] or preview["position"] != state["position"] or not 47 <= preview["value"] <= 53:
+        raise RuntimeError(f"Podcast scrub did not preview locally: {preview}")
+    scrub = await wait_for_interaction_state(
+        cdp,
+        label="podcast-seek-on-release",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const position = window.__podcastStream.currentTime, seeks = window.__scriberSmoke.seeks;
+          return {ok:position >= 47 && position <= 53 && seeks === 1, position, seeks};
+        })()""",
+    )
+    await click("Mute")
+    await cdp.evaluate("""document.querySelector('[aria-label="Playback speed"]').focus()""", timeout=5)
+    await press_key(cdp, "ArrowDown", 40)
+    await wait_for_interaction_state(
+        cdp,
+        label="podcast-sound-settings",
+        timeout_sec=timeout_sec,
+        expression="""({ok:window.__podcastStream.muted && window.__podcastStream.playbackRate === 1.25})""",
+    )
     if screenshot_dir:
         await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="podcast-player")
     try:
@@ -3331,7 +3388,8 @@ async def exercise_podcast_player(
           const forward = document.querySelector('[aria-label="Forward 30 seconds"]');
           const end = el?.seekable.length ? el.seekable.end(el.seekable.length-1) : 0;
           return {ok: el?.currentTime > 0.1 && !el.paused &&
-            (end >= el.currentTime + 30 || forward?.disabled), end, disabled: forward?.disabled};
+            el.muted && el.playbackRate === 1.25 && (end >= el.currentTime + 30 || forward?.disabled),
+            end, disabled: forward?.disabled, muted:el?.muted, speed:el?.playbackRate};
         })()""",
     )
     await click("Close player")
@@ -3340,7 +3398,14 @@ async def exercise_podcast_player(
         {"id": episode_id, "body": {"played": True}} for episode_id in expected
     ]:
         raise RuntimeError(f"Unexpected podcast events: {backend.podcast_streams} / {backend.podcast_progress}")
-    return {"name": "podcast-playback", "ok": True, "state": state, "progressive": progressive}
+    return {
+        "name": "podcast-playback",
+        "ok": True,
+        "state": state,
+        "preview": preview,
+        "scrub": scrub,
+        "progressive": progressive,
+    }
 
 
 async def exercise_meeting_end_to_end(

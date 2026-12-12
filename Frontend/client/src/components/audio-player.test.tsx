@@ -71,6 +71,81 @@ describe("AudioPlayer", () => {
     expect(forward).toBeEnabled();
   });
 
+  it("previews a scrub without seeking until release and rolls a canceled drag back", () => {
+    const { media } = player();
+    const slider = screen.getByRole("slider", { name: "Playback position" });
+    setDuration(media, 100);
+    media.currentTime = 8;
+    fireEvent.timeUpdate(media);
+    const write = vi.spyOn(media, "currentTime", "set");
+    fireEvent.pointerDown(slider, { pointerId: 7, button: 0 });
+    for (const value of ["22", "44", "65"]) fireEvent.change(slider, { target: { value } });
+    expect(slider).toHaveAttribute("aria-valuetext", "01:05");
+    expect(write).not.toHaveBeenCalled();
+    fireEvent.pointerUp(slider, { pointerId: 7 });
+    expect(write).toHaveBeenCalledOnce();
+    expect(media.currentTime).toBe(65);
+    fireEvent.pointerDown(slider, { pointerId: 8, button: 0 });
+    fireEvent.change(slider, { target: { value: "30" } });
+    fireEvent.pointerCancel(slider, { pointerId: 8 });
+    expect(slider).toHaveAttribute("aria-valuetext", "01:05");
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("clamps to the actual seekable intervals, including a gap or a range that moved mid-drag", () => {
+    const { media } = player();
+    const slider = screen.getByRole("slider", { name: "Playback position" });
+    setDuration(media, 100);
+    Object.defineProperty(media, "seekable", {
+      configurable: true,
+      value: { length: 2, start: (i: number) => [5, 65][i], end: (i: number) => [30, 95][i] },
+    });
+    fireEvent.change(slider, { target: { value: "39" } });
+    expect(media.currentTime).toBe(30);
+    fireEvent.change(slider, { target: { value: "63" } });
+    expect(media.currentTime).toBe(65);
+    fireEvent.change(slider, { target: { value: "0" } });
+    expect(media.currentTime).toBe(5);
+  });
+
+  it("keeps mute, gain and speed when another track replaces the audio element", () => {
+    const { media, element, ref, rerender } = player();
+    media.volume = 0.3;
+    media.muted = true;
+    media.playbackRate = 1.5;
+    fireEvent.volumeChange(media);
+    fireEvent.rateChange(media);
+    rerender(element("/audio/two"));
+    const next = ref.current!;
+    expect(next.muted).toBe(true);
+    expect(next.volume).toBeCloseTo(0.3);
+    expect(next.playbackRate).toBe(1.5);
+    expect(screen.getByRole("button", { name: "Unmute" })).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Playback speed" })).toHaveValue("1.5");
+  });
+
+  it("restores the last audible level instead of jumping to full volume", () => {
+    const { media } = player();
+    const volume = screen.getByRole("slider", { name: "Volume" });
+    fireEvent.change(volume, { target: { value: "0.25" } });
+    fireEvent.volumeChange(media);
+    fireEvent.change(volume, { target: { value: "0" } });
+    fireEvent.volumeChange(media);
+    fireEvent.click(screen.getByRole("button", { name: "Unmute" }));
+    expect(media.volume).toBe(0.25);
+  });
+
+  it("releases a loading network stream only when the audio element is detached", () => {
+    const { media, rerender, element, unmount } = player();
+    Object.defineProperty(media, "networkState", { value: media.NETWORK_LOADING });
+    media.load = vi.fn();
+    rerender(element("/audio/one"));
+    expect(media.load).not.toHaveBeenCalled();
+    unmount();
+    expect(media.hasAttribute("src")).toBe(false);
+    expect(media.load).toHaveBeenCalledOnce();
+  });
+
   it("uses media events to distinguish buffering, started, paused and failed playback", () => {
     const { media, onPlaying, onError } = player();
     fireEvent.play(media);

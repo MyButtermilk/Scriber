@@ -1,13 +1,16 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { ChevronDown, Loader2, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
 
 import { useI18n } from "@/i18n";
 import { formatDurationLikeYoutube as clock } from "@/lib/duration";
 
+export type PlaybackSettings = Pick<HTMLMediaElement, "volume" | "muted" | "playbackRate">;
+
 interface AudioPlayerProps {
   src: string;
   label: string;
   audioRef?: RefObject<HTMLAudioElement | null>;
+  settingsRef?: RefObject<PlaybackSettings | null>;
   autoPlay?: boolean;
   onPlaying?: () => void;
   onPlay?: () => void;
@@ -18,23 +21,41 @@ interface AudioPlayerProps {
 
 const rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
+// Publishers can move or split their seekable ranges during playback.
+// Read them at commit time, never from an earlier progress event.
+function nearestSeekableTime(ranges: TimeRanges, target: number): number | undefined {
+  let previous: number | undefined;
+  for (let i = 0; i < ranges.length; ++i) {
+    const start = ranges.start(i);
+    if (target < start) {
+      return previous !== undefined && target - previous < start - target ? previous : start;
+    }
+    const end = ranges.end(i);
+    if (target <= end) return target;
+    previous = end;
+  }
+  return previous;
+}
+
 // Key only the media session. Switching tracks must reset its timeline, while
 // search, marking an episode read or selecting a segment must not reload it.
 export function AudioPlayer(props: AudioPlayerProps) {
-  return <MediaSession key={props.src} {...props} />;
+  const localSettings = useRef<PlaybackSettings | null>(null);
+  return <MediaSession key={props.src} {...props} settingsRef={props.settingsRef ?? localSettings} />;
 }
 
 function MediaSession({
   src,
   label,
   audioRef,
+  settingsRef,
   autoPlay,
   onPlaying,
   onPlay,
   onLoadedMetadata,
   onTimeUpdate,
   onError,
-}: AudioPlayerProps) {
+}: AudioPlayerProps & { settingsRef: RefObject<PlaybackSettings | null> }) {
   const { t, formatNumber } = useI18n();
   const localRef = useRef<HTMLAudioElement>(null);
   const ref = audioRef ?? localRef;
@@ -44,12 +65,37 @@ function MediaSession({
   const [waiting, setWaiting] = useState(false);
   const [failed, setFailed] = useState(false);
   const [volume, setVolume] = useState(1);
+  const lastAudibleVolume = useRef(1);
   const [rate, setRate] = useState(1);
+
+  useLayoutEffect(() => {
+    const media = ref.current;
+    if (!media) return;
+    const saved = settingsRef.current;
+    if (saved) {
+      media.muted = saved.muted;
+      media.volume = saved.volume;
+      lastAudibleVolume.current = saved.volume;
+      media.defaultPlaybackRate = saved.playbackRate;
+      media.playbackRate = saved.playbackRate;
+      setVolume(media.muted ? 0 : media.volume);
+      setRate(media.playbackRate);
+    }
+    return () => {
+      const { volume, muted, playbackRate } = media;
+      settingsRef.current = { volume: volume || lastAudibleVolume.current, muted: muted || !volume, playbackRate };
+      if (!media.paused) media.pause();
+    };
+  }, [ref, settingsRef]);
 
   useEffect(() => {
     const media = ref.current;
     return () => {
-      if (media && !media.paused) media.pause();
+      // Pausing alone can leave a network stream downloading in the background.
+      if (media && !media.isConnected && media.networkState === media.NETWORK_LOADING) {
+        media.removeAttribute("src");
+        media.load();
+      }
     };
   }, [ref]);
 
@@ -93,8 +139,10 @@ function MediaSession({
   const canSeek = !failed && end > start;
   function seek(target: number) {
     const media = ref.current;
-    if (!media || !canSeek) return;
-    media.currentTime = Math.max(start, Math.min(target, end));
+    if (!media || !canSeek || !Number.isFinite(target)) return;
+    const position = nearestSeekableTime(media.seekable, Math.min(target, duration));
+    if (position === undefined) return;
+    media.currentTime = position;
     setTime(Math.floor(media.currentTime));
   }
 
@@ -143,7 +191,10 @@ function MediaSession({
           onPlaying?.();
         }}
         onError={handleError}
-        onVolumeChange={({ currentTarget }) => setVolume(currentTarget.muted ? 0 : currentTarget.volume)}
+        onVolumeChange={({ currentTarget }) => {
+          if (currentTarget.volume > 0) lastAudibleVolume.current = currentTarget.volume;
+          setVolume(currentTarget.muted ? 0 : currentTarget.volume);
+        }}
         onRateChange={({ currentTarget }) => setRate(currentTarget.playbackRate)}
       />
       <div className="audio-controls">
@@ -185,28 +236,17 @@ function MediaSession({
           <RotateCw aria-hidden="true" />
           <span>30</span>
         </button>
-        <div className="audio-track">
-          <span>{clock(time)}</span>
-          <input
-            type="range"
-            min={0}
-            step={1}
-            max={Math.ceil(duration)}
-            value={Math.min(time, duration)}
-            disabled={!canSeek}
-            aria-label={t("Playback position")}
-            aria-valuetext={clock(time)}
-            onChange={(event) => seek(event.target.valueAsNumber)}
-          />
-          <span>{duration ? clock(duration) : "–:––"}</span>
-        </div>
+        <AudioTimeline time={time} duration={duration} end={end} canSeek={canSeek} seek={seek} />
         <label className="audio-speed">
           <select
             aria-label={t("Playback speed")}
             title={t("Playback speed")}
             value={rate}
             onChange={(event) => {
-              if (ref.current) ref.current.playbackRate = Number(event.target.value);
+              const media = ref.current;
+              if (!media) return;
+              media.defaultPlaybackRate = Number(event.target.value);
+              media.playbackRate = media.defaultPlaybackRate;
             }}
           >
             {rates.map((speed) => (
@@ -225,7 +265,7 @@ function MediaSession({
             onClick={() => {
               const media = ref.current;
               if (!media) return;
-              if (!media.volume) media.volume = 1;
+              if (!media.volume) media.volume = lastAudibleVolume.current;
               media.muted = volume > 0;
             }}
           >
@@ -248,6 +288,69 @@ function MediaSession({
           />
         </div>
       </div>
+    </div>
+  );
+}
+
+function AudioTimeline({
+  time,
+  duration,
+  end,
+  canSeek,
+  seek,
+}: {
+  time: number;
+  duration: number;
+  end: number;
+  canSeek: boolean;
+  seek: (time: number) => void;
+}) {
+  const { t } = useI18n();
+  const drag = useRef<{ pointerId: number; target?: number } | null>(null);
+  const [preview, setPreview] = useState<number | null>(null);
+  const displayed = preview ?? time;
+  const percent = (seconds: number) => `${duration ? Math.min(100, (100 * seconds) / duration) : 0}%`;
+  const cancel = () => {
+    drag.current = null;
+    setPreview(null);
+  };
+  return (
+    <div className="audio-track" data-scrubbing={preview !== null}>
+      <span>{clock(displayed)}</span>
+      <input
+        type="range"
+        min={0}
+        step={1}
+        max={Math.ceil(duration)}
+        value={Math.min(displayed, duration)}
+        style={{ "--played": percent(displayed), "--seekable": percent(end) } as CSSProperties}
+        disabled={!canSeek}
+        aria-label={t("Playback position")}
+        aria-valuetext={clock(displayed)}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || drag.current) return;
+          drag.current = { pointerId: event.pointerId };
+          event.currentTarget.setPointerCapture?.(event.pointerId);
+        }}
+        onChange={(event) => {
+          const value = event.currentTarget.valueAsNumber;
+          if (!drag.current) return seek(value);
+          // Dragging a streamed track should preview locally, not start a
+          // range request on every pixel. Keyboard changes remain immediate.
+          drag.current.target = value;
+          setPreview(value);
+        }}
+        onPointerUp={(event) => {
+          if (drag.current?.pointerId !== event.pointerId) return;
+          const target = drag.current?.target;
+          cancel();
+          if (target !== undefined) seek(target);
+        }}
+        onLostPointerCapture={cancel}
+        onPointerCancel={cancel}
+        onBlur={cancel}
+      />
+      <span>{duration ? clock(duration) : "–:––"}</span>
     </div>
   );
 }
