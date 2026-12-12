@@ -327,6 +327,9 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
                 transport_error,
                 fallback=specific.category,
             )
+            retryable = transport_error.retryable
+            if retryable is None and specific.category is authoritative_category:
+                retryable = specific.retryable
             return _make_error(
                 normalized_provider,
                 label,
@@ -337,7 +340,7 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
                     else _generic_provider_message(label, authoritative_category)
                 ),
                 code=transport_error.code or str(transport_error.status or ""),
-                retryable=transport_error.retryable,
+                retryable=retryable,
             )
         return specific
 
@@ -655,6 +658,8 @@ _PROVIDER_ALIASES = {
 }
 _PROVIDER_FAMILIES = {
     "soniox_async": "soniox",
+    "deepgram_async": "deepgram",
+    "openai_async": "openai",
     "mistral_async": "mistral",
     "smallest_async": "smallest",
     "azure_mai": "azure",

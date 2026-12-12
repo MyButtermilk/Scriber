@@ -193,12 +193,37 @@ def test_deepgram_data_close_code_is_audio_error():
     assert "could not decode" in info.message
 
 
-def test_openai_quota_or_rate_limit_is_provider_limit():
-    info = provider_user_error("openai", "RateLimitError: insufficient_quota 429")
+@pytest.mark.parametrize("provider", ["openai", "openai_async"])
+def test_openai_quota_or_rate_limit_is_provider_limit(provider):
+    info = provider_user_error(provider, "OpenAI RateLimitError: insufficient_quota 429")
 
+    assert info.provider == provider
     assert info.category is ErrorCategory.PROVIDER_LIMIT
     assert info.code == "429"
     assert "OpenAI rate limit or quota reached" in info.message
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Deepgram HTTP 402 ASR_PAYMENT_REQUIRED",
+        provider_transport_error("deepgram_async", "transcription", status=402),
+    ],
+)
+def test_deepgram_async_payment_required_preserves_service_and_disables_retry(error):
+    info = provider_user_error("deepgram_async", error)
+    assert info.provider == "deepgram_async"
+    assert info.category is ErrorCategory.PROVIDER_LIMIT
+    assert "Deepgram credits are exhausted" in info.message
+    assert not info.retryable
+
+
+@pytest.mark.parametrize(("override", "retryable"), [(None, True), (False, False)])
+def test_deepgram_async_rate_limit_respects_transport_override(override, retryable):
+    failure = provider_transport_error("deepgram_async", "transcription", status=429, retryable=override)
+    info = provider_user_error("deepgram_async", failure)
+    assert "Deepgram rate limit" in info.message
+    assert info.retryable is retryable
 
 
 def test_missing_api_key_is_provider_specific_configuration_error():

@@ -507,7 +507,8 @@ class SonioxAsyncProcessor(FrameProcessor):
         headers = {"Authorization": f"Bearer {self.api_key}"}
         done_statuses = {"completed", "done", "succeeded", "success"}
         error_statuses = {"error", "failed", "canceled", "cancelled"}
-        poll_start = asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        poll_start = loop.time()
         # Allow three times the audio duration, bounded between two and ten minutes.
         sr = self._sample_rate or 16000
         ch = self._channels or 1
@@ -551,36 +552,35 @@ class SonioxAsyncProcessor(FrameProcessor):
                 await _raise_soniox_status(resp2, "transcription_create")
                 transcription_id = (await _pl().read_response_json_limited(resp2, 64 * 1024 * 1024))["id"]
 
-                # Poll status with exponential backoff
-                report_progress(self.on_progress, "Processing transcription...")
-                poll_count = 0
+            # Release the create response before polling, even on a single-connection session.
+            report_progress(self.on_progress, "Processing transcription...")
+            poll_count = 0
 
-                while True:
-                    elapsed = asyncio.get_running_loop().time() - poll_start
-                    if elapsed > poll_timeout:
-                        raise TimeoutError("Soniox async transcription polling timed out")
+            while True:
+                elapsed = loop.time() - poll_start
+                if elapsed > poll_timeout:
+                    raise TimeoutError("Soniox async transcription polling timed out")
 
-                    async with self.session.get(
-                        f"{self.base_url}/transcriptions/{transcription_id}",
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=15),
-                    ) as r:
-                        await _raise_soniox_status(r, "transcription_poll")
-                        status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
-                        status = (status_payload.get("status") or "").lower()
-                        if status in done_statuses:
-                            break
-                        if status in error_statuses:
-                            raise provider_transport_error(
-                                "soniox",
-                                "transcription",
-                                code="provider_error",
-                                response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
-                            )
+                async with self.session.get(
+                    f"{self.base_url}/transcriptions/{transcription_id}",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as r:
+                    await _raise_soniox_status(r, "transcription_poll")
+                    status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
+                    status = (status_payload.get("status") or "").lower()
+                    if status in done_statuses:
+                        break
+                    if status in error_statuses:
+                        raise provider_transport_error(
+                            "soniox",
+                            "transcription",
+                            code="provider_error",
+                            response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
+                        )
 
-                    poll_count += 1
-
-                elapsed = asyncio.get_running_loop().time() - poll_start
+                poll_count += 1
+                elapsed = loop.time() - poll_start
                 if elapsed < 10:
                     delay = 0.5
                 elif elapsed < 30:
@@ -592,7 +592,7 @@ class SonioxAsyncProcessor(FrameProcessor):
                 if poll_count % 10 == 0:
                     logger.debug("Soniox async polling: {}s elapsed, delay={}s", int(elapsed), delay)
 
-                    await asyncio.sleep(delay)
+                await asyncio.sleep(delay)
 
             report_progress(self.on_progress, "Retrieving transcript...")
             async with self.session.get(

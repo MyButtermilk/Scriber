@@ -5,6 +5,7 @@ import inspect
 import io
 import threading
 import weakref
+from contextlib import nullcontext
 from enum import StrEnum
 from pathlib import Path
 from types import SimpleNamespace
@@ -1804,6 +1805,46 @@ async def test_soniox_async_terminal_frame_streams_spooled_audio():
         isinstance(frame, TranscriptionFrame) and frame.text == "streamed transcript" for frame, _direction in captured
     )
     assert processor._buffer_size == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poll_times", [[], [0, 10, 30, 120]])
+async def test_soniox_async_waits_between_pending_polls_only(monkeypatch, poll_times):
+    elapsed = 0
+    pending = iter(poll_times)
+    calls = []
+
+    def get(url, **kwargs):
+        nonlocal elapsed
+        if url.endswith("/transcript"):
+            calls.append("transcript")
+            return nullcontext(SimpleNamespace(status=200, payload={"text": "finished"}))
+        calls.append("poll")
+        next_time = next(pending, None)
+        if next_time is not None:
+            elapsed = next_time
+        status = "completed" if next_time is None else "processing"
+        return nullcontext(SimpleNamespace(status=200, payload={"status": status}))
+
+    session = SimpleNamespace(
+        get=get, post=lambda *args, **kwargs: nullcontext(SimpleNamespace(status=201, payload={"id": "test"}))
+    )
+    clock = SimpleNamespace(time=lambda: elapsed)
+    monkeypatch.setattr(
+        "src.pipeline_processors.asyncio",
+        SimpleNamespace(get_running_loop=lambda: clock, sleep=AsyncMock(side_effect=calls.append)),
+    )
+    monkeypatch.setattr(
+        pipeline_module, "read_response_json_limited", AsyncMock(side_effect=lambda r, limit: r.payload)
+    )
+    processor = SonioxAsyncProcessor(api_key="test-key", session=session)
+    processor._cleanup_soniox_resources = AsyncMock()
+    monkeypatch.setattr(
+        processor, "_encode_audio_stream", lambda source: nullcontext((source, "audio/wav", "test.wav"))
+    )
+    assert await processor._transcribe_async(b"\0\0" * 320) == "finished"
+    expected = ["poll", 0.5, "poll", 1.0, "poll", 2.0, "poll", 5.0] if poll_times else []
+    assert calls == [*expected, "poll", "transcript"]
 
 
 @pytest.mark.asyncio
