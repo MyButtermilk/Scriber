@@ -648,8 +648,14 @@ def create_app(controller: ScriberWebController) -> web.Application:
                 "recommendation": "Uses the optional local Sherpa-ONNX speaker fallback.",
             },
         }
-        selected_final = final_options.get(final_provider, final_options["soniox_async"])
-        final_ready = bool(_wa().Config.get_api_key(final_provider)) or final_provider == "onnx_local"
+
+        def collect_options() -> dict[str, dict[str, Any]]:
+            # Check the runtime and local files off the event loop. Share this
+            # result between the selected profile and the provider picker.
+            return {provider: final_option_payload(provider, metadata) for provider, metadata in final_options.items()}
+
+        options = await asyncio.to_thread(collect_options)
+        selected_final = options.get(final_provider, options["soniox_async"])
         cost_estimate = _wa()._meeting_stt_cost_estimate(final_provider, transcription_mode)
         return web.json_response(
             {
@@ -723,10 +729,10 @@ def create_app(controller: ScriberWebController) -> web.Application:
                         "audioRetentionDays": int(_wa().Config.MEETING_AUDIO_RETENTION_DAYS),
                         "smartTurnEnabled": bool(_wa().Config.MEETING_SMART_TURN_ENABLED),
                         "autoAnalyze": bool(_wa().Config.MEETING_AUTO_ANALYZE),
-                        "available": final_ready,
+                        "available": selected_final["available"],
                         "costEstimate": cost_estimate,
                         **long_session_metadata(final_provider),
-                        "unavailableReason": ("" if final_ready else f"{selected_final['label']} API key is missing."),
+                        "unavailableReason": selected_final["unavailableReason"],
                     }
                 ],
                 "providerCapabilities": {
@@ -796,9 +802,7 @@ def create_app(controller: ScriberWebController) -> web.Application:
                         if provider not in {"soniox_async", "assemblyai", "mistral_async", "deepgram_async"}
                     },
                 },
-                "finalProviderOptions": [
-                    final_option_payload(provider, metadata) for provider, metadata in final_options.items()
-                ],
+                "finalProviderOptions": list(options.values()),
             }
         )
 

@@ -1885,6 +1885,35 @@ async def test_meeting_profile_treats_missing_live_key_as_non_blocking_preview_w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("installed", [False, True])
+async def test_meeting_profile_and_picker_agree_about_local_cohere_availability(monkeypatch, installed):
+    from src import cohere_model as cohere, onnx_stt
+
+    monkeypatch.setattr(web_api.Config, "MEETING_TRANSCRIPTION_MODE", "final_only")
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "onnx_local")
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere.MODEL_ID)
+    monkeypatch.setattr(web_api.Config, "get_api_key", lambda _provider: "")
+    monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+    lookups = []
+
+    def downloaded(model):
+        lookups.append(model)
+        return installed
+
+    monkeypatch.setattr(onnx_stt, "is_model_downloaded", downloaded)
+    app = web_api.create_app(object())
+    handler = _route_handler(app, "GET", "/api/meeting-profiles")
+    body = json.loads((await handler(_DirectRequest(app))).body)
+    profile = body["profiles"][0]
+    option = next(row for row in body["finalProviderOptions"] if row["id"] == "onnx_local")
+    assert lookups == [cohere.MODEL_ID]
+    assert profile["available"] is option["available"] is installed
+    assert profile["unavailableReason"] == option["unavailableReason"] == ("" if installed else cohere.MISSING_ERROR)
+    assert profile["stages"][1]["model"] == option["model"] == cohere.MODEL_ID
+    assert not body["providerCapabilities"]["onnx_local"]["timestamps"]
+
+
+@pytest.mark.asyncio
 async def test_final_only_profile_disables_live_preview_and_reports_two_track_cost(monkeypatch):
     monkeypatch.setattr(web_api.Config, "MEETING_TRANSCRIPTION_MODE", "final_only")
     monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "soniox_async")
@@ -5453,23 +5482,39 @@ async def test_finalization_retry_can_switch_to_a_ready_compatible_provider(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retained_mix_ms,expected_status", [(0, 202), (10_800_001, 409)])
-async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(
-    monkeypatch, tmp_path, retained_mix_ms, expected_status
+@pytest.mark.parametrize(
+    "provider, frozen_model, retained_mix_ms, expected_error",
+    [
+        ("mistral_async", "voxtral-mini-2602", 0, None),
+        ("mistral_async", "voxtral-mini-2602", 10_800_001, "180 minutes"),
+        ("onnx_local", "nemo-parakeet-tdt-0.6b-v3", 0, None),
+        ("onnx_local", "cohere-transcribe-2", 0, "Download Cohere Transcribe 2"),
+    ],
+)
+async def test_full_reprocess_retry_checks_availability_and_duration_of_its_frozen_model(
+    monkeypatch, tmp_path, provider, frozen_model, retained_mix_ms, expected_error
 ):
+    from src import cohere_model as cohere, onnx_stt
+
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "retry-frozen-model.db")
     monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
-    monkeypatch.setattr(web_api, "_provider_readiness_error", lambda _provider: None)
-    monkeypatch.setattr(web_api.Config, "MISTRAL_ASYNC_MODEL", "voxtral-mini-2507")
+    if provider == "onnx_local":
+        current = "nemo-parakeet-tdt-0.6b-v3" if frozen_model == cohere.MODEL_ID else cohere.MODEL_ID
+        monkeypatch.setattr(web_api.Config, "ONNX_MODEL", current)
+        monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+        monkeypatch.setattr(onnx_stt, "is_model_downloaded", lambda name: name != cohere.MODEL_ID)
+    else:
+        monkeypatch.setattr(web_api, "_provider_readiness_error", lambda _provider: None)
+        monkeypatch.setattr(web_api.Config, "MISTRAL_ASYNC_MODEL", "voxtral-mini-2507")
     monkeypatch.delenv("SCRIBER_SESSION_TOKEN", raising=False)
     database.init_database()
     store = MeetingStore()
     store.initialize()
     meeting = store.create(
         MeetingCreate(
-            title="Keep the frozen Mistral route",
-            final_provider="mistral_async",
+            title="Keep the frozen transcription route",
+            final_provider=provider,
         )
     )
     store.add_audio_chunk(
@@ -5488,8 +5533,8 @@ async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(
         )
     store.reserve_full_reprocess(
         meeting["id"],
-        final_provider="mistral_async",
-        final_model="voxtral-mini-2602",
+        final_provider=provider,
+        final_model=frozen_model,
         analysis_model="gpt-5-mini",
         voice_library_enabled=False,
     )
@@ -5503,16 +5548,18 @@ async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(
     try:
         response = await client.post(
             f"/api/meetings/{meeting['id']}/retry",
-            json={"finalProvider": "mistral_async"},
+            json={"finalProvider": provider},
         )
         payload = await response.json()
-        assert response.status == expected_status
-        if expected_status == 409:
-            assert "180 minutes" in payload["message"]
+        if expected_error:
+            assert response.status == 409
+            assert expected_error in payload["message"]
+            assert store.get(meeting["id"])["state"] == "finalization_failed"
             return
+        assert response.status == 202
         assert payload["state"] == "finalizing"
         persisted = store.get(meeting["id"])
-        assert persisted["captureMetadata"]["reprocessFinalModel"] == ("voxtral-mini-2602")
+        assert persisted["captureMetadata"]["reprocessFinalModel"] == frozen_model
     finally:
         await client.close()
         import_store.close()

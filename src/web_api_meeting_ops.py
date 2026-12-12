@@ -1019,12 +1019,6 @@ class _WebApiMeetingOpsMixin:
                         status=400,
                         payload={"message": "Unsupported final meeting transcription provider."},
                     )
-                readiness_error = _wa()._provider_readiness_error(requested_final_provider)
-                if readiness_error:
-                    return MeetingProcessingOutcome(
-                        status=409,
-                        payload={"message": readiness_error},
-                    )
                 current_provider = str(current.get("finalProvider") or "").strip().lower()
                 reprocess = full_reprocess_metadata(current)
                 if reprocess:
@@ -1034,6 +1028,18 @@ class _WebApiMeetingOpsMixin:
                     if requested_final_provider == current_provider and previous_reprocess_final_model is not None
                     else _wa().provider_batch_model(requested_final_provider)
                 )
+                readiness_error = (
+                    await asyncio.to_thread(
+                        _wa()._provider_readiness_error, requested_final_provider, model=retry_final_model
+                    )
+                    if requested_final_provider == "onnx_local"
+                    else _wa()._provider_readiness_error(requested_final_provider)
+                )
+                if readiness_error:
+                    return MeetingProcessingOutcome(
+                        status=409,
+                        payload={"message": readiness_error},
+                    )
                 provider_duration_limit = _wa().meeting_max_duration_seconds(
                     requested_final_provider,
                     retry_final_model,
