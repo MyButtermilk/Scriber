@@ -405,21 +405,30 @@ export function CustomOpenRouterModelField({
 
 export function FieldShell({
   id,
+  controlId,
   label,
   children,
   detail,
 }: {
   id?: string;
+  controlId?: string;
   label: string;
   children: ReactNode;
   detail?: string;
 }) {
+  const { t } = useI18n();
   return (
     <div id={id} tabIndex={id ? -1 : undefined} className="space-y-1.5">
       <div className="flex items-center gap-1">
-        <span className="settings-line-title">{label}</span>
+        {controlId ? (
+          <label htmlFor={controlId} className="settings-line-title">
+            {label}
+          </label>
+        ) : (
+          <span className="settings-line-title">{label}</span>
+        )}
         {detail ? (
-          <InfoTooltip label={label} compact>
+          <InfoTooltip label={t("Help with {{setting}}", { setting: label })} compact>
             {detail}
           </InfoTooltip>
         ) : null}

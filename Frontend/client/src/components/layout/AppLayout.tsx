@@ -244,6 +244,10 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
     <>
       <a
         href="#main-content"
+        onClick={(event) => {
+          event.preventDefault();
+          document.getElementById("main-content")?.focus({ preventScroll: true });
+        }}
         className={cn(
           "sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-[60]",
           "rounded-md bg-background px-3 py-2 text-sm text-foreground shadow-md",

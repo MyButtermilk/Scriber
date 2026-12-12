@@ -2,6 +2,7 @@ import type { TranslationCatalog } from "@/i18n/types";
 
 export const componentTranslations = {
   Actions: "Aktionen",
+  "Help with {{setting}}": "Hilfe zu {{setting}}",
   "Pause playback": "Wiedergabe pausieren",
   "Try stopping again": "Stopp erneut versuchen",
   "Retry playback": "Wiedergabe erneut versuchen",

@@ -17,7 +17,8 @@ const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger
     ref={ref}
     className={cn(
-      "group/select flex h-10 w-full items-center justify-between whitespace-nowrap rounded-xl border border-foreground/[0.13] bg-background/72 px-3 py-2 text-sm font-medium shadow-[inset_0_1px_0_hsl(var(--foreground)/0.035),0_10px_24px_-22px_hsl(var(--foreground)/0.42)] ring-offset-background transition-[border-color,background-color,box-shadow] duration-[var(--duration-quick)] ease-[var(--ease-smooth-out)] data-[placeholder]:text-muted-foreground hover:border-foreground/[0.2] hover:bg-background/92 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:ring-offset-0 data-[state=open]:border-primary/45 data-[state=open]:bg-background data-[state=open]:shadow-[0_0_0_3px_hsl(var(--primary)/0.1),0_14px_30px_-22px_hsl(var(--foreground)/0.42)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none [&>span]:line-clamp-1",
+      "group/select flex h-10 w-full items-center justify-between whitespace-nowrap rounded-xl border border-border bg-background/70 px-3 py-2 text-sm font-medium shadow-sm data-[placeholder]:text-muted-foreground [&>span]:line-clamp-1",
+      "transition-colors hover:border-foreground/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring data-[state=open]:border-primary disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
       className,
     )}
     {...props}
@@ -66,11 +67,12 @@ const SelectContent = React.forwardRef<
     <SelectPrimitive.Content
       ref={ref}
       className={cn(
-        "relative z-50 max-h-[var(--radix-select-content-available-height)] min-w-[8rem] origin-[var(--radix-select-content-transform-origin)] overflow-y-auto overflow-x-hidden rounded-xl border border-foreground/[0.13] bg-popover/98 text-popover-foreground shadow-[0_24px_56px_-28px_hsl(var(--foreground)/0.48),inset_0_1px_0_hsl(var(--foreground)/0.04)] backdrop-blur-xl ease-[var(--ease-smooth-out)] data-[state=open]:animate-in data-[state=open]:duration-[var(--duration-fast)] data-[state=open]:fade-in-0 data-[state=open]:zoom-in-[0.97] data-[state=closed]:animate-out data-[state=closed]:duration-[var(--duration-quick)] data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-[0.99] motion-reduce:[--tw-enter-scale:1] motion-reduce:[--tw-exit-scale:1]",
+        "relative z-50 max-h-[var(--radix-select-content-available-height)] min-w-[8rem] max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-[var(--floating-shadow)]",
         position === "popper" &&
           "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
         className,
       )}
+      collisionPadding={8}
       position={position}
       {...props}
     >
@@ -97,7 +99,8 @@ const SelectItem = React.forwardRef<
   <SelectPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex min-h-9 w-full cursor-default select-none items-center rounded-lg py-2 pl-2.5 pr-9 text-sm outline-none transition-colors duration-[var(--duration-micro)] focus:bg-primary/[0.08] focus:text-foreground data-[state=checked]:bg-primary/[0.07] data-[state=checked]:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-45 motion-reduce:transition-none",
+      "relative flex min-h-10 w-full cursor-default select-none items-center rounded-lg py-2 pl-2.5 pr-9 text-sm [&>span]:min-w-0",
+      "outline-none focus:bg-accent focus:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring data-[state=checked]:bg-accent data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className,
     )}
     {...props}

@@ -93,6 +93,16 @@ def test_empty_library_layout_omits_detail_and_interaction_scenarios() -> None:
             smoke_frontend_browser.parse_args(["--items", "0", *extra])
 
 
+def test_accessibility_checks_are_scoped_to_workspace_samples() -> None:
+    parse = smoke_frontend_browser.parse_args
+    for mode in ("standard", "contrast"):
+        args = parse(["--layout", "en-dark", "--accessibility", mode])
+        assert args.accessibility == mode
+    for extra in ([], ["--layout", "de-dark", "--connection-states"], ["--layout", "en-light", "--auxiliary-windows"]):
+        with pytest.raises(SystemExit):
+            parse(["--accessibility", "contrast", *extra])
+
+
 def test_layout_end_only_applies_to_workspace_layouts() -> None:
     args = smoke_frontend_browser.parse_args(["--layout", "de-light", "--routes", "/settings", "--layout-end"])
     assert args.layout_end and args.routes == ["/settings"]

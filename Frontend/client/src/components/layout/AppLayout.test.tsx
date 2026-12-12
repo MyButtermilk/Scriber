@@ -76,6 +76,13 @@ describe("AppLayout navigation", () => {
     vi.restoreAllMocks();
   });
 
+  it("moves focus to the workspace without following the skip link's hash", () => {
+    const view = renderLayout("/settings");
+    const link = view.getByRole("link", { name: "Skip to main content" });
+    expect(fireEvent.click(link)).toBe(false);
+    expect(view.getByRole("main")).toHaveFocus();
+  });
+
   it("keeps the active page mounted and remembers rail choices separately across window sizes", () => {
     const query = Object.assign(new EventTarget(), { matches: true });
     vi.stubGlobal("matchMedia", () => query);

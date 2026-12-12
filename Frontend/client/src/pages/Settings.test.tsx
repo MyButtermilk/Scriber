@@ -519,6 +519,16 @@ function typeInto(field: HTMLTextAreaElement | HTMLInputElement, text: string): 
 
 const typedPhrase = "Scriber, Pipecat, MAI-2";
 
+it("associates the cloud cleanup menus with their distinct visible labels", async () => {
+  await mountLoaded({ postProcessingEnabled: true, postProcessingEngine: "cloud" }, "cleanup");
+  for (const name of ["Post-processing model", "Fallback model (OpenRouter)"]) {
+    const trigger = screen.getByRole("combobox", { name });
+    expect(screen.getByLabelText(name)).toBe(trigger);
+    expect(screen.getByRole("button", { name: `Help with ${name}` })).toBeVisible();
+  }
+  expect(settingsPuts()).toEqual([]);
+});
+
 it("typing custom vocabulary renders only its field and autosaves the final text once", async () => {
   await mountLoaded({ customVocab: "Saved" }, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");

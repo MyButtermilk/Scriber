@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 # Repository imports intentionally follow the sys.path bootstrap above.
+from scripts.frontend_accessibility import inspect_accessibility, inspect_keyboard, press_key  # noqa: E402
 from scripts.measure_history_scroll_baseline import (  # noqa: E402
     CdpClient,
     connect_to_browser,
@@ -267,6 +268,7 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/runtime", self.runtime)
         app.router.add_post("/api/runtime/frontend-ready", self.frontend_ready)
         app.router.add_get("/api/onnx/models", self.local_models)
+        app.router.add_get("/api/local-polishing/models", self.local_models)
         app.router.add_get("/api/meetings", self.meetings)
         app.router.add_get("/api/meeting-imports", self.list_meeting_imports)
         app.router.add_post("/api/meeting-imports", self.create_meeting_import)
@@ -542,6 +544,8 @@ class FrontendSmokeBackend:
         )
 
     async def local_models(self, request: web.Request) -> web.Response:
+        if request.path == "/api/local-polishing/models":
+            return web.json_response({"available": False, "message": "catalog_not_materialized", "models": []})
         return web.json_response(
             {
                 "available": False,
@@ -3251,17 +3255,7 @@ async def exercise_podcast_player(
         })()""",
         timeout=5,
     )
-    for event_type in ("keyDown", "keyUp"):
-        await cdp.call(
-            "Input.dispatchKeyEvent",
-            {
-                "type": event_type,
-                "key": "ArrowRight",
-                "code": "ArrowRight",
-                "windowsVirtualKeyCode": 39,
-            },
-            timeout=5,
-        )
+    await press_key(cdp, "ArrowRight", 39)
     await click_visible_button(cdp, label="Still open (1)", timeout_sec=timeout_sec)
     state = await wait_for_interaction_state(
         cdp,
@@ -5193,12 +5187,7 @@ async def exercise_settings_choices(cdp: CdpClient, *, timeout_sec: float) -> di
         """document.querySelector('#setting-overlay [role=slider][aria-label="Visualizer bars"]').focus()""",
         timeout=5,
     )
-    for event_type in ("keyDown", "keyUp"):
-        await cdp.call(
-            "Input.dispatchKeyEvent",
-            {"type": event_type, "key": "ArrowRight", "code": "ArrowRight", "windowsVirtualKeyCode": 39},
-            timeout=5,
-        )
+    await press_key(cdp, "ArrowRight", 39)
     await open_section("language")
     await open_section("transcription")
     visualizer = await wait_for_interaction_state(
@@ -8327,12 +8316,7 @@ async def exercise_mobile_navigation(
     )
 
     await select_settings_section(cdp, "language", timeout_sec=timeout_sec)
-    for event_type in ("keyDown", "keyUp"):
-        await cdp.call(
-            "Input.dispatchKeyEvent",
-            {"type": event_type, "key": "f", "code": "KeyF", "modifiers": 2, "windowsVirtualKeyCode": 70},
-            timeout=5,
-        )
+    await press_key(cdp, "f", 70, modifiers=2)
     await wait_for_interaction_state(
         cdp,
         label="settings-search-focused",
@@ -8351,12 +8335,7 @@ async def exercise_mobile_navigation(
             && input.getAttribute('aria-activedescendant') === selected.id};
         })()""",
     )
-    for event_type in ("keyDown", "keyUp"):
-        await cdp.call(
-            "Input.dispatchKeyEvent",
-            {"type": event_type, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
-            timeout=5,
-        )
+    await press_key(cdp, "Enter", 13)
     settings_state["search"] = await wait_for_interaction_state(
         cdp,
         label="settings-search-activated",
@@ -8371,6 +8350,46 @@ async def exercise_mobile_navigation(
         })()""",
     )
 
+    await cdp.evaluate("""(() => {
+        const node = document.getElementById('cleanup-model');
+        node.scrollIntoView({block: 'center', behavior: 'instant'});
+        node.focus({preventScroll: true});
+    })()""")
+    await press_key(cdp, "ArrowDown", 40)
+    picker = await wait_for_interaction_state(
+        cdp,
+        label="mobile-model-choices",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+            const list = document.querySelector('[role=listbox]');
+            if (!list) return {ok:false};
+            const rect = list.getBoundingClientRect();
+            const focus = document.activeElement;
+            const option = focus?.getBoundingClientRect();
+            const inView = rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+            return {ok: inView && list.contains(focus) && focus.matches('[role=option]')
+              && focus.contains(document.elementFromPoint(option.x + option.width/2, option.y + option.height/2)),
+              width: Math.round(rect.width), inView, options: list.querySelectorAll('[role=option]').length};
+        })()""",
+    )
+    if screenshot_dir:
+        picker["screenshot"] = await capture_page_screenshot(
+            cdp,
+            output_dir=screenshot_dir,
+            label="settings-mobile-picker",
+            reset_scroll=False,
+        )
+    await press_key(cdp, "Escape", 27)
+    settings_state["picker"] = {
+        **picker,
+        **await wait_for_interaction_state(
+            cdp,
+            label="mobile-model-dismissed",
+            timeout_sec=timeout_sec,
+            expression="""({ok: !document.querySelector('[role=listbox]') && document.activeElement?.id === 'cleanup-model',
+            focus: document.activeElement?.id})""",
+        ),
+    }
     reopen_sheet = await cdp.evaluate(
         r"""
 (() => {
@@ -9057,10 +9076,7 @@ if (new URLSearchParams(location.search).has('tray')) {
         ("End", 35, ".tray-panel-footer button:last-child"),
         ("ArrowDown", 40, ".tray-panel-actions button:first-child"),
     ):
-        for event_type in ("keyDown", "keyUp"):
-            await cdp.call(
-                "Input.dispatchKeyEvent", {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": code}
-            )
+        await press_key(cdp, key, code)
         await wait_for_interaction_state(
             cdp,
             label="tray-keyboard-" + key,
@@ -9292,6 +9308,16 @@ async def inspect_connection_states(
 async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: str) -> dict[str, Any]:
     """Reproduce responsive layouts with synthetic records in an isolated Chrome profile."""
     locale, theme = args.layout.split("-")
+    if args.accessibility:
+        features = [{"name": "prefers-reduced-motion", "value": "reduce"}]
+        if args.accessibility == "contrast":
+            features.extend(
+                [
+                    {"name": "forced-colors", "value": "active"},
+                    {"name": "prefers-color-scheme", "value": theme},
+                ]
+            )
+        await cdp.call("Emulation.setEmulatedMedia", {"features": features})
     await cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
         {
@@ -9302,7 +9328,11 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
     samples = []
     for route in args.routes:
         slug = route.strip("/").replace("/", "-").replace("#settings-", "-") or "live"
-        await cdp.call("Page.navigate", {"url": base_url + route})
+        # A hash change alone keeps the previous document's focus and scroll position.
+        # Load each settings sample from a fresh page, as for all other workspaces.
+        path, _, fragment = route.partition("#")
+        url = f"{path}?sample={fragment}#{fragment}" if fragment else path
+        await cdp.call("Page.navigate", {"url": base_url + url})
         await wait_for_interaction_state(
             cdp,
             label=route,
@@ -9369,14 +9399,32 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
                 and state["theme"] == theme
                 and state["locale"] == locale
                 and state["overflow"] <= 2
+                and not state["clipped"]
+                and not state["clippedText"]
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
             )
             state["screenshot"] = await capture_page_screenshot(
-                cdp, output_dir=output, label=f"{slug}-{width}-{args.layout}"
+                cdp, output_dir=output, label=f"{slug}-{width}-{args.layout}", reset_scroll=not args.layout_end
             )
             if not args.items and route in {"/", "/file", "/youtube", "/meetings", "/podcasts"}:
                 state["ok"] = state["ok"] and state["emptyLibrary"] and not state["mountedHistoryCards"]
+            if args.accessibility:
+                report = await inspect_accessibility(cdp)
+                state["accessibility"] = report
+                state["ok"] = (
+                    state["ok"]
+                    and report["controls"] > 0
+                    and not report["unnamed"]
+                    and report["textSamples"] > 0
+                    and not report["contrast"]
+                    and not report["animations"]
+                    and report["reducedMotion"]
+                    and report["forcedColors"] == (args.accessibility == "contrast")
+                )
+                if width == args.widths[-1] and not args.layout_end:
+                    state["keyboard"] = await inspect_keyboard(cdp)
+                    state["ok"] = state["ok"] and state["keyboard"]["ok"]
             samples.append({"route": route, **state})
     return {"ok": bool(samples) and all(sample["ok"] for sample in samples), "samples": samples}
 
@@ -9783,6 +9831,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Measure localized route layouts and save PNGs instead of exercising interactions.",
     )
     parser.add_argument(
+        "--accessibility",
+        choices=("standard", "contrast"),
+        help="Inspect control names and AA text contrast with reduced motion and optional system colors. Requires --layout.",
+    )
+    parser.add_argument(
         "--connection-states",
         action="store_true",
         help="Simulate startup delay, disconnect and session loss. Requires --layout.",
@@ -9809,6 +9862,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-tab-max-ms", type=float, default=2000.0)
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
+    if args.accessibility and (not args.layout or args.auxiliary_windows or args.connection_states):
+        parser.error("--accessibility requires a workspace layout")
     if args.connection_states and (not args.layout or args.auxiliary_windows or args.routes):
         parser.error("--connection-states requires --layout and has its own scenarios")
     if args.layout_end and (not args.layout or args.auxiliary_windows or args.connection_states):

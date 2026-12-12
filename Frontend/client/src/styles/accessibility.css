@@ -1,0 +1,87 @@
+/* Windows contrast themes replace fills and shadows. Keep state visible independently of focus. */
+@media (forced-colors: active) {
+  :is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px dashed CanvasText !important;
+    outline-offset: 2px;
+  }
+
+  :is(
+    [aria-current],
+    [aria-pressed="true"],
+    [aria-checked="true"][role="radio"],
+    [role="option"][aria-selected="true"],
+    [role="tab"][aria-selected="true"],
+    .ui-selection-toggle[data-state="on"]
+  ) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .neu-nav-active,
+  .settings-nav a[aria-current],
+  .transcription-view-toggle button[data-state="on"],
+  .ui-selection-toggle[data-state="on"],
+  .t-check[aria-checked="true"],
+  .recorder-trigger:enabled .recorder-disc,
+  .meeting-start-bar button:enabled,
+  mark {
+    forced-color-adjust: none;
+    color: HighlightText !important;
+    background: Highlight !important;
+    box-shadow: none;
+  }
+
+  .neu-nav-active > span {
+    color: inherit;
+    background: transparent;
+  }
+
+  .impact-echo-switch {
+    forced-color-adjust: none;
+    color: ButtonText;
+    background: Canvas;
+  }
+  .impact-echo-switch::before {
+    border: 2px solid currentColor;
+    background: Canvas;
+  }
+  .impact-echo-switch[data-state="checked"]::before {
+    background: Highlight;
+  }
+  .impact-echo-switch__thumb {
+    color: inherit;
+    background: currentColor;
+    box-shadow: none;
+  }
+  .impact-echo-switch[data-state="checked"] .impact-echo-switch__thumb {
+    background: HighlightText;
+    color: Highlight;
+  }
+  .impact-echo-switch:disabled {
+    color: GrayText;
+    opacity: 1;
+  }
+  .impact-echo-switch:disabled::before {
+    background: Canvas;
+  }
+  .impact-echo-switch:disabled[data-state="checked"] .impact-echo-switch__thumb {
+    color: Canvas;
+    background: GrayText;
+  }
+
+  .t-check {
+    border: 1px solid ButtonText;
+  }
+  .recorder-status::before {
+    background: CanvasText;
+  }
+  .recorder-ribbon,
+  .recorder-halo,
+  .transcription-view-toggle::before {
+    display: none;
+  }
+  .meetings-page .meeting-start-bar {
+    background: Canvas;
+    border-bottom: 1px solid CanvasText;
+  }
+}

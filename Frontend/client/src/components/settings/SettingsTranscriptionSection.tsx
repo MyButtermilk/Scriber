@@ -35,6 +35,7 @@ import {
 import type { SettingsController } from "./useSettingsController";
 
 const CleanupModelSelect = memo(function CleanupModelSelect({
+  id,
   value,
   options,
   selected,
@@ -43,6 +44,7 @@ const CleanupModelSelect = memo(function CleanupModelSelect({
   missingCredentialReason,
   openCredentialDialog,
 }: Pick<SettingsController, "openCredentialDialog" | "missingCredentialReason"> & {
+  id: string;
   value: string;
   options: readonly SummarizationModelOption[];
   selected: SummarizationModelOption | null;
@@ -54,7 +56,7 @@ const CleanupModelSelect = memo(function CleanupModelSelect({
   return (
     <>
       <Select value={value} onValueChange={onChange}>
-        <SelectTrigger className="h-10 bg-white/70 dark:bg-[var(--live-well)]">
+        <SelectTrigger id={id} className="h-10 bg-white/70 dark:bg-[var(--live-well)]">
           {selected ? (
             <div className="flex min-w-0 items-center gap-2 text-left">
               <ProviderIcon icon={selected.icon} label={selected.label} className="h-5 w-5 rounded" />
@@ -64,7 +66,7 @@ const CleanupModelSelect = memo(function CleanupModelSelect({
             <SelectValue placeholder={placeholder} />
           )}
         </SelectTrigger>
-        <SelectContent className="min-w-[320px]">
+        <SelectContent className="min-w-[min(20rem,calc(100vw-1rem))]">
           {options.map((option) => {
             const disabledReason = missingCredentialReason(requiredCredentialForLanguageModel(option.value));
             return (
@@ -183,10 +185,12 @@ function TextSettings({ ctrl }: PanelProps) {
           {ctrl.postProcessingEngine === "cloud" ? (
             <>
               <FieldShell
+                controlId="cleanup-model"
                 label={t("Post-processing model")}
                 detail={t("Use a low-cost, low-latency model for simple dictation cleanup.")}
               >
                 <CleanupModelSelect
+                  id="cleanup-model"
                   value={ctrl.postProcessingModel}
                   options={ctrl.postProcessingModelOptions}
                   selected={ctrl.selectedPostProcessingModelOption}
@@ -215,10 +219,12 @@ function TextSettings({ ctrl }: PanelProps) {
               />
 
               <FieldShell
+                controlId="fallback-model"
                 label={t("Fallback model (OpenRouter)")}
                 detail={t("Used through OpenRouter when a direct primary cloud model cannot complete the cleanup.")}
               >
                 <CleanupModelSelect
+                  id="fallback-model"
                   value={ctrl.postProcessingFallbackModel}
                   options={ctrl.postProcessingFallbackModelOptions}
                   selected={ctrl.selectedPostProcessingFallbackModelOption}
@@ -296,9 +302,9 @@ function LocalModelSettings({ ctrl }: PanelProps) {
       ) : (
         <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
-            <FieldShell label={t("Model")}>
+            <FieldShell controlId="onnx-model" label={t("Model")}>
               <Select value={ctrl.onnxModel} onValueChange={ctrl.handleOnnxModelChange}>
-                <SelectTrigger className="h-9">
+                <SelectTrigger id="onnx-model" className="h-9">
                   {selectedOnnxModel ? (
                     <span className="min-w-0 truncate text-left text-[12px] font-semibold">
                       {selectedOnnxModel.name}
@@ -307,7 +313,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
                     <SelectValue placeholder={t("Select local model")} />
                   )}
                 </SelectTrigger>
-                <SelectContent className="min-w-[320px]">
+                <SelectContent className="min-w-[min(20rem,calc(100vw-1rem))]">
                   {ctrl.onnxModels.map((model) => (
                     <SelectItem key={model.id} value={model.id} className="py-2">
                       <span className="flex min-w-0 flex-col">
@@ -324,9 +330,9 @@ function LocalModelSettings({ ctrl }: PanelProps) {
                 </SelectContent>
               </Select>
             </FieldShell>
-            <FieldShell label={t("Quantization")}>
+            <FieldShell controlId="onnx-quantization" label={t("Quantization")}>
               <Select value={ctrl.onnxQuantization} onValueChange={ctrl.handleOnnxQuantizationChange}>
-                <SelectTrigger className="h-9">
+                <SelectTrigger id="onnx-quantization" className="h-9">
                   <SelectValue placeholder={t("Select quantization")} />
                 </SelectTrigger>
                 <SelectContent>
