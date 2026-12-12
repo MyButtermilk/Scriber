@@ -13,6 +13,8 @@ mod remote_hotkey;
 mod shell_ipc;
 mod win32_overlay;
 mod win32_overlay_render;
+#[cfg(all(not(test), windows))]
+mod win32_text;
 mod win32_tray_panel;
 mod win32_tray_panel_render;
 

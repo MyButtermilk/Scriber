@@ -817,9 +817,16 @@ fn show_overlay_mode(
             state.visualizer_bar_count,
         )
     });
-    let visible = crate::win32_overlay::sync_visibility(
-        true,
+    let locale = overlay_app_handle()
+        .map(|app| crate::ui_locale_for_app(&app))
+        .unwrap_or(crate::UiLocale::En);
+    let content = crate::win32_overlay_render::OverlayContent::from_status(
         &mode,
+        error_category.as_deref(),
+        locale,
+    );
+    let visible = crate::win32_overlay::sync_visibility(
+        content,
         rms,
         &visualizer_style,
         visualizer_bar_count,
@@ -938,8 +945,7 @@ fn hide_overlay() -> Result<Value, String> {
     let (visualizer_style, visualizer_bar_count) =
         update_state(|state| (state.visualizer_style.clone(), state.visualizer_bar_count));
     let visible = crate::win32_overlay::sync_visibility(
-        false,
-        "hidden",
+        crate::win32_overlay_render::OverlayContent::Hidden,
         0.0,
         &visualizer_style,
         visualizer_bar_count,

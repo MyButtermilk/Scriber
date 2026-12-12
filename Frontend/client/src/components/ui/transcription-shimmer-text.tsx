@@ -2,7 +2,7 @@ import { memo } from "react";
 
 import { cn } from "@/lib/utils";
 
-type TranscriptionShimmerTone = "blue" | "energy";
+type TranscriptionShimmerTone = "blue" | "energy" | "mint";
 
 interface TranscriptionShimmerTextProps {
   children: string;
@@ -17,11 +17,7 @@ export const TranscriptionShimmerText = memo(function TranscriptionShimmerText({
 }: TranscriptionShimmerTextProps) {
   return (
     <span
-      className={cn(
-        "transcription-shimmer-text",
-        tone === "energy" ? "transcription-shimmer-text--energy" : "transcription-shimmer-text--blue",
-        className,
-      )}
+      className={cn("transcription-shimmer-text", `transcription-shimmer-text--${tone}`, className)}
       data-testid="transcription-shimmer-text"
     >
       {children}

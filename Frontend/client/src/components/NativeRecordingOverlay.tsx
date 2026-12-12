@@ -11,6 +11,7 @@ import MicrophoneEnergyField from "@/components/MicrophoneEnergyField";
 import MicrophoneBlueFlame, { BLUE_FLAME_PILL_BACKGROUND } from "@/components/MicrophoneBlueFlame";
 import type { OverlayVisualizerStyle } from "@/lib/api-types";
 import OverlayCanvas, { type CreateRenderer, type VisualizerProps } from "./OverlayCanvas";
+import { BAR_BACKGROUND, barColor } from "@/lib/overlay-palette";
 import {
   DEFAULT_OVERLAY_VISUALIZER_STYLE,
   DEFAULT_VISUALIZER_BAR_COUNT,
@@ -54,8 +55,6 @@ const ENERGY_PILL_BACKGROUND = [
   "radial-gradient(ellipse 72% 175% at 66% 50%, rgba(40, 91, 132, 0.62) 0%, rgba(22, 57, 86, 0.30) 52%, rgba(7, 19, 31, 0) 100%)",
   "linear-gradient(90deg, #07131f 0%, #0a1c2d 28%, #0d263b 62%, #071522 100%)",
 ].join(", ");
-const MIDNIGHT_COLORS = ["#93C5FD", "#3B82F6", "#1E3A8A"];
-const BAR_COLOR_STEPS = 128;
 const BAR_IDLE_LEVEL = 0.06;
 const NATIVE_RMS_FALLBACK_AFTER_MS = 250;
 
@@ -83,14 +82,17 @@ function overlayErrorLabel(category: string | null | undefined, t: ReturnType<ty
     case "transient_provider":
       return t("Service unavailable");
     case "auth_invalid":
-      return t("Invalid API key");
+      return t("Check API key");
     case "auth_expired":
-      return t("Check plan");
+      return t("Check plan or credits");
     case "provider_limit":
       return t("Limit reached");
     case "device_unavailable":
+      return t("Check microphone");
     case "device_permission":
-      return t("Mic error");
+      return t("Mic access blocked");
+    case "audio_invalid":
+      return t("Check audio");
     case "config_invalid":
       return t("Check settings");
     default:
@@ -128,32 +130,6 @@ function devOverlayStyleFromLocation(): OverlayVisualizerStyle {
   return devOverlayStyleOverrideFromLocation() ?? DEFAULT_OVERLAY_VISUALIZER_STYLE;
 }
 
-function interpolateColor(colors: string[], factor: number): string {
-  if (colors.length === 1) return colors[0];
-  const clamped = Math.max(0, Math.min(1, factor));
-  const idx = clamped * (colors.length - 1);
-  const i = Math.floor(idx);
-  const f = idx - i;
-  if (i >= colors.length - 1) return colors[colors.length - 1];
-
-  const c1 = parseInt(colors[i].slice(1), 16);
-  const c2 = parseInt(colors[i + 1].slice(1), 16);
-  const r1 = (c1 >> 16) & 255;
-  const g1 = (c1 >> 8) & 255;
-  const b1 = c1 & 255;
-  const r2 = (c2 >> 16) & 255;
-  const g2 = (c2 >> 8) & 255;
-  const b2 = c2 & 255;
-  const r = Math.round(r1 + (r2 - r1) * f);
-  const g = Math.round(g1 + (g2 - g1) * f);
-  const b = Math.round(b1 + (b2 - b1) * f);
-  return `rgb(${r}, ${g}, ${b})`;
-}
-
-const MIDNIGHT_PALETTE = Array.from({ length: BAR_COLOR_STEPS }, (_, index) =>
-  interpolateColor(MIDNIGHT_COLORS, index / (BAR_COLOR_STEPS - 1)),
-);
-
 function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount: number }) {
   const count = normalizeVisualizerBarCount(barCount);
   const createBars = useCallback<CreateRenderer>(
@@ -162,7 +138,8 @@ function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount
       const fall = new Float32Array(count);
       const gravity = 0.8;
       const riseSpeed = 0.6;
-      const usableWidth = Math.max(1, width);
+      const inset = 15;
+      const usableWidth = Math.max(1, width - 2 * inset);
       const gap = Math.max(0.5, Math.min(1.8, usableWidth / Math.max(1, count * 7)));
       const barWidth = Math.max(0.7, (usableWidth - gap * (count - 1)) / count);
       const centerY = height / 2;
@@ -172,7 +149,7 @@ function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount
       const bars = Array.from({ length: count }, (_, index) => {
         const distance = Math.abs(index - center) / center;
         return {
-          x: index * (barWidth + gap),
+          x: inset + index * (barWidth + gap),
           frequency: 1 - distance * distance * 0.6,
           scale: 0.5 + 0.5 * (1 - distance),
         };
@@ -198,10 +175,9 @@ function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount
           }
           if (display[i] > BAR_IDLE_LEVEL) settled = false;
           const adjustedLevel = display[i] * bar.scale;
-          const barHeight = Math.max(1 / pixelRatio, adjustedLevel * maxHeight);
+          const barHeight = Math.max(3, 1 / pixelRatio, adjustedLevel * maxHeight);
           const y = centerY - barHeight / 2;
-          const paletteIndex = Math.round((1 - Math.min(1, adjustedLevel)) * (BAR_COLOR_STEPS - 1));
-          ctx.fillStyle = MIDNIGHT_PALETTE[paletteIndex];
+          ctx.fillStyle = barColor(adjustedLevel);
           ctx.beginPath();
           ctx.roundRect(bar.x, y, barWidth, barHeight, radius);
           ctx.fill();
@@ -229,7 +205,7 @@ function StatusContent({
     return (
       <div className="flex h-full w-full items-center justify-center">
         <TranscriptionShimmerText
-          tone={visualizerStyle === "energy_wave" ? "energy" : "blue"}
+          tone={visualizerStyle === "energy_wave" ? "energy" : visualizerStyle === "bars" ? "mint" : "blue"}
           className="text-[12px] font-medium leading-none"
         >
           {label}
@@ -239,7 +215,7 @@ function StatusContent({
   }
 
   return (
-    <div className="flex h-full w-full items-center justify-center gap-1.5 text-blue-300">
+    <div className="flex h-full w-full items-center justify-center gap-1.5 text-[#e7fbf5]">
       <WavePhysicsLoader size="inline" theme="dark" />
       <span className="text-[12px] font-medium leading-none">{label}</span>
     </div>
@@ -512,7 +488,7 @@ export default function NativeRecordingOverlay() {
                     ? ENERGY_PILL_BACKGROUND
                     : overlayVisualizerStyle === "blue_flame"
                       ? BLUE_FLAME_PILL_BACKGROUND
-                      : "linear-gradient(90deg, #04070c, #090e17, #04070c)",
+                      : BAR_BACKGROUND,
             }}
           >
             {energyWaveActive && (

@@ -93,9 +93,114 @@ pub fn advance_visualizer_envelope(current: f32, target: f32, delta_ms: f32) -> 
     (safe_current + (safe_target - safe_current) * blend).clamp(0.0, 1.0)
 }
 
+/// Only localized, fixed copy may be drawn above other applications.
+/// The level and the animation clock can change on every frame, the text cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayContent {
+    #[default]
+    Hidden,
+    Recording,
+    Preparing(&'static str),
+    Transcribing(&'static str),
+    Error(&'static str),
+}
+
+impl OverlayContent {
+    pub fn from_status(mode: &str, category: Option<&str>, locale: crate::UiLocale) -> Self {
+        let local = |en, de| {
+            if locale == crate::UiLocale::De {
+                de
+            } else {
+                en
+            }
+        };
+        match mode {
+            "recording" => Self::Recording,
+            "initializing" => Self::Preparing(local("Preparing…", "In Vorbereitung…")),
+            "transcribing" => Self::Transcribing(local("Transcribing…", "Transkription läuft…")),
+            "error" => Self::Error(match category.unwrap_or_default() {
+                "transient_network" => local("No connection", "Keine Verbindung"),
+                "transient_provider" => local("Service unavailable", "Dienst nicht verfügbar"),
+                "auth_invalid" => local("Check API key", "API-Schlüssel prüfen"),
+                "auth_expired" => local("Check plan or credits", "Abo/Guthaben prüfen"),
+                "provider_limit" => local("Limit reached", "Limit erreicht"),
+                "device_unavailable" => local("Check microphone", "Mikrofon prüfen"),
+                "device_permission" => local("Mic access blocked", "Mikrofonzugriff blockiert"),
+                "config_invalid" => local("Check settings", "Einstellungen prüfen"),
+                "audio_invalid" => local("Check audio", "Audio prüfen"),
+                _ => local("Dictation failed", "Diktat fehlgeschlagen"),
+            }),
+            _ => Self::Hidden,
+        }
+    }
+
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Hidden | Self::Recording => None,
+            Self::Preparing(label) | Self::Transcribing(label) | Self::Error(label) => Some(label),
+        }
+    }
+
+    pub fn hit_stop(self, width: i32, height: i32, x: i32, y: i32) -> bool {
+        self == Self::Recording && point_inside_pill(width, height, x, y)
+    }
+}
+
+/// Logical text bounds converted to physical pixels. Keep text and the
+/// progress emblem disjoint, even on a fractional DPI desktop.
+pub fn status_label_bounds(width: i32) -> [i32; 4] {
+    let scale = width as f32 / 244.0;
+    [52.0, 21.0, 220.0, 48.0].map(|v| (v * scale).round() as i32)
+}
+
+/// The overlay thread owns the animation state. Audio input only sets a target.
+#[derive(Debug, Default)]
+pub struct OverlayMotion {
+    pub envelope: f32,
+    pub hover: f32,
+}
+
+impl OverlayMotion {
+    /// Return whether another animation frame is needed without fresh input.
+    pub fn advance(
+        &mut self,
+        content: OverlayContent,
+        level: f32,
+        hovered: bool,
+        reduced: bool,
+        dt_ms: f32,
+    ) -> bool {
+        if content != OverlayContent::Recording {
+            *self = Self::default();
+            return !reduced
+                && matches!(
+                    content,
+                    OverlayContent::Preparing(_) | OverlayContent::Transcribing(_)
+                );
+        }
+        let target_hover = if hovered { 1.0_f32 } else { 0.0 };
+        if reduced {
+            self.hover = target_hover;
+            self.envelope = level;
+            return false;
+        }
+        self.envelope = advance_visualizer_envelope(self.envelope, level, dt_ms);
+        if level == 0.0 && self.envelope < 0.002 {
+            self.envelope = 0.0;
+        }
+        let step = (dt_ms / 110.0).clamp(0.0, 1.0);
+        self.hover = if hovered {
+            (self.hover + step).min(1.0)
+        } else {
+            (self.hover - step).max(0.0)
+        };
+        level > 0.0 || self.envelope > 0.0 || self.hover != target_hover
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-pub struct RenderFrameParams<'a> {
-    pub mode: &'a str,
+pub struct RenderFrameParams {
+    pub content: OverlayContent,
     pub style: VisualizerStyle,
     pub bar_count: usize,
     pub phase: f32,
@@ -328,9 +433,9 @@ pub fn render_pill_background_for_style(
                         VisualizerStyle::Bars => {
                             let mid = 1.0 - (norm_x - 0.5).abs() * 2.0;
                             (
-                                lerp_f32(4.0, 9.0, mid),
-                                lerp_f32(7.0, 14.0, mid),
-                                lerp_f32(12.0, 23.0, mid),
+                                lerp_f32(9.0, 15.0, mid),
+                                lerp_f32(35.0, 54.0, mid),
+                                lerp_f32(39.0, 59.0, mid),
                             )
                         }
                         VisualizerStyle::EnergyWave => {
@@ -399,7 +504,7 @@ pub fn render_pill_background_for_style(
                 bg_g = lerp_f32(bg_g, rim_g, rim_a);
                 bg_b = lerp_f32(bg_b, rim_b, rim_a);
 
-                let body_a = 0.97 * fill_cov;
+                let body_a = fill_cov;
                 let inv = 1.0 - body_a;
                 let final_a = (body_a + out_a * inv).clamp(0.0, 1.0);
                 let premul_r = bg_r * body_a + out_r * out_a * inv;
@@ -552,14 +657,10 @@ fn render_energy_wave_field(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    let pulse = 0.5 + 0.5 * (frame.phase * 4.0).sin();
-    let (energy, wave_phase) = match frame.mode {
-        "recording" => (frame.envelope.max(0.08), frame.phase * 8.2),
-        "transcribing" => (0.36 + 0.14 * pulse, frame.phase * 10.5),
-        _ => (0.14 + 0.08 * pulse, frame.phase * 4.2),
-    };
+    let energy = frame.envelope.max(0.08);
+    let wave_phase = frame.phase * 8.2;
 
     let plot_h = g.pill_h * 0.72;
     let plot_y = g.cy - plot_h * 0.5;
@@ -732,14 +833,10 @@ fn render_blue_flame_field(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    let pulse = 0.5 + 0.5 * (frame.phase * 4.0).sin();
-    let (energy, flame_phase) = match frame.mode {
-        "recording" => (frame.envelope.max(0.12), frame.phase * 1.8),
-        "transcribing" => (0.46 + 0.14 * pulse, frame.phase * 2.4),
-        _ => (0.22 + 0.08 * pulse, frame.phase * 1.1),
-    };
+    let energy = frame.envelope.max(0.12);
+    let flame_phase = frame.phase * 1.8;
 
     let x0 = (g.pill_left.floor() as i32).max(0);
     let x1 = ((g.pill_left + g.pill_w).ceil() as i32).min(width - 1);
@@ -812,25 +909,13 @@ fn render_bars_visualizer(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    let mode = frame.mode;
     let phase = frame.phase;
     let envelope = frame.envelope;
     let count = clamp_bar_count(frame.bar_count);
-    // Span cleanly across the full pill width in initializing and recording modes.
-    // Only error and transcribing reserve left space for their status emblem.
-    let (bars_left, bars_span) = if mode != "error" && mode != "transcribing" {
-        (
-            g.pad_x + 16.0 * g.scale,
-            (g.pill_w - 32.0 * g.scale).max(60.0 * g.scale),
-        )
-    } else {
-        (
-            g.pad_x + 42.0 * g.scale,
-            (g.pill_w - 54.0 * g.scale).max(60.0 * g.scale),
-        )
-    };
+    let bars_left = g.pad_x + 16.0 * g.scale;
+    let bars_span = (g.pill_w - 32.0 * g.scale).max(60.0 * g.scale);
     let bar_step = bars_span / (count as f32);
     let bar_half_w = (bar_step * 0.36).clamp(0.55 * g.scale, 2.0 * g.scale);
     let bar_radius = bar_half_w.min(2.0 * g.scale);
@@ -841,54 +926,29 @@ fn render_bars_visualizer(
         let center_dist = (norm - 0.5).abs() * 2.0;
         let weight = (1.0 - center_dist * center_dist * 0.60).clamp(0.30, 1.0);
 
-        let (amp, alpha) = match mode {
-            "recording" => {
-                let h1 = (phase * 8.6 + idx as f32 * 0.48).sin();
-                let h2 = (phase * 4.7 - idx as f32 * 0.81).cos();
-                let h3 = (phase * 13.1 + idx as f32 * 1.17).sin();
-                let harmonic = 0.5 + 0.5 * (h1 * 0.55 + h2 * 0.30 + h3 * 0.15);
-                let a = (0.10 + envelope * 0.90 * (0.38 + 0.62 * harmonic)) * weight;
-                (a, 0.86 + 0.14 * a)
-            }
-            "transcribing" => {
-                let wave = 0.5 + 0.5 * (phase * 5.6 - idx as f32 * 0.38).sin();
-                let a = (0.18 + wave * 0.66) * weight;
-                (a, 0.64 + 0.36 * wave)
-            }
-            "error" => (0.20 * weight, 0.72),
-            _ => {
-                let breath = 0.5 + 0.5 * (phase * 3.2 + idx as f32 * 0.32).sin();
-                let a = (0.14 + breath * 0.36) * weight;
-                (a, 0.58 + 0.36 * breath)
-            }
-        };
+        let h1 = (phase * 8.6 + idx as f32 * 0.48).sin();
+        let h2 = (phase * 4.7 - idx as f32 * 0.81).cos();
+        let h3 = (phase * 13.1 + idx as f32 * 1.17).sin();
+        let harmonic = 0.5 + 0.5 * (h1 * 0.55 + h2 * 0.30 + h3 * 0.15);
+        let amp = (0.10 + envelope * 0.90 * (0.38 + 0.62 * harmonic)) * weight;
+        let alpha = 0.86 + 0.14 * amp;
 
         let min_half_h = 2.0 * g.scale;
         let half_h = (min_half_h + amp * (max_half_h - min_half_h)).max(bar_half_w);
-        let (br, bg, bb) = match mode {
-            "error" => (251.0_f32, 113.0_f32, 133.0_f32),
-            "transcribing" => (
-                lerp_f32(129.0, 191.0, amp),
-                lerp_f32(140.0, 219.0, amp),
-                lerp_f32(248.0, 254.0, amp),
-            ),
-            _ => {
-                if amp < 0.45 {
-                    let t = amp / 0.45;
-                    (
-                        lerp_f32(30.0, 59.0, t),
-                        lerp_f32(58.0, 130.0, t),
-                        lerp_f32(138.0, 246.0, t),
-                    )
-                } else {
-                    let t = (amp - 0.45) / 0.55;
-                    (
-                        lerp_f32(59.0, 147.0, t),
-                        lerp_f32(130.0, 197.0, t),
-                        lerp_f32(246.0, 253.0, t),
-                    )
-                }
-            }
+        let (br, bg, bb) = if amp < 0.45 {
+            let t = amp / 0.45;
+            (
+                lerp_f32(54.0, 85.0, t),
+                lerp_f32(164.0, 219.0, t),
+                lerp_f32(163.0, 201.0, t),
+            )
+        } else {
+            let t = (amp - 0.45) / 0.55;
+            (
+                lerp_f32(85.0, 180.0, t),
+                lerp_f32(219.0, 249.0, t),
+                lerp_f32(201.0, 215.0, t),
+            )
         };
 
         let bar_cx = bars_left + (idx as f32 + 0.5) * bar_step;
@@ -918,23 +978,21 @@ fn render_left_emblem(
     width: i32,
     height: i32,
     g: &PillGeometry,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
     let hover_a = frame.stop_hover_alpha.clamp(0.0, 1.0);
-    if !matches!(frame.mode, "recording" | "transcribing" | "error") {
-        return;
-    }
-    if frame.mode == "recording" && hover_a <= 0.005 {
+    if frame.content == OverlayContent::Hidden
+        || (frame.content == OverlayContent::Recording && hover_a <= 0.005)
+    {
         return;
     }
 
     let phase = frame.phase;
-    let pulse = 0.5 + 0.5 * (phase * 4.0).sin();
     let emblem_cx = g.pad_x + 21.0 * g.scale;
     let emblem_cy = g.cy;
     // Smooth scale-in pop for hover-only stop button
     let ease = hover_a * hover_a * (3.0 - 2.0 * hover_a);
-    let stop_scale = if frame.mode == "recording" {
+    let stop_scale = if frame.content == OverlayContent::Recording {
         0.86 + 0.14 * ease
     } else {
         1.0
@@ -945,7 +1003,6 @@ fn render_left_emblem(
     let bx1 = ((emblem_cx + emblem_r + pad_box).ceil() as i32).min(width - 1);
     let by0 = ((emblem_cy - emblem_r - pad_box).floor() as i32).max(0);
     let by1 = ((emblem_cy + emblem_r + pad_box).ceil() as i32).min(height - 1);
-    let is_energy = frame.style == VisualizerStyle::EnergyWave;
 
     for y in by0..=by1 {
         let py = y as f32 + 0.5;
@@ -956,14 +1013,11 @@ fn render_left_emblem(
             let dist = (dx * dx + dy * dy).sqrt();
             let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
 
-            match frame.mode {
-                "recording" => {
+            match frame.content {
+                OverlayContent::Recording => {
                     let btn_cov = (emblem_r + 0.5 - dist).clamp(0.0, 1.0);
                     if btn_cov > 0.0 {
-                        let r = lerp_f32(231.0, 240.0, pulse * 0.35);
-                        let g_c = lerp_f32(76.0, 82.0, pulse * 0.35);
-                        let b = lerp_f32(60.0, 66.0, pulse * 0.35);
-                        blend_over_premul(buf, offset, r, g_c, b, 0.96 * ease * btn_cov);
+                        blend_over_premul(buf, offset, 198.0, 40.0, 64.0, ease * btn_cov);
                         let ring_w = (0.9 * g.scale).max(1.0);
                         let ring = (1.0 - ((dist - (emblem_r - 0.5 * ring_w)).abs() / ring_w))
                             .clamp(0.0, 1.0);
@@ -986,21 +1040,21 @@ fn render_left_emblem(
                         blend_over_premul(buf, offset, 255.0, 255.0, 255.0, 0.98 * ease * sq_cov);
                     }
                 }
-                "transcribing" => {
+                OverlayContent::Preparing(_) | OverlayContent::Transcribing(_) => {
                     let ring_dist = (dist - 8.5 * g.scale).abs();
                     let ring_cov = (1.6 * g.scale - ring_dist).clamp(0.0, 1.0);
                     if ring_cov > 0.0 {
                         let angle = dy.atan2(dx) - phase * 5.2;
                         let arc = (0.5 + 0.5 * angle.cos()).powf(1.6);
-                        let (rr, rg, rb) = if is_energy {
-                            (255.0, 238.0, 200.0)
-                        } else {
-                            (147.0, 197.0, 253.0)
+                        let (rr, rg, rb) = match frame.style {
+                            VisualizerStyle::Bars => (145.0, 244.0, 209.0),
+                            VisualizerStyle::EnergyWave => (255.0, 238.0, 200.0),
+                            VisualizerStyle::BlueFlame => (147.0, 197.0, 253.0),
                         };
                         blend_over_premul(buf, offset, rr, rg, rb, (0.20 + 0.80 * arc) * ring_cov);
                     }
                 }
-                "error" => {
+                OverlayContent::Error(_) => {
                     let circle_cov = (11.5 * g.scale - dist).clamp(0.0, 1.0);
                     if circle_cov > 0.0 {
                         blend_over_premul(buf, offset, 244.0, 63.0, 94.0, 0.94 * circle_cov);
@@ -1022,7 +1076,7 @@ fn render_left_emblem(
                         blend_over_premul(buf, offset, 255.0, 255.0, 255.0, glyph);
                     }
                 }
-                _ => {}
+                OverlayContent::Hidden => {}
             }
         }
     }
@@ -1035,7 +1089,7 @@ pub fn render_pill_dynamic_styled(
     mask: Option<&[u8]>,
     width: i32,
     height: i32,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
     let g = PillGeometry::from_dims(width, height);
     let clamped = RenderFrameParams {
@@ -1044,14 +1098,8 @@ pub fn render_pill_dynamic_styled(
         ..*frame
     };
 
-    if clamped.mode == "error" {
-        let error_frame = RenderFrameParams {
-            mode: "error",
-            bar_count: 21,
-            ..clamped
-        };
-        render_bars_visualizer(buf, width, height, &g, &error_frame);
-        render_left_emblem(buf, width, height, &g, &error_frame);
+    if clamped.content != OverlayContent::Recording {
+        render_left_emblem(buf, width, height, &g, &clamped);
         return;
     }
 
@@ -1075,15 +1123,123 @@ pub fn render_pill_pixels_styled(
     buf: &mut [u8],
     width: i32,
     height: i32,
-    frame: &RenderFrameParams<'_>,
+    frame: &RenderFrameParams,
 ) {
-    render_pill_background_for_style(buf, width, height, frame.style, frame.mode == "error");
+    render_pill_background_for_style(
+        buf,
+        width,
+        height,
+        frame.style,
+        matches!(frame.content, OverlayContent::Error(_)),
+    );
     render_pill_dynamic_styled(buf, None, width, height, frame);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_recording_is_a_stop_target() {
+        let start = OverlayContent::from_status("initializing", None, crate::UiLocale::En);
+        let recording = OverlayContent::from_status("recording", None, crate::UiLocale::En);
+        assert!(!start.hit_stop(244, 72, 122, 34));
+        assert!(recording.hit_stop(244, 72, 122, 34));
+        assert!(!recording.hit_stop(244, 72, 8, 8));
+        assert!(!OverlayContent::Hidden.hit_stop(244, 72, 122, 34));
+        assert!(!OverlayContent::Error("Error").hit_stop(244, 72, 122, 34));
+        assert!(!OverlayContent::Transcribing("Wait").hit_stop(244, 72, 122, 34));
+    }
+
+    #[test]
+    fn labels_are_localized_and_never_echo_backend_values() {
+        use crate::UiLocale::{De, En};
+        let label = |mode: &str, category: &str, locale| {
+            OverlayContent::from_status(mode, Some(category), locale).label()
+        };
+        assert_eq!(label("recording", "anything", De), None);
+        assert_eq!(label("unknown", "anything", En), None);
+        assert_eq!(label("initializing", "", De), Some("In Vorbereitung…"));
+        assert_eq!(label("transcribing", "", En), Some("Transcribing…"));
+        assert_eq!(
+            label("error", "device_unavailable", De),
+            Some("Mikrofon prüfen")
+        );
+        assert_eq!(
+            label("error", "device_permission", En),
+            Some("Mic access blocked")
+        );
+        assert_eq!(
+            label("error", "unknown sensitive payload", De),
+            Some("Diktat fehlgeschlagen")
+        );
+        assert_eq!(
+            label("error", "unknown sensitive payload", En),
+            Some("Dictation failed")
+        );
+    }
+
+    #[test]
+    fn level_settles_and_reduced_motion_never_needs_a_frame_loop() {
+        let mut motion = OverlayMotion::default();
+        let recording = OverlayContent::Recording;
+        assert!(!motion.advance(recording, 0.0, false, false, 16.0));
+        assert!(motion.advance(recording, 0.8, false, false, 16.0));
+        assert!(motion.advance(recording, 0.0, false, false, 16.0));
+        for _ in 0..180 {
+            motion.advance(recording, 0.0, false, false, 16.0);
+        }
+        assert!(!motion.advance(recording, 0.0, false, false, 16.0));
+        assert_eq!(motion.envelope, 0.0);
+        assert!(motion.advance(recording, 0.0, true, false, 16.0));
+        assert!(!motion.advance(recording, 0.6, true, true, 16.0));
+        assert_eq!((motion.envelope, motion.hover), (0.6, 1.0));
+        let progress = OverlayContent::Transcribing("Transcribing…");
+        assert!(motion.advance(progress, 0.6, true, false, 16.0));
+        assert_eq!((motion.envelope, motion.hover), (0.0, 0.0));
+        assert!(!motion.advance(progress, 0.6, true, true, 16.0));
+        assert!(!motion.advance(OverlayContent::Error("Error"), 0.6, true, false, 16.0));
+    }
+
+    #[test]
+    fn animated_emblem_never_overwrites_status_text_or_the_capsule_edge() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let width = (244.0 * scale).round() as i32;
+            let height = (72.0 * scale).round() as i32;
+            let [left, top, right, bottom] = status_label_bounds(width);
+            let mut buf = vec![0_u8; (width * height * 4) as usize];
+            render_pill_background_for_style(&mut buf, width, height, VisualizerStyle::Bars, false);
+            let expected = buf.clone();
+            for content in [
+                OverlayContent::Preparing("Wait"),
+                OverlayContent::Transcribing("Wait"),
+                OverlayContent::Error("Error"),
+            ] {
+                render_pill_dynamic_styled(
+                    &mut buf,
+                    None,
+                    width,
+                    height,
+                    &RenderFrameParams {
+                        content,
+                        style: VisualizerStyle::Bars,
+                        bar_count: 45,
+                        phase: 1.2,
+                        envelope: 0.9,
+                        stop_hover_alpha: 1.0,
+                    },
+                );
+                assert_ne!(buf, expected);
+                for y in top..bottom {
+                    let start = ((width * y + left) * 4) as usize;
+                    let end = ((width * y + right) * 4) as usize;
+                    assert_eq!(&expected[start..end], &buf[start..end]);
+                    assert!(buf[start..end].chunks_exact(4).all(|p| p[3] == 255));
+                }
+                buf.copy_from_slice(&expected);
+            }
+        }
+    }
 
     #[test]
     fn visualizer_style_parsing_and_bar_count_clamping() {
@@ -1124,7 +1280,7 @@ mod tests {
         ] {
             let mut buf = vec![0u8; 244 * 72 * 4];
             let frame = RenderFrameParams {
-                mode: "recording",
+                content: OverlayContent::Recording,
                 style,
                 bar_count: 45,
                 phase: 1.2,
@@ -1146,7 +1302,7 @@ mod tests {
         let mut unhovered = vec![0u8; 244 * 72 * 4];
         let mut hovered = vec![0u8; 244 * 72 * 4];
         let base = RenderFrameParams {
-            mode: "recording",
+            content: OverlayContent::Recording,
             style: VisualizerStyle::BlueFlame,
             bar_count: 60,
             phase: 1.0,
@@ -1169,7 +1325,7 @@ mod tests {
     fn initializing_mode_draws_no_left_dot_emblem() {
         let mut init_buf = vec![0u8; 244 * 72 * 4];
         let frame = RenderFrameParams {
-            mode: "initializing",
+            content: OverlayContent::Preparing("Preparing…"),
             style: VisualizerStyle::EnergyWave,
             bar_count: 60,
             phase: 1.0,
@@ -1201,7 +1357,7 @@ mod tests {
                 244,
                 72,
                 &RenderFrameParams {
-                    mode: "recording",
+                    content: OverlayContent::Recording,
                     style,
                     bar_count: 60,
                     phase: 0.9,
@@ -1226,7 +1382,7 @@ mod tests {
             let mut split = vec![0u8; 318 * 94 * 4];
             let mask = build_capsule_mask(318, 94);
             let frame = RenderFrameParams {
-                mode: "recording",
+                content: OverlayContent::Recording,
                 style,
                 bar_count: 60,
                 phase: 1.5,

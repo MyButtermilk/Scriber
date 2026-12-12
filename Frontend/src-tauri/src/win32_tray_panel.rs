@@ -15,16 +15,13 @@ mod imp {
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{
-        COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
-    };
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, GdiFlush, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint,
-        ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CENTER,
-        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT,
-        LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+        GdiFlush, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject,
+        SetBkMode, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+        DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP,
+        HDC, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Registry::{
@@ -44,6 +41,7 @@ mod imp {
         WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
+    use crate::win32_text::{draw_text_rect, make_font, make_icon_font, utf16_null};
     use crate::win32_tray_panel_render::{
         build_layout, hit_test_layout, icon_glyph, palette_for_theme, panel_scale,
         render_panel_chrome, restore_text_alpha, shortcut_badge_rect, CopyState, HoverTarget,
@@ -74,15 +72,6 @@ mod imp {
 
     type ActionCallback = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync + 'static>;
     type RefreshRecentCallback = Arc<dyn Fn() + Send + Sync + 'static>;
-
-    #[inline]
-    fn rgb_colorref(rgb: (u8, u8, u8)) -> COLORREF {
-        (rgb.0 as u32) | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16)
-    }
-
-    fn utf16_null(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     fn detect_windows_dark_theme() -> bool {
         unsafe {
@@ -214,120 +203,6 @@ mod imp {
 
     thread_local! {
         static THREAD_PAINT: std::cell::RefCell<Option<PaintState>> = const { std::cell::RefCell::new(None) };
-    }
-
-    static SWITZER_LOADED: OnceLock<bool> = OnceLock::new();
-
-    fn ensure_switzer_loaded() -> bool {
-        *SWITZER_LOADED.get_or_init(|| unsafe {
-            let gdi32 = utf16_null("gdi32.dll");
-            let hmod = GetModuleHandleW(gdi32.as_ptr());
-            if hmod.is_null() {
-                return false;
-            }
-            let Some(proc_addr) =
-                GetProcAddress(hmod, c"AddFontMemResourceEx".as_ptr().cast::<u8>())
-            else {
-                return false;
-            };
-            let add_font = std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                unsafe extern "system" fn(*const c_void, u32, *mut c_void, *mut u32) -> *mut c_void,
-            >(proc_addr);
-            let mut ok = true;
-            for bytes in [
-                include_bytes!("../icons/switzer-400.otf").as_slice(),
-                include_bytes!("../icons/switzer-500.otf").as_slice(),
-                include_bytes!("../icons/switzer-600.otf").as_slice(),
-            ] {
-                let mut count: u32 = 0;
-                let handle = add_font(
-                    bytes.as_ptr().cast(),
-                    bytes.len() as u32,
-                    null_mut(),
-                    &mut count,
-                );
-                if handle.is_null() || count == 0 {
-                    ok = false;
-                }
-            }
-            ok
-        })
-    }
-
-    unsafe fn make_font(px_height: i32, weight: i32) -> HFONT {
-        let (face_name, gdi_weight) = if ensure_switzer_loaded() {
-            if weight >= 600 {
-                ("Switzer Semibold", 400)
-            } else if weight >= 500 {
-                ("Switzer Medium", 400)
-            } else {
-                ("Switzer", 400)
-            }
-        } else {
-            ("Segoe UI", weight)
-        };
-        let face = utf16_null(face_name);
-        CreateFontW(
-            -px_height.max(10),
-            0,
-            0,
-            0,
-            gdi_weight,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            face.as_ptr(),
-        )
-    }
-
-    unsafe fn make_icon_font(px_height: i32) -> HFONT {
-        let face = utf16_null("Segoe Fluent Icons");
-        CreateFontW(
-            -px_height.max(10),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            face.as_ptr(),
-        )
-    }
-
-    unsafe fn draw_text_rect(
-        hdc: HDC,
-        font: HFONT,
-        color: (u8, u8, u8),
-        text: &str,
-        mut rect: RECT,
-        flags: u32,
-    ) {
-        if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
-            return;
-        }
-        let old_font = SelectObject(hdc, font);
-        SetTextColor(hdc, rgb_colorref(color));
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        DrawTextW(
-            hdc,
-            wide.as_ptr(),
-            wide.len() as i32,
-            &mut rect,
-            flags | DT_NOPREFIX,
-        );
-        SelectObject(hdc, old_font);
     }
 
     unsafe fn present_panel(
