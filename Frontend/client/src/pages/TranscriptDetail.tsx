@@ -52,6 +52,7 @@ import { prepareSummaryHtml } from "@/lib/summary-html";
 import { summaryTableOfContentsTitle } from "@/lib/summary-document-language";
 import { saveTranscriptExport, saveTranscriptPdfExport } from "@/lib/transcript-export";
 import { markPodcastTranscriptRead } from "@/lib/podcast-progress";
+import { ListenInReader } from "@/components/podcasts/PodcastPlayback";
 import {
   cycleMatchIndex,
   findPreparedTranscriptMatches,
@@ -788,6 +789,14 @@ export default function TranscriptDetail() {
               {!isMobile && metadata}
             </div>
             <div className="reader-actions">
+              {podcastEpisode && (
+                <ListenInReader
+                  id={podcastEpisode.id}
+                  subscription={podcastEpisode.subscriptionId}
+                  transcriptId={transcript.id}
+                  title={title}
+                />
+              )}
               {youtubeLink && (
                 <Button asChild size="icon" variant="ghost">
                   <a

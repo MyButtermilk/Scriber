@@ -32,7 +32,8 @@ interface RowProps {
   active: boolean;
   pending: boolean;
   marking: boolean;
-  onListen: (button: HTMLButtonElement) => void;
+  onListen: () => void;
+  onOpen: React.MouseEventHandler<HTMLAnchorElement>;
   onQueue: () => void;
   onMark: () => void;
   onRemove: () => void;
@@ -45,6 +46,7 @@ export function PodcastEpisodeRow({
   pending,
   marking,
   onListen,
+  onOpen,
   onQueue,
   onMark,
   onRemove,
@@ -81,7 +83,7 @@ export function PodcastEpisodeRow({
         title={listen}
         aria-label={listen}
         aria-describedby={`episode-title-${episode.id}`}
-        onClick={(event) => onListen(event.currentTarget)}
+        onClick={onListen}
       >
         {active ? <AudioLines aria-hidden="true" /> : <Play aria-hidden="true" fill="currentColor" />}
       </button>
@@ -152,7 +154,12 @@ export function PodcastEpisodeRow({
       <div className="episode-actions">
         {canOpenTranscript && (
           <Button variant="secondary" size="sm" asChild>
-            <Link href={`/transcript/${encodeURIComponent(episode.transcriptId)}`}>
+            <Link
+              href={`/transcript/${encodeURIComponent(episode.transcriptId)}`}
+              state={{ fromTranscriptHistory: true }}
+              onClick={onOpen}
+              data-episode-link={episode.id}
+            >
               <Captions aria-hidden="true" />
               {t("Open transcript")}
             </Link>

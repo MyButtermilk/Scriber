@@ -40,6 +40,8 @@ export const podcastTranslations: TranslationCatalog = {
   "Retry episode": "Folge erneut versuchen",
   "Download & transcribe": "Herunterladen & transkribieren",
   "Close player": "Player schließen",
+  "Minimize player": "Player verkleinern",
+  "Expand player": "Player vergrößern",
   Listen: "Anhören",
   "Episode options": "Optionen zur Folge",
   "Remove download": "Download entfernen",

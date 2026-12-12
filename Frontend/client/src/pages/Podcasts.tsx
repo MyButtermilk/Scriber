@@ -10,9 +10,14 @@ import {
   MoreHorizontal,
   RefreshCw,
   Trash2,
-  X,
 } from "lucide-react";
-import { AudioPlayer, type PlaybackSettings } from "@/components/audio-player";
+import { usePodcastPlayback } from "@/contexts/PodcastPlaybackContext";
+import {
+  EPISODES_PER_PAGE,
+  readEpisodeLink,
+  rememberEpisodeLink,
+  useRestoreEpisodeLink,
+} from "@/hooks/use-podcast-return";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
@@ -33,12 +38,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useI18n } from "@/i18n";
-import { toast } from "@/hooks/use-toast";
+import { usePodcastFeedback } from "@/hooks/use-podcast-feedback";
 import { apiRequest } from "@/lib/queryClient";
 import { apiJson } from "@/lib/api-json";
 import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
-import { ApiRequestError } from "@/lib/request-errors";
-import { apiUrl } from "@/lib/backend";
 import { cn } from "@/lib/utils";
 import { PageIntro } from "@/components/page-intro";
 import { PodcastCover } from "@/components/podcasts/PodcastCover";
@@ -49,13 +52,10 @@ import {
   PODCAST_EPISODES_KEY,
   PODCAST_LIBRARY_KEY,
   isPodcastIdentifier,
-  type PodcastEpisode,
   type PodcastEpisodePage,
   type PodcastEpisodeView,
   type PodcastLibrary,
 } from "@/lib/podcast-types";
-
-const EPISODES_PER_PAGE = 50;
 
 /** Only a page the user can see may mark episodes as seen. */
 function usePageVisible(): boolean {
@@ -68,16 +68,6 @@ function usePageVisible(): boolean {
     return () => document.removeEventListener("visibilitychange", update);
   }, []);
   return visible;
-}
-
-type EpisodeProgress = { read?: boolean; played?: boolean };
-
-/** Applies a confirmed read/played change to a locally retained episode. */
-function withProgress(episode: PodcastEpisode, body: EpisodeProgress): PodcastEpisode {
-  const stamp = new Date().toISOString();
-  const readAt = body.read === undefined ? episode.readAt : body.read ? episode.readAt || stamp : "";
-  const playedAt = body.played === undefined ? episode.playedAt : body.played ? episode.playedAt || stamp : "";
-  return { ...episode, readAt, playedAt, isUnread: episode.status === "completed" && !readAt && !playedAt };
 }
 
 function PodcastInfo({ interval }: { interval?: number }) {
@@ -109,33 +99,24 @@ function PodcastInfo({ interval }: { interval?: number }) {
   );
 }
 
-interface ActiveEpisode {
-  episode: PodcastEpisode;
-  subscription: string;
-  offset: number;
-  view: PodcastEpisodeView;
-  index: number;
-}
-
 export default function Podcasts() {
   const { t, formatNumber } = useI18n();
   const queryClient = useQueryClient();
   const requestedSubscription = new URLSearchParams(useSearch()).get("subscription") ?? "";
+  const { player, setPlayer, listen, mark, marking } = usePodcastPlayback();
+  const [returnTo] = useState(() => (requestedSubscription ? null : readEpisodeLink()));
   const [selectedId, setSelectedId] = useState(() =>
-    isPodcastIdentifier(requestedSubscription) ? requestedSubscription : "",
+    isPodcastIdentifier(requestedSubscription)
+      ? requestedSubscription
+      : (returnTo?.subscription ?? player?.subscription ?? ""),
   );
-  const [offset, setOffset] = useState(0);
-  const [view, setView] = useState<PodcastEpisodeView>("all");
-  const [player, setPlayer] = useState<ActiveEpisode | null>(null);
-  const playerRef = useRef<HTMLElement>(null);
-  const playbackSettings = useRef<PlaybackSettings | null>(null);
-  const listenRef = useRef<HTMLButtonElement>(null);
+  const [offset, setOffset] = useState(returnTo?.offset ?? 0);
+  const [view, setView] = useState<PodcastEpisodeView>(returnTo?.view ?? "all");
   const [removeId, setRemoveId] = useState<string | null>(null);
   const episodeSectionRef = useRef<HTMLElement>(null);
   // Episodes stay marked "New" for this visit after the server records them as seen.
   const [newThisVisit, setNewThisVisit] = useState<ReadonlySet<string>>(() => new Set());
   const seenRequestedRef = useRef<Set<string>>(new Set());
-  const pendingPlayed = useRef(new Set<string>());
   const pageVisible = usePageVisible();
   const [, navigate] = useLocation();
   const library = useQuery<PodcastLibrary>({
@@ -162,12 +143,15 @@ export default function Podcasts() {
     refetchIntervalInBackground: false,
   });
 
-  const selectedChange = useCallback((id: string, next: PodcastEpisodeView = "all") => {
-    setSelectedId(id);
-    setOffset(0);
-    setView(next);
-    setPlayer((current) => (current?.subscription === id ? current : null));
-  }, []);
+  const selectedChange = useCallback(
+    (id: string, next: PodcastEpisodeView = "all") => {
+      setSelectedId(id);
+      setOffset(0);
+      setView(next);
+      setPlayer((current) => (current?.subscription === id ? current : null));
+    },
+    [setPlayer],
+  );
 
   useEffect(() => {
     // A notification links to its podcast with ?subscription=<id>. The request
@@ -178,14 +162,12 @@ export default function Podcasts() {
   }, [navigate, requestedSubscription, selectedChange]);
 
   const playingId = player && player.subscription === selected?.id ? player.episode.id : null;
-  const keepEpisode = !!playingId && player?.offset === offset && player.view === view;
-  const focusPlayer = () =>
-    playerRef.current?.querySelector<HTMLButtonElement>(".audio-toggle")?.focus({ preventScroll: true });
-  useEffect(focusPlayer, [playingId]);
+  const keepEpisode = !!playingId && player?.page?.offset === offset && player.page.view === view;
+  useRestoreEpisodeLink(returnTo, episodeSectionRef, episodes.isSuccess, selected?.id);
 
   useEffect(() => {
-    if (player && !playingId) setPlayer(null);
-  }, [player, playingId]);
+    if (library.isSuccess && player && !playingId) setPlayer(null);
+  }, [library.isSuccess, player, playingId, setPlayer]);
 
   useEffect(() => {
     setNewThisVisit(new Set());
@@ -231,43 +213,14 @@ export default function Podcasts() {
       });
   }, [episodes.data, pageVisible, requestedSubscription, queryClient, selected?.id]);
 
-  const requestErrorMessage = (error: Error, message = t(error.message)) => {
-    const reference = error instanceof ApiRequestError ? error.reference : undefined;
-    return reference ? `${message} ${t("Reference: {{id}}", { id: reference })}` : message;
-  };
-  const showActionError = (error: Error) => {
-    toast({
-      title: t("Podcast action failed"),
-      description: requestErrorMessage(error),
-      variant: "destructive",
-    });
-  };
-  const progress = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: EpisodeProgress }) =>
-      apiJson("PATCH", `/api/podcasts/episodes/${id}`, body),
-    onSuccess: (_result, { id, body }) => {
-      setPlayer((current) =>
-        current?.episode.id === id ? { ...current, episode: withProgress(current.episode, body) } : current,
-      );
-      invalidatePodcastLibrary(queryClient);
-    },
-    onSettled: (_result, _error, { id, body }) => {
-      if (body.played) pendingPlayed.current.delete(id);
-    },
-    onError: showActionError,
-  });
+  const { requestErrorMessage, showActionError } = usePodcastFeedback();
   const listedEpisodes = episodes.data?.items ?? [];
   // A playing episode can disappear from this unread page on its first "playing" event.
   // Keep the row here only, never inject it into a different page or filter.
   const shownEpisodes =
-    keepEpisode && player && !listedEpisodes.some((item) => item.id === player.episode.id)
+    keepEpisode && player?.page && !listedEpisodes.some((item) => item.id === player.episode.id)
       ? [...listedEpisodes.slice(0, player.index), player.episode, ...listedEpisodes.slice(player.index)]
       : listedEpisodes;
-  const markPlayed = (episode: PodcastEpisode) => {
-    if (episode.playedAt || player?.episode.playedAt || pendingPlayed.current.has(episode.id)) return;
-    pendingPlayed.current.add(episode.id);
-    progress.mutate({ id: episode.id, body: { played: true } });
-  };
   const mutation = useMutation({
     mutationFn: ({ method, path, body }: { method: string; path: string; body?: unknown }) =>
       apiJson<{ id?: string }>(method, path, body, { timeoutMs: 60_000 }),
@@ -297,15 +250,6 @@ export default function Podcasts() {
     requestAnimationFrame(() => {
       episodeSectionRef.current?.scrollIntoView?.({ block: "start" });
       episodeSectionRef.current?.focus({ preventScroll: true });
-    });
-  }
-  function closePlayer() {
-    setPlayer(null);
-    requestAnimationFrame(() => {
-      const button = listenRef.current;
-      if (button?.isConnected) button.focus();
-      else episodeSectionRef.current?.focus();
-      listenRef.current = null;
     });
   }
 
@@ -482,12 +426,11 @@ export default function Podcasts() {
                   isNew={episode.isNew || newThisVisit.has(episode.id)}
                   active={playingId === episode.id}
                   pending={mutation.isPending}
-                  marking={progress.isPending}
-                  onListen={(button) => {
-                    listenRef.current = button;
-                    if (playingId === episode.id) return focusPlayer();
-                    setPlayer({ episode, subscription: selected.id, offset, view, index });
-                  }}
+                  marking={marking}
+                  onListen={() => listen({ episode, subscription: selected.id, page: { offset, view }, index })}
+                  onOpen={(event) =>
+                    rememberEpisodeLink(event, { subscription: selected.id, offset, view, id: episode.id })
+                  }
                   onQueue={() =>
                     mutation.mutate({ method: "POST", path: `/api/podcasts/episodes/${episode.id}/queue` })
                   }
@@ -496,7 +439,7 @@ export default function Podcasts() {
                     mutation.mutate({ method: "DELETE", path: `/api/podcasts/episodes/${episode.id}/audio` });
                   }}
                   onMark={() =>
-                    progress.mutate({
+                    mark({
                       id: episode.id,
                       body: episode.isUnread ? { read: true } : { read: false, played: false },
                     })
@@ -540,43 +483,6 @@ export default function Podcasts() {
             )}
           </section>
         </div>
-      )}
-      {player && playingId && (
-        <section
-          className="podcast-player"
-          ref={playerRef}
-          onKeyDown={(event) => {
-            if (event.key === "Escape" && event.target instanceof HTMLButtonElement) closePlayer();
-          }}
-          aria-label={t("Playback")}
-        >
-          <div className="podcast-player-title">
-            <h3 title={player.episode.title}>{player.episode.title}</h3>
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label={t("Close player")}
-              title={t("Close player")}
-              onClick={closePlayer}
-            >
-              <X aria-hidden="true" />
-            </Button>
-          </div>
-          <AudioPlayer
-            settingsRef={playbackSettings}
-            autoPlay
-            label={player.episode.title}
-            src={apiUrl(`/api/podcasts/episodes/${playingId}/audio`)}
-            onError={() =>
-              toast({
-                title: t("Podcast playback failed"),
-                description: t("The audio stream is unavailable. Check your internet connection and try again."),
-                variant: "destructive",
-              })
-            }
-            onPlaying={() => markPlayed(player.episode)}
-          />
-        </section>
       )}
       <AlertDialog
         open={removeId !== null}

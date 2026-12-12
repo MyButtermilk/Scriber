@@ -119,6 +119,9 @@ def terminate_process_tree(process: Any) -> None:
     terminate_process_parent(process)
 
 
+PODCAST_TRANSCRIPT_ID = "c" * 32
+
+
 class FrontendSmokeBackend:
     def __init__(self, *, port: int, item_count: int) -> None:
         self.port = port
@@ -142,6 +145,7 @@ class FrontendSmokeBackend:
         self.settings_get_count = 0
         self.podcast_streams: list[str] = []
         self.podcast_progress: list[dict[str, Any]] = []
+        self.podcast_reads: list[str] = []
         self.live_mic_state: dict[str, Any] = {
             "apiVersion": "1",
             "type": "state",
@@ -260,6 +264,8 @@ class FrontendSmokeBackend:
         app.router.add_get("/api/podcasts/subscriptions/{id}/episodes", self.podcast_episodes)
         app.router.add_get("/api/podcasts/episodes/{id}/audio", self.podcast_audio)
         app.router.add_patch("/api/podcasts/episodes/{id}", self.podcast_mark)
+        app.router.add_get("/api/podcasts/transcripts/{id}", self.podcast_for_transcript)
+        app.router.add_post("/api/podcasts/transcripts/{id}/read", self.podcast_read)
         app.router.add_put("/api/settings", self.put_settings)
         app.router.add_get("/api/state", self.live_mic_get_state)
         app.router.add_post("/api/live-mic/start", self.live_mic_start)
@@ -478,7 +484,7 @@ class FrontendSmokeBackend:
                 "publishedAt": f"2026-11-{24 - 7 * index}T09:00:00Z",
                 "durationSeconds": 1359 + index * 235,
                 "status": "completed" if index == 0 else "available",
-                "transcriptId": "file-00001" if index == 0 else "",
+                "transcriptId": PODCAST_TRANSCRIPT_ID if not index else "",
                 "downloadedBytes": 0,
                 "error": "",
                 "isNew": False,
@@ -490,6 +496,16 @@ class FrontendSmokeBackend:
             if not index or request.query.get("view") != "unread"
         ]
         return web.json_response({"items": items, "total": len(items)})
+
+    async def podcast_for_transcript(self, request: web.Request) -> web.Response:
+        episode = None
+        if request.match_info["id"] == PODCAST_TRANSCRIPT_ID:
+            episode = {"id": f"{10:032x}", "subscriptionId": f"{1:032x}", "status": "completed"}
+        return web.json_response({"episode": episode})
+
+    async def podcast_read(self, request: web.Request) -> web.Response:
+        self.podcast_reads.append(request.match_info["id"])
+        return web.json_response({"updated": request.match_info["id"] == PODCAST_TRANSCRIPT_ID})
 
     async def podcast_audio(self, request: web.Request) -> web.Response:
         self.podcast_streams.append(request.match_info["id"])
@@ -1969,7 +1985,7 @@ class FrontendSmokeBackend:
                     "processingStartedAt": self.processing_started_at,
                 }
             )
-        if transcript_id == "file-00001":
+        if transcript_id in ("file-00001", PODCAST_TRANSCRIPT_ID):
             item = transcript_item("file", 1)
             item.update(
                 {
@@ -2032,6 +2048,8 @@ class FrontendSmokeBackend:
                     "updatedAt": "2026-06-01T12:05:00Z",
                 }
             )
+            if transcript_id == PODCAST_TRANSCRIPT_ID:
+                item.update(id=transcript_id, title="Der Markt am alten Hafen")
             return web.json_response(item)
         kind = transcript_id.split("-", maxsplit=1)[0] if "-" in transcript_id else "mic"
         index = 1
@@ -3342,6 +3360,95 @@ async def exercise_podcast_player(
     )
     if screenshot_dir:
         await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="podcast-player")
+    await click("Play audio")
+    await click_visible_target(
+        cdp, label="podcast-read-along", selector=".podcast-episode a", text="Open transcript", timeout_sec=timeout_sec
+    )
+    reading = await wait_for_interaction_state(
+        cdp,
+        label="podcast-continues-in-reader",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const stream = window.__podcastStream;
+          const same = document.querySelector('.podcast-player audio') === stream;
+          const origin = document.querySelector('.reader-origin a')?.textContent;
+          return {ok: same && origin === 'Podcasts' && !stream.paused && stream.muted &&
+              stream.playbackRate === 1.25 && stream.currentTime > 47,
+              same, origin, paused:stream.paused, position:stream.currentTime};
+        })()""",
+    )
+    await click("Pause playback")
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="podcast-reader")
+    # The desktop reader scrolls within the workspace, a narrow reader scrolls
+    # the document. The player must remain operable without moving the text.
+    await cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": 320, "height": 640, "deviceScaleFactor": 1, "mobile": False},
+        timeout=5,
+    )
+    sizes = []
+    try:
+        await wait_for_interaction_state(
+            cdp,
+            label="podcast-reader-narrow",
+            timeout_sec=timeout_sec,
+            expression="({ok:!!document.querySelector('.reader-mobile-title') && document.documentElement.scrollHeight > 1600})",
+        )
+        await cdp.evaluate("window.scrollTo(0, 750)")
+        for compact in (False, True):
+            dock = await wait_for_interaction_state(
+                cdp,
+                label="podcast-mini" if compact else "podcast-full",
+                timeout_sec=timeout_sec,
+                expression=f"""(() => {{
+                  const panel = document.querySelector('.podcast-player[data-compact={str(compact).lower()}]');
+                  if (!panel) return {{ok:false}};
+                  const rect=panel.getBoundingClientRect();
+                  const resize=panel.querySelector('[aria-expanded]').getBoundingClientRect();
+                  const blocked=[...document.querySelectorAll('.reader-toolbar button, .reader-origin a, .podcast-player button, .podcast-player input, .podcast-player select')]
+                    .filter(n=>n.getClientRects().length && n.offsetWidth)
+                    .filter(n=>{{const r=n.getBoundingClientRect();return !n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));}})
+                    .map(n=>n.ariaLabel||n.textContent);
+                  const timeline=panel.querySelector('.audio-track input').getBoundingClientRect().width;
+                  const root=document.documentElement;
+                  const same=window.__podcastStream === panel.querySelector('audio');
+                  return {{ok:!blocked.length && rect.bottom===innerHeight && timeline>60 &&
+                        root.scrollWidth<=root.clientWidth && window.scrollY===750 && same,
+                     blocked, timeline, width:innerWidth, client:root.clientWidth, layout:root.scrollWidth,
+                     same, y:window.scrollY, bottom:rect.bottom, height:rect.height,
+                     xButton:resize.x+resize.width/2, yButton:resize.y+resize.height/2}};
+                }})()""",
+            )
+            sizes.append(dock)
+            if screenshot_dir:
+                await capture_page_screenshot(
+                    cdp,
+                    output_dir=screenshot_dir,
+                    label="podcast-reader-compact" if compact else "podcast-reader-320",
+                    reset_scroll=False,
+                )
+            await click_page_coordinates(cdp, x=dock["xButton"], y=dock["yButton"])
+        if sizes[1]["height"] >= sizes[0]["height"] * 0.6:
+            raise RuntimeError(f"Podcast mini player did not free reading space: {sizes}")
+    finally:
+        await cdp.call("Emulation.clearDeviceMetricsOverride", {}, timeout=5)
+    await click_visible_target(cdp, label="podcast-back", selector=".reader-origin a", timeout_sec=timeout_sec)
+    returned = await wait_for_interaction_state(
+        cdp,
+        label="podcast-back-to-episode",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const stream=window.__podcastStream;
+          const same=document.querySelector('.podcast-player audio')===stream;
+          const filter=document.querySelector('.episode-filter [aria-pressed=true]')?.textContent;
+          const focused=document.activeElement.matches('.podcast-episode a');
+          return {ok:same && stream.paused && focused && filter?.includes('Still open'),
+              same, filter, focused, paused:stream.paused, position:stream.currentTime};
+        })()""",
+    )
+    if backend.podcast_reads != [PODCAST_TRANSCRIPT_ID]:
+        raise RuntimeError(f"Unexpected transcript read marks: {backend.podcast_reads}")
     try:
         for width in (320, 390, 720):
             await cdp.call(
@@ -3406,6 +3513,9 @@ async def exercise_podcast_player(
     return {
         "name": "podcast-playback",
         "ok": True,
+        "reading": reading,
+        "returned": returned,
+        "playerSizes": sizes,
         "state": state,
         "preview": preview,
         "scrub": scrub,

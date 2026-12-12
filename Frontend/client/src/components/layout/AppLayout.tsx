@@ -26,6 +26,7 @@ import { preloadRouteChunk } from "@/lib/route-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 import { BrandMark } from "@/components/BrandMark";
 import { MeetingControlsContext } from "@/contexts/MeetingControlsContext";
+import { PodcastPlayback } from "@/components/podcasts/PodcastPlayback";
 import { ActiveDictationBar } from "@/components/live-mic/ActiveDictationBar";
 import { ActiveMeetingPill } from "@/components/meeting/ActiveMeetingPill";
 import { LanguageToggle } from "@/components/language-toggle";
@@ -330,28 +331,32 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
         </aside>
 
         <main id="main-content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
-          <div
-            className={cn(
-              "relative min-h-0 min-w-0 flex-1 bg-background",
-              reader ? "md:overflow-hidden" : "overflow-hidden",
-            )}
-          >
+          <PodcastPlayback path={currentKey}>
             <div
-              ref={scrollContainerRef}
               className={cn(
-                "app-scroll-viewport h-full min-w-0",
-                reader ? "md:overflow-x-hidden md:overflow-y-auto" : "overflow-x-hidden overflow-y-auto",
+                "relative min-h-0 min-w-0 flex-1 bg-background",
+                reader ? "md:overflow-hidden" : "overflow-hidden",
               )}
-              data-app-scroll-container="true"
             >
-              <div className="min-h-full min-w-0 bg-background">
-                <AppScrollContainerContext.Provider value={scrollContainerRef}>
-                  <MeetingControlsContext.Provider value={setInlineMeeting}>{children}</MeetingControlsContext.Provider>
-                </AppScrollContainerContext.Provider>
+              <div
+                ref={scrollContainerRef}
+                className={cn(
+                  "app-scroll-viewport h-full min-w-0",
+                  reader ? "md:overflow-x-hidden md:overflow-y-auto" : "overflow-x-hidden overflow-y-auto",
+                )}
+                data-app-scroll-container="true"
+              >
+                <div className="min-h-full min-w-0 bg-background">
+                  <AppScrollContainerContext.Provider value={scrollContainerRef}>
+                    <MeetingControlsContext.Provider value={setInlineMeeting}>
+                      {children}
+                    </MeetingControlsContext.Provider>
+                  </AppScrollContainerContext.Provider>
+                </div>
               </div>
+              <AppOverlayScrollbar scrollContainerRef={scrollContainerRef} />
             </div>
-            <AppOverlayScrollbar scrollContainerRef={scrollContainerRef} />
-          </div>
+          </PodcastPlayback>
         </main>
       </div>
 

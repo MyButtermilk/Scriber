@@ -12,6 +12,7 @@ import { germanTranslations } from "@/i18n/translations/de";
 import { ApiRequestError } from "@/lib/request-errors";
 import { podcastFailureKind, podcastFailureLabels } from "@/components/podcasts/episode-failure";
 import Podcasts from "./Podcasts";
+import { ListenInReader, PodcastPlayback } from "@/components/podcasts/PodcastPlayback";
 
 const { request, toast } = vi.hoisted(() => {
   window.localStorage.setItem("scriber-ui-locale", "de");
@@ -90,7 +91,9 @@ function mount(subscriptions: PodcastSubscription[] = [], libraryError?: Error) 
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
-        <Podcasts />
+        <PodcastPlayback path="/podcasts">
+          <Podcasts />
+        </PodcastPlayback>
       </LocaleProvider>
     </QueryClientProvider>,
   );
@@ -280,6 +283,79 @@ describe("Podcasts", () => {
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Podcast playback failed" }));
     fireEvent.click(screen.getByRole("button", { name: "Close player" }));
     expect(container.querySelector("audio")).toBeNull();
+  });
+
+  it.each(["/meetings", "/", "/transcript/different", "/file", "/settings"])(
+    "keeps one reader stream through its matching list, then releases it on %s",
+    async (destination) => {
+      const library = subscription();
+      const entry = episode({ status: "completed", transcriptId: "c".repeat(32) });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const reader = "/transcript/" + entry.transcriptId;
+      const session = (path: string) => (
+        <QueryClientProvider client={client}>
+          <LocaleProvider>
+            <PodcastPlayback path={path}>
+              {path === reader && (
+                <ListenInReader
+                  id={entry.id}
+                  subscription={library.id}
+                  transcriptId={entry.transcriptId}
+                  title={entry.title}
+                />
+              )}
+            </PodcastPlayback>
+          </LocaleProvider>
+        </QueryClientProvider>
+      );
+      const { container, rerender } = render(session(reader));
+      expect(container.querySelector("audio")).toBeNull();
+      expect(request).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Listen" }));
+      const stream = container.querySelector("audio")!;
+      const pause = vi.spyOn(stream, "pause").mockImplementation(() => {});
+      Object.defineProperty(stream, "paused", { value: false });
+      fireEvent.playing(stream);
+      fireEvent.playing(stream);
+      fireEvent.click(screen.getByRole("button", { name: "Minimize player" }));
+      rerender(session("/podcasts"));
+      expect(screen.getByRole("button", { name: "Expand player" })).toHaveAttribute("aria-expanded", "false");
+      expect(container.querySelector("audio")).toBe(stream);
+      rerender(session(reader));
+      fireEvent.click(screen.getByRole("button", { name: "Go to player" }));
+      expect(screen.getByRole("button", { name: "Pause playback" })).toHaveFocus();
+      expect(container.querySelector("audio")).toBe(stream);
+      await waitFor(() => expect(request).toHaveBeenCalledOnce());
+      expect(request).toHaveBeenCalledWith("PATCH", `/api/podcasts/episodes/${entry.id}`, { played: true });
+      expect(pause).not.toHaveBeenCalled();
+      rerender(session(destination));
+      expect(pause).toHaveBeenCalledOnce();
+      expect(container.querySelector("audio")).toBeNull();
+      rerender(session(reader));
+      expect(container.querySelector("audio")).toBeNull();
+    },
+  );
+
+  it("only offers reader playback for an identified episode and subscription", () => {
+    const client = new QueryClient();
+    const entry = episode({ transcriptId: "c".repeat(32) });
+    render(
+      <QueryClientProvider client={client}>
+        <LocaleProvider>
+          <PodcastPlayback path={"/transcript/" + entry.transcriptId}>
+            <ListenInReader
+              id={"unknown"}
+              subscription={subscription().id}
+              transcriptId={entry.transcriptId}
+              title={entry.title}
+            />
+            <ListenInReader id={entry.id} subscription={null} transcriptId={entry.transcriptId} title={entry.title} />
+          </PodcastPlayback>
+        </LocaleProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Listen" })).toBeNull();
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("only links to admitted transcripts while preserving the failed download reference", async () => {
