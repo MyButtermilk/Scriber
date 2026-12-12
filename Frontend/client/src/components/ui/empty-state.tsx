@@ -25,7 +25,7 @@ const defaultContent = {
   },
   file: {
     title: "No files uploaded",
-    description: "Drag and drop audio or video files here to transcribe them.",
+    description: "Choose an audio or video file above to create a transcript.",
   },
   transcript: {
     title: "Transcript not found",
@@ -40,11 +40,11 @@ export function EmptyState({ type, title, description }: EmptyStateProps) {
 
   return (
     <div className="empty-state-container">
-      <div className="neu-search-inset rounded-full p-6">
-        <Icon className="empty-state-icon text-muted-foreground" />
+      <Icon aria-hidden="true" className="size-6 shrink-0 text-muted-foreground" />
+      <div>
+        <h3 className="font-semibold text-balance">{t(title || content.title)}</h3>
+        <p className="mt-1 text-muted-foreground text-pretty">{t(description || content.description)}</p>
       </div>
-      <h3 className="empty-state-title text-balance">{t(title || content.title)}</h3>
-      <p className="empty-state-description text-pretty">{t(description || content.description)}</p>
     </div>
   );
 }

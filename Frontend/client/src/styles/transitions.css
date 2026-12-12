@@ -1,36 +1,12 @@
-/* ============================================
-   EMPTY STATE STYLES
-   ============================================ */
-
-.empty-state-icon {
-  width: 80px;
-  height: 80px;
-  stroke-width: 1px;
-  opacity: 0.4;
-}
-
 .empty-state-container {
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 3rem 2rem;
-  text-align: center;
-  gap: 1rem;
-}
-
-.empty-state-title {
-  font-size: 1.125rem;
-  font-weight: 600;
-  color: hsl(var(--foreground));
-  margin: 0;
-}
-
-.empty-state-description {
+  gap: 1.125rem;
+  padding: 2rem 1.25rem;
   font-size: 0.875rem;
-  color: hsl(var(--muted-foreground));
-  max-width: 280px;
-  margin: 0;
+  line-height: 1.5;
+  border-block: 1px solid hsl(var(--border) / 0.75);
 }
 
 /* transitions.dev: text states swap */

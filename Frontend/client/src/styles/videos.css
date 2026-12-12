@@ -1,0 +1,279 @@
+.youtube-page {
+  container: video / inline-size;
+}
+
+.youtube-lookup {
+  display: grid;
+  grid-template:
+    "icon heading heading" auto
+    "icon field submit" auto / auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.625rem 0.75rem;
+  padding: clamp(1rem, 2cqi, 1.5rem);
+  margin-bottom: 1.625rem;
+  border-radius: 1.125rem;
+  border: 1px solid hsl(var(--border));
+  box-shadow: var(--surface-shadow);
+  background: linear-gradient(110deg, hsl(15 86% 54% / 0.07), transparent 40%), hsl(var(--card));
+}
+
+.video-source-icon {
+  grid-area: icon;
+  display: grid;
+  place-items: center;
+  width: 4.5rem;
+  height: 4.5rem;
+  margin-right: 0.5rem;
+  border: 1px solid hsl(8 89% 55% / 0.14);
+  border-radius: 1.25rem;
+  background: hsl(9 90% 60% / 0.1);
+  color: #e13e32;
+}
+
+.video-source-icon svg {
+  width: 2.25rem;
+}
+
+.youtube-lookup label {
+  grid-area: heading;
+  font-family: var(--font-heading);
+  font-size: 1.0625rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  cursor: text;
+}
+
+.youtube-field {
+  grid-area: field;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 2px;
+}
+
+.youtube-field button {
+  color: hsl(var(--primary));
+}
+
+.youtube-lookup .youtube-submit {
+  grid-area: submit;
+  min-height: 46px;
+  min-width: 9.5rem;
+}
+
+#youtube-paste-message {
+  grid-column: 2 / -1;
+  font-size: var(--font-size-ui-caption);
+  color: hsl(var(--muted-foreground));
+}
+
+@container video (max-width: 43rem) {
+  .youtube-lookup {
+    grid-template:
+      "icon heading heading" auto
+      "field field submit" auto / auto minmax(0, 1fr) auto;
+    gap: 0.75rem 0.5rem;
+  }
+  .video-source-icon {
+    width: 1.75rem;
+    height: auto;
+    margin-right: 0;
+    background: none;
+    border: 0;
+  }
+  .video-source-icon svg {
+    width: 100%;
+  }
+  #youtube-paste-message {
+    grid-column: 1 / -1;
+  }
+}
+
+@container video (max-width: 36rem) {
+  .youtube-lookup {
+    grid-template:
+      "icon heading" auto
+      "field field" auto
+      "submit submit" auto / auto minmax(0, 1fr);
+  }
+  .youtube-field button span {
+    display: none;
+  }
+  .youtube-lookup label {
+    font-size: 1rem;
+  }
+}
+
+.video-frame {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 0.625rem;
+  background: hsl(var(--muted));
+}
+
+.video-frame :is(img, .video-placeholder) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.video-duration {
+  position: absolute;
+  bottom: 0.375rem;
+  right: 0.375rem;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: hsl(216 32% 7% / 0.8);
+  color: white;
+  padding: 0.0625rem 0.375rem;
+  border-radius: 0.25rem;
+}
+
+.video-channel {
+  margin-top: 0.25rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-ui-caption);
+  color: hsl(var(--muted-foreground));
+}
+
+.youtube-history-card {
+  display: grid;
+  grid-template:
+    "poster poster" auto
+    "info info" 1fr
+    "date actions" auto / minmax(0, 1fr) auto;
+  gap: 0.625rem;
+  padding: 0.625rem;
+}
+
+.youtube-history-card > :is(.video-frame, .video-original) {
+  grid-area: poster;
+  align-self: center;
+}
+
+.video-info {
+  grid-area: info;
+  min-width: 0;
+  padding-inline: 0.375rem;
+}
+
+.youtube-history-card .history-date {
+  padding-left: 0.375rem;
+}
+
+.video-history-state {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+  padding: 0.5rem 0.25rem 0;
+  border-top: 1px solid hsl(var(--border));
+  font-size: var(--font-size-ui-caption);
+}
+
+[data-view="list"] > .youtube-history-card {
+  grid-template:
+    "poster info info" auto
+    "date date actions" auto / 31% minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0.75rem;
+}
+
+@container entry (min-width: 33rem) {
+  [data-view="list"] > .youtube-history-card {
+    grid-template: "poster info date actions" auto / clamp(7rem, 16%, 9rem) minmax(0, 1fr) auto auto;
+    gap: 0.75rem;
+  }
+  [data-view="list"] > .youtube-history-card .video-history-state {
+    grid-column: 2 / -1;
+  }
+}
+
+@container entry (max-width: 22rem) {
+  [data-view="list"] > .youtube-history-card .video-duration {
+    bottom: 2px;
+    right: 2px;
+    font-size: 0.625rem;
+  }
+}
+
+.youtube-result-card {
+  display: grid;
+  grid-template-columns: clamp(8rem, 18%, 11rem) minmax(0, 1fr) auto;
+  gap: 1rem;
+  align-items: center;
+  padding: 0.875rem;
+}
+
+.youtube-result-card h3 {
+  font-size: 1rem;
+  line-height: 1.4;
+  font-weight: 600;
+  text-wrap: pretty;
+  user-select: text;
+}
+
+.video-original {
+  position: relative;
+  border-radius: 0.625rem;
+}
+
+.video-original > svg {
+  position: absolute;
+  top: 0.375rem;
+  right: 0.375rem;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0.25rem;
+  border-radius: 0.375rem;
+  color: white;
+  background: hsl(216 32% 7% / 0.68);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .youtube-history-card .video-original:not(:hover, :focus-visible) > svg {
+    display: none;
+  }
+}
+
+.video-metrics,
+.video-metrics > span {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.video-metrics {
+  margin-top: 0.625rem;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-ui-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+@container video (max-width: 38rem) {
+  .youtube-result-card {
+    grid-template-columns: 30% minmax(0, 1fr);
+    gap: 0.75rem;
+  }
+  .youtube-result-card > button {
+    grid-column: 1 / -1;
+    min-height: 44px;
+  }
+}
+
+@container video (max-width: 25rem) {
+  .youtube-result-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -26,8 +26,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
-import { type MouseEvent, memo, useState, useEffect, useRef, useCallback, useDeferredValue, useMemo } from "react";
-import { apiUrl, isTauriRuntime } from "@/lib/backend";
+import { memo, useState, useEffect, useRef, useCallback, useDeferredValue, useMemo } from "react";
+import { apiUrl } from "@/lib/backend";
+import { youtubeSourceLink } from "@/lib/youtube-source";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import ReactMarkdown from "react-markdown";
 import { QueryErrorState } from "@/components/ui/query-error-state";
@@ -68,41 +69,6 @@ function normalizeSummaryMarkdown(text: string): string {
     .replace(/\u200b/g, "")
     .replace(/^([ \t]*)[•●◦▪▫‣⁃]\s+/gm, "$1- ")
     .trim();
-}
-
-function normalizeYoutubeSourceUrl(value: string | null | undefined): string {
-  const rawValue = String(value || "").trim();
-  if (!rawValue) return "";
-
-  let parsed: URL;
-  try {
-    parsed = new URL(rawValue);
-  } catch {
-    try {
-      parsed = new URL(`https://${rawValue}`);
-    } catch {
-      return "";
-    }
-  }
-
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
-  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
-  const trustedHost =
-    hostname === "youtu.be" ||
-    hostname === "youtube.com" ||
-    hostname.endsWith(".youtube.com") ||
-    hostname === "youtube-nocookie.com" ||
-    hostname.endsWith(".youtube-nocookie.com");
-  return trustedHost ? parsed.toString() : "";
-}
-
-async function openYoutubeSourceUrl(url: string): Promise<void> {
-  try {
-    const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(url);
-  } catch {
-    window.open(url, "_blank", "noopener,noreferrer");
-  }
 }
 
 import { localizedProcessingStep } from "@/lib/transcript-processing";
@@ -411,7 +377,10 @@ export default function TranscriptDetail() {
   const dateDisplay = transcript.createdAt
     ? formatDate(transcript.createdAt, { dateStyle: "medium", timeStyle: "short" })
     : formatLegacyDate(transcript.date);
-  const youtubeSourceUrl = transcript.type === "youtube" ? normalizeYoutubeSourceUrl(transcript.sourceUrl) : "";
+  const youtubeLink = useMemo(
+    () => (transcript.type === "youtube" ? youtubeSourceLink(transcript.sourceUrl) : null),
+    [transcript.type, transcript.sourceUrl],
+  );
   const summarySource = useMemo(() => String(transcript?.summary || "").trim(), [transcript?.summary]);
   const summaryFormat = transcript.summaryFormat === "html" ? "html" : "markdown";
   const preparedSummaryHtml = useMemo(
@@ -700,16 +669,6 @@ export default function TranscriptDetail() {
     [preparedSummaryHtml.plainText, transcript.language],
   );
 
-  const youtubeLink = {
-    href: youtubeSourceUrl,
-    target: "_blank",
-    rel: "noopener noreferrer",
-    onClick: (event: MouseEvent<HTMLAnchorElement>) => {
-      if (!isTauriRuntime()) return;
-      event.preventDefault();
-      void openYoutubeSourceUrl(youtubeSourceUrl);
-    },
-  };
   const copyActions = [
     { ...transcriptCopy, text: transcriptContent, label: t("Copy transcript"), primary: true },
     { ...summaryCopy, text: transcript.summary, label: t("Copy summary"), primary: false },
@@ -769,7 +728,7 @@ export default function TranscriptDetail() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            {youtubeSourceUrl && (
+            {youtubeLink && (
               <Button asChild variant="outline" size="sm" className="hidden md:inline-flex">
                 <a {...youtubeLink} aria-label={t("Open on YouTube")} data-testid="youtube-source-link">
                   <Youtube className="text-red-600 dark:text-red-400" aria-hidden="true" />
@@ -820,7 +779,7 @@ export default function TranscriptDetail() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {youtubeSourceUrl && (
+                {youtubeLink && (
                   <DropdownMenuItem asChild>
                     <a {...youtubeLink}>
                       <Youtube className="mr-2 h-4 w-4 text-red-600 dark:text-red-400" aria-hidden="true" />

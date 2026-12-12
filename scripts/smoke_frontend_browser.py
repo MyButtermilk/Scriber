@@ -5510,6 +5510,7 @@ async def exercise_youtube_start_transcription(
     frontend_base_url: str,
     backend: FrontendSmokeBackend,
     timeout_sec: float,
+    screenshot_dir: Path | None,
 ) -> dict[str, Any]:
     backend.youtube_search_requests.clear()
     backend.youtube_transcribe_requests.clear()
@@ -5549,8 +5550,13 @@ async def exercise_youtube_start_transcription(
 (() => {
   const text = document.body ? document.body.innerText : '';
   const card = document.querySelector('[aria-label="Start transcription for Synthetic YouTube Result"]');
+  const source = card?.closest('article')?.querySelector('a');
+  const sourceSeparate = card?.tagName === 'BUTTON'
+    && source?.href === 'https://www.youtube.com/watch?v=video-smoke-1'
+    && source.target === '_blank' && source.relList.contains('noopener') && source.relList.contains('noreferrer');
   return {
-    ok: !!card && text.includes('Synthetic YouTube Result') && text.includes('Transcribe'),
+    ok: sourceSeparate && text.includes('Synthetic YouTube Result') && text.includes('Transcribe'),
+    sourceSeparate,
     hasCard: !!card,
     hasTitle: text.includes('Synthetic YouTube Result'),
     hasTranscribeBadge: text.includes('Transcribe')
@@ -5562,6 +5568,24 @@ async def exercise_youtube_start_transcription(
         raise RuntimeError(
             f"YouTube search double click issued {len(backend.youtube_search_requests)} backend requests instead of one"
         )
+
+    # Exercise the actual link without navigating to a public website in this isolated test.
+    await cdp.evaluate(
+        """
+(() => {
+  const source = document.querySelector('[aria-label="Open Synthetic YouTube Result on YouTube"]');
+  source.addEventListener('click', event => event.preventDefault(), { once: true });
+  source.click();
+  source.closest('article').querySelector('h3').click();
+})()
+""",
+        timeout=5,
+    )
+    if screenshot_dir is not None:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="youtube-search")
+    await asyncio.sleep(0.1)
+    if backend.youtube_transcribe_requests:
+        raise RuntimeError("YouTube preview initiated a transcription without an explicit request")
 
     start_clicked = await cdp.evaluate(
         r"""
@@ -8537,6 +8561,7 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     interaction_checks.append(
                         await exercise_youtube_start_transcription(
                             cdp,
+                            screenshot_dir=screenshot_dir,
                             frontend_base_url=frontend_base_url,
                             backend=backend,
                             timeout_sec=args.page_timeout_sec,

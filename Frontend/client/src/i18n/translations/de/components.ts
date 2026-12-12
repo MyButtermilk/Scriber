@@ -272,12 +272,12 @@ export const componentTranslations = {
   Workflow: "Arbeitsablauf",
   Yes: "Ja",
   "YouTube Transcription": "YouTube-Transkription",
-  "Drag and drop audio or video files here to transcribe them.":
-    "Ziehe Audio- oder Videodateien hierher, um sie zu transkribieren.",
+  "Choose an audio or video file above to create a transcript.":
+    "Wähle oben eine Audio- oder Videodatei aus, um ein Transkript zu erstellen.",
   "Search for a YouTube video or paste a URL to get started.":
-    "Suche nach einem YouTube-Video oder füge eine URL ein, um zu beginnen.",
+    "Suche oben nach einem Video oder füge einen YouTube-Link ein.",
   "Use the microphone button to record your first transcript.":
-    "Nimm dein erstes Transkript mit der Mikrofontaste auf.",
+    "Starte oben deine erste Aufnahme mit der Mikrofontaste.",
   "{{count}} character": "{{count}} Zeichen",
   "{{count}} characters": "{{count}} Zeichen",
   "{{count}} field": "{{count}} Feld",

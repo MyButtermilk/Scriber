@@ -394,8 +394,13 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     )
     assert "isRetryingTranscription={retryingTranscriptId === item.id}" in source
     assert '? t("Summarizing…")' in source
-    assert source.count("{statusControls}") == 2
-    assert "border-red-200 bg-red-50/95" in source
+    # Both layouts share a single reachable set of state-dependent actions.
+    assert source.count("<TranscriptStopButton") == 1
+    assert source.count("<TranscriptSummaryRetryButton") == 1
+    assert 'historyStatus !== "ready"' in source
+    assert '<HistoryFailure item={item} summary={historyStatus === "summary_failed"}' in source
+    assert 'onClick={() => onStart(item)}' in source
+    assert 'disabled={pending || !link}' in source
     assert "isVisiblyProcessing" not in source
     assert "youtubePreferCaptions" in api_types
     settings_source = _settings_sources()
@@ -460,7 +465,7 @@ def test_youtube_async_start_only_navigates_while_the_user_is_still_on_youtube()
     assert "const queuedBrowserImport =" in start_section
     assert (
         'if (currentPath === "/youtube" && !queuedBrowserImport) {\n'
-        "            setLocation(`/transcript/${rec.id}`);\n"
+        "            setLocation(`/transcript/${encodeURIComponent(rec.id.trim())}`);\n"
         "          }"
     ) in start_section
 
