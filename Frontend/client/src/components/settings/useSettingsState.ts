@@ -1,12 +1,12 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import { settingsWriterFor, useCleanupState } from "@/lib/settings-writer";
 import { useTextDraftStore } from "@/lib/text-draft-store";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { responseErrorMessage } from "@/lib/request-errors";
+import { fetchJsonWithTimeout, fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { ApiRequestError } from "@/lib/request-errors";
 import type {
   DiarizationComponentStatus,
   LocalPolishingModelsResponse,
@@ -34,7 +34,11 @@ import {
   normalizeOverlayVisualizerStyle,
   normalizeVisualizerBarCount,
 } from "@/lib/visualizer-settings";
-import { mergeLocalPolishingProgress, normalizeLocalPolishingModelsResponse } from "@/lib/local-polishing";
+import {
+  mergeLocalPolishingProgress,
+  normalizeLocalPolishingModelsResponse,
+  type LocalPolishingProgressUpdate,
+} from "@/lib/local-polishing";
 import { getCurrentLocale, translateNow, useI18n } from "@/i18n";
 import {
   defaultPostProcessingPrompt,
@@ -60,7 +64,6 @@ import {
   formatSettingsTimestamp,
   hasValue,
   isRemoteCredentialDialogProvider,
-  localizedSettingsError,
   localizedSettingsErrorNow,
   requiredCredentialForLanguageModel,
   requiredCredentialForTranscriptionModel,
@@ -76,6 +79,25 @@ import {
 
 function availableMicrophone(devices: MicrophoneDevice[] | null, id: string) {
   return !devices || id === "default" || devices.some((device) => device.deviceId === id) ? id : "default";
+}
+
+type ModelSection = "providers" | "cleanup";
+type OnnxProgress = Extract<ScriberWebSocketMessage, { type: "onnx_download_progress" }>;
+interface CatalogRead {
+  controller: AbortController;
+  interrupted?: boolean;
+  polishing?: LocalPolishingProgressUpdate;
+  onnx: Map<string, OnnxProgress>;
+}
+
+function withOnnxProgress(model: OnnxModelInfo, event: OnnxProgress): OnnxModelInfo {
+  return {
+    ...model,
+    status: event.status,
+    downloaded: event.status === "ready",
+    progress: Number.isFinite(event.progress) ? Math.min(100, Math.max(0, event.progress)) : 0,
+    message: event.message,
+  };
 }
 
 export function useSettingsState() {
@@ -204,6 +226,12 @@ export function useSettingsState() {
   const [localPolishingLoading, setLocalPolishingLoading] = useState(false);
   const [localPolishingError, setLocalPolishingError] = useState("");
   const localPolishingActionInFlightRef = useRef<Set<string>>(new Set());
+  const modelSection =
+    settingsLoaded && !settingsError && (activeSettingsSection === "cleanup" || activeSettingsSection === "providers")
+      ? activeSettingsSection
+      : null;
+  const visibleModelSection = useRef<ModelSection | null>(null);
+  const modelRead = useRef<CatalogRead | null>(null);
 
   const queries = useSettingsQueries(activeSettingsSection === "meetings" && settingsLoaded && !settingsError);
   const { speakerProfilesQuery, meetingProfilesQuery } = queries;
@@ -399,49 +427,72 @@ export function useSettingsState() {
     setShowApiKeys((prev) => ({ ...prev, [credentialId]: show }));
   };
 
-  const loadOnnxModels = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout(apiUrl("/api/onnx/models"), { credentials: "include" }, 30_000);
-      if (!res.ok) {
-        throw new Error(await res.text());
+  // Only the visible panel can read its catalog, including after an async
+  // action finishes. Focus and socket notifications share the same request.
+  const loadModels = useCallback(
+    async (section: ModelSection, reason: "read" | "changed" = "read") => {
+      if (visibleModelSection.current !== section) return;
+      if (modelRead.current) {
+        if (reason === "read") return;
+        // An earlier snapshot cannot confirm an action that just completed.
+        modelRead.current.controller.abort();
       }
-      const data = (await res.json()) as OnnxModelsResponse;
-      const available = data.available !== false;
-      setOnnxAvailable(available);
-      setOnnxMessage(data.message || "");
-      const models = data.models || [];
-      setOnnxModels(models);
+      const request: CatalogRead = { controller: new AbortController(), onnx: new Map() };
+      modelRead.current = request;
+      const init = { credentials: "include" as const, signal: request.controller.signal };
+      if (section === "cleanup") setLocalPolishingLoading(true);
+      try {
+        if (section === "cleanup") {
+          const catalog = normalizeLocalPolishingModelsResponse(
+            await fetchJsonWithTimeout(apiUrl("/api/local-polishing/models"), init, 30_000),
+          );
+          if (init.signal.aborted) return;
+          // A newer WebSocket snapshot wins over a delayed GET.
+          setLocalPolishingCatalog(
+            request.polishing ? mergeLocalPolishingProgress(catalog, request.polishing) : catalog,
+          );
+          setLocalPolishingError("");
+          return;
+        }
+        const data = await fetchJsonWithTimeout<OnnxModelsResponse>(apiUrl("/api/onnx/models"), init, 30_000);
+        if (init.signal.aborted) return;
+        if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
+        const available = data.available !== false;
+        const quantization = data.quantization || "int8";
+        const models = data.models.map((model) => {
+          const event = request.onnx.get(`${model.id}:${quantization}`);
+          return event ? withOnnxProgress(model, event) : model;
+        });
+        setOnnxAvailable(available);
+        setOnnxMessage(available ? "" : t("ONNX is unavailable. Check your Scriber installation, then try again."));
+        setOnnxModels(models);
 
-      const current = data.currentModel || "";
-      const selected = models.find((m) => m.id === current) ? current : models[0]?.id || "";
-      setOnnxModel(selected);
-      setOnnxQuantization(data.quantization || "int8");
-    } catch (e: any) {
-      setOnnxAvailable(false);
-      setOnnxMessage(localizedSettingsError(e, "The requested settings action failed.", locale, t));
-    }
-  }, [locale, t]);
-
-  const loadLocalPolishingModels = useCallback(async () => {
-    setLocalPolishingLoading(true);
-    try {
-      const response = await fetchWithTimeout(
-        apiUrl("/api/local-polishing/models"),
-        { credentials: "include" },
-        30_000,
-      );
-      if (!response.ok) {
-        throw new Error(await responseErrorMessage(response));
+        const current = data.currentModel || "";
+        const selected = models.find((m) => m.id === current) ? current : models[0]?.id || "";
+        setOnnxModel(selected);
+        setOnnxQuantization(quantization);
+      } catch (error) {
+        if (init.signal.aborted) return;
+        const message =
+          error instanceof ApiRequestError && error.httpStatus
+            ? t("Scriber could not load model status (HTTP {{status}}). Wait a moment and try again.", {
+                status: error.httpStatus,
+              })
+            : t("Scriber could not load model status. Check that the local service is running and try again.");
+        if (section === "cleanup") setLocalPolishingError(message);
+        else {
+          setOnnxAvailable(false);
+          setOnnxMessage(message);
+        }
+      } finally {
+        if (modelRead.current === request) {
+          modelRead.current = null;
+          if (section === "cleanup") setLocalPolishingLoading(false);
+        }
       }
-      const catalog = normalizeLocalPolishingModelsResponse(await response.json());
-      setLocalPolishingCatalog(catalog);
-      setLocalPolishingError("");
-    } catch (error) {
-      setLocalPolishingError(localizedSettingsError(error, "Local polishing model could not be loaded.", locale, t));
-    } finally {
-      setLocalPolishingLoading(false);
-    }
-  }, [locale, t]);
+    },
+    [t],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -590,32 +641,14 @@ export function useSettingsState() {
     summarizationPromptStore,
   ]);
 
-  useEffect(() => {
-    if (activeSettingsSection === "providers" && settingsLoaded && !settingsError && onnxAvailable === null) {
-      void loadOnnxModels();
-    }
-  }, [activeSettingsSection, settingsError, settingsLoaded, onnxAvailable, loadOnnxModels]);
-
-  useEffect(() => {
-    if (
-      activeSettingsSection === "cleanup" &&
-      settingsLoaded &&
-      !settingsError &&
-      localPolishingCatalog === null &&
-      !localPolishingLoading &&
-      !localPolishingError
-    ) {
-      void loadLocalPolishingModels();
-    }
-  }, [
-    activeSettingsSection,
-    settingsError,
-    loadLocalPolishingModels,
-    localPolishingCatalog,
-    localPolishingError,
-    localPolishingLoading,
-    settingsLoaded,
-  ]);
+  useLayoutEffect(() => {
+    visibleModelSection.current = modelSection;
+    return () => {
+      visibleModelSection.current = null;
+      modelRead.current?.controller.abort();
+      modelRead.current = null;
+    };
+  }, [modelSection]);
 
   const updateSettings = useCallback(
     async (patch: SettingsUpdatePayload): Promise<SettingsResponse> => {
@@ -721,7 +754,7 @@ export function useSettingsState() {
 
   useEffect(() => {
     const onFocus = async () => {
-      if (activeSettingsSection === "cleanup") void loadLocalPolishingModels();
+      if (activeSettingsSection === "cleanup") void loadModels("cleanup");
       if (activeSettingsSection !== "transcription") return;
       if (deviceRefresh.current) return;
       const request = new AbortController();
@@ -750,7 +783,7 @@ export function useSettingsState() {
       deviceRefresh.current?.abort();
       deviceRefresh.current = null;
     };
-  }, [activeSettingsSection, loadLocalPolishingModels]);
+  }, [activeSettingsSection, loadModels]);
 
   const handleWsMessage = useCallback(
     (msg: ScriberWebSocketMessage) => {
@@ -786,27 +819,18 @@ export function useSettingsState() {
         return;
       }
       if (msg.type === "onnx_download_progress") {
+        if (visibleModelSection.current !== "providers") return;
+        modelRead.current?.onnx.set(`${msg.modelId}:${msg.quantization || onnxQuantization}`, msg);
         if (msg.quantization && msg.quantization !== onnxQuantization) {
           return;
         }
-        setOnnxModels((prev) =>
-          prev.map((m) =>
-            m.id === msg.modelId
-              ? {
-                  ...m,
-                  status: msg.status,
-                  progress: typeof msg.progress === "number" ? msg.progress : m.progress,
-                  message: msg.message || m.message,
-                  downloaded: msg.status === "ready" ? true : m.downloaded,
-                }
-              : m,
-          ),
-        );
+        setOnnxModels((prev) => prev.map((m) => (m.id === msg.modelId ? withOnnxProgress(m, msg) : m)));
       }
-      if (msg.type === "onnx_models_updated") {
-        loadOnnxModels();
+      if (msg.type === "onnx_models_updated" && !onnxModelActionInFlightRef.current.has(msg.modelId)) {
+        void loadModels("providers");
       }
-      if (msg.type === "local_polishing_model_progress") {
+      if (msg.type === "local_polishing_model_progress" && visibleModelSection.current === "cleanup") {
+        if (modelRead.current) modelRead.current.polishing = msg;
         setLocalPolishingCatalog((current) => mergeLocalPolishingProgress(current, msg));
       }
       if (
@@ -816,10 +840,23 @@ export function useSettingsState() {
         void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
       }
     },
-    [loadOnnxModels, onnxQuantization, queryClient, selectedDeviceId, t],
+    [loadModels, onnxQuantization, queryClient, selectedDeviceId, t],
   );
 
-  useSharedWebSocket(handleWsMessage);
+  const { isConnected } = useSharedWebSocket(handleWsMessage);
+  const previousModels = useRef({ modelSection, isConnected });
+  useEffect(() => {
+    const previous = previousModels.current;
+    previousModels.current = { modelSection, isConnected };
+    if (!modelSection) return;
+    // Let an independent HTTP read finish while the socket is down. On
+    // reconnect it can no longer account for events missed in the meantime.
+    if (!isConnected && previous.isConnected && previous.modelSection === modelSection) {
+      if (modelRead.current) modelRead.current.interrupted = true;
+      return;
+    }
+    void loadModels(modelSection, isConnected && modelRead.current?.interrupted ? "changed" : "read");
+  }, [modelSection, isConnected, loadModels]);
 
   const selectedOnnxModel = onnxModels.find((m) => m.id === onnxModel) || onnxModels[0];
   const savedSpeakerCount = speakerProfilesQuery.data?.items.length ?? 0;
@@ -1137,8 +1174,7 @@ export function useSettingsState() {
     missingActiveCredentialRequirements,
     hasAnyManagedCloudSttCredential,
     markCredentialChanged,
-    loadOnnxModels,
-    loadLocalPolishingModels,
+    loadModels,
     updateSettings,
     saveCustomVocabulary,
     selectedOnnxModel,

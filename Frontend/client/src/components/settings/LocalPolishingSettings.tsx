@@ -12,7 +12,8 @@ import type {
   LocalPolishingVariant,
   PostProcessingEngine,
 } from "@/lib/api-types";
-import { LOCAL_POLISHING_MODEL_LABEL, LOCAL_POLISHING_VARIANTS } from "@/lib/local-polishing";
+import { canUseLocalPolishing, LOCAL_POLISHING_MODEL_LABEL, LOCAL_POLISHING_VARIANTS } from "@/lib/local-polishing";
+import { modelDownloadHelp } from "@/lib/local-polishing-help";
 import { cn } from "@/lib/utils";
 
 interface LocalPolishingSettingsProps {
@@ -55,7 +56,7 @@ function progressValue(model: LocalPolishingModelInfo): number {
 
 function modelStatusLabel(model: LocalPolishingModelInfo, active: boolean, t: ReturnType<typeof useI18n>["t"]): string {
   if (active) return t("In use");
-  if (model.installed && model.runtimeError) return t("Runtime unavailable");
+  if (model.status === "ready" && model.runtimeError) return t("Runtime unavailable");
   if (model.status === "ready") return model.updateAvailable ? t("Update available") : t("Ready");
   if (model.status === "downloading") return t("Downloading");
   if (model.status === "verifying") return t("Verifying");
@@ -70,7 +71,7 @@ function modelStatusVariant(
   model: LocalPolishingModelInfo,
   active: boolean,
 ): "default" | "secondary" | "destructive" | "outline" {
-  if (model.status === "error" || (model.installed && model.runtimeError)) return "destructive";
+  if (model.status === "error" || (model.status === "ready" && model.runtimeError)) return "destructive";
   if (active || model.status === "ready") return "default";
   if (model.status === "downloading" || model.status === "verifying" || model.status === "cancelling") {
     return "secondary";
@@ -94,7 +95,9 @@ export function LocalPolishingSettings({
 }: LocalPolishingSettingsProps) {
   const { t, formatNumber } = useI18n();
   const selectedModel = modelForVariant(catalog, selectedVariant);
-  const readySelectedModel = selectedModel.status === "ready" && selectedModel.runtimeReady === true;
+  const readySelectedModel = !error && catalog?.available === true && canUseLocalPolishing(selectedModel);
+  const showInstallHint =
+    engine === "cloud" && catalog?.available && !readySelectedModel && !error && !selectedModel.runtimeError;
 
   const formatBytes = (bytes: number | undefined) => {
     if (!bytes || bytes < 0) return "";
@@ -135,9 +138,7 @@ export function LocalPolishingSettings({
             type="button"
             aria-pressed={engine === "local"}
             disabled={!enabled || (!readySelectedModel && engine !== "local")}
-            aria-describedby={
-              engine && !readySelectedModel && engine !== "local" ? "local-polishing-engine-hint" : undefined
-            }
+            aria-describedby={showInstallHint ? "local-polishing-engine-hint" : undefined}
             onClick={() => onEngineChange("local")}
             className="min-h-9 text-ui-caption disabled:opacity-50"
           >
@@ -146,7 +147,7 @@ export function LocalPolishingSettings({
           </button>
         </div>
       </div>
-      {engine && !readySelectedModel && engine !== "local" ? (
+      {showInstallHint ? (
         <p id="local-polishing-engine-hint" className="text-ui-micro leading-4 text-muted-foreground">
           {t("Install a local model, then choose Use locally.")}
         </p>
@@ -185,7 +186,7 @@ export function LocalPolishingSettings({
           role="alert"
         >
           <p className="text-ui-micro leading-4 text-destructive">{error}</p>
-          <Button size="sm" variant="outline" onClick={onRetry}>
+          <Button size="sm" variant="outline" disabled={loading} onClick={onRetry}>
             <RefreshCw className="h-4 w-4" />
             {t("Try again")}
           </Button>
@@ -194,7 +195,7 @@ export function LocalPolishingSettings({
         <p className="rounded-xl border border-border bg-background/70 p-3 text-ui-micro leading-4 text-muted-foreground">
           {catalog.message === "catalog_not_materialized"
             ? t("The local polishing model is unavailable in this build.")
-            : catalog.message || t("Local polishing is not available in this Scriber build.")}
+            : t("Local polishing is not available in this Scriber build.")}
         </p>
       ) : (
         <div className="grid gap-2">
@@ -249,16 +250,15 @@ export function LocalPolishingSettings({
                     <div className="flex min-w-0 items-center gap-1.5 text-ui-micro text-muted-foreground">
                       <WavePhysicsLoader size="micro" />
                       <span className="min-w-0 truncate">
-                        {model.message ||
-                          (model.status === "cancelling"
-                            ? t("Canceling download...")
-                            : model.status === "verifying"
-                              ? t("Verifying model files...")
-                              : t("Downloading model files..."))}
+                        {model.status === "cancelling"
+                          ? t("Canceling download...")
+                          : model.status === "verifying"
+                            ? t("Verifying model files...")
+                            : t("Downloading model files...")}
                       </span>
                       <span className="ml-auto shrink-0 font-mono">{formatNumber(Math.round(progress))}%</span>
                     </div>
-                    {model.etaSeconds !== undefined ? (
+                    {model.status === "downloading" && model.etaSeconds !== undefined && model.etaSeconds > 0 ? (
                       <p className="text-right text-ui-micro text-muted-foreground">
                         {t("About {{minutes}} min remaining", {
                           minutes: formatNumber(Math.max(1, Math.ceil(model.etaSeconds / 60))),
@@ -266,13 +266,13 @@ export function LocalPolishingSettings({
                       </p>
                     ) : null}
                   </div>
-                ) : model.installed && model.runtimeError ? (
+                ) : model.status === "ready" && model.runtimeError ? (
                   <p className="mt-2 text-ui-micro leading-4 text-destructive" role="alert">
                     {t("The verified local runtime could not start. Reinstall Scriber or use cloud cleanup.")}
                   </p>
-                ) : model.status === "error" && (model.message || model.errorCode) ? (
+                ) : model.status === "error" ? (
                   <p className="mt-2 text-ui-micro leading-4 text-destructive" role="alert">
-                    {model.message || model.errorCode}
+                    {modelDownloadHelp(model.errorCode || model.message, t)}
                   </p>
                 ) : null}
 
@@ -289,7 +289,11 @@ export function LocalPolishingSettings({
                     </Button>
                   ) : model.status === "ready" ? (
                     <>
-                      <Button size="sm" disabled={active || !enabled} onClick={() => onUse(variant)}>
+                      <Button
+                        size="sm"
+                        disabled={active || !enabled || !canUseLocalPolishing(model)}
+                        onClick={() => onUse(variant)}
+                      >
                         {active ? <Check className="h-4 w-4" /> : <Cpu className="h-4 w-4" />}
                         {active ? t("In use") : t("Use locally")}
                       </Button>

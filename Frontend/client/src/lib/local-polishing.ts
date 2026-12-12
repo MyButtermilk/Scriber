@@ -70,6 +70,7 @@ function normalizeModel(value: unknown): LocalPolishingModelInfo | null {
     return null;
   }
   const status = normalizeStatus(value.status);
+  const eta = optionalNumber(value.etaSeconds);
   return {
     variant: value.variant,
     name: optionalString(value.name),
@@ -80,30 +81,37 @@ function normalizeModel(value: unknown): LocalPolishingModelInfo | null {
     runtimeReady: optionalBoolean(value.runtimeReady),
     runtimeError: optionalString(value.runtimeError),
     updateAvailable: optionalBoolean(value.updateAvailable),
-    operationId: optionalString(value.operationId),
+    operationId:
+      status === "downloading" || status === "verifying" || status === "cancelling"
+        ? optionalString(value.operationId)
+        : undefined,
     progress: normalizeProgress(value.progress),
     bytesReceived: optionalNumber(value.bytesReceived),
     bytesTotal: optionalNumber(value.bytesTotal),
-    etaSeconds: optionalNumber(value.etaSeconds),
-    message: optionalString(value.message),
+    etaSeconds: status === "downloading" && eta !== undefined && eta > 0 ? eta : undefined,
+    message: status === "error" ? optionalString(value.message) : undefined,
     errorCode: optionalString(value.errorCode) ?? optionalString(value.code),
     sizeBytes: optionalNumber(value.sizeBytes),
   };
 }
 
 export function normalizeLocalPolishingModelsResponse(value: unknown): LocalPolishingModelsResponse {
-  if (!isRecord(value)) {
+  if (!isRecord(value) || !Array.isArray(value.models)) {
     throw new Error("Local polishing model status is invalid.");
   }
-  const models = Array.isArray(value.models)
-    ? value.models.map(normalizeModel).filter((model): model is LocalPolishingModelInfo => model !== null)
-    : [];
+  const models = value.models.map(normalizeModel).filter((model): model is LocalPolishingModelInfo => model !== null);
   return {
     available: value.available !== false,
     message: optionalString(value.message),
     currentVariant: isVariant(value.currentVariant) ? value.currentVariant : undefined,
     models,
   };
+}
+
+// Installing verifies the files. The explicit local selection starts the
+// runtime in the settings service, so it can still be cold at this point.
+export function canUseLocalPolishing(model?: LocalPolishingModelInfo) {
+  return model?.status === "ready" && model.installed === true && !model.runtimeError;
 }
 
 export function mergeLocalPolishingProgress(
@@ -114,21 +122,16 @@ export function mergeLocalPolishingProgress(
     return current;
   }
   const existing = current.models.find((model) => model.variant === update.variant);
-  const next: LocalPolishingModelInfo = {
-    ...(existing ?? { variant: update.variant, status: "not_installed" as const }),
-    status: update.status,
-    operationId: update.operationId ?? existing?.operationId,
-    progress: normalizeProgress(update.progress) ?? existing?.progress,
-    bytesReceived: update.bytesReceived ?? existing?.bytesReceived,
-    bytesTotal: update.bytesTotal ?? existing?.bytesTotal,
-    etaSeconds: update.etaSeconds ?? existing?.etaSeconds,
-    message: update.message ?? existing?.message,
-    errorCode: update.errorCode ?? update.code ?? existing?.errorCode,
-    installed: update.status === "ready" ? true : existing?.installed,
-    active: update.active ?? existing?.active,
-    runtimeReady: update.runtimeReady ?? existing?.runtimeReady,
-    runtimeError: update.runtimeError ?? existing?.runtimeError,
-  };
+  // WebSocket events are snapshots, not patches. The server omits absent
+  // fields (including old operation IDs, errors and estimates).
+  const next = normalizeModel({
+    name: existing?.name,
+    description: existing?.description,
+    sizeBytes: existing?.sizeBytes,
+    updateAvailable: existing?.updateAvailable,
+    ...update,
+  });
+  if (!next) return current;
   return {
     ...current,
     models: existing

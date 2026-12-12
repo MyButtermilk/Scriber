@@ -11,6 +11,7 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { MicrophonePicker } from "./SettingsPicker";
 import { isTauriRuntime } from "@/lib/backend";
 import { localizeOnnxDownloadMessage } from "@/lib/onnx-download-message";
+import { modelDownloadHelp } from "@/lib/local-polishing-help";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import { LocalPolishingSettings } from "@/components/settings/LocalPolishingSettings";
 import { LiveMicAutoStopSettings } from "@/components/settings/LiveMicAutoStopSettings";
@@ -180,7 +181,7 @@ function TextSettings({ ctrl }: PanelProps) {
             onCancel={(operationId) => void ctrl.handleLocalPolishingCancel(operationId)}
             onUse={(variant) => void ctrl.handleLocalPolishingUse(variant)}
             onRemove={(variant) => void ctrl.handleLocalPolishingRemove(variant)}
-            onRetry={() => void ctrl.loadLocalPolishingModels()}
+            onRetry={() => void ctrl.loadModels("cleanup")}
           />
 
           {ctrl.postProcessingEngine === "cloud" ? (
@@ -285,7 +286,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
             {t("Whisper / Parakeet local ONNX Runtime")}
           </p>
         </div>
-        {selectedOnnxModel ? (
+        {ctrl.onnxAvailable && selectedOnnxModel ? (
           <Badge variant={ctrl.getStatusVariant(selectedOnnxModel.status)}>
             {ctrl.getStatusLabel(selectedOnnxModel.status)}
           </Badge>
@@ -295,9 +296,12 @@ function LocalModelSettings({ ctrl }: PanelProps) {
       {ctrl.onnxAvailable === null ? (
         <p className="text-ui-micro text-muted-foreground">{t("Loading local models...")}</p>
       ) : ctrl.onnxAvailable === false ? (
-        <p className="text-ui-micro leading-4 text-muted-foreground">
-          {t(ctrl.onnxMessage || "onnx-asr is not installed.")}
-        </p>
+        <div className="flex flex-wrap items-center gap-2 text-ui-micro leading-4 text-muted-foreground" role="alert">
+          <p>{ctrl.onnxMessage || t("onnx-asr is not installed.")}</p>
+          <Button size="sm" variant="outline" onClick={() => void ctrl.loadModels("providers")}>
+            {t("Try again")}
+          </Button>
+        </div>
       ) : (
         <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -360,7 +364,10 @@ function LocalModelSettings({ ctrl }: PanelProps) {
           ) : null}
           {selectedOnnxModel?.status === "downloading" && (
             <div className="space-y-1.5">
-              <Progress value={selectedOnnxModel.progress || 0} />
+              <Progress
+                value={selectedOnnxModel.progress || 0}
+                aria-label={t("{{model}} download progress", { model: selectedOnnxModel.name })}
+              />
               <p className="flex items-center gap-2 text-ui-micro text-muted-foreground">
                 <WavePhysicsLoader size="micro" />
                 {localizeOnnxDownloadMessage(selectedOnnxModel.message, t, formatNumber)}
@@ -368,7 +375,12 @@ function LocalModelSettings({ ctrl }: PanelProps) {
               </p>
             </div>
           )}
-          <div className="flex gap-2">
+          {selectedOnnxModel?.status === "error" && (
+            <p role="alert" className="text-ui-micro leading-4 text-destructive">
+              {modelDownloadHelp(selectedOnnxModel.message, t)}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
               onClick={() => selectedOnnxModel && ctrl.handleOnnxDownload(selectedOnnxModel.id)}

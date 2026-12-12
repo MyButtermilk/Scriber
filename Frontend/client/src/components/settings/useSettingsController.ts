@@ -5,7 +5,9 @@ import {
   setGlobalHotkeyCaptureActive,
   setAutostartEnabled as setDesktopAutostartEnabled,
 } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchJsonWithTimeout, fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { ApiRequestError } from "@/lib/request-errors";
+import { modelDownloadHelp } from "@/lib/local-polishing-help";
 import type {
   DiarizationComponentStatus,
   LocalModelActionResponse,
@@ -24,7 +26,7 @@ import {
   updateDesktopUpdateSettings,
 } from "@/lib/desktop-updates";
 import { normalizeOverlayVisualizerStyle } from "@/lib/visualizer-settings";
-import { mergeLocalPolishingProgress } from "@/lib/local-polishing";
+import { canUseLocalPolishing, mergeLocalPolishingProgress } from "@/lib/local-polishing";
 import { CleanupConfirmationMissing } from "@/lib/settings-writer";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import {
@@ -41,6 +43,16 @@ import {
 } from "./settings-catalog";
 import { useSettingsState } from "./useSettingsState";
 import { toast } from "@/hooks/use-toast";
+
+async function confirmModelAction<T extends LocalModelActionResponse = LocalModelActionResponse>(
+  url: string,
+  init: RequestInit,
+  timeout = 30_000,
+) {
+  const result = await fetchJsonWithTimeout<T>(url, { ...init, credentials: "include" }, timeout);
+  if (result?.success !== true) throw new Error("Unconfirmed model action");
+  return result;
+}
 
 function useHotkeyCapture(
   active: boolean,
@@ -230,8 +242,7 @@ export function useSettingsController() {
     setLocalPolishingCatalog,
     localPolishingActionInFlightRef,
     speakerProfilesQuery,
-    loadOnnxModels,
-    loadLocalPolishingModels,
+    loadModels,
     updateSettings,
     saveCustomVocabulary,
   } = state;
@@ -242,6 +253,29 @@ export function useSettingsController() {
       description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
       duration,
     });
+  }
+
+  function modelActionError(error: unknown, title: string, onnxDownload = false) {
+    // The local service can forward exceptions with signed URLs and paths.
+    // A missing acknowledgement does not tell us whether the action ran.
+    if (!(error instanceof ApiRequestError) || !error.httpStatus) {
+      toast({
+        title: t("Model action not confirmed"),
+        description: t("Check the model status before trying again."),
+        duration: 5000,
+      });
+      return;
+    }
+    const status = error.httpStatus;
+    const description =
+      status === 409
+        ? t("The model is busy. Wait for the current operation to finish before trying again.")
+        : onnxDownload && status === 500
+          ? modelDownloadHelp(error.message, t)
+          : t("Scriber could not complete the action (HTTP {{status}}). Check the model status before trying again.", {
+              status,
+            });
+    toast({ title, description, duration: 5000 });
   }
 
   function saved(description: string, duration = 2000) {
@@ -324,6 +358,7 @@ export function useSettingsController() {
         const nextQuant = supported[0];
         setOnnxQuantization(nextQuant);
         await updateSettings({ onnxModel: value, onnxQuantization: nextQuant });
+        await loadModels("providers", "changed");
       } else {
         await updateSettings({ onnxModel: value });
       }
@@ -340,7 +375,7 @@ export function useSettingsController() {
     setOnnxQuantization(value);
     try {
       await updateSettings({ onnxQuantization: value });
-      await loadOnnxModels();
+      await loadModels("providers", "changed");
       saved(t("Quantization updated."));
     } catch (e) {
       setOnnxQuantization(previousValue);
@@ -357,30 +392,25 @@ export function useSettingsController() {
       ),
     );
     try {
-      const res = await fetchWithTimeout(
+      await confirmModelAction(
         apiUrl("/api/onnx/download"),
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ modelId, quantization: onnxQuantization }),
-          credentials: "include",
         },
         2 * 60 * 60_000,
       );
-      const data = (await res.json().catch(() => ({}))) as LocalModelActionResponse;
-      if (!res.ok || data?.success === false) {
-        throw new Error(data?.message || "Download failed");
-      }
       toast({
         title: t("Download finished"),
         description: t("Model downloaded successfully."),
         duration: 2000,
       });
     } catch (e) {
-      settingsError(e, t("Download failed"));
+      modelActionError(e, t("Download failed"), true);
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
-      await loadOnnxModels();
+      await loadModels("providers", "changed");
     }
   };
 
@@ -388,28 +418,20 @@ export function useSettingsController() {
     if (!modelId || onnxModelActionInFlightRef.current.has(modelId)) return;
     onnxModelActionInFlightRef.current.add(modelId);
     try {
-      const res = await fetchWithTimeout(
+      await confirmModelAction(
         apiUrl(`/api/onnx/models/${encodeURIComponent(modelId)}?quantization=${encodeURIComponent(onnxQuantization)}`),
-        {
-          method: "DELETE",
-          credentials: "include",
-        },
-        30_000,
+        { method: "DELETE" },
       );
-      const data = (await res.json().catch(() => ({}))) as LocalModelActionResponse;
-      if (!res.ok || data?.success === false) {
-        throw new Error(data?.message || "Delete failed");
-      }
       toast({
         title: t("Deleted"),
         description: t("Model removed from cache."),
         duration: 2000,
       });
-      await loadOnnxModels();
     } catch (e) {
-      settingsError(e, t("Delete failed"));
+      modelActionError(e, t("Delete failed"));
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
+      await loadModels("providers", "changed");
     }
   };
 
@@ -418,7 +440,7 @@ export function useSettingsController() {
       const selected = localPolishingCatalog?.models.find(
         (model) => model.variant === (variant ?? localPolishingVariant),
       );
-      if (selected?.status !== "ready" || !selected.runtimeReady) {
+      if (!canUseLocalPolishing(selected)) {
         toast({
           title: t("Local model not ready"),
           description: t("Install a local model, then choose Use locally."),
@@ -429,6 +451,7 @@ export function useSettingsController() {
     }
     try {
       await updateSettings({ postProcessingEngine: engine, ...(variant ? { localPolishingVariant: variant } : {}) });
+      if (engine === "local") void loadModels("cleanup", "changed");
       saved(
         engine === "local"
           ? t("Live cleanup now runs on this device.")
@@ -447,34 +470,27 @@ export function useSettingsController() {
       mergeLocalPolishingProgress(current, { variant, status: "downloading", progress: 0 }),
     );
     try {
-      const response = await fetchWithTimeout(
+      const payload = await confirmModelAction<LocalPolishingOperationResponse>(
         apiUrl(`/api/local-polishing/models/${encodeURIComponent(variant)}/install`),
-        { method: "POST", credentials: "include" },
-        30_000,
+        { method: "POST" },
       );
-      const payload = (await response.json().catch(() => ({}))) as LocalPolishingOperationResponse;
-      if (!response.ok || payload.success === false) {
-        throw new Error(payload.message || `${response.status}: ${response.statusText}`);
-      }
-      if (payload.operationId) {
-        setLocalPolishingCatalog((current) =>
-          mergeLocalPolishingProgress(current, {
-            variant,
-            status: payload.status || "downloading",
-            operationId: payload.operationId,
-          }),
-        );
-      }
+      setLocalPolishingCatalog((current) => {
+        const model = current?.models.find((item) => item.variant === variant);
+        // A broadcast can already have completed the install before the POST returns.
+        if (model?.status !== "downloading" || model.operationId) return current;
+        return mergeLocalPolishingProgress(current, { ...payload, variant, status: payload.status || "downloading" });
+      });
+      if (payload.status !== "downloading" && payload.status !== "verifying") return;
       toast({
         title: t("Download started"),
         description: t("The model will stay inactive until you choose Use locally."),
         duration: 3000,
       });
     } catch (error) {
-      settingsError(error, t("Download failed"), 5000);
+      modelActionError(error, t("Download failed"));
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
-      await loadLocalPolishingModels();
+      await loadModels("cleanup", "changed");
     }
   };
 
@@ -482,25 +498,24 @@ export function useSettingsController() {
     const actionKey = `cancel:${operationId}`;
     if (!operationId || localPolishingActionInFlightRef.current.has(actionKey)) return;
     localPolishingActionInFlightRef.current.add(actionKey);
+    setLocalPolishingCatalog((current) => {
+      const model = current?.models.find((item) => item.operationId === operationId);
+      return model ? mergeLocalPolishingProgress(current, { ...model, status: "cancelling" }) : current;
+    });
     try {
-      const response = await fetchWithTimeout(
+      const payload = await confirmModelAction<LocalPolishingOperationResponse>(
         apiUrl(`/api/local-polishing/model-operations/${encodeURIComponent(operationId)}`),
-        { method: "DELETE", credentials: "include" },
-        30_000,
+        { method: "DELETE" },
       );
-      const payload = (await response.json().catch(() => ({}))) as LocalPolishingOperationResponse;
-      if (!response.ok || payload.success === false) {
-        throw new Error(payload.message || `${response.status}: ${response.statusText}`);
-      }
       toast({
         title: payload.status === "cancelled" ? t("Download canceled") : t("Cancellation requested"),
         duration: 2500,
       });
     } catch (error) {
-      settingsError(error, t("Cancel failed"));
+      modelActionError(error, t("Cancel failed"));
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
-      await loadLocalPolishingModels();
+      await loadModels("cleanup", "changed");
     }
   };
 
@@ -512,21 +527,15 @@ export function useSettingsController() {
     if (localPolishingActionInFlightRef.current.has(actionKey)) return;
     localPolishingActionInFlightRef.current.add(actionKey);
     try {
-      const response = await fetchWithTimeout(
-        apiUrl(`/api/local-polishing/models/${encodeURIComponent(variant)}`),
-        { method: "DELETE", credentials: "include" },
-        30_000,
-      );
-      const payload = (await response.json().catch(() => ({}))) as LocalPolishingOperationResponse;
-      if (!response.ok || payload.success === false) {
-        throw new Error(payload.message || `${response.status}: ${response.statusText}`);
-      }
+      await confirmModelAction(apiUrl(`/api/local-polishing/models/${encodeURIComponent(variant)}`), {
+        method: "DELETE",
+      });
       toast({ title: t("Local model removed"), duration: 2500 });
     } catch (error) {
-      settingsError(error, t("Delete failed"), 4500);
+      modelActionError(error, t("Delete failed"));
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
-      await loadLocalPolishingModels();
+      await loadModels("cleanup", "changed");
     }
   };
 

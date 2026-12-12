@@ -43,7 +43,10 @@ vi.mock("@/components/ui/slider", () => ({
     />
   ),
 }));
-vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: vi.fn(() => ({ isConnected: true })) }));
+const socket = vi.hoisted(() => ({ connected: true }));
+vi.mock("@/contexts/WebSocketContext", () => ({
+  useSharedWebSocket: vi.fn(() => ({ isConnected: socket.connected })),
+}));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
 const settingsFetch = vi.fn<typeof fetch>();
 vi.mock("@/lib/backend", async (importOriginal) => ({
@@ -62,6 +65,7 @@ let finishMicrophones: (response: Response) => void;
 let finishAutostart: (status: { enabled: boolean; available: boolean }) => void;
 
 beforeEach(() => {
+  socket.connected = true;
   // Rendering is exercised with a real drawing harness in OverlayCanvas.test.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.stubGlobal("scrollTo", vi.fn());
@@ -109,14 +113,22 @@ function mount(initial: SettingsSectionKey | null = "transcription") {
     history.replaceState(null, "", "/settings#" + SETTINGS_SECTION_IDS[initial]);
     onTestFinished(() => history.replaceState(null, "", original));
   }
-  return render(
+  const tree = () => (
     <QueryClientProvider client={client}>
       <LocaleProvider>
         <CleanupConfirmation />
         <Settings />
       </LocaleProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(tree());
+  return {
+    ...view,
+    connect(connected: boolean) {
+      socket.connected = connected;
+      view.rerender(tree());
+    },
+  };
 }
 
 it("shows persisted settings before slow devices and autostart, and keeps them after device failure", async () => {
@@ -488,6 +500,303 @@ it("only asks for meeting, ONNX and local cleanup resources when their panel ope
   expect(requests()).not.toContain(models[1]);
   navigate("cleanup");
   await waitFor(() => expect(requests()).toContain(models[1]));
+});
+
+const modelReads = () =>
+  settingsFetch.mock.calls
+    .map(([url]) => new URL(String(url), "http://local").pathname)
+    .filter((path) => path === "/api/onnx/models" || path === "/api/local-polishing/models");
+const polishing = (fields: Record<string, unknown>) =>
+  Response.json({ available: true, models: [{ variant: "qad_q4_0", ...fields }] });
+const onnx = (fields: Record<string, unknown>) =>
+  Response.json({
+    available: true,
+    currentModel: "sample",
+    quantization: "int8",
+    models: [{ id: "sample", name: "Sample", supportedQuantizations: ["int8"], ...fields }],
+  });
+const receiveModel = () => vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];
+
+it("allows a verified installation to start its cold runtime only after an explicit use action", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "ready", installed: true, runtimeReady: false, active: false }),
+  );
+  navigate("cleanup");
+  const use = await screen.findByRole("button", { name: "Use locally" });
+  expect(settingsPuts()).toEqual([]);
+  expect(use).toBeEnabled();
+  settingsFetch.mockResolvedValueOnce(Response.json(localCleanup));
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "ready", installed: true, runtimeReady: true, active: true }),
+  );
+  fireEvent.click(use);
+  await waitFor(() =>
+    expect(settingsPuts()).toEqual([{ postProcessingEngine: "local", localPolishingVariant: "qad_q4_0" }]),
+  );
+  await waitFor(() => expect(screen.getByRole("button", { name: "Local" })).toHaveAttribute("aria-pressed", "true"));
+  expect(await screen.findByRole("button", { name: "In use" })).toBeDisabled();
+  expect(modelReads()).toHaveLength(2);
+});
+
+it("keeps local catalog failures private and lets a manual read recover without activating a model", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(new Response("C:/private/secret", { status: 503 }));
+  navigate("cleanup");
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  expect(document.body).not.toHaveTextContent(/private|secret/);
+  expect(screen.getByRole("alert")).toHaveTextContent(/Scriber/);
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "not_installed", installed: false }));
+  fireEvent.click(retry);
+  expect(await screen.findByRole("button", { name: "Download" })).toBeEnabled();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("refreshes only the visible model catalog on reconnect and coalesces overlapping focus requests", async () => {
+  const view = await mountLoaded({}, "language");
+  act(() => receiveModel()({ apiVersion: "1", type: "onnx_models_updated", modelId: "sample" }));
+  view.connect(false);
+  view.connect(true);
+  expect(modelReads()).toEqual([]);
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "downloading", operationId: "job", progress: 12, etaSeconds: 93 }),
+  );
+  navigate("cleanup");
+  expect(await screen.findByText(/min remaining/)).toBeVisible();
+  view.connect(false);
+  const finish = deferNextResponse();
+  view.connect(true);
+  const expected = "/api/local-polishing/models";
+  expect(modelReads()).toEqual([expected, expected]);
+  fireEvent.focus(window);
+  fireEvent.focus(window);
+  expect(modelReads()).toEqual([expected, expected]);
+  await act(async () => finish(polishing({ status: "ready", installed: true, runtimeReady: true })));
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("does not restore stale download progress over a later websocket completion", async () => {
+  await mountLoaded({}, "language");
+  const delayed = deferNextResponse();
+  navigate("cleanup");
+  act(() =>
+    receiveModel()({
+      apiVersion: "1",
+      type: "local_polishing_model_progress",
+      variant: "qad_q4_0",
+      operationId: "same",
+      status: "ready",
+      runtimeReady: true,
+      installed: true,
+    }),
+  );
+  await act(async () =>
+    delayed(polishing({ status: "downloading", operationId: "same", progress: 17, etaSeconds: 330 })),
+  );
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+  expect(modelReads()).toHaveLength(1);
+});
+
+it("replaces a pending pre-disconnect status read and ignores its late result", async () => {
+  const view = await mountLoaded({}, "language");
+  const delayed = deferNextResponse();
+  navigate("cleanup");
+  const signal = settingsFetch.mock.calls.at(-1)?.[1]?.signal;
+  view.connect(false);
+  expect(modelReads()).toHaveLength(1);
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "ready", installed: true }));
+  view.connect(true);
+  expect(signal?.aborted).toBe(true);
+  expect(modelReads()).toHaveLength(2);
+  expect(await screen.findByRole("button", { name: "Use locally" })).toBeEnabled();
+  await act(async () => delayed(polishing({ status: "downloading", operationId: "stale", etaSeconds: 100 })));
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+});
+
+it("stops estimating immediately on cancel and never displays the server's rejection text", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "downloading", operationId: "job", progress: 22, etaSeconds: 180 }),
+  );
+  navigate("cleanup");
+  const cancel = await screen.findByRole("button", { name: "Cancel" });
+  const finish = deferNextResponse();
+  fireEvent.click(cancel);
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Canceling" })).toBeDisabled();
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "ready", installed: true }));
+  await act(async () => finish(Response.json({ code: "unknown_operation", message: "private path" }, { status: 404 })));
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "Cancel failed", description: expect.stringMatching(/status/i) }),
+  );
+  expect(JSON.stringify(toast.mock.calls)).not.toContain("private");
+});
+
+it("reconciles successful cancellation even if a pending focus read predates it", async () => {
+  await mountLoaded({}, "language");
+  const transfer = { status: "downloading", operationId: "job", etaSeconds: 180 };
+  settingsFetch.mockResolvedValueOnce(polishing(transfer));
+  navigate("cleanup");
+  const cancel = await screen.findByRole("button", { name: "Cancel" });
+  const delayed = deferNextResponse();
+  fireEvent.focus(window);
+  settingsFetch.mockResolvedValueOnce(Response.json({ success: true, operationId: "job", status: "cancelled" }));
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "cancelled" }));
+  fireEvent.click(cancel);
+  await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Download canceled" })));
+  await act(async () => delayed(polishing(transfer)));
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(await screen.findByText("Canceled")).toBeVisible();
+});
+
+it("does not report a started download when the action reply is empty", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "not_installed" }));
+  navigate("cleanup");
+  const download = await screen.findByRole("button", { name: "Download" });
+  settingsFetch.mockResolvedValueOnce(new Response(null, { status: 202 }));
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "not_installed" }));
+  fireEvent.click(download);
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: expect.stringMatching(/check the model status/i) }),
+  );
+  expect(JSON.stringify(toast.mock.calls)).not.toContain("Download started");
+});
+
+it("shows a safe ONNX host status even when the action fails before progress is broadcast", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(onnx({ status: "not_installed" }));
+  navigate("providers");
+  const download = await screen.findByRole("button", { name: "Download" });
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({ message: "403 Client Error: https://private.test/?token=secret" }, { status: 500 }),
+  );
+  settingsFetch.mockResolvedValueOnce(onnx({ status: "not_installed" }));
+  fireEvent.click(download);
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "Download failed", description: expect.stringContaining("HTTP 403") }),
+  );
+  expect(JSON.stringify(toast.mock.calls)).not.toMatch(/private|secret/);
+});
+
+it("keeps a failed operation out of the next polishing download and never follows a hidden action with a read", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    polishing({
+      status: "error",
+      errorCode: "download_failed",
+      message: "private-message",
+      operationId: "failed-job",
+      etaSeconds: 83,
+    }),
+  );
+  navigate("cleanup");
+  const retry = await screen.findByRole("button", { name: "Try download again" });
+  const finish = deferNextResponse();
+  fireEvent.click(retry);
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  expect(document.body).not.toHaveTextContent(/private-message|min remaining/);
+  navigate("language");
+  await act(async () => finish(Response.json({ success: true, operationId: "new-job", status: "downloading" })));
+  expect(modelReads()).toHaveLength(1);
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "cancelled", operationId: "new-job" }));
+  navigate("cleanup");
+  expect(await screen.findByText("Canceled")).toBeVisible();
+  expect(modelReads()).toHaveLength(2);
+  expect(settingsFetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+it("recovers a missed ONNX failure on reconnect and drops it on a fresh transfer", async () => {
+  const view = await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    onnx({ status: "downloading", progress: 25, message: "Downloading files 1/4..." }),
+  );
+  navigate("providers");
+  expect(await screen.findByText(/Downloading files 1\/4/)).toBeVisible();
+  view.connect(false);
+  settingsFetch.mockResolvedValueOnce(
+    onnx({ status: "error", progress: -1, message: "[Errno 28] No space left on device: C:/private" }),
+  );
+  view.connect(true);
+  expect(modelReads()).toEqual(["/api/onnx/models", "/api/onnx/models"]);
+  expect(await screen.findByText(/disk space/i)).toBeVisible();
+  expect(document.body).not.toHaveTextContent(/private|Errno/);
+  act(() =>
+    receiveModel()({
+      apiVersion: "1",
+      type: "onnx_download_progress",
+      modelId: "sample",
+      quantization: "int8",
+      status: "downloading",
+      progress: 22,
+    }),
+  );
+  expect(document.body).not.toHaveTextContent(/disk space|private|Errno/i);
+  expect(screen.getByText("22%")).toBeVisible();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("loads the matching ONNX download state when selecting a model without the previous quantization", async () => {
+  const original = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = vi.fn();
+  onTestFinished(() => {
+    Element.prototype.scrollIntoView = original;
+  });
+  await mountLoaded({}, "language");
+  const first = { id: "first", name: "First", supportedQuantizations: ["int8", "fp16"], status: "not_downloaded" };
+  const second = { id: "second", name: "Second", supportedQuantizations: ["int8"] };
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({
+      available: true,
+      currentModel: "first",
+      quantization: "fp16",
+      models: [first, { ...second, status: "not_downloaded" }],
+    }),
+  );
+  navigate("providers");
+  const trigger = await screen.findByRole("combobox", { name: "Model" });
+  fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  const option = await screen.findByRole("option", { name: /Second/ });
+  const change = { onnxModel: "second", onnxQuantization: "int8" };
+  settingsFetch.mockResolvedValueOnce(Response.json(change));
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({
+      available: true,
+      currentModel: "second",
+      quantization: "int8",
+      models: [first, { ...second, status: "ready", downloaded: true }],
+    }),
+  );
+  fireEvent.keyDown(option, { key: "Enter" });
+  await waitFor(() => expect(settingsPuts()).toEqual([change]));
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+});
+
+it("keeps live ONNX progress for the catalog quantization during a slow status read", async () => {
+  await mountLoaded({}, "language");
+  const delayed = deferNextResponse();
+  navigate("providers");
+  const progress = {
+    apiVersion: "1",
+    type: "onnx_download_progress",
+    modelId: "sample",
+    status: "downloading",
+  } as const;
+  act(() => {
+    receiveModel()({ ...progress, quantization: "int8", progress: 76 });
+    receiveModel()({ ...progress, quantization: "fp16", progress: 44 });
+  });
+  await act(async () => delayed(onnx({ status: "downloading", progress: 25 })));
+  expect(screen.getByText("76%")).toBeVisible();
+  expect(modelReads()).toHaveLength(1);
 });
 
 it("does not mistake an older key acknowledgement for the unsaved draft", async () => {

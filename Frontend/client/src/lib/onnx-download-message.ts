@@ -1,11 +1,17 @@
 import type { TranslationValues } from "@/i18n";
+import { modelDownloadHelp } from "./local-polishing-help";
 
 type Translate = (source: string, values?: TranslationValues) => string;
 type FormatNumber = (value: number, options?: Intl.NumberFormatOptions) => string;
 
-function localizeByteLabel(value: string, formatNumber: FormatNumber): string {
-  const match = /^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)$/.exec(value.trim());
-  if (!match) return value;
+// Only known public artifacts may appear by name. Other transfers still show
+// the progress bar and percentage, without echoing arbitrary service text.
+const ONNX_FILENAME =
+  /^(?:(?:encoder|decoder(?:_joint)?)[-_]model(?:[-_.](?:int8|fp16|fp32))?\.onnx(?:\.data)?|config\.json|vocab\.txt|parakeet-primeline-onnx-v1\.(?:zip(?:\.sha256)?|manifest\.json))$/;
+
+function localizeByteLabel(value: string, formatNumber: FormatNumber): string | null {
+  const match = /^(\d{1,14}(?:\.\d{1,3})?)\s*(B|KB|MB|GB)$/.exec(value.trim());
+  if (!match) return null;
 
   const fractionDigits = match[1].includes(".") ? match[1].split(".")[1].length : 0;
   return `${formatNumber(Number(match[1]), {
@@ -19,16 +25,16 @@ export function localizeOnnxDownloadMessage(
   t: Translate,
   formatNumber: FormatNumber,
 ): string {
-  const source = value?.trim() || "Downloading...";
+  const source = typeof value === "string" ? value.trim() : "";
 
-  const modelFilesMatch = /^Downloading model files \(([^)]+)\)\. This can take a while\.\.\.$/.exec(source);
+  const modelFilesMatch = /^Downloading model files \((int8|fp16|fp32)\)\. This can take a while\.\.\.$/.exec(source);
   if (modelFilesMatch) {
     return t("Downloading model files ({{quantization}}). This can take a while...", {
       quantization: modelFilesMatch[1],
     });
   }
 
-  const fileCountMatch = /^Downloading files (\d+)\/(\d+)\.\.\.$/.exec(source);
+  const fileCountMatch = /^Downloading files (\d{1,7})\/(\d{1,7})\.\.\.$/.exec(source);
   if (fileCountMatch) {
     return t("Downloading files {{current}}/{{total}}...", {
       current: formatNumber(Number(fileCountMatch[1])),
@@ -36,19 +42,16 @@ export function localizeOnnxDownloadMessage(
     });
   }
 
-  const byteProgressMatch = /^Downloading (.+) \(([^/()]+)\/([^()]+)\)$/.exec(source);
-  if (byteProgressMatch) {
-    return t("Downloading {{file}} ({{downloaded}}/{{total}})", {
-      file: byteProgressMatch[1],
-      downloaded: localizeByteLabel(byteProgressMatch[2], formatNumber),
-      total: localizeByteLabel(byteProgressMatch[3], formatNumber),
-    });
+  const bytes = /^Downloading ([\w.-]{1,100}) \(([^/]{1,24})\/([^)]{1,24})\)$/.exec(source);
+  if (bytes && ONNX_FILENAME.test(bytes[1])) {
+    const downloaded = localizeByteLabel(bytes[2], formatNumber);
+    const total = localizeByteLabel(bytes[3], formatNumber);
+    if (downloaded && total)
+      return t("Downloading {{file}} ({{downloaded}}/{{total}})", { file: bytes[1], downloaded, total });
   }
 
-  const failureMatch = /^Download failed:\s*(.+)$/.exec(source);
-  if (failureMatch) {
-    return t("Download failed: {{error}}", { error: failureMatch[1] });
-  }
-
-  return t(source);
+  if (source.startsWith("Download failed:")) return modelDownloadHelp(source, t);
+  if (source === "Preparing local model package...") return t("Preparing local model package...");
+  if (source === "Starting download...") return t("Starting download...");
+  return t("Downloading...");
 }

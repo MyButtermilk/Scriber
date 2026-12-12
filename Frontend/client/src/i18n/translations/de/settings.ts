@@ -305,6 +305,36 @@ export const settingsTranslations = {
   "Download finished": "Download abgeschlossen",
   "Model downloaded successfully.": "Modell erfolgreich heruntergeladen.",
   "Download failed": "Download fehlgeschlagen",
+  "Model action not confirmed": "Modellaktion nicht bestätigt",
+  "Check the model status before trying again.": "Prüfe vor einem erneuten Versuch den Modellstatus.",
+  "The model is busy. Wait for the current operation to finish before trying again.":
+    "Das Modell ist gerade in Verwendung. Warte, bis der laufende Vorgang abgeschlossen ist, und versuche es erneut.",
+  "Scriber could not complete the action (HTTP {{status}}). Check the model status before trying again.":
+    "Scriber konnte den Vorgang nicht abschließen (HTTP {{status}}). Prüfe vor einem erneuten Versuch den Modellstatus.",
+  "Scriber could not load model status (HTTP {{status}}). Wait a moment and try again.":
+    "Scriber konnte den Modellstatus nicht laden (HTTP {{status}}). Warte einen Moment und versuche es erneut.",
+  "Scriber could not load model status. Check that the local service is running and try again.":
+    "Scriber konnte den Modellstatus nicht laden. Prüfe, ob der lokale Dienst läuft, und versuche es erneut.",
+  "ONNX is unavailable. Check your Scriber installation, then try again.":
+    "ONNX ist nicht verfügbar. Prüfe deine Scriber-Installation und versuche es erneut.",
+  "Free up disk space for the model files, then try the download again.":
+    "Gib Speicherplatz für die Modelldateien frei und starte den Download erneut.",
+  "The model files failed verification. Download them again. If this keeps happening, check for Scriber updates.":
+    "Die Prüfung der Modelldateien ist fehlgeschlagen. Lade sie erneut herunter. Prüfe bei wiederholten Fehlern, ob es ein Update für Scriber gibt.",
+  "This model requires download access. Check that your Scriber installation has access to it.":
+    "Für den Download ist eine Berechtigung erforderlich. Prüfe, ob deine Scriber-Installation auf dieses Modell zugreifen darf.",
+  "The model host denied access (HTTP {{status}}). Check that you have access to this model.":
+    "Der Anbieter hat den Zugriff verweigert (HTTP {{status}}). Prüfe, ob du auf dieses Modell zugreifen darfst.",
+  "The model file was not found (HTTP {{status}}). Check for Scriber updates.":
+    "Die Modelldatei wurde nicht gefunden (HTTP {{status}}). Prüfe, ob es ein Update für Scriber gibt.",
+  "The model host is limiting downloads (HTTP {{status}}). Wait a few minutes before trying again.":
+    "Der Anbieter begrenzt die Anzahl der Downloads (HTTP {{status}}). Warte einige Minuten und versuche es erneut.",
+  "The model host could not complete the download (HTTP {{status}}). Try again later.":
+    "Der Anbieter konnte den Download nicht abschließen (HTTP {{status}}). Versuche es später erneut.",
+  "The download was interrupted. Check your internet connection and try again.":
+    "Der Download wurde unterbrochen. Prüfe deine Internetverbindung und versuche es erneut.",
+  "Check your internet connection and free disk space, then try downloading the model again.":
+    "Prüfe deine Internetverbindung und den freien Speicherplatz auf dem Laufwerk. Lade das Modell dann erneut herunter.",
   "Downloading model files ({{quantization}}). This can take a while...":
     "Modelldateien werden heruntergeladen ({{quantization}}). Dies kann eine Weile dauern ...",
   "Downloading files {{current}}/{{total}}...": "Dateien werden heruntergeladen: {{current}}/{{total}} ...",
