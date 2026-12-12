@@ -32,6 +32,17 @@ def test_blended_color_ratio_uses_both_alpha_and_text_opacity() -> None:
     assert text_contrast("currentColor", WHITE, 1) is None
 
 
+def test_srgb_mixed_colors_use_unit_channels_and_alpha() -> None:
+    assert text_contrast("color(srgb 0.6 0.6 0.6)", WHITE, 1) == pytest.approx(
+        text_contrast("rgb(153, 153, 153)", WHITE, 1)
+    )
+    assert text_contrast("color(srgb 0 0 0 / 0.5)", "color(srgb 1 1 1)", 0.4) == pytest.approx(
+        text_contrast("rgb(204, 204, 204)", WHITE, 1)
+    )
+    assert text_contrast("color(display-p3 1 1 1)", BLACK, 1) is None
+    assert text_contrast("color(srgb 1 none 0)", BLACK, 1) is None
+
+
 def snapshot(size: int, weight: int, *, parent: str = "title", backdrop: int = 0) -> dict[str, Any]:
     return {
         "strings": [

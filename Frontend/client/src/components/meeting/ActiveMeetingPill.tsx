@@ -128,6 +128,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
   return (
     <div
       className="active-meeting-bar shrink-0"
+      data-page-accent="meetings"
       role="region"
       aria-label={t("Active meeting")}
       data-testid="active-meeting-pill"

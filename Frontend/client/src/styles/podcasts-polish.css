@@ -119,7 +119,7 @@
   grid-area: 1 / 1;
   box-shadow:
     0 0 0 3px hsl(var(--background)),
-    0 6px 16px hsl(212 46% 12% / 0.14);
+    0 6px 16px hsl(var(--shadow-color) / 0.14);
 }
 .podcast-welcome-art > :first-child {
   transform: translate(-66%, 9%) rotate(-12deg) scale(0.86);

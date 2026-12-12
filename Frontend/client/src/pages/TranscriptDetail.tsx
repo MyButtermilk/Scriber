@@ -1,5 +1,7 @@
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useParams, Link, useLocation } from "wouter";
+import { useReaderOrigin } from "@/contexts/ReaderOriginContext";
+import { pageAccent, routeTitleSource, transcriptHome } from "@/lib/route-titles";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
 import { TranscriptionBoundaryNotice } from "@/components/transcription-boundary-notice";
 import { FileTranscriptResumeButton } from "@/components/file-transcript-resume-button";
@@ -564,23 +566,11 @@ export default function TranscriptDetail() {
     [formatNumber, hasExportableContent, hasSummary, id, localeTag, t, transcript?.title],
   );
 
-  const getBackLink = () => {
-    switch (transcript?.type) {
-      case "youtube":
-        return "/youtube";
-      case "file":
-        if (podcastEpisode) {
-          return podcastEpisode.subscriptionId
-            ? `/podcasts?subscription=${encodeURIComponent(podcastEpisode.subscriptionId)}`
-            : "/podcasts";
-        }
-        return "/file";
-      default:
-        return "/";
-    }
-  };
-
-  const backLink = getBackLink();
+  const home = transcriptHome(transcript.type, !!podcastEpisode);
+  useReaderOrigin(transcriptData ? home : "");
+  const backLink = podcastEpisode?.subscriptionId
+    ? `/podcasts?subscription=${encodeURIComponent(podcastEpisode.subscriptionId)}`
+    : home;
   useEffect(
     () =>
       onTranscriptDeleted(queryClient, (removed) => {
@@ -717,13 +707,7 @@ export default function TranscriptDetail() {
     );
   });
 
-  const source = podcastEpisode
-    ? t("Podcasts")
-    : transcript.type === "file"
-      ? t("File")
-      : transcript.type === "youtube"
-        ? t("YouTube")
-        : t("Live Mic");
+  const source = t(routeTitleSource(home));
   const title = transcript.title || t("Transcript");
   const showOriginal = !accordionValue.includes("transcript") || accordionValue.includes("summary");
   const titleHeading = (
@@ -777,6 +761,7 @@ export default function TranscriptDetail() {
   return (
     <div
       className={`transcript-detail-page min-h-full bg-background${hasSummary ? " has-summary-reader" : ""}`}
+      data-page-accent={pageAccent(home)}
       data-compare={compareActive}
     >
       <div className="transcript-detail-header-sticky sticky top-0 z-30">

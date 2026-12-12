@@ -24,7 +24,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 # Repository imports intentionally follow the sys.path bootstrap above.
-from scripts.frontend_accessibility import inspect_accessibility, inspect_keyboard, press_key  # noqa: E402
+from scripts.frontend_accessibility import (  # noqa: E402
+    inspect_accessibility,
+    inspect_keyboard,
+    press_key,
+    text_contrast,
+)
 from scripts.measure_history_scroll_baseline import (  # noqa: E402
     CdpClient,
     connect_to_browser,
@@ -10207,6 +10212,21 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
     return box.width > 2 && box.height > 2 && box.top < innerHeight && box.bottom > 0
       && (box.right > innerWidth + 2 || box.left < -2);
   });
+  // Navigation stays mounted when the sidebar collapses. Compare the actual
+  // selection with the visible page, including a reader reached by a deep link.
+  const page = document.querySelector('main [data-page-accent]');
+  const links = Array.from(document.querySelectorAll('aside nav [data-page-accent]'));
+  const selected = links.filter(link => link.hasAttribute('aria-current'));
+  const accent = node => getComputedStyle(node).getPropertyValue('--primary').trim();
+  const active = selected[0];
+  const selection = active && getComputedStyle(active);
+  const palette = {
+    page: page?.dataset.pageAccent, section: active?.dataset.pageAccent,
+    text: selection?.color, background: selection?.backgroundColor,
+    distinct: new Set(links.filter(link => !['settings', 'debug'].includes(link.dataset.pageAccent)).map(accent)).size,
+    matched: selected.length===1 && !!page && active.dataset.pageAccent===page.dataset.pageAccent
+      && accent(page)===accent(active),
+  };
   const halo = document.querySelector('.recorder-halo');
   let micRadii = null;
   if (halo && halo.getBoundingClientRect().width) {
@@ -10248,7 +10268,7 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
     }
   }
   return {
-    micRadii, nestedCorners, cornerErrors,
+    palette, micRadii, nestedCorners, cornerErrors,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -10277,6 +10297,12 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
             )
+            palette = state["palette"]
+            state["ok"] = state["ok"] and palette["matched"] and palette["distinct"] == 5
+            if args.accessibility != "contrast" and palette["matched"]:
+                ratio = text_contrast(palette["text"], palette["background"], 1)
+                palette["contrast"] = round(ratio, 2) if ratio else None
+                state["ok"] = state["ok"] and ratio is not None and ratio >= 4.5
             if radii := state["micRadii"]:
                 state["ok"] = (
                     state["ok"]

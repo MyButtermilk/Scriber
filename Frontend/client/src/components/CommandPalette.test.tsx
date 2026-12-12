@@ -112,6 +112,22 @@ it("lists Podcasts in navigation and shows the preview of untitled recent transc
   expect(screen.queryByText(/Transcript #/)).toBeNull();
 });
 
+it("keeps a meeting result in Meetings and treats its identifier as a single path segment", async () => {
+  routeFetch();
+  mount([item("room 1#revision", "Studio planning", "", "meeting"), item("voice", "Ideas", "", "mic")]);
+  const result = await screen.findByRole("option", { name: /Studio planning/ });
+  expect(result).toHaveAttribute("data-page-accent", "meetings");
+  expect(screen.getByRole("option", { name: /Ideas/ })).toHaveAttribute("data-page-accent", "voice");
+  expect(screen.getByRole("option", { name: "Podcasts" })).toHaveAttribute("data-page-accent", "podcasts");
+  const original = window.location.href;
+  try {
+    fireEvent.click(result);
+    expect(window.location.pathname).toBe("/meetings/room%201%23revision");
+  } finally {
+    history.replaceState(null, "", original);
+  }
+});
+
 it("debounces server full-text search and keeps content-only matches in server order", async () => {
   const searches = routeFetch();
   mount([item("r".repeat(32), "Recent only")]);

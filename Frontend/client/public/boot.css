@@ -1,15 +1,15 @@
 :root {
-  --window-light: 204 23% 98%;
-  --window-dark: 210 23% 10.5%;
+  --window-light: 40 23.1% 97.5%;
+  --window-dark: 212.7 61.1% 7.1%;
   --background: var(--window-light);
-  --boot-accent: 177 81% 23%;
+  --boot-accent: 24.8 91.4% 41%;
   color-scheme: light;
   background: hsl(var(--background));
 }
 
 :root.dark {
   --background: var(--window-dark);
-  --boot-accent: 171 62% 66%;
+  --boot-accent: 34.3 68.1% 55.7%;
   color-scheme: dark;
 }
 
@@ -31,12 +31,12 @@ body {
   place-content: center;
   justify-items: center;
   gap: 22px;
-  color: hsl(209 35% 15%);
+  color: hsl(213.9 23.2% 19.4%);
   font-family: Inter, "Segoe UI", sans-serif;
 }
 
 .dark .boot-shell {
-  color: hsl(204 21% 94%);
+  color: hsl(60 10.3% 88.6%);
 }
 
 .boot-brand {
@@ -53,20 +53,13 @@ body {
 }
 
 .boot-logo {
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   object-fit: contain;
 }
 
-.boot-logo-dark,
-.dark .boot-logo-light {
-  display: none;
-}
-
-.dark .boot-logo-dark {
-  display: block;
-  width: 48px;
-  height: 48px;
+.dark .boot-logo {
+  filter: brightness(1.1) hue-rotate(180deg) invert(1);
 }
 
 .boot-wordmark {

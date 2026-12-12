@@ -12,9 +12,12 @@
   box-shadow: var(--surface-shadow);
 }
 
-/* The controls keep their own ink background in both themes. */
+/* Keep the microphone and the live meter legible on a stable ink surface. */
 .recorder-console {
-  --signal: #91f2d9;
+  --signal: #ffc469;
+  --disc-edge: #ff781c;
+  --console-sky: #394959;
+  --console-ink: #142336;
   --disc: 86px;
   --halo-gap: 16px;
   position: relative;
@@ -26,9 +29,16 @@
   align-items: center;
   justify-content: center;
   background:
-    radial-gradient(ellipse at 68% 28%, #176665 0, transparent 62%),
-    linear-gradient(130deg, #10243b 3%, #113947 47%, #09383a);
-  color: #f5fffd;
+    radial-gradient(ellipse at 32% 26%, var(--console-sky), transparent 70%),
+    linear-gradient(132deg, #26303d, var(--console-ink) 70%, #1a2e3e);
+  color: #faf9f7;
+}
+
+.dark .recorder-console {
+  --signal: #f0ad55;
+  --disc-edge: #cd701d;
+  --console-sky: #2a3a4b;
+  --console-ink: #0a1623;
 }
 
 .recorder-console::before {
@@ -36,7 +46,7 @@
   position: absolute;
   inset: 0;
   z-index: -1;
-  background-image: radial-gradient(circle, rgb(193 245 244 / 0.18) 0.8px, transparent 1px);
+  background-image: radial-gradient(circle, rgb(225 222 222 / 0.16) 0.75px, transparent 1px);
   background-size: 15px 15px;
   mask-image: linear-gradient(transparent, black 44%, transparent);
 }
@@ -56,7 +66,7 @@
   gap: 0.625rem;
   font-size: 0.8125rem;
   font-weight: 500;
-  color: #e2fbf6;
+  color: #f5f2ec;
 }
 
 .recorder-status::before {
@@ -74,7 +84,7 @@
 }
 
 .recorder[data-phase="pending"] .recorder-status {
-  --signal: #ffcf82;
+  --signal: #a4d6ff;
 }
 
 .recorder[data-phase="offline"] .recorder-status {
@@ -137,12 +147,15 @@
   width: var(--disc);
   height: var(--disc);
   border-radius: 50%;
-  color: #103f40;
-  background: linear-gradient(165deg, #c0ffeb, #7aebd3);
+  color: #192536;
+  background: linear-gradient(158deg, #ffe2a1, var(--signal) 28%, var(--action) 59%, var(--disc-edge));
   box-shadow:
-    0 0 0 9px rgb(145 242 217 / 0.12),
-    inset 0 1px 0 rgb(255 255 255 / 0.85),
-    0 7px 20px rgb(3 35 41 / 0.3);
+    inset 0 1px 0 rgb(255 255 255 / 0.82),
+    inset 0 -2px 3px rgb(131 52 11 / 0.24),
+    0 0 0 6px rgb(7 17 29 / 0.72),
+    0 0 0 7px rgb(255 215 145 / 0.34),
+    0 0 0 14px rgb(7 17 29 / 0.33),
+    0 8px 22px rgb(7 17 29 / 0.42);
 }
 
 .recorder-halo {
@@ -150,7 +163,7 @@
   inset: calc(-1 * var(--halo-gap));
   pointer-events: none;
   border-radius: 50%;
-  border: 1px solid rgb(187 255 245 / 0.28);
+  border: 1px solid rgb(255 214 149 / 0.35);
 }
 
 .recorder-trigger:focus-visible .recorder-disc {
@@ -159,9 +172,13 @@
 }
 
 .recorder-trigger[data-stop="true"] .recorder-disc {
-  background: #ff938b;
-  color: #571418;
-  box-shadow: 0 0 0 9px rgb(255 151 139 / 0.16);
+  background: linear-gradient(150deg, #ffb59d, #ff796d);
+  color: #480f16;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.6),
+    0 0 0 6px rgb(7 17 29 / 0.72),
+    0 0 0 7px rgb(255 151 139 / 0.5),
+    0 0 0 14px rgb(7 17 29 / 0.33);
 }
 
 .recorder-trigger[data-stop="true"] .recorder-halo {
@@ -197,7 +214,7 @@
   text-align: center;
   text-wrap: balance;
   font-size: 0.8125rem;
-  color: #d3ebe9;
+  color: #e5e5df;
 }
 
 .hotkey-keycaps {
@@ -211,7 +228,7 @@
 .hotkey-keycap {
   min-width: 24px;
   padding: 2px 6px;
-  border: 1px solid rgb(230 255 255 / 0.19);
+  border: 1px solid rgb(255 244 228 / 0.23);
   border-bottom-width: 2px;
   border-radius: 6px;
   font: 500 0.75rem/1.35 var(--font-sans);

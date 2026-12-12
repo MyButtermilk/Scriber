@@ -22,7 +22,7 @@ function createWaveform(canvas: HTMLCanvasElement, barCount: number, onResize: (
     canvas.width = Math.floor(width * dpr);
     canvas.height = Math.floor(height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#8af1dc";
+    ctx.fillStyle = "#ffca74";
     // At 128 bars there is less than 2 CSS px per bar. Reserve the gaps
     // inside that budget so the final rounded cap stays on the canvas.
     const pitch = width / count;

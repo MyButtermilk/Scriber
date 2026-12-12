@@ -14,7 +14,7 @@
   border-radius: var(--radius-panel);
   border: 1px solid hsl(var(--border));
   box-shadow: var(--surface-shadow);
-  background: linear-gradient(110deg, hsl(15 86% 54% / 0.07), transparent 40%), hsl(var(--card));
+  background: linear-gradient(110deg, hsl(var(--primary) / 0.052), transparent 40%), hsl(var(--card));
 }
 
 .video-source-icon {
@@ -24,10 +24,10 @@
   width: 4.5rem;
   height: 4.5rem;
   margin-right: 0.5rem;
-  border: 1px solid hsl(8 89% 55% / 0.14);
+  border: 1px solid hsl(var(--primary) / 0.14);
   border-radius: 1.25rem;
-  background: hsl(9 90% 60% / 0.1);
-  color: #e13e32;
+  background: hsl(var(--primary) / 0.08);
+  color: var(--section-mark);
 }
 
 .video-source-icon svg {

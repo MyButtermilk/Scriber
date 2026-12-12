@@ -22,6 +22,8 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { pageAccent } from "@/lib/route-titles";
+import { ReaderOriginContext } from "@/contexts/ReaderOriginContext";
 import { preloadRouteChunk } from "@/lib/route-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 import { BrandMark } from "@/components/BrandMark";
@@ -103,20 +105,21 @@ function Brand() {
 }
 
 interface NavigationProps {
+  currentPath: string;
+  reading: boolean;
   collapsed?: boolean;
   onToggle?: () => void;
   onNavigate?: () => void;
   onSearch: () => void;
 }
 
-function Navigation({ collapsed = false, onToggle, onNavigate, onSearch }: NavigationProps) {
+function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavigate, onSearch }: NavigationProps) {
   const { t } = useI18n();
-  const [location] = useLocation();
   const toggleLabel = collapsed ? t("Expand sidebar") : t("Collapse sidebar");
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
 
   function item({ href, icon: Icon, label }: NavigationItem, className?: string) {
-    const active = location === href || location.startsWith(`${href}/`);
+    const active = currentPath === href || currentPath.startsWith(`${href}/`);
     const preload = () => void preloadRouteChunk(href);
     return (
       <li className={className}>
@@ -127,8 +130,9 @@ function Navigation({ collapsed = false, onToggle, onNavigate, onSearch }: Navig
           onFocus={preload}
           onClick={onNavigate}
           title={collapsed ? label : undefined}
-          aria-current={active ? "page" : undefined}
+          aria-current={active ? (reading ? "location" : "page") : undefined}
           data-active={active}
+          data-page-accent={pageAccent(href)}
           className={cn(
             "neu-nav-item relative flex min-h-11 items-center gap-3 rounded-[10px] text-sm font-medium no-underline",
             collapsed ? "justify-center" : "px-3",
@@ -215,6 +219,8 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const captureBars = useRef<HTMLDivElement>(null);
   const [inlineMeeting, setInlineMeeting] = useState("");
+  const [readerOrigin, setReaderOrigin] = useState("");
+  const currentPath = reader ? readerOrigin : currentKey;
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { collapsed, toggle } = useSidebar();
@@ -300,7 +306,12 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
                 className="flex h-full w-[280px] flex-col gap-0 overflow-y-auto border-r border-border bg-sidebar px-4 pb-5 pt-1"
               >
                 <SheetTitle className="sr-only">{t("Main navigation")}</SheetTitle>
-                <Navigation onNavigate={() => setMobileNavOpen(false)} onSearch={handleOpenCommandPalette} />
+                <Navigation
+                  currentPath={currentPath}
+                  reading={reader}
+                  onNavigate={() => setMobileNavOpen(false)}
+                  onSearch={handleOpenCommandPalette}
+                />
               </SheetContent>
             </Sheet>
             <div className="peer empty:hidden" id="mobile-recording-control" />
@@ -327,7 +338,13 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
             collapsed ? "w-[72px] px-3" : "w-[222px] px-3.5",
           )}
         >
-          <Navigation collapsed={collapsed} onToggle={toggle} onSearch={handleOpenCommandPalette} />
+          <Navigation
+            currentPath={currentPath}
+            reading={reader}
+            collapsed={collapsed}
+            onToggle={toggle}
+            onSearch={handleOpenCommandPalette}
+          />
         </aside>
 
         <main id="main-content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
@@ -349,7 +366,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
                 <div className="min-h-full min-w-0 bg-background">
                   <AppScrollContainerContext.Provider value={scrollContainerRef}>
                     <MeetingControlsContext.Provider value={setInlineMeeting}>
-                      {children}
+                      <ReaderOriginContext.Provider value={setReaderOrigin}>{children}</ReaderOriginContext.Provider>
                     </MeetingControlsContext.Provider>
                   </AppScrollContainerContext.Provider>
                 </div>

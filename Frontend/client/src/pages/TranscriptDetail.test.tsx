@@ -278,6 +278,12 @@ describe("completed transcript", () => {
     mountRoute({ p: completed("p", "Podcast words.") }, "/transcript/p");
     await screen.findByText("Podcast words.");
     await waitFor(() =>
+      expect(screen.getByRole("link", { name: "Go back" }).closest("[data-page-accent]")).toHaveAttribute(
+        "data-page-accent",
+        "podcasts",
+      ),
+    );
+    await waitFor(() =>
       expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute(
         "href",
         `/podcasts?subscription=${encodeURIComponent("sub 1/2")}`,
@@ -300,6 +306,15 @@ describe("completed transcript", () => {
     expect(screen.queryByText("Private words.")).toBeNull();
     expect(client.getQueryData(["/api/transcripts", "a"])).toBeUndefined();
     expect(location.history?.at(-1)).toBe("/file");
+  });
+
+  it("labels direct meeting transcript links as Meetings", async () => {
+    mountRoute({ m: completed("m", "Follow up tomorrow.", { type: "meeting" }) }, "/transcript/m");
+    await screen.findByText("Follow up tomorrow.");
+    const back = screen.getByRole("link", { name: "Go back" });
+    expect(back).toHaveAttribute("href", "/meetings");
+    expect(back).toHaveTextContent("Meetings");
+    expect(back.closest("[data-page-accent]")).toHaveAttribute("data-page-accent", "meetings");
   });
 
   it("returns from an ordinary uploaded file to File history", async () => {

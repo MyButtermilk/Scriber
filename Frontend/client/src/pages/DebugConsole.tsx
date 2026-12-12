@@ -405,7 +405,7 @@ export default function DebugConsole() {
 
   return (
     <>
-      <div className="app-page-shell debug-console-page" data-page-shell="console">
+      <div className="app-page-shell debug-console-page" data-page-accent="debug" data-page-shell="console">
         <PageIntro
           title={t("Debug console")}
           titleAccessory={

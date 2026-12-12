@@ -31,7 +31,7 @@
     box-shadow: none;
   }
 
-  .neu-nav-active > span {
+  .neu-nav-active > :is(svg, span) {
     color: inherit;
     background: transparent;
   }

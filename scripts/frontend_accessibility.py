@@ -42,6 +42,16 @@ def control_names(nodes: list[dict[str, Any]]) -> dict[str, Any]:
 
 @lru_cache(maxsize=256)
 def rgb(value: str) -> tuple[float, ...] | None:
+    # Chromium serializes color-mix(in srgb, ...) with fractional channels.
+    if value.startswith("color(srgb ") and value.endswith(")"):
+        channels, _, alpha = value.removeprefix("color(srgb ")[:-1].partition("/")
+        try:
+            values = tuple(float(part) * 255 for part in channels.split())
+            if len(values) != 3 or not all(0 <= channel <= 255 for channel in values):
+                return None
+            return (*values, float(alpha)) if alpha else values
+        except ValueError:
+            return None
     if not value.startswith(("rgb(", "rgba(")):
         return None
     return tuple(map(float, re.findall(r"[\d.]+", value)))
@@ -174,10 +184,45 @@ async def inspect_accessibility(cdp: CdpClient) -> dict[str, Any]:
             "includeTextColorOpacities": True,
         },
     )
-    media = await cdp.evaluate("""(() => ({
-      forcedColors: matchMedia('(forced-colors: active)').matches,
-      reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
-      animations: document.getAnimations().filter(a => a.playState === 'running')
-        .map(a => a.animationName || a.transitionProperty || 'other').slice(0, 10)
-    }))()""")
-    return {**controls, **media, **inspect_contrast(snapshot)}
+    media = await cdp.evaluate("""(() => {
+      // Let Chrome resolve the reset's oklab() color and alpha in sRGB.
+      const pixel = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+      function rgb(color) {
+        if (color.startsWith('rgb')) return color;
+        pixel.clearRect(0, 0, 1, 1);
+        pixel.fillStyle = color;
+        pixel.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = pixel.getImageData(0, 0, 1, 1).data;
+        return a === 255 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${a/255})`;
+      }
+      return {
+        // Placeholder text lives in the user-agent shadow tree. Measure its
+        // pseudo-element explicitly when it sits on a known flat background.
+        hints: Array.from(document.querySelectorAll('input:placeholder-shown, textarea:placeholder-shown'))
+          .filter(field => field.clientWidth && !field.matches(':disabled, [aria-disabled=true]'))
+          .map(field => {
+            const hint = getComputedStyle(field, '::placeholder');
+            for (let node = field; node; node = node.parentElement) {
+              const style = getComputedStyle(node);
+              if (style.backgroundImage !== 'none') return null;
+              if (style.backgroundColor === 'rgba(0, 0, 0, 0)') continue;
+              return { color: rgb(hint.color), background: rgb(style.backgroundColor), opacity: Number(hint.opacity) };
+            }
+          }).filter(Boolean),
+        forcedColors: matchMedia('(forced-colors: active)').matches,
+        reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+        animations: document.getAnimations().filter(a => a.playState === 'running')
+          .map(a => a.animationName || a.transitionProperty || 'other').slice(0, 10)
+      };
+    })()""")
+    report = inspect_contrast(snapshot)
+    hints = media.pop("hints")
+    report["inputHints"] = 0
+    for hint in hints:
+        ratio = text_contrast(**hint)
+        if ratio is None:
+            continue
+        report["inputHints"] += 1
+        if ratio < 4.5:
+            report["contrast"].append({"element": "::placeholder", **hint, "ratio": round(ratio, 2), "required": 4.5})
+    return {**controls, **media, **report}

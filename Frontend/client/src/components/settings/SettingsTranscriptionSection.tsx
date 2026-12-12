@@ -246,7 +246,7 @@ function TextSettings({ ctrl }: PanelProps) {
                     void ctrl.handlePostProcessingPromptBlur();
                   }}
                   placeholder={defaultPostProcessingPrompt(locale)}
-                  className="min-h-[64px] resize-none overflow-hidden break-words bg-background/70 text-sm transition-[height,box-shadow,transform,border-color] duration-300 ease-out focus:-translate-y-0.5 focus:border-ring focus:shadow-[0_18px_45px_-30px_rgba(37,99,235,0.75)] motion-reduce:transform-none motion-reduce:transition-none"
+                  className="min-h-[64px] resize-none overflow-hidden break-words bg-background/70 text-sm focus:border-ring focus:ring-2 focus:ring-ring/20"
                   disabled={!postProcessingEnabled}
                 />
                 <div className="mt-2 flex min-w-0 flex-wrap items-center justify-between gap-2">

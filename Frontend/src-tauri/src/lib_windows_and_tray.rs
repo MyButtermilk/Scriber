@@ -13,7 +13,7 @@ fn ensure_or_create_main_window<R: Runtime>(app: &AppHandle<R>) -> Option<Webvie
         .min_inner_size(960.0, 640.0)
         .resizable(true)
         .visible(false)
-        .background_color(Color(0x20, 0x22, 0x25, 0xFF))
+        .background_color(Color(0x07, 0x11, 0x1D, 0xFF))
         .decorations(false)
         .shadow(false)
         .disable_drag_drop_handler()

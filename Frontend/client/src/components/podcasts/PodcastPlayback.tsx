@@ -96,6 +96,7 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
       {inScope && player && (
         <section
           className="podcast-player"
+          data-page-accent="podcasts"
           data-compact={compact}
           ref={panel}
           onKeyDown={(event) => {

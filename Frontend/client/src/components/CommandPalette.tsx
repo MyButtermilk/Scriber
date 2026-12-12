@@ -28,6 +28,7 @@ import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { micActivity, useLiveMicCommand, useMicActivity, type MicActivity } from "@/contexts/LiveMicContext";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import { pageAccent, transcriptHome } from "@/lib/route-titles";
 import { foldSearchText } from "@/lib/transcript-content";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useI18n } from "@/i18n";
@@ -41,6 +42,7 @@ interface TranscriptPage {
   items?: TranscriptHistoryItem[];
 }
 
+const TRANSCRIPT_ICONS = { mic: Mic, file: FolderOpen, youtube: Youtube, meeting: CalendarClock };
 const SEARCH_DEBOUNCE_MS = 200;
 const RECENT_LIMIT = 8;
 const SEARCH_LIMIT = 20;
@@ -181,18 +183,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     });
   };
 
-  // Get icon for transcript type
-  const getTranscriptIcon = (type: string) => {
-    switch (type) {
-      case "youtube":
-        return Youtube;
-      case "file":
-        return FolderOpen;
-      default:
-        return Mic;
-    }
-  };
-
   // Untitled transcripts show the start of their stored preview text.
   const getDisplayTitle = (transcript: TranscriptHistoryItem) => {
     const title = String(transcript.title || "").trim();
@@ -256,7 +246,12 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         {visibleNavigation.length > 0 && (
           <CommandGroup heading={t("Navigation")}>
             {visibleNavigation.map(({ path, label, icon: Icon }) => (
-              <CommandItem key={path} value={`nav:${path}`} onSelect={() => navigate(path)}>
+              <CommandItem
+                key={path}
+                data-page-accent={pageAccent(path)}
+                value={`nav:${path}`}
+                onSelect={() => navigate(path)}
+              >
                 <Icon className="size-[18px] text-muted-foreground" />
                 <span>{label}</span>
               </CommandItem>
@@ -286,15 +281,18 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
               data-command-transcripts={isSearching ? "search" : "recent"}
             >
               {transcripts.map((transcript) => {
-                const Icon = getTranscriptIcon(transcript.type);
+                const { id, type } = transcript;
+                const Icon = TRANSCRIPT_ICONS[type] ?? Mic;
+                const target = type === "meeting" ? "/meetings" : "/transcript";
                 const displayTitle = getDisplayTitle(transcript);
                 const preview = isSearching && transcript.title ? previewText(transcript.preview) : "";
 
                 return (
                   <CommandItem
-                    key={transcript.id}
-                    value={`transcript:${transcript.id}`}
-                    onSelect={() => navigate(`/transcript/${transcript.id}`)}
+                    key={id}
+                    value={`transcript:${id}`}
+                    data-page-accent={pageAccent(transcriptHome(type))}
+                    onSelect={() => navigate(`${target}/${encodeURIComponent(id)}`)}
                   >
                     <Icon className="size-[18px] text-primary" aria-hidden="true" />
                     <span className="flex min-w-0 flex-1 flex-col">

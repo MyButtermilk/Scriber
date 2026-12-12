@@ -7,16 +7,13 @@
   --dc-surface-deep: hsl(var(--muted));
   --dc-surface-raised: hsl(var(--card));
   --dc-muted: hsl(var(--muted-foreground));
-  --dc-warning: #9c5000;
+  --dc-warning: hsl(var(--warning));
   display: flex;
   flex-direction: column;
   height: 100%;
   padding-bottom: 1.5rem;
   container: console / inline-size;
   font-size: var(--font-size-ui-body);
-}
-.dark .debug-console-page {
-  --dc-warning: #f9c373;
 }
 .debug-console-page > :not(.debug-log-panel) {
   flex: none;
