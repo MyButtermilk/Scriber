@@ -779,14 +779,12 @@ class _MeetingStoreSegmentsMixin:
                    ORDER BY start_ms, sequence""",
                 (meeting_id, revision),
             ).fetchall()
-            effective_revision = revision
             if not rows and revision == "canonical":
                 rows = conn.execute(
                     """SELECT * FROM meeting_segments WHERE meeting_id = ? AND revision = 'live'
                        ORDER BY start_ms, sequence""",
                     (meeting_id,),
                 ).fetchall()
-                effective_revision = "live"
             outputs = conn.execute(
                 "SELECT * FROM meeting_outputs WHERE meeting_id = ? ORDER BY created_at",
                 (meeting_id,),
@@ -796,27 +794,28 @@ class _MeetingStoreSegmentsMixin:
                    ORDER BY kind,schema_version,version""",
                 (meeting_id,),
             ).fetchall()
+            # The revision's exact speaker IDs are already in this snapshot.
+            # Bind them once, without another segment scan or a host parameter
+            # per speaker. Anonymous previews have no profile evidence to count.
+            visible_speakers = {row["speaker_id"] for row in rows}
+            visible_speakers.discard(None)
             speaker_rows = conn.execute(
                 """SELECT s.*,p.display_name AS profile_display_name,
                           p.is_named AS profile_is_named,
-                          (SELECT COUNT(DISTINCT o.segment_id)
+                          CASE WHEN s.profile_id IS NULL THEN 0 ELSE (
+                           SELECT COUNT(DISTINCT o.segment_id)
                            FROM speaker_profile_observations o
                            JOIN meeting_segments observed ON observed.id=o.segment_id
                            WHERE o.profile_id=s.profile_id
                              AND o.meeting_id=s.meeting_id
                              AND observed.speaker_id=s.id
-                             AND o.similarity>=?) AS profile_evidence_count
+                             AND o.similarity>=?) END AS profile_evidence_count
                    FROM meeting_speakers s
                    LEFT JOIN speaker_profiles p ON p.id=s.profile_id
                    WHERE s.meeting_id=?
-                     AND EXISTS(
-                       SELECT 1 FROM meeting_segments visible
-                       WHERE visible.meeting_id=s.meeting_id
-                         AND visible.speaker_id=s.id
-                         AND visible.revision=?
-                     )
+                     AND s.id IN (SELECT value FROM json_each(?))
                    ORDER BY s.created_at,s.id""",
-                (VOICE_PROFILE_MATCH_THRESHOLD, meeting_id, effective_revision),
+                (VOICE_PROFILE_MATCH_THRESHOLD, meeting_id, _json(list(visible_speakers))),
             ).fetchall()
             note_rows = _note_rows(conn, meeting_id)
             action_item_rows = _action_item_rows(conn, meeting_id)
