@@ -5,8 +5,9 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from collections.abc import Callable
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from typing import Literal
 
@@ -102,6 +103,7 @@ class DictationInsertion:
     target: DictationTarget | None
     delivered: bool = False
     reason: InsertionSkipReason | None = None
+    is_revoked: Callable[[], bool] | None = field(default=None, compare=False)
 
     def skip(self, reason: InsertionSkipReason) -> None:
         if self.reason is None:
@@ -114,6 +116,11 @@ class DictationInsertion:
             self.skip("target_unavailable")
             return False
         current = capture_dictation_target()
+        # A failed recording can already be visible (and deleted) while an
+        # ordered worker, Office or the delayed clipboard reader is waiting.
+        if self.is_revoked is not None and self.is_revoked():
+            self.skip("insertion_unconfirmed")
+            return False
         if current != self.target:
             self.skip("target_changed" if current is not None else "target_unavailable")
             return False

@@ -17,6 +17,16 @@
   about possible duplication. Disabled insertion and empty sessions stay quiet.
   See [desktop insertion](desktop-and-api.md) and
   [the simulated handoff tests](../../tests/test_dictation_target.py).
+- A delete in progress or a committed deletion revokes outstanding handoffs,
+  including delayed clipboard reads and queued Office insertion. For deferred
+  text, allow the pipeline runner up to one second after provider stop to
+  deliver its final words before taking the text snapshot. A slower runner
+  must not send an incomplete draft to polishing or paste it. Release the
+  next dictation and retain late words only against the original, undeleted
+  entry. If the setting was turned off during capture, an otherwise complete
+  deferred draft can use the same guarded raw-text handoff. Cancelling an
+  ongoing polish does not imply consent to a new paste. See the
+  [insertion race tests](../../tests/test_dictation_insertion_races.py).
 - Keep PortAudio access guarded through the shared device guard lock.
 - Do not enumerate or refresh PortAudio devices while an active stream is being
   torn down unless the existing guarded/deferred path handles it.

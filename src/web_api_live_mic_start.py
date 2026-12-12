@@ -631,7 +631,10 @@ class _WebApiLiveMicStartMixin:
 
                     insertion = InjectionTargetGuard(title=_wa().Config.INJECT_TARGET_TITLE)
                 else:
-                    insertion = DictationInsertion(dictation_target)
+                    insertion = DictationInsertion(
+                        dictation_target,
+                        is_revoked=lambda: rec.step == "Deleting" or self.transcript_was_deleted(session_id),
+                    )
                 pipeline = _wa()._create_scriber_pipeline(
                     service_name=live_provider,
                     on_status_change=lambda status: self._set_live_pipeline_status(status, session_id=session_id),
@@ -978,10 +981,8 @@ class _WebApiLiveMicStartMixin:
                 # Native capture may be free before the provider runner has
                 # drained. Keep the early save, then persist any late finals
                 # without moving the old dictation above its successor.
-                if failed_record is not None and not removed() and len(failed_record.content_text()) != retained_length:
-                    await self._save_transcript_to_db_async(failed_record)
-                    if not removed():
-                        await self._broadcast_history_updated(record=failed_record, reason="pipeline_failed")
+                if failed_record is not None:
+                    await self._save_late_live_mic_finals(failed_record, retained_length)
                 injector = getattr(pipeline, "text_injector", None)
                 if injector is not None:
                     await injector.flush_async()
