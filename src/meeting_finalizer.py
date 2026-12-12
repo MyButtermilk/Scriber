@@ -7,6 +7,7 @@ import hashlib
 import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 from loguru import logger
 
-from src import database
+from src import cohere_model as cohere, database
 from src.audio_prepare import audio_preparation_implementation
 from src.config import Config
 from src.core.provider_audio_formats import (
@@ -574,10 +575,19 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             logger.debug("Cancellation arrived after Meeting canonical commit; completing finalization")
         return result
 
+    @staticmethod
+    def _release_meeting_cohere() -> None:
+        # Keep the dictation model warm when it is still the user's choice.
+        if Config.DEFAULT_STT_SERVICE != "onnx_local" or Config.ONNX_MODEL != cohere.MODEL_ID:
+            from src.onnx_stt import release_idle_model
+
+            release_idle_model(cohere.MODEL_ID)
+
     async def run(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
         self._active_attempt_lease = None
         try:
-            return await self._run_impl(meeting_id, progress)
+            with ExitStack() as model_scope:
+                return await self._run_impl(meeting_id, progress, model_scope)
         finally:
             lease = self._active_attempt_lease
             await self._stop_attempt_lease_heartbeat()
@@ -603,7 +613,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     # result with best-effort lease cleanup.
                     pass
 
-    async def _run_impl(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
+    async def _run_impl(self, meeting_id: str, progress: ProgressCallback, model_scope: ExitStack) -> dict[str, Any]:
         meeting = await asyncio.to_thread(self.store.get, meeting_id)
         await progress("Preparing durable audio", 0.05)
         tracks: dict[str, PreparedMeetingTrack] = {}
@@ -694,6 +704,18 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if recovered_stage is not None:
             canonical_units = list(recovered_stage.units)
         else:
+            if (
+                meeting["finalProvider"] == "onnx_local"
+                and execution_route.get("model") == cohere.MODEL_ID
+                and transcription_tracks.keys() - by_source.keys()
+            ):
+                from src.onnx_stt import model_session
+
+                # A settings change between the two tracks must not evict the
+                # shared session. Release it before speaker analysis, even on failure.
+                model_scope.enter_context(model_session(cohere.MODEL_ID))
+                model_scope.callback(self._release_meeting_cohere)
+
             derivation_by_source = {
                 item.source_track: item
                 for item in track_derivations
@@ -876,6 +898,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 canonical_units.extend(selected_units)
                 await progress(f"Transcribed {source} audio", 0.25 + (index + 1) * 0.25)
 
+        model_scope.close()
         if not canonical_units:
             empty_label = ", ".join(empty_sources) if empty_sources else "all available"
             raise ValueError(

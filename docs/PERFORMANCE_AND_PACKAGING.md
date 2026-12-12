@@ -242,8 +242,14 @@ for the longer German sample. Two final frames contained all four sentence
 groups. The three jobs shared one model and recorded zero network attempts.
 Process working set peaked at 1,809 MiB and fell to 118 MiB after explicit
 release. The separate direct recognition run peaked at 1,872 MiB.
-These single-host observations cover the synthetic samples only. They are
-neither a word-error-rate benchmark nor a memory requirement for the full app.
+A separate capture-start check with simulated shell IPC released the idle
+model from a 1,558 MiB process, leaving 156 MiB. Model removal returned
+HTTP 409 during recording, pause, resume and finalization. A real two-track
+CPU finalization used the same loaded instance for a German microphone
+track and an English system track. The working set fell from 1,607 to
+133 MiB automatically once both tracks finished. The selected dictation
+model in that test was different. The synthetic inputs and single-host
+timings do not establish word error rates or the full app's memory needs.
 
 ### Podcast library reads (2026-12-12)
 

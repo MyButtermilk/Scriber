@@ -372,13 +372,17 @@ def _stub_two_track_preparation(finalizer: MeetingFinalizer, tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_local_meeting_uses_the_admitted_model_for_both_tracks_and_the_durable_route(monkeypatch, tmp_path):
-    from src import cohere_model as cohere
+@pytest.mark.parametrize("scenario", ["one_off", "active_dictation", "cancelled"])
+async def test_local_meeting_uses_the_admitted_model_for_both_tracks_and_the_durable_route(
+    monkeypatch, tmp_path, scenario
+):
+    from src import cohere_model as cohere, onnx_stt
     from src.config import Config
     from src.pipeline import ScriberPipeline
 
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "meeting-model.db")
+    monkeypatch.setattr(Config, "DEFAULT_STT_SERVICE", "onnx_local")
     monkeypatch.setattr(Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
     monkeypatch.setattr(Config, "ONNX_QUANTIZATION", "fp32")
     monkeypatch.setattr("src.onnx_local_service.OnnxLocalBufferedSTTService", SimpleNamespace)
@@ -396,10 +400,16 @@ async def test_local_meeting_uses_the_admitted_model_for_both_tracks_and_the_dur
     meeting_id = meeting["id"]
     store.transition(meeting_id, "finalizing")
     routes = []
+    releases = []
+    monkeypatch.setattr(onnx_stt, "release_idle_model", releases.append)
 
     class LocalPipeline(ScriberPipeline):
         async def transcribe_file(self, path):
             assert self.service_name == "onnx_local"
+            assert onnx_stt._model_users[cohere.MODEL_ID] == 1
+            assert not releases
+            if scenario == "cancelled" and routes:
+                raise asyncio.CancelledError
             async with self._provider_session() as session:
                 assert session is None
                 service = self._create_stt_service(session, for_file=True)
@@ -407,13 +417,21 @@ async def test_local_meeting_uses_the_admitted_model_for_both_tracks_and_the_dur
                 text = "The agenda is ready." if "system" in Path(path).name else "Thank you for joining."
                 self.on_transcription(text, True)
             # Also change the selection between the two separate pipelines.
-            Config.ONNX_MODEL = "nemo-canary-1b-v2"
+            Config.ONNX_MODEL = cohere.MODEL_ID if scenario == "active_dictation" else "nemo-canary-1b-v2"
 
     finalizer = MeetingFinalizer(store, tmp_path / "audio", LocalPipeline, AsyncMock())
     _stub_two_track_preparation(finalizer, tmp_path)
     try:
+        if scenario == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await finalizer.run(meeting_id, AsyncMock())
+            assert releases == [cohere.MODEL_ID]
+            assert not onnx_stt._model_users[cohere.MODEL_ID]
+            return
         assert (await finalizer.run(meeting_id, AsyncMock()))["state"] == "ready"
         assert routes == [(cohere.MODEL_ID, cohere.MODEL_ID, "q4")] * 2
+        assert releases == ([] if scenario == "active_dictation" else [cohere.MODEL_ID])
+        assert not onnx_stt._model_users[cohere.MODEL_ID]
         head = finalizer.artifact_store.get_head(meeting_id)
         artifact = finalizer.artifact_store.get_artifact(head.artifact_id)
         snapshot = finalizer.artifact_store.get_route_snapshot(artifact.attempt_id)
@@ -424,7 +442,7 @@ async def test_local_meeting_uses_the_admitted_model_for_both_tracks_and_the_dur
         reprocessed = store.reserve_full_reprocess(
             meeting_id,
             final_provider="onnx_local",
-            final_model=Config.ONNX_MODEL,
+            final_model="nemo-canary-1b-v2",
             analysis_model="test-analysis",
             voice_library_enabled=False,
         )
@@ -1995,7 +2013,7 @@ async def test_full_reprocess_projects_committed_artifact_without_calling_provid
     publish = AsyncMock(return_value={"id": meeting_id, "state": "ready"})
     monkeypatch.setattr(finalizer, "_publish_committed_segments_and_analysis", publish)
 
-    result = await finalizer._run_impl(meeting_id, AsyncMock())
+    result = await finalizer.run(meeting_id, AsyncMock())
 
     assert result["state"] == "ready"
     begin.assert_not_awaited()
@@ -2125,7 +2143,7 @@ async def test_retranscription_reads_archive_without_rewriting_audio_assets(monk
     monkeypatch.setattr(finalizer, "_ensure_transcript_parent", stop_after_read_only_boundary)
 
     with pytest.raises(RuntimeError, match="stop-after-read-only-boundary"):
-        await finalizer._run_impl(meeting_id, AsyncMock())
+        await finalizer.run(meeting_id, AsyncMock())
 
     prepare.assert_awaited_once_with(meeting_id)
     consolidate.assert_not_awaited()

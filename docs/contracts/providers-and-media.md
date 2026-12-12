@@ -579,7 +579,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   Explicit full retranscription takes precedence. Existing recordings without
   the new field retain the previous resolution. Keep model files available
   throughout active capture, pause, import and finalization. An idle Cohere
-  session may release RAM during capture and reload after stop.
+  session may release RAM during capture and reload after stop. Keep one
+  session across both tracks, including settings changes between them.
+  When the last track finishes or finalization aborts, release a meeting-only
+  model after its last user exits. Keep the selected dictation model warm.
 - Preserve the existing Parakeet download formats.
   Primeline Parakeet support uses ready Hugging Face artifacts only; Scriber
   must not quantize this model on end-user machines. Preserve `fp32` through
