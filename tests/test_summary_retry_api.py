@@ -66,6 +66,50 @@ async def test_internal_transcript_view_skips_detail_only_storage_reads(summary_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_phase", ["source", "details"])
+async def test_detail_read_does_not_return_a_concurrently_deleted_transcript(
+    summary_controller, monkeypatch, read_phase
+):
+    record = _failed_summary_record()
+    database.save_transcript(record)
+    loop = asyncio.get_running_loop()
+    owner, name = (
+        (database, "get_transcript") if read_phase == "source" else (summary_controller, "_transcript_detail_fields")
+    )
+    read = getattr(owner, name)
+
+    def delete_before_worker_returns(transcript_id):
+        result = read(transcript_id)
+        loop.call_soon_threadsafe(summary_controller._mark_transcript_deleted, transcript_id)
+        return result
+
+    monkeypatch.setattr(owner, name, delete_before_worker_returns)
+    assert await summary_controller.get_transcript(record.id) is None
+
+
+@pytest.mark.asyncio
+async def test_deleted_record_cannot_be_read_from_the_live_cache(summary_controller):
+    record = _failed_summary_record()
+    summary_controller._add_to_history(record)
+    summary_controller._mark_transcript_deleted(record.id)
+    assert await summary_controller.transcript_view(record.id) is None
+
+
+@pytest.mark.asyncio
+async def test_loading_saved_content_keeps_buffered_final_segments(summary_controller):
+    record = _failed_summary_record()
+    database.save_transcript(record)
+    original = record.content
+    record._content_loaded = False
+    record.append_final_text("Last sentence.")
+    summary_controller._add_to_history(record)
+
+    view = await summary_controller.transcript_view(record.id)
+    assert view.content == original + "\n\nLast sentence."
+    assert (await summary_controller.get_transcript(record.id))["content"] == view.content
+
+
+@pytest.mark.asyncio
 async def test_list_renders_only_visible_active_records(summary_controller, monkeypatch):
     records = [_failed_summary_record() for _ in range(3)]
     for index, record in enumerate(records):

@@ -1011,6 +1011,8 @@ class _WebApiSettingsTranscriptsMixin:
 
     async def _read_transcript_source(self, transcript_id: str) -> TranscriptRecord | dict[str, Any] | None:
         """Share content reads between the public detail response and internal consumers."""
+        if self.transcript_was_deleted(transcript_id):
+            return None
         rec = self._get_history_record(transcript_id)
         if rec is not None and rec._content_loaded and rec._summary_loaded:
             return rec
@@ -1060,7 +1062,10 @@ class _WebApiSettingsTranscriptsMixin:
         source = await self._read_transcript_source(transcript_id)
         if source is None:
             return None
+        fields = await asyncio.to_thread(self._transcript_detail_fields, transcript_id)
+        if self.transcript_was_deleted(transcript_id):
+            return None
         result = source.to_public(include_content=True) if isinstance(source, TranscriptRecord) else source
-        result.update(await asyncio.to_thread(self._transcript_detail_fields, transcript_id))
+        result.update(fields)
         self._include_summary_owner(result)
         return result
