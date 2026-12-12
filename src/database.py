@@ -18,7 +18,7 @@ from src.data.transcript_index import (
     transcript_preview,
 )
 from src.runtime.paths import database_path
-from src.runtime.sqlite_guard import GuardedConnection
+from src.runtime.sqlite_guard import GuardedConnection, ensure_wal
 from src.summary_html import summary_visible_text
 
 _DB_PATH = database_path()
@@ -47,7 +47,7 @@ def _get_connection() -> sqlite3.Connection:
         conn = sqlite3.connect(_DB_PATH, check_same_thread=False, timeout=30.0, factory=GuardedConnection)
         conn.row_factory = sqlite3.Row
         # Enable WAL mode for better concurrent read performance
-        conn.execute("PRAGMA journal_mode=WAL")
+        ensure_wal(conn)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA cache_size=-1024")

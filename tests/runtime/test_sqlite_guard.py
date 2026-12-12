@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
@@ -15,6 +16,167 @@ from src.data.meeting_import_store import MeetingImportStore
 from src.data.transcript_artifact_store import TranscriptArtifactStore
 from src.runtime import sqlite_guard
 from src.runtime.sqlite_guard import GuardedConnection, GuardedCursor
+
+
+@pytest.mark.parametrize("operation", ["claim", "captions", "history"])
+def test_worker_can_write_after_file_commit_with_live_setup_cursors(tmp_path, monkeypatch, operation):
+    # Holding the Python cursor must not leave the journal PRAGMA pending at
+    # SQLite's first result row. The next COMMIT on this worker would fail.
+    database._close_all_connections()
+    path = tmp_path / "transcripts.db"
+    monkeypatch.setattr(database, "_DB_PATH", path)
+    database.init_database()
+    store = JobStore(path)
+    try:
+        file = store.enqueue(transcript_id="file", job_type="file")
+        video = store.enqueue(transcript_id="video", job_type="youtube")
+        assert store.mark_running(file.id)
+        if operation != "claim":
+            assert store.mark_running(video.id)
+
+        retained = []
+        main = threading.get_ident()
+        cursor = GuardedConnection.cursor
+        ready = threading.Event()
+        committed = threading.Event()
+
+        def keep_cursors(self, *args, **kwargs):
+            result = cursor(self, *args, **kwargs)
+            if threading.get_ident() != main:
+                retained.append(result)
+            return result
+
+        def process_video():
+            if operation == "history":
+                assert database.get_transcript_state(video.transcript_id) is None
+            else:
+                assert store.get(video.id) is not None
+            ready.set()
+            assert committed.wait(5)
+            if operation == "claim":
+                assert store.mark_running(video.id)
+            elif operation == "captions":
+                assert store.freeze_execution_route(video.id, {"provider": "youtube_captions", "model": "manual"})
+            else:
+                database.save_transcript({"id": video.transcript_id, "type": "youtube", "status": "processing"})
+
+        monkeypatch.setattr(GuardedConnection, "cursor", keep_cursors)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(process_video)
+            try:
+                assert ready.wait(5)
+                assert retained
+                assert store.mark_completed(file.id)
+            finally:
+                committed.set()
+            worker.result(timeout=5)
+        assert store.get(video.id).attempts == 1
+        if operation == "captions":
+            assert store.get(video.id).payload["executionRoute"]["provider"] == "youtube_captions"
+        if operation == "history":
+            assert database.get_transcript_state(video.transcript_id) == ("youtube", "processing")
+    finally:
+        store.close()
+        database._close_all_connections()
+
+
+def test_first_wal_transition_waits_for_a_competing_writer(tmp_path, monkeypatch):
+    path = tmp_path / "cold.db"
+    store = sqlite_guard.ThreadLocalSQLiteStore(path, timeout=5.0)
+    writer = sqlite3.connect(path)
+    busy = threading.Event()
+    committed = threading.Event()
+    execute = GuardedConnection.execute
+
+    def observe_busy(self, *args, **kwargs):
+        try:
+            return execute(self, *args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                busy.set()
+                assert committed.wait(5)
+            raise
+
+    monkeypatch.setattr(GuardedConnection, "execute", observe_busy)
+    try:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchall() == [("delete",)]
+        writer.execute("CREATE TABLE probe (v INTEGER)")
+        writer.execute("INSERT INTO probe VALUES (1)")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            opening = pool.submit(store._connect)
+            try:
+                assert busy.wait(5)
+                writer.commit()
+            finally:
+                committed.set()
+            reader = opening.result(timeout=5)
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert reader.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert reader.execute("SELECT v FROM probe").fetchone()[0] == 1
+    finally:
+        writer.close()
+        store.close()
+
+
+@pytest.mark.parametrize("timeout_ms", [0, 30])
+def test_wal_transition_spends_only_the_configured_wait_budget(tmp_path, monkeypatch, timeout_ms):
+    elapsed = 0.0
+
+    def wait(seconds):
+        nonlocal elapsed
+        assert 0 < seconds <= timeout_ms / 1000 - elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(sqlite_guard, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(sqlite_guard, "sleep", wait)
+    path = tmp_path / "busy.db"
+    with closing(sqlite3.connect(path)) as writer, closing(sqlite3.connect(path, timeout=timeout_ms / 1000)) as conn:
+        writer.execute("CREATE TABLE probe (v INTEGER)")
+        writer.execute("INSERT INTO probe VALUES (1)")
+        with pytest.raises(sqlite3.OperationalError) as error:
+            sqlite_guard.ensure_wal(conn)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert elapsed == pytest.approx(timeout_ms / 1000)
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == timeout_ms
+        writer.commit()
+        sqlite_guard.ensure_wal(conn)
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_wal_reader_does_not_assign_journal_mode_while_a_writer_is_active(tmp_path):
+    path = tmp_path / "active.db"
+
+    def read_only(action, _name, value, *_):
+        if action == sqlite3.SQLITE_PRAGMA and value is not None:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with closing(sqlite3.connect(path)) as writer:
+        sqlite_guard.ensure_wal(writer)
+        writer.execute("CREATE TABLE probe (v INTEGER)")
+        writer.execute("INSERT INTO probe VALUES (1)")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.0)) as reader:
+            reader.set_authorizer(read_only)
+            sqlite_guard.ensure_wal(reader)
+            assert reader.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+            assert reader.execute("SELECT COUNT(*) FROM probe").fetchone()[0] == 0
+            writer.commit()
+            assert reader.execute("SELECT COUNT(*) FROM probe").fetchone()[0] == 1
+
+
+def test_wal_setup_preserves_in_memory_databases_and_propagates_read_only_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite_guard, "sleep", lambda _: pytest.fail("A permanent error cannot be retried"))
+    with closing(sqlite3.connect(":memory:")) as memory:
+        sqlite_guard.ensure_wal(memory)
+        assert memory.execute("PRAGMA journal_mode").fetchone()[0] == "memory"
+    path = tmp_path / "read-only.db"
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("CREATE TABLE probe (v INTEGER)")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+        with pytest.raises(sqlite3.OperationalError) as error:
+            sqlite_guard.ensure_wal(reader)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_READONLY
+        assert reader.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
 def _blocking_connection(tmp_path):

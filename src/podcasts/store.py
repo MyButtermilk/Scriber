@@ -13,6 +13,7 @@ from typing import Any, NamedTuple
 from src.podcasts.feeds import PodcastError, PodcastFeed
 from src.podcasts.rules import PodcastRules, title_key
 from src.runtime.paths import database_path
+from src.runtime.sqlite_guard import ensure_wal
 
 # A ready episode is unread until its transcript is opened or its audio played.
 _UNREAD = "status='completed' AND read_at='' AND played_at=''"
@@ -64,7 +65,7 @@ class PodcastStore:
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as con:
-            con.execute("PRAGMA journal_mode=WAL")
+            ensure_wal(con)
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS subscriptions (
                     id TEXT PRIMARY KEY, feed_url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
