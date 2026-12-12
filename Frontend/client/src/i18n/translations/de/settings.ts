@@ -746,8 +746,6 @@ export const settingsTranslations = {
   "Duplicate saved speaker": "Doppelter gespeicherter Sprecher",
   "Merge duplicate…": "Duplikat wählen …",
   "Merge speakers": "Sprecher zusammenführen",
-  "Play sample": "Beispiel abspielen",
-  "Stop sample": "Probe stoppen",
   "Play voice sample for {{name}}": "Stimmprobe von {{name}} abspielen",
   "Stop voice sample for {{name}}": "Stimmprobe von {{name}} stoppen",
   "No sample yet": "Noch keine Probe",

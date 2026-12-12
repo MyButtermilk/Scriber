@@ -14,8 +14,11 @@ interface AudioPlayerProps {
   autoPlay?: boolean;
   onPlaying?: () => void;
   onPlay?: () => void;
+  onPause?: () => void;
   onTimeUpdate?: () => void;
   onLoadedMetadata?: () => void;
+  onUserAction?: () => void;
+  onVolumeChange?: () => void;
   onError: () => void;
 }
 
@@ -52,9 +55,12 @@ function MediaSession({
   autoPlay,
   onPlaying,
   onPlay,
+  onPause,
   onLoadedMetadata,
   onTimeUpdate,
   onError,
+  onUserAction,
+  onVolumeChange,
 }: AudioPlayerProps & { settingsRef: RefObject<PlaybackSettings | null> }) {
   const { t, formatNumber } = useI18n();
   const localRef = useRef<HTMLAudioElement>(null);
@@ -109,6 +115,7 @@ function MediaSession({
   function toggle() {
     const media = ref.current;
     if (!media) return;
+    onUserAction?.();
     if (!media.paused && !media.error) {
       media.pause();
       return;
@@ -142,6 +149,7 @@ function MediaSession({
     if (!media || !canSeek || !Number.isFinite(target)) return;
     const position = nearestSeekableTime(media.seekable, Math.min(target, duration));
     if (position === undefined) return;
+    onUserAction?.();
     media.currentTime = position;
     setTime(Math.floor(media.currentTime));
   }
@@ -172,6 +180,7 @@ function MediaSession({
           onPlay?.();
         }}
         onPause={() => {
+          onPause?.();
           setPlaying(false);
           setWaiting(false);
         }}
@@ -194,6 +203,7 @@ function MediaSession({
         onVolumeChange={({ currentTarget }) => {
           if (currentTarget.volume > 0) lastAudibleVolume.current = currentTarget.volume;
           setVolume(currentTarget.muted ? 0 : currentTarget.volume);
+          onVolumeChange?.();
         }}
         onRateChange={({ currentTarget }) => setRate(currentTarget.playbackRate)}
       />

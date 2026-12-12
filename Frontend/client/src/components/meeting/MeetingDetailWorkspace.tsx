@@ -42,6 +42,7 @@ import type { MeetingState } from "@/lib/api-types";
 import { MeetingNotesEditor } from "./MeetingNotesEditor";
 import { MeetingReviewToolbar } from "./MeetingReviewToolbar";
 import { SpeakerAttendeeAssignments } from "./SpeakerAttendeeAssignments";
+import { SampleButton } from "./SampleButton";
 import { VirtualMeetingTranscript } from "./MeetingTranscriptView";
 import {
   ActionItems,
@@ -621,6 +622,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
           calendarEvent={detail.captureMetadata.calendarEvent ?? null}
           playableSpeakerIds={ctrl.playableSpeakerIds}
           onPlaySpeaker={ctrl.playSpeakerSnippet}
+          playingSpeakerId={ctrl.sample?.speakerId}
           focusRequest={ctrl.speakerAssignmentRequest}
           onAssignmentsChanged={() => {
             void ctrl.queryClient.invalidateQueries({
@@ -639,15 +641,13 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             src={apiUrl(`/api/meetings/${detail.id}/audio`)}
             onLoadedMetadata={ctrl.handlePlaybackMetadata}
             onTimeUpdate={ctrl.handlePlaybackTimeUpdate}
-            onPlay={() => ctrl.setPlaybackError("")}
-            onError={() => ctrl.setPlaybackError("The saved meeting audio could not be loaded.")}
+            onPlay={ctrl.handlePlaybackStart}
+            onPause={ctrl.handlePlaybackPause}
+            onUserAction={ctrl.takePlaybackControl}
+            onVolumeChange={ctrl.syncVoiceVolume}
+            onError={ctrl.handlePlaybackError}
             label={t("Playback")}
           />
-          {ctrl.playbackError && (
-            <p className="text-xs text-destructive sm:basis-full" role="alert">
-              {t(ctrl.playbackError)}
-            </p>
-          )}
         </div>
       )}
       {detail.segments.length > 0 && !hasPlayableAudio && !OPEN_STATES.has(detail.state) && (
@@ -660,6 +660,11 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             ? t("Audio is no longer retained. The transcript and meeting outputs remain available.")
             : t("No playable audio asset is available for this meeting.")}
         </div>
+      )}
+      {ctrl.playbackError && (
+        <p className="mx-5 mt-2 text-xs text-destructive sm:mx-6" role="alert">
+          {t(ctrl.playbackError)}
+        </p>
       )}
 
       <div className="meetings-detail-content grid min-h-0 flex-1">
@@ -909,11 +914,6 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                       const meetingSpeakerName =
                         rawMeetingSpeakerName === "Meeting audio" ? t("Meeting audio") : rawMeetingSpeakerName;
                       const voiceEvidenceCount = speaker.voiceMatch?.evidenceCount ?? 0;
-                      const hasSpeakerSnippet =
-                        ctrl.canPlaySpeakerSamples &&
-                        ctrl.liveSegments.some(
-                          (segment) => segment.speakerId === speaker.id && segment.endMs > segment.startMs,
-                        );
                       const renamingProfile =
                         speakerProfileNameMutation.isPending &&
                         speakerProfileNameMutation.variables?.profileId === speaker.profileId;
@@ -941,20 +941,12 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                                 }
                               }}
                             />
-                            <button
-                              type="button"
-                              disabled={!hasSpeakerSnippet}
+                            <SampleButton
+                              label="Meeting sample"
+                              active={ctrl.sample?.speakerId === speaker.id}
+                              disabled={!ctrl.playableSpeakerIds.has(speaker.id)}
                               onClick={() => ctrl.playSpeakerSnippet(speaker.id)}
-                              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-background hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-                              title={
-                                hasSpeakerSnippet
-                                  ? t("Play a 5 to 8 second sample from this speaker")
-                                  : t("No saved audio sample is available")
-                              }
-                            >
-                              <CirclePlay className="h-3.5 w-3.5" />
-                              {t("Meeting sample")}
-                            </button>
+                            />
                           </div>
                           {speakerProfileId && (
                             <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 border-t border-border/55 pt-2">
@@ -985,15 +977,11 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                               />
                               {renamingProfile && <WavePhysicsLoader size="inline" />}
                               {profile && savedVoicePreviewUrl && (
-                                <button
-                                  type="button"
+                                <SampleButton
+                                  label="Saved sample"
+                                  active={ctrl.sample?.profileId === profile.id}
                                   onClick={() => void ctrl.playSavedVoicePreview(profile.id, savedVoicePreviewUrl)}
-                                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-ui-micro font-medium text-muted-foreground hover:bg-background hover:text-foreground"
-                                  title={t("Play the short sample stored for this saved voice")}
-                                >
-                                  <CirclePlay className="h-3.5 w-3.5" />
-                                  {t("Saved sample")}
-                                </button>
+                                />
                               )}
                               {voiceEvidenceCount > 0 && (
                                 <span className="text-ui-micro text-muted-foreground">

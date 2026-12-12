@@ -982,7 +982,7 @@ class FrontendSmokeBackend:
                 "label": "Speaker 2",
                 "displayName": "Morgan",
                 "sourceHint": "system",
-                "profileId": None,
+                "profileId": "profile-smoke-b",
                 "confidence": 0.96,
                 "createdAt": meeting["createdAt"],
                 "updatedAt": datetime.now(UTC).isoformat(),
@@ -4061,7 +4061,80 @@ async def exercise_meeting_end_to_end(
 })()
 """,
     )
-    await cdp.evaluate("document.querySelector('audio')?.pause()", timeout=5)
+    sample_button = '[data-speaker-assignment-id="speaker-smoke-2"] button[data-playing]'
+    await click_visible_target(
+        cdp,
+        label="stop-meeting-sample",
+        selector=sample_button,
+        text="Stop sample",
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="sample-paused",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.querySelector('audio')?.paused && !document.querySelector('button[data-playing=true]')})",
+    )
+    await click_visible_target(
+        cdp,
+        label="replay-meeting-sample",
+        selector=sample_button,
+        text="Play sample",
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="sample-restarted",
+        timeout_sec=timeout_sec,
+        expression="({ok:!document.querySelector('audio')?.paused && !!document.querySelector('button[data-playing=true]')})",
+    )
+    await cdp.evaluate("document.querySelector('.meeting-playback .audio-track input').focus()")
+    await press_key(cdp, "ArrowLeft", 37)
+    manual = await wait_for_interaction_state(
+        cdp,
+        label="manual-playback-clears-sample-boundary",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const mix=document.querySelector('audio');
+          const active=!!document.querySelector('button[data-playing=true]');
+          return {ok:!active && !mix.paused && !mix.seeking, active, paused:mix.paused, at:mix.currentTime};
+        })()""",
+    )
+    await click_visible_target(
+        cdp,
+        label="speaker-sample-list",
+        selector="details > summary",
+        text="Speaker names and samples",
+        exact_text=False,
+        timeout_sec=timeout_sec,
+    )
+    await click_visible_target(
+        cdp,
+        label="saved-profile-sample",
+        selector="button[data-playing]",
+        text="Saved sample",
+        timeout_sec=timeout_sec,
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="saved-profile-exclusive",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.querySelector('audio')?.paused && !!document.querySelector('button[data-playing=true]')})",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-samples", reset_scroll=False)
+    await click_visible_target(
+        cdp, label="resume-meeting-mix", selector=".meeting-playback .audio-toggle", timeout_sec=timeout_sec
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="mix-resumed-without-sample",
+        timeout_sec=timeout_sec,
+        expression="({ok:!document.querySelector('audio')?.paused && !document.querySelector('button[data-playing=true]')})",
+    )
+    await click_visible_target(
+        cdp, label="pause-meeting-mix", selector=".meeting-playback .audio-toggle", timeout_sec=timeout_sec
+    )
     await click_visible_button(
         cdp,
         label="Edit",
@@ -4473,7 +4546,7 @@ async def exercise_meeting_end_to_end(
     await wait_text("meeting-delete-complete", "Your first meeting will appear here")
 
     # fmt: off
-    expected_requests = ["dismiss-detection", "device-test", "start", "resume", "pause", "resume", "stop", "analyze", "action-item", "segment-edit", "segment-undo", "speaker", "note", "chat", "webhook", "delete"]
+    expected_requests = ["dismiss-detection", "device-test", "start", "resume", "pause", "resume", "stop", "analyze", "action-item", "speaker-profile-preview", "segment-edit", "segment-undo", "speaker", "note", "chat", "webhook", "delete"]
     # fmt: on
     start_payload_ok = (
         backend.meeting_start_payload.get("microphoneNativeEndpointIdHash") == "a" * 32
@@ -4524,6 +4597,7 @@ async def exercise_meeting_end_to_end(
         "transcriptSeek": transcript_seek,
         "speakerAssignmentFocus": speaker_assignment_focus,
         "speakerSamplePlayback": speaker_sample_playback,
+        "manualPlayback": manual,
         "transcriptCorrection": transcript_correction,
         "transcriptUndo": transcript_undo,
         "meetingImportDialog": import_dialog,

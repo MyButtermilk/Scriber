@@ -374,6 +374,166 @@ it("timeupdates within one segment do not rerender transcript rows; seeks still 
   expect(observed.scrollToIndex).not.toHaveBeenCalled();
 });
 
+function samplePlayers(ready = true) {
+  const detail = meeting();
+  detail.voiceLibraryEnabled = true;
+  detail.speakers = ["Ada", "Sam"].map((name, i) => ({
+    id: "speaker-" + i,
+    profileId: "profile-" + i,
+    meetingId: detail.id,
+    label: name,
+    displayName: name,
+    sourceHint: "system",
+    confidence: 1,
+    createdAt: detail.createdAt,
+    updatedAt: detail.updatedAt,
+  }));
+  detail.segments.forEach((segment, i) => {
+    segment.speakerId = detail.speakers[i % 2].id;
+  });
+  client.setQueryData(["/api/meetings/speaker-profiles"], {
+    items: detail.speakers.map((speaker) => ({
+      id: speaker.profileId,
+      displayName: speaker.displayName,
+      preview: { url: `/test-audio/${speaker.profileId}` },
+    })),
+  });
+  const samples: HTMLAudioElement[] = [];
+  const play = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  vi.stubGlobal(
+    "Audio",
+    vi.fn(function () {
+      const preview = document.createElement("audio");
+      preview.pause = vi.fn();
+      preview.play = play;
+      preview.load = vi.fn();
+      samples.push(preview);
+      return preview;
+    }),
+  );
+  const { audio, unmount } = renderMeeting(detail);
+  audio.pause = vi.fn();
+  audio.load = vi.fn();
+  audio.play = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperties(audio, {
+    readyState: { value: ready ? 4 : 0, configurable: true },
+    duration: { value: 30 },
+    seekable: { value: { length: 1, start: () => 0, end: () => 30 } },
+  });
+  fireEvent.durationChange(audio);
+  fireEvent.click(screen.getByText("Speaker names and samples"));
+  const mixButtons = screen.getAllByText("Meeting sample").map((node) => node.closest("button")!);
+  const savedButtons = screen.getAllByText("Saved sample").map((node) => node.closest("button")!);
+  return { audio, mixButtons, savedButtons, samples, play, unmount };
+}
+
+it("releases the speaker time limit when the listener seeks manually", async () => {
+  const { audio, mixButtons } = samplePlayers();
+  await act(async () => mixButtons[0].click());
+  expect(audio.currentTime).toBe(0.5);
+  fireEvent.change(screen.getByRole("slider", { name: "Playback position" }), { target: { value: "15" } });
+  fireEvent.timeUpdate(audio);
+  expect(audio.currentTime).toBe(15);
+  expect(audio.pause).not.toHaveBeenCalled();
+});
+
+it("ends a speaker sample at its own boundary and also on an explicit second click", async () => {
+  const { audio, mixButtons } = samplePlayers();
+  await act(async () => mixButtons[0].click());
+  expect(mixButtons[0]).toHaveTextContent("Stop sample");
+  audio.currentTime = 8.5;
+  fireEvent.timeUpdate(audio);
+  expect(audio.pause).toHaveBeenCalledOnce();
+  expect(mixButtons[0]).toHaveTextContent("Meeting sample");
+  await act(async () => mixButtons[1].click());
+  await act(async () => mixButtons[1].click());
+  expect(audio.pause).toHaveBeenCalledTimes(2);
+  expect(mixButtons[1]).toHaveTextContent("Meeting sample");
+});
+
+it("cancels a buffered meeting seek when a saved voice sample takes over", async () => {
+  const { audio, mixButtons, savedButtons } = samplePlayers(false);
+  await act(async () => mixButtons[0].click());
+  expect(audio.load).toHaveBeenCalledOnce();
+  await act(async () => savedButtons[1].click());
+  fireEvent.loadedMetadata(audio);
+  expect(audio.play).not.toHaveBeenCalled();
+});
+
+it("applies the player's volume to saved voices and stops the preview on manual playback", async () => {
+  const { audio, savedButtons, samples } = samplePlayers();
+  audio.muted = true;
+  audio.volume = 0.25;
+  await act(async () => savedButtons[0].click());
+  expect(audio.pause).toHaveBeenCalledOnce();
+  const preview = samples[0];
+  expect(preview.muted).toBe(true);
+  expect(preview.volume).toBe(0.25);
+  audio.muted = false;
+  audio.volume = 0.35;
+  fireEvent.volumeChange(audio);
+  expect(preview.muted).toBe(false);
+  expect(preview.volume).toBe(0.35);
+  await act(async () => screen.getByRole("button", { name: "Play audio" }).click());
+  expect(preview.pause).toHaveBeenCalledOnce();
+  expect(preview.hasAttribute("src")).toBe(false);
+  expect(audio.play).toHaveBeenCalledOnce();
+});
+
+it("also ends a saved preview when the main recording starts via external media controls", async () => {
+  const { audio, savedButtons, samples } = samplePlayers();
+  await act(async () => savedButtons[1].click());
+  Object.defineProperty(audio, "paused", { value: false });
+  fireEvent.play(audio);
+  expect(samples[0].pause).toHaveBeenCalledOnce();
+  expect(savedButtons[1]).toHaveTextContent("Saved sample");
+});
+
+it("resets the speaker control after an external pause", async () => {
+  const { audio, mixButtons } = samplePlayers();
+  await act(async () => mixButtons[0].click());
+  fireEvent.pause(audio);
+  expect(mixButtons[0]).toHaveTextContent("Meeting sample");
+});
+
+it("shows only a translated message for a rejected play with private details", async () => {
+  const { audio, mixButtons, savedButtons, play } = samplePlayers();
+  const privateError = new Error("sensitive URL for a private audio stream");
+  vi.mocked(audio.play).mockRejectedValueOnce(privateError);
+  await act(async () => mixButtons[0].click());
+  expect(screen.getByText("Audio playback could not start.")).toBeVisible();
+  expect(screen.queryByText(/sensitive URL/)).toBeNull();
+  play.mockRejectedValueOnce(privateError);
+  await act(async () => savedButtons[0].click());
+  expect(screen.getByText("The saved voice sample could not be played.")).toBeVisible();
+  expect(screen.queryByText(/sensitive URL/)).toBeNull();
+  expect(savedButtons[0]).toHaveTextContent("Saved sample");
+});
+
+it("ignores an obsolete preview failure and detaches the current clip when leaving", async () => {
+  const { savedButtons, samples, play, unmount } = samplePlayers();
+  let reject!: (error: Error) => void;
+  play.mockReturnValueOnce(
+    new Promise((_, no) => {
+      reject = no;
+    }),
+  );
+  fireEvent.click(savedButtons[0]);
+  const staleError = samples[0].onerror;
+  await act(async () => savedButtons[1].click());
+  await act(async () => reject(new Error("stale sensitive URL")));
+  expect(screen.queryByText(/stale sensitive/)).toBeNull();
+  act(() => {
+    staleError?.call(samples[0], new Event("error"));
+  });
+  expect(screen.queryByText(/could not be played/)).toBeNull();
+  expect(savedButtons[1]).toHaveTextContent("Stop sample");
+  const current = samples.at(-1)!;
+  unmount();
+  expect(current.hasAttribute("src")).toBe(false);
+  expect(current.onerror).toBeNull();
+});
+
 it("does not construct a playback index when no saved audio is available", () => {
   renderMeeting({ ...meeting(), audioAssets: [] });
   expect(createReviewPlaybackLookup).not.toHaveBeenCalled();

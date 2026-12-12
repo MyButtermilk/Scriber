@@ -7,7 +7,6 @@ import { apiJson } from "@/lib/api-json";
 import { OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } from "@/lib/queryClient";
 import type { MeetingExportResult } from "@/lib/meeting-export";
 import type { MeetingEmailDraftAttachment } from "@/lib/meeting-export-utils";
-import type { MeetingPlaybackRequest } from "@/lib/meeting-playback";
 import { meetingAnalysisFailurePresentation } from "@/lib/meeting-error-message";
 import { useSharedWebSocket, useWebSocketContext, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { toast } from "@/hooks/use-toast";
@@ -82,16 +81,10 @@ export function useMeetingsState(selectedId: string) {
   const chatQuestionStore = useTextDraftStore();
   const [chatAnswer, setChatAnswer] = useState<{ content: string; citations: string[] } | null>(null);
   const audioLevelsRef = useRef(createMeetingLevels());
-  const audioRef = useRef<HTMLAudioElement>(null);
   const meetingImportRef = useRef<HTMLInputElement>(null);
   const meetingImportIdRef = useRef("");
   const meetingImportExplicitCancelRef = useRef(false);
-  const pendingPlaybackRef = useRef<MeetingPlaybackRequest | null>(null);
-  const speakerSnippetEndMsRef = useRef<number | null>(null);
   const speakerAssignmentRequestIdRef = useRef(0);
-  const savedVoicePreviewRef = useRef<HTMLAudioElement | null>(null);
-  const savedVoicePreviewProfileIdRef = useRef("");
-  const [playbackError, setPlaybackError] = useState("");
   const [speakerAssignmentRequest, setSpeakerAssignmentRequest] = useState<MeetingSpeakerAssignmentFocusRequest | null>(
     null,
   );
@@ -102,7 +95,6 @@ export function useMeetingsState(selectedId: string) {
   const [reviewMatchId, setReviewMatchId] = useState<string | null>(null);
   const [reviewFocusSegmentId, setReviewFocusSegmentId] = useState<string | null>(null);
   const [followPlayback, setFollowPlayback] = useState(true);
-  const [playbackMeetingTimeMs, setPlaybackMeetingTimeMs] = useState(0);
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
   const [reprocessDialogOpen, setReprocessDialogOpen] = useState(false);
   const [reprocessMode, setReprocessMode] = useState<MeetingReprocessMode>("speaker_identity");
@@ -389,14 +381,12 @@ export function useMeetingsState(selectedId: string) {
 
   useEffect(() => {
     setWorkspaceView("transcript");
-    setPlaybackError("");
     setLastExport(null);
     setReviewSpeakerId("");
     setReviewTimeRange("all");
     setReviewMatchId(null);
     setReviewFocusSegmentId(null);
     setFollowPlayback(true);
-    setPlaybackMeetingTimeMs(0);
     fallbackNoticeToastRef.current = "";
     setEmailDialogOpen(false);
     setReprocessDialogOpen(false);
@@ -409,12 +399,7 @@ export function useMeetingsState(selectedId: string) {
     audioLevelsRef.current = createMeetingLevels();
     setMeetingProgress(null);
     setLiveStatuses({ microphone: null, system: null });
-    pendingPlaybackRef.current = null;
-    speakerSnippetEndMsRef.current = null;
     setSpeakerAssignmentRequest(null);
-    savedVoicePreviewRef.current?.pause();
-    savedVoicePreviewProfileIdRef.current = "";
-    audioRef.current?.pause();
     chatQuestionStore.set("");
     setChatAnswer(null);
     setTranscriptSearch("");
@@ -422,17 +407,6 @@ export function useMeetingsState(selectedId: string) {
     setEditingMeetingTitle(false);
     setMeetingTitleDraft("");
   }, [chatQuestionStore, selectedId]);
-
-  useEffect(
-    () => () => {
-      const preview = savedVoicePreviewRef.current;
-      if (!preview) return;
-      preview.pause();
-      preview.removeAttribute("src");
-      savedVoicePreviewRef.current = null;
-    },
-    [],
-  );
 
   useEffect(() => {
     if (detail?.id && detail.state === "finalization_failed") {
@@ -671,17 +645,10 @@ export function useMeetingsState(selectedId: string) {
     chatAnswer,
     setChatAnswer,
     audioLevelsRef,
-    audioRef,
     meetingImportRef,
     meetingImportIdRef,
     meetingImportExplicitCancelRef,
-    pendingPlaybackRef,
-    speakerSnippetEndMsRef,
     speakerAssignmentRequestIdRef,
-    savedVoicePreviewRef,
-    savedVoicePreviewProfileIdRef,
-    playbackError,
-    setPlaybackError,
     speakerAssignmentRequest,
     setSpeakerAssignmentRequest,
     meetingPendingDelete,
@@ -698,8 +665,6 @@ export function useMeetingsState(selectedId: string) {
     setReviewFocusSegmentId,
     followPlayback,
     setFollowPlayback,
-    playbackMeetingTimeMs,
-    setPlaybackMeetingTimeMs,
     emailDialogOpen,
     setEmailDialogOpen,
     reprocessDialogOpen,

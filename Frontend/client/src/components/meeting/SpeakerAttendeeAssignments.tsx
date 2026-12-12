@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronDown, CirclePlay, GitMerge, Mail, ShieldCheck, Sparkles, UserCheck, Users } from "lucide-react";
+import { Check, ChevronDown, GitMerge, Mail, ShieldCheck, Sparkles, UserCheck, Users } from "lucide-react";
+import { SampleButton } from "./SampleButton";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -162,6 +163,7 @@ export function SpeakerAttendeeAssignments({
   meetingId,
   calendarEvent,
   playableSpeakerIds,
+  playingSpeakerId,
   onPlaySpeaker,
   onAssignmentsChanged,
   focusRequest = null,
@@ -169,6 +171,7 @@ export function SpeakerAttendeeAssignments({
   meetingId: string;
   calendarEvent: OutlookCalendarEvent | null;
   playableSpeakerIds: ReadonlySet<string>;
+  playingSpeakerId?: string;
   onPlaySpeaker: (speakerId: string) => void;
   onAssignmentsChanged: () => void;
   focusRequest?: MeetingSpeakerAssignmentFocusRequest | null;
@@ -502,22 +505,12 @@ export function SpeakerAttendeeAssignments({
                         <p className="mt-1 text-[11px] text-muted-foreground">
                           {item.sourceHint === "microphone" ? t("Your microphone") : t("Meeting audio")}
                         </p>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          className="mt-1 h-7 px-2 text-[11px]"
+                        <SampleButton
+                          label="Play sample"
+                          active={playingSpeakerId === item.speakerId}
                           disabled={!playableSpeakerIds.has(item.speakerId)}
                           onClick={() => onPlaySpeaker(item.speakerId)}
-                          title={
-                            playableSpeakerIds.has(item.speakerId)
-                              ? t("Play a 5 to 8 second sample from this speaker")
-                              : t("No saved audio sample is available")
-                          }
-                        >
-                          <CirclePlay className="mr-1.5 h-3.5 w-3.5" />
-                          {t("Play sample")}
-                        </Button>
+                        />
                         {!itemResolved && item.profileMatch && (
                           <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
                             {t("Local voice profile")} · {item.profileMatch.displayName}

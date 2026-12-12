@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { useMeetingControl } from "./useMeetingControl";
+import { useMeetingPlayback } from "./useMeetingPlayback";
 import { meetingDefault, testSignal } from "./meeting-audio";
 import { apiUrl } from "@/lib/backend";
 import { apiRequest } from "@/lib/queryClient";
@@ -9,12 +10,9 @@ import { toast } from "@/hooks/use-toast";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { openMeetingExport, revealMeetingExport, saveMeetingExport } from "@/lib/meeting-export";
 import {
-  captureMeetingPlaybackRequest,
   meetingPlaybackOriginMs,
   meetingSpeakerSampleWindow,
-  meetingTimeToAssetTimeSeconds,
   MEETING_SPEAKER_SAMPLE_MIN_MS,
-  type MeetingPlaybackRequest,
 } from "@/lib/meeting-playback";
 import { genericMeetingSpeakerLabels } from "@/lib/meeting-display";
 import { openSettingsSection } from "@/lib/open-settings-section";
@@ -75,15 +73,9 @@ export function useMeetingsController(selectedId: string) {
     setWorkspaceView,
     chatQuestionStore,
     setChatAnswer,
-    audioRef,
     meetingImportIdRef,
     meetingImportExplicitCancelRef,
-    pendingPlaybackRef,
-    speakerSnippetEndMsRef,
     speakerAssignmentRequestIdRef,
-    savedVoicePreviewRef,
-    savedVoicePreviewProfileIdRef,
-    setPlaybackError,
     setSpeakerAssignmentRequest,
     setMeetingPendingDelete,
     transcriptSearch,
@@ -92,8 +84,6 @@ export function useMeetingsController(selectedId: string) {
     reviewMatchId,
     setReviewMatchId,
     setReviewFocusSegmentId,
-    playbackMeetingTimeMs,
-    setPlaybackMeetingTimeMs,
     setEmailDialogOpen,
     setReprocessDialogOpen,
     setReprocessMode,
@@ -950,7 +940,9 @@ export function useMeetingsController(selectedId: string) {
     () => (hasPlayableAudio ? createReviewPlaybackLookup(liveSegments) : () => null),
     [hasPlayableAudio, liveSegments],
   );
-  const activePlaybackSegmentId = lookupPlaybackSegment(playbackMeetingTimeMs);
+  const playback = useMeetingPlayback(detail?.id, detail?.audioAssets);
+  const { playSegment, setPlaybackError } = playback;
+  const activePlaybackSegmentId = lookupPlaybackSegment(playback.playbackMeetingTimeMs);
   const playbackMixOriginMs = meetingPlaybackOriginMs(detail?.audioAssets, "mix");
   const playbackMixEndMs =
     playbackMix?.durationMs == null
@@ -1010,64 +1002,6 @@ export function useMeetingsController(selectedId: string) {
     }
     return detail?.aecEnabled ? 3 : 2;
   }, [detail?.aecEnabled, detail?.captureMetadata.sources]);
-  const playLoadedAudio = useCallback(
-    async (request: MeetingPlaybackRequest) => {
-      const audio = audioRef.current;
-      if (!audio) return;
-      try {
-        audio.currentTime = meetingTimeToAssetTimeSeconds(request.meetingTimeMs, detail?.audioAssets, "mix");
-        if (request.shouldPlay) {
-          await audio.play();
-        } else {
-          audio.pause();
-        }
-        setPlaybackError("");
-      } catch (error) {
-        setPlaybackError(error instanceof Error ? error.message : "Audio playback could not start.");
-      }
-    },
-    [audioRef, detail?.audioAssets, setPlaybackError],
-  );
-  const captureCurrentPlayback = useCallback((): MeetingPlaybackRequest => {
-    const audio = audioRef.current;
-    if (!audio) return { meetingTimeMs: 0, shouldPlay: false };
-    return captureMeetingPlaybackRequest(audio.currentTime, audio.paused, audio.ended, detail?.audioAssets, "mix");
-  }, [audioRef, detail?.audioAssets]);
-  const playSegment = useCallback(
-    (startMs: number) => {
-      if (!detail?.id) return;
-      speakerSnippetEndMsRef.current = null;
-      savedVoicePreviewRef.current?.pause();
-      savedVoicePreviewProfileIdRef.current = "";
-      if (!hasPlayableAudio) {
-        setPlaybackError("Saved audio is not available for this meeting.");
-        return;
-      }
-      const request: MeetingPlaybackRequest = {
-        meetingTimeMs: Math.max(0, startMs),
-        shouldPlay: true,
-      };
-      setPlaybackError("");
-      if ((audioRef.current?.readyState ?? 0) >= 1) {
-        pendingPlaybackRef.current = null;
-        void playLoadedAudio(request);
-      } else {
-        pendingPlaybackRef.current = request;
-        audioRef.current?.load();
-      }
-    },
-    [
-      audioRef,
-      detail?.id,
-      hasPlayableAudio,
-      pendingPlaybackRef,
-      playLoadedAudio,
-      savedVoicePreviewProfileIdRef,
-      savedVoicePreviewRef,
-      setPlaybackError,
-      speakerSnippetEndMsRef,
-    ],
-  );
   const playSpeakerSnippet = useCallback(
     (speakerId: string) => {
       const segment = speakerSamples.get(speakerId);
@@ -1085,10 +1019,9 @@ export function useMeetingsController(selectedId: string) {
         setPlaybackError("No saved voice sample of at least 5 seconds is available for this speaker.");
         return;
       }
-      playSegment(sampleWindow.startMs);
-      speakerSnippetEndMsRef.current = sampleWindow.endMs;
+      playSegment(sampleWindow.startMs, { speakerId, endMs: sampleWindow.endMs });
     },
-    [speakerSamples, playbackMixEndMs, playbackMixOriginMs, playSegment, setPlaybackError, speakerSnippetEndMsRef],
+    [speakerSamples, playbackMixEndMs, playbackMixOriginMs, playSegment, setPlaybackError],
   );
   const focusSpeakerAssignment = useCallback(
     (speakerId: string) => {
@@ -1100,72 +1033,6 @@ export function useMeetingsController(selectedId: string) {
     },
     [setSpeakerAssignmentRequest, speakerAssignmentRequestIdRef],
   );
-  const playSavedVoicePreview = useCallback(
-    async (profileId: string, previewUrl: string) => {
-      if (!previewUrl) return;
-      speakerSnippetEndMsRef.current = null;
-      audioRef.current?.pause();
-      let preview = savedVoicePreviewRef.current;
-      if (preview && savedVoicePreviewProfileIdRef.current === profileId && !preview.paused) {
-        preview.pause();
-        savedVoicePreviewProfileIdRef.current = "";
-        return;
-      }
-      if (!preview) {
-        preview = new Audio();
-        preview.preload = "metadata";
-        savedVoicePreviewRef.current = preview;
-      } else {
-        preview.pause();
-      }
-      savedVoicePreviewProfileIdRef.current = profileId;
-      preview.src = apiUrl(previewUrl);
-      preview.currentTime = 0;
-      preview.onended = () => {
-        if (savedVoicePreviewProfileIdRef.current === profileId) savedVoicePreviewProfileIdRef.current = "";
-      };
-      preview.onerror = () => {
-        if (savedVoicePreviewProfileIdRef.current === profileId) savedVoicePreviewProfileIdRef.current = "";
-        setPlaybackError("The saved voice sample could not be played.");
-        void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"], exact: true });
-      };
-      try {
-        await preview.play();
-        setPlaybackError("");
-      } catch (error) {
-        savedVoicePreviewProfileIdRef.current = "";
-        setPlaybackError(error instanceof Error ? error.message : "The saved voice sample could not be played.");
-      }
-    },
-    [
-      audioRef,
-      queryClient,
-      savedVoicePreviewProfileIdRef,
-      savedVoicePreviewRef,
-      setPlaybackError,
-      speakerSnippetEndMsRef,
-    ],
-  );
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!pendingPlaybackRef.current || !audio) return;
-    audio.load();
-  }, [audioRef, detail?.id, pendingPlaybackRef]);
-  const handlePlaybackMetadata = useCallback(() => {
-    const request = pendingPlaybackRef.current;
-    if (!request) return;
-    pendingPlaybackRef.current = null;
-    void playLoadedAudio(request);
-  }, [pendingPlaybackRef, playLoadedAudio]);
-  const handlePlaybackTimeUpdate = useCallback(() => {
-    const playback = captureCurrentPlayback();
-    setPlaybackMeetingTimeMs(Math.max(0, Math.round(playback.meetingTimeMs)));
-    const stopAtMs = speakerSnippetEndMsRef.current;
-    if (stopAtMs == null) return;
-    if (playback.meetingTimeMs < stopAtMs) return;
-    speakerSnippetEndMsRef.current = null;
-    audioRef.current?.pause();
-  }, [audioRef, captureCurrentPlayback, setPlaybackMeetingTimeMs, speakerSnippetEndMsRef]);
   const seekCitation = useCallback(
     (segmentId: string) => {
       const start = segmentStarts.get(segmentId);
@@ -1264,17 +1131,13 @@ export function useMeetingsController(selectedId: string) {
     activePlaybackSegmentId,
     playbackMixEndMs,
     reviewTimelineMarkers,
-    canPlaySpeakerSamples,
     playableSpeakerIds,
     aecMetrics,
     latestCheckpoint,
     expectedCheckpointTrackCount,
-    playSegment,
+    ...playback,
     playSpeakerSnippet,
     focusSpeakerAssignment,
-    playSavedVoicePreview,
-    handlePlaybackMetadata,
-    handlePlaybackTimeUpdate,
     seekCitation,
     openMeetingSettings,
     openReprocessDialog,

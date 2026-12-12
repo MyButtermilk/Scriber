@@ -269,7 +269,7 @@ export const meetingsTranslations = {
   "Meeting recording controls": "Steuerung der Meeting-Aufnahme",
   "Meeting recording requires the installed Windows app and its private audio sidecar. History and notes remain available.":
     "Für die Meeting-Aufnahme sind die installierte Windows-App und ihr privater Audio-Sidecar erforderlich. Verlauf und Notizen bleiben verfügbar.",
-  "Meeting sample": "Meeting-Beispiel",
+  "Meeting sample": "Meeting-Hörprobe",
   "Meeting title": "Meeting-Titel",
   "Meeting transcript segments": "Meeting-Transkriptsegmente",
   "Meeting workspace": "Meeting-Arbeitsbereich",
@@ -361,7 +361,6 @@ export const meetingsTranslations = {
   "Pick the calendar event for {{account}}.": "Wähle den Kalendertermin für {{account}} aus.",
   "Pick the calendar event that belongs to this recording.":
     "Wähle den Kalendertermin aus, der zu dieser Aufnahme gehört.",
-  "Play sample": "Beispiel abspielen",
   "Play a 5 to 8 second sample from this speaker": "Eine 5 bis 8 Sekunden lange Hörprobe dieses Sprechers abspielen",
   "Play the short sample stored for this saved voice": "Das kurze Beispiel dieser gespeicherten Stimme abspielen",
   "Play transcript segment from {{start}} to {{end}}": "Transkriptsegment von {{start}} bis {{end}} abspielen",
@@ -425,7 +424,7 @@ export const meetingsTranslations = {
   "Saved audio is unavailable": "Gespeichertes Audio ist nicht verfügbar",
   "Saved in {{folder}}": "In {{folder}} gespeichert",
   "the folder you chose": "den ausgewählten Ordner",
-  "Saved sample": "Gespeichertes Beispiel",
+  "Saved sample": "Stimmprobe",
   "Saved voice": "Gespeicherte Stimme",
   "Saved voice and account matches run first on this device.":
     "Gespeicherte Stimmen und Kontozuordnungen werden zuerst auf diesem Gerät geprüft.",
@@ -455,7 +454,7 @@ export const meetingsTranslations = {
   "Search this meeting transcript": "Dieses Meeting-Transkript durchsuchen",
   "Search match": "Suchtreffer",
   "Open full brief": "Vollständige Zusammenfassung öffnen",
-  "Speaker names and samples": "Sprechernamen und Beispiele",
+  "Speaker names and samples": "Sprechernamen und Hörproben",
   "{{count}} speakers": "{{count}} Sprecher",
   "Search transcript, speaker, or phrase": "Text oder Sprecher suchen",
   "All speakers": "Alle Sprecher",
