@@ -535,8 +535,9 @@ export const settingsTranslations = {
   "ONNX Runtime": "ONNX Runtime",
   "Download a model once for offline speech recognition.":
     "Lade einmalig ein Modell für die Offline-Spracherkennung herunter.",
-  "Cohere Transcribe 2 – 14 languages with automatic language detection (Q4)":
-    "Cohere Transcribe 2 – 14 Sprachen mit automatischer Spracherkennung (Q4)",
+  "14 languages with automatic detection": "14 Sprachen mit automatischer Erkennung",
+  "The first transcription can take longer while the model loads into memory.":
+    "Die erste Transkription kann länger dauern, weil Scriber das Modell in den Arbeitsspeicher lädt.",
   "Languages and model source": "Sprachen und Modellquelle",
   "Unofficial export for local CPU transcription.": "Inoffizieller Export für die lokale Transkription auf der CPU.",
   "No word timestamps.": "Keine Zeitmarken für einzelne Wörter.",

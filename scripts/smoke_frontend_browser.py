@@ -43,6 +43,7 @@ from scripts.measure_history_scroll_baseline import (  # noqa: E402
     wait_http,
 )
 from src import cohere_model as cohere  # noqa: E402
+from src.onnx_catalog import DEFAULT_MODEL, ONNX_MODELS, model_metadata  # noqa: E402
 
 YOUTUBE_JOB_ID = "acc309fa39cf4eb7979ec379a34f60e6"
 HELD_DICTATION_ID = "645e3254b8ac4c469ac805c262d12cf3"
@@ -533,8 +534,6 @@ class FrontendSmokeBackend:
         )
 
     def reset_cohere_sample(self) -> None:
-        from src.onnx_stt import DEFAULT_MODEL
-
         self.settings = dict(self._default_settings(), onnxModel=DEFAULT_MODEL, onnxQuantization="int8")
         self.settings_patches.clear()
         self.cohere_gate = asyncio.Event()
@@ -560,22 +559,13 @@ class FrontendSmokeBackend:
         if request.path == "/api/local-polishing/models":
             return web.json_response({"available": False, "message": "catalog_not_materialized", "models": []})
         if self.cohere_gate:
-            # Only read static metadata. The real status helpers touch the user's model cache.
-            from src.onnx_stt import DEFAULT_MODEL, ONNX_MODELS
-
+            # Share the public catalog without touching the model runtime or files.
             models = []
             for key, info in ONNX_MODELS.items():
                 ready = key == DEFAULT_MODEL or (key == cohere.MODEL_ID and self.cohere_gate.is_set())
                 models.append(
                     {
-                        "id": key,
-                        "name": info["name"],
-                        "description": info["description"],
-                        "languages": info["languages"],
-                        "runtime": info.get("runtime", "onnx_asr"),
-                        "hfRepo": info["hf_repo"],
-                        "sizeMbByQuantization": info["size_mb_by_quantization"],
-                        "supportedQuantizations": info["supported_quantizations"],
+                        **model_metadata(key),
                         "supportsTimestamps": info["supports_timestamps"],
                         "status": "ready" if ready else "not_downloaded",
                         "downloaded": ready,
@@ -11831,17 +11821,16 @@ async def select_cohere(cdp: CdpClient, timeout_sec: float) -> None:
     await click_visible_button(
         cdp, label="Cohere Transcribe 2", selector="[role=option]", exact_text=False, timeout_sec=timeout_sec
     )
-    await click_visible_target(cdp, label="onnx-format", selector="#onnx-quantization", timeout_sec=timeout_sec)
     await wait_for_interaction_state(
         cdp,
         label="cohere-only-q4",
         timeout_sec=timeout_sec,
         expression="""(() => {
-          const formats = [...document.querySelectorAll('[role=option]')].map(option => option.textContent.trim());
-          return {ok: formats.length === 1 && formats[0] === 'q4', formats};
+          const format = document.querySelector('#onnx-fixed-format')?.innerText;
+          const selector = document.querySelector('#onnx-quantization');
+          return {ok: format === 'Q4' && !selector, format};
         })()""",
     )
-    await press_key(cdp, "Escape", 27)
     await cdp.evaluate("document.querySelector('#setting-onnx').scrollIntoView({block:'start',behavior:'instant'})")
 
 

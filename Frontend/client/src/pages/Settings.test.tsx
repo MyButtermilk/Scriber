@@ -890,12 +890,8 @@ it("finds Cohere, confirms the Q4 pair before enabling actions and requires expl
   expect(screen.getByText(/ryusei-46\/cohere-transcribe-2-ONNX/)).toBeVisible();
   expect(screen.getByText(/Vietnamese, Chinese/)).toBeVisible();
   fireEvent.click(sourceDetails);
-  const precision = screen.getByRole("combobox", { name: "Quantization" });
-  expect(precision).toHaveTextContent("q4");
-  fireEvent.keyDown(precision, { key: "ArrowDown" });
-  const q4 = await screen.findByRole("option", { name: "q4" });
-  expect(screen.getAllByRole("option")).toHaveLength(1);
-  fireEvent.keyDown(q4, { key: "Escape" });
+  expect(screen.queryByRole("combobox", { name: "Quantization" })).toBeNull();
+  expect(trigger).toHaveTextContent("Q4");
 
   const downloads = () => settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/onnx/download"));
   expect(downloads()).toHaveLength(0);
@@ -967,7 +963,7 @@ it("removes only the explicit Q4 installation and drops it from the ready filter
   await screen.findByRole("radio", { name: "Japanisch" });
   settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
   navigate("providers");
-  expect(await screen.findByText(/14 Sprachen mit automatischer Spracherkennung/)).toBeVisible();
+  expect(await screen.findByText(/14 Sprachen mit automatischer Erkennung/)).toBeVisible();
   fireEvent.click(screen.getByText("Sprachen und Modellquelle"));
   expect(screen.getByText(/Niederländisch, Polnisch, Portugiesisch, Vietnamesisch, Chinesisch/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Nur einsatzbereite" }));
@@ -991,7 +987,6 @@ it("keeps the active local Q4 pair on failure and restores the other model's pre
   settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
   navigate("providers");
   const trigger = await screen.findByRole("combobox", { name: "Model" });
-  const precision = screen.getByRole("combobox", { name: "Quantization" });
   expect(screen.queryByText(/separate cleanup shortcut still sends/)).toBeNull();
   const chooseParakeet = async () => {
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
@@ -1001,11 +996,12 @@ it("keeps the active local Q4 pair on failure and restores the other model's pre
   settingsFetch.mockResolvedValueOnce(new Response(null, { status: 400 }));
   await chooseParakeet();
   expect(trigger).toHaveTextContent("Cohere Transcribe 2");
-  expect(precision).toHaveTextContent("q4");
+  expect(trigger).toHaveTextContent("Q4");
+  expect(screen.queryByRole("combobox", { name: "Quantization" })).toBeNull();
   settingsFetch.mockResolvedValueOnce(Response.json(parakeetSelection));
   settingsFetch.mockResolvedValueOnce(speechCatalog(parakeetSelection, true));
   await chooseParakeet();
-  expect(precision).toHaveTextContent("int8");
+  expect(screen.getByRole("combobox", { name: "Quantization" })).toHaveTextContent("int8");
   expect(trigger).toHaveTextContent("Parakeet");
   expect(settingsPuts()).toEqual([parakeetSelection, parakeetSelection]);
   navigate("language");

@@ -280,6 +280,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
   const { t, selectedOnnxModel, supportedQuantizations, formatNumber, onnxSelectionPending, onnxReady } = ctrl;
   const local = ctrl.transcriptionModel === "onnx_local";
   const cohere = selectedOnnxModel?.id === COHERE_TRANSCRIBE_2.id;
+  const fixedFormat = supportedQuantizations.length === 1 && supportedQuantizations[0] === ctrl.onnxQuantization;
   const status = onnxSelectionPending
     ? undefined
     : (selectedOnnxModel?.status ?? (selectedOnnxModel?.downloaded ? "ready" : undefined));
@@ -328,7 +329,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
         </div>
       ) : (
         <div className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className={fixedFormat ? "grid gap-3" : "grid gap-3 sm:grid-cols-2"}>
             <FieldShell controlId="onnx-model" label={t("Model")}>
               <Select
                 value={ctrl.onnxModel}
@@ -339,6 +340,11 @@ function LocalModelSettings({ ctrl }: PanelProps) {
                   {selectedOnnxModel ? (
                     <span className="min-w-0 truncate text-left text-ui-micro font-semibold">
                       {selectedOnnxModel.name}
+                      {fixedFormat && (
+                        <span id="onnx-fixed-format" className="ml-2 font-mono text-muted-foreground">
+                          {ctrl.onnxQuantization.toUpperCase()}
+                        </span>
+                      )}
                     </span>
                   ) : (
                     <SelectValue placeholder={t("Select local model")} />
@@ -361,28 +367,30 @@ function LocalModelSettings({ ctrl }: PanelProps) {
                 </SelectContent>
               </Select>
             </FieldShell>
-            <FieldShell controlId="onnx-quantization" label={t("Quantization")}>
-              <Select
-                value={ctrl.onnxQuantization}
-                onValueChange={ctrl.handleOnnxQuantizationChange}
-                disabled={onnxSelectionPending || ctrl.activatingLocal}
-              >
-                <SelectTrigger id="onnx-quantization" className={cohere ? "h-9 uppercase" : "h-9"}>
-                  <SelectValue placeholder={t("Select quantization")} />
-                </SelectTrigger>
-                <SelectContent>
-                  {supportedQuantizations.map((precision) => (
-                    <SelectItem key={precision} value={precision}>
-                      {precision}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </FieldShell>
+            {!fixedFormat && (
+              <FieldShell controlId="onnx-quantization" label={t("Quantization")}>
+                <Select
+                  value={ctrl.onnxQuantization}
+                  onValueChange={ctrl.handleOnnxQuantizationChange}
+                  disabled={onnxSelectionPending || ctrl.activatingLocal}
+                >
+                  <SelectTrigger id="onnx-quantization" className="h-9">
+                    <SelectValue placeholder={t("Select quantization")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {supportedQuantizations.map((precision) => (
+                      <SelectItem key={precision} value={precision}>
+                        {precision}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </FieldShell>
+            )}
           </div>
           {selectedOnnxModel?.description ? (
             <div className="space-y-1 text-ui-micro leading-4 text-muted-foreground">
-              <p>{t(selectedOnnxModel.description)}</p>
+              <p>{cohere ? t("14 languages with automatic detection") : t(selectedOnnxModel.description)}</p>
               <p className="break-words">
                 {ctrl.formatOnnxRuntime(selectedOnnxModel.runtime)}
                 {ctrl.selectedOnnxSize ? ` · ${ctrl.formatSize(ctrl.selectedOnnxSize)}` : ""}
@@ -403,6 +411,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
                           .map(({ label }) => t(label))
                           .join(", ")}
                       </p>
+                      <p>{t("The first transcription can take longer while the model loads into memory.")}</p>
                       <p className="break-words">
                         {t("Unofficial export for local CPU transcription.")} {ctrl.selectedOnnxRepo}
                       </p>
