@@ -10,13 +10,19 @@ import TranscriptDetail from "./TranscriptDetail";
 import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext";
 import ReactMarkdown from "react-markdown";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { prepareTranscriptSearchIndex } from "@/lib/transcript-content";
+
+vi.mock("@/lib/transcript-content", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/transcript-content")>();
+  return { ...actual, prepareTranscriptSearchIndex: vi.fn(actual.prepareTranscriptSearchIndex) };
+});
 
 vi.mock("react-markdown", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-markdown")>();
   return { ...actual, default: vi.fn(actual.default) };
 });
 
-vi.mock("@/hooks/use-transcript-auto-refresh", () => ({ useTranscriptAutoRefresh: () => ({ isWsConnected: true }) }));
+vi.mock("@/contexts/WebSocketContext", () => ({ useWebSocketContext: () => ({ isConnected: true }) }));
 vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
 const { markPodcastTranscriptRead } = vi.hoisted(() => ({ markPodcastTranscriptRead: vi.fn(async () => {}) }));
 vi.mock("@/lib/podcast-progress", () => ({ markPodcastTranscriptRead }));
@@ -223,6 +229,7 @@ describe("completed transcript", () => {
 
   it("Ctrl+F expands the transcript, focuses search, cycles matches, and Escape clears them", async () => {
     const user = userEvent.setup();
+    vi.mocked(prepareTranscriptSearchIndex).mockClear();
     const { container } = mountRoute(
       { a: completed("a", canonicalContent, { summary: "## Summary first" }) },
       "/transcript/a",
@@ -235,11 +242,13 @@ describe("completed transcript", () => {
     await waitFor(() => expect(input).toHaveFocus());
     expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
     expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true");
+    expect(prepareTranscriptSearchIndex).not.toHaveBeenCalled();
 
     await user.type(input, "UBER");
     const counter = container.querySelector("[data-transcript-find-counter]")!;
     expect(counter).toHaveAttribute("aria-live", "polite");
     await waitFor(() => expect(counter).toHaveTextContent("1 / 3"));
+    expect(prepareTranscriptSearchIndex).toHaveBeenCalledTimes(1);
     const marks = () => Array.from(container.querySelectorAll("mark"));
     expect(marks().map((mark) => mark.textContent)).toEqual(["Über", "über", "uber"]);
     expect(marks()[0]).toHaveAttribute("data-active", "true");
@@ -426,6 +435,26 @@ describe("failed transcript", () => {
     expect(await navigator.clipboard.readText()).toBe(summary);
     expect(screen.getByRole("button", { name: "Copied!" })).toBeInTheDocument();
     expect(vi.mocked(ReactMarkdown).mock.calls.length).toBe(0);
+  });
+
+  it("keeps copy feedback separate and ignores duplicate clicks during a pending clipboard write", async () => {
+    userEvent.setup();
+    let resolveCopy!: () => void;
+    const clipboard = vi.spyOn(navigator.clipboard, "writeText").mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+    mount("Retained speech.", "", "Earlier summary");
+    const button = await screen.findByRole("button", { name: "Copy transcript" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(clipboard).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Copied!" })).toBeNull();
+    await act(async () => resolveCopy());
+    expect(screen.getByRole("button", { name: "Copied!" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy summary" })).toBeEnabled();
   });
 
   it("updates a memoized summary when its saved content changes", async () => {

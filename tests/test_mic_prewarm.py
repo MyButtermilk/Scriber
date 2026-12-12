@@ -147,6 +147,34 @@ def test_default_device_selection_does_not_load_sounddevice(monkeypatch):
     assert mic_prewarm._SOUNDDEVICE_IMPORT_ATTEMPTED is False
 
 
+def test_prewarm_resolves_and_maps_each_device_once_per_selection(monkeypatch):
+    sounddevice = _install_fake_sounddevice(monkeypatch)
+    devices = sounddevice.query_devices()
+    probes, snapshots = [], []
+
+    def inventory():
+        snapshots.append(1)
+        return list(devices)
+
+    sounddevice.query_devices = inventory
+    sounddevice.check_input_settings = lambda device, **kwargs: probes.append(device)
+    monkeypatch.setattr(mic_prewarm, "collect_native_capture_endpoint_inventory", lambda: [])
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "Dock Mic")
+    manager = RustAudioPrewarmManager(shell_call=lambda *_args, **_kwargs: {})
+
+    def select():
+        return manager._device_selection_payload("default", sample_rate=16000, channels=1)
+
+    first = select()
+    assert first["devicePreference"] == "1"
+    assert first["portAudioLabel"] == "Dock Mic, MME"
+    assert (len(snapshots), sorted(probes)) == (1, [0, 1])
+
+    devices.reverse()
+    assert select()["devicePreference"] == "0"
+    assert (len(snapshots), sorted(probes)) == (2, [0, 0, 1, 1])
+
+
 def test_concurrent_favorite_selection_imports_sounddevice_once(monkeypatch):
     import_calls = 0
     import_started = threading.Event()

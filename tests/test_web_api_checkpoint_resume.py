@@ -91,6 +91,24 @@ async def test_explicit_resume_reuses_identity_and_rejects_double_queue(isolated
 
 
 @pytest.mark.asyncio
+async def test_resume_notice_requires_an_existing_file_and_the_latest_job(isolated_database):
+    controller, store, job, rec, source, _ = await failed_checkpoint_job(isolated_database)
+    try:
+        assert store.transcript_resume_available(rec.id)
+        source.unlink()
+        assert not store.transcript_resume_available(rec.id)
+        source.write_bytes(b"retained original audio")
+        # A tie in creation time has the same ID ordering as get_by_transcript_id.
+        with patch("src.data.job_store._now_iso", return_value=job.created_at):
+            newer = store.enqueue(transcript_id=rec.id, job_type=JobType.FILE, job_id=job.id + "-new")
+        assert store.get_by_transcript_id(rec.id).id == newer.id
+        assert store.checkpoint_resume_available(job.id)
+        assert not (await controller.get_transcript(rec.id))["resumeAvailable"]
+    finally:
+        controller.close_persistence_stores()
+
+
+@pytest.mark.asyncio
 async def test_unknown_request_cannot_resume_from_public_controller(isolated_database):
     controller, store, _, rec, _, _ = await failed_checkpoint_job(isolated_database, unknown=True)
     detail = await controller.get_transcript(rec.id)

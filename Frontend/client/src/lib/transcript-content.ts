@@ -1024,42 +1024,36 @@ export function speakerColorIndex(speaker: string | number | undefined | null, c
   return ((key % size) + size) % size;
 }
 
-/** Case- and accent-insensitive form of one character (`ü` → `u`, `ß` → `ss`). */
-function foldCharacter(character: string): string {
-  return character.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/ß/g, "ss");
-}
-
+/** Fold in bulk, preserving the per-character sigma used by the search index. */
 export function foldSearchText(value: string): string {
-  let result = "";
-  for (const character of value) result += foldCharacter(character);
-  return result;
+  return value.normalize("NFD").replace(/\p{M}/gu, "").replaceAll("Σ", "σ").toLowerCase().replaceAll("ß", "ss");
 }
 
 export interface FoldedText {
   folded: string;
-  /** Original start offset for each folded UTF-16 unit. */
-  starts: number[];
-  /** Original exclusive end offset for each folded UTF-16 unit. */
-  ends: number[];
+  /** Only needed if a match cannot use the original UTF-16 offsets directly. */
+  starts?: Uint32Array;
+  ends?: Uint32Array;
 }
 
 function foldWithOffsets(value: string): FoldedText {
-  let folded = "";
-  const starts: number[] = [];
-  const ends: number[] = [];
+  const folded = foldSearchText(value);
+  // Expansions and combining marks can cancel out in the total length.
+  // Supplementary characters must stay intact even for a partial match.
+  if (folded.length === value.length && !/\p{M}|[\u{10000}-\u{10ffff}]/u.test(value)) return { folded };
+
+  const starts = new Uint32Array(folded.length);
+  const ends = new Uint32Array(folded.length);
   let offset = 0;
+  let position = 0;
   for (const character of value) {
     const end = offset + character.length;
-    const piece = foldCharacter(character);
-    if (piece) {
-      folded += piece;
-      for (let index = 0; index < piece.length; index += 1) {
-        starts.push(offset);
-        ends.push(end);
-      }
-    } else if (ends.length) {
-      // A combining mark belongs to the previous visible character.
-      ends[ends.length - 1] = end;
+    const width = character.charCodeAt(0) < 128 ? 1 : foldSearchText(character).length;
+    if (!width && position) ends[position - 1] = end; // Attach a combining mark to the preceding character.
+    for (let index = 0; index < width; index++) {
+      starts[position] = offset;
+      ends[position] = end;
+      position++;
     }
     offset = end;
   }
@@ -1082,8 +1076,8 @@ export function findPreparedTranscriptMatches(index: readonly FoldedText[], quer
     while (from <= folded.length - needle.length) {
       const position = folded.indexOf(needle, from);
       if (position < 0) break;
-      const start = starts[position];
-      const end = ends[position + needle.length - 1];
+      const start = starts?.[position] ?? position;
+      const end = ends?.[position + needle.length - 1] ?? position + needle.length;
       // One original character can fold to several units (ß → ss).
       if (start >= lastEnd) {
         matches.push({ blockIndex, start, end });

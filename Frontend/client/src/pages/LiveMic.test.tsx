@@ -13,11 +13,10 @@ import { useBackendActions } from "@/hooks/use-backend-status";
 import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
 import LiveMic from "./LiveMic";
 
-const { start, stop, toast, refresh, socket, history, loadMore, recordingHotkey } = vi.hoisted(() => ({
+const { start, stop, toast, socket, history, loadMore, recordingHotkey } = vi.hoisted(() => ({
   start: vi.fn(),
   stop: vi.fn(),
   toast: vi.fn(),
-  refresh: vi.fn(),
   history: [] as TranscriptHistoryItem[],
   loadMore: vi.fn(),
   socket: { listener: null as ((message: ScriberWebSocketMessage) => void) | null },
@@ -36,7 +35,7 @@ vi.mock("@/lib/live-mic-control", () => ({
   captureBenchmarkButtonActivationMarker: async () => null,
   presentLiveMicControlFailure: vi.fn(),
 }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 // The live recording stage is the only consumer of backend actions, so calls
 // count its renders; toolbar calls count history-section renders.
 vi.mock("@/hooks/use-backend-status", () => {
@@ -47,9 +46,7 @@ vi.mock("@/components/transcription-history-toolbar", async (importOriginal) => 
   const actual = await importOriginal<typeof import("@/components/transcription-history-toolbar")>();
   return { ...actual, TranscriptionHistoryToolbar: vi.fn(actual.TranscriptionHistoryToolbar) };
 });
-vi.mock("@/hooks/use-transcript-auto-refresh", () => ({ useTranscriptAutoRefresh: () => ({ refreshNow: refresh }) }));
 vi.mock("@/hooks/use-transcript-history-query", () => ({
-  transcriptHistoryQueryKey: () => ["/api/transcripts", "mic"],
   useTranscriptHistoryQuery: () => ({
     items: history,
     total: history.length,
@@ -344,6 +341,52 @@ describe("Live Mic render isolation", () => {
     vi.useRealTimers();
   });
 
+  it("measures the waveform on resize only and draws all bars with one fill per frame", () => {
+    const pending = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.mocked(window.requestAnimationFrame).mockImplementation((callback) => {
+      pending.set(++id, callback);
+      return id;
+    });
+    vi.mocked(window.cancelAnimationFrame).mockImplementation((key) => {
+      pending.delete(key);
+    });
+    function step(time: number) {
+      const current = Array.from(pending.values());
+      pending.clear();
+      act(() => current.forEach((callback) => callback(time)));
+    }
+
+    const ctx = { beginPath: vi.fn(), roundRect: vi.fn(), fill: vi.fn(), clearRect: vi.fn(), setTransform: vi.fn() };
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    const measure = vi
+      .spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(0, 0, 320, 64));
+    const { container, unmount } = mount();
+    send({ type: "session_started", sessionId: "live", session: {} });
+    send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
+    send({ type: "audio_level", sessionId: "live", rms: 0.02 });
+    for (let frame = 1; frame <= 60; frame++) step(frame * 34);
+    expect(measure).toHaveBeenCalledTimes(1);
+    expect(ctx.roundRect).toHaveBeenCalledTimes(60 * 32);
+    expect(ctx.fill).toHaveBeenCalledTimes(60);
+    const ripples = container.querySelectorAll(".glossy-mic-ripple");
+    expect(ripples.length).toBeGreaterThan(0);
+    expect(ripples.length).toBeLessThanOrEqual(5);
+    fireEvent.animationEnd(ripples[0]);
+    expect(ripples[0].isConnected).toBe(false);
+
+    const canvas = screen.getByLabelText("Recording audio level") as HTMLCanvasElement;
+    const oldWidth = canvas.width;
+    measure.mockReturnValue(new DOMRect(0, 0, 640, 64));
+    window.dispatchEvent(new Event("resize"));
+    step(2100);
+    expect(canvas.width).toBe(oldWidth * 2);
+    expect(measure).toHaveBeenCalledTimes(2);
+    unmount();
+    expect(pending.size).toBe(0);
+  });
+
   it("streams interim text and elapsed time without re-rendering recording history", () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
     mount();
@@ -391,6 +434,7 @@ describe("Live Mic render isolation", () => {
 
   it("refreshes the visible history after the active session finishes", () => {
     mount();
+    const refresh = vi.spyOn(QueryClient.prototype, "invalidateQueries");
     send({ type: "session_started", sessionId: "live", session: {} });
     send({ type: "session_finished", sessionId: "other", session: { content: "Stale" } });
     expect(refresh).not.toHaveBeenCalled();
@@ -400,57 +444,7 @@ describe("Live Mic render isolation", () => {
   });
 });
 
-it("keeps the real history virtualizer idle while typing in the Live Mic search", () => {
-  window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal(
-    "IntersectionObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-    x: 0,
-    y: 0,
-    top: 0,
-    left: 0,
-    bottom: 600,
-    right: 900,
-    width: 900,
-    height: 600,
-    toJSON: () => ({}),
-  });
-  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
-  history.push({
-    id: "history-1",
-    title: "Saved dictation",
-    type: "mic",
-    status: "completed",
-    date: "2026-10-06",
-    duration: "1:00",
-  });
-  mount();
-  expect(screen.getByText("Saved dictation")).toBeInTheDocument();
-  vi.mocked(useVirtualizer).mockClear();
-  const search = screen.getByRole("searchbox", { name: "Search recording history" });
-  for (let i = 1; i <= 20; i++) fireEvent.change(search, { target: { value: "x".repeat(i) } });
-  expect(search).toHaveValue("x".repeat(20));
-  expect(vi.mocked(useVirtualizer)).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("radio", { name: "List view" }));
-  expect(vi.mocked(useVirtualizer)).toHaveBeenCalled();
-});
-
-it("marks failed recordings and never copies a legacy failure message as transcript", async () => {
-  window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+function setHistoryViewport() {
   for (const name of ["ResizeObserver", "IntersectionObserver"]) {
     vi.stubGlobal(
       name,
@@ -473,6 +467,65 @@ it("marks failed recordings and never copies a legacy failure message as transcr
     toJSON: () => ({}),
   });
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
+}
+
+it("drops late copy responses when leaving Live Mic and never shows success while loading", async () => {
+  setHistoryViewport();
+  const writeText = vi.fn();
+  vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const load = vi.fn(() => pending);
+  vi.stubGlobal("fetch", (url: string) =>
+    url === "/api/transcripts/history-1" ? load() : Promise.reject(new Error("No state snapshot configured")),
+  );
+  history.push({
+    id: "history-1",
+    title: "Saved dictation",
+    type: "mic",
+    status: "completed",
+    date: "2026-10-06",
+    duration: "1:00",
+  });
+  const page = mount();
+  const button = screen.getByRole("button", { name: "Copy transcript Saved dictation" });
+  act(() => {
+    button.click();
+    button.click();
+  });
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(button).toBeDisabled();
+  expect(button).toHaveAccessibleName("Copy transcript Saved dictation");
+  page.unmount();
+  await act(async () => finish(Response.json({ content: "Late dictation" })));
+  expect(writeText).not.toHaveBeenCalled();
+});
+
+it("keeps the real history virtualizer idle while typing in the Live Mic search", () => {
+  setHistoryViewport();
+  history.push({
+    id: "history-1",
+    title: "Saved dictation",
+    type: "mic",
+    status: "completed",
+    date: "2026-10-06",
+    duration: "1:00",
+  });
+  mount();
+  expect(screen.getByText("Saved dictation")).toBeInTheDocument();
+  vi.mocked(useVirtualizer).mockClear();
+  const search = screen.getByRole("searchbox", { name: "Search recording history" });
+  for (let i = 1; i <= 20; i++) fireEvent.change(search, { target: { value: "x".repeat(i) } });
+  expect(search).toHaveValue("x".repeat(20));
+  expect(vi.mocked(useVirtualizer)).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("radio", { name: "List view" }));
+  expect(vi.mocked(useVirtualizer)).toHaveBeenCalled();
+});
+
+it("marks failed recordings and never copies a legacy failure message as transcript", async () => {
+  setHistoryViewport();
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
   vi.stubGlobal(

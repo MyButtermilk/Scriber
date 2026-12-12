@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   BarChart3,
   ChevronDown,
@@ -29,7 +30,7 @@ import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import { LocalPolishingSettings } from "@/components/settings/LocalPolishingSettings";
 import { LiveMicAutoStopSettings } from "@/components/settings/LiveMicAutoStopSettings";
 import {
-  MISSING_CREDENTIAL_CTA,
+  type SummarizationModelOption,
   expandPromptTextarea,
   requiredCredentialForLanguageModel,
   requiredCredentialForTranscriptionModel,
@@ -39,7 +40,7 @@ import {
   DraftTextarea,
   FieldShell,
   HotkeyCaptureDialog,
-  ProviderChoice,
+  ModelChoice,
   ProviderIcon,
   SectionPanel,
   SettingLine,
@@ -48,121 +49,86 @@ import {
 } from "./SettingsPrimitives";
 import type { SettingsController } from "./useSettingsController";
 
+const CleanupModelSelect = memo(function CleanupModelSelect({
+  value,
+  options,
+  selected,
+  placeholder,
+  onChange,
+  missingCredentialReason,
+  openCredentialDialog,
+}: Pick<SettingsController, "openCredentialDialog" | "missingCredentialReason"> & {
+  value: string;
+  options: readonly SummarizationModelOption[];
+  selected: SummarizationModelOption | null;
+  placeholder: string;
+  onChange: (value: string) => void;
+}) {
+  const requirement = requiredCredentialForLanguageModel(value);
+  const missingReason = missingCredentialReason(requirement);
+  return (
+    <>
+      <Select value={value} onValueChange={onChange}>
+        <SelectTrigger className="h-10 bg-white/70 dark:bg-[var(--live-well)]">
+          {selected ? (
+            <div className="flex min-w-0 items-center gap-2 text-left">
+              <ProviderIcon icon={selected.icon} label={selected.label} className="h-5 w-5 rounded" />
+              <span className="min-w-0 truncate text-[12px] font-semibold">{selected.label}</span>
+            </div>
+          ) : (
+            <SelectValue placeholder={placeholder} />
+          )}
+        </SelectTrigger>
+        <SelectContent className="min-w-[320px]">
+          {options.map((option) => {
+            const disabledReason = missingCredentialReason(requiredCredentialForLanguageModel(option.value));
+            return (
+              <SelectItem key={option.value} value={option.value}>
+                <span className="flex min-w-0 items-center gap-2 py-0.5">
+                  <ProviderIcon icon={option.icon} label={option.label} className="h-5 w-5 rounded" />
+                  <span className="min-w-0">
+                    <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
+                    <span className="block truncate text-ui-micro leading-3 text-slate-500 dark:text-slate-400">
+                      {option.detail}
+                    </span>
+                    {disabledReason ? (
+                      <span className="mt-0.5 inline-flex w-fit text-ui-micro font-medium leading-3 text-slate-500 dark:text-slate-400">
+                        {disabledReason}
+                      </span>
+                    ) : null}
+                  </span>
+                </span>
+              </SelectItem>
+            );
+          })}
+        </SelectContent>
+      </Select>
+      {missingReason ? (
+        <button
+          type="button"
+          onClick={() => openCredentialDialog(requirement)}
+          className="inline-flex w-fit items-center gap-1 rounded-md px-1.5 py-1 text-ui-micro font-medium leading-4 text-slate-600 underline decoration-slate-300 underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-slate-400"
+        >
+          {missingReason}
+        </button>
+      ) : null}
+    </>
+  );
+});
+
 export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsController }) {
   const {
     t,
     locale,
     formatNumber,
-    providerModelOptions,
-    postProcessingModelOptions,
-    postProcessingFallbackModelOptions,
-    estimateExchangeRateLabel,
-    customVocabularyStore,
-    summarizationPromptStore,
-    postProcessingPromptStore,
     hotkey,
-    postProcessingHotkey,
-    remoteDesktopHotkeys,
-    remoteDesktopHotkeysSaving,
-    recordingMode,
-    isRecordingHotkey,
-    setIsRecordingHotkey,
-    isRecordingPostProcessingHotkey,
-    setIsRecordingPostProcessingHotkey,
-    hotkeyCaptureRef,
-    postProcessingHotkeyCaptureRef,
-    showReadyProvidersOnly,
-    setShowReadyProvidersOnly,
-    inputDevices,
-    selectedDeviceId,
-    transcriptionModel,
-    postProcessingModel,
-    customPostProcessingModelStore,
-    customPostProcessingModelInvalid,
-    setCustomPostProcessingModelInvalid,
-    postProcessingFallbackModel,
     postProcessingEnabled,
-    postProcessingEngine,
-    localPolishingVariant,
-    initialVisualizerBarCount,
-    overlayVisualizerStyle,
-    overlayVisualizerStyleSaving,
-    autostartEnabled,
-    autostartAvailable,
-    diagnosticLoggingEnabled,
-    diagnosticLoggingSaving,
-    micAlwaysOn,
-    micAutoStopEnabled,
-    micAutoStopSilenceSeconds,
-    micAutoStopSaving,
-    segmentSpeechWithVad,
-    segmentSpeechWithVadSaving,
-    favoriteMic,
     isMicDropdownOpen,
-    setIsMicDropdownOpen,
-    onnxAvailable,
-    onnxMessage,
-    onnxModels,
-    onnxModel,
-    onnxQuantization,
-    localPolishingCatalog,
-    localPolishingLoading,
-    localPolishingError,
-    openCredentialDialog,
     missingCredentialReason,
-    missingPostProcessingCredentialRequirement,
-    missingPostProcessingFallbackCredentialRequirement,
-    selectedCustomPostProcessingModel,
-    selectedPostProcessingModelOption,
-    selectedPostProcessingFallbackModelOption,
-    loadLocalPolishingModels,
-    updateSettings,
     selectedOnnxModel,
-    selectedMicLabel,
-    hasSelectedMic,
     selectedProviderModelOption,
     sileroDisabledForSelectedProvider,
     supportedQuantizations,
-    quantizationSupported,
-    formatSize,
-    formatOnnxRuntime,
-    selectedOnnxSize,
-    selectedOnnxRepo,
-    getStatusLabel,
-    getStatusVariant,
-    readyProviderCount,
-    displayedProviderGroups,
-    compactTranscriptionModelLabel,
-    handleMicDeviceSelectFromDropdown,
-    handleSetFavoriteMic,
-    handleTranscriptionModelChange,
-    handleOnnxModelChange,
-    handleOnnxQuantizationChange,
-    handleOnnxDownload,
-    handleOnnxDelete,
-    handlePostProcessingEngineChange,
-    handleLocalPolishingInstall,
-    handleLocalPolishingCancel,
-    handleLocalPolishingUse,
-    handleLocalPolishingRemove,
-    handlePostProcessingModelChange,
-    handleCustomPostProcessingModelUse,
-    handlePostProcessingFallbackModelChange,
-    handlePostProcessingEnabledChange,
-    handleRemoteDesktopHotkeysChange,
-    handleSaveHotkey,
-    handleSavePostProcessingHotkey,
-    handleRecordingModeChange,
-    handleCustomVocabBlur,
-    handleSummarizationPromptBlur,
-    handleOverlayVisualizerStyleChange,
-    handleDiagnosticLoggingChange,
-    handleAutostartChange,
-    handlePostProcessingPromptBlur,
-    handleResetPostProcessingPrompt,
-    handleMicAlwaysOnChange,
-    handleMicAutoStopChange,
-    handleSegmentSpeechWithVadChange,
   } = ctrl;
 
   const customVocabularySettings = (
@@ -171,8 +137,8 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
       detail={t("Names, brands, and domain terms passed to supported STT providers.")}
     >
       <DraftTextarea
-        store={customVocabularyStore}
-        onBlur={handleCustomVocabBlur}
+        store={ctrl.customVocabularyStore}
+        onBlur={ctrl.handleCustomVocabBlur}
         placeholder={t("Enter terms, one per line...")}
         className="min-h-[54px] resize-none bg-white/70 font-mono text-[12px] leading-5 dark:bg-[var(--live-well)]"
       />
@@ -184,185 +150,95 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
       title={t("Live post-processing")}
       description={t("A separate live-mic shortcut cleans dictation before paste. Files and YouTube stay unchanged.")}
       icon={Sparkles}
-      action={<Switch checked={postProcessingEnabled} onCheckedChange={handlePostProcessingEnabledChange} />}
+      action={<Switch checked={postProcessingEnabled} onCheckedChange={ctrl.handlePostProcessingEnabledChange} />}
     >
       <div className="grid gap-3">
         <SettingLine label={t("Post-processing hotkey")} description={t("Starts Live Mic with cleanup enabled.")}>
           <HotkeyCaptureDialog
-            open={isRecordingPostProcessingHotkey}
-            onOpenChange={setIsRecordingPostProcessingHotkey}
-            value={postProcessingHotkey}
-            captureRef={postProcessingHotkeyCaptureRef}
+            open={ctrl.isRecordingPostProcessingHotkey}
+            onOpenChange={ctrl.setIsRecordingPostProcessingHotkey}
+            value={ctrl.postProcessingHotkey}
+            captureRef={ctrl.postProcessingHotkeyCaptureRef}
             title={t("Post-processing hotkey")}
             description={t("Press the key combination for cleaned live dictation.")}
             captureAriaLabel={t("Post-processing hotkey capture area")}
             disabled={!postProcessingEnabled}
-            onSave={() => void handleSavePostProcessingHotkey()}
+            onSave={() => void ctrl.handleSavePostProcessingHotkey()}
           />
         </SettingLine>
 
         <LocalPolishingSettings
           enabled={postProcessingEnabled}
-          engine={postProcessingEngine}
-          selectedVariant={localPolishingVariant}
-          catalog={localPolishingCatalog}
-          loading={localPolishingLoading}
-          error={localPolishingError}
-          onEngineChange={(engine) => void handlePostProcessingEngineChange(engine)}
-          onInstall={(variant) => void handleLocalPolishingInstall(variant)}
-          onCancel={(operationId) => void handleLocalPolishingCancel(operationId)}
-          onUse={(variant) => void handleLocalPolishingUse(variant)}
-          onRemove={(variant) => void handleLocalPolishingRemove(variant)}
-          onRetry={() => void loadLocalPolishingModels()}
+          engine={ctrl.postProcessingEngine}
+          selectedVariant={ctrl.localPolishingVariant}
+          catalog={ctrl.localPolishingCatalog}
+          loading={ctrl.localPolishingLoading}
+          error={ctrl.localPolishingError}
+          onEngineChange={(engine) => void ctrl.handlePostProcessingEngineChange(engine)}
+          onInstall={(variant) => void ctrl.handleLocalPolishingInstall(variant)}
+          onCancel={(operationId) => void ctrl.handleLocalPolishingCancel(operationId)}
+          onUse={(variant) => void ctrl.handleLocalPolishingUse(variant)}
+          onRemove={(variant) => void ctrl.handleLocalPolishingRemove(variant)}
+          onRetry={() => void ctrl.loadLocalPolishingModels()}
         />
 
-        {postProcessingEngine === "cloud" ? (
+        {ctrl.postProcessingEngine === "cloud" ? (
           <>
             <FieldShell
               label={t("Post-processing model")}
               detail={t("Use a low-cost, low-latency model for simple dictation cleanup.")}
             >
-              <Select
-                value={postProcessingModel}
-                onValueChange={(value) => void handlePostProcessingModelChange(value)}
-              >
-                <SelectTrigger className="h-10 bg-white/70 dark:bg-[var(--live-well)]">
-                  {selectedPostProcessingModelOption ? (
-                    <div className="flex min-w-0 items-center gap-2 text-left">
-                      <ProviderIcon
-                        icon={selectedPostProcessingModelOption.icon}
-                        label={selectedPostProcessingModelOption.label}
-                        className="h-5 w-5 rounded"
-                      />
-                      <span className="min-w-0 truncate text-[12px] font-semibold">
-                        {selectedPostProcessingModelOption.label}
-                      </span>
-                    </div>
-                  ) : (
-                    <SelectValue placeholder={t("Select cleanup model")} />
-                  )}
-                </SelectTrigger>
-                <SelectContent className="min-w-[320px]">
-                  {postProcessingModelOptions.map((option) => {
-                    const requirement = requiredCredentialForLanguageModel(option.value);
-                    const disabledReason = missingCredentialReason(requirement);
-                    return (
-                      <SelectItem key={option.value} value={option.value}>
-                        <span className="flex min-w-0 items-center gap-2 py-0.5">
-                          <ProviderIcon icon={option.icon} label={option.label} className="h-5 w-5 rounded" />
-                          <span className="min-w-0">
-                            <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
-                            <span className="block truncate text-ui-micro leading-3 text-slate-500 dark:text-slate-400">
-                              {option.detail}
-                            </span>
-                            {disabledReason ? (
-                              <span className="mt-0.5 inline-flex w-fit text-ui-micro font-medium leading-3 text-slate-500 dark:text-slate-400">
-                                {disabledReason}
-                              </span>
-                            ) : null}
-                          </span>
-                        </span>
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-              {missingPostProcessingCredentialRequirement ? (
-                <button
-                  type="button"
-                  onClick={() => openCredentialDialog(missingPostProcessingCredentialRequirement)}
-                  className="inline-flex w-fit items-center gap-1 rounded-md px-1.5 py-1 text-ui-micro font-medium leading-4 text-slate-600 underline decoration-slate-300 underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-slate-400"
-                >
-                  {t(MISSING_CREDENTIAL_CTA)}
-                </button>
-              ) : null}
+              <CleanupModelSelect
+                value={ctrl.postProcessingModel}
+                options={ctrl.postProcessingModelOptions}
+                selected={ctrl.selectedPostProcessingModelOption}
+                placeholder={t("Select cleanup model")}
+                onChange={ctrl.handlePostProcessingModelChange}
+                missingCredentialReason={missingCredentialReason}
+                openCredentialDialog={ctrl.openCredentialDialog}
+              />
               <InfoTooltip label={t("Benchmark notes")}>
                 {t(
                   "Blended token price uses the listed benchmark blend when available; otherwise it averages input and output rates.",
                 )}{" "}
                 {t("Euro estimates use a fixed rate of {{rate}}. Provider prices may change.", {
-                  rate: estimateExchangeRateLabel,
+                  rate: ctrl.estimateExchangeRateLabel,
                 })}
               </InfoTooltip>
             </FieldShell>
 
             <CustomOpenRouterModelField
               id="post-processing-custom-openrouter-model"
-              store={customPostProcessingModelStore}
-              selectedModel={selectedCustomPostProcessingModel}
-              invalid={customPostProcessingModelInvalid}
-              onValueChange={() => setCustomPostProcessingModelInvalid(false)}
-              onUse={() => void handleCustomPostProcessingModelUse()}
+              store={ctrl.customPostProcessingModelStore}
+              selectedModel={ctrl.selectedCustomPostProcessingModel}
+              invalid={ctrl.customPostProcessingModelInvalid}
+              onValueChange={() => ctrl.setCustomPostProcessingModelInvalid(false)}
+              onUse={() => void ctrl.handleCustomPostProcessingModelUse()}
             />
 
             <FieldShell
               label={t("Fallback model (OpenRouter)")}
               detail={t("Used through OpenRouter when a direct primary cloud model cannot complete the cleanup.")}
             >
-              <Select
-                value={postProcessingFallbackModel}
-                onValueChange={(value) => void handlePostProcessingFallbackModelChange(value)}
-              >
-                <SelectTrigger className="h-10 bg-white/70 dark:bg-[var(--live-well)]">
-                  {selectedPostProcessingFallbackModelOption ? (
-                    <div className="flex min-w-0 items-center gap-2 text-left">
-                      <ProviderIcon
-                        icon={selectedPostProcessingFallbackModelOption.icon}
-                        label={selectedPostProcessingFallbackModelOption.label}
-                        className="h-5 w-5 rounded"
-                      />
-                      <span className="min-w-0 truncate text-[12px] font-semibold">
-                        {selectedPostProcessingFallbackModelOption.label}
-                      </span>
-                    </div>
-                  ) : (
-                    <SelectValue placeholder={t("Select fallback model")} />
-                  )}
-                </SelectTrigger>
-                <SelectContent className="min-w-[320px]">
-                  {postProcessingFallbackModelOptions.map((option) => {
-                    const requirement = requiredCredentialForLanguageModel(option.value);
-                    const disabledReason = missingCredentialReason(requirement);
-                    return (
-                      <SelectItem key={option.value} value={option.value}>
-                        <span className="flex min-w-0 items-center gap-2 py-0.5">
-                          <ProviderIcon icon={option.icon} label={option.label} className="h-5 w-5 rounded" />
-                          <span className="min-w-0">
-                            <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
-                            <span className="block truncate text-ui-micro leading-3 text-slate-500 dark:text-slate-400">
-                              {option.detail}
-                            </span>
-                            {disabledReason ? (
-                              <span className="mt-0.5 inline-flex w-fit text-ui-micro font-medium leading-3 text-slate-500 dark:text-slate-400">
-                                {disabledReason}
-                              </span>
-                            ) : null}
-                          </span>
-                        </span>
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-              {missingPostProcessingFallbackCredentialRequirement ? (
-                <button
-                  type="button"
-                  onClick={() => openCredentialDialog(missingPostProcessingFallbackCredentialRequirement)}
-                  className="inline-flex w-fit items-center gap-1 rounded-md px-1.5 py-1 text-ui-micro font-medium leading-4 text-slate-600 underline decoration-slate-300 underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-slate-400"
-                >
-                  {t(MISSING_CREDENTIAL_CTA)}
-                </button>
-              ) : null}
+              <CleanupModelSelect
+                value={ctrl.postProcessingFallbackModel}
+                options={ctrl.postProcessingFallbackModelOptions}
+                selected={ctrl.selectedPostProcessingFallbackModelOption}
+                placeholder={t("Select fallback model")}
+                onChange={ctrl.handlePostProcessingFallbackModelChange}
+                missingCredentialReason={missingCredentialReason}
+                openCredentialDialog={ctrl.openCredentialDialog}
+              />
             </FieldShell>
 
             <FieldShell label={t("Live cleanup prompt")}>
               <DraftTextarea
-                store={postProcessingPromptStore}
+                store={ctrl.postProcessingPromptStore}
                 onFocus={(event) => expandPromptTextarea(event.currentTarget, 560)}
                 onChange={(event) => expandPromptTextarea(event.currentTarget, 560)}
                 onBlur={(event) => {
                   event.currentTarget.style.height = "";
-                  void handlePostProcessingPromptBlur();
+                  void ctrl.handlePostProcessingPromptBlur();
                 }}
                 placeholder={defaultPostProcessingPrompt(locale)}
                 className="min-h-[64px] resize-none overflow-hidden break-words bg-white/70 text-sm transition-[height,box-shadow,transform,border-color] duration-300 ease-out focus:-translate-y-0.5 focus:border-blue-300 focus:shadow-[0_18px_45px_-30px_rgba(37,99,235,0.75)] motion-reduce:transform-none motion-reduce:transition-none dark:bg-[var(--live-well)] dark:focus:border-blue-700"
@@ -377,7 +253,7 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
                   size="sm"
                   variant="outline"
                   className="shrink-0"
-                  onClick={handleResetPostProcessingPrompt}
+                  onClick={ctrl.handleResetPostProcessingPrompt}
                   disabled={!postProcessingEnabled}
                 >
                   {t("Reset prompt")}
@@ -396,12 +272,12 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
       detail={t("Controls content and emphasis. Scriber always applies a safe HTML structure for display.")}
     >
       <DraftTextarea
-        store={summarizationPromptStore}
+        store={ctrl.summarizationPromptStore}
         onFocus={(event) => expandPromptTextarea(event.currentTarget, 420)}
         onChange={(event) => expandPromptTextarea(event.currentTarget, 420)}
         onBlur={(event) => {
           event.currentTarget.style.height = "";
-          void handleSummarizationPromptBlur();
+          void ctrl.handleSummarizationPromptBlur();
         }}
         placeholder={t("Summarize the key points, decisions, and action items. Keep it concise and structured.")}
         className="min-h-[60px] resize-none overflow-hidden bg-white/70 text-sm transition-[height,box-shadow,transform,border-color] duration-300 ease-out focus:-translate-y-0.5 focus:border-blue-300 focus:shadow-[0_18px_45px_-30px_rgba(37,99,235,0.75)] motion-reduce:transform-none motion-reduce:transition-none dark:bg-[var(--live-well)] dark:focus:border-blue-700"
@@ -419,19 +295,21 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
           </p>
         </div>
         {selectedOnnxModel ? (
-          <Badge variant={getStatusVariant(selectedOnnxModel.status)}>{getStatusLabel(selectedOnnxModel.status)}</Badge>
+          <Badge variant={ctrl.getStatusVariant(selectedOnnxModel.status)}>
+            {ctrl.getStatusLabel(selectedOnnxModel.status)}
+          </Badge>
         ) : null}
       </div>
 
-      {onnxAvailable === null ? (
+      {ctrl.onnxAvailable === null ? (
         <p className="text-[12px] text-slate-500">{t("Loading local models...")}</p>
-      ) : onnxAvailable === false ? (
-        <p className="text-[12px] leading-4 text-slate-500">{t(onnxMessage || "onnx-asr is not installed.")}</p>
+      ) : ctrl.onnxAvailable === false ? (
+        <p className="text-[12px] leading-4 text-slate-500">{t(ctrl.onnxMessage || "onnx-asr is not installed.")}</p>
       ) : (
         <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <FieldShell label={t("Model")}>
-              <Select value={onnxModel} onValueChange={handleOnnxModelChange}>
+              <Select value={ctrl.onnxModel} onValueChange={ctrl.handleOnnxModelChange}>
                 <SelectTrigger className="h-9">
                   {selectedOnnxModel ? (
                     <span className="min-w-0 truncate text-left text-[12px] font-semibold">
@@ -442,13 +320,13 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
                   )}
                 </SelectTrigger>
                 <SelectContent className="min-w-[320px]">
-                  {onnxModels.map((model) => (
+                  {ctrl.onnxModels.map((model) => (
                     <SelectItem key={model.id} value={model.id} className="py-2">
                       <span className="flex min-w-0 flex-col">
                         <span className="truncate text-[12px] font-semibold leading-4">{model.name}</span>
                         <span className="truncate text-ui-micro leading-3 text-slate-500 dark:text-slate-400">
-                          {formatOnnxRuntime(model.runtime)} ·{" "}
-                          {formatSize(
+                          {ctrl.formatOnnxRuntime(model.runtime)} ·{" "}
+                          {ctrl.formatSize(
                             model.sizeMbByQuantization?.[model.supportedQuantizations?.[0] || ""] ?? model.sizeMb,
                           )}
                         </span>
@@ -459,7 +337,7 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
               </Select>
             </FieldShell>
             <FieldShell label={t("Quantization")}>
-              <Select value={onnxQuantization} onValueChange={handleOnnxQuantizationChange}>
+              <Select value={ctrl.onnxQuantization} onValueChange={ctrl.handleOnnxQuantizationChange}>
                 <SelectTrigger className="h-9">
                   <SelectValue placeholder={t("Select quantization")} />
                 </SelectTrigger>
@@ -481,9 +359,9 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
             <div className="space-y-0.5 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
               <p>{t(selectedOnnxModel.description)}</p>
               <p>
-                {formatOnnxRuntime(selectedOnnxModel.runtime)}
-                {selectedOnnxSize ? ` · ${formatSize(selectedOnnxSize)}` : ""}
-                {selectedOnnxRepo ? ` · ${selectedOnnxRepo}` : ""}
+                {ctrl.formatOnnxRuntime(selectedOnnxModel.runtime)}
+                {ctrl.selectedOnnxSize ? ` · ${ctrl.formatSize(ctrl.selectedOnnxSize)}` : ""}
+                {ctrl.selectedOnnxRepo ? ` · ${ctrl.selectedOnnxRepo}` : ""}
               </p>
             </div>
           ) : null}
@@ -500,12 +378,12 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
           <div className="flex gap-2">
             <Button
               size="sm"
-              onClick={() => selectedOnnxModel && handleOnnxDownload(selectedOnnxModel.id)}
+              onClick={() => selectedOnnxModel && ctrl.handleOnnxDownload(selectedOnnxModel.id)}
               disabled={
                 !selectedOnnxModel ||
                 selectedOnnxModel.status === "downloading" ||
                 selectedOnnxModel.downloaded ||
-                !quantizationSupported
+                !ctrl.quantizationSupported
               }
             >
               <Download className="mr-2 h-4 w-4" />
@@ -514,7 +392,7 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
             <Button
               size="sm"
               variant="outline"
-              onClick={() => selectedOnnxModel && handleOnnxDelete(selectedOnnxModel.id)}
+              onClick={() => selectedOnnxModel && ctrl.handleOnnxDelete(selectedOnnxModel.id)}
               disabled={!selectedOnnxModel?.downloaded || selectedOnnxModel.status === "downloading"}
             >
               <Trash2 className="mr-2 h-4 w-4" />
@@ -539,13 +417,10 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
         <div className="min-w-0">
           <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">{t("Current provider")}</p>
           <div className="mt-1 flex items-center gap-2">
-            <ProviderIcon
-              icon={providerModelOptions.find((option) => option.value === transcriptionModel)?.icon}
-              label={compactTranscriptionModelLabel}
-            />
+            <ProviderIcon icon={selectedProviderModelOption?.icon} label={ctrl.compactTranscriptionModelLabel} />
             <div className="min-w-0">
               <p className="truncate text-[14px] font-semibold text-slate-950 dark:text-slate-100">
-                {compactTranscriptionModelLabel}
+                {ctrl.compactTranscriptionModelLabel}
               </p>
               {selectedProviderModelOption?.model ? (
                 <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
@@ -561,17 +436,17 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
             {t("{{ready}} of {{total}} providers ready", {
-              ready: formatNumber(readyProviderCount),
-              total: formatNumber(providerModelOptions.length),
+              ready: formatNumber(ctrl.readyProviderCount),
+              total: formatNumber(ctrl.providerModelOptions.length),
             })}
           </span>
           <button
             type="button"
-            aria-pressed={showReadyProvidersOnly}
-            onClick={() => setShowReadyProvidersOnly((current) => !current)}
+            aria-pressed={ctrl.showReadyProvidersOnly}
+            onClick={() => ctrl.setShowReadyProvidersOnly((current) => !current)}
             className={cn(
               "neu-nav-item h-9 rounded-xl border border-transparent px-3 text-[11px] font-semibold outline-none transition-[background-color,color,box-shadow,transform] active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-blue-500/60",
-              showReadyProvidersOnly
+              ctrl.showReadyProvidersOnly
                 ? "neu-nav-active text-foreground"
                 : "text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100",
             )}
@@ -583,7 +458,7 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
 
       <div className="space-y-2.5">
         <div className="space-y-2.5">
-          {displayedProviderGroups.map((group) => (
+          {ctrl.displayedProviderGroups.map((group) => (
             <div
               key={group.key}
               role="radiogroup"
@@ -597,21 +472,15 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
                 </div>
               </div>
               <div className="grid gap-x-2 gap-y-1 sm:grid-cols-2">
-                {group.items.map((option) => {
-                  const requirement = requiredCredentialForTranscriptionModel(option.value);
-                  const disabledReason = missingCredentialReason(requirement);
-                  return (
-                    <ProviderChoice
-                      key={option.value}
-                      option={option}
-                      selected={transcriptionModel === option.value}
-                      disabled={Boolean(disabledReason)}
-                      disabledReason={disabledReason}
-                      onCredentialAction={() => openCredentialDialog(requirement)}
-                      onSelect={() => void handleTranscriptionModelChange(option.value)}
-                    />
-                  );
-                })}
+                {group.items.map((option) => (
+                  <ModelChoice
+                    key={option.value}
+                    option={option}
+                    selected={ctrl.transcriptionModel === option.value}
+                    disabledReason={missingCredentialReason(requiredCredentialForTranscriptionModel(option.value))}
+                    onSelect={ctrl.handleTranscriptionModelChange}
+                  />
+                ))}
               </div>
               {group.key === "local" && activeLocalModelSettings ? (
                 <div className="mt-2 border-t border-slate-200/80 pt-2 dark:border-[var(--workspace-border)]">
@@ -627,7 +496,7 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
           </p>
           <p className="mt-0.5">
             {t("Euro estimates use a fixed rate of {{rate}}. Provider prices may change.", {
-              rate: estimateExchangeRateLabel,
+              rate: ctrl.estimateExchangeRateLabel,
             })}
           </p>
         </InfoTooltip>
@@ -635,321 +504,320 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
     </SectionPanel>
   );
 
-
   return (
     <>
-        <SectionPanel
-          id="settings-transcription"
-          title={t("Transcription")}
-          description={t("Control how audio is captured and how the recording hotkey behaves.")}
-          icon={Mic}
-        >
-          <div className="space-y-3">
-            <SettingsSubsection
-              title={t("App behavior")}
-              description={t("Choose startup and diagnostic preferences.")}
-              icon={Shield}
-            >
-              {autostartAvailable && (
-                <SettingLine
-                  label={t("Start with Windows")}
-                  description={t("Launch Scriber when you log in.")}
-                  className="py-0"
-                >
-                  <Switch checked={autostartEnabled} onCheckedChange={handleAutostartChange} />
-                </SettingLine>
-              )}
-              <SettingLine label={t("Diagnostic logging")} description={t("Record local logs for troubleshooting.")}>
-                <div className="flex items-center gap-2">
-                  <InfoTooltip label={t("Diagnostic logging")} compact>
-                    {t(
-                      "When disabled, Scriber stops recording diagnostic logs in the app and backend. Existing logs are kept. You can turn logging back on whenever you need to investigate a problem.",
-                    )}
-                  </InfoTooltip>
-                  <Switch
-                    checked={diagnosticLoggingEnabled}
-                    onCheckedChange={(enabled) => void handleDiagnosticLoggingChange(enabled)}
-                    disabled={diagnosticLoggingSaving}
-                    aria-busy={diagnosticLoggingSaving}
-                    aria-label={t("Record diagnostic logs")}
-                  />
-                </div>
+      <SectionPanel
+        id="settings-transcription"
+        title={t("Transcription")}
+        description={t("Control how audio is captured and how the recording hotkey behaves.")}
+        icon={Mic}
+      >
+        <div className="space-y-3">
+          <SettingsSubsection
+            title={t("App behavior")}
+            description={t("Choose startup and diagnostic preferences.")}
+            icon={Shield}
+          >
+            {ctrl.autostartAvailable && (
+              <SettingLine
+                label={t("Start with Windows")}
+                description={t("Launch Scriber when you log in.")}
+                className="py-0"
+              >
+                <Switch checked={ctrl.autostartEnabled} onCheckedChange={ctrl.handleAutostartChange} />
               </SettingLine>
-            </SettingsSubsection>
+            )}
+            <SettingLine label={t("Diagnostic logging")} description={t("Record local logs for troubleshooting.")}>
+              <div className="flex items-center gap-2">
+                <InfoTooltip label={t("Diagnostic logging")} compact>
+                  {t(
+                    "When disabled, Scriber stops recording diagnostic logs in the app and backend. Existing logs are kept. You can turn logging back on whenever you need to investigate a problem.",
+                  )}
+                </InfoTooltip>
+                <Switch
+                  checked={ctrl.diagnosticLoggingEnabled}
+                  onCheckedChange={(enabled) => void ctrl.handleDiagnosticLoggingChange(enabled)}
+                  disabled={ctrl.diagnosticLoggingSaving}
+                  aria-busy={ctrl.diagnosticLoggingSaving}
+                  aria-label={t("Record diagnostic logs")}
+                />
+              </div>
+            </SettingLine>
+          </SettingsSubsection>
 
-            <SettingsSubsection
-              title={t("Microphone input")}
-              description={t("Choose the active device and keep capture warm when low latency matters.")}
-              icon={Mic}
-            >
-              <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
-                <SettingLine label={t("Input device")} description={t("Select the active microphone.")}>
-                  <div className={cn("mic-device-dropdown w-full", isMicDropdownOpen && "is-open")}>
-                    <button
-                      type="button"
-                      className="mic-device-dropdown-header"
-                      onClick={() => setIsMicDropdownOpen((prev) => !prev)}
-                      aria-label={t("Select input device")}
-                      aria-expanded={isMicDropdownOpen}
-                      aria-controls="mic-device-dropdown-tray"
-                    >
-                      <span className="mic-device-dropdown-header-info">
-                        <span className={cn("mic-device-dropdown-selected-text", hasSelectedMic && "is-selected")}>
-                          {selectedMicLabel || t("Select a device...")}
-                        </span>
+          <SettingsSubsection
+            title={t("Microphone input")}
+            description={t("Choose the active device and keep capture warm when low latency matters.")}
+            icon={Mic}
+          >
+            <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
+              <SettingLine label={t("Input device")} description={t("Select the active microphone.")}>
+                <div className={cn("mic-device-dropdown w-full", isMicDropdownOpen && "is-open")}>
+                  <button
+                    type="button"
+                    className="mic-device-dropdown-header"
+                    onClick={() => ctrl.setIsMicDropdownOpen((prev) => !prev)}
+                    aria-label={t("Select input device")}
+                    aria-expanded={isMicDropdownOpen}
+                    aria-controls="mic-device-dropdown-tray"
+                  >
+                    <span className="mic-device-dropdown-header-info">
+                      <span className={cn("mic-device-dropdown-selected-text", ctrl.hasSelectedMic && "is-selected")}>
+                        {ctrl.selectedMicLabel || t("Select a device...")}
                       </span>
-                      <ChevronDown className="mic-device-dropdown-chevron" />
-                    </button>
+                    </span>
+                    <ChevronDown className="mic-device-dropdown-chevron" />
+                  </button>
 
-                    <div
-                      id="mic-device-dropdown-tray"
-                      className="mic-device-dropdown-tray"
-                      aria-hidden={!isMicDropdownOpen}
-                    >
-                      <div className="mic-device-dropdown-content">
-                        <div className="mic-device-dropdown-tray-inner">
-                          <div className="mic-device-list">
-                            {inputDevices.length === 0 ? (
-                              <div className="px-2 py-2 text-sm text-muted-foreground">{t("Loading devices...")}</div>
-                            ) : (
-                              inputDevices.map((device, index) => {
-                                const deviceValue = device.deviceId || `device-${index}`;
-                                const deviceLabel =
-                                  deviceValue === "default"
-                                    ? t("Default microphone")
-                                    : device.label || t("Device {{number}}", { number: formatNumber(index + 1) });
-                                const micInputId = `mic-device-${index}`;
-                                const favoriteInputId = `favorite-mic-${index}`;
-                                const isSelected = selectedDeviceId === deviceValue;
-                                const isFavorite = favoriteMic === deviceValue;
-                                return (
-                                  <div
-                                    key={`${deviceValue}-${index}`}
-                                    className={cn(
-                                      "mic-device-item",
-                                      isSelected && "is-selected",
-                                      isFavorite && "is-favorite",
-                                    )}
-                                  >
-                                    <div className="mic-device-row-waves" aria-hidden="true">
-                                      <div className="mic-device-wave-row" />
-                                    </div>
-                                    <input
-                                      type="radio"
-                                      id={micInputId}
-                                      name="mic-input-device"
-                                      className="mic-device-radio sr-only"
-                                      checked={isSelected}
-                                      onChange={() => handleMicDeviceSelectFromDropdown(deviceValue)}
-                                      aria-label={t("Select microphone {{microphone}}", { microphone: deviceLabel })}
-                                    />
-                                    <label htmlFor={micInputId} className="mic-device-label">
-                                      <span className="mic-device-name">{deviceLabel}</span>
-                                      <svg className="mic-device-check" viewBox="0 0 24 24" aria-hidden="true">
-                                        <path d="M 4 12 L 10 18 L 20 6" />
-                                      </svg>
-                                    </label>
-                                    <div className="mic-device-divider" aria-hidden="true" />
-                                    <input
-                                      type="checkbox"
-                                      id={favoriteInputId}
-                                      className="mic-device-star-radio sr-only"
-                                      checked={isFavorite}
-                                      onChange={() => handleSetFavoriteMic(deviceValue)}
-                                      aria-label={
-                                        isFavorite
-                                          ? t("Remove {{microphone}} from favorites", { microphone: deviceLabel })
-                                          : t("Set {{microphone}} as favorite", { microphone: deviceLabel })
-                                      }
-                                    />
-                                    <label
-                                      htmlFor={favoriteInputId}
-                                      className="mic-device-star-label"
-                                      title={isFavorite ? t("Remove from favorites") : t("Set as favorite")}
-                                    >
-                                      <svg className="mic-device-star" viewBox="0 0 24 24" aria-hidden="true">
-                                        <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />
-                                      </svg>
-                                    </label>
+                  <div
+                    id="mic-device-dropdown-tray"
+                    className="mic-device-dropdown-tray"
+                    aria-hidden={!isMicDropdownOpen}
+                  >
+                    <div className="mic-device-dropdown-content">
+                      <div className="mic-device-dropdown-tray-inner">
+                        <div className="mic-device-list">
+                          {ctrl.inputDevices.length === 0 ? (
+                            <div className="px-2 py-2 text-sm text-muted-foreground">{t("Loading devices...")}</div>
+                          ) : (
+                            ctrl.inputDevices.map((device, index) => {
+                              const deviceValue = device.deviceId || `device-${index}`;
+                              const deviceLabel =
+                                deviceValue === "default"
+                                  ? t("Default microphone")
+                                  : device.label || t("Device {{number}}", { number: formatNumber(index + 1) });
+                              const micInputId = `mic-device-${index}`;
+                              const favoriteInputId = `favorite-mic-${index}`;
+                              const isSelected = ctrl.selectedDeviceId === deviceValue;
+                              const isFavorite = ctrl.favoriteMic === deviceValue;
+                              return (
+                                <div
+                                  key={`${deviceValue}-${index}`}
+                                  className={cn(
+                                    "mic-device-item",
+                                    isSelected && "is-selected",
+                                    isFavorite && "is-favorite",
+                                  )}
+                                >
+                                  <div className="mic-device-row-waves" aria-hidden="true">
+                                    <div className="mic-device-wave-row" />
                                   </div>
-                                );
-                              })
-                            )}
-                          </div>
+                                  <input
+                                    type="radio"
+                                    id={micInputId}
+                                    name="mic-input-device"
+                                    className="mic-device-radio sr-only"
+                                    checked={isSelected}
+                                    onChange={() => ctrl.handleMicDeviceSelectFromDropdown(deviceValue)}
+                                    aria-label={t("Select microphone {{microphone}}", { microphone: deviceLabel })}
+                                  />
+                                  <label htmlFor={micInputId} className="mic-device-label">
+                                    <span className="mic-device-name">{deviceLabel}</span>
+                                    <svg className="mic-device-check" viewBox="0 0 24 24" aria-hidden="true">
+                                      <path d="M 4 12 L 10 18 L 20 6" />
+                                    </svg>
+                                  </label>
+                                  <div className="mic-device-divider" aria-hidden="true" />
+                                  <input
+                                    type="checkbox"
+                                    id={favoriteInputId}
+                                    className="mic-device-star-radio sr-only"
+                                    checked={isFavorite}
+                                    onChange={() => ctrl.handleSetFavoriteMic(deviceValue)}
+                                    aria-label={
+                                      isFavorite
+                                        ? t("Remove {{microphone}} from favorites", { microphone: deviceLabel })
+                                        : t("Set {{microphone}} as favorite", { microphone: deviceLabel })
+                                    }
+                                  />
+                                  <label
+                                    htmlFor={favoriteInputId}
+                                    className="mic-device-star-label"
+                                    title={isFavorite ? t("Remove from favorites") : t("Set as favorite")}
+                                  >
+                                    <svg className="mic-device-star" viewBox="0 0 24 24" aria-hidden="true">
+                                      <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />
+                                    </svg>
+                                  </label>
+                                </div>
+                              );
+                            })
+                          )}
                         </div>
                       </div>
                     </div>
                   </div>
-                </SettingLine>
+                </div>
+              </SettingLine>
 
-                {favoriteMic && (
-                  <div className="flex items-center gap-1.5 py-2 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                    <Star className="h-3 w-3 fill-current" />
-                    {t("Favorite microphone is used automatically when connected.")}
-                  </div>
+              {ctrl.favoriteMic && (
+                <div className="flex items-center gap-1.5 py-2 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  <Star className="h-3 w-3 fill-current" />
+                  {t("Favorite microphone is used automatically when connected.")}
+                </div>
+              )}
+
+              <SettingLine
+                label={t("Mic always on")}
+                description={t(
+                  "Keep the microphone ready for faster dictation. Recognized webcam microphones are released between recordings.",
                 )}
+              >
+                <Switch checked={ctrl.micAlwaysOn} onCheckedChange={ctrl.handleMicAlwaysOnChange} />
+              </SettingLine>
+            </div>
+          </SettingsSubsection>
 
+          <SettingsSubsection
+            title={t("Recording control")}
+            description={t("Configure the main hotkey, trigger mode, and recording overlay.")}
+            icon={Keyboard}
+          >
+            <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
+              <SettingLine label={t("Recording mode")} description={t("Choose how the hotkey behaves.")}>
+                <ToggleGroup
+                  type="single"
+                  value={ctrl.recordingMode}
+                  onValueChange={(value) => value && void ctrl.handleRecordingModeChange(value)}
+                  className="grid w-[220px] max-w-full grid-cols-2 rounded-lg bg-slate-100 p-1 dark:bg-[var(--live-well)]"
+                >
+                  <ToggleGroupItem
+                    value="start_stop"
+                    className="h-8 rounded-md text-[11px] data-[state=on]:bg-white data-[state=on]:text-blue-700 data-[state=on]:shadow-sm dark:data-[state=on]:bg-slate-800"
+                  >
+                    <ToggleLeft className="h-4 w-4" />
+                    {t("Toggle")}
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="press_hold"
+                    className="h-8 rounded-md text-[11px] data-[state=on]:bg-white data-[state=on]:text-blue-700 data-[state=on]:shadow-sm dark:data-[state=on]:bg-slate-800"
+                  >
+                    <Mic className="h-4 w-4" />
+                    {t("Push-to-talk")}
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              </SettingLine>
+
+              <SettingLine
+                label={t("Silero voice detection")}
+                description={
+                  sileroDisabledForSelectedProvider
+                    ? t(
+                        "Native realtime streams do not need local Silero segmentation. The provider stream or recording stop controls finalization.",
+                      )
+                    : t(
+                        "Optional. Detect pauses for segmented and async transcription. When off, Silero is not loaded and the recording is transcribed as one continuous segment.",
+                      )
+                }
+              >
+                <Switch
+                  checked={sileroDisabledForSelectedProvider ? false : ctrl.segmentSpeechWithVad}
+                  disabled={ctrl.segmentSpeechWithVadSaving || sileroDisabledForSelectedProvider}
+                  aria-busy={ctrl.segmentSpeechWithVadSaving}
+                  onCheckedChange={ctrl.handleSegmentSpeechWithVadChange}
+                />
+              </SettingLine>
+
+              <LiveMicAutoStopSettings
+                enabled={ctrl.micAutoStopEnabled}
+                silenceSeconds={ctrl.micAutoStopSilenceSeconds}
+                saving={ctrl.micAutoStopSaving}
+                onChange={ctrl.handleMicAutoStopChange}
+              />
+
+              <SettingLine label={t("Global hotkey")} description={t("Shortcut to start or stop recording.")}>
+                <HotkeyCaptureDialog
+                  open={ctrl.isRecordingHotkey}
+                  onOpenChange={ctrl.setIsRecordingHotkey}
+                  value={hotkey}
+                  captureRef={ctrl.hotkeyCaptureRef}
+                  title={t("Record hotkey")}
+                  description={t("Press the key combination you want to use as a shortcut.")}
+                  captureAriaLabel={t("Hotkey capture area")}
+                  onSave={() => void ctrl.handleSaveHotkey()}
+                />
+              </SettingLine>
+
+              {isTauriRuntime() && (
                 <SettingLine
-                  label={t("Mic always on")}
+                  label={t("Local dictation in Remote Desktop (experimental)")}
                   description={t(
-                    "Keep the microphone ready for faster dictation. Recognized webcam microphones are released between recordings.",
+                    "Windows: keep dictation hotkeys local in the classic Remote Desktop client, including full screen. Enable clipboard sharing to paste into the remote text field. Requires a modifier with a letter, digit, function key, Space, Enter, Tab or Escape.",
                   )}
                 >
-                  <Switch checked={micAlwaysOn} onCheckedChange={handleMicAlwaysOnChange} />
-                </SettingLine>
-              </div>
-            </SettingsSubsection>
-
-            <SettingsSubsection
-              title={t("Recording control")}
-              description={t("Configure the main hotkey, trigger mode, and recording overlay.")}
-              icon={Keyboard}
-            >
-              <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
-                <SettingLine label={t("Recording mode")} description={t("Choose how the hotkey behaves.")}>
-                  <ToggleGroup
-                    type="single"
-                    value={recordingMode}
-                    onValueChange={(value) => value && void handleRecordingModeChange(value)}
-                    className="grid w-[220px] max-w-full grid-cols-2 rounded-lg bg-slate-100 p-1 dark:bg-[var(--live-well)]"
-                  >
-                    <ToggleGroupItem
-                      value="start_stop"
-                      className="h-8 rounded-md text-[11px] data-[state=on]:bg-white data-[state=on]:text-blue-700 data-[state=on]:shadow-sm dark:data-[state=on]:bg-slate-800"
-                    >
-                      <ToggleLeft className="h-4 w-4" />
-                      {t("Toggle")}
-                    </ToggleGroupItem>
-                    <ToggleGroupItem
-                      value="press_hold"
-                      className="h-8 rounded-md text-[11px] data-[state=on]:bg-white data-[state=on]:text-blue-700 data-[state=on]:shadow-sm dark:data-[state=on]:bg-slate-800"
-                    >
-                      <Mic className="h-4 w-4" />
-                      {t("Push-to-talk")}
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-                </SettingLine>
-
-                <SettingLine
-                  label={t("Silero voice detection")}
-                  description={
-                    sileroDisabledForSelectedProvider
-                      ? t(
-                          "Native realtime streams do not need local Silero segmentation. The provider stream or recording stop controls finalization.",
-                        )
-                      : t(
-                          "Optional. Detect pauses for segmented and async transcription. When off, Silero is not loaded and the recording is transcribed as one continuous segment.",
-                        )
-                  }
-                >
                   <Switch
-                    checked={sileroDisabledForSelectedProvider ? false : segmentSpeechWithVad}
-                    disabled={segmentSpeechWithVadSaving || sileroDisabledForSelectedProvider}
-                    aria-busy={segmentSpeechWithVadSaving}
-                    onCheckedChange={handleSegmentSpeechWithVadChange}
+                    checked={ctrl.remoteDesktopHotkeys}
+                    disabled={ctrl.remoteDesktopHotkeysSaving}
+                    aria-label={t("Local dictation in Remote Desktop (experimental)")}
+                    onCheckedChange={(enabled) => void ctrl.handleRemoteDesktopHotkeysChange(enabled)}
                   />
                 </SettingLine>
+              )}
 
-                <LiveMicAutoStopSettings
-                  enabled={micAutoStopEnabled}
-                  silenceSeconds={micAutoStopSilenceSeconds}
-                  saving={micAutoStopSaving}
-                  onChange={handleMicAutoStopChange}
-                />
-
-                <SettingLine label={t("Global hotkey")} description={t("Shortcut to start or stop recording.")}>
-                  <HotkeyCaptureDialog
-                    open={isRecordingHotkey}
-                    onOpenChange={setIsRecordingHotkey}
-                    value={hotkey}
-                    captureRef={hotkeyCaptureRef}
-                    title={t("Record hotkey")}
-                    description={t("Press the key combination you want to use as a shortcut.")}
-                    captureAriaLabel={t("Hotkey capture area")}
-                    onSave={() => void handleSaveHotkey()}
-                  />
-                </SettingLine>
-
-                {isTauriRuntime() && (
-                  <SettingLine
-                    label={t("Local dictation in Remote Desktop (experimental)")}
-                    description={t(
-                      "Windows: keep dictation hotkeys local in the classic Remote Desktop client, including full screen. Enable clipboard sharing to paste into the remote text field. Requires a modifier with a letter, digit, function key, Space, Enter, Tab or Escape.",
-                    )}
-                  >
-                    <Switch
-                      checked={remoteDesktopHotkeys}
-                      disabled={remoteDesktopHotkeysSaving}
-                      aria-label={t("Local dictation in Remote Desktop (experimental)")}
-                      onCheckedChange={(enabled) => void handleRemoteDesktopHotkeysChange(enabled)}
-                    />
-                  </SettingLine>
-                )}
-
-                <div className="space-y-2.5 py-3">
-                  <div className="flex items-center gap-1">
-                    <Label className="text-[13px] font-semibold text-slate-950 dark:text-slate-100">
-                      {t("Overlay visualization")}
-                    </Label>
-                    <InfoTooltip label={t("Overlay visualization")} compact>
-                      {t("Choose how microphone activity appears in the recording overlay.")}
-                    </InfoTooltip>
-                  </div>
-                  <ToggleGroup
-                    type="single"
-                    value={overlayVisualizerStyle}
-                    onValueChange={(value) => value && void handleOverlayVisualizerStyleChange(value)}
-                    disabled={overlayVisualizerStyleSaving}
-                    aria-busy={overlayVisualizerStyleSaving}
-                    aria-label={t("Overlay visualization style")}
-                    className="grid w-full grid-cols-1 gap-2 sm:grid-cols-3"
-                  >
-                    <ToggleGroupItem
-                      value="bars"
-                      className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
-                    >
-                      <BarChart3 className="h-4 w-4" />
-                      {t("Bars")}
-                    </ToggleGroupItem>
-                    <ToggleGroupItem
-                      value="energy_wave"
-                      className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
-                    >
-                      <Sparkles className="h-4 w-4" />
-                      {t("Energy wave")}
-                    </ToggleGroupItem>
-                    <ToggleGroupItem
-                      value="blue_flame"
-                      className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
-                    >
-                      <Flame className="h-4 w-4" />
-                      {t("Blue flame")}
-                    </ToggleGroupItem>
-                  </ToggleGroup>
+              <div className="space-y-2.5 py-3">
+                <div className="flex items-center gap-1">
+                  <Label className="text-[13px] font-semibold text-slate-950 dark:text-slate-100">
+                    {t("Overlay visualization")}
+                  </Label>
+                  <InfoTooltip label={t("Overlay visualization")} compact>
+                    {t("Choose how microphone activity appears in the recording overlay.")}
+                  </InfoTooltip>
                 </div>
-
-                <VisualizerBarCountSetting
-                  initialCount={initialVisualizerBarCount}
-                  overlayStyle={overlayVisualizerStyle}
-                  onSave={(count) => updateSettings({ visualizerBarCount: count })}
-                />
+                <ToggleGroup
+                  type="single"
+                  value={ctrl.overlayVisualizerStyle}
+                  onValueChange={(value) => value && void ctrl.handleOverlayVisualizerStyleChange(value)}
+                  disabled={ctrl.overlayVisualizerStyleSaving}
+                  aria-busy={ctrl.overlayVisualizerStyleSaving}
+                  aria-label={t("Overlay visualization style")}
+                  className="grid w-full grid-cols-1 gap-2 sm:grid-cols-3"
+                >
+                  <ToggleGroupItem
+                    value="bars"
+                    className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
+                  >
+                    <BarChart3 className="h-4 w-4" />
+                    {t("Bars")}
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="energy_wave"
+                    className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
+                  >
+                    <Sparkles className="h-4 w-4" />
+                    {t("Energy wave")}
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="blue_flame"
+                    className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
+                  >
+                    <Flame className="h-4 w-4" />
+                    {t("Blue flame")}
+                  </ToggleGroupItem>
+                </ToggleGroup>
               </div>
-            </SettingsSubsection>
 
-            <SettingsSubsection
-              title={t("Transcript context")}
-              description={t("Give providers and summaries the domain terms and summary behavior they need.")}
-              icon={FileText}
-            >
-              <div className="grid gap-3">
-                {customVocabularySettings}
-                {summarizationPromptSettings}
-              </div>
-            </SettingsSubsection>
+              <VisualizerBarCountSetting
+                initialCount={ctrl.initialVisualizerBarCount}
+                overlayStyle={ctrl.overlayVisualizerStyle}
+                onSave={(count) => ctrl.updateSettings({ visualizerBarCount: count })}
+              />
+            </div>
+          </SettingsSubsection>
 
-            {livePostProcessingSettings}
-          </div>
-        </SectionPanel>
+          <SettingsSubsection
+            title={t("Transcript context")}
+            description={t("Give providers and summaries the domain terms and summary behavior they need.")}
+            icon={FileText}
+          >
+            <div className="grid gap-3">
+              {customVocabularySettings}
+              {summarizationPromptSettings}
+            </div>
+          </SettingsSubsection>
+
+          {livePostProcessingSettings}
+        </div>
+      </SectionPanel>
 
       {speechToTextProviderPanel}
     </>

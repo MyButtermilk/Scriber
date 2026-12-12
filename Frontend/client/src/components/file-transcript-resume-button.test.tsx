@@ -8,7 +8,7 @@ import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 
 function mount() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

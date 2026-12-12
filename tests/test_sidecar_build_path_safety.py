@@ -47,26 +47,6 @@ def _run_sidecar(repo: Path, dist_root: Path) -> subprocess.CompletedProcess[str
     )
 
 
-def _create_directory_reparse_point(link: Path, target: Path) -> None:
-    try:
-        os.symlink(target, link, target_is_directory=True)
-        return
-    except NotImplementedError, OSError:
-        pass
-    cmd = shutil.which("cmd.exe")
-    if not cmd:
-        pytest.skip("directory symlinks and Windows junctions are unavailable")
-    result = subprocess.run(
-        [cmd, "/d", "/c", "mklink", "/J", str(link), str(target)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if result.returncode != 0 or not link.exists():
-        pytest.skip(f"directory symlinks and junctions are unavailable: {result.stderr}")
-
-
 @pytest.mark.skipif(os.name != "nt", reason="Windows sidecar build path semantics")
 def test_sidecar_rejects_a_repo_prefix_sibling(tmp_path: Path) -> None:
     repo = tmp_path / "Scriber"
@@ -82,13 +62,13 @@ def test_sidecar_rejects_a_repo_prefix_sibling(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reparse-point behavior")
-def test_sidecar_rejects_a_reparse_ancestor_before_writing(tmp_path: Path) -> None:
+def test_sidecar_rejects_a_reparse_ancestor_before_writing(tmp_path: Path, create_directory_link) -> None:
     repo = tmp_path / "Scriber"
     external = tmp_path / "external"
     repo.mkdir()
     external.mkdir()
     _minimal_repo(repo)
-    _create_directory_reparse_point(repo / "build-link", external)
+    create_directory_link(repo / "build-link", external)
 
     completed = _run_sidecar(repo, repo / "build-link" / "dist")
 

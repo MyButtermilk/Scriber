@@ -24,8 +24,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useToast } from "@/hooks/use-toast";
-import { memo, useState, useEffect, useRef, useCallback, useDeferredValue, useMemo } from "react";
+import { toast } from "@/hooks/use-toast";
+import { type MouseEvent, memo, useState, useEffect, useRef, useCallback, useDeferredValue, useMemo } from "react";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import ReactMarkdown from "react-markdown";
@@ -36,7 +36,7 @@ import { SummaryTableOfContents, TranscriptSummaryDocument } from "@/components/
 import { TranscriptStopButton } from "@/components/transcript-stop-button";
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
 import { useAppScrollContainerRef } from "@/contexts/AppScrollContainerContext";
-import { useTranscriptAutoRefresh } from "@/hooks/use-transcript-auto-refresh";
+import { useWebSocketContext } from "@/contexts/WebSocketContext";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
   extractFailureMessage,
@@ -104,39 +104,7 @@ async function openYoutubeSourceUrl(url: string): Promise<void> {
   }
 }
 
-function localizedProcessingStep(
-  value: string | null | undefined,
-  fallback: string,
-  t: ReturnType<typeof useI18n>["t"],
-  formatNumber: ReturnType<typeof useI18n>["formatNumber"],
-): string {
-  const source = String(value || fallback).trim();
-  const retryMatch = /^Retrying in ([\d.,]+)s \((\d+)\/(\d+)\)$/.exec(source);
-  if (retryMatch) {
-    const seconds = Number(retryMatch[1].replace(",", "."));
-    return t("Retrying in {{seconds}}s ({{attempt}}/{{total}})", {
-      seconds: Number.isFinite(seconds) ? formatNumber(seconds, { maximumFractionDigits: 2 }) : retryMatch[1],
-      attempt: formatNumber(Number(retryMatch[2])),
-      total: formatNumber(Number(retryMatch[3])),
-    });
-  }
-
-  const downloadMatch = /^Downloading\.\.\.\s+([\d.,]+)%(.*)$/.exec(source);
-  if (downloadMatch) {
-    const percentage = Number(downloadMatch[1].replace(",", "."));
-    const formattedPercentage = Number.isFinite(percentage)
-      ? formatNumber(percentage / 100, { style: "percent", maximumFractionDigits: 1 })
-      : `${downloadMatch[1]}%`;
-    const technicalSuffix = downloadMatch[2].replace(" • ETA ", ` • ${t("ETA")} `);
-    return `${t("Downloading… {{percent}}", { percent: formattedPercentage })}${technicalSuffix}`;
-  }
-
-  if (source.startsWith("Error: ")) {
-    return `${t("Error")}: ${source.slice("Error: ".length)}`;
-  }
-  return t(source);
-}
-
+import { localizedProcessingStep } from "@/lib/transcript-processing";
 import {
   TranscriptBlocksView,
   TranscriptFindBar,
@@ -235,7 +203,6 @@ function SummarizeButton({
   label?: string;
 }) {
   const [isSummarizing, setIsSummarizing] = useState(false);
-  const { toast } = useToast();
   const { t } = useI18n();
 
   const handleSummarize = async () => {
@@ -279,15 +246,50 @@ function SummarizeButton({
   );
 }
 
+function useCopyFeedback(content: string, description: string) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const pending = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
+
+  useEffect(
+    () => () => {
+      pending.current = false;
+      window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  async function copy() {
+    if (pending.current) return;
+    pending.current = true;
+    try {
+      await navigator.clipboard.writeText(content);
+      if (!pending.current) return;
+      setCopied(true);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 2000);
+      toast({ title: t("Copied to Clipboard"), description, duration: 2000 });
+    } catch {
+      if (!pending.current) return;
+      setCopied(false);
+      toast({
+        title: t("Copy failed"),
+        description: t("Scriber could not access the clipboard."),
+        variant: "destructive",
+      });
+    } finally {
+      pending.current = false;
+    }
+  }
+
+  return { copy, copied };
+}
+
 export default function TranscriptDetail() {
   const { id } = useParams();
   const [, setLocation] = useLocation();
-  const { toast } = useToast();
   const { formatDate, formatLegacyDate, formatNumber, localeTag, t } = useI18n();
-  const [copied, setCopied] = useState(false);
-  const [copiedSummary, setCopiedSummary] = useState(false);
-  const copyResetTimerRef = useRef<number | null>(null);
-  const summaryCopyResetTimerRef = useRef<number | null>(null);
   const mainScrollRef = useAppScrollContainerRef();
   const summaryScrollRef = useRef<HTMLDivElement | null>(null);
   const isMobile = useIsMobile();
@@ -295,9 +297,7 @@ export default function TranscriptDetail() {
   const detailActive = useRef(true);
   const [isExporting, setIsExporting] = useState(false);
   const queryClient = useQueryClient();
-  const { isWsConnected } = useTranscriptAutoRefresh({
-    transcriptId: id,
-  });
+  const { isConnected: isWsConnected } = useWebSocketContext();
 
   const transcriptQuery = useQuery<TranscriptDetailResponse>({
     queryKey: ["/api/transcripts", id],
@@ -422,17 +422,16 @@ export default function TranscriptDetail() {
     () => (summaryFormat === "html" ? prepareSummaryHtml(summarySource) : { html: "", outline: [], plainText: "" }),
     [summaryFormat, summarySource],
   );
-  const summaryMarkdown = useMemo(() => normalizeSummaryMarkdown(summarySource), [summarySource]);
-  const summaryCopyText = summaryFormat === "html" ? preparedSummaryHtml.plainText : summaryMarkdown;
+  const summaryCopyText = useMemo(
+    () => (summaryFormat === "html" ? preparedSummaryHtml.plainText : normalizeSummaryMarkdown(summarySource)),
+    [summaryFormat, preparedSummaryHtml, summarySource],
+  );
   const hasSummary = summarySource.length > 0;
   const isFailedTranscript = transcript.status === "failed";
   const failedContentLooksLikeErrorOnly = isFailureOnlyContent(transcript.status, transcript.content);
   const transcriptContent = failedContentLooksLikeErrorOnly ? "" : String(transcript.content || "");
-  const hasExportableContent = !failedContentLooksLikeErrorOnly && Boolean(transcriptContent.trim() || hasSummary);
-  const transcriptWordCount = useMemo(
-    () => transcriptContent.trim().split(/\s+/).filter(Boolean).length,
-    [transcriptContent],
-  );
+  const transcriptWordCount = useMemo(() => transcriptContent.match(/\S+/g)?.length ?? 0, [transcriptContent]);
+  const hasExportableContent = !failedContentLooksLikeErrorOnly && (transcriptWordCount > 0 || hasSummary);
   const summaryStatus = String(transcript?.summaryStatus || (hasSummary ? "completed" : "idle")).toLowerCase();
   const summaryStepLower = String(transcript?.step || "").toLowerCase();
   const updatedAtMs = Date.parse(String(transcript?.updatedAt || ""));
@@ -452,13 +451,12 @@ export default function TranscriptDetail() {
   const showHeaderSummaryAction =
     canSummarize && (!hasSummary || isSummaryStepStale) && !isSummaryInProgress && !isSummaryFailed;
   const isFailedYoutubeTranscript = transcript?.status === "failed" && transcript?.type === "youtube";
-  const rawFailureMessage = useMemo(
-    () =>
-      transcript.type === "mic" && !failedContentLooksLikeErrorOnly
-        ? String(transcript.step || "")
-        : extractFailureMessage(String(transcript.content || ""), String(transcript.step || "")),
-    [failedContentLooksLikeErrorOnly, transcript.content, transcript.step, transcript.type],
-  );
+  const rawFailureMessage = useMemo(() => {
+    if (!isFailedTranscript) return "";
+    const step = String(transcript.step || "");
+    if (transcript.type === "mic" && !failedContentLooksLikeErrorOnly) return step;
+    return extractFailureMessage(String(transcript.content || ""), step);
+  }, [isFailedTranscript, failedContentLooksLikeErrorOnly, transcript.content, transcript.step, transcript.type]);
   const failedMessage = useMemo(
     () => (isFailedTranscript ? t(friendlyRequestMessage(rawFailureMessage, t("Transcription failed."))) : ""),
     [isFailedTranscript, rawFailureMessage, t],
@@ -532,7 +530,6 @@ export default function TranscriptDetail() {
     queryClient,
     setLocation,
     t,
-    toast,
     transcript?.sourceUrl,
     transcript?.title,
     transcript?.channel,
@@ -544,66 +541,11 @@ export default function TranscriptDetail() {
     detailActive.current = true;
     return () => {
       detailActive.current = false;
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-      }
-      if (summaryCopyResetTimerRef.current !== null) {
-        window.clearTimeout(summaryCopyResetTimerRef.current);
-      }
     };
   }, []);
 
-  const handleCopyTranscript = useCallback(async () => {
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error(t("Clipboard API unavailable"));
-      }
-      await navigator.clipboard.writeText(transcriptContent);
-      setCopied(true);
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-      }
-      copyResetTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
-      toast({
-        title: t("Copied to Clipboard"),
-        description: t("Transcript content has been copied."),
-        duration: 2000,
-      });
-    } catch {
-      setCopied(false);
-      toast({
-        title: t("Copy failed"),
-        description: t("Scriber could not access the clipboard."),
-        variant: "destructive",
-      });
-    }
-  }, [t, toast, transcriptContent]);
-
-  const handleCopySummary = useCallback(async () => {
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error(t("Clipboard API unavailable"));
-      }
-      await navigator.clipboard.writeText(summaryCopyText || "");
-      setCopiedSummary(true);
-      if (summaryCopyResetTimerRef.current !== null) {
-        window.clearTimeout(summaryCopyResetTimerRef.current);
-      }
-      summaryCopyResetTimerRef.current = window.setTimeout(() => setCopiedSummary(false), 2000);
-      toast({
-        title: t("Copied to Clipboard"),
-        description: t("Summary has been copied."),
-        duration: 2000,
-      });
-    } catch {
-      setCopiedSummary(false);
-      toast({
-        title: t("Copy failed"),
-        description: t("Scriber could not access the clipboard."),
-        variant: "destructive",
-      });
-    }
-  }, [summaryCopyText, t, toast]);
+  const transcriptCopy = useCopyFeedback(transcriptContent, t("Transcript content has been copied."));
+  const summaryCopy = useCopyFeedback(summaryCopyText, t("Summary has been copied."));
 
   const handleExport = useCallback(
     async (format: "pdf" | "docx" | "summary-pdf") => {
@@ -647,7 +589,7 @@ export default function TranscriptDetail() {
         setIsExporting(false);
       }
     },
-    [formatNumber, hasExportableContent, hasSummary, id, isExporting, localeTag, t, toast, transcript?.title],
+    [formatNumber, hasExportableContent, hasSummary, id, isExporting, localeTag, t, transcript?.title],
   );
 
   const getBackLink = () => {
@@ -669,28 +611,15 @@ export default function TranscriptDetail() {
   // Controlled accordion state. A transcript that already has a summary opens
   // on it; when a summary arrives later, switch focus to the summary and
   // collapse the raw transcript.
-  const [accordionValue, setAccordionValue] = useState<string[]>(
-    String(transcriptQuery.data?.summary || "").trim() ? ["summary"] : ["transcript"],
-  );
-  const hasLoadedTranscript = transcriptQuery.data !== undefined;
-  const seenSummaryRef = useRef<boolean | null>(null);
+  const [accordionValue, setAccordionValue] = useState<string[]>(() => [hasSummary ? "summary" : "transcript"]);
   useEffect(() => {
-    if (!hasLoadedTranscript) return;
-    const previous = seenSummaryRef.current;
-    seenSummaryRef.current = hasSummary;
-    if (previous === null) {
-      if (hasSummary)
-        setAccordionValue((current) => (current.length === 1 && current[0] === "summary" ? current : ["summary"]));
-      return;
-    }
-    if (hasSummary && !previous) {
+    if (hasSummary) {
       setAccordionValue((current) => (current.length === 1 && current[0] === "summary" ? current : ["summary"]));
     }
-  }, [hasLoadedTranscript, hasSummary]);
+  }, [hasSummary]);
 
   // Find in transcript.
   const transcriptBlocks = useMemo(() => parseTranscriptContent(transcriptContent), [transcriptContent]);
-  const transcriptSearchIndex = useMemo(() => prepareTranscriptSearchIndex(transcriptBlocks), [transcriptBlocks]);
   const canFindInTranscript =
     transcriptBlocks.length > 0 && !transcriptQuery.isLoading && transcript.status !== "processing";
   const [findOpen, setFindOpen] = useState(false);
@@ -703,6 +632,11 @@ export default function TranscriptDetail() {
   const restoreFindToggleFocusRef = useRef(false);
   const transcriptContentRef = useRef<HTMLDivElement | null>(null);
   const deferredFindQuery = useDeferredValue(findOpen ? findQuery : "");
+  const searching = Boolean(deferredFindQuery.trim());
+  const transcriptSearchIndex = useMemo(
+    () => (searching ? prepareTranscriptSearchIndex(transcriptBlocks) : []),
+    [searching, transcriptBlocks],
+  );
   const findMatches = useMemo(
     () => findPreparedTranscriptMatches(transcriptSearchIndex, deferredFindQuery),
     [deferredFindQuery, transcriptSearchIndex],
@@ -781,6 +715,39 @@ export default function TranscriptDetail() {
     [preparedSummaryHtml.plainText, transcript.language],
   );
 
+  const youtubeLink = {
+    href: youtubeSourceUrl,
+    target: "_blank",
+    rel: "noopener noreferrer",
+    onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+      if (!isTauriRuntime()) return;
+      event.preventDefault();
+      void openYoutubeSourceUrl(youtubeSourceUrl);
+    },
+  };
+  const copyActions = [
+    { ...transcriptCopy, text: transcriptContent, label: t("Copy transcript"), primary: true },
+    { ...summaryCopy, text: transcript.summary, label: t("Copy summary"), primary: false },
+  ].filter((action) => action.text);
+  const exportOptions = [
+    { format: "pdf", label: t("Export as PDF"), Icon: FileText },
+    { format: "summary-pdf", label: t("Export summary as PDF"), Icon: ScrollText },
+    { format: "docx", label: t("Export as DOCX"), Icon: FileText },
+  ] as const;
+  const exportItems = exportOptions.map(({ format, label, Icon }) => {
+    if (format === "summary-pdf" && !hasSummary) return null;
+    return (
+      <DropdownMenuItem
+        key={format}
+        disabled={isExporting || !hasExportableContent}
+        onSelect={() => void handleExport(format)}
+      >
+        {isExporting ? <WavePhysicsLoader className="mr-2" size="inline" /> : <Icon className="w-4 h-4 mr-2" />}
+        {label}
+      </DropdownMenuItem>
+    );
+  });
+
   return (
     <div className={`transcript-detail-page min-h-full bg-background${hasSummary ? " has-summary-reader" : ""}`}>
       {/* Header Toolbar */}
@@ -811,48 +778,26 @@ export default function TranscriptDetail() {
           <div className="flex shrink-0 items-center gap-2">
             {youtubeSourceUrl && (
               <Button asChild variant="outline" size="sm" className="hidden md:inline-flex">
-                <a
-                  href={youtubeSourceUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label={t("Open on YouTube")}
-                  onClick={(event) => {
-                    if (!isTauriRuntime()) return;
-                    event.preventDefault();
-                    void openYoutubeSourceUrl(youtubeSourceUrl);
-                  }}
-                  data-testid="youtube-source-link"
-                >
+                <a {...youtubeLink} aria-label={t("Open on YouTube")} data-testid="youtube-source-link">
                   <Youtube className="text-red-600 dark:text-red-400" aria-hidden="true" />
                   <span className="hidden 2xl:inline">{t("Open on YouTube")}</span>
                   <ExternalLink className="hidden 2xl:block" aria-hidden="true" />
                 </a>
               </Button>
             )}
-            {transcriptContent && (
+            {copyActions.map(({ label, copy, copied, primary }) => (
               <Button
-                variant="default"
+                key={label}
+                variant={primary || copied ? "default" : "outline"}
                 size="sm"
                 className="hidden md:flex"
-                onClick={handleCopyTranscript}
+                onClick={copy}
                 type="button"
               >
                 {copied ? <Check className="w-4 h-4 mr-2" /> : <Copy className="w-4 h-4 mr-2" />}
-                {copied ? t("Copied!") : t("Copy transcript")}
+                {copied ? t("Copied!") : label}
               </Button>
-            )}
-            {transcript.summary && (
-              <Button
-                variant={copiedSummary ? "default" : "outline"}
-                size="sm"
-                className="hidden md:flex"
-                onClick={handleCopySummary}
-                type="button"
-              >
-                {copiedSummary ? <Check className="w-4 h-4 mr-2" /> : <Copy className="w-4 h-4 mr-2" />}
-                {copiedSummary ? t("Copied!") : t("Copy summary")}
-              </Button>
-            )}
+            ))}
             <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -866,40 +811,7 @@ export default function TranscriptDetail() {
                   <Download className="w-4 h-4 mr-2" /> {t("Export")}
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  disabled={isExporting || !hasExportableContent}
-                  onSelect={() => void handleExport("pdf")}
-                >
-                  {isExporting ? (
-                    <WavePhysicsLoader className="mr-2" size="inline" />
-                  ) : (
-                    <FileText className="w-4 h-4 mr-2" />
-                  )}{" "}
-                  {t("Export as PDF")}
-                </DropdownMenuItem>
-                {hasSummary && (
-                  <DropdownMenuItem disabled={isExporting} onSelect={() => void handleExport("summary-pdf")}>
-                    {isExporting ? (
-                      <WavePhysicsLoader className="mr-2" size="inline" />
-                    ) : (
-                      <ScrollText className="w-4 h-4 mr-2" />
-                    )}{" "}
-                    {t("Export summary as PDF")}
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuItem
-                  disabled={isExporting || !hasExportableContent}
-                  onSelect={() => void handleExport("docx")}
-                >
-                  {isExporting ? (
-                    <WavePhysicsLoader className="mr-2" size="inline" />
-                  ) : (
-                    <FileText className="w-4 h-4 mr-2" />
-                  )}{" "}
-                  {t("Export as DOCX")}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
+              <DropdownMenuContent align="end">{exportItems}</DropdownMenuContent>
             </DropdownMenu>
 
             <DropdownMenu modal={false}>
@@ -917,64 +829,19 @@ export default function TranscriptDetail() {
               <DropdownMenuContent align="end">
                 {youtubeSourceUrl && (
                   <DropdownMenuItem asChild>
-                    <a
-                      href={youtubeSourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(event) => {
-                        if (!isTauriRuntime()) return;
-                        event.preventDefault();
-                        void openYoutubeSourceUrl(youtubeSourceUrl);
-                      }}
-                    >
+                    <a {...youtubeLink}>
                       <Youtube className="mr-2 h-4 w-4 text-red-600 dark:text-red-400" aria-hidden="true" />
                       {t("Open on YouTube")}
                       <ExternalLink className="ml-auto h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
                     </a>
                   </DropdownMenuItem>
                 )}
-                {transcriptContent && (
-                  <DropdownMenuItem onClick={handleCopyTranscript}>
-                    <Copy className="w-4 h-4 mr-2" /> {t("Copy transcript")}
+                {copyActions.map(({ label, copy }) => (
+                  <DropdownMenuItem key={label} onClick={copy}>
+                    <Copy className="w-4 h-4 mr-2" /> {label}
                   </DropdownMenuItem>
-                )}
-                {transcript.summary && (
-                  <DropdownMenuItem onClick={handleCopySummary}>
-                    <Copy className="w-4 h-4 mr-2" /> {t("Copy summary")}
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuItem
-                  disabled={isExporting || !hasExportableContent}
-                  onSelect={() => void handleExport("pdf")}
-                >
-                  {isExporting ? (
-                    <WavePhysicsLoader className="mr-2" size="inline" />
-                  ) : (
-                    <FileText className="w-4 h-4 mr-2" />
-                  )}{" "}
-                  {t("Export as PDF")}
-                </DropdownMenuItem>
-                {hasSummary && (
-                  <DropdownMenuItem disabled={isExporting} onSelect={() => void handleExport("summary-pdf")}>
-                    {isExporting ? (
-                      <WavePhysicsLoader className="mr-2" size="inline" />
-                    ) : (
-                      <ScrollText className="w-4 h-4 mr-2" />
-                    )}{" "}
-                    {t("Export summary as PDF")}
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuItem
-                  disabled={isExporting || !hasExportableContent}
-                  onSelect={() => void handleExport("docx")}
-                >
-                  {isExporting ? (
-                    <WavePhysicsLoader className="mr-2" size="inline" />
-                  ) : (
-                    <FileText className="w-4 h-4 mr-2" />
-                  )}{" "}
-                  {t("Export as DOCX")}
-                </DropdownMenuItem>
+                ))}
+                {exportItems}
               </DropdownMenuContent>
             </DropdownMenu>
             {transcript.status === "processing" && (
@@ -1117,7 +984,7 @@ export default function TranscriptDetail() {
                       <TranscriptSummaryDocument prepared={preparedSummaryHtml} />
                     ) : (
                       <div className="summary-document summary-document--markdown">
-                        <MemoizedMarkdown>{summaryMarkdown}</MemoizedMarkdown>
+                        <MemoizedMarkdown>{summaryCopyText}</MemoizedMarkdown>
                       </div>
                     )
                   ) : (

@@ -58,149 +58,39 @@ STANDARD_PROVIDER_RUNTIME_IMPORTS: tuple[tuple[str, str], ...] = (
 )
 
 
-_PROVIDER_DEPENDENCIES: dict[str, tuple[ProviderRuntimeDependency, ...]] = {
-    "meta_stt": (
-        ProviderRuntimeDependency("meta_stt", "src.meta_stt", "requirements-base.txt", "Meta Voice realtime adapter"),
-    ),
-    "meta_stt_async": (
-        ProviderRuntimeDependency("meta_stt_async", "src.meta_stt", "requirements-base.txt", "Meta Voice HTTP adapter"),
-    ),
-    "soniox": (
-        ProviderRuntimeDependency(
-            "soniox",
-            "pipecat.services.soniox.stt",
-            "websockets",
-            "Soniox realtime WebSocket transcription",
-        ),
-    ),
-    "smallest": (
-        ProviderRuntimeDependency(
-            "smallest",
-            "src.smallest_stt",
-            "websockets",
-            "Smallest AI realtime WebSocket transcription",
-        ),
-    ),
+# Import path, package hint and purpose. The distribution pins live in requirements-base.txt.
+_PROVIDER_DEPENDENCIES: dict[str, tuple[str, str, str]] = {
+    "meta_stt": ("src.meta_stt", "requirements-base.txt", "Meta Voice realtime adapter"),
+    "meta_stt_async": ("src.meta_stt", "requirements-base.txt", "Meta Voice HTTP adapter"),
+    "soniox": ("pipecat.services.soniox.stt", "websockets", "Soniox realtime WebSocket transcription"),
+    "smallest": ("src.smallest_stt", "websockets", "Smallest AI realtime WebSocket transcription"),
     "assemblyai_realtime": (
-        ProviderRuntimeDependency(
-            "assemblyai_realtime",
-            "pipecat.services.assemblyai.stt",
-            "pipecat-ai[silero]==1.5.0",
-            "AssemblyAI Universal-3.5 Pro realtime transcription",
-        ),
+        "pipecat.services.assemblyai.stt",
+        "pipecat-ai[silero]",
+        "AssemblyAI Universal-3.5 Pro realtime transcription",
     ),
-    "elevenlabs": (
-        ProviderRuntimeDependency(
-            "elevenlabs",
-            "pipecat.services.elevenlabs.stt",
-            "websockets",
-            "ElevenLabs realtime WebSocket transcription",
-        ),
-    ),
-    "gladia": (
-        ProviderRuntimeDependency(
-            "gladia",
-            "pipecat.services.gladia.stt",
-            "websockets",
-            "Gladia realtime WebSocket transcription",
-        ),
-    ),
-    "deepgram": (
-        ProviderRuntimeDependency(
-            "deepgram",
-            "pipecat.services.deepgram.stt",
-            "deepgram-sdk",
-            "Deepgram realtime transcription SDK",
-        ),
-    ),
-    "deepgram_async": (
-        ProviderRuntimeDependency(
-            "deepgram_async",
-            "src.cloud_async_stt",
-            "requirements-base.txt",
-            "Deepgram pre-recorded transcription adapter",
-        ),
-    ),
-    "openai": (
-        ProviderRuntimeDependency(
-            "openai",
-            "pipecat.services.openai.stt",
-            "openai",
-            "OpenAI realtime transcription SDK",
-        ),
-    ),
-    "openai_async": (
-        ProviderRuntimeDependency(
-            "openai_async",
-            "src.cloud_async_stt",
-            "requirements-base.txt",
-            "OpenAI audio transcription adapter",
-        ),
-    ),
+    "elevenlabs": ("pipecat.services.elevenlabs.stt", "websockets", "ElevenLabs realtime WebSocket transcription"),
+    "gladia": ("pipecat.services.gladia.stt", "websockets", "Gladia realtime WebSocket transcription"),
+    "deepgram": ("pipecat.services.deepgram.stt", "deepgram-sdk", "Deepgram realtime transcription SDK"),
+    "deepgram_async": ("src.cloud_async_stt", "requirements-base.txt", "Deepgram pre-recorded transcription adapter"),
+    "openai": ("pipecat.services.openai.stt", "openai", "OpenAI realtime transcription SDK"),
+    "openai_async": ("src.cloud_async_stt", "requirements-base.txt", "OpenAI audio transcription adapter"),
     "openrouter_stt": (
-        ProviderRuntimeDependency(
-            "openrouter_stt",
-            "src.cloud_async_stt",
-            "requirements-base.txt",
-            "OpenRouter Microsoft MAI audio transcription adapter",
-        ),
+        "src.cloud_async_stt",
+        "requirements-base.txt",
+        "OpenRouter Microsoft MAI audio transcription adapter",
     ),
-    "gemini_stt": (
-        ProviderRuntimeDependency(
-            "gemini_stt",
-            "src.cloud_async_stt",
-            "requirements-base.txt",
-            "Gemini API audio transcription adapter",
-        ),
-    ),
+    "gemini_stt": ("src.cloud_async_stt", "requirements-base.txt", "Gemini API audio transcription adapter"),
     "gemini_realtime": (
-        ProviderRuntimeDependency(
-            "gemini_realtime",
-            "src.gemini_realtime_stt",
-            "requirements-base.txt",
-            "Gemini 3.5 Transcribe Live WebSocket adapter",
-        ),
+        "src.gemini_realtime_stt",
+        "requirements-base.txt",
+        "Gemini 3.5 Transcribe Live WebSocket adapter",
     ),
-    "groq": (
-        ProviderRuntimeDependency(
-            "groq",
-            "pipecat.services.groq.stt",
-            "groq",
-            "Groq Pipecat SDK path",
-        ),
-    ),
-    "google": (
-        ProviderRuntimeDependency(
-            "google",
-            "pipecat.services.google.stt",
-            "google-cloud-speech",
-            "Google Cloud Speech SDK",
-        ),
-    ),
-    "speechmatics": (
-        ProviderRuntimeDependency(
-            "speechmatics",
-            "pipecat.services.speechmatics.stt",
-            "speechmatics-rt",
-            "Speechmatics realtime SDK",
-        ),
-    ),
-    "gladia_async": (
-        ProviderRuntimeDependency(
-            "gladia_async",
-            "src.cloud_async_stt",
-            "requirements-base.txt",
-            "Gladia pre-recorded transcription adapter",
-        ),
-    ),
-    "speechmatics_async": (
-        ProviderRuntimeDependency(
-            "speechmatics_async",
-            "src.cloud_async_stt",
-            "requirements-base.txt",
-            "Speechmatics batch transcription adapter",
-        ),
-    ),
+    "groq": ("pipecat.services.groq.stt", "groq", "Groq Pipecat SDK path"),
+    "google": ("pipecat.services.google.stt", "google-cloud-speech", "Google Cloud Speech SDK"),
+    "speechmatics": ("pipecat.services.speechmatics.stt", "speechmatics-rt", "Speechmatics realtime SDK"),
+    "gladia_async": ("src.cloud_async_stt", "requirements-base.txt", "Gladia pre-recorded transcription adapter"),
+    "speechmatics_async": ("src.cloud_async_stt", "requirements-base.txt", "Speechmatics batch transcription adapter"),
 }
 
 
@@ -210,18 +100,8 @@ def _normalize_provider(provider: str) -> str:
 
 def _dependency_for(provider: str, module: str) -> ProviderRuntimeDependency:
     normalized = _normalize_provider(provider)
-    dependencies = _PROVIDER_DEPENDENCIES.get(normalized, ())
-    for dependency in dependencies:
-        if dependency.module == module:
-            return dependency
-    if dependencies:
-        return dependencies[0]
-    return ProviderRuntimeDependency(
-        normalized,
-        module,
-        "requirements-base.txt",
-        "standard provider runtime",
-    )
+    default = (module, "requirements-base.txt", "standard provider runtime")
+    return ProviderRuntimeDependency(normalized, *_PROVIDER_DEPENDENCIES.get(normalized, default))
 
 
 def _looks_like_missing_runtime(exc: BaseException) -> bool:
@@ -237,13 +117,13 @@ def import_provider_runtime_module(
     *,
     import_module: Callable[[str], ModuleType] = importlib.import_module,
 ) -> ModuleType:
-    dependency = _dependency_for(provider, module)
     try:
         return import_module(module)
     except ProviderRuntimeDependencyError:
         raise
     except Exception as exc:
         if _looks_like_missing_runtime(exc):
+            dependency = _dependency_for(provider, module)
             raise ProviderRuntimeDependencyError(
                 provider=dependency.provider,
                 module=dependency.module,
@@ -259,9 +139,7 @@ def require_provider_runtime(
     import_module: Callable[[str], ModuleType] = importlib.import_module,
 ) -> None:
     normalized = _normalize_provider(provider)
-    for dependency in _PROVIDER_DEPENDENCIES.get(normalized, ()):
-        import_provider_runtime_module(
-            dependency.provider,
-            dependency.module,
-            import_module=import_module,
-        )
+    dependency = _PROVIDER_DEPENDENCIES.get(normalized)
+    if dependency:
+        module, _, _ = dependency
+        import_provider_runtime_module(normalized, module, import_module=import_module)

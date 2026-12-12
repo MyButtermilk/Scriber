@@ -1,4 +1,4 @@
-import { useCallback, useEffect, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type RefObject } from "react";
 import {
   apiUrl,
   refreshGlobalHotkey,
@@ -25,12 +25,9 @@ import {
 import { normalizeOverlayVisualizerStyle } from "@/lib/visualizer-settings";
 import { LOCAL_POLISHING_MODEL_LABEL, mergeLocalPolishingProgress } from "@/lib/local-polishing";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
-import { geminiSettingsPatchForModel } from "@/lib/gemini-transcription-settings";
-import { metaSettingsPatchForModel } from "@/lib/meta-transcription-settings";
 import {
   API_CREDENTIAL_SPEC_BY_ID,
   DEFAULT_AZURE_MAI_MODEL,
-  DEFAULT_VOICE_ENROLLMENT_DEVICE,
   canonicalCustomOpenRouterModelCode,
   hasValue,
   hotkeyDisplayFromKeyboardEvent,
@@ -38,9 +35,11 @@ import {
   localizedSettingsError,
   requiredCredentialForLanguageModel,
   requiredCredentialForTranscriptionModel,
+  transcriptionSettingsPatch,
   type HotkeyCaptureEvent,
 } from "./settings-catalog";
 import { useSettingsState } from "./useSettingsState";
+import { toast } from "@/hooks/use-toast";
 
 function useHotkeyCapture(
   active: boolean,
@@ -80,13 +79,75 @@ function useHotkeyCapture(
   }, [active, captureRef, onKeyDown]);
 }
 
+type SettingsState = ReturnType<typeof useSettingsState>;
+
+// updateSettings serializes writes. Earlier saves may advance the rollback
+// point, but only the last one may replace the user's visible selection.
+function useOptimisticSetting<T>(state: SettingsState, current: T, select: (value: T) => void) {
+  const { t, locale, updateSettings } = state;
+  const confirmed = useRef(current);
+  const pending = useRef(0);
+
+  return useCallback(
+    async (value: T, patch: SettingsUpdatePayload, description?: string) => {
+      if (!pending.current) confirmed.current = current;
+      pending.current++;
+      select(value);
+      try {
+        await updateSettings(patch);
+        confirmed.current = value;
+        if (pending.current === 1 && description) toast({ title: t("Saved"), description, duration: 2000 });
+        return true;
+      } catch (error) {
+        if (pending.current === 1) {
+          select(confirmed.current);
+          toast({
+            title: t("Save failed"),
+            description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
+            duration: 4000,
+          });
+        }
+        return false;
+      } finally {
+        pending.current--;
+      }
+    },
+    [current, locale, select, t, updateSettings],
+  );
+}
+
+type ModelSetting = "transcriptionModel" | "summarizationModel" | "postProcessingModel" | "postProcessingFallbackModel";
+
+function useModelSelection(
+  state: SettingsState,
+  setting: ModelSetting,
+  select: (model: string) => void,
+  successMessage?: string,
+) {
+  const { isCredentialReady, openCredentialDialog } = state;
+  const save = useOptimisticSetting(state, state[setting], select);
+  return useCallback(
+    async (model: string) => {
+      const isTranscription = setting === "transcriptionModel";
+      const requirement = isTranscription
+        ? requiredCredentialForTranscriptionModel(model)
+        : requiredCredentialForLanguageModel(model);
+      if (!isCredentialReady(requirement)) {
+        openCredentialDialog(requirement);
+        return;
+      }
+      await save(model, isTranscription ? transcriptionSettingsPatch(model) : { [setting]: model }, successMessage);
+    },
+    [isCredentialReady, openCredentialDialog, save, setting, successMessage],
+  );
+}
+
 export function useSettingsController() {
   const state = useSettingsState();
   const {
     t,
     locale,
     queryClient,
-    toast,
     apiKeyValues,
     sonioxRegion,
     azureMaiRegion,
@@ -115,8 +176,6 @@ export function useSettingsController() {
     setSpeakerDiarizationFallbackEnabled,
     setDiarizationComponent,
     setDiarizationComponentPending,
-    recordingMode,
-    setRecordingMode,
     isRecordingHotkey,
     setIsRecordingHotkey,
     isRecordingPostProcessingHotkey,
@@ -129,35 +188,16 @@ export function useSettingsController() {
     setSavedKeys,
     savedKeyResetTimersRef,
     setCredentialReadyKeys,
-    selectedDeviceId,
-    setSelectedDeviceId,
-    transcriptionModel,
-    setTranscriptionModel,
-    summarizationModel,
-    setSummarizationModel,
     customSummarizationModelStore,
     setCustomSummarizationModelInvalid,
-    postProcessingModel,
-    setPostProcessingModel,
     customPostProcessingModelStore,
     setCustomPostProcessingModelInvalid,
-    postProcessingFallbackModel,
-    setPostProcessingFallbackModel,
-    postProcessingFallbackModelSaveGenerationRef,
-    autoSummarize,
-    setAutoSummarize,
-    youtubePreferCaptions,
-    setYoutubePreferCaptions,
     voiceprintLibraryOptIn,
     setVoiceprintLibraryOptIn,
-    postProcessingEnabled,
-    setPostProcessingEnabled,
     postProcessingEngine,
     setPostProcessingEngine,
     localPolishingVariant,
     setLocalPolishingVariant,
-    language,
-    setLanguage,
     overlayVisualizerStyle,
     setOverlayVisualizerStyle,
     setOverlayVisualizerStyleSaving,
@@ -173,7 +213,6 @@ export function useSettingsController() {
     setDesktopUpdateProgress,
     setIsCheckingDesktopUpdate,
     setIsInstallingDesktopUpdate,
-    setMicAlwaysOn,
     setMicAutoStopEnabled,
     setMicAutoStopSilenceSeconds,
     micAutoStopSaving,
@@ -182,20 +221,11 @@ export function useSettingsController() {
     setSegmentSpeechWithVad,
     segmentSpeechWithVadSaving,
     setSegmentSpeechWithVadSaving,
-    favoriteMic,
-    setFavoriteMic,
     setIsMicDropdownOpen,
     setIsLanguageDropdownOpen,
     setVoiceLibraryDeleteOpen,
     voiceLibraryDeletePending,
     setVoiceLibraryDeletePending,
-    setVoiceEnrollmentOpen,
-    setVoiceEnrollmentName,
-    setVoiceEnrollmentDevice,
-    setVoiceEnrollmentStartedAt,
-    setVoiceEnrollmentProgress,
-    setVoiceEnrollmentStage,
-    setVoiceEnrollmentResult,
     playingSpeakerProfileId,
     setPlayingSpeakerProfileId,
     speakerPreviewAudioRef,
@@ -210,14 +240,31 @@ export function useSettingsController() {
     setLocalPolishingCatalog,
     localPolishingActionInFlightRef,
     speakerProfilesQuery,
-    voiceEnrollmentMutation,
-    openCredentialDialog,
-    isCredentialReady,
     loadOnnxModels,
     loadLocalPolishingModels,
     updateSettings,
     saveCustomVocabulary,
   } = state;
+
+  function settingsError(error: unknown, title = t("Save failed"), duration = 4000) {
+    toast({
+      title,
+      description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
+      duration,
+    });
+  }
+
+  function saved(description: string, duration = 2000) {
+    toast({ title: t("Saved"), description, duration });
+  }
+
+  async function refreshHotkeys() {
+    try {
+      await refreshGlobalHotkey();
+    } catch (error) {
+      settingsError(error, t("Saved, hotkey refresh failed"), 5000);
+    }
+  }
 
   const handleSaveApiKey = async (provider: string) => {
     try {
@@ -235,17 +282,11 @@ export function useSettingsController() {
         ...(provider === "Soniox" ? { sonioxRegion } : {}),
       });
       const credentialReady = Boolean(
-        spec &&
-          hasValue(apiKeyValues[provider]) &&
-          (provider !== "Azure" || hasValue(azureMaiRegion || "northeurope")),
+        spec && hasValue(apiKeyValues[provider]) && (provider !== "Azure" || hasValue(azureMaiRegion || "northeurope")),
       );
       setCredentialReadyKeys((prev) => ({ ...prev, [provider]: credentialReady }));
       setSavedKeys((prev) => ({ ...prev, [provider]: credentialReady }));
-      toast({
-        title: t("Saved"),
-        description: t("{{provider}} settings updated.", { provider }),
-        duration: 2000,
-      });
+      saved(t("{{provider}} settings updated.", { provider }));
       const previousResetTimer = savedKeyResetTimersRef.current.get(provider);
       if (previousResetTimer !== undefined) window.clearTimeout(previousResetTimer);
       const resetTimer = window.setTimeout(() => {
@@ -253,12 +294,8 @@ export function useSettingsController() {
         savedKeyResetTimersRef.current.delete(provider);
       }, 2000);
       savedKeyResetTimersRef.current.set(provider, resetTimer);
-    } catch (e: any) {
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+    } catch (e) {
+      settingsError(e);
     }
   };
 
@@ -271,131 +308,33 @@ export function useSettingsController() {
   );
   useHotkeyCapture(isRecordingMeetingHotkey, setIsRecordingMeetingHotkey, setMeetingHotkey, meetingHotkeyCaptureRef);
 
-  const handleMicDeviceChange = async (deviceId: string) => {
-    const previousDeviceId = selectedDeviceId;
-    setSelectedDeviceId(deviceId);
-    try {
-      await updateSettings({ micDevice: deviceId });
-      return true;
-    } catch (e: any) {
-      setSelectedDeviceId(previousDeviceId);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-      return false;
-    }
-  };
-
+  const saveMicrophone = useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId);
   const handleMicDeviceSelectFromDropdown = async (deviceId: string) => {
-    const saved = await handleMicDeviceChange(deviceId);
-    if (!saved) {
-      return;
+    if (await saveMicrophone(deviceId, { micDevice: deviceId })) {
+      window.setTimeout(() => setIsMicDropdownOpen(false), 500);
     }
-    window.setTimeout(() => {
-      setIsMicDropdownOpen(false);
-    }, 500);
   };
 
+  const saveFavorite = useOptimisticSetting(state, state.favoriteMic, state.setFavoriteMic);
   const handleSetFavoriteMic = async (deviceId: string) => {
-    // Toggle favorite - if already favorite, clear it
-    const originalFavorite = favoriteMic; // Capture before optimistic update
-    const newFavorite = favoriteMic === deviceId ? "" : deviceId;
-    setFavoriteMic(newFavorite);
-    try {
-      await updateSettings({ favoriteMic: newFavorite });
+    const favoriteMic = state.favoriteMic === deviceId ? "" : deviceId;
+    if (await saveFavorite(favoriteMic, { favoriteMic })) {
       toast({
-        title: newFavorite ? t("Favorite set") : t("Favorite cleared"),
-        description: newFavorite
+        title: favoriteMic ? t("Favorite set") : t("Favorite cleared"),
+        description: favoriteMic
           ? t("This microphone will be used automatically when available.")
           : t("No preferred microphone set."),
         duration: 2000,
       });
-    } catch (e: any) {
-      setFavoriteMic(originalFavorite); // Revert to original value on error
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
     }
   };
 
-  const handleTranscriptionModelChange = async (value: string) => {
-    const requirement = requiredCredentialForTranscriptionModel(value);
-    if (!isCredentialReady(requirement)) {
-      openCredentialDialog(requirement);
-      return;
-    }
-    const previousValue = transcriptionModel;
-    const geminiSettingsPatch = geminiSettingsPatchForModel(value);
-    const metaSettingsPatch = metaSettingsPatchForModel(value);
-    setTranscriptionModel(value);
-    try {
-      if (value === "soniox-async") {
-        await updateSettings({ defaultSttService: "soniox", sonioxMode: "async" });
-      } else if (value === "soniox-realtime") {
-        await updateSettings({ defaultSttService: "soniox", sonioxMode: "realtime" });
-      } else if (value === "modulate-async") {
-        await updateSettings({ defaultSttService: "modulate_async" });
-      } else if (value === "modulate-realtime") {
-        await updateSettings({ defaultSttService: "modulate" });
-      } else if (metaSettingsPatch) {
-        await updateSettings(metaSettingsPatch);
-      } else if (geminiSettingsPatch) {
-        await updateSettings(geminiSettingsPatch);
-      } else if (value === "mistral-async") {
-        await updateSettings({ defaultSttService: "mistral_async" });
-      } else if (value === "mistral-realtime") {
-        await updateSettings({ defaultSttService: "mistral" });
-      } else if (value === "smallest-async") {
-        await updateSettings({ defaultSttService: "smallest_async" });
-      } else if (value === "smallest-realtime") {
-        await updateSettings({ defaultSttService: "smallest" });
-      } else if (value === "assemblyai-realtime") {
-        await updateSettings({ defaultSttService: "assemblyai_realtime" });
-      } else if (value === "deepgram-async") {
-        await updateSettings({ defaultSttService: "deepgram_async" });
-      } else if (value === "gladia-async") {
-        await updateSettings({ defaultSttService: "gladia_async" });
-      } else if (value === "openai-async") {
-        await updateSettings({ defaultSttService: "openai_async" });
-      } else if (value === "speechmatics-async") {
-        await updateSettings({ defaultSttService: "speechmatics_async" });
-      } else {
-        await updateSettings({ defaultSttService: value });
-      }
-    } catch (e: any) {
-      setTranscriptionModel(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
+  const handleTranscriptionModelChange = useModelSelection(state, "transcriptionModel", state.setTranscriptionModel);
 
-  const handleLanguageChange = async (value: string) => {
-    const previousValue = language;
-    setLanguage(value);
-    try {
-      await updateSettings({ language: value });
-    } catch (e: any) {
-      setLanguage(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
-
+  const saveLanguage = useOptimisticSetting(state, state.language, state.setLanguage);
+  const handleLanguageChange = (language: string) => saveLanguage(language, { language });
   const handleLanguageSelectFromDropdown = async (value: string) => {
-    await handleLanguageChange(value);
-    window.setTimeout(() => {
-      setIsLanguageDropdownOpen(false);
-    }, 500);
+    if (await handleLanguageChange(value)) window.setTimeout(() => setIsLanguageDropdownOpen(false), 500);
   };
 
   const handleOnnxModelChange = async (value: string) => {
@@ -412,19 +351,11 @@ export function useSettingsController() {
       } else {
         await updateSettings({ onnxModel: value });
       }
-      toast({
-        title: t("Saved"),
-        description: t("Local model selection updated."),
-        duration: 2000,
-      });
-    } catch (e: any) {
+      saved(t("Local model selection updated."));
+    } catch (e) {
       setOnnxModel(previousModel);
       setOnnxQuantization(previousQuantization);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(e);
     }
   };
 
@@ -434,18 +365,10 @@ export function useSettingsController() {
     try {
       await updateSettings({ onnxQuantization: value });
       await loadOnnxModels();
-      toast({
-        title: t("Saved"),
-        description: t("Quantization updated."),
-        duration: 2000,
-      });
-    } catch (e: any) {
+      saved(t("Quantization updated."));
+    } catch (e) {
       setOnnxQuantization(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(e);
     }
   };
 
@@ -477,12 +400,8 @@ export function useSettingsController() {
         description: t("Model downloaded successfully."),
         duration: 2000,
       });
-    } catch (e: any) {
-      toast({
-        title: t("Download failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+    } catch (e) {
+      settingsError(e, t("Download failed"));
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
       await loadOnnxModels();
@@ -511,12 +430,8 @@ export function useSettingsController() {
         duration: 2000,
       });
       await loadOnnxModels();
-    } catch (e: any) {
-      toast({
-        title: t("Delete failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+    } catch (e) {
+      settingsError(e, t("Delete failed"));
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
     }
@@ -548,11 +463,7 @@ export function useSettingsController() {
       });
     } catch (error) {
       setPostProcessingEngine(previous);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(error);
     }
   };
 
@@ -588,11 +499,7 @@ export function useSettingsController() {
         duration: 3000,
       });
     } catch (error) {
-      toast({
-        title: t("Download failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 5000,
-      });
+      settingsError(error, t("Download failed"), 5000);
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
       await loadLocalPolishingModels();
@@ -618,11 +525,7 @@ export function useSettingsController() {
         duration: 2500,
       });
     } catch (error) {
-      toast({
-        title: t("Cancel failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(error, t("Cancel failed"));
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
       await loadLocalPolishingModels();
@@ -648,11 +551,7 @@ export function useSettingsController() {
     } catch (error) {
       setPostProcessingEngine(previousEngine);
       setLocalPolishingVariant(previousVariant);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(error);
     }
   };
 
@@ -672,66 +571,31 @@ export function useSettingsController() {
       }
       toast({ title: t("Local model removed"), duration: 2500 });
     } catch (error) {
-      toast({
-        title: t("Delete failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 4500,
-      });
+      settingsError(error, t("Delete failed"), 4500);
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
       await loadLocalPolishingModels();
     }
   };
 
-  const handleSummarizationModelChange = async (value: string) => {
-    const requirement = requiredCredentialForLanguageModel(value);
-    if (!isCredentialReady(requirement)) {
-      openCredentialDialog(requirement);
-      return;
-    }
-    const previousValue = summarizationModel;
-    setSummarizationModel(value);
-    try {
-      await updateSettings({ summarizationModel: value });
-      toast({
-        title: t("Saved"),
-        description: t("Summarization model updated."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      setSummarizationModel(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
-
-  const handlePostProcessingModelChange = async (value: string) => {
-    const requirement = requiredCredentialForLanguageModel(value);
-    if (!isCredentialReady(requirement)) {
-      openCredentialDialog(requirement);
-      return;
-    }
-    const previousValue = postProcessingModel;
-    setPostProcessingModel(value);
-    try {
-      await updateSettings({ postProcessingModel: value });
-      toast({
-        title: t("Saved"),
-        description: t("Live post-processing model updated."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      setPostProcessingModel(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
+  const handleSummarizationModelChange = useModelSelection(
+    state,
+    "summarizationModel",
+    state.setSummarizationModel,
+    t("Summarization model updated."),
+  );
+  const handlePostProcessingModelChange = useModelSelection(
+    state,
+    "postProcessingModel",
+    state.setPostProcessingModel,
+    t("Live post-processing model updated."),
+  );
+  const handlePostProcessingFallbackModelChange = useModelSelection(
+    state,
+    "postProcessingFallbackModel",
+    state.setPostProcessingFallbackModel,
+    t("Fallback model updated."),
+  );
 
   const handleCustomSummarizationModelUse = async () => {
     const canonical = canonicalCustomOpenRouterModelCode(customSummarizationModelStore.get());
@@ -755,78 +619,23 @@ export function useSettingsController() {
     await handlePostProcessingModelChange(canonical);
   };
 
-  const handlePostProcessingFallbackModelChange = async (value: string) => {
-    const requirement = requiredCredentialForLanguageModel(value);
-    if (!isCredentialReady(requirement)) {
-      openCredentialDialog(requirement);
-      return;
-    }
-    const previousValue = postProcessingFallbackModel;
-    const saveGeneration = postProcessingFallbackModelSaveGenerationRef.current + 1;
-    postProcessingFallbackModelSaveGenerationRef.current = saveGeneration;
-    setPostProcessingFallbackModel(value);
-    try {
-      await updateSettings({ postProcessingFallbackModel: value });
-      if (postProcessingFallbackModelSaveGenerationRef.current === saveGeneration) {
-        toast({
-          title: t("Saved"),
-          description: t("Fallback model updated."),
-          duration: 2000,
-        });
-      }
-    } catch (e: any) {
-      if (postProcessingFallbackModelSaveGenerationRef.current === saveGeneration) {
-        setPostProcessingFallbackModel(previousValue);
-        toast({
-          title: t("Save failed"),
-          description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-          duration: 4000,
-        });
-      }
-    }
-  };
+  const saveAutoSummary = useOptimisticSetting(state, state.autoSummarize, state.setAutoSummarize);
+  const handleAutoSummarizeChange = (enabled: boolean) =>
+    saveAutoSummary(
+      enabled,
+      { autoSummarize: enabled },
+      enabled ? t("Auto-summarize enabled.") : t("Auto-summarize disabled."),
+    );
 
-  const handleAutoSummarizeChange = async (enabled: boolean) => {
-    const previousValue = autoSummarize;
-    setAutoSummarize(enabled);
-    try {
-      await updateSettings({ autoSummarize: enabled });
-      toast({
-        title: t("Saved"),
-        description: enabled ? t("Auto-summarize enabled.") : t("Auto-summarize disabled."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      setAutoSummarize(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
-
-  const handleYoutubePreferCaptionsChange = async (enabled: boolean) => {
-    const previousValue = youtubePreferCaptions;
-    setYoutubePreferCaptions(enabled);
-    try {
-      await updateSettings({ youtubePreferCaptions: enabled });
-      toast({
-        title: t("Saved"),
-        description: enabled
-          ? t("YouTube captions will be used before audio transcription.")
-          : t("YouTube videos will always be transcribed from audio."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      setYoutubePreferCaptions(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
+  const saveCaptions = useOptimisticSetting(state, state.youtubePreferCaptions, state.setYoutubePreferCaptions);
+  const handleYoutubePreferCaptionsChange = (enabled: boolean) =>
+    saveCaptions(
+      enabled,
+      { youtubePreferCaptions: enabled },
+      enabled
+        ? t("YouTube captions will be used before audio transcription.")
+        : t("YouTube videos will always be transcribed from audio."),
+    );
 
   const handleVoiceprintOptInChange = async (enabled: boolean) => {
     const previousValue = voiceprintLibraryOptIn;
@@ -844,27 +653,9 @@ export function useSettingsController() {
           : t("Scriber will not learn new voices. Existing saved speakers remain until you delete them."),
         duration: 3500,
       });
-    } catch (e: any) {
+    } catch (e) {
       setVoiceprintLibraryOptIn(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
-
-  const handleVoiceEnrollmentOpenChange = (open: boolean) => {
-    if (!open && voiceEnrollmentMutation.isPending) return;
-    setVoiceEnrollmentOpen(open);
-    if (open) {
-      setVoiceEnrollmentName("");
-      setVoiceEnrollmentDevice(DEFAULT_VOICE_ENROLLMENT_DEVICE);
-      setVoiceEnrollmentStartedAt(null);
-      setVoiceEnrollmentProgress(0);
-      setVoiceEnrollmentStage("idle");
-      setVoiceEnrollmentResult(null);
-      voiceEnrollmentMutation.reset();
+      settingsError(e);
     }
   };
 
@@ -940,45 +731,17 @@ export function useSettingsController() {
         description: t("All saved speakers and the local download were removed."),
         duration: 3500,
       });
-    } catch (e: any) {
-      toast({
-        title: t("Delete failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 5000,
-      });
+    } catch (e) {
+      settingsError(e, t("Delete failed"), 5000);
     } finally {
       setVoiceLibraryDeletePending(false);
     }
   };
 
+  const savePostProcessing = useOptimisticSetting(state, state.postProcessingEnabled, state.setPostProcessingEnabled);
   const handlePostProcessingEnabledChange = async (enabled: boolean) => {
-    const previousValue = postProcessingEnabled;
-    setPostProcessingEnabled(enabled);
-    try {
-      await updateSettings({ postProcessingEnabled: enabled });
-      toast({
-        title: t("Saved"),
-        description: enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      setPostProcessingEnabled(previousValue);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-      return;
-    }
-    try {
-      await refreshGlobalHotkey();
-    } catch (e: any) {
-      toast({
-        title: t("Saved, hotkey refresh failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 5000,
-      });
-    }
+    const message = enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled.");
+    if (await savePostProcessing(enabled, { postProcessingEnabled: enabled }, message)) await refreshHotkeys();
   };
 
   const handleRemoteDesktopHotkeysChange = async (enabled: boolean) => {
@@ -1010,7 +773,6 @@ export function useSettingsController() {
     }
   };
 
-
   const saveHotkeySetting = async (
     field: "hotkey" | "postProcessingHotkey",
     value: string,
@@ -1021,25 +783,17 @@ export function useSettingsController() {
     try {
       const updated = await updateSettings({ [field]: value });
       setValue(updated[field] || value);
-      toast({ title: t("Saved"), description: successDescription, duration: 2000 });
-    } catch (e: any) {
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      saved(successDescription);
+    } catch (e) {
+      settingsError(e);
       setRecording(false);
       return;
     }
     try {
       await setGlobalHotkeyCaptureActive(false);
       await refreshGlobalHotkey();
-    } catch (e: any) {
-      toast({
-        title: t("Saved, hotkey refresh failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 5000,
-      });
+    } catch (e) {
+      settingsError(e, t("Saved, hotkey refresh failed"), 5000);
     } finally {
       setRecording(false);
     }
@@ -1064,13 +818,9 @@ export function useSettingsController() {
       await setGlobalHotkeyCaptureActive(false);
       const status = await refreshGlobalHotkey();
       if (status?.meetingHotkey) setMeetingHotkey(status.meetingHotkey);
-      toast({ title: t("Saved"), description: t("Meeting hotkey updated."), duration: 2000 });
-    } catch (e: any) {
-      toast({
-        title: t("Meeting hotkey save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 5000,
-      });
+      saved(t("Meeting hotkey updated."));
+    } catch (e) {
+      settingsError(e, t("Meeting hotkey save failed"), 5000);
     } finally {
       setIsRecordingMeetingHotkey(false);
     }
@@ -1094,11 +844,7 @@ export function useSettingsController() {
         duration: 2200,
       });
     } catch (error: any) {
-      toast({
-        title: t("Meeting settings could not be saved"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 5000,
-      });
+      settingsError(error, t("Meeting settings could not be saved"), 5000);
       throw error;
     }
   };
@@ -1134,61 +880,42 @@ export function useSettingsController() {
         duration: 3500,
       });
     } catch (error: any) {
-      toast({
-        title: t("Local speaker separation could not be installed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 6000,
-      });
+      settingsError(error, t("Local speaker separation could not be installed"), 6000);
     } finally {
       setDiarizationComponentPending(false);
     }
   };
 
+  const saveRecordingMode = useOptimisticSetting(state, state.recordingMode, state.setRecordingMode);
   const handleRecordingModeChange = async (mode: string) => {
-    const previousMode = recordingMode;
-    setRecordingMode(mode);
-    try {
-      await updateSettings({ mode: mode === "press_hold" ? "push_to_talk" : "toggle" });
-    } catch (e: any) {
-      setRecordingMode(previousMode);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-      return;
-    }
-    try {
-      await refreshGlobalHotkey();
-    } catch (e: any) {
-      toast({
-        title: t("Saved, hotkey refresh failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 5000,
-      });
-    }
+    const patch = { mode: mode === "press_hold" ? "push_to_talk" : "toggle" } as const;
+    if (await saveRecordingMode(mode, patch)) await refreshHotkeys();
   };
 
-  const handleCustomVocabBlur = async () => {
-    const customVocabulary = customVocabularyStore.get();
-    await saveCustomVocabulary(customVocabulary);
-  };
+  const handleCustomVocabBlur = () => saveCustomVocabulary(customVocabularyStore.get());
 
-  const handleSummarizationPromptBlur = async () => {
+  async function savePrompt(patch: SettingsUpdatePayload, message: string) {
     try {
-      await updateSettings({ summarizationPrompt: summarizationPromptStore.get() });
-      toast({
-        title: t("Saved"),
-        description: t("Summarization prompt updated."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      await updateSettings(patch);
+      saved(message);
+      return true;
+    } catch (error) {
+      settingsError(error);
+      return false;
     }
+  }
+
+  const handleSummarizationPromptBlur = () =>
+    savePrompt({ summarizationPrompt: summarizationPromptStore.get() }, t("Summarization prompt updated."));
+  const handlePostProcessingPromptBlur = () =>
+    savePrompt({ postProcessingPrompt: postProcessingPromptStore.get() }, t("Live post-processing prompt updated."));
+
+  const handleResetPostProcessingPrompt = async () => {
+    const previous = postProcessingPromptStore.get();
+    const postProcessingPrompt = defaultPostProcessingPrompt(locale);
+    postProcessingPromptStore.set(postProcessingPrompt);
+    const success = await savePrompt({ postProcessingPrompt }, t("Live post-processing prompt reset."));
+    if (!success && postProcessingPromptStore.get() === postProcessingPrompt) postProcessingPromptStore.set(previous);
   };
 
   const handleOverlayVisualizerStyleChange = async (value: string) => {
@@ -1203,13 +930,9 @@ export function useSettingsController() {
     try {
       const updatedSettings = await updateSettings({ overlayVisualizerStyle: style });
       setOverlayVisualizerStyle(normalizeOverlayVisualizerStyle(updatedSettings.overlayVisualizerStyle));
-    } catch (e: any) {
+    } catch (e) {
       setOverlayVisualizerStyle(previousStyle);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(e);
     } finally {
       overlayVisualizerStyleSavingRef.current = false;
       setOverlayVisualizerStyleSaving(false);
@@ -1224,11 +947,7 @@ export function useSettingsController() {
       const settings = await updateSettings({ diagnosticLoggingEnabled: enabled });
       setDiagnosticLoggingEnabled(settings.diagnosticLoggingEnabled !== false);
     } catch (error) {
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(error);
     } finally {
       diagnosticLoggingSavingRef.current = false;
       setDiagnosticLoggingSaving(false);
@@ -1242,19 +961,11 @@ export function useSettingsController() {
       setAutostartEnabled(autostart.enabled);
       setAutostartAvailable(autostart.available);
 
-      toast({
-        title: t("Saved"),
-        description: enabled ? t("Autostart enabled") : t("Autostart disabled"),
-        duration: 2000,
-      });
-    } catch (e: any) {
+      saved(enabled ? t("Autostart enabled") : t("Autostart disabled"));
+    } catch (e) {
       // Revert on error
       setAutostartEnabled(!enabled);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
+      settingsError(e);
     }
   };
 
@@ -1269,7 +980,7 @@ export function useSettingsController() {
         description: t(status.message, status.messageValues),
         duration: 3500,
       });
-    } catch (e: any) {
+    } catch (e) {
       const message = localizedSettingsError(e, "The requested settings action failed.", locale, t);
       setDesktopUpdate((prev) => ({
         ...prev,
@@ -1288,44 +999,6 @@ export function useSettingsController() {
     }
   };
 
-  const handlePostProcessingPromptBlur = async () => {
-    try {
-      await updateSettings({ postProcessingPrompt: postProcessingPromptStore.get() });
-      toast({
-        title: t("Saved"),
-        description: t("Live post-processing prompt updated."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
-
-  const handleResetPostProcessingPrompt = async () => {
-    const previousPrompt = postProcessingPromptStore.get();
-    const localizedDefault = defaultPostProcessingPrompt(locale);
-    postProcessingPromptStore.set(localizedDefault);
-    try {
-      await updateSettings({ postProcessingPrompt: localizedDefault });
-      toast({
-        title: t("Saved"),
-        description: t("Live post-processing prompt reset."),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      postProcessingPromptStore.set(previousPrompt);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
-
   const handleInstallDesktopUpdate = async () => {
     setIsInstallingDesktopUpdate(true);
     try {
@@ -1333,7 +1006,7 @@ export function useSettingsController() {
         setDesktopUpdateProgress(progress);
       });
       setDesktopUpdate(status);
-    } catch (e: any) {
+    } catch (e) {
       const message = localizedSettingsError(e, "The requested settings action failed.", locale, t);
       setDesktopUpdate((prev) => ({
         ...prev,
@@ -1353,11 +1026,7 @@ export function useSettingsController() {
   const handleDesktopAutoCheckChange = (enabled: boolean) => {
     const status = updateDesktopUpdateSettings({ autoCheckEnabled: enabled });
     setDesktopUpdate(status);
-    toast({
-      title: t("Saved"),
-      description: enabled ? t("Weekly update checks enabled.") : t("Automatic update checks disabled."),
-      duration: 2500,
-    });
+    saved(enabled ? t("Weekly update checks enabled.") : t("Automatic update checks disabled."), 2500);
   };
 
   const handleRemindDesktopUpdateLater = () => {
@@ -1384,24 +1053,13 @@ export function useSettingsController() {
     void openDesktopUpdateReleaseNotes();
   };
 
-  const handleMicAlwaysOnChange = async (enabled: boolean) => {
-    setMicAlwaysOn(enabled);
-    try {
-      await updateSettings({ micAlwaysOn: enabled });
-      toast({
-        title: t("Saved"),
-        description: enabled ? t("Mic pre-warming enabled") : t("Mic pre-warming disabled"),
-        duration: 2000,
-      });
-    } catch (e: any) {
-      setMicAlwaysOn(!enabled);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(e, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    }
-  };
+  const saveMicPrewarm = useOptimisticSetting(state, state.micAlwaysOn, state.setMicAlwaysOn);
+  const handleMicAlwaysOnChange = (enabled: boolean) =>
+    saveMicPrewarm(
+      enabled,
+      { micAlwaysOn: enabled },
+      enabled ? t("Mic pre-warming enabled") : t("Mic pre-warming disabled"),
+    );
 
   const handleMicAutoStopChange = async (
     patch: Pick<SettingsUpdatePayload, "micAutoStopEnabled" | "micAutoStopSilenceSeconds">,
@@ -1412,7 +1070,7 @@ export function useSettingsController() {
       const updated = await updateSettings(patch);
       setMicAutoStopEnabled(updated.micAutoStopEnabled === true);
       setMicAutoStopSilenceSeconds(updated.micAutoStopSilenceSeconds ?? 5);
-      toast({ title: t("Saved"), description: t("Automatic stop settings updated."), duration: 2000 });
+      saved(t("Automatic stop settings updated."));
     } catch (error) {
       toast({
         title: t("Save failed"),
@@ -1432,11 +1090,7 @@ export function useSettingsController() {
       const updated = await updateSettings({ segmentSpeechWithVad: enabled });
       const savedValue = updated.segmentSpeechWithVad === true;
       setSegmentSpeechWithVad(savedValue);
-      toast({
-        title: t("Saved"),
-        description: savedValue ? t("Silero voice detection enabled.") : t("Silero voice detection disabled."),
-        duration: 2000,
-      });
+      saved(savedValue ? t("Silero voice detection enabled.") : t("Silero voice detection disabled."));
     } catch (error) {
       setSegmentSpeechWithVad(previousValue);
       toast({
@@ -1449,11 +1103,9 @@ export function useSettingsController() {
     }
   };
 
-
   return {
     ...state,
     handleSaveApiKey,
-    handleMicDeviceChange,
     handleMicDeviceSelectFromDropdown,
     handleSetFavoriteMic,
     handleTranscriptionModelChange,
@@ -1476,7 +1128,6 @@ export function useSettingsController() {
     handleAutoSummarizeChange,
     handleYoutubePreferCaptionsChange,
     handleVoiceprintOptInChange,
-    handleVoiceEnrollmentOpenChange,
     stopSpeakerPreview,
     toggleSpeakerPreview,
     handleDeleteVoiceprintLibrary,

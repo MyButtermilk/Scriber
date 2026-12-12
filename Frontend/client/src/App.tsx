@@ -1,6 +1,8 @@
 import { Switch, Route, useLocation } from "wouter";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { queryClient } from "./lib/queryClient";
+import { createTranscriptInvalidator } from "@/lib/transcript-cache";
+import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
@@ -17,8 +19,17 @@ import {
   showRecordingErrorToast,
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
-import { useToast } from "@/hooks/use-toast";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { dismiss, toast } from "@/hooks/use-toast";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { isTauriRuntime, setTrayRecordingState } from "@/lib/backend";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
@@ -101,7 +112,6 @@ function Router() {
 }
 
 function RecordingErrorToastBridge() {
-  const { toast } = useToast();
   const { t } = useI18n();
   const reportedErrorSessionsRef = useRef<Set<string>>(new Set());
 
@@ -122,7 +132,7 @@ function RecordingErrorToastBridge() {
         }
       }
     },
-    [t, toast],
+    [t],
   );
 
   useSharedWebSocket(handleWsMessage);
@@ -130,7 +140,6 @@ function RecordingErrorToastBridge() {
 }
 
 function PostProcessingFallbackToastBridge() {
-  const { toast, dismiss } = useToast();
   const [, setLocation] = useLocation();
   const { t } = useI18n();
   const seenEventIdsRef = useRef<Set<string>>(new Set());
@@ -154,7 +163,7 @@ function PostProcessingFallbackToastBridge() {
       }, 80);
       dismiss();
     },
-    [dismiss, setLocation],
+    [setLocation],
   );
 
   const createCredentialAction = useCallback(
@@ -179,112 +188,40 @@ function PostProcessingFallbackToastBridge() {
       }
       showPostProcessingFallbackToast(toast, t, fallbackMessage, seenEventIdsRef.current, createCredentialAction);
     },
-    [createCredentialAction, t, toast],
+    [createCredentialAction, t],
   );
 
   useSharedWebSocket(handleWsMessage);
   return null;
 }
 
-function TranscriptHistoryInvalidationBridge() {
-  const queryClient = useQueryClient();
-  const hasConnectedRef = useRef(false);
-  const wasConnectedRef = useRef(false);
-  const pendingTranscriptIdsRef = useRef<Set<string>>(new Set());
-  const pendingTranscriptTypesRef = useRef<Set<string>>(new Set());
-  const invalidateAllDetailsRef = useRef(false);
-  const invalidateAllHistoryRef = useRef(false);
-  const invalidationTimerRef = useRef<number | null>(null);
+function QueryInvalidationBridge() {
+  const client = useQueryClient();
+  const transcripts = useMemo(() => createTranscriptInvalidator(client), [client]);
+  const connection = useRef<"initial" | "online" | "interrupted">("initial");
 
-  const flushInvalidations = useCallback(() => {
-    invalidationTimerRef.current = null;
-    const transcriptIds = Array.from(pendingTranscriptIdsRef.current);
-    const transcriptTypes = new Set(pendingTranscriptTypesRef.current);
-    const invalidateAllDetails = invalidateAllDetailsRef.current;
-    const invalidateAllHistory = invalidateAllHistoryRef.current;
-    pendingTranscriptIdsRef.current.clear();
-    pendingTranscriptTypesRef.current.clear();
-    invalidateAllDetailsRef.current = false;
-    invalidateAllHistoryRef.current = false;
+  const { isConnected } = useSharedWebSocket((msg) => {
+    if (msg.type === "history_updated") transcripts.queue(msg.transcriptId, msg.transcriptType);
+    if (msg.type === "settings_updated" || msg.type === "microphones_updated") invalidateSettingsBootstrap();
+  });
 
-    for (const transcriptId of transcriptIds) {
-      queryClient.invalidateQueries({ queryKey: ["/api/transcripts", transcriptId], exact: true });
-    }
-    if (invalidateAllDetails) {
-      queryClient.invalidateQueries({
-        predicate: (query) => query.queryKey[0] === "/api/transcripts" && typeof query.queryKey[1] === "string",
-      });
-    }
-
-    queryClient.invalidateQueries({
-      predicate: (query) => {
-        if (query.queryKey[0] !== "/api/transcripts") {
-          return false;
-        }
-        const scope = query.queryKey[1];
-        if (typeof scope !== "object" || scope === null) {
-          return false;
-        }
-        return invalidateAllHistory || transcriptTypes.has(String((scope as { type?: string }).type || ""));
-      },
-    });
-  }, [queryClient]);
-
-  const handleWsMessage = useCallback(
-    (msg: ScriberWebSocketMessage) => {
-      if (!msg || msg.type !== "history_updated") {
-        return;
-      }
-
-      if (msg.transcriptId) {
-        pendingTranscriptIdsRef.current.add(msg.transcriptId);
-      } else {
-        invalidateAllDetailsRef.current = true;
-      }
-      if (msg.transcriptType) {
-        pendingTranscriptTypesRef.current.add(msg.transcriptType);
-      } else {
-        invalidateAllHistoryRef.current = true;
-      }
-      if (invalidationTimerRef.current === null) {
-        invalidationTimerRef.current = window.setTimeout(flushInvalidations, 250);
-      }
-    },
-    [flushInvalidations],
-  );
-
-  useEffect(
-    () => () => {
-      if (invalidationTimerRef.current !== null) {
-        window.clearTimeout(invalidationTimerRef.current);
-        invalidationTimerRef.current = null;
-      }
-    },
-    [],
-  );
-
-  const { isConnected } = useSharedWebSocket(handleWsMessage);
-
+  useEffect(() => transcripts.clear, [transcripts]);
   useEffect(() => {
-    if (isConnected && hasConnectedRef.current && !wasConnectedRef.current) {
-      invalidateAllDetailsRef.current = true;
-      invalidateAllHistoryRef.current = true;
-      if (invalidationTimerRef.current !== null) {
-        window.clearTimeout(invalidationTimerRef.current);
-      }
-      flushInvalidations();
-    }
     if (isConnected) {
-      hasConnectedRef.current = true;
+      if (connection.current === "interrupted") {
+        transcripts.reconnect();
+        invalidateSettingsBootstrap();
+      }
+      connection.current = "online";
+    } else if (connection.current === "online") {
+      connection.current = "interrupted";
     }
-    wasConnectedRef.current = isConnected;
-  }, [flushInvalidations, isConnected]);
+  }, [isConnected, transcripts]);
   return null;
 }
 
 function MeetingDetectionBridge() {
   const [, setLocation] = useLocation();
-  const { toast } = useToast();
   const { t } = useI18n();
   const seenRef = useRef<Set<string>>(new Set());
 
@@ -307,7 +244,7 @@ function MeetingDetectionBridge() {
           ),
       });
     },
-    [setLocation, t, toast],
+    [setLocation, t],
   );
 
   useSharedWebSocket(handleWsMessage);
@@ -423,7 +360,6 @@ function TauriNavigationBridge() {
 
 function DesktopUpdateAutoCheckBridge() {
   const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
-  const { toast, dismiss } = useToast();
   const [, setLocation] = useLocation();
   const { t } = useI18n();
   const busyRef = useRef(false);
@@ -439,7 +375,7 @@ function DesktopUpdateAutoCheckBridge() {
       window.dispatchEvent(new CustomEvent("scriber-open-settings-section", { detail: { section: "updates" } }));
     }, 80);
     dismiss();
-  }, [dismiss, setLocation]);
+  }, [setLocation]);
 
   const handleUpdateToastClick = useCallback(
     (event: ReactMouseEvent) => {
@@ -478,7 +414,7 @@ function DesktopUpdateAutoCheckBridge() {
         installingFromToastRef.current = false;
       }
     },
-    [t, toast],
+    [t],
   );
 
   const maybeNotify = useCallback(
@@ -517,7 +453,7 @@ function DesktopUpdateAutoCheckBridge() {
         ),
       });
     },
-    [handleUpdateToastClick, installUpdateFromToast, t, toast],
+    [handleUpdateToastClick, installUpdateFromToast, t],
   );
 
   const checkIfDue = useCallback(() => {
@@ -587,7 +523,7 @@ function RuntimeShell() {
       <FrontendPerformanceFlushBridge />
       <RecordingErrorToastBridge />
       <PostProcessingFallbackToastBridge />
-      <TranscriptHistoryInvalidationBridge />
+      <QueryInvalidationBridge />
       <MeetingDetectionBridge />
       <PodcastNotificationBridge />
       <TrayRecordingStateBridge />

@@ -6,6 +6,7 @@ import {
   foldSearchText,
   genericSpeakerNumber,
   parseTranscriptContent,
+  prepareTranscriptSearchIndex,
   speakerColorIndex,
   type TranscriptBlock,
 } from "./transcript-content";
@@ -152,6 +153,25 @@ test("search maps decomposed text back to original offsets", () => {
   const [match] = findTranscriptMatches([{ text: decomposed }], "müller");
   assert.deepEqual(match, { blockIndex: 0, start: 0, end: 7 });
   assert.equal(decomposed.slice(match.start, match.end), "Müller");
+});
+
+test("search skips identity offsets but preserves expansions, paired surrogates and combining marks", () => {
+  const text = "ß u\u0308 🚲 ΟΣ";
+  const [plain, mapped] = prepareTranscriptSearchIndex([{ text: "Über die Brücke" }, { text }]);
+  assert.equal(plain.starts, undefined);
+  assert.equal(plain.ends, undefined);
+  assert.equal(mapped.folded, "ss u 🚲 οσ");
+  for (const [needle, expected] of [
+    ["ss", "ß"],
+    ["ü", "u\u0308"],
+    ["🚲", "🚲"],
+    ["ΟΣ", "ΟΣ"],
+  ]) {
+    const [match] = findTranscriptMatches([{ text }], needle);
+    assert.equal(text.slice(match.start, match.end), expected);
+  }
+  // The expansion of ß exactly cancels the removed combining mark.
+  assert.deepEqual(findTranscriptMatches([{ text: "ßu\u0308" }], "u"), [{ blockIndex: 0, start: 1, end: 3 }]);
 });
 
 test("search matches never overlap and an empty query finds nothing", () => {

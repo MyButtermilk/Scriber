@@ -1,14 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
-import {
-  fetchTranscriptHistoryPage,
-  TRANSCRIPT_HISTORY_PAGE_SIZE,
-  transcriptHistoryQueryKey,
-  type TranscriptHistoryPage,
-  type TranscriptHistoryType,
-} from "@/hooks/use-transcript-history-query";
+import { transcriptHistoryOptions, type TranscriptHistoryType } from "@/hooks/use-transcript-history-query";
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
-import type { TranscriptHistoryItem } from "@/lib/api-types";
-import type { MeetingsResponse } from "@/lib/api-types";
+import type { MeetingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { ACTIVE_MEETING_QUERY_PATH } from "@/lib/meeting-cache";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -82,26 +75,7 @@ async function warmTranscriptHistories(queryClient: QueryClient, isCancelled: ()
   for (const type of PRIMARY_HISTORY_TYPES) {
     if (isCancelled()) return;
     await queryClient
-      .prefetchInfiniteQuery({
-        queryKey: transcriptHistoryQueryKey(type, ""),
-        queryFn: async ({ pageParam, signal }) =>
-          fetchTranscriptHistoryPage<TranscriptHistoryItem>({
-            type,
-            q: "",
-            offset: typeof pageParam === "number" ? pageParam : 0,
-            pageSize: TRANSCRIPT_HISTORY_PAGE_SIZE,
-            signal,
-          }),
-        initialPageParam: 0,
-        getNextPageParam: (lastPage: TranscriptHistoryPage<TranscriptHistoryItem>) => {
-          const nextOffset = lastPage.offset + lastPage.items.length;
-          if (!lastPage.hasMore || nextOffset <= lastPage.offset) {
-            return undefined;
-          }
-          return nextOffset;
-        },
-        staleTime: Infinity,
-      })
+      .prefetchInfiniteQuery(transcriptHistoryOptions<TranscriptHistoryItem>({ type, q: "" }))
       .catch(() => undefined);
     await nextFrame();
   }

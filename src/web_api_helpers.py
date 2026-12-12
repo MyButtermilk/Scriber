@@ -947,26 +947,6 @@ def _format_date_label(ts: datetime) -> str:
     return ts.strftime("%Y-%m-%d")
 
 
-def _preview_words(text: str, max_words: int = 5) -> list[str]:
-    if max_words <= 0:
-        return []
-    words: list[str] = []
-    for match in re.finditer(r"\S+", text or ""):
-        words.append(match.group(0))
-        if len(words) >= max_words:
-            break
-    return words
-
-
-def _preview_from_words(words: list[str], max_words: int = 5, *, has_more: bool = False) -> str:
-    if not words:
-        return ""
-    preview = " ".join(words[:max_words])
-    if has_more:
-        preview += "..."
-    return preview
-
-
 def _live_pipeline_uses_async_finalization(pipeline: Any | None) -> bool:
     service_name = str(getattr(pipeline, "service_name", "") or "")
     return service_name in {

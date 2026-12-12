@@ -3474,6 +3474,30 @@ async def test_final_only_resume_stays_final_only_when_global_setting_changes(mo
 
 
 @pytest.mark.asyncio
+async def test_interrupted_resume_offset_failure_releases_audio_before_native_start(monkeypatch, tmp_path):
+    controller, store, lives = _capture_cancellation_controller(monkeypatch, tmp_path, "offset-failure.db")
+    meeting_id = store.create(MeetingCreate(title="Interrupted"))["id"]
+    store.transition(meeting_id, "recording")
+    store.transition(meeting_id, "interrupted")
+
+    def failed_read(*_args):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(store, "next_audio_offset_ms", failed_read)
+    shell_calls = []
+    monkeypatch.setattr(web_api, "call_shell_ipc", lambda command, *_a, **_kw: shell_calls.append(command))
+    try:
+        outcome = await controller.resume_meeting_capture(meeting_id)
+        assert outcome.status == 503
+        assert store.get(meeting_id)["state"] == "interrupted"
+        assert web_api._meeting_audio_claim(controller, meeting_id) is None
+        assert not shell_calls and not lives
+    finally:
+        await web_api._release_persistent_audio(controller)
+        database._close_all_connections()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume_state", ["paused", "interrupted"])
 async def test_meeting_resume_keeps_durable_capture_when_live_preview_fails(monkeypatch, tmp_path, resume_state):
     controller, store, _lives = _capture_cancellation_controller(
@@ -7753,6 +7777,42 @@ async def test_speaker_refresh_worker_broadcasts_terminal_state_on_failure(monke
     assert events[-1]["type"] == "meeting_state"
     assert events[-1]["meeting"]["state"] == "ready"
     assert meeting_id not in controller._meeting_tasks
+
+
+@pytest.mark.asyncio
+async def test_meeting_workers_share_a_gate_but_import_jobs_have_their_own_slot():
+    gate = asyncio.Event()
+    calls = []
+
+    async def finalize(key):
+        calls.append(("finalize", key))
+
+    async def analyze(key):
+        calls.append(("analyze", key))
+
+    controller = SimpleNamespace(
+        _loop=asyncio.get_running_loop(),
+        _meeting_tasks={},
+        _meeting_import_tasks={},
+        _run_meeting_finalization=finalize,
+        _run_meeting_analysis=analyze,
+        _run_meeting_import=analyze,
+    )
+    api = web_api.ScriberWebController
+    assert api.schedule_meeting_finalization(controller, "one", start_gate=gate)
+    first = controller._meeting_tasks["one"]
+    assert not api.schedule_meeting_analysis(controller, "one")
+    assert api.schedule_meeting_import(controller, "one")
+    assert not api.schedule_meeting_import(controller, "one")
+    await controller._meeting_import_tasks["one"]
+    assert calls == [("analyze", "one")]
+    gate.set()
+    await first
+    assert api.schedule_meeting_analysis(controller, "one")
+    await controller._meeting_tasks["one"]
+    assert calls == [("analyze", "one"), ("finalize", "one"), ("analyze", "one")]
+    assert not controller._meeting_tasks
+    assert not controller._meeting_import_tasks
 
 
 @pytest.mark.asyncio

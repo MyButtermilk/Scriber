@@ -39,7 +39,7 @@ def _utc_now() -> str:
 class _MeetingStoreSpeakersMixin:
     if TYPE_CHECKING:
 
-        def _connect(self) -> sqlite3.Connection: ...
+        def _connect(self, meeting_id: str | None = None) -> sqlite3.Connection: ...
 
         def get(self, meeting_id: str) -> dict[str, Any]: ...
 
@@ -49,12 +49,12 @@ class _MeetingStoreSpeakersMixin:
         def _audio_asset_from_row(row: sqlite3.Row) -> dict[str, Any]: ...
 
     def rename_speaker(self, meeting_id: str, speaker_id: str, display_name: str) -> int:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         display_name = display_name.strip()
         if not display_name or len(display_name) > 120:
             raise ValueError("Speaker name must contain 1 to 120 characters.")
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
                 """SELECT s.profile_id,s.display_name,s.display_name_source,
@@ -105,11 +105,11 @@ class _MeetingStoreSpeakersMixin:
         source: str = "manual",
     ) -> dict[str, Any]:
         """Persist only an explicitly confirmed Outlook participant link."""
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         if source not in {"manual", "voice_profile", "account", "llm"}:
             raise ValueError("Invalid participant assignment source.")
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
                 """SELECT * FROM meeting_speakers
@@ -192,12 +192,12 @@ class _MeetingStoreSpeakersMixin:
         deliberately does not rename a linked biometric Voice Library profile
         and does not create an Outlook participant or email-recipient link.
         """
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         display_name = " ".join(str(display_name).split())
         if not display_name or len(display_name) > 120:
             raise ValueError("Speaker name must contain 1 to 120 characters.")
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             conn.execute("BEGIN IMMEDIATE")
             current = conn.execute(
                 "SELECT id FROM meeting_speakers WHERE meeting_id=? AND id=?",
@@ -709,7 +709,7 @@ class _MeetingStoreSpeakersMixin:
         *,
         quality: float = 1.0,
     ) -> dict[str, Any]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         self._embedding_blob(embedding)
         normalized_embedding = self._weighted_embedding_centroid([(embedding, 1.0)])
         blob = self._embedding_blob(normalized_embedding)
@@ -718,7 +718,7 @@ class _MeetingStoreSpeakersMixin:
             raise ValueError("Speaker sample quality must be finite.")
         bounded_quality = max(0.0, min(1.0, bounded_quality))
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             conn.execute("BEGIN IMMEDIATE")
             if not self._speaker_library_enabled_conn(conn):
                 return {

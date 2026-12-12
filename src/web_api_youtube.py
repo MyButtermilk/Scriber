@@ -11,30 +11,23 @@ from uuid import uuid4
 
 from src.api.upload_policy import file_upload_limits
 from src.audio_prepare import PreparedProviderAudio, audio_preparation_implementation
-from src.core.error_taxonomy import ErrorCategory, classify_error_message
 from src.core.provider_audio_formats import (
     AudioInputFormat,
     ProviderAudioRouteKind,
     resolve_batch_provider_audio_capabilities,
     select_audio_input_format,
 )
-from src.core.provider_errors import ProviderTransportError
 from src.data.job_store import JobType
 from src.provider_transcript import azure_mai_used_text_fallback, has_speaker_evidence, normalize_provider_segments
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
-from src.runtime.provider_http import ProviderRequestAcceptanceUnknown
 from src.speaker_diarization import DiarizationIneligibleError, format_speaker_transcript
 from src.transcript_artifacts import (
     FrozenTranscriptionRoute,
-    duration_label_to_ms,
     freeze_caption_route,
     stage_units_from_captions,
-    stage_units_from_local_segments,
-    stage_units_from_provider,
 )
 from src.web_api_models import TranscriptPersistenceError, TranscriptRecord
 from src.youtube_api import UNSUPPORTED_YOUTUBE_URL_MESSAGE, is_youtube_url_like
-from src.youtube_download import YouTubeDownloadError
 
 
 def _wa() -> Any:
@@ -198,112 +191,9 @@ class _WebApiYoutubeMixin:
         started_at: float,
         source: str,
     ) -> None:
-        if not content.strip():
-            _wa()._raise_empty_transcript(provider, "YouTube transcription")
-        _wa().logger.info("YouTube {} completed: {} chars", source, len(content))
-        rec.status = "completed"
-        rec.step = "Completed"
-        rec.updated_at = _wa().datetime.now().isoformat()
-        auto_summary_task = self._claim_auto_summary_task(rec, content)
-        # Save the transcript before summary generation so slow LLM work never
-        # leaves completed content only in memory.
-        await self._save_transcript_to_db_async(
-            rec,
-            require_success=True,
-            terminal_parent_transition=True,
+        await self._complete_media_content(
+            rec, workflow="youtube", content=content, provider=provider, started_at=started_at, source=source
         )
-        await self._broadcast_history_updated(record=rec, reason="transcript_completed")
-        self._emit_workflow_event(
-            message=("YouTube captions loaded" if source == "captions" else "YouTube transcription completed"),
-            event=("youtube.captions.completed" if source == "captions" else "pipeline.transcription.completed"),
-            workflow="youtube",
-            stage="transcript_done",
-            component="youtube_captions" if source == "captions" else "pipeline",
-            record=rec,
-            provider=provider,
-            milestone=True,
-            duration_ms=(_wa().time.monotonic() - started_at) * 1000,
-            outcome="success",
-            meta={"chars": len(content), "source": source},
-        )
-
-        if auto_summary_task is not None:
-            try:
-                from src.summarization import summarize_text
-
-                rec.mark_summary_pending()
-                await self._save_transcript_summary_state_async(rec, require_success=True)
-                await self._broadcast_history_updated(record=rec, reason="summary_pending")
-                summarize_started = _wa().time.monotonic()
-                self._emit_workflow_event(
-                    message=f"Summary generation started ({_wa().Config.SUMMARIZATION_MODEL})",
-                    event="summary.generation.started",
-                    workflow="youtube",
-                    stage="summarizing",
-                    component="summarization",
-                    record=rec,
-                    provider=provider,
-                    milestone=True,
-                    outcome="started",
-                )
-                summary = await summarize_text(
-                    content,
-                    _wa().Config.SUMMARIZATION_MODEL,
-                    duration=rec.duration,
-                )
-                rec.mark_summary_completed(summary)
-                await self._save_transcript_summary_state_async(
-                    rec,
-                    include_summary=True,
-                    require_success=True,
-                )
-                await self._broadcast_history_updated(record=rec, reason="summary_completed")
-                _wa().logger.info(f"YouTube auto-summarization completed: {len(rec.summary)} chars")
-                self._emit_workflow_event(
-                    message="Summary generation completed",
-                    event="summary.generation.completed",
-                    workflow="youtube",
-                    stage="summary_done",
-                    component="summarization",
-                    record=rec,
-                    provider=provider,
-                    milestone=True,
-                    duration_ms=(_wa().time.monotonic() - summarize_started) * 1000,
-                    outcome="success",
-                    meta={"chars": len(rec.summary)},
-                )
-            except asyncio.CancelledError:
-                _wa().logger.info("YouTube auto-summarization canceled after transcription completed")
-                if rec.summary_status == "completed":
-                    await self._save_transcript_summary_state_async(rec, include_summary=True)
-                    await self._broadcast_history_updated(record=rec, reason="summary_completed")
-                else:
-                    rec.mark_summary_failed("Summary canceled")
-                    await self._save_transcript_summary_state_async(rec)
-                    await self._broadcast_history_updated(record=rec, reason="summary_canceled")
-            except Exception as sum_err:
-                _wa().logger.warning(
-                    "Auto-summarization failed (error_type={})",
-                    type(sum_err).__name__,
-                )
-                rec.mark_summary_failed(sum_err)
-                await self._save_transcript_summary_state_async(rec)
-                await self._broadcast_history_updated(record=rec, reason="summary_failed")
-                self._emit_workflow_event(
-                    message="Summary generation failed",
-                    event="summary.generation.failed",
-                    workflow="youtube",
-                    stage="summarizing",
-                    level="WARNING",
-                    component="summarization",
-                    record=rec,
-                    provider=provider,
-                    outcome="failure",
-                    error_category=classify_error_message(str(sum_err)).value,
-                    meta={"error_type": type(sum_err).__name__},
-                )
-            finally:
-                self._unregister_summary_task(rec.id, auto_summary_task)
 
     async def _apply_speaker_diarization_fallback(
         self,
@@ -451,25 +341,17 @@ class _WebApiYoutubeMixin:
                 )
                 if rec.id in self._job_ids_by_transcript:
                     await self._record_job_executed_route(rec, route)
+                caption_provider = "youtube_captions_auto" if captions.is_automatic else "youtube_captions"
                 await self._finalize_youtube_content(
                     rec,
                     content=content,
-                    provider="youtube_captions_auto" if captions.is_automatic else "youtube_captions",
+                    provider=caption_provider,
                     started_at=captions_started,
                     source="captions",
                 )
-                self._emit_workflow_event(
-                    message="YouTube job completed",
-                    event="api.job.completed",
-                    workflow="youtube",
-                    stage="job_done",
-                    record=rec,
-                    provider="youtube_captions_auto" if captions.is_automatic else "youtube_captions",
-                    milestone=True,
-                    duration_ms=(_wa().time.monotonic() - workflow_started) * 1000,
-                    outcome="success",
+                await self._finish_media_job(
+                    rec, workflow="youtube", provider=caption_provider, started_at=workflow_started
                 )
-                await self._broadcast_history_updated(record=rec, reason="job_done")
                 return
             if captions is not None:
                 _wa().logger.warning(
@@ -550,7 +432,6 @@ class _WebApiYoutubeMixin:
         )
         pipeline: Any | None = None
         prepared_audio: PreparedProviderAudio | None = None
-        provider_audio_path: Path | None = None
         prepare_stack = contextlib.AsyncExitStack()
         await prepare_stack.__aenter__()
 
@@ -567,7 +448,7 @@ class _WebApiYoutubeMixin:
                     canceled=canceled,
                 )
 
-        workflow_phase = {"value": "downloading"}
+        workflow_phase = "downloading"
         provider_result_received = False
         provider_result_attempt_id = ""
         provider_request_fence_persisted = False
@@ -593,7 +474,7 @@ class _WebApiYoutubeMixin:
             last_broadcast_time = [0.0]  # Use list to allow mutation in closure
 
             def on_download_progress(progress) -> None:
-                if workflow_phase["value"] != "downloading" or rec.status != "processing":
+                if workflow_phase != "downloading" or rec.status != "processing":
                     return
                 now = _wa().time.monotonic()
                 # Throttle broadcasts to max 4 per second to avoid flooding
@@ -622,7 +503,7 @@ class _WebApiYoutubeMixin:
                     step = "Downloading audio..."
 
                 def apply_progress() -> None:
-                    if workflow_phase["value"] != "downloading" or rec.status != "processing":
+                    if workflow_phase != "downloading" or rec.status != "processing":
                         return
                     rec.step = step
                     rec.updated_at = _wa().datetime.now().isoformat()
@@ -652,7 +533,8 @@ class _WebApiYoutubeMixin:
                     timeout_seconds=download_timeout,
                     timeout_label="YouTube download",
                 )
-            probed_duration_seconds = await asyncio.to_thread(_wa()._probe_media_duration_seconds, Path(audio_path))
+            audio_path = Path(audio_path)
+            probed_duration_seconds = await asyncio.to_thread(_wa()._probe_media_duration_seconds, audio_path)
             duration_seconds = _wa()._resolved_media_duration_seconds(probed_duration_seconds, rec.duration)
             if duration_seconds > 0.0:
                 rec.duration = _wa()._format_duration(duration_seconds)
@@ -662,10 +544,7 @@ class _WebApiYoutubeMixin:
                 duration_seconds=duration_seconds,
                 workflow_label="YouTube",
             )
-            source_asset_id = await self._register_transcript_source_asset(
-                rec, Path(audio_path), asset_kind="youtube_audio"
-            )
-            provider_audio_path = Path(audio_path)
+            source_asset_id = await self._register_transcript_source_asset(rec, audio_path, asset_kind="youtube_audio")
             if frozen_route is not None and _wa().supports_direct_file_upload(provider):
                 if not route.provider_audio_capability_id:
                     raise ValueError("The frozen provider/model route has no verified batch audio capability.")
@@ -679,22 +558,8 @@ class _WebApiYoutubeMixin:
                         frozen_selection=frozen_audio_selection,
                     )
                 )
-                previous_route = route
-                route = self._freeze_background_provider_route(
-                    workload="youtube",
-                    provider=route.provider,
-                    language=route.language,
-                    model=route.model,
-                    provider_route=route.provider_route,
-                    audio_input_format=prepared_audio.selected_format.value,
-                    audio_selection_mode=prepared_audio.selection_mode.value,
-                    audio_preparation_implementation=(prepared_audio.implementation),
-                    provider_region=route.provider_region,
-                    provider_endpoint_sha256=route.provider_endpoint_sha256,
-                )
-                route = self._restore_response_contract(route, self._job_execution_route(previous_route))
-                await self._finalize_job_execution_route(rec, route, prepared_audio)
-            workflow_phase["value"] = "preparing"
+                route = await self._finalize_prepared_route(rec, route, prepared_audio)
+            workflow_phase = "preparing"
             rec.step = "Preparing transcription..."
             rec.updated_at = _wa().datetime.now().isoformat()
             await self._broadcast_history_updated(record=rec, reason="progress")
@@ -758,114 +623,51 @@ class _WebApiYoutubeMixin:
                 provider_http_transport=getattr(self, "_provider_http_transport", None),
             )
 
-            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(rec, Path(audio_path), route)
+            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(rec, audio_path, route)
 
-            # Use direct file upload for Soniox/Mistral async APIs (more efficient), fallback to pipecat for others
             transcribe_timeout = self._pipeline_transcription_timeout_seconds(
                 pipeline,
                 env_key="SCRIBER_TIMEOUT_YOUTUBE_TRANSCRIBE_SEC",
             )
-            workflow_phase["value"] = "provider"
+            workflow_phase = "provider"
             provider_request_fence_persisted = await self._mark_job_provider_request_may_be_committed(
                 rec,
                 provider=provider,
             )
             try:
-                if _wa().supports_direct_file_upload(provider):
-                    provider_path = provider_audio_path or Path(audio_path)
-                    if prepared_audio is None:
-                        provider_call = pipeline.transcribe_file_direct(str(provider_path))
-                    else:
-                        provider_call = pipeline.transcribe_file_direct(
-                            str(provider_path),
-                            prepared_audio=prepared_audio,
-                        )
-                    await self._await_with_timeout(
-                        provider_call,
-                        timeout_seconds=transcribe_timeout,
-                        timeout_label="YouTube transcription",
-                    )
-                else:
-                    await self._await_with_timeout(
-                        pipeline.transcribe_file(str(audio_path)),
-                        timeout_seconds=transcribe_timeout,
-                        timeout_label="YouTube transcription",
-                    )
+                await self._await_with_timeout(
+                    self._provider_file_call(pipeline, provider, audio_path, prepared_audio),
+                    timeout_seconds=transcribe_timeout,
+                    timeout_label="YouTube transcription",
+                )
             except Exception as exc:
-                request_may_be_committed = bool(getattr(pipeline, "_provider_request_started", False))
-                if provider_request_fence_persisted and not request_may_be_committed:
-                    await self._mark_job_provider_request_safe_to_retry(
-                        rec,
-                        provider=provider,
-                    )
-                if request_may_be_committed and not (
-                    isinstance(exc, ProviderTransportError) and exc.status is not None and exc.status >= 400
-                ):
-                    raise ProviderRequestAcceptanceUnknown(provider) from exc
+                await self._check_provider_request_failure(
+                    rec, provider, pipeline, provider_request_fence_persisted, exc
+                )
                 raise
 
             provider_result_received = True
-            provider_text = rec.content_text()
-            provider_units, evidence = stage_units_from_provider(
-                provider=provider,
-                payload=getattr(pipeline, "last_structured_transcript_payload", None),
-                text=provider_text,
-                duration_ms=(
-                    max(1, round(duration_seconds * 1_000))
-                    if duration_seconds > 0.0
-                    else duration_label_to_ms(rec.duration, fallback_ms=0)
-                ),
-            )
-            workflow_phase["value"] = "postprocessing"
+            stage = self._provider_transcript(rec, provider, pipeline, duration_seconds)
+            workflow_phase = "postprocessing"
             attempt = await self._persist_provider_stage_before_local_diarization_async(
                 attempt=attempt,
                 owner=owner,
-                transcript_text=provider_text,
-                units=provider_units,
-                evidence=evidence,
+                **stage,
             )
             provider_result_attempt_id = attempt.id
-            await self._mark_job_provider_result_durable(
+            content = await self._commit_media_stage(
                 rec,
-                provider=provider,
-                attempt_id=attempt.id,
-            )
-            mark_result_durable = getattr(
-                pipeline,
-                "mark_provider_result_durable",
-                None,
-            )
-            if callable(mark_result_durable):
-                mark_result_durable()
-            local_segments = await self._apply_speaker_diarization_fallback(
-                rec,
-                provider=provider,
-                pipeline=pipeline,
-                audio_path=Path(audio_path),
-            )
-            units = stage_units_from_local_segments(local_segments) if local_segments else provider_units
-            if local_segments:
-                evidence = {
-                    **evidence,
-                    "localDiarizationApplied": True,
-                    "localSpeakerIntervals": len(units),
-                }
-            content = await self._commit_transcript_artifact_async(
-                rec,
+                stage,
                 attempt=attempt,
                 owner=owner,
-                transcript_text=provider_text,
-                units=units,
-                evidence=evidence,
+                provider=provider,
+                pipeline=pipeline,
+                audio_path=audio_path,
                 source_asset_id=source_asset_id,
             )
-            workflow_phase["value"] = "completed"
+            workflow_phase = "completed"
             if rec.id in self._job_ids_by_transcript:
-                await self._record_job_executed_route(
-                    rec,
-                    route,
-                    prepared=prepared_audio,
-                )
+                await self._record_job_executed_route(rec, route, prepared=prepared_audio)
             await self._finalize_youtube_content(
                 rec,
                 content=content,
@@ -876,173 +678,21 @@ class _WebApiYoutubeMixin:
         except asyncio.CancelledError:
             await stop_current_attempt(canceled=True)
             raise
-        except (ValueError, ImportError) as exc:
-            _wa().logger.warning("YouTube transcription rejected: {}", exc)
-            await stop_current_attempt(canceled=False)
-            if workflow_phase["value"] == "provider":
-                self._record_provider_failure(provider, exc)
-            retry_error = _wa()._retry_error_after_provider_result(
-                provider,
-                exc,
-                provider_result_received=provider_result_received,
-                provider_result_attempt_id=provider_result_attempt_id,
-            )
-            if await self._schedule_retry_if_allowed(rec, retry_error):
-                return
-            rec.status = "failed"
-            rec.step = "Failed"
-            rec.append_final_text(f"[Error] {exc}")
-            self._emit_workflow_event(
-                message="YouTube transcription failed",
-                event="api.job.failed",
-                workflow="youtube",
-                stage="job_failed",
-                level="ERROR",
-                record=rec,
-                provider=provider,
-                milestone=True,
-                outcome="failure",
-                error_category=classify_error_message(str(exc)).value,
-                meta={"error_type": type(exc).__name__},
-            )
-        except TimeoutError as exc:
-            await stop_current_attempt(canceled=False)
-            if workflow_phase["value"] == "provider":
-                self._record_provider_failure(provider, exc)
-            retry_error = _wa()._retry_error_after_provider_result(
-                provider,
-                exc,
-                provider_result_received=provider_result_received,
-                provider_result_attempt_id=provider_result_attempt_id,
-            )
-            if await self._schedule_retry_if_allowed(rec, retry_error):
-                return
-            rec.status = "failed"
-            rec.step = "Failed"
-            rec.append_final_text(f"[Timeout] {exc}")
-            self._emit_workflow_event(
-                message="YouTube transcription timed out",
-                event="api.job.failed",
-                workflow="youtube",
-                stage="job_failed",
-                level="ERROR",
-                record=rec,
-                provider=provider,
-                milestone=True,
-                outcome="timeout",
-                error_category=classify_error_message(str(exc)).value,
-                meta={"error_type": type(exc).__name__},
-            )
-        except YouTubeDownloadError as exc:
-            await stop_current_attempt(canceled=False)
-            retry_error = _wa()._retry_error_after_provider_result(
-                provider,
-                exc,
-                provider_result_received=provider_result_received,
-                provider_result_attempt_id=provider_result_attempt_id,
-            )
-            if await self._schedule_retry_if_allowed(rec, retry_error):
-                return
-            rec.status = "failed"
-            rec.step = "Failed"
-            rec.append_final_text(f"[Download error] {exc}")
-            self._emit_workflow_event(
-                message="YouTube download failed",
-                event="youtube.download.failed",
-                workflow="youtube",
-                stage="downloading",
-                level="ERROR",
-                component="youtube_download",
-                record=rec,
-                provider=provider,
-                milestone=True,
-                outcome="failure",
-                error_category=classify_error_message(str(exc)).value,
-                meta={"error_type": type(exc).__name__},
-            )
-        except TranscriptPersistenceError as exc:
-            await stop_current_attempt(canceled=False)
-            retry_error = _wa()._retry_error_after_provider_result(
-                provider,
-                exc,
-                provider_result_received=provider_result_received,
-                provider_result_attempt_id=provider_result_attempt_id,
-            )
-            if await self._schedule_retry_if_allowed(rec, retry_error):
-                return
-            rec.status = "failed"
-            rec.step = "Failed to save transcript"
-            rec.append_final_text(f"[Storage error] {exc}")
-            self._emit_workflow_event(
-                message="YouTube transcript persistence failed",
-                event="api.job.failed",
-                workflow="youtube",
-                stage="job_failed",
-                level="ERROR",
-                record=rec,
-                provider=provider,
-                milestone=True,
-                outcome="failure",
-                error_category=ErrorCategory.INTERNAL_BUG.value,
-            )
         except Exception as exc:
-            _wa().logger.exception("YouTube transcription failed")
             await stop_current_attempt(canceled=False)
-            if workflow_phase["value"] == "provider":
-                self._record_provider_failure(provider, exc)
-            retry_error = _wa()._retry_error_after_provider_result(
-                provider,
+            await self._fail_media_transcription(
+                rec,
                 exc,
+                workflow="youtube",
+                provider=provider,
+                provider_phase=workflow_phase == "provider",
                 provider_result_received=provider_result_received,
                 provider_result_attempt_id=provider_result_attempt_id,
-            )
-            if await self._schedule_retry_if_allowed(rec, retry_error):
-                return
-            rec.status = "failed"
-            rec.step = "Failed"
-            provider_error = (
-                self._provider_user_error(exc, provider=provider) if isinstance(exc, ProviderTransportError) else None
-            )
-            message = provider_error.message if provider_error else str(exc)
-            rec.append_final_text(f"[Error] {message}")
-            self._emit_workflow_event(
-                message=f"YouTube job failed: {message}" if provider_error else "YouTube job failed",
-                event="api.job.failed",
-                workflow="youtube",
-                stage="job_failed",
-                level="ERROR",
-                record=rec,
-                provider=provider,
-                milestone=True,
-                outcome="failure",
-                error_category=(provider_error.category if provider_error else classify_error_message(str(exc))).value,
-                meta={
-                    "error_type": type(exc).__name__,
-                    **(exc.diagnostic_metadata() if isinstance(exc, ProviderTransportError) else {}),
-                },
             )
         finally:
             await stop_current_attempt(canceled=None)
             await prepare_stack.aclose()
-            if rec.status == "completed":
-                self._emit_workflow_event(
-                    message="YouTube job completed",
-                    event="api.job.completed",
-                    workflow="youtube",
-                    stage="job_done",
-                    record=rec,
-                    provider=provider,
-                    milestone=True,
-                    duration_ms=(_wa().time.monotonic() - workflow_started) * 1000,
-                    outcome="success",
-                )
-            rec.updated_at = _wa().datetime.now().isoformat()
-            if rec.status != "completed" and not rec._persistence_failed:
-                await self._save_transcript_to_db_async(
-                    rec,
-                    terminal_parent_transition=rec.status in {"failed", "stopped"},
-                )
-            await self._broadcast_history_updated(record=rec, reason="job_done")
+            await self._finish_media_job(rec, workflow="youtube", provider=provider, started_at=workflow_started)
             # A retry keeps its processing source. Terminal cleanup is a
             # durable two-step lifecycle so the tombstone explains why
             # playback is unavailable after the canonical commit.

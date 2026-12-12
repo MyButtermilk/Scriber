@@ -862,6 +862,25 @@ def test_transcript_record_buffers_final_segments_until_content_read():
     assert rec._pending_content_segments == []
 
 
+def test_live_preview_stops_reading_after_first_overflow_word(monkeypatch):
+    rec = _make_record("preview")
+    first = " ".join(str(i) for i in range(16))
+    rec.append_final_text(first)
+    assert rec.to_public(include_content=False)["preview"] == first
+    rec.append_final_text("17")
+    with monkeypatch.context() as patch:
+        patch.setattr(rec, "_extend_preview", lambda _: pytest.fail("preview is already full"))
+        assert not rec.append_final_text(" 17 ")
+        assert not rec.append_final_text("   ")
+        assert rec.append_final_text("18")
+        assert rec.to_public(include_content=False)["preview"] == first + "..."
+        assert rec.content == first
+        assert rec.content_text() == first + "\n\n17\n\n18"
+
+    rec.replace_content("new\n\tpreview")
+    assert rec.to_public(include_content=False)["preview"] == "new preview"
+
+
 def test_audio_diagnostics_silence_requires_no_pipecat_vad_speech():
     quiet = {
         "audioLevelSampleCount": 8,

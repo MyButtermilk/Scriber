@@ -36,11 +36,13 @@ def run_powershell(*args: str, env: dict[str, str] | None = None) -> subprocess.
     script_env = os.environ.copy()
     if env:
         script_env.update(env)
+    executable = powershell_exe()
     return subprocess.run(
-        [powershell_exe(), *args],
+        [executable, *args],
         cwd=REPO_ROOT,
         env=script_env,
-        text=True,
+        # Windows PowerShell writes localized diagnostics in the OEM code page.
+        encoding="oem" if os.name == "nt" and Path(executable).stem.lower() == "powershell" else "utf-8",
         capture_output=True,
         check=False,
     )

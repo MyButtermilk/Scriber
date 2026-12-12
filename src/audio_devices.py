@@ -5,8 +5,10 @@ import logging
 import re
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
+from importlib.util import find_spec
 from typing import Any
 
 _DEVICE_NAME_PREFIX_RE = re.compile(r"\((\d+)\s*-\s*", re.IGNORECASE)
@@ -34,6 +36,15 @@ _EXCLUDE_PATTERNS = (
 _OUTPUT_HINTS = ("output", "speaker", "lautsprecher", "headphone")
 _GENERIC_INPUT_RE = re.compile(r"^\s*input\s*\(\s*\)\s*$", re.IGNORECASE)
 _LOGGER = logging.getLogger(__name__)
+
+
+def sounddevice_available() -> bool:
+    """Probe availability without initializing CFFI or PortAudio during startup."""
+    try:
+        return find_spec("sounddevice") is not None
+    except Exception:
+        # Some frozen importers can load modules without providing a spec.
+        return True
 
 
 @dataclass(frozen=True)
@@ -146,7 +157,7 @@ def is_input_device_compatible(
         except Exception:
             return False
 
-    if not info or not _is_input_device(info):
+    if not info:
         return False
 
     max_channels = _to_int(info.get("max_input_channels", 0)) or 0
@@ -199,6 +210,136 @@ def get_default_input_device_index(sd: Any) -> int | None:
     return idx if idx >= 0 else None
 
 
+class InputDeviceInventory:
+    """One selection's PortAudio snapshot. Never cache indices across hotplug."""
+
+    def __init__(
+        self,
+        sd: Any,
+        devices: list[Mapping[str, Any]] | None = None,
+        *,
+        sample_rate: int = 16000,
+        channels: int = 1,
+    ) -> None:
+        self.sd = sd
+        self.sample_rate = max(8000, int(sample_rate or 16000))
+        self.channels = max(1, int(channels or 1))
+        self._compatible: dict[int, bool] = {}
+        if devices is None:
+            try:
+                devices = list(sd.query_devices())
+            except Exception:
+                devices = []
+        self.devices = devices
+        default = self.default_index = get_default_input_device_index(sd)
+        self.default_host = None
+        default_name = ""
+        if default is not None and default < len(devices):
+            self.default_host = _to_int(devices[default].get("hostapi"))
+            default_name = normalize_device_name(str(devices[default].get("name", "")))
+
+        self.inputs: list[MicrophoneEntry] = []
+        for index, device in enumerate(devices):
+            if not _is_input_device(device):
+                continue
+            name = str(device.get("name", f"Device {index}")).strip()
+            normalized = normalize_device_name(name)
+            self.inputs.append(
+                MicrophoneEntry(
+                    index,
+                    name,
+                    normalized,
+                    _to_int(device.get("hostapi")),
+                    index == default or bool(default_name and normalized == default_name),
+                )
+            )
+
+    def compatible(self, index: int) -> bool:
+        if index not in self._compatible:
+            info = self.devices[index] if 0 <= index < len(self.devices) else None
+            self._compatible[index] = is_input_device_compatible(
+                self.sd, device_index=index, device_info=info, sample_rate=self.sample_rate, channels=self.channels
+            )
+        return self._compatible[index]
+
+    @cached_property
+    def visible_inputs(self) -> list[MicrophoneEntry]:
+        return [entry for entry in self.inputs if entry.normalized_name and not _looks_virtual_or_output(entry.name)]
+
+    @cached_property
+    def host_priorities(self) -> list[int]:
+        try:
+            hosts = list(self.sd.query_hostapis())
+        except Exception:
+            hosts = []
+        mme = wasapi = directsound = None
+        for index, host in enumerate(hosts):
+            name = str(host.get("name", ""))
+            if name == "MME":
+                mme = index
+            elif "WASAPI" in name:
+                wasapi = index
+            elif "DirectSound" in name:
+                directsound = index
+
+        # Prefer verified shared APIs, then the active default and legacy hosts.
+        windows_hosts = (wasapi, directsound, mme)
+        priorities: list[int | None] = []
+        if sys.platform.startswith("win"):
+            for host_index in windows_hosts:
+                if host_index is not None and any(
+                    entry.hostapi_index == host_index and self.compatible(entry.index) for entry in self.visible_inputs
+                ):
+                    priorities.append(host_index)
+        priorities.extend((self.default_host, _to_int(getattr(getattr(self.sd, "default", None), "hostapi", None))))
+        priorities.extend(windows_hosts)
+        priorities.extend(range(len(hosts)))
+        priorities.extend(_to_int(device.get("hostapi")) for device in self.devices)
+        return list(dict.fromkeys(host for host in priorities if host is not None and host >= 0))
+
+    @cached_property
+    def ranked_inputs(self) -> list[MicrophoneEntry]:
+        return sorted(self.inputs, key=lambda entry: rank_hostapi(entry.hostapi_index, self.host_priorities))
+
+    def primary_host(self) -> int | None:
+        return next(
+            (
+                entry.hostapi_index
+                for entry in self.ranked_inputs
+                if entry.hostapi_index is not None and self.compatible(entry.index)
+            ),
+            None,
+        )
+
+    def microphones(self, *, monitoring: bool = False) -> list[MicrophoneEntry]:
+        """Monitor the default host passively. Check formats for actual selection."""
+        if monitoring:
+            hosts = {entry.hostapi_index for entry in self.visible_inputs if entry.hostapi_index is not None}
+            primary = self.default_host
+            if primary not in hosts and hosts:
+                primary = next((host for host in self.host_priorities if host in hosts), None)
+        else:
+            primary = self.primary_host()
+
+        def collect(host: int | None) -> dict[str, MicrophoneEntry]:
+            entries: dict[str, MicrophoneEntry] = {}
+            for entry in self.visible_inputs:
+                if host is not None and entry.hostapi_index != host:
+                    continue
+                if not monitoring and not self.compatible(entry.index):
+                    continue
+                # PortAudio indices are ascending. Only the exact default may
+                # replace an earlier spelling of the same normalized name.
+                if entry.normalized_name not in entries or (not monitoring and entry.index == self.default_index):
+                    entries[entry.normalized_name] = entry
+            return entries
+
+        entries = collect(primary)
+        if not entries and primary is not None:
+            entries = collect(None)
+        return sorted(entries.values(), key=lambda entry: entry.name.lower())
+
+
 def get_input_hostapi_priorities(
     sd: Any,
     devices: list[Mapping[str, Any]] | None = None,
@@ -206,92 +347,8 @@ def get_input_hostapi_priorities(
     sample_rate: int = 16000,
     channels: int = 1,
 ) -> list[int]:
-    """Build host API priority order for input devices.
-
-    Inspired by Handy: prefer a single active host first so UI listings avoid
-    cross-host duplicates.
-    """
-    if devices is None:
-        try:
-            devices = list(sd.query_devices())
-        except Exception:
-            devices = []
-
-    try:
-        host_apis = list(sd.query_hostapis())
-    except Exception:
-        host_apis = []
-
-    priorities: list[int] = []
-
-    def add(value: int | None) -> None:
-        if value is None or value < 0:
-            return
-        if value not in priorities:
-            priorities.append(value)
-
-    def host_has_usable_input(host_idx: int | None) -> bool:
-        if host_idx is None:
-            return False
-        for idx, device in enumerate(devices):
-            if not _is_input_device(device):
-                continue
-            if _to_int(device.get("hostapi")) != host_idx:
-                continue
-            name = str(device.get("name", "")).strip()
-            if not name:
-                continue
-            if _looks_virtual_or_output(name):
-                continue
-            if not is_input_device_compatible(
-                sd,
-                device_index=idx,
-                device_info=device,
-                sample_rate=sample_rate,
-                channels=channels,
-            ):
-                continue
-            return True
-        return False
-
-    mme_idx: int | None = None
-    wasapi_idx: int | None = None
-    directsound_idx: int | None = None
-    for i, host_api in enumerate(host_apis):
-        host_name = str(host_api.get("name", ""))
-        if host_name == "MME":
-            mme_idx = i
-        elif "WASAPI" in host_name:
-            wasapi_idx = i
-        elif "DirectSound" in host_name:
-            directsound_idx = i
-
-    # On Windows, prefer low-latency/shared APIs before legacy MME.
-    if sys.platform.startswith("win"):
-        if host_has_usable_input(wasapi_idx):
-            add(wasapi_idx)
-        if host_has_usable_input(directsound_idx):
-            add(directsound_idx)
-        if host_has_usable_input(mme_idx):
-            add(mme_idx)
-
-    default_idx = get_default_input_device_index(sd)
-    if default_idx is not None and default_idx < len(devices):
-        add(_to_int(devices[default_idx].get("hostapi")))
-
-    add(_to_int(getattr(getattr(sd, "default", None), "hostapi", None)))
-
-    add(wasapi_idx)
-    add(directsound_idx)
-    add(mme_idx)
-
-    for i in range(len(host_apis)):
-        add(i)
-
-    for device in devices:
-        add(_to_int(device.get("hostapi")))
-
-    return priorities
+    """Build the host API priority order for input devices."""
+    return InputDeviceInventory(sd, devices, sample_rate=sample_rate, channels=channels).host_priorities
 
 
 def get_primary_input_hostapi(
@@ -302,48 +359,7 @@ def get_primary_input_hostapi(
     channels: int = 1,
 ) -> int | None:
     """Pick one active host API for microphone listing."""
-    if devices is None:
-        try:
-            devices = list(sd.query_devices())
-        except Exception:
-            return None
-
-    priorities = get_input_hostapi_priorities(
-        sd,
-        devices,
-        sample_rate=sample_rate,
-        channels=channels,
-    )
-    for hostapi_idx in priorities:
-        for idx, device in enumerate(devices):
-            if not _is_input_device(device):
-                continue
-            if _to_int(device.get("hostapi")) == hostapi_idx:
-                if not is_input_device_compatible(
-                    sd,
-                    device_index=idx,
-                    device_info=device,
-                    sample_rate=sample_rate,
-                    channels=channels,
-                ):
-                    continue
-                return hostapi_idx
-
-    for idx, device in enumerate(devices):
-        if not _is_input_device(device):
-            continue
-        if not is_input_device_compatible(
-            sd,
-            device_index=idx,
-            device_info=device,
-            sample_rate=sample_rate,
-            channels=channels,
-        ):
-            continue
-        hostapi_idx = _to_int(device.get("hostapi"))
-        if hostapi_idx is not None:
-            return hostapi_idx
-    return None
+    return InputDeviceInventory(sd, devices, sample_rate=sample_rate, channels=channels).primary_host()
 
 
 def rank_hostapi(hostapi_idx: int | None, priorities: list[int]) -> int:
@@ -362,94 +378,7 @@ def list_unique_input_microphones(
     channels: int = 1,
 ) -> list[MicrophoneEntry]:
     """List deduplicated input devices from one active host API."""
-    try:
-        devices = list(sd.query_devices())
-    except Exception:
-        return []
-
-    default_idx = get_default_input_device_index(sd)
-    default_norm = ""
-    if default_idx is not None and default_idx < len(devices):
-        default_norm = normalize_device_name(str(devices[default_idx].get("name", "")))
-
-    primary_hostapi = get_primary_input_hostapi(
-        sd,
-        devices,
-        sample_rate=sample_rate,
-        channels=channels,
-    )
-
-    compatibility_cache: dict[int, bool] = {}
-
-    def is_compatible(idx: int, device: Mapping[str, Any]) -> bool:
-        cached = compatibility_cache.get(idx)
-        if cached is not None:
-            return cached
-        compatible = is_input_device_compatible(
-            sd,
-            device_index=idx,
-            device_info=device,
-            sample_rate=sample_rate,
-            channels=channels,
-        )
-        compatibility_cache[idx] = compatible
-        return compatible
-
-    def collect(only_hostapi: int | None) -> dict[str, MicrophoneEntry]:
-        entries: dict[str, MicrophoneEntry] = {}
-        for idx, device in enumerate(devices):
-            if not _is_input_device(device):
-                continue
-
-            name = str(device.get("name", f"Device {idx}")).strip()
-            if not name or _looks_virtual_or_output(name):
-                continue
-
-            hostapi_idx = _to_int(device.get("hostapi"))
-            if only_hostapi is not None and hostapi_idx != only_hostapi:
-                continue
-
-            if not is_compatible(idx, device):
-                continue
-
-            normalized_name = normalize_device_name(name)
-            if not normalized_name:
-                continue
-
-            is_default = (default_idx is not None and idx == default_idx) or (
-                default_norm and normalized_name == default_norm
-            )
-
-            entry = MicrophoneEntry(
-                index=idx,
-                name=name,
-                normalized_name=normalized_name,
-                hostapi_index=hostapi_idx,
-                is_default=bool(is_default),
-            )
-
-            existing = entries.get(normalized_name)
-            if existing is None:
-                entries[normalized_name] = entry
-                continue
-
-            if default_idx is not None:
-                if entry.index == default_idx and existing.index != default_idx:
-                    entries[normalized_name] = entry
-                    continue
-                if existing.index == default_idx and entry.index != default_idx:
-                    continue
-
-            if entry.index < existing.index:
-                entries[normalized_name] = entry
-
-        return entries
-
-    deduped = collect(primary_hostapi)
-    if not deduped and primary_hostapi is not None:
-        deduped = collect(None)
-
-    return sorted(deduped.values(), key=lambda item: item.name.lower())
+    return InputDeviceInventory(sd, sample_rate=sample_rate, channels=channels).microphones()
 
 
 def normalize_native_endpoint_entry(raw: Mapping[str, Any]) -> NativeEndpointEntry | None:
@@ -477,7 +406,7 @@ def normalize_native_endpoint_entry(raw: Mapping[str, Any]) -> NativeEndpointEnt
 
 
 def normalize_native_endpoint_inventory(
-    native_endpoints: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None,
+    native_endpoints: Sequence[Mapping[str, Any]] | None,
 ) -> list[NativeEndpointEntry]:
     entries: list[NativeEndpointEntry] = []
     for raw in native_endpoints or []:
@@ -655,13 +584,63 @@ def collect_native_capture_endpoint_inventory(audio_utilities: Any | None = None
     return inventory
 
 
+def capture_endpoint_inventory(
+    shell_call: Callable[..., Any] | None,
+    fallback: Callable[[], list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Prefer the shell's native inventory, falling back only when unavailable."""
+    if shell_call is not None:
+        try:
+            response = shell_call("audioEndpointInventory", {}, timeout_seconds=2.0)
+        except Exception:
+            response = None
+        if isinstance(response, dict) and response.get("success"):
+            payload = response.get("payload")
+            endpoints = payload.get("endpoints") if isinstance(payload, dict) else None
+            if isinstance(endpoints, list):
+                valid = [item for item in endpoints if isinstance(item, dict)]
+                if valid:
+                    return valid
+    return fallback()
+
+
+def match_native_endpoint_by_label(
+    native_endpoints: Sequence[Mapping[str, Any]], label: str
+) -> NativeEndpointEntry | None:
+    normalized = normalize_device_name(label)
+    return next(
+        (item for item in normalize_native_endpoint_inventory(native_endpoints) if item.normalized_name == normalized),
+        None,
+    )
+
+
+def match_input_endpoint(mappings: Sequence[InputEndpointMapping], device: str) -> InputEndpointMapping | None:
+    """Never substitute the default microphone for an unresolved explicit device."""
+    if device in {"", "default", "None"}:
+        return next((item for item in mappings if item.is_default), None)
+    try:
+        index = int(device)
+    except ValueError:
+        normalized = normalize_device_name(device)
+        return next(
+            (
+                item
+                for item in mappings
+                if item.portaudio_name == device or (normalized and item.normalized_name == normalized)
+            ),
+            None,
+        )
+    return next((item for item in mappings if item.portaudio_index == index), None)
+
+
 def build_input_endpoint_mappings(
     sd: Any,
     *,
     favorite_name: str = "",
-    native_endpoints: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+    native_endpoints: Sequence[Mapping[str, Any]] | None = None,
     sample_rate: int = 16000,
     channels: int = 1,
+    inventory: InputDeviceInventory | None = None,
 ) -> list[InputEndpointMapping]:
     """Build private PortAudio-to-native endpoint mappings for diagnostics.
 
@@ -669,11 +648,8 @@ def build_input_endpoint_mappings(
     normalized names and hashed native endpoint IDs so the Rust/WASAPI path can
     reason about candidates without persisting raw IMMDevice IDs.
     """
-    microphones = list_unique_input_microphones(
-        sd,
-        sample_rate=sample_rate,
-        channels=channels,
-    )
+    inventory = inventory or InputDeviceInventory(sd, sample_rate=sample_rate, channels=channels)
+    microphones = inventory.microphones()
     endpoints = normalize_native_endpoint_inventory(native_endpoints)
     favorite_label = str(favorite_name or "").strip()
     favorite_normalized = normalize_device_name(favorite_label)
@@ -692,15 +668,15 @@ def build_input_endpoint_mappings(
 
     mappings: list[InputEndpointMapping] = []
     for microphone in microphones:
-        candidates = list(by_normalized.get(microphone.normalized_name, []))
-        candidates.sort(
+        matched = min(
+            by_normalized.get(microphone.normalized_name, ()),
             key=lambda endpoint: (
-                0 if endpoint.flow == "capture" else 1,
-                0 if endpoint.is_default == microphone.is_default else 1,
+                endpoint.flow != "capture",
+                endpoint.is_default != microphone.is_default,
                 endpoint.friendly_name.lower(),
-            )
+            ),
+            default=None,
         )
-        matched = candidates[0] if candidates else None
         if matched is not None:
             confidence = "name"
             reason = "normalizedName"
@@ -731,7 +707,7 @@ def input_endpoint_mapping_diagnostics(
     sd: Any,
     *,
     favorite_name: str = "",
-    native_endpoints: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+    native_endpoints: Sequence[Mapping[str, Any]] | None = None,
     sample_rate: int = 16000,
     channels: int = 1,
 ) -> dict[str, Any]:
@@ -759,6 +735,7 @@ def resolve_input_microphone_device(
     sample_rate: int = 16000,
     channels: int = 1,
     logger: Any | None = None,
+    inventory: InputDeviceInventory | None = None,
 ) -> str:
     """Resolve a saved microphone name to a current device index.
 
@@ -767,182 +744,72 @@ def resolve_input_microphone_device(
     lightweight runtime helpers such as idle mic prewarming can use the same
     favorite/device fallback policy without importing the transcription stack.
     """
-    requested_channels = max(1, int(channels or 1))
-    wanted_rate = max(8000, int(sample_rate or 16000))
+    inventory = inventory or InputDeviceInventory(sd, sample_rate=sample_rate, channels=channels)
 
-    def log_info(message: str) -> None:
-        if logger is not None and hasattr(logger, "info"):
+    def log(level: str, message: str) -> None:
+        write = getattr(logger, level, None)
+        if callable(write):
             try:
-                logger.info(message)
+                write(message)
             except Exception as exc:
-                _LOGGER.debug("Microphone resolver info logging failed: %s", type(exc).__name__)
+                _LOGGER.debug("Microphone resolver logging failed: %s", type(exc).__name__)
 
-    def log_warning(message: str) -> None:
-        if logger is not None and hasattr(logger, "warning"):
-            try:
-                logger.warning(message)
-            except Exception as exc:
-                _LOGGER.debug("Microphone resolver warning logging failed: %s", type(exc).__name__)
-
-    def find_device_by_name(name: str) -> str | None:
-        if not name or name == "default":
-            return None
-        target = str(name).strip()
-        target_norm = normalize_device_name(target)
-
-        def matches(dev_name: str) -> bool:
-            if dev_name == target:
-                return True
-            return bool(target_norm and normalize_device_name(dev_name) == target_norm)
-
-        try:
-            devices = list(sd.query_devices())
-            host_priorities = get_input_hostapi_priorities(
-                sd,
-                devices,
-                sample_rate=wanted_rate,
-                channels=requested_channels,
-            )
-            found: list[tuple[int, int, str, int]] = []
-            for idx, device in enumerate(devices):
-                max_input_channels = _to_int(device.get("max_input_channels", 0)) or 0
-                if max_input_channels <= 0:
-                    continue
-                dev_name = str(device.get("name", ""))
-                if not matches(dev_name):
-                    continue
-                hostapi_idx = _to_int(device.get("hostapi", -1))
-                found.append(
-                    (
-                        rank_hostapi(hostapi_idx, host_priorities),
-                        idx,
-                        dev_name,
-                        max_input_channels,
-                    )
-                )
-
-            if not found:
-                return None
-
-            found.sort(key=lambda item: (item[0], item[1]))
-            for _, idx, dev_name, max_input_channels in found:
-                compatible_channels = min(requested_channels, max_input_channels)
-                if not is_input_device_compatible(
-                    sd,
-                    device_index=idx,
-                    device_info=devices[idx],
-                    sample_rate=wanted_rate,
-                    channels=compatible_channels,
-                ):
-                    log_info(
-                        f"Microphone candidate '{dev_name}' (index {idx}) rejected at {wanted_rate} Hz/{compatible_channels} ch; "
-                        "trying next host variant"
-                    )
-                    continue
-
-                if dev_name != target:
-                    log_info(f"Matched microphone '{target}' to '{dev_name}' (normalized match)")
-                return str(idx)
-
-            log_warning(f"All matched variants for microphone '{target}' failed compatibility checks; skipping it")
-            return None
-        except Exception:
-            return None
-
-    def fallback_to_available_device() -> str:
-        try:
-            curated = list_unique_input_microphones(
-                sd,
-                sample_rate=wanted_rate,
-                channels=requested_channels,
-            )
-        except Exception:
-            curated = []
-
-        if curated:
-            preferred = next((entry for entry in curated if entry.is_default), None)
-            chosen = preferred or curated[0]
-            if chosen.is_default:
-                log_info(f"Using system default microphone '{chosen.name}' (device index {chosen.index})")
-            else:
-                log_info(f"Falling back to available microphone '{chosen.name}' (device index {chosen.index})")
-            return str(chosen.index)
-
-        try:
-            devices = list(sd.query_devices())
-        except Exception:
-            devices = []
-        if not devices:
-            return "default"
-
-        host_priorities = get_input_hostapi_priorities(
-            sd,
-            devices,
-            sample_rate=wanted_rate,
-            channels=requested_channels,
-        )
-        candidates: list[tuple[int, int, int, int, str]] = []
-        for idx, device in enumerate(devices):
-            max_input_channels = _to_int(device.get("max_input_channels", 0)) or 0
-            if max_input_channels <= 0:
+    def find_device_by_name(target: str) -> str | None:
+        target = target.strip()
+        normalized = normalize_device_name(target)
+        matched = False
+        for entry in inventory.ranked_inputs:
+            if entry.name != target and not (normalized and normalized == entry.normalized_name):
                 continue
-            hostapi_idx = _to_int(device.get("hostapi", -1))
-            candidates.append(
-                (
-                    1,
-                    rank_hostapi(hostapi_idx, host_priorities),
-                    idx,
-                    max_input_channels,
-                    str(device.get("name", "")),
-                )
+            matched = True
+            if inventory.compatible(entry.index):
+                if entry.name != target:
+                    log("info", f"Matched microphone '{target}' to '{entry.name}' (normalized match)")
+                return str(entry.index)
+            max_channels = int(inventory.devices[entry.index]["max_input_channels"])
+            log(
+                "info",
+                f"Microphone candidate '{entry.name}' (index {entry.index}) rejected at "
+                f"{inventory.sample_rate} Hz/{min(inventory.channels, max_channels)} ch; trying next host variant",
             )
-
-        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-        for _, _, idx, max_input_channels, dev_name in candidates:
-            compatible_channels = min(requested_channels, max_input_channels)
-            if not is_input_device_compatible(
-                sd,
-                device_index=idx,
-                device_info=devices[idx],
-                sample_rate=wanted_rate,
-                channels=compatible_channels,
-            ):
-                continue
-            log_info(f"Falling back to available microphone '{dev_name}' (device index {idx})")
-            return str(idx)
-
-        log_warning("No compatible microphone found; using unresolved system default")
-        return "default"
+        if matched:
+            log("warning", f"All matched variants for microphone '{target}' failed compatibility checks; skipping it")
+        return None
 
     favorite = str(favorite_name or "").strip()
     if favorite and favorite != "default":
         favorite_idx = find_device_by_name(favorite)
         if favorite_idx:
-            log_info(f"Using favorite microphone '{favorite}' (device index {favorite_idx})")
+            log("info", f"Using favorite microphone '{favorite}' (device index {favorite_idx})")
             return favorite_idx
 
     selected = str(device_name or "default")
     if selected not in ("default", "", "None"):
         try:
-            idx = int(selected)
-            try:
-                dev_info = sd.query_devices(device=idx)
-            except Exception:
-                dev_info = None
-            if dev_info and is_input_device_compatible(
-                sd,
-                device_index=idx,
-                device_info=dev_info,
-                sample_rate=wanted_rate,
-                channels=requested_channels,
-            ):
-                return str(idx)
-            log_warning(f"Legacy device index {selected} not valid; selecting fallback microphone")
+            index = int(selected)
         except ValueError:
             device_idx = find_device_by_name(selected)
             if device_idx:
-                log_info(f"Resolved microphone '{selected}' to device index {device_idx}")
+                log("info", f"Resolved microphone '{selected}' to device index {device_idx}")
                 return device_idx
-            log_warning(f"Microphone '{selected}' not available; selecting fallback microphone")
+            log("warning", f"Microphone '{selected}' not available; selecting fallback microphone")
+        else:
+            if index >= 0 and inventory.compatible(index):
+                return str(index)
+            log("warning", f"Legacy device index {selected} not valid; selecting fallback microphone")
 
-    return fallback_to_available_device()
+    chosen: MicrophoneEntry | None
+    curated = inventory.microphones()
+    if curated:
+        chosen = next((entry for entry in curated if entry.is_default), curated[0])
+        if chosen.is_default:
+            log("info", f"Using system default microphone '{chosen.name}' (device index {chosen.index})")
+            return str(chosen.index)
+    else:
+        # Last resort for machines where only a virtual input is available.
+        chosen = next((entry for entry in inventory.ranked_inputs if inventory.compatible(entry.index)), None)
+        if chosen is None:
+            log("warning", "No compatible microphone found; using unresolved system default")
+            return "default"
+    log("info", f"Falling back to available microphone '{chosen.name}' (device index {chosen.index})")
+    return str(chosen.index)

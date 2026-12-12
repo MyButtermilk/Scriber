@@ -8,8 +8,7 @@ catalogue of route domains or controller ports.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
-from collections.abc import Set as AbstractSet
+from collections.abc import Mapping, Set as AbstractSet
 from typing import Protocol, get_type_hints
 
 import pytest

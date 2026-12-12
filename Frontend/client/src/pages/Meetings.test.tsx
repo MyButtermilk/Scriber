@@ -342,9 +342,15 @@ it("timeupdates within one segment do not rerender transcript rows; seeks still 
   const initialRenders = observed.transcriptRenders;
   const itemKey = observed.itemKeys.at(-1);
   observed.scrollToIndex.mockClear();
-  for (let i = 1; i <= 20; i++) {
-    audio.currentTime = i / 10;
-    fireEvent.timeUpdate(audio);
+  const resolveCalendar = vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions");
+  try {
+    for (let i = 1; i <= 20; i++) {
+      audio.currentTime = i / 10;
+      fireEvent.timeUpdate(audio);
+    }
+    expect(resolveCalendar).not.toHaveBeenCalled();
+  } finally {
+    resolveCalendar.mockRestore();
   }
   expect(observed.transcriptRenders - initialRenders).toBe(0);
   expect(createReviewPlaybackLookup).toHaveBeenCalledTimes(1);

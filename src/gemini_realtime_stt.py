@@ -34,6 +34,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 
 from src.cloud_async_stt import gemini_language_codes
+from src.core.provider_text import vocabulary_terms
 from src.runtime.env_values import env_float
 
 GEMINI_TRANSCRIBE_LIVE_URL = (
@@ -41,7 +42,6 @@ GEMINI_TRANSCRIBE_LIVE_URL = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 GEMINI_TRANSCRIBE_LIVE_MODEL = "gemini-3.5-transcribe-live"
-_VOCAB_SPLIT_RE = re.compile(r"[,\n;]+")
 _TRANSCRIPT_WORD_SEPARATOR_RE = re.compile(r"\W+")
 _QUERY_KEY_RE = re.compile(r"(?i)([?&]key=)[^&\s]+")
 _MAX_PUBLIC_ERROR_CHARS = 500
@@ -58,18 +58,7 @@ _GOOGLE_LIVE_ERROR_CODES = {
 
 
 def gemini_custom_vocabulary(value: str) -> list[str]:
-    terms: list[str] = []
-    seen: set[str] = set()
-    for raw in _VOCAB_SPLIT_RE.split(str(value or "")):
-        term = " ".join(raw.strip().split())
-        key = term.casefold()
-        if not term or key in seen:
-            continue
-        seen.add(key)
-        terms.append(term)
-        if len(terms) >= 100:
-            break
-    return terms
+    return vocabulary_terms(value, limit=100)
 
 
 def _normalize_transcription_text(value: str) -> str:

@@ -3,13 +3,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTextDraftStore } from "@/lib/text-draft-store";
-import { apiRequest, OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } from "@/lib/queryClient";
+import { apiJson } from "@/lib/api-json";
+import { OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } from "@/lib/queryClient";
 import type { MeetingExportResult } from "@/lib/meeting-export";
 import type { MeetingEmailDraftAttachment } from "@/lib/meeting-export-utils";
 import type { MeetingPlaybackRequest } from "@/lib/meeting-playback";
 import { meetingAnalysisFailurePresentation } from "@/lib/meeting-error-message";
 import { useSharedWebSocket, useWebSocketContext, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import {
   applyMeetingCheckpointEvent,
@@ -70,7 +71,6 @@ export function useMeetingsState(selectedId: string) {
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
   const { isConnected: meetingWsConnected } = useWebSocketContext();
-  const { toast } = useToast();
   const [title, setTitle] = useState("");
   const [editingMeetingTitle, setEditingMeetingTitle] = useState(false);
   const [meetingTitleDraft, setMeetingTitleDraft] = useState("");
@@ -209,10 +209,15 @@ export function useMeetingsState(selectedId: string) {
         ? 2_000
         : 30_000,
   });
-  const outlookCalendarNow = new Date();
-  const outlookCalendarDate = localCalendarDate(outlookCalendarNow);
-  const outlookTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  const outlookCalendarWindow = localCalendarDayWindow(outlookCalendarNow);
+  const loadCalendar = Boolean(
+    newMeetingSetupEnabled &&
+    outlookQuery.data?.connected &&
+    !outlookQuery.data.authorizationPending &&
+    outlookQuery.data.lastSyncAt,
+  );
+  const calendarDay = loadCalendar ? new Date() : null;
+  const outlookCalendarDate = calendarDay ? localCalendarDate(calendarDay) : "";
+  const outlookTimeZone = calendarDay ? Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" : "";
   const outlookEventsQuery = useQuery<OutlookCalendarEventsResponse>({
     queryKey: [
       "/api/calendar/outlook/events",
@@ -224,26 +229,18 @@ export function useMeetingsState(selectedId: string) {
       const query = new URLSearchParams({
         date: outlookCalendarDate,
         timeZone: outlookTimeZone,
-        start: outlookCalendarWindow.start,
-        end: outlookCalendarWindow.end,
+        ...localCalendarDayWindow(calendarDay ?? new Date()),
       });
       return fetchJson(`/api/calendar/outlook/events?${query.toString()}`, signal);
     },
-    enabled: Boolean(
-      newMeetingSetupEnabled &&
-      outlookQuery.data?.connected &&
-      !outlookQuery.data.authorizationPending &&
-      outlookQuery.data.lastSyncAt,
-    ),
+    enabled: loadCalendar,
     staleTime: 15_000,
   });
   const outlookSyncMutation = useMutation({
-    mutationFn: async () => {
-      const response = await apiRequest("POST", "/api/calendar/outlook/sync", undefined, {
+    mutationFn: () =>
+      apiJson<OutlookCalendarSyncResponse>("POST", "/api/calendar/outlook/sync", undefined, {
         timeoutMs: OUTLOOK_SYNC_REQUEST_TIMEOUT_MS,
-      });
-      return response.json() as Promise<OutlookCalendarSyncResponse>;
-    },
+      }),
     onSuccess: (status) => {
       // The sync response already contains the credential-backed status. Reuse
       // it instead of issuing another named-pipe status request. `lastSyncAt`
@@ -487,8 +484,10 @@ export function useMeetingsState(selectedId: string) {
         ) {
           setMeetingProgress(null);
         }
-        if (message.meeting.id === selectedId &&
-            (message.meeting.state === "paused" || TERMINAL_MEETING_STATES.has(message.meeting.state))) {
+        if (
+          message.meeting.id === selectedId &&
+          (message.meeting.state === "paused" || TERMINAL_MEETING_STATES.has(message.meeting.state))
+        ) {
           audioLevelsRef.current = createMeetingLevels();
         }
       }
@@ -596,9 +595,9 @@ export function useMeetingsState(selectedId: string) {
         }
       }
     },
-    [meetingImportId, queryClient, refreshMeetingData, selectedId, setLocation, t, toast],
+    [meetingImportId, queryClient, refreshMeetingData, selectedId, setLocation, t],
   );
-  useSharedWebSocket(handleWsMessage);
+  useSharedWebSocket(handleWsMessage, "meeting_audio_level");
 
   useEffect(() => {
     if (
@@ -643,8 +642,7 @@ export function useMeetingsState(selectedId: string) {
       setMeetingImportId("");
       if (job.state === "canceled") setMeetingImportCandidate(null);
     }
-  }, [meetingImportId, meetingImportsQuery.data?.items, refreshMeetingData, setLocation, t, toast]);
-
+  }, [meetingImportId, meetingImportsQuery.data?.items, refreshMeetingData, setLocation, t]);
 
   return {
     selectedId,
@@ -654,11 +652,9 @@ export function useMeetingsState(selectedId: string) {
     formatFullDateTime,
     formatNumber,
     localeTag,
-    newMeetingSetupEnabled,
     setLocation,
     queryClient,
     meetingWsConnected,
-    toast,
     title,
     setTitle,
     editingMeetingTitle,
@@ -737,12 +733,7 @@ export function useMeetingsState(selectedId: string) {
     webhookPreview,
     setWebhookPreview,
     meetingProgress,
-    setMeetingProgress,
     liveStatuses,
-    setLiveStatuses,
-    meetingWsHasConnectedRef,
-    meetingWsWasConnectedRef,
-    fallbackNoticeToastRef,
     meetingsQuery,
     meetingImportsQuery,
     capabilitiesQuery,
@@ -750,10 +741,6 @@ export function useMeetingsState(selectedId: string) {
     audioDevicesQuery,
     detectionQuery,
     outlookQuery,
-    outlookCalendarNow,
-    outlookCalendarDate,
-    outlookTimeZone,
-    outlookCalendarWindow,
     outlookEventsQuery,
     outlookSyncMutation,
     speakerModelQuery,
@@ -767,8 +754,6 @@ export function useMeetingsState(selectedId: string) {
     speakerProfilesQuery,
     speakerProfilesById,
     emailPreviewQuery,
-    refreshMeetingData,
     invalidateMeetingImports,
-    handleWsMessage,
   };
 }

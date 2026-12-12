@@ -31,11 +31,9 @@ from scripts.measure_history_scroll_baseline import (  # noqa: E402
     resolve_browser_path,
     start_browser,
     start_vite,
+    terminate_process as terminate_process_parent,
     transcript_item,
     wait_http,
-)
-from scripts.measure_history_scroll_baseline import (  # noqa: E402
-    terminate_process as terminate_process_parent,
 )
 
 ROUTE_EXPECTATIONS: dict[str, list[str]] = {
@@ -1981,7 +1979,9 @@ class FrontendSmokeBackend:
                 "compressionThresholdBytes": 50 * 1024 * 1024,
                 "compressionThresholdLabel": "50MB",
                 "providerLabel": "Soniox",
+                "audioMaxBytes": 2 * 1024**3,
                 "audioMaxLabel": "2GB",
+                "rawAudioIngestMaxBytes": 2 * 1024**3,
                 "rawAudioIngestMaxLabel": "2GB",
                 "videoMaxBytes": None,
                 "videoMaxLabel": None,
@@ -5109,6 +5109,43 @@ async def exercise_settings_desktop_controls(
     }
 
 
+async def exercise_history_delete(cdp: CdpClient, *, timeout_sec: float) -> dict[str, Any]:
+    """Arm and confirm the same synthetic row, then observe removal and feedback."""
+    return await wait_for_interaction_state(
+        cdp,
+        label="history-delete",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const kind = { '/': 'Recording', '/youtube': 'Video', '/file': 'File' }[location.pathname];
+  if (!kind) return { ok: false, reason: 'unexpected history route' };
+  const title = `Synthetic ${kind} 00002`;
+  const label = `Delete transcript ${title}`;
+  const steps = window.__scriberSmokeHistoryDeletes ??= {};
+  if (!steps[kind]) {
+    const button = document.querySelector(`button[aria-label="${label}"]`);
+    if (!button || button.disabled) return { ok: false, reason: 'missing delete target', title };
+    button.click();
+    steps[kind] = 'armed';
+    return { ok: false, waitingForConfirmation: true };
+  }
+  if (steps[kind] === 'armed') {
+    const confirm = document.querySelector(`button[data-confirming="true"][aria-label="Confirm deletion: ${label}"]`);
+    if (!confirm) return { ok: false, reason: 'missing confirmation', title };
+    confirm.click();
+    steps[kind] = 'confirmed';
+    return { ok: false, waitingForDelete: true };
+  }
+  const text = document.body?.innerText || '';
+  const hasDeletedToast = text.includes('Deleted') && text.includes('Transcript removed successfully.');
+  const cards = Array.from(document.querySelectorAll('.perf-scroll-item'));
+  const targetRemoved = !cards.some(card => card.innerText.includes(title));
+  return { ok: hasDeletedToast && targetRemoved, hasDeletedToast, targetRemoved, visibleCards: cards.length };
+})()
+""",
+    )
+
+
 async def exercise_youtube_history_interactions(cdp: CdpClient, *, timeout_sec: float) -> dict[str, Any]:
     initial_state = await wait_for_interaction_state(
         cdp,
@@ -5249,29 +5286,7 @@ async def exercise_youtube_history_interactions(cdp: CdpClient, *, timeout_sec: 
 """,
     )
 
-    delete_state = await wait_for_interaction_state(
-        cdp,
-        label="youtube-history-delete",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const button = document.querySelector('button[aria-label="Delete transcript Synthetic Video 00002"]');
-  if (!button && !window.__scriberSmokeYoutubeDeleteClicked) {
-    return { ok: false, reason: 'missing YouTube delete button' };
-  }
-  if (button && !window.__scriberSmokeYoutubeDeleteClicked) {
-    window.__scriberSmokeYoutubeDeleteClicked = true;
-    button.click();
-    return { ok: false, waitingForDelete: true };
-  }
-  const text = document.body ? document.body.innerText : '';
-  return {
-    ok: text.includes('Transcript removed successfully.'),
-    hasDeletedToast: text.includes('Transcript removed successfully.')
-  };
-})()
-""",
-    )
+    delete_state = await exercise_history_delete(cdp, timeout_sec=timeout_sec)
 
     clear_search_state = await wait_for_interaction_state(
         cdp,
@@ -5548,18 +5563,23 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
         expression=r"""
 (() => {
   const root = document.querySelector('[data-history-virtualized="true"]');
-  const text = document.body ? document.body.innerText : '';
+  const button = document.querySelector('button[aria-label="Upload limits"]');
+  const summary = document.getElementById('file-upload-limits')?.innerText || '';
+  if (!button || !summary.includes('Up to 2 GB')) return { ok: false, summary };
+  const details = document.getElementById(button.getAttribute('aria-describedby'))?.innerText;
+  if (!details) {
+    button.focus();
+    return { ok: false, waitingForTooltip: true };
+  }
+  const hasUploadLimitHint = details.includes('Soniox processes files in the app up to 2 GB');
+  const hasVideoLimitHint = details.includes('Video: only the extracted audio counts towards the transcription limit.');
+  const visibleCards = document.querySelectorAll('.perf-scroll-item').length;
+  const hasFirstFile = document.body.innerText.includes('Synthetic File 00001');
+  const ok = !!root && visibleCards > 0 && hasFirstFile && hasUploadLimitHint && hasVideoLimitHint;
+  if (ok) button.blur();
   return {
-    ok: !!root
-      && document.querySelectorAll('.perf-scroll-item').length > 0
-      && text.includes('Synthetic File 00001')
-      && text.includes('Soniox processes files in the app up to 2GB')
-      && text.includes('video: the limit applies after audio extraction'),
-    view: root?.getAttribute('data-history-view') || '',
-    visibleCards: document.querySelectorAll('.perf-scroll-item').length,
-    hasUploadLimitHint: text.includes('Soniox processes files in the app up to 2GB'),
-    hasVideoLimitHint: text.includes('video: the limit applies after audio extraction'),
-    hasFirstFile: text.includes('Synthetic File 00001')
+    ok, view: root?.getAttribute('data-history-view') || '',
+    visibleCards, hasUploadLimitHint, hasVideoLimitHint, hasFirstFile
   };
 })()
 """,
@@ -5767,29 +5787,7 @@ async def exercise_file_history_interactions(cdp: CdpClient, *, timeout_sec: flo
 """,
     )
 
-    delete_state = await wait_for_interaction_state(
-        cdp,
-        label="file-history-delete",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const button = document.querySelector('button[aria-label="Delete transcript Synthetic File 00002"]');
-  if (!button && !window.__scriberSmokeFileDeleteClicked) {
-    return { ok: false, reason: 'missing file delete button' };
-  }
-  if (button && !window.__scriberSmokeFileDeleteClicked) {
-    window.__scriberSmokeFileDeleteClicked = true;
-    button.click();
-    return { ok: false, waitingForDelete: true };
-  }
-  const text = document.body ? document.body.innerText : '';
-  return {
-    ok: text.includes('Transcript removed successfully.'),
-    hasDeletedToast: text.includes('Transcript removed successfully.')
-  };
-})()
-""",
-    )
+    delete_state = await exercise_history_delete(cdp, timeout_sec=timeout_sec)
 
     clear_search_state = await wait_for_interaction_state(
         cdp,
@@ -7347,37 +7345,7 @@ async def exercise_history_interactions(
 """,
     )
 
-    delete_state = await wait_for_interaction_state(
-        cdp,
-        label="history-delete",
-        timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const text = document.body ? document.body.innerText : '';
-  if (!window.__scriberSmokeHistoryDeleteClicked) {
-    const button = document.querySelector('button[aria-label="Delete transcript Synthetic Recording 00002"]');
-    if (!button || !text.includes('Synthetic Recording 00002')) {
-      return {
-        ok: false,
-        reason: 'missing visible delete target',
-        hasDeleteButton: !!button,
-        hasDeleteTarget: text.includes('Synthetic Recording 00002')
-      };
-    }
-    window.__scriberSmokeHistoryDeleteClicked = true;
-    button.click();
-    return { ok: false, waitingForDelete: true };
-  }
-  return {
-    ok: text.includes('Deleted')
-      && !text.includes('Synthetic Recording 00002'),
-    hasDeletedToast: text.includes('Deleted'),
-    targetRemoved: !text.includes('Synthetic Recording 00002'),
-    visibleCards: document.querySelectorAll('.perf-scroll-item').length
-  };
-})()
-""",
-    )
+    delete_state = await exercise_history_delete(cdp, timeout_sec=timeout_sec)
     delete_state["backend"] = {
         "deletedTranscriptIds": sorted(backend.deleted_transcript_ids),
         "targetDeleted": "mic-00001" in backend.deleted_transcript_ids,

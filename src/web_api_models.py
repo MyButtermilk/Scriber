@@ -20,6 +20,7 @@ from src.api.voice_component_routes import (
 from src.core.provider_errors import ProviderTransportError
 from src.core.ws_contracts import state_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict, AudioAdmissionStore
+from src.data.transcript_index import extend_preview
 from src.runtime.audio_admission import AudioAdmissionLossHandler, AudioAdmissionOwner
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.web_api_meeting_helpers import _MeetingCaptureOwnership
@@ -69,8 +70,8 @@ class TranscriptRecord:
 
     def content_text(self) -> str:
         if self._pending_content_segments:
-            pending = "\n\n".join(self._pending_content_segments)
-            self.content = f"{self.content}\n\n{pending}" if self.content else pending
+            parts = self._pending_content_segments
+            self.content = "\n\n".join([self.content, *parts] if self.content else parts)
             self._pending_content_segments.clear()
         return self.content
 
@@ -116,15 +117,9 @@ class TranscriptRecord:
         }
 
         content = self.content_text() if include_content or not self._preview else self.content
-        preview = self._preview
-        if not preview and content:
-            sample_words = _wa()._preview_words(content, max_words=_wa()._TRANSCRIPT_PREVIEW_WORDS + 1)
-            preview = _wa()._preview_from_words(
-                sample_words[: _wa()._TRANSCRIPT_PREVIEW_WORDS],
-                max_words=_wa()._TRANSCRIPT_PREVIEW_WORDS,
-                has_more=len(sample_words) > _wa()._TRANSCRIPT_PREVIEW_WORDS,
-            )
-        data["preview"] = preview or self.title
+        if not self._preview and content:
+            self._extend_preview(content)
+        data["preview"] = self._preview or self.title
 
         if include_content:
             data["content"] = content
@@ -171,6 +166,9 @@ class TranscriptRecord:
         self.duration = _wa()._format_duration(elapsed)
         self.updated_at = _wa().datetime.now().isoformat()
 
+    def _extend_preview(self, text: str) -> None:
+        self._preview, self._preview_has_more = extend_preview(self._preview_words, text)
+
     def append_final_text(self, text: str) -> bool:
         """Append one final segment; return whether it became transcript text."""
         cleaned = (text or "").strip()
@@ -184,20 +182,8 @@ class TranscriptRecord:
         else:
             self._pending_content_segments.append(cleaned)
         self._last_segment = cleaned
-        segment_words = _wa()._preview_words(cleaned, max_words=128)
-        if segment_words:
-            if len(self._preview_words) >= _wa()._TRANSCRIPT_PREVIEW_WORDS:
-                self._preview_has_more = True
-            else:
-                needed = _wa()._TRANSCRIPT_PREVIEW_WORDS - len(self._preview_words)
-                self._preview_words.extend(segment_words[:needed])
-                if len(segment_words) > needed:
-                    self._preview_has_more = True
-            self._preview = _wa()._preview_from_words(
-                self._preview_words,
-                max_words=_wa()._TRANSCRIPT_PREVIEW_WORDS,
-                has_more=self._preview_has_more,
-            )
+        if not self._preview_has_more:
+            self._extend_preview(cleaned)
         self.updated_at = _wa().datetime.now().isoformat()
         return True
 
@@ -242,6 +228,7 @@ class ProviderResultReconciliationRequired(RuntimeError):
     """A completed provider result must not be replayed automatically."""
 
     provider_request_may_be_committed = True
+    provider_result_attempt_id: str
 
     def __init__(self, provider: str) -> None:
         self.provider = str(provider or "provider").strip().lower()[:48] or "provider"

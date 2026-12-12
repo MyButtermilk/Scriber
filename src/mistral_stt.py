@@ -9,28 +9,24 @@ import io
 import json
 import re
 from collections.abc import AsyncGenerator, Callable
-from typing import Any, BinaryIO, cast
+from typing import IO, Any, BinaryIO, cast
 
 import aiohttp
 from loguru import logger
 from pipecat.frames.frames import (
-    AudioRawFrame,
-    CancelFrame,
-    EndFrame,
     ErrorFrame,
     Frame,
-    StopFrame,
     TranscriptionFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 
 from src.audio_prepare import prepare_provider_wav_stream
+from src.buffered_stt import BufferedWavProcessor
 from src.core.provider_errors import provider_transport_error, provider_user_error
-from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
+from src.runtime.audio_spool import pcm_stream_to_wav
 from src.runtime.http_response import read_response_text_limited
 
 _MISTRAL_TRANSCRIPTIONS_URL = "https://api.mistral.ai/v1/audio/transcriptions"
@@ -142,7 +138,7 @@ async def transcribe_with_mistral(
     context_bias: str | list[str] | None = "",
     diarize: bool = False,
     timestamp_granularities: list[str] | None = None,
-    timeout_secs: int = 180,
+    timeout_secs: float = 180,
 ) -> dict[str, Any]:
     effective_language = language
     # Mistral currently does not support combining language + timestamp_granularities.
@@ -279,8 +275,10 @@ class MistralRealtimeSTTService(SegmentedSTTService):
             yield ErrorFrame(error=f"mistral realtime error: {info.message}")
 
 
-class MistralAsyncProcessor(FrameProcessor):
+class MistralAsyncProcessor(BufferedWavProcessor):
     """Buffered async STT using Mistral Voxtral Mini Transcribe V2 model."""
+
+    provider_name = "mistral"
 
     def __init__(
         self,
@@ -293,153 +291,44 @@ class MistralAsyncProcessor(FrameProcessor):
         on_progress: Callable[[str], None] | None = None,
         diarize: bool = False,
     ):
-        super().__init__()
+        super().__init__(session=session, on_progress=on_progress)
+        self._diarize = bool(diarize)
         self._api_key = api_key
         self._model = model
         self._language = _language_to_code(language)
         self._context_bias = _normalize_context_bias_terms(custom_vocab)
-        self._session = session
-        self._on_progress = on_progress
-        self._diarize = bool(diarize)
-        self._buffer = self._create_buffer()
-        self._buffer_size = 0
-        self._sample_rate = 16000
-        self._channels = 1
 
         logger.info(f"MistralAsyncProcessor initialized (model={self._model})")
 
-    def _create_buffer(self):
-        """Use spooled temp file so long recordings don't keep all audio in RAM."""
-        return create_pcm_spool(reserve_wav_header=True)
-
-    def _reset_buffer(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
-        self._buffer = self._create_buffer()
-        self._buffer_size = 0
-
-    def __del__(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
-
-    def _report_progress(self, msg: str) -> None:
-        if not self._on_progress:
-            return
-        try:
-            self._on_progress(msg)
-        except Exception as exc:
-            logger.debug("Mistral progress callback failed: {}", type(exc).__name__)
-
-    async def _transcribe_wav(self, wav_source: BinaryIO) -> str:
-        async with prepare_provider_wav_stream(wav_source, provider="mistral_async", model=self._model) as (
-            audio_source,
-            prepared,
+    async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
+        async with (
+            prepare_provider_wav_stream(wav_source, provider="mistral_async", model=self._model) as (
+                audio_source,
+                prepared,
+            ),
+            self._client() as session,
         ):
             language = self._language if self._language != "auto" else None
+            payload = await transcribe_with_mistral(
+                session=session,
+                api_key=self._api_key,
+                model=self._model,
+                file_content=audio_source,
+                filename=f"audio{prepared.path.suffix}",
+                content_type=prepared.content_type,
+                language=language,
+                context_bias=self._context_bias,
+                diarize=self._diarize,
+                timestamp_granularities=["segment"] if self._diarize else None,
+                timeout_secs=240,
+            )
 
-            async def _transcribe(session: aiohttp.ClientSession) -> dict[str, Any]:
-                return await transcribe_with_mistral(
-                    session=session,
-                    api_key=self._api_key,
-                    model=self._model,
-                    file_content=audio_source,
-                    filename=f"audio{prepared.path.suffix}",
-                    content_type=prepared.content_type,
-                    language=language,
-                    context_bias=self._context_bias,
-                    diarize=self._diarize,
-                    timestamp_granularities=["segment"] if self._diarize else None,
-                    timeout_secs=240,
+        if self._diarize:
+            segments = payload.get("segments")
+            if isinstance(segments, list):
+                diarized = format_mistral_segments_with_speakers(
+                    [segment for segment in segments if isinstance(segment, dict)]
                 )
-
-            if self._session:
-                payload = await _transcribe(self._session)
-            else:
-                async with aiohttp.ClientSession() as session:
-                    payload = await _transcribe(session)
-
-            if self._diarize:
-                segments = payload.get("segments")
-                if isinstance(segments, list):
-                    diarized = format_mistral_segments_with_speakers(
-                        [segment for segment in segments if isinstance(segment, dict)]
-                    )
-                    if diarized:
-                        return diarized
-            return _extract_text(payload)
-
-    async def _transcribe_bytes(self, audio_bytes: bytes) -> str:
-        wav_source = await asyncio.to_thread(
-            pcm_stream_to_wav,
-            io.BytesIO(audio_bytes),
-            self._sample_rate,
-            self._channels,
-        )
-        try:
-            return await self._transcribe_wav(wav_source)
-        finally:
-            wav_source.close()
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection):
-        await super().process_frame(frame, direction)
-
-        if isinstance(frame, AudioRawFrame):
-            if frame.audio:
-                if getattr(frame, "sample_rate", None):
-                    self._sample_rate = int(frame.sample_rate or self._sample_rate)
-                if getattr(frame, "num_channels", None):
-                    self._channels = max(1, int(frame.num_channels or self._channels))
-                self._buffer_size = await append_pcm_frame(
-                    self._buffer,
-                    self._buffer_size,
-                    frame.audio,
-                )
-            await self.push_frame(frame, direction)
-            return
-
-        if isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
-            try:
-                if getattr(self, "_skip_terminal_transcription", False):
-                    logger.info("Mistral async: skipping terminal transcription for silent recording")
-                    self._reset_buffer()
-                    await self.push_frame(frame, direction)
-                    return
-                if self._buffer_size and not isinstance(frame, CancelFrame):
-                    self._report_progress("Transcribing...")
-                    wav_source = await asyncio.to_thread(
-                        pcm_stream_to_wav,
-                        self._buffer,
-                        self._sample_rate,
-                        self._channels,
-                        reserved_wav_header=True,
-                        pcm_size=self._buffer_size,
-                    )
-                    try:
-                        text = (await self._transcribe_wav(wav_source)).strip()
-                    finally:
-                        wav_source.close()
-                    if text:
-                        await self.push_frame(
-                            TranscriptionFrame(
-                                text=text,
-                                user_id="user",
-                                timestamp=time_now_iso8601(),
-                                result=None,
-                            ),
-                            direction,
-                        )
-            except Exception as exc:
-                info = provider_user_error("mistral", exc)
-                logger.error(
-                    "Mistral async transcription failed (error_type={}, code={})",
-                    type(exc).__name__,
-                    info.code or "unknown",
-                )
-                await self.push_frame(
-                    ErrorFrame(error=f"mistral async error: {info.message}"),
-                    direction,
-                )
-            finally:
-                self._reset_buffer()
-            await self.push_frame(frame, direction)
-            return
-
-        await self.push_frame(frame, direction)
+                if diarized:
+                    return diarized
+        return _extract_text(payload)

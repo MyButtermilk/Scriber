@@ -50,8 +50,7 @@ from src.runtime.cancellation import (
 )
 from src.runtime.media_tools import require_media_tool
 from src.runtime.paths import data_dir
-from src.runtime.shell_ipc import available as shell_ipc_available
-from src.runtime.shell_ipc import call_shell_ipc
+from src.runtime.shell_ipc import available as shell_ipc_available, call_shell_ipc
 from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
 from src.runtime.support_bundle import redact_text
 from src.speaker_enrollment import VoiceEnrollmentCapture, assess_voice_sample, voice_reference_wav

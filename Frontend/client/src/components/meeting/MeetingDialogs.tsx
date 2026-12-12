@@ -30,37 +30,22 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
     t,
     formatNumber,
     meetingPendingDelete,
-    setMeetingPendingDelete,
-    emailDialogOpen,
-    setEmailDialogOpen,
-    reprocessDialogOpen,
-    setReprocessDialogOpen,
     reprocessMode,
-    setReprocessMode,
     meetingImportCandidate,
     setMeetingImportCandidate,
     meetingImportId,
     meetingImportProgress,
-    setMeetingImportProgress,
     emailAttachment,
-    setEmailAttachment,
-    profilesQuery,
     detail,
     emailPreviewQuery,
-    meetingImportMutation,
-    meetingImportCancelMutation,
     deleteMeetingMutation,
     exportMutation,
-    composeEmailBody,
     reprocessMutation,
-    meetingImportProfile,
-    meetingImportFinalCostPerAudioHour,
-    meetingImportFinalProviderCapability,
-    meetingImportExceedsProviderDuration,
+    selectedProfile: meetingImportProfile,
+    finalProviderCapability,
     meetingImportBusy,
-    openMeetingSettings,
   } = ctrl;
-
+  const finalStage = meetingImportCandidate ? meetingImportProfile?.stages.find((stage) => stage.id === "final") : null;
   return (
     <>
       <Dialog
@@ -117,7 +102,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     variant="ghost"
                     className="h-7 px-2 text-[11px]"
                     disabled={meetingImportBusy}
-                    onClick={openMeetingSettings}
+                    onClick={ctrl.openMeetingSettings}
                   >
                     {t("Change in Settings")}
                   </Button>
@@ -127,25 +112,22 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Transcript service")}</span>
                       <span className="text-right font-medium">
-                        {meetingImportProfile.stages.find((stage) => stage.id === "final")?.provider ||
-                          meetingImportProfile.finalProvider}{" "}
-                        ·{" "}
-                        {meetingImportProfile.stages.find((stage) => stage.id === "final")?.model ||
-                          meetingImportProfile.finalProvider}
+                        {finalStage?.provider || meetingImportProfile.finalProvider} ·{" "}
+                        {finalStage?.model || meetingImportProfile.finalProvider}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Maximum duration")}</span>
                       <span className="font-medium">
-                        {meetingImportFinalProviderCapability?.maxDurationSeconds != null
-                          ? formatImportDuration(meetingImportFinalProviderCapability.maxDurationSeconds, t)
+                        {finalProviderCapability?.maxDurationSeconds != null
+                          ? formatImportDuration(finalProviderCapability.maxDurationSeconds, t)
                           : t("No published duration limit")}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Speaker names")}</span>
                       <span className="text-right font-medium">
-                        {profilesQuery.data?.providerCapabilities[meetingImportProfile.finalProvider]?.batchDiarization
+                        {finalProviderCapability?.batchDiarization
                           ? t("Included")
                           : t("Added on this device · up to 60 min")}
                       </span>
@@ -161,9 +143,9 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Estimated STT cost")}</span>
                       <span className="font-mono font-medium">
-                        {meetingImportFinalCostPerAudioHour != null
+                        {ctrl.meetingImportFinalCostPerAudioHour != null
                           ? t("~${{cost}} / audio hour", {
-                              cost: formatNumber(meetingImportFinalCostPerAudioHour, {
+                              cost: formatNumber(ctrl.meetingImportFinalCostPerAudioHour, {
                                 minimumFractionDigits: 2,
                                 maximumFractionDigits: 2,
                               }),
@@ -173,7 +155,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     </div>
                   </div>
                 )}
-                {meetingImportExceedsProviderDuration && (
+                {ctrl.meetingImportExceedsProviderDuration && (
                   <div
                     className="mt-2 rounded-lg border border-amber-300/60 bg-amber-500/10 px-3 py-2.5 text-xs leading-5 text-amber-900 dark:text-amber-100"
                     role="alert"
@@ -217,11 +199,11 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
             <Button
               type="button"
               variant="outline"
-              disabled={meetingImportBusy && (!meetingImportId || meetingImportCancelMutation.isPending)}
+              disabled={meetingImportBusy && (!meetingImportId || ctrl.meetingImportCancelMutation.isPending)}
               onClick={() => {
                 if (meetingImportBusy && meetingImportId) {
-                  meetingImportCancelMutation.mutate(meetingImportId);
-                  setMeetingImportProgress((current) =>
+                  ctrl.meetingImportCancelMutation.mutate(meetingImportId);
+                  ctrl.setMeetingImportProgress((current) =>
                     mergeMeetingImportProgress(current, {
                       importId: meetingImportId || current.importId,
                       phase: "cancel_requested",
@@ -240,11 +222,11 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 meetingImportBusy ||
                 !meetingImportCandidate?.title.trim() ||
                 !meetingImportProfile?.available ||
-                meetingImportExceedsProviderDuration
+                ctrl.meetingImportExceedsProviderDuration
               }
               onClick={() => {
                 if (!meetingImportCandidate || !meetingImportProfile) return;
-                meetingImportMutation.mutate({
+                ctrl.meetingImportMutation.mutate({
                   file: meetingImportCandidate.file,
                   title: meetingImportCandidate.title,
                   profile: meetingImportProfile,
@@ -258,7 +240,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={emailDialogOpen} onOpenChange={setEmailDialogOpen}>
+      <Dialog open={ctrl.emailDialogOpen} onOpenChange={ctrl.setEmailDialogOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[680px]">
           <DialogHeader>
             <DialogTitle>{t("Share meeting by email")}</DialogTitle>
@@ -322,7 +304,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                         name="meeting-email-attachment"
                         value={value}
                         checked={emailAttachment === value}
-                        onChange={() => setEmailAttachment(value)}
+                        onChange={() => ctrl.setEmailAttachment(value)}
                         className="accent-primary"
                       />
                       {value ? <Paperclip className="h-3.5 w-3.5" /> : <Mail className="h-3.5 w-3.5" />}
@@ -332,7 +314,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 </div>
               </fieldset>
               <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-                <Button type="button" variant="outline" onClick={() => void composeEmailBody()}>
+                <Button type="button" variant="outline" onClick={() => void ctrl.composeEmailBody()}>
                   <Mail className="mr-2 h-4 w-4" />
                   {t("Open email with summary")}
                 </Button>
@@ -362,9 +344,9 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
       </Dialog>
 
       <Dialog
-        open={reprocessDialogOpen}
+        open={ctrl.reprocessDialogOpen}
         onOpenChange={(open) => {
-          if (!reprocessMutation.isPending) setReprocessDialogOpen(open);
+          if (!reprocessMutation.isPending) ctrl.setReprocessDialogOpen(open);
         }}
       >
         <DialogContent className="sm:max-w-[660px]">
@@ -383,7 +365,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 value="speaker_identity"
                 checked={reprocessMode === "speaker_identity"}
                 disabled={!detail?.reprocessing?.speakerIdentityAvailable || reprocessMutation.isPending}
-                onChange={() => setReprocessMode("speaker_identity")}
+                onChange={() => ctrl.setReprocessMode("speaker_identity")}
                 className="mt-1 accent-primary"
               />
               <span className="min-w-0">
@@ -413,7 +395,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 value="full_transcript"
                 checked={reprocessMode === "full_transcript"}
                 disabled={!detail?.reprocessing?.fullTranscriptAvailable || reprocessMutation.isPending}
-                onChange={() => setReprocessMode("full_transcript")}
+                onChange={() => ctrl.setReprocessMode("full_transcript")}
                 className="mt-1 accent-primary"
               />
               <span className="min-w-0">
@@ -471,7 +453,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
               type="button"
               variant="outline"
               disabled={reprocessMutation.isPending}
-              onClick={() => setReprocessDialogOpen(false)}
+              onClick={() => ctrl.setReprocessDialogOpen(false)}
             >
               {t("Cancel")}
             </Button>
@@ -496,7 +478,10 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
         </DialogContent>
       </Dialog>
 
-      <AlertDialog open={Boolean(meetingPendingDelete)} onOpenChange={(open) => !open && setMeetingPendingDelete(null)}>
+      <AlertDialog
+        open={Boolean(meetingPendingDelete)}
+        onOpenChange={(open) => !open && ctrl.setMeetingPendingDelete(null)}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("Delete this meeting?")}</AlertDialogTitle>
@@ -524,7 +509,6 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-
     </>
   );
 }
