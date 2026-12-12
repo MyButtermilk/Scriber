@@ -1,4 +1,5 @@
 import { useEffect, useRef, type MouseEvent, type RefObject } from "react";
+import type { QueryClient } from "@tanstack/react-query";
 import type { EpisodePage } from "@/contexts/PodcastPlaybackContext";
 import { isPodcastIdentifier } from "@/lib/podcast-types";
 
@@ -9,28 +10,44 @@ interface EpisodeLocation extends EpisodePage {
   top: number;
 }
 
-// Store only opaque IDs and the position in this specific history entry.
-export function rememberEpisodeLink(event: MouseEvent<HTMLAnchorElement>, location: Omit<EpisodeLocation, "top">) {
+// The last search can follow a reader round trip in this running window.
+// History and URLs only carry an opaque reference, never a search term.
+const lastSearch = new WeakMap<QueryClient, { key: string; search: NonNullable<EpisodePage["search"]> }>();
+export function rememberEpisodeLink(
+  event: MouseEvent<HTMLAnchorElement>,
+  client: QueryClient,
+  location: Omit<EpisodeLocation, "top">,
+) {
   if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
   const link = event.currentTarget;
   const scroller = link.closest("[data-app-scroll-container]");
   if (!scroller) return;
   const top = link.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-  window.history.replaceState({ ...window.history.state, episodeLink: { ...location, top } }, "");
+  const { search, ...position } = location;
+  const searchKey = search ? crypto.randomUUID() : undefined;
+  if (search && searchKey) lastSearch.set(client, { key: searchKey, search });
+  else lastSearch.delete(client);
+  window.history.replaceState({ ...window.history.state, episodeLink: { ...position, top, searchKey } }, "");
 }
 
-export function readEpisodeLink(): EpisodeLocation | null {
+export function readEpisodeLink(client: QueryClient): EpisodeLocation | null {
   const entry = window.history.state?.episodeLink;
-  return entry &&
-    isPodcastIdentifier(entry.id) &&
-    isPodcastIdentifier(entry.subscription) &&
-    (entry.view === "all" || entry.view === "unread") &&
-    Number.isSafeInteger(entry.offset) &&
-    entry.offset >= 0 &&
-    entry.offset % EPISODES_PER_PAGE === 0 &&
-    Number.isFinite(entry.top)
-    ? entry
-    : null;
+  if (
+    !entry ||
+    !isPodcastIdentifier(entry.id) ||
+    !isPodcastIdentifier(entry.subscription) ||
+    (entry.view !== "all" && entry.view !== "unread") ||
+    !Number.isSafeInteger(entry.offset) ||
+    entry.offset < 0 ||
+    entry.offset > 100_000 ||
+    entry.offset % EPISODES_PER_PAGE !== 0 ||
+    !Number.isFinite(entry.top)
+  )
+    return null;
+  const saved = lastSearch.get(client);
+  const search = saved && entry.searchKey === saved.key ? saved.search : undefined;
+  const { id, subscription, top, view } = entry;
+  return { id, subscription, top, view, search, offset: entry.searchKey && !search ? 0 : entry.offset };
 }
 
 export function useRestoreEpisodeLink(

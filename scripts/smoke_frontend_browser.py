@@ -30,6 +30,7 @@ from scripts.frontend_accessibility import (  # noqa: E402
     press_key,
     text_contrast,
 )
+from scripts.frontend_podcast_samples import PODCAST_TRANSCRIPT_ID, PodcastSamples  # noqa: E402
 from scripts.measure_history_scroll_baseline import (  # noqa: E402
     CdpClient,
     connect_to_browser,
@@ -127,9 +128,6 @@ def terminate_process_tree(process: Any) -> None:
     terminate_process_parent(process)
 
 
-PODCAST_TRANSCRIPT_ID = "c" * 32
-
-
 class FrontendSmokeBackend:
     def __init__(self, *, port: int, item_count: int) -> None:
         self.port = port
@@ -153,9 +151,6 @@ class FrontendSmokeBackend:
         self.settings_patches: list[dict[str, Any]] = []
         self.settings_get_count = 0
         self.cleanup_switch_fault = False
-        self.podcast_streams: list[str] = []
-        self.podcast_progress: list[dict[str, Any]] = []
-        self.podcast_reads: list[str] = []
         self.live_mic_state: dict[str, Any] = {
             "apiVersion": "1",
             "type": "state",
@@ -186,6 +181,7 @@ class FrontendSmokeBackend:
         self.autostart_requests: list[dict[str, Any]] = []
         self.deleted_transcript_ids: set[str] = set()
         self.processing_started_at = datetime.now(UTC).isoformat()
+        self.podcasts = PodcastSamples(present=bool(item_count), timestamp=self.processing_started_at)
         self.media_examples: dict[str, dict[str, Any]] = {}
         self.media_help_case = ""
         self.meeting: dict[str, Any] | None = None
@@ -272,12 +268,7 @@ class FrontendSmokeBackend:
         app = web.Application(middlewares=[cors_middleware])
         app.router.add_get("/api/health", self.health)
         app.router.add_get("/api/settings", self.get_settings)
-        app.router.add_get("/api/podcasts", self.podcasts)
-        app.router.add_get("/api/podcasts/subscriptions/{id}/episodes", self.podcast_episodes)
-        app.router.add_get("/api/podcasts/episodes/{id}/audio", self.podcast_audio)
-        app.router.add_patch("/api/podcasts/episodes/{id}", self.podcast_mark)
-        app.router.add_get("/api/podcasts/transcripts/{id}", self.podcast_for_transcript)
-        app.router.add_post("/api/podcasts/transcripts/{id}/read", self.podcast_read)
+        self.podcasts.register(app)
         app.router.add_put("/api/settings", self.put_settings)
         app.router.add_get("/api/state", self.live_mic_get_state)
         app.router.add_post("/api/live-mic/start", self.live_mic_start)
@@ -454,98 +445,6 @@ class FrontendSmokeBackend:
 
     async def frontend_ready(self, request: web.Request) -> web.Response:
         return web.json_response({"apiVersion": "1", "ready": True})
-
-    async def podcasts(self, request: web.Request) -> web.Response:
-        shows = (("Stadt im Wandel", "Studio West"), ("Zwischen den Zeilen", "Mira Vogt"), ("Weitblick", "Radio Nord"))
-        subscriptions = [
-            {
-                "id": f"{index:032x}",
-                "title": title,
-                "author": author,
-                "description": "Geschichten aus dem Viertel und Gespräche mit seinen Bewohnern.",
-                "feedUrl": f"https://example.invalid/{index}/feed",
-                "hasArtwork": False,
-                "autoProcess": index == 1,
-                "lastCheckedAt": self.processing_started_at,
-                "error": "",
-                "episodeCount": 3,
-                "completedCount": 1,
-                "newCount": 0,
-                "unreadCount": 1,
-                "attentionCount": 1,
-            }
-            for index, (title, author) in enumerate(shows, 1)
-            if self.item_count
-        ]
-        return web.json_response(
-            {
-                "subscriptions": subscriptions,
-                "newCount": 0,
-                "unreadCount": len(subscriptions),
-                "attentionCount": len(subscriptions),
-                "activeCount": 0,
-                "refreshIntervalMinutes": 60,
-                "cacheLimitBytes": 0,
-                "running": True,
-                "refreshing": False,
-            }
-        )
-
-    async def podcast_episodes(self, request: web.Request) -> web.Response:
-        titles = ("Der Markt am alten Hafen", "Wie Innenhöfe im Sommer kühl bleiben", "Ein Bahnhof wird zum Kulturhaus")
-        items = [
-            {
-                "id": f"{int(request.match_info['id'], 16) * 10 + index:032x}",
-                "title": title,
-                "description": "Gespräche mit den Menschen, die das Viertel verändern.",
-                "publishedAt": f"2026-11-{24 - 7 * index}T09:00:00Z",
-                "durationSeconds": 1359 + index * 235,
-                "status": "completed" if index == 0 else "available",
-                "transcriptId": PODCAST_TRANSCRIPT_ID if not index else "",
-                "downloadedBytes": 0,
-                "error": "",
-                "isNew": False,
-                "readAt": "",
-                "playedAt": "",
-                "isUnread": index == 0,
-            }
-            for index, title in enumerate(titles)
-            if not index or request.query.get("view") != "unread"
-        ]
-        return web.json_response({"items": items, "total": len(items)})
-
-    async def podcast_for_transcript(self, request: web.Request) -> web.Response:
-        episode = None
-        if request.match_info["id"] == PODCAST_TRANSCRIPT_ID:
-            episode = {"id": f"{10:032x}", "subscriptionId": f"{1:032x}", "status": "completed"}
-        return web.json_response({"episode": episode})
-
-    async def podcast_read(self, request: web.Request) -> web.Response:
-        self.podcast_reads.append(request.match_info["id"])
-        return web.json_response({"updated": request.match_info["id"] == PODCAST_TRANSCRIPT_ID})
-
-    async def podcast_audio(self, request: web.Request) -> web.Response:
-        self.podcast_streams.append(request.match_info["id"])
-        output = io.BytesIO()
-        with wave.open(output, "wb") as writer:
-            writer.setnchannels(1)
-            writer.setsampwidth(2)
-            writer.setframerate(8_000)
-            writer.writeframes(bytes(8_000 * 2 * 75))
-        data = output.getvalue()
-        if int(request.match_info["id"], 16) == 11:
-            return web.Response(body=data, content_type="audio/wav")
-        headers = {"Accept-Ranges": "bytes"}
-        start = request.http_range.start
-        if start is not None:
-            end = min(len(data), request.http_range.stop or len(data))
-            headers["Content-Range"] = f"bytes {start}-{end - 1}/{len(data)}"
-            return web.Response(body=data[start:end], headers=headers, status=206, content_type="audio/wav")
-        return web.Response(body=data, headers=headers, content_type="audio/wav")
-
-    async def podcast_mark(self, request: web.Request) -> web.Response:
-        self.podcast_progress.append({"id": request.match_info["id"], "body": await request.json()})
-        return web.json_response({"ok": True})
 
     async def get_settings(self, request: web.Request) -> web.Response:
         self.settings_get_count += 1
@@ -3532,11 +3431,174 @@ async def exercise_fast_tab_switch(
     }
 
 
+async def exercise_podcast_resume(
+    cdp: CdpClient, backend: FrontendSmokeBackend, *, timeout_sec: float, screenshot_dir: Path | None
+) -> dict[str, Any]:
+    """Start from a fresh JS context with only the locally saved position."""
+    previous = len(backend.podcasts.streams)
+    await cdp.call("Page.reload", timeout=10)
+    await wait_for_interaction_state(
+        cdp,
+        label="podcast-fresh-visit",
+        timeout_sec=timeout_sec,
+        expression="""({
+          ok: performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
+            !!document.querySelector('.podcast-episode .episode-play') && !document.querySelector('audio')
+        })""",
+    )
+    await click_visible_target(
+        cdp, label="listen-again", selector=".podcast-episode .episode-play", timeout_sec=timeout_sec
+    )
+    offer = await wait_for_interaction_state(
+        cdp,
+        label="podcast-resume-offer",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const button = document.querySelector('.podcast-resume button');
+          const position = button?.textContent;
+          return {ok: button && /0:5[1-7]/.test(position) && button === document.activeElement &&
+            !document.querySelector('audio'), position, focused:button === document.activeElement};
+        })()""",
+    )
+    if len(backend.podcasts.streams) != previous:
+        raise RuntimeError("Audio streamed before a playback choice")
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="podcast-resume", reset_scroll=False)
+    await press_key(cdp, "Enter", 13)
+    playback = await wait_for_interaction_state(
+        cdp,
+        label="podcast-resumed",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const el=document.querySelector('audio');
+          return {ok:el && !el.paused && el.currentTime >= 51 && el.currentTime < 61,position:el?.currentTime};
+        })()""",
+    )
+    await click_visible_target(
+        cdp, label="close-resumed", selector='button[aria-label="Close player"]', timeout_sec=timeout_sec
+    )
+    return {"ok": backend.podcasts.streams[previous:] == [f"{10:032x}"], "offer": offer, "playback": playback}
+
+
+async def prepare_podcast_sample(cdp: CdpClient, case: str, *, timeout_sec: float) -> None:
+    if case == "library":
+        await cdp.evaluate("""(() => {
+            Object.defineProperty(navigator,'onLine',{configurable:true,value:false});
+            window.dispatchEvent(new Event('offline'));
+        })()""")
+        await press_key(cdp, "f", 70, modifiers=2)
+        await cdp.call("Input.insertText", {"text": "Hafen"})
+        await click_visible_target(
+            cdp, label="with-transcript", selector=".podcast-local-filters button:first-child", timeout_sec=timeout_sec
+        )
+        await wait_for_interaction_state(
+            cdp,
+            label="podcast-library-matches",
+            timeout_sec=timeout_sec,
+            expression="""(() => {
+              const matches=Array.from(document.querySelectorAll('.episode-source'), n=>n.textContent);
+              return {ok:matches.join('/')==='Stadt im Wandel/Zwischen den Zeilen' && !navigator.onLine &&
+                  !!document.querySelector('.podcast-local-filters button:first-child[aria-pressed=true]') &&
+                  !location.href.includes('Hafen'),matches};
+            })()""",
+        )
+    else:
+        await click_visible_target(
+            cdp, label="podcast-rules", selector=".podcast-rules-trigger", timeout_sec=timeout_sec
+        )
+        await click_visible_target(
+            cdp, label="include-title", selector=".podcast-rule-titles textarea", timeout_sec=timeout_sec
+        )
+        await cdp.call("Input.insertText", {"text": "Hafen"})
+        await click_visible_target(
+            cdp, label="episode-limit", selector=".podcast-rule-limit input", timeout_sec=timeout_sec
+        )
+        await cdp.call("Input.insertText", {"text": "90"})
+        await wait_for_interaction_state(
+            cdp,
+            label="podcast-rule-preview",
+            timeout_sec=timeout_sec,
+            expression="""({
+               ok:document.querySelectorAll('.podcast-rule-preview li').length===3 &&
+                  document.querySelectorAll('.podcast-rule-preview [data-match=true]').length===1 &&
+                  !!document.querySelector('.podcast-rule-actions button:last-child:enabled')
+            })""",
+        )
+        await cdp.evaluate("document.querySelector('.podcast-rule-dialog').scrollTop=0")
+
+
+async def finish_podcast_sample(
+    cdp: CdpClient, case: str, samples: PodcastSamples, *, timeout_sec: float
+) -> dict[str, Any]:
+    if case == "rules":
+        if samples.changes:
+            raise RuntimeError("Saving before explicit confirmation")
+        await click_visible_target(
+            cdp, label="save-rules", selector=".podcast-rule-actions button:last-child", timeout_sec=timeout_sec
+        )
+        await wait_for_interaction_state(
+            cdp,
+            label="podcast-saved-rules",
+            timeout_sec=timeout_sec,
+            expression="({ok: !document.querySelector('.podcast-rule-dialog') && document.activeElement.matches('.podcast-rules-trigger')})",
+        )
+        expected = {"include": ["Hafen"], "exclude": [], "maxDurationMinutes": 90}
+        return {
+            "ok": samples.previews[-1:] == [expected]
+            and samples.changes == [{"rules": expected}]
+            and not samples.streams
+            and not samples.progress,
+            "previews": len(samples.previews),
+            "changes": len(samples.changes),
+        }
+    await click_visible_target(cdp, label="open-found-episode", selector=".podcast-episode a", timeout_sec=timeout_sec)
+    await click_visible_target(cdp, label="back-to-search", selector=".reader-origin a", timeout_sec=timeout_sec)
+    restored = await wait_for_interaction_state(
+        cdp,
+        label="podcast-library-return",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const query=document.querySelector('.podcast-local-search input')?.value;
+          const focused=document.activeElement.matches('.podcast-episode a');
+          const saved=JSON.stringify(history.state).includes('Hafen') || location.href.includes('Hafen');
+          return {ok:query==='Hafen' && !saved && focused &&
+            !!document.querySelector('.podcast-local-filters button:first-child[aria-pressed=true]'),focused,saved};
+        })()""",
+    )
+    await click_visible_target(
+        cdp, label="unread", selector=".podcast-local-filters button:last-child", timeout_sec=timeout_sec
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="podcast-local-unread",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.querySelectorAll('.episode-source').length===2 && !!document.querySelector('.podcast-local-filters button:last-child[aria-pressed=true]')})",
+    )
+    await press_key(cdp, "f", 70, modifiers=2)
+    await press_key(cdp, "Escape", 27)
+    await wait_for_interaction_state(
+        cdp,
+        label="podcast-search-cleared",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.activeElement.matches('.podcast-local-search input') && !document.activeElement.value && !!document.querySelector('.podcast-identity')})",
+    )
+    await cdp.evaluate("""(() => { delete navigator.onLine; window.dispatchEvent(new Event('online')); })()""")
+    filters = [item.get("filter") for item in samples.local_queries if item.get("q") == "Hafen"]
+    return {
+        "ok": {"transcript", "unread"}.issubset(filters)
+        and not samples.streams
+        and not samples.progress
+        and not samples.directory_queries,
+        "filters": filters,
+        "readerReturn": restored,
+    }
+
+
 async def exercise_podcast_player(
     cdp: CdpClient, *, backend: FrontendSmokeBackend, timeout_sec: float, screenshot_dir: Path | None
 ) -> dict[str, Any]:
     """Exercise a real, silent stream with pointer and keyboard controls."""
-    if backend.podcast_streams or backend.podcast_progress:
+    if backend.podcasts.streams or backend.podcasts.progress:
         raise RuntimeError("The podcast page requested audio or marked progress before Listen")
 
     async def click(label: str) -> None:
@@ -3729,8 +3791,8 @@ async def exercise_podcast_player(
               same, filter, focused, paused:stream.paused, position:stream.currentTime};
         })()""",
     )
-    if backend.podcast_reads != [PODCAST_TRANSCRIPT_ID]:
-        raise RuntimeError(f"Unexpected transcript read marks: {backend.podcast_reads}")
+    if backend.podcasts.reads != [PODCAST_TRANSCRIPT_ID]:
+        raise RuntimeError(f"Unexpected transcript read marks: {backend.podcasts.reads}")
     try:
         for width in (320, 390, 720):
             await cdp.call(
@@ -3788,11 +3850,15 @@ async def exercise_podcast_player(
     )
     await click("Close player")
     expected = [f"{number:032x}" for number in (10, 11)]
-    if backend.podcast_streams != expected or backend.podcast_progress != [
+    if backend.podcasts.streams != expected or backend.podcasts.progress != [
         {"id": episode_id, "body": {"played": True}} for episode_id in expected
     ]:
-        raise RuntimeError(f"Unexpected podcast events: {backend.podcast_streams} / {backend.podcast_progress}")
+        raise RuntimeError(f"Unexpected podcast events: {backend.podcasts.streams} / {backend.podcasts.progress}")
+    resumed = await exercise_podcast_resume(cdp, backend, timeout_sec=timeout_sec, screenshot_dir=screenshot_dir)
+    if not resumed["ok"]:
+        raise RuntimeError(f"Unexpected playback requests after resume: {backend.podcasts.streams}")
     return {
+        "resume": resumed,
         "name": "podcast-playback",
         "ok": True,
         "reading": reading,
@@ -9927,6 +9993,8 @@ LAYOUT_PAGES = {
     "/youtube#unconfirmed": "main #youtube-source-search",
     "/file#help": "main input[type=file]",
     "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
+    "/podcasts#library": "main .podcast-library article",
+    "/podcasts#rules": "main .podcast-rules-trigger",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
     "/meetings/example-long": "main [data-testid='meeting-detail-stop']",
@@ -11277,6 +11345,7 @@ async def inspect_layouts(
         url = f"{path}?sample={fragment}#{fragment}" if fragment else path
         backend.media_help_case = fragment if path in {"/file", "/youtube"} else ""
         cleanup_check = route == "/settings#setting-cleanup"
+        podcast_case = fragment if path == "/podcasts" and fragment in {"rules", "library"} else ""
         backend.cleanup_switch_fault = cleanup_check
         if cleanup_check:
             backend.settings["postProcessingEngine"] = "local"
@@ -11305,7 +11374,7 @@ async def inspect_layouts(
                     "deviceScaleFactor": args.display_scale,
                 },
             )
-            if width_index == 0 and (speaker_panel or cleanup_check or backend.media_help_case):
+            if width_index == 0 and (speaker_panel or podcast_case or cleanup_check or backend.media_help_case):
                 # The first Tab belongs to a fresh page. Once a user activates
                 # a control, the next Tab should continue from that control.
                 if args.accessibility and not args.layout_end:
@@ -11315,6 +11384,8 @@ async def inspect_layouts(
                     backend.youtube_transcribe_requests.clear()
                     backend.file_uploads.clear()
                     await prepare_media_help(cdp, backend.media_help_case, timeout_sec=args.page_timeout_sec)
+                if podcast_case:
+                    await prepare_podcast_sample(cdp, podcast_case, timeout_sec=args.page_timeout_sec)
                 if cleanup_check:
                     await click_visible_target(
                         cdp,
@@ -11453,9 +11524,13 @@ async def inspect_layouts(
     const settings=!!name.closest('#setting-interface');
     const midX=button.left+button.width/2, midY=button.top+button.height/2;
     const visible = !settings && midY>=22 && midY<innerHeight-22;
+    const modal = document.querySelector('[role=dialog][data-state=open], [role=alertdialog][data-state=open]');
+    // A modal must block both edges of an underlying button. Outside a
+    // modal both edges of the 44px touch target have to remain reachable.
+    const blocked = !!modal && !modal.contains(name);
     const hit = !visible || [-21,21].every(dy=>
-      document.elementFromPoint(midX,midY+dy)?.closest('button')===name.parentElement);
-    languageMargins.push({margin,settings,language:name.lang,checked:name.parentElement.ariaChecked,hit});
+      (document.elementFromPoint(midX,midY+dy)?.closest('button')===name.parentElement) !== blocked);
+    languageMargins.push({margin,settings,language:name.lang,checked:name.parentElement.ariaChecked,hit,blocked});
   }
   const sky = document.querySelector("aside .theme-sky");
   const rect=sky?.getBoundingClientRect();
@@ -11684,6 +11759,11 @@ async def inspect_layouts(
             if backend.media_help_case and last_width and not args.layout_end:
                 state["recovery"] = await exercise_media_help(cdp, backend, timeout_sec=args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["recovery"]["ok"]
+            if podcast_case and last_width and not args.layout_end:
+                state["podcastSample"] = await finish_podcast_sample(
+                    cdp, podcast_case, backend.podcasts, timeout_sec=args.page_timeout_sec
+                )
+                state["ok"] = state["ok"] and state["podcastSample"]["ok"]
             if cleanup_check and last_width and not args.layout_end:
                 reads = backend.settings_get_count
                 backend.cleanup_switch_fault = False

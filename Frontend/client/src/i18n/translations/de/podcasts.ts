@@ -16,9 +16,26 @@ export const podcastTranslations: TranslationCatalog = {
   "The podcast host returned unsupported compressed data.":
     "Der Podcast-Anbieter hat nicht unterstützte komprimierte Daten geliefert.",
   Podcasts: "Podcasts",
+  "Add podcast": "Podcast hinzufügen",
+  "Back to subscriptions": "Zurück zu den Abos",
+  "Search all subscriptions": "Alle Abos durchsuchen",
+  "Search shows and episodes…": "Podcasts und Folgen durchsuchen…",
+  "Find a podcast online…": "Online nach Podcasts suchen…",
+  "Choose episodes yourself or preview rules after subscribing.":
+    "Nach dem Abonnieren kannst du Folgen auswählen oder Regeln testen.",
+  "Filter across subscriptions": "Alle Abos filtern",
+  "With transcript": "Mit Transkript",
+  "All subscriptions": "Alle Abos",
+  "No unread episodes match. Try a different title or filter.":
+    "Keine ungelesenen Folgen gefunden. Ändere den Suchbegriff oder den Filter.",
+  "No transcripts match. Try another title or turn off the filter.":
+    "Keine passenden Transkripte gefunden. Ändere den Suchbegriff oder schalte den Filter aus.",
+  "No matching episodes. Try the name of a podcast or an episode.":
+    "Keine passenden Folgen gefunden. Suche nach dem Namen eines Podcasts oder einem Folgentitel.",
   "Previous page": "Vorherige Seite",
   "Next page": "Nächste Seite",
   Summarizing: "Wird zusammengefasst",
+  "1 episode": "1 Folge",
   "1 episode in progress": "1 Folge in Verarbeitung",
   "The podcast download could not be removed safely.": "Der Podcast-Download konnte nicht sicher entfernt werden.",
   "How podcast subscriptions work": "So funktionieren Podcast-Abos",
@@ -26,11 +43,11 @@ export const podcastTranslations: TranslationCatalog = {
     "Solange Scriber läuft, sucht die App alle {{minutes}} Minuten nach neuen Folgen. Bis zu drei Folgen können gleichzeitig verarbeitet werden.",
   "Automatic transcription starts with the latest episode. You can transcribe older episodes individually. Your providers' normal usage charges may apply.":
     "Die automatische Transkription beginnt mit der neuesten Folge. Ältere Folgen kannst du einzeln transkribieren. Dabei können die üblichen Kosten deiner Anbieter anfallen.",
-  "Search uses Apple's public podcast directory without an API key. Audio comes directly from the publisher's public RSS feed. Downloads are limited to 256 MB per episode and 2 GB in total.":
-    "Die Suche nutzt Apples öffentliches Podcast-Verzeichnis ohne API-Schlüssel. Audio stammt direkt aus dem öffentlichen RSS-Feed des Anbieters. Downloads sind auf 256 MB je Folge und insgesamt 2 GB begrenzt.",
+  "Scriber searches your subscriptions locally. Add podcast searches Apple’s public directory. Audio comes directly from the publisher's public RSS feed. Downloads are limited to 256 MB per episode and 2 GB in total.":
+    "Die Suche in deinen Abos bleibt auf diesem Gerät. Über „Podcast hinzufügen“ durchsuchst du Apples öffentliches Verzeichnis. Audio stammt direkt aus dem öffentlichen RSS-Feed des Anbieters. Downloads sind auf 256 MB je Folge und insgesamt 2 GB begrenzt.",
   "Podcast action failed": "Podcast-Aktion fehlgeschlagen",
-  "Search, feed updates and playback need internet access. You can still open saved transcripts.":
-    "Für Suche, neue Folgen und Wiedergabe brauchst du Internet. Gespeicherte Transkripte kannst du weiterhin öffnen.",
+  "You can still search your subscriptions and open saved transcripts. Adding shows, updating feeds and streaming need internet access.":
+    "Abos durchsuchen und Transkripte lesen geht weiterhin. Für neue Folgen und die Wiedergabe brauchst du Internet.",
   "Scriber could not confirm the subscription. Check your subscriptions before trying again.":
     "Das Abo wurde nicht bestätigt. Prüfe vor einem neuen Versuch deine Abonnements.",
   "Scriber could not confirm whether this episode was queued. Check its status before trying again.":
@@ -64,11 +81,9 @@ export const podcastTranslations: TranslationCatalog = {
     "Abonniere Gespräche, die dich interessieren. Neue Folgen werden zu durchsuchbaren Transkripten und kompakten Zusammenfassungen.",
   "Check for episodes": "Neue Folgen suchen",
   "Find a podcast": "Podcast finden",
-  "Title or creator…": "Titel oder Autor…",
   "Transcribe new episodes automatically": "Neue Folgen automatisch transkribieren",
   "Starts with the latest episode. Provider charges may apply.":
     "Ab der neuesten Folge. Beim Anbieter können Kosten entstehen.",
-  "You decide which episodes to transcribe.": "Du entscheidest, welche Folgen du transkribierst.",
   "Show subscriptions": "Abos anzeigen",
   "Hide subscriptions": "Abos ausblenden",
   "Podcast description": "Über den Podcast",

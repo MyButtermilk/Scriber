@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
   CommandDialog,
   CommandInput,
@@ -57,15 +58,6 @@ function previewText(value: string | undefined): string {
   return String(value || "")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function useDebouncedValue<T>(value: T, delayMs: number): T {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebounced(value), delayMs);
-    return () => window.clearTimeout(timer);
-  }, [delayMs, value]);
-  return debounced;
 }
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {

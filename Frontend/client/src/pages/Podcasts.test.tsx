@@ -185,12 +185,138 @@ describe("Podcasts", () => {
     },
   );
 
+  it("searches only local subscriptions, combines a literal title with filters and never marks preview rows", async () => {
+    const first = subscription();
+    const other = subscription({ id: "e".repeat(32), title: "Stadt und Land" });
+    const match = episode({
+      id: "f".repeat(32),
+      title: "Große Straße",
+      subscriptionId: other.id,
+      isNew: true,
+      status: "completed",
+      transcriptId: "c".repeat(32),
+    });
+    request.mockImplementation(async (_method: string, path: string) => ({
+      json: async () =>
+        path.startsWith("/api/podcasts/episodes?") ? { items: [match], total: 1 } : { items: [episode()], total: 1 },
+    }));
+    mount([first, other]);
+    await screen.findByText(episode().title);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const search = screen.getByRole("searchbox", { name: "Search all subscriptions" });
+    expect(search).toHaveFocus();
+    for (const value of ["S", "Stra", "STRASSE %_ & +"]) fireEvent.change(search, { target: { value } });
+    expect(screen.queryByText(episode().title)).toBeNull();
+    const row = (await screen.findByText(match.title)).closest("article")!;
+    expect(within(row).getByText(other.title)).toBeVisible();
+    expect(within(row).getByRole("link", { name: "Open transcript" })).toHaveAttribute(
+      "href",
+      `/transcript/${match.transcriptId}`,
+    );
+    const local = () =>
+      request.mock.calls
+        .filter(([, path]) => path.startsWith("/api/podcasts/episodes?"))
+        .map(([, path]) => new URL(path, "http://localhost").searchParams);
+    expect(local()).toHaveLength(1);
+    expect(local()[0].get("q")).toBe("STRASSE %_ & +");
+    expect(local()[0].get("filter")).toBe("all");
+    expect(window.location.search).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "With transcript" }));
+    await waitFor(() => expect(local().at(-1)?.get("filter")).toBe("transcript"));
+    expect(screen.getByRole("button", { name: "With transcript" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Unread" }));
+    await waitFor(() => expect(local().at(-1)?.get("filter")).toBe("unread"));
+    expect(local().at(-1)?.get("q")).toBe("STRASSE %_ & +");
+    expect(screen.getByRole("button", { name: "With transcript" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("");
+    expect(await screen.findByText(episode().title)).toBeVisible();
+    expect(request.mock.calls.every(([method, path]) => method === "GET" && !path.includes("/search"))).toBe(true);
+  });
+
+  it("keeps the right stream when filtering across podcasts and never pins it to another search", async () => {
+    const first = subscription();
+    const other = subscription({ id: "e".repeat(32), title: "New city" });
+    const hit = episode({
+      id: "d".repeat(32),
+      title: "Market district",
+      subscriptionId: other.id,
+      status: "completed",
+      transcriptId: "c".repeat(32),
+    });
+    request.mockImplementation(async (_method: string, path: string) => ({
+      json: async () => (path.includes("filter=transcript") ? { items: [hit], total: 1 } : { items: [], total: 0 }),
+    }));
+    const { container } = mount([first, other]);
+    fireEvent.click(await screen.findByRole("button", { name: "With transcript" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
+    const audio = container.querySelector("audio");
+    expect(audio).toHaveAttribute("src", `/api/podcasts/episodes/${hit.id}/audio`);
+    fireEvent.click(screen.getByRole("button", { name: "Unread" }));
+    expect(await screen.findByText(/No unread episodes/)).toBeVisible();
+    expect(container.querySelector(".podcast-episode")).toBeNull();
+    expect(container.querySelector("audio")).toBe(audio);
+    fireEvent.click(screen.getByRole("button", { name: "Unread" }));
+    expect(await screen.findByRole("heading", { name: other.title })).toBeVisible();
+    expect(container.querySelector("audio")).toBe(audio);
+  });
+
+  it("cancels a superseded local lookup and refuses a result without a valid subscription", async () => {
+    let signal: AbortSignal | undefined;
+    request.mockImplementation(async (_method: string, path: string, _body, init) => {
+      if (path.includes("q=first")) {
+        signal = init.signal;
+        return new Promise(() => {});
+      }
+      return {
+        json: async () =>
+          path.includes("q=second")
+            ? { items: [episode({ subscriptionId: "not-an-id", title: "Do not show" })], total: 1 }
+            : { items: [], total: 0 },
+      };
+    });
+    mount([subscription()]);
+    const search = await screen.findByRole("searchbox", { name: "Search all subscriptions" });
+    fireEvent.change(search, { target: { value: "first" } });
+    await waitFor(() => expect(signal).toBeDefined());
+    fireEvent.change(search, { target: { value: "second" } });
+    await waitFor(() => expect(signal?.aborted).toBe(true));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Episodes could not be loaded");
+    expect(screen.queryByText("Do not show")).toBeNull();
+    expect(search).toHaveValue("second");
+    fireEvent.click(screen.getByRole("button", { name: "Add podcast" }));
+    expect(screen.getByRole("textbox", { name: "Find a podcast" })).toHaveValue("");
+    expect(request.mock.calls.some(([, path]) => path.includes("/search"))).toBe(false);
+  });
+
+  it("starts new subscriptions without automatic provider work until explicitly selected", async () => {
+    mount();
+    await screen.findByText("Listen to podcasts and read along");
+    fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
+    const toggle = screen.getByRole("switch", { name: "Transcribe new episodes automatically" });
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toHaveAccessibleDescription(/preview rules/);
+    const feed = screen.getByRole("textbox", { name: "Podcast RSS feed URL" });
+    fireEvent.change(feed, { target: { value: "https://example.com/show.xml" } });
+    fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        "POST",
+        "/api/podcasts/subscriptions",
+        { feedUrl: "https://example.com/show.xml", autoProcess: false },
+        { timeoutMs: 60_000 },
+      ),
+    );
+  });
+
   it("keeps the player and episode rows untouched during directory and RSS typing", async () => {
     request.mockResolvedValue({ json: async () => ({ items: [episode()], total: 1 }) });
     const { container } = mount([subscription()]);
     fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
     const player = container.querySelector("audio");
     expect(player).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add podcast" }));
     vi.mocked(podcastFailureKind).mockClear();
     const search = screen.getByRole("textbox", { name: "Find a podcast" });
     for (const value of ["a", "ab", "abc"]) fireEvent.change(search, { target: { value } });
@@ -237,6 +363,7 @@ describe("Podcasts", () => {
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     await screen.findByText("Search result");
     expect(screen.queryByText("Listen to podcasts and read along")).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "Transcribe new episodes automatically" }));
     expect(screen.getByRole("switch", { name: "Transcribe new episodes automatically" })).toHaveAccessibleDescription(
       /Provider charges may apply/,
     );
@@ -383,6 +510,7 @@ describe("Podcasts", () => {
     });
     const { container } = mount([subscription()]);
     const listen = await screen.findByRole("button", { name: "Listen" });
+    fireEvent.click(screen.getByRole("button", { name: "Add podcast" }));
     fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
     const feed = screen.getByRole("textbox", { name: "Podcast RSS feed URL" });
     fireEvent.change(feed, { target: { value: "https://example.com/first" } });
@@ -799,6 +927,7 @@ describe("Podcasts", () => {
     expect(feed).toHaveFocus();
     fireEvent.change(feed, { target: { value: "https://example.com/show.xml" } });
     fireEvent.click(screen.getByRole("switch", { name: "Transcribe new episodes automatically" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Transcribe new episodes automatically" }));
     fireEvent.keyDown(feed, { key: "Escape" });
     expect(directory).toHaveValue("local draft");
     expect(request).not.toHaveBeenCalled();
@@ -852,6 +981,7 @@ describe("Podcasts", () => {
     const { container } = mount([first, added]);
     fireEvent.click(await screen.findByRole("button", { name: "Still open (1)" }));
     fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add podcast" }));
     fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Podcast RSS feed URL" }), {
       target: { value: added.feedUrl },
@@ -898,7 +1028,7 @@ describe("Podcasts", () => {
     );
   });
 
-  it("shows separate overview counts and opens a matching podcast in the appropriate view", async () => {
+  it("shows separate overview counts and offers unread episodes across every subscription", async () => {
     const caughtUp = subscription();
     const open = subscription({ id: "e".repeat(32), title: "Open show", unreadCount: 3, attentionCount: 3 });
     const fresh = subscription({
@@ -917,15 +1047,12 @@ describe("Podcasts", () => {
     expect(within(overview).getByText(/Viewing the list does not mark them as read/)).toBeVisible();
 
     fireEvent.click(openEpisodes);
-    expect(await screen.findByRole("heading", { name: "Open show", level: 2 })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Still open (3)" })).toHaveAttribute("aria-pressed", "true");
+    expect(await screen.findByRole("heading", { name: "All subscriptions", level: 2 })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Unread" })).toHaveAttribute("aria-pressed", "true");
     await waitFor(() =>
-      expect(request).toHaveBeenCalledWith(
-        "GET",
-        `/api/podcasts/subscriptions/${open.id}/episodes?offset=0&view=unread`,
-        undefined,
-        { signal: expect.any(AbortSignal) },
-      ),
+      expect(request).toHaveBeenCalledWith("GET", "/api/podcasts/episodes?offset=0&filter=unread", undefined, {
+        signal: expect.any(AbortSignal),
+      }),
     );
 
     fireEvent.click(newEpisodes);

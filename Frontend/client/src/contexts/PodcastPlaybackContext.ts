@@ -4,12 +4,14 @@ import {
   isPodcastIdentifier,
   PODCAST_EPISODES_KEY,
   type PodcastEpisode,
+  type PodcastLibrarySearch,
   type PodcastEpisodeView,
 } from "@/lib/podcast-types";
 
 export interface EpisodePage {
   view: PodcastEpisodeView;
   offset: number;
+  search?: PodcastLibrarySearch;
 }
 
 // A direct transcript link has no library row to pin while the unread list changes.

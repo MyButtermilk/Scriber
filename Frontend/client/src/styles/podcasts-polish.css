@@ -5,8 +5,97 @@
   --podcast-tint: hsl(var(--primary) / 0.075);
 }
 
+.podcast-local-search,
 .podcast-directory {
   margin-bottom: 1.5rem;
+}
+
+.podcast-local-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.875rem;
+}
+.podcast-local-search kbd {
+  position: absolute;
+  right: 0.875rem;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--podcast-quiet);
+  font: 500 var(--font-size-ui-micro)/1 var(--font-sans);
+}
+.podcast-local-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.podcast-local-search input:placeholder-shown {
+  padding-right: 4.75rem;
+}
+.podcast-local-search .podcast-search {
+  min-width: 0;
+}
+.podcast-local-filters {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.podcast-local-filters button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding-inline: 0.875rem;
+  border: var(--podcast-border);
+  border-radius: var(--radius);
+  font: 500 var(--font-size-ui-caption)/1.35 var(--font-sans);
+  transition:
+    background-color 0.15s,
+    border-color 0.15s;
+}
+.podcast-local-filters button > svg {
+  height: 1rem;
+  width: 1rem;
+  flex: none;
+}
+.podcast-local-filters button:hover {
+  background: hsl(var(--card));
+}
+.podcast-local-filters button[aria-pressed="true"] {
+  background: var(--podcast-tint);
+  border-color: hsl(var(--primary) / 0.55);
+  color: hsl(var(--primary));
+}
+.podcast-results-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  border-bottom: var(--podcast-border);
+  padding-block: 0.875rem;
+}
+.podcast-results-header h2 {
+  font: 600 1.125rem/1.3 var(--font-heading);
+  letter-spacing: -0.02em;
+}
+.podcast-results-header [role="status"] {
+  color: var(--podcast-quiet);
+  font-size: var(--font-size-ui-caption);
+}
+.podcast-results-header button {
+  margin-left: auto;
+  flex: none;
+}
+.episode-source {
+  color: hsl(var(--primary));
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+@media (forced-colors: active) {
+  .podcast-local-filters [aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+  }
 }
 
 .podcast-search,
@@ -312,6 +401,9 @@
   flex-shrink: 0;
 }
 
+.podcast-automation-short {
+  display: none;
+}
 .podcast-automatic {
   margin-top: 0.5rem;
 }
@@ -588,6 +680,14 @@
   .podcast-overview button strong {
     margin-left: 0;
   }
+  .podcast-shelf:has(#subscription-list[data-expanded="false"])
+    .podcast-overview:not(:has(button:first-child:enabled)) {
+    display: none;
+  }
+  .podcast-shelf:has(#subscription-list[data-expanded="false"]) {
+    gap: 0;
+  }
+  .podcast-local-search,
   .podcast-directory {
     margin-bottom: 1rem;
   }
@@ -604,8 +704,24 @@
   }
 }
 
+@container podcasts (max-width:39rem) {
+  .podcast-local-search {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+  .podcast-local-filters button {
+    flex: 1 0 auto;
+    padding-inline: 0.5rem;
+  }
+  .podcast-local-search kbd {
+    display: none;
+  }
+  .podcast-local-search input:placeholder-shown {
+    padding-right: 0.75rem;
+  }
+}
 @container podcasts (max-width: 32rem) {
-  .podcast-refresh span,
+  .podcast-add span,
   .podcast-submit span {
     display: none;
   }
@@ -613,6 +729,7 @@
     display: block;
   }
   .podcast-refresh,
+  .podcast-add,
   .podcast-submit,
   .podcast-rss {
     min-height: 2.75rem;
@@ -652,7 +769,33 @@
   }
 }
 
+@container podcasts (max-width:20rem) {
+  .podcast-local-filters button {
+    font-size: var(--font-size-ui-micro);
+    gap: 0.375rem;
+  }
+}
 @container show (max-width: 27rem) {
+  .podcast-automation-long {
+    display: none;
+  }
+  .podcast-automation-short {
+    display: inline;
+  }
+  .podcast-automatic:has(.podcast-rules-trigger) {
+    justify-content: space-between;
+  }
+  .podcast-automatic:has(.podcast-rules-trigger) > label,
+  .podcast-automatic .podcast-rules-trigger {
+    min-height: 2.75rem;
+  }
+  .podcast-automatic .podcast-rules-trigger {
+    padding-inline: 0.5rem;
+  }
+  .podcast-header {
+    padding-top: 1rem;
+  }
+
   .podcast-identity {
     gap: 0.75rem;
   }

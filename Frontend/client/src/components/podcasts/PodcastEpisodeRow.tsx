@@ -29,6 +29,8 @@ import { podcastFailureKind, podcastFailureLabels } from "./episode-failure";
 
 interface RowProps {
   episode: PodcastEpisode;
+  showTitle?: string;
+  hasSavedTranscript?: boolean;
   isNew: boolean;
   active: boolean;
   pending: boolean;
@@ -42,6 +44,8 @@ interface RowProps {
 
 export function PodcastEpisodeRow({
   episode,
+  showTitle,
+  hasSavedTranscript,
   isNew,
   active,
   pending,
@@ -64,7 +68,8 @@ export function PodcastEpisodeRow({
   // to open. Keep it as a support reference even on pre-admission failures.
   const canOpenTranscript =
     episode.transcriptId &&
-    (episode.status === "transcribing" ||
+    (hasSavedTranscript ||
+      episode.status === "transcribing" ||
       episode.status === "summarizing" ||
       episode.status === "completed" ||
       failure === "summary" ||
@@ -89,6 +94,7 @@ export function PodcastEpisodeRow({
         {active ? <AudioLines aria-hidden="true" /> : <Play aria-hidden="true" fill="currentColor" />}
       </button>
       <div className="episode-meta">
+        {showTitle && <span className="episode-source">{showTitle}</span>}
         {isNew && (
           <span className="rounded-full bg-primary px-2 py-0.5 font-semibold text-primary-foreground">{t("New")}</span>
         )}

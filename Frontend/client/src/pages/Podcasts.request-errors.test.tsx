@@ -84,7 +84,7 @@ it("shows the TLS cause and matching diagnostic reference after subscribing to a
     }
     expect(input).toBe("/api/podcasts/subscriptions");
     expect(init?.method).toBe("POST");
-    expect(JSON.parse(String(init?.body))).toEqual({ feedUrl: "https://example.com/podcast", autoProcess: true });
+    expect(JSON.parse(String(init?.body))).toEqual({ feedUrl: "https://example.com/podcast", autoProcess: false });
     return Response.json(
       {
         message:
@@ -116,7 +116,7 @@ it("keeps local transcripts and explicit playback available offline without retr
   });
   const { container } = mount(fetchMock, true);
   fireEvent(window, new Event("offline"));
-  expect(await screen.findByText(/You can still open saved transcripts/)).toBeVisible();
+  expect(await screen.findByText(/You can still search your subscriptions/)).toBeVisible();
   expect(await screen.findByRole("link", { name: "Open transcript" })).toHaveAttribute(
     "href",
     `/transcript/${ready.transcriptId}`,
@@ -131,6 +131,7 @@ it("keeps local transcripts and explicit playback available offline without retr
   expect(audio).toHaveAttribute("src", `/api/podcasts/episodes/${ready.id}/audio`);
   fireEvent.error(audio);
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Podcast playback failed" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add podcast" }));
   const input = screen.getByRole("textbox", { name: "Find a podcast" });
   fireEvent.change(input, { target: { value: "my show" } });
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
@@ -143,7 +144,7 @@ it("keeps local transcripts and explicit playback available offline without retr
   await act(async () => {
     fireEvent(window, new Event("online"));
   });
-  expect(screen.queryByText(/You can still open saved transcripts/)).toBeNull();
+  expect(screen.queryByText(/You can still search your subscriptions/)).toBeNull();
   expect(fetchMock).toHaveBeenCalledTimes(2);
   fetchMock.mockResolvedValueOnce(Response.json({ items: [] }));
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -170,6 +171,8 @@ it("rejects malformed or credentialed RSS locally and retains the feed and cost 
   expect(fetchMock).not.toHaveBeenCalled();
   fireEvent.change(feed, { target: { value: subscription.feedUrl } });
   const automatic = screen.getByRole("switch", { name: "Transcribe new episodes automatically" });
+  fireEvent.click(automatic);
+  expect(automatic).toBeChecked();
   fireEvent.click(automatic);
   fireEvent.click(subscribe);
   const alert = await screen.findByRole("alert");

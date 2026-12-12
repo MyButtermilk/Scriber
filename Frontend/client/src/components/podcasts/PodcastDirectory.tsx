@@ -14,6 +14,7 @@ import { PodcastCover } from "./PodcastCover";
 interface PodcastDirectoryProps {
   subscriptions: PodcastLibrary["subscriptions"];
   libraryReady: boolean;
+  autoFocus?: boolean;
   pending: boolean;
   onSubscribe: (
     feedUrl: string,
@@ -28,6 +29,7 @@ interface PodcastDirectoryProps {
 export function PodcastDirectory({
   subscriptions,
   libraryReady,
+  autoFocus,
   pending,
   onSubscribe,
   requestErrorMessage,
@@ -37,7 +39,7 @@ export function PodcastDirectory({
   const [submitted, setSubmitted] = useState("");
   const [feedUrl, setFeedUrl] = useState("");
   const [rss, setRss] = useState(false);
-  const [automatic, setAutomatic] = useState(true);
+  const [automatic, setAutomatic] = useState(false);
   const [problem, setProblem] = useState<Error | "invalid" | null>(null);
   const draft = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -101,6 +103,7 @@ export function PodcastDirectory({
         setFeedUrl("");
         setRss(false);
         clearSearch();
+        setAutomatic(false);
         return true;
       },
       (error) => {
@@ -124,6 +127,7 @@ export function PodcastDirectory({
           {rss ? <Rss aria-hidden="true" /> : <Search aria-hidden="true" />}
           <Input
             ref={inputRef}
+            autoFocus={autoFocus}
             type={rss ? "url" : "text"}
             required
             spellCheck={false}
@@ -145,7 +149,7 @@ export function PodcastDirectory({
             }}
             minLength={2}
             maxLength={rss ? 4096 : 160}
-            placeholder={rss ? "https://example.com/feed.xml" : t("Title or creator…")}
+            placeholder={rss ? "https://example.com/feed.xml" : t("Find a podcast online…")}
             aria-label={t(rss ? "Podcast RSS feed URL" : "Find a podcast")}
             aria-invalid={problem === "invalid"}
             aria-describedby={problem ? "podcast-subscription-error" : undefined}
@@ -220,7 +224,7 @@ export function PodcastDirectory({
           <p id="podcast-subscription-note" role="status">
             {automatic
               ? t("Starts with the latest episode. Provider charges may apply.")
-              : t("You decide which episodes to transcribe.")}
+              : t("Choose episodes yourself or preview rules after subscribing.")}
           </p>
         </div>
       )}
