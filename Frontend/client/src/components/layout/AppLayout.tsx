@@ -84,7 +84,7 @@ function PodcastAttentionBadge({ collapsed }: { collapsed: boolean }) {
   return (
     <span
       className={cn(
-        "rounded-full bg-primary text-center text-[11px] font-semibold leading-4 tabular-nums text-primary-foreground",
+        "neu-nav-count rounded-full text-center text-[11px] font-semibold leading-4 tabular-nums",
         collapsed ? "absolute -right-0.5 top-0 min-w-4 px-1 ring-2 ring-sidebar" : "ml-auto min-w-5 px-1.5 py-0.5",
       )}
       aria-label={label}
@@ -137,7 +137,7 @@ function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavig
           className={cn(
             "neu-nav-item relative flex min-h-11 items-center gap-3 rounded-[10px] text-sm font-medium no-underline",
             collapsed ? "justify-center" : "px-3",
-            active ? "neu-nav-active font-semibold" : "text-muted-foreground hover:text-foreground",
+            active ? "neu-nav-active font-semibold" : "text-muted-foreground",
           )}
         >
           <Icon className="size-[19px] shrink-0" strokeWidth={active ? 2 : 1.75} aria-hidden="true" />
@@ -192,7 +192,12 @@ function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavig
         </ul>
         <ul className="mt-0.5">{item({ href: "/debug", icon: Terminal, label: t("Console") })}</ul>
       </nav>
-      <div className={cn("mt-3 flex shrink-0 items-center gap-2 border-t border-border pt-4", collapsed && "flex-col")}>
+      <div
+        className={cn(
+          "sidebar-controls mt-3 flex shrink-0 items-center gap-2 border-t border-border pt-4",
+          collapsed && "flex-col",
+        )}
+      >
         <LanguageToggle compact={collapsed} />
         <ThemeToggle />
       </div>

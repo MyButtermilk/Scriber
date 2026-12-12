@@ -36,6 +36,29 @@
     background: transparent;
   }
 
+  /* Chromium maps every custom highlight to Highlight in contrast mode.
+     Keep document text on the user's own canvas and distinguish the hits. */
+  .transcript-detail-page[data-searching] .transcript-content p {
+    forced-color-adjust: none;
+    color: CanvasText;
+    background-color: Canvas;
+  }
+  .transcript-find-match:not([data-active]) {
+    background: Canvas !important;
+    color: CanvasText !important;
+    text-decoration: underline dotted;
+  }
+  .transcript-content ::highlight(scriber-transcript-hits) {
+    background-color: Canvas;
+    color: CanvasText;
+    text-decoration: underline dotted;
+  }
+  .transcript-content ::highlight(scriber-transcript-current) {
+    background-color: Highlight;
+    color: HighlightText;
+    text-decoration: underline;
+  }
+
   .impact-echo-switch {
     forced-color-adjust: none;
     color: ButtonText;

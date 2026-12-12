@@ -2093,7 +2093,7 @@ class FrontendSmokeBackend:
                     "processingStartedAt": self.processing_started_at,
                 }
             )
-        if transcript_id in ("file-00001", PODCAST_TRANSCRIPT_ID):
+        if transcript_id in ("file-00001", "file-long", PODCAST_TRANSCRIPT_ID):
             item = transcript_item("file", 1)
             item.update(
                 {
@@ -2158,6 +2158,26 @@ class FrontendSmokeBackend:
             )
             if transcript_id == PODCAST_TRANSCRIPT_ID:
                 item.update(id=transcript_id, title="Der Markt am alten Hafen")
+            elif transcript_id == "file-long":
+                lines = (
+                    "Der Überblick für die Planung ist fertig. Wir müssen noch die nächsten Gespräche mit den Firmen vereinbaren.",
+                    "Die Flächen im Erdgeschoss sind vermessen. An der südlichen Seite ist genug Platz für die vorgesehenen Sitzplätze.",
+                    "Ich habe die neue Zeichnung mitgebracht und kann euch nachher zeigen, wo wir mehr Tageslicht brauchen.",
+                    "Dann schauen wir uns bitte auch den Platz neben dem Aufzug an. Ist dort inzwischen alles geklärt?",
+                    "Die Elektriker haben uns heute früh angerufen. Der Termin am Donnerstag steht und wir können die Räume öffnen.",
+                    "Wir brauchen die Zugänge spätestens am Mittwoch. Wer ist vor Ort und kann die Lieferung annehmen?",
+                    "Ich spreche vorher mit der Verwaltung. Wir lassen die Materialien direkt am Eingang abstellen.",
+                    "Jetzt haben wir die wichtigsten Punkte besprochen. Gibt es aus der letzten Runde noch offene Fragen?",
+                )
+                item.update(
+                    id=transcript_id,
+                    title="Projektgespräch zum Umbau und zur Einrichtung des neuen Standorts an der alten Stadtmauer",
+                    content="\n".join(
+                        f"[{(index * 8) // 60}:{index * 8 % 60:02d}] Speaker {index % 4}: {lines[index % len(lines)]}"
+                        for index in range(720)
+                    ),
+                    duration="1:36:00",
+                )
             return web.json_response(item)
         kind = transcript_id.split("-", maxsplit=1)[0] if "-" in transcript_id else "mic"
         index = 1
@@ -9013,12 +9033,19 @@ async def exercise_mobile_navigation(
   const links = Array.from((dialog || document).querySelectorAll('a'))
     .map((link) => (link.textContent || '').trim())
     .filter(Boolean);
+  const resting = Array.from(dialog?.querySelectorAll('nav a:not([aria-current], :hover)') || []);
+  const ink = new Set(resting.flatMap(link => [
+    getComputedStyle(link).color, getComputedStyle(link.querySelector('svg')).stroke,
+    ...Array.from(link.querySelectorAll('span'), label=>getComputedStyle(label).color),
+  ]));
+  const neutral = resting.length >= 5 && ink.size === 1;
   return {
-    ok: !!dialog
+    ok: !!dialog && neutral
       && Math.abs(dialog.getBoundingClientRect().left) < 0.5
       && dialog.getBoundingClientRect().right <= innerWidth
       && ['Live Mic', 'Meetings', 'YouTube', 'File', 'Console', 'Settings'].every((label) => links.includes(label)),
     hasDialog: !!dialog,
+    neutral,
     links
   };
 })()
@@ -9644,6 +9671,7 @@ LAYOUT_PAGES = {
             "updates",
         )
     },
+    "/transcript/file-long": "main [data-summary-scroll] .summary-document",
     "/podcasts": "main .podcast-library article, main [data-page-shell='podcasts'] [data-empty-library]",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
@@ -10483,6 +10511,122 @@ async def exercise_speaker_confirmation(
     return result
 
 
+async def exercise_long_reader(cdp: CdpClient, output: Path, label: str, timeout_sec: float) -> dict[str, Any]:
+    """Read partway into a summary, look up two terms, and return to the same section."""
+    before = await cdp.evaluate(r"""(() => {
+        const mobile=matchMedia('(max-width:767px)').matches;
+        const summary=mobile ? document.scrollingElement : document.querySelector('[data-summary-scroll]');
+        summary.scrollTop=720;
+        return {mobile, hiddenBlocks:document.querySelectorAll('[data-transcript-block]').length,
+                nodes:document.querySelectorAll('*').length,top:summary.scrollTop};
+    })()""")
+    await press_key(cdp, "f", 70, modifiers=2)
+    await wait_for_interaction_state(
+        cdp,
+        label="focus-reader-search",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.activeElement?.matches('[data-transcript-find-bar] input')})",
+    )
+    await cdp.evaluate("window.__readerStart=performance.now()")
+    await cdp.call("Input.insertText", {"text": "e"})
+    hit_sample = r"""(async expected => {
+        const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+        const count=document.querySelector('[data-transcript-find-counter]');
+        const counter=()=>count.textContent.replace(/[, .]/g,'');
+        while (counter()!==expected+'/9900' && performance.now()-window.__readerStart<5000) await frame();
+        await frame();
+        await frame();
+        const durationMs=Math.round(performance.now()-window.__readerStart);
+        delete window.__readerStart;
+        const painted=CSS.highlights?.get('scriber-transcript-hits');
+        const valid=!painted || [...painted].every(range=>range.startContainer.isConnected &&
+           range.startContainer.data.slice(range.startOffset,range.endOffset).toLowerCase()==='e');
+        const current=CSS.highlights?.get('scriber-transcript-current')?.values().next().value;
+        const rect=current?.getBoundingClientRect();
+        const target=painted && [...painted][expected-1];
+        const active=!!rect && !!target && current.toString().toLowerCase()==='e' &&
+          target.startContainer===current.startContainer && target.startOffset===current.startOffset &&
+          current.startContainer.parentElement?.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));
+        return {active,y:rect?.top,painted:painted?.size??0,valid,durationMs, count:count.textContent, marks:document.querySelectorAll('.transcript-content mark').length,
+            blocks:document.querySelectorAll('[data-transcript-block]').length, nodes:document.querySelectorAll('*').length};
+    })"""
+    common = await cdp.evaluate(hit_sample + "(1)")
+    await cdp.evaluate("window.__readerStart=performance.now()")
+    await press_key(cdp, "Enter", 13, modifiers=8)
+    wrapped = await cdp.evaluate(hit_sample + "(9900)")
+    await capture_page_screenshot(cdp, output_dir=output, label=label + "-end", reset_scroll=False)
+    await press_key(cdp, "Enter", 13)
+    await cdp.evaluate("window.__readerStart=performance.now()")
+    for _ in range(18):
+        await press_key(cdp, "Enter", 13)
+    stepped = await cdp.evaluate(hit_sample + "(19)")
+    await press_key(cdp, "a", 65, modifiers=2)
+    await cdp.call("Input.insertText", {"text": "uberblick"})
+    # Press the key immediately. The next match belongs to the new search
+    # even if its filtered result count has not reached the screen yet.
+    await press_key(cdp, "Enter", 13, modifiers=8)
+    last = await cdp.evaluate(r"""(async () => {
+        const start=performance.now();
+        const sample=()=>{
+          const mark=document.querySelector('.transcript-content mark[data-active=true]');
+          const count=document.querySelector('[data-transcript-find-counter]');
+          const rect=mark?.getBoundingClientRect();
+          const pane=mark?.closest('.t-acc-presence').getBoundingClientRect();
+          const header=document.querySelector('.transcript-detail-header-sticky').getBoundingClientRect();
+          const visible=!!rect && mark.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));
+          return {ok:visible && mark.textContent==='Überblick' && count?.innerText.replace(/\s/g,'')==='90/90',visible,count:count?.innerText,
+            pane:pane && Math.round(Math.min(innerHeight,pane.bottom)-Math.max(header.bottom,pane.top)),
+            y:rect?.top,focused:document.activeElement?.type==='search',scrollY};
+        };
+        while (!sample().ok && performance.now()-start<2500) await new Promise(resolve=>requestAnimationFrame(resolve));
+        await new Promise(resolve=>setTimeout(resolve,300));
+        return sample();
+    })()""")
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await press_key(cdp, "Escape", 27)
+    await wait_for_interaction_state(
+        cdp,
+        label="close-reader-search",
+        timeout_sec=timeout_sec,
+        expression="({ok:document.activeElement?.matches('[data-transcript-find-toggle]')})",
+    )
+    if before["mobile"]:
+        await click_visible_target(cdp, label="back-to-summary", selector="button.reader-jump", timeout_sec=timeout_sec)
+    after = await cdp.evaluate(r"""(async () => {
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const summary=matchMedia('(max-width:767px)').matches ? document.scrollingElement : document.querySelector('[data-summary-scroll]');
+        return {current:CSS.highlights?.has("scriber-transcript-current"),painted:CSS.highlights?.get("scriber-transcript-hits")?.size??0,top:summary.scrollTop,marks:document.querySelectorAll('.transcript-content mark').length};
+    })()""")
+    return {
+        "ok": before["top"] > 0
+        and abs(after["top"] - before["top"]) <= 1
+        and not before["hiddenBlocks"]
+        and all(
+            sample["valid"]
+            and sample["active"]
+            and sample["painted"] == 9900
+            and not sample["marks"]
+            and sample["blocks"] == 720
+            for sample in (common, wrapped, stepped)
+        )
+        and common["count"].startswith("1 /")
+        and wrapped["count"].replace(",", "").replace(".", "").startswith("9900 /")
+        and stepped["count"].startswith("19 /")
+        and not after["current"]
+        and not after["painted"]
+        and not after["marks"]
+        and last["pane"] >= 190
+        and last["ok"]
+        and last["focused"],
+        "before": before,
+        "common": common,
+        "wrapped": wrapped,
+        "stepped": stepped,
+        "last": last,
+        "after": after,
+    }
+
+
 async def exercise_live_meeting_scroll(
     cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float
 ) -> dict[str, Any]:
@@ -10575,6 +10719,40 @@ async def exercise_live_meeting_scroll(
         "end": end,
         "match": match,
         "resumed": resumed,
+    }
+
+
+async def exercise_navigation_hover(cdp: CdpClient, output: Path, label: str) -> dict[str, Any]:
+    """The selected section stays colored when the pointer previews a different one."""
+    sample = r"""(async () => {
+      const current=document.querySelector('aside nav [aria-current]');
+      const target=document.querySelector('aside nav [data-page-accent="podcasts"]');
+      const box=target.getBoundingClientRect();
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+      await Promise.allSettled(target.getAnimations({subtree:true}).map(a=>a.finished));
+      const colors=link=>[getComputedStyle(link).color,getComputedStyle(link.querySelector('svg')).stroke,
+         getComputedStyle(link).backgroundColor];
+      const badge=target.querySelector('span[aria-description]');
+      return { x:box.x+box.width/2, y:box.y+box.height/2, hovered:target.matches(':hover'),
+               active:colors(current), target:colors(target), badge:badge && getComputedStyle(badge).backgroundColor };
+    })()"""
+    before = await cdp.evaluate(sample)
+    await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": before["x"], "y": before["y"]})
+    during = await cdp.evaluate(sample)
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 1, "y": 1})
+    after = await cdp.evaluate(sample)
+    return {
+        "ok": not before["hovered"]
+        and during["hovered"]
+        and before == after
+        and before["active"] == during["active"]
+        and all(a != b for a, b in zip(before["target"], during["target"], strict=True))
+        and (not before["badge"] or before["badge"] != during["badge"]),
+        "idle": before["target"],
+        "hover": during["target"],
+        "badgeIdle": before["badge"],
+        "badgeHover": during["badge"],
     }
 
 
@@ -10695,9 +10873,18 @@ async def inspect_layouts(
   const accent = node => getComputedStyle(node).getPropertyValue('--primary').trim();
   const active = selected[0];
   const selection = active && getComputedStyle(active);
+  const glyph = active?.querySelector('svg');
+  const resting = links.filter(link => !link.matches('[aria-current], :hover'));
+  const ink = new Set(resting.flatMap(link => {
+    const glyph = link.querySelector('svg');
+    return [getComputedStyle(link).color, getComputedStyle(glyph).stroke,
+      ...Array.from(link.querySelectorAll('span'), label=>getComputedStyle(label).color)];
+  }));
   const palette = {
     page: page?.dataset.pageAccent, section: active?.dataset.pageAccent,
     text: selection?.color, background: selection?.backgroundColor,
+    glyph: glyph && getComputedStyle(glyph).stroke,
+    neutral: ink.size === 1 && resting.length >= 5,
     distinct: new Set(links.filter(link => !['settings', 'debug'].includes(link.dataset.pageAccent)).map(accent)).size,
     matched: selected.length===1 && !!page && active.dataset.pageAccent===page.dataset.pageAccent
       && accent(page)===accent(active),
@@ -10787,10 +10974,14 @@ async def inspect_layouts(
             )
             palette = state["palette"]
             state["ok"] = state["ok"] and palette["matched"] and palette["distinct"] == 5
-            if args.accessibility != "contrast" and palette["matched"]:
+            if args.accessibility != "contrast":
+                state["ok"] = state["ok"] and palette["neutral"]
+            if palette["matched"]:
                 ratio = text_contrast(palette["text"], palette["background"], 1)
+                glyph_ratio = text_contrast(palette.get("glyph", ""), palette["background"], 1)
                 palette["contrast"] = round(ratio, 2) if ratio else None
-                state["ok"] = state["ok"] and ratio is not None and ratio >= 4.5
+                palette["glyphContrast"] = round(glyph_ratio, 2) if glyph_ratio else None
+                state["ok"] = state["ok"] and (ratio or 0) >= 4.5 and (glyph_ratio or 0) >= 3
             if route == "/meetings/example-long" and not args.layout_end:
                 live = state["liveTranscript"]
                 state["ok"] = (
@@ -10878,6 +11069,16 @@ async def inspect_layouts(
                     timeout_sec=args.page_timeout_sec,
                 )
                 state["ok"] = state["ok"] and state["options"]["ok"]
+            if route == "/" and width in {960, 1280} and not args.layout_end and args.accessibility != "contrast":
+                state["navigationHover"] = await exercise_navigation_hover(
+                    cdp, output, f"{slug}-hover-{width}-{args.layout}"
+                )
+                state["ok"] = state["ok"] and state["navigationHover"]["ok"]
+            if route == "/transcript/file-long" and last_width and not args.layout_end:
+                state["reader"] = await exercise_long_reader(
+                    cdp, output, f"{slug}-find-{width}-{args.layout}", args.page_timeout_sec
+                )
+                state["ok"] = state["ok"] and state["reader"]["ok"]
             if route == "/meetings/example-long" and last_width and not (args.accessibility or args.layout_end):
                 state["liveReading"] = await exercise_live_meeting_scroll(cdp, backend, args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["liveReading"]["ok"]

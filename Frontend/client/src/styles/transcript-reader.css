@@ -5,6 +5,9 @@
   background: hsl(var(--background));
   padding: 1.25rem var(--reader-padding) 1rem;
 }
+.transcript-detail-header-shell {
+  container: reader-header / inline-size;
+}
 .transcript-detail-header-shell,
 .transcript-detail-shell {
   width: 100%;
@@ -78,8 +81,9 @@
   overflow: auto;
 }
 .transcript-detail-header-shell [data-transcript-find-bar] {
-  margin-top: 0.75rem;
-  width: min(30rem, 100%);
+  flex: 1 1 20rem;
+  min-width: 0;
+  max-width: 30rem;
   border-radius: 0.75rem;
   background: hsl(var(--card));
   border: 1px solid hsl(var(--border));
@@ -91,12 +95,18 @@
   border-color: hsl(var(--primary));
   box-shadow: 0 0 0 3px hsl(var(--primary) / 0.09);
 }
+@container reader-header (max-width: 62rem) {
+  .reader-toolbar:has([data-transcript-find-bar]) .reader-metadata {
+    display: none;
+  }
+}
 [data-transcript-find-bar] input {
   flex: 1;
 }
 [data-transcript-find-bar] button {
   min-width: 2rem;
   min-height: 2rem;
+  border-radius: calc(0.75rem - 0.25rem - 1px);
 }
 .transcript-detail-accordion {
   display: grid;
@@ -163,10 +173,123 @@
   margin-inline: auto;
 }
 .transcript-content {
+  --passive-hit: rgb(255 165 24 / 0.3);
+  --active-hit: #ffa518;
+  --hit-text: #26303d;
   overflow-wrap: anywhere;
 }
-.transcript-content [data-transcript-timestamp] {
+.dark .transcript-content {
+  --passive-hit: rgb(219 153 65 / 0.28);
+  --active-hit: #ffbf57;
+  --hit-text: #07111d;
+}
+
+/* A small result set uses semantic marks. Large sets use the browser's
+   highlight layers without changing line breaks or the user's selection. */
+.transcript-find-match {
+  border-radius: 0.2em;
+  color: inherit;
+  background-color: var(--passive-hit);
+}
+.transcript-find-match[data-active="true"] {
+  color: var(--hit-text);
+  background-color: var(--active-hit);
+  box-shadow: 0 0 0 2px rgb(255 165 24 / 0.45);
+}
+.transcript-content ::highlight(scriber-transcript-hits) {
+  background-color: var(--passive-hit);
+}
+.transcript-content ::highlight(scriber-transcript-current) {
+  color: var(--hit-text);
+  background-color: var(--active-hit);
+  text-decoration: underline;
+}
+/* Same tone for a speaker's filter, name and rail. A filter keeps other
+   voices readable so the answer still has its surrounding question. */
+[data-speaker-tone="blue"] {
+  --speaker-ink: light-dark(#205c8a, #8dc8f3);
+}
+[data-speaker-tone="petrol"] {
+  --speaker-ink: light-dark(#0e6864, #79d7c6);
+}
+[data-speaker-tone="ochre"] {
+  --speaker-ink: light-dark(#885004, #f5b34f);
+}
+[data-speaker-tone="slate"] {
+  --speaker-ink: light-dark(#344356, #a2b0bd);
+}
+[data-speaker-tone="clay"] {
+  --speaker-ink: light-dark(#a33e25, #ff977f);
+}
+[data-speaker-tone="moss"] {
+  --speaker-ink: light-dark(#4b622d, #bcd88c);
+}
+[data-transcript-speaker-filter] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.75rem;
+  min-height: 2rem;
+  max-width: 100%;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  font-size: var(--font-size-ui-caption);
+  font-weight: 550;
+}
+[data-transcript-speaker-filter][data-speaker-tone]::before {
+  content: "";
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--speaker-ink);
+}
+[data-transcript-speaker-filter]:hover {
+  background: hsl(var(--muted));
+}
+[data-transcript-speaker-filter][aria-pressed="true"] {
+  color: var(--speaker-ink, hsl(var(--foreground)));
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 7%, hsl(var(--card)));
+}
+[data-transcript-speaker-turn] {
+  border-inline-start: 3px solid color-mix(in srgb, var(--speaker-ink) 55%, hsl(var(--card)));
+  padding-inline-start: clamp(0.625rem, 2cqw, 1rem);
+}
+[data-transcript-speaker] {
+  font-size: var(--font-size-ui-body);
+  font-weight: 600;
+  color: var(--speaker-ink);
+}
+.transcript-content [data-dimmed] {
+  --speaker-ink: hsl(var(--muted-foreground));
+  color: var(--speaker-ink);
+  border-color: hsl(var(--border));
+}
+[data-transcript-timestamp] {
+  font-size: var(--font-size-ui-caption);
+  font-variant-numeric: tabular-nums;
   color: hsl(var(--muted-foreground));
+  white-space: nowrap;
+}
+[data-transcript-section-break] {
+  border-top: 1px solid hsl(var(--border) / 0.6);
+  padding-top: 1rem;
+}
+@container reader (min-width: 31rem) {
+  [data-transcript-timed] [data-transcript-block] {
+    display: grid;
+    grid-template-columns: 4rem minmax(0, 1fr);
+    gap: 1.25rem;
+    align-items: baseline;
+  }
+  [data-transcript-timed] [data-transcript-block-header] {
+    justify-content: flex-end;
+    user-select: none;
+  }
+  [data-transcript-timed] [data-transcript-block] > p {
+    grid-column: 2;
+  }
 }
 @container reader (max-width:31rem) {
   .reader-copy {
@@ -201,6 +324,12 @@
   .reader-actions {
     gap: 0.25rem;
   }
+  .reader-toolbar [data-transcript-find-bar] {
+    order: 3;
+    flex-basis: 100%;
+    max-width: none;
+    margin-top: 0.25rem;
+  }
   .reader-toolbar .reader-origin a {
     padding: 0.5rem;
     color: hsl(var(--foreground));
@@ -234,6 +363,14 @@
   }
   .reader-actions {
     max-width: calc(100% - 2.5rem);
+  }
+}
+@media (min-width: 768px) {
+  .has-summary-reader[data-searching]:not([data-compare="true"])
+    .transcript-detail-accordion
+    > .transcript-summary-panel[data-state="open"] {
+    flex-grow: 0.52;
+    min-height: 7rem;
   }
 }
 @media (min-width: 1040px) {

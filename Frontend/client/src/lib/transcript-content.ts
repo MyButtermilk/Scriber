@@ -363,6 +363,15 @@ interface TimedLine {
   rest: string;
 }
 
+interface TimedSpeech {
+  startSeconds: number;
+  startLabel: string;
+  speaker?: string;
+  text: string;
+}
+
+type TranscriptSource = { timed: false; lines: string[] } | { timed: true; lines: (string | TimedSpeech)[] };
+
 interface SegmentSpan {
   index: number;
   offset: number;
@@ -646,7 +655,7 @@ function unionStems(sentences: readonly SentenceUnit[], from: number, to: number
 }
 
 function segmentRunIntoBlocks(
-  segments: readonly { startSeconds: number; startLabel: string; text: string }[],
+  segments: readonly TimedSpeech[],
   speaker: string | undefined,
   continuedTurn: boolean,
 ): TranscriptBlock[] {
@@ -859,11 +868,17 @@ function segmentRunIntoBlocks(
   });
 }
 
-function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): TranscriptBlock[] {
+/** Read just the source lines and labels. Sentence reflow is deferred until the original is displayed. */
+export function prepareTranscriptSource(text: string): TranscriptSource {
+  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
+  const lines = normalized.trim() ? normalized.split("\n") : [];
+  if (!normalized.includes("[")) return { timed: false, lines };
+  const timed = lines.map(parseTimedLine);
   // Named labels are accepted when the whole transcript is diarized or the
   // name recurs. A lone "Here is the thing: ..." in an undiarized transcript
   // therefore stays ordinary text. Generic "Speaker N" labels always count.
   const timedLines = timed.filter((entry): entry is TimedLine => entry !== null);
+  if (!timedLines.length) return { timed: false, lines };
   const everyLineLabelled = timedLines.every((entry) => entry.candidateSpeaker !== null);
   const labelCounts = new Map<string, number>();
   for (const entry of timedLines) {
@@ -873,12 +888,37 @@ function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): T
   }
   const acceptsLabel = (label: string) =>
     GENERIC_SPEAKER.test(label) || everyLineLabelled || (labelCounts.get(label) ?? 0) >= 2;
+  return {
+    timed: true,
+    lines: timed.map((entry, index) => {
+      if (!entry) return lines[index];
+      const { startSeconds, startLabel, candidateSpeaker } = entry;
+      const speaker = candidateSpeaker && acceptsLabel(candidateSpeaker) ? candidateSpeaker : undefined;
+      return { startSeconds, startLabel, speaker, text: speaker ? entry.candidateText : entry.rest };
+    }),
+  };
+}
 
+export function countWords(text: string): number {
+  return text.match(/\S+/g)?.length ?? 0;
+}
+
+export function countTranscriptWords(source: TranscriptSource): number {
+  let total = 0;
+  for (const line of source.lines) {
+    if (typeof line !== "string") total += countWords(line.text);
+    else if (!source.timed) total += countWords(LEGACY_SPEAKER_LINE.exec(line)?.[2] ?? line);
+    else total += countWords(line);
+  }
+  return total;
+}
+
+function parseCanonicalLines(lines: (string | TimedSpeech)[]): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   let pendingRun: {
     speaker: string | undefined;
     continuedTurn: boolean;
-    segments: Array<{ startSeconds: number; startLabel: string; text: string }>;
+    segments: TimedSpeech[];
   } | null = null;
   let current: TranscriptBlock | null = null;
   // A blank line ends merging, so explicit paragraphs survive. Untimed lines
@@ -896,9 +936,8 @@ function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): T
     pendingRun = null;
   };
 
-  lines.forEach((line, index) => {
-    const entry = timed[index];
-    if (!entry) {
+  lines.forEach((line) => {
+    if (typeof line === "string") {
       flushPendingRun();
       if (!line.trim()) {
         mergeable = false;
@@ -914,31 +953,14 @@ function parseCanonicalLines(lines: string[], timed: Array<TimedLine | null>): T
       return;
     }
 
-    const speaker = entry.candidateSpeaker && acceptsLabel(entry.candidateSpeaker) ? entry.candidateSpeaker : undefined;
-    const text = speaker ? entry.candidateText : entry.rest;
-    const samePendingRun = pendingRun !== null && mergeable && pendingRun.speaker === speaker;
-
-    if (samePendingRun && pendingRun) {
-      pendingRun.segments.push({
-        startSeconds: entry.startSeconds,
-        startLabel: entry.startLabel,
-        text,
-      });
+    const { speaker } = line;
+    if (pendingRun && mergeable && pendingRun.speaker === speaker) {
+      pendingRun.segments.push(line);
     } else {
       flushPendingRun();
       const continuedTurn =
         current !== null && mergeable && current.startLabel !== undefined && current.speaker === speaker;
-      pendingRun = {
-        speaker,
-        continuedTurn,
-        segments: [
-          {
-            startSeconds: entry.startSeconds,
-            startLabel: entry.startLabel,
-            text,
-          },
-        ],
-      };
+      pendingRun = { speaker, continuedTurn, segments: [line] };
     }
     mergeable = true;
   });
@@ -977,13 +999,10 @@ function parseParagraphs(lines: string[]): TranscriptBlock[] {
 }
 
 /** Parse stored transcript text into display blocks without losing words or line breaks. */
-export function parseTranscriptContent(text: string): TranscriptBlock[] {
-  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
-  if (!normalized.trim()) return [];
-  const lines = normalized.split("\n");
-  const timed = lines.map(parseTimedLine);
-  if (timed.some((entry) => entry !== null)) return parseCanonicalLines(lines, timed);
-  return parseParagraphs(lines);
+export function parseTranscriptContent(input: string | TranscriptSource | null | undefined): TranscriptBlock[] {
+  if (!input) return [];
+  const source = typeof input === "string" ? prepareTranscriptSource(input) : input;
+  return source.timed ? parseCanonicalLines(source.lines) : parseParagraphs(source.lines);
 }
 
 /** The number in a generic `Speaker N` label, or null for a named speaker. */
@@ -1094,9 +1113,7 @@ export function findTranscriptMatches(blocks: readonly TranscriptBlock[], query:
   return findPreparedTranscriptMatches(prepareTranscriptSearchIndex(blocks), query);
 }
 
-/** Wrap-around step through `total` matches. */
-export function cycleMatchIndex(current: number, total: number, direction: 1 | -1): number {
-  if (total <= 0) return -1;
-  if (current < 0 || current >= total) return direction === 1 ? 0 : total - 1;
-  return (((current + direction) % total) + total) % total;
+/** Resolve all keys pressed since the last query edit against its actual result count. */
+export function wrappedMatchIndex(steps: number, total: number): number {
+  return total > 0 ? ((steps % total) + total) % total : -1;
 }

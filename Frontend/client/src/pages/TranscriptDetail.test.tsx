@@ -11,11 +11,15 @@ import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext"
 import ReactMarkdown from "react-markdown";
 import { forgetTranscript } from "@/lib/transcript-cache";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { prepareTranscriptSearchIndex } from "@/lib/transcript-content";
+import { parseTranscriptContent, prepareTranscriptSearchIndex } from "@/lib/transcript-content";
 
 vi.mock("@/lib/transcript-content", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/transcript-content")>();
-  return { ...actual, prepareTranscriptSearchIndex: vi.fn(actual.prepareTranscriptSearchIndex) };
+  return {
+    ...actual,
+    parseTranscriptContent: vi.fn(actual.parseTranscriptContent),
+    prepareTranscriptSearchIndex: vi.fn(actual.prepareTranscriptSearchIndex),
+  };
 });
 
 vi.mock("react-markdown", async (importOriginal) => {
@@ -143,6 +147,7 @@ function pressFind() {
 describe("completed transcript", () => {
   beforeEach(() => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    vi.mocked(parseTranscriptContent).mockClear();
     HTMLElement.prototype.scrollIntoView = vi.fn();
   });
 
@@ -150,9 +155,19 @@ describe("completed transcript", () => {
     const { container } = mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
     expect(await screen.findByText("Über die Brücke gehen wir.")).toBeInTheDocument();
     const headers = Array.from(container.querySelectorAll("[data-transcript-block-header]"));
-    expect(headers.map((header) => header.textContent)).toEqual(["0:00Speaker 0", "0:05Speaker 1", "2:05:04Speaker 0"]);
+    expect(headers.map((header) => Array.from(header.children, (label) => label.textContent))).toEqual([
+      ["Speaker 0", "0:00"],
+      ["Speaker 1", "0:05"],
+      ["Speaker 0", "2:05:04"],
+    ]);
+    expect(headers[2].querySelector("time")).toHaveAttribute("datetime", "PT7504S");
     expect(screen.queryByText(/\[0:00\]/)).toBeNull();
-    expect(container.querySelectorAll("[data-transcript-speaker]")[0].className).toContain("bg-blue-100");
+    const turns = container.querySelectorAll("[data-transcript-speaker-turn]");
+    const tone = (turn: Element) => turn.getAttribute("data-speaker-tone");
+    expect(tone(turns[0])).toBeTruthy();
+    expect(tone(turns[0])).toBe(tone(turns[2]));
+    expect(tone(turns[0])).not.toBe(tone(turns[1]));
+    expect(tone(container.querySelector('[data-transcript-speaker-filter="Speaker 0"]')!)).toBe(tone(turns[0]));
   });
 
   it("keeps plain transcript line breaks", async () => {
@@ -161,6 +176,85 @@ describe("completed transcript", () => {
     const paragraphs = Array.from(container.querySelectorAll(".transcript-content p"));
     expect(paragraphs.map((paragraph) => paragraph.textContent)).toEqual(["Line one\nLine two", "Next paragraph"]);
     expect(paragraphs[0].className).toContain("whitespace-pre-wrap");
+  });
+
+  it("keeps the original ready to copy without rendering or parsing it behind a saved summary", async () => {
+    const user = userEvent.setup();
+    const { container } = mountRoute(
+      { a: completed("a", canonicalContent, { summary: "## Decision" }) },
+      "/transcript/a",
+    );
+    await screen.findByRole("heading", { name: "Decision" });
+    expect(parseTranscriptContent).not.toHaveBeenCalled();
+    expect(screen.getByText("16 words")).toBeInTheDocument();
+    expect(container.querySelector("[data-transcript-block]")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Copy transcript" }));
+    expect(await navigator.clipboard.readText()).toBe(canonicalContent);
+    pressFind();
+    expect(await screen.findByRole("searchbox")).toHaveFocus();
+    expect(container.querySelectorAll("[data-transcript-block]")).toHaveLength(3);
+    expect(parseTranscriptContent).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("16 words")).toBeInTheDocument();
+  });
+
+  it("remembers a separate reading position in each document after a narrow search", async () => {
+    readerSize.mobile = true;
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Decision" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Decision" });
+    const jump = () => document.querySelector<HTMLButtonElement>(".reader-jump")!;
+    try {
+      vi.stubGlobal("scrollY", 720);
+      pressFind();
+      await screen.findByRole("searchbox");
+      vi.stubGlobal("scrollY", 1450);
+      await user.keyboard("{Escape}");
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 720 }));
+      vi.stubGlobal("scrollY", 800);
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 1450 }));
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 800 }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies rapid previous-match keys to the new search while filtering is deferred", async () => {
+    mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    fireEvent.change(input, { target: { value: "Fluss" } });
+    await screen.findByText("1 / 1");
+    act(() => {
+      fireEvent.change(input, { target: { value: "uber" } });
+      fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    });
+    expect(await screen.findByText("3 / 3")).toBeInTheDocument();
+    expect(document.querySelector("mark[aria-current]")).toHaveTextContent("uber");
+    act(() => {
+      fireEvent.change(input, { target: { value: "Uber" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(await screen.findByText("3 / 3")).toBeInTheDocument();
+  });
+
+  it("does not react to an IME confirmation as a request for the next match", async () => {
+    const user = userEvent.setup();
+    mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    await user.type(input, "uber");
+    expect(await screen.findByText("1 / 3")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(screen.getByText("1 / 3")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(input).toHaveFocus();
   });
 
   it("opens an existing summary first and collapses the transcript when a summary arrives later", async () => {
@@ -582,12 +676,14 @@ describe("failed transcript", () => {
       status: "completed",
       summaryStatus: "completed",
     });
-    await screen.findByText("Transcript text.");
+    await screen.findByText("Saved summary.");
+    expect(screen.queryByText("Transcript text.")).toBeNull();
     await waitFor(() => expect(markPodcastTranscriptRead).toHaveBeenCalledTimes(1));
 
     firstVisit.client.setQueryData<TranscriptDetailResponse>(["/api/transcripts", "failed-mic"], (current) =>
       current ? { ...current, content: "Refreshed transcript text." } : current,
     );
+    fireEvent.click(sectionTrigger(/^Transcript/));
     await screen.findByText("Refreshed transcript text.");
     expect(markPodcastTranscriptRead).toHaveBeenCalledTimes(1);
     firstVisit.unmount();

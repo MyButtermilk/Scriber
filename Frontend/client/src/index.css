@@ -380,37 +380,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   }
 }
 
-/* Find-in-transcript highlights. Only matching blocks render <mark>. */
-.transcript-find-match {
-  border-radius: 0.2em;
-  padding: 0 0.04em;
-  color: inherit;
-  background-color: rgb(255 165 24 / 0.3);
-  transition:
-    background-color var(--duration-micro) var(--ease-smooth-out),
-    box-shadow var(--duration-micro) var(--ease-smooth-out);
-}
-
-.transcript-find-match[data-active="true"] {
-  color: #26303d;
-  background-color: #ffa518;
-  box-shadow: 0 0 0 2px rgb(255 165 24 / 0.45);
-}
-
-.dark .transcript-find-match {
-  background-color: rgb(219 153 65 / 0.28);
-}
-
-.dark .transcript-find-match[data-active="true"] {
-  color: #07111d;
-  background-color: #ffbf57;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .transcript-find-match {
-    transition: none;
-  }
-}
 
 .desktop-titlebar {
   height: 34px;
@@ -493,6 +462,11 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   -webkit-appearance: none;
 }
 
+.sidebar-controls {
+  --accent-foreground: var(--foreground);
+  --ring: var(--muted-foreground);
+}
+
 .neu-nav-item {
   transition:
     color var(--duration-quick),
@@ -511,18 +485,22 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
 }
 
 @media (forced-colors: none) {
-  .neu-nav-item:not(.neu-nav-active, :hover) > svg {
-    color: color-mix(in srgb, hsl(var(--primary)) 68%, hsl(var(--muted-foreground)));
+  .neu-nav-count {
+    color: inherit;
+    background: hsl(var(--foreground) / 0.075);
+  }
+  .neu-nav-item:is(.neu-nav-active, :hover) .neu-nav-count {
+    background: hsl(var(--primary));
+    color: hsl(var(--primary-foreground));
+  }
+  .neu-nav-active > svg,
+  .neu-nav-item:hover > svg {
+    color: color-mix(in srgb, var(--section-mark) 58%, hsl(var(--primary)));
   }
 }
 
-.neu-nav-active > svg,
-.neu-nav-item:hover > svg {
-  color: color-mix(in srgb, var(--section-mark) 58%, hsl(var(--primary)));
-}
-
 .neu-nav-item:focus-visible {
-  outline: 2px solid hsl(var(--ring));
+  outline: 2px solid currentColor;
   outline-offset: 2px;
 }
 

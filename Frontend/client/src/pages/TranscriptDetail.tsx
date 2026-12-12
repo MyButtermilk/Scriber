@@ -1,4 +1,3 @@
-import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useParams, Link, useLocation } from "wouter";
 import { useReaderOrigin } from "@/contexts/ReaderOriginContext";
 import { pageAccent, routeTitleSource, transcriptHome } from "@/lib/route-titles";
@@ -29,7 +28,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
-import { memo, useState, useEffect, useRef, useCallback, useDeferredValue, useMemo } from "react";
+import { memo, useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useReaderPanels } from "@/components/transcript/useReaderPanels";
 import { onTranscriptDeleted } from "@/lib/transcript-cache";
 import { apiUrl } from "@/lib/backend";
 import { youtubeSourceLink } from "@/lib/youtube-source";
@@ -56,12 +56,10 @@ import { summaryTableOfContentsTitle } from "@/lib/summary-document-language";
 import { saveTranscriptExport, saveTranscriptPdfExport } from "@/lib/transcript-export";
 import { markPodcastTranscriptRead } from "@/lib/podcast-progress";
 import { ListenInReader } from "@/components/podcasts/PodcastPlayback";
-import {
-  cycleMatchIndex,
-  findPreparedTranscriptMatches,
-  parseTranscriptContent,
-  prepareTranscriptSearchIndex,
-} from "@/lib/transcript-content";
+import { countTranscriptWords, parseTranscriptContent, prepareTranscriptSource } from "@/lib/transcript-content";
+import { localizedProcessingStep } from "@/lib/transcript-processing";
+import { TranscriptBlocksView, TranscriptFindBar } from "@/components/transcript/TranscriptBlocksView";
+import { useTranscriptFind } from "@/components/transcript/useTranscriptFind";
 import type { SettingsResponse, TranscriptDetailResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 
@@ -74,21 +72,6 @@ function normalizeSummaryMarkdown(text: string): string {
     .replace(/\u200b/g, "")
     .replace(/^([ \t]*)[•●◦▪▫‣⁃]\s+/gm, "$1- ")
     .trim();
-}
-
-import { localizedProcessingStep } from "@/lib/transcript-processing";
-import {
-  TranscriptBlocksView,
-  TranscriptFindBar,
-  type BlockMatches,
-} from "@/components/transcript/TranscriptBlocksView";
-
-function prefersReducedMotion(): boolean {
-  try {
-    return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
-  } catch {
-    return false;
-  }
 }
 
 function formatElapsedDuration(seconds: number): string {
@@ -402,12 +385,14 @@ export default function TranscriptDetail() {
   const isFailedTranscript = transcript.status === "failed";
   const failedContentLooksLikeErrorOnly = isFailureOnlyContent(transcript.status, transcript.content);
   const transcriptContent = failedContentLooksLikeErrorOnly ? "" : String(transcript.content || "");
-  const transcriptWordCount = useMemo(() => transcriptContent.match(/\S+/g)?.length ?? 0, [transcriptContent]);
-  const hasExportableContent = !failedContentLooksLikeErrorOnly && (transcriptWordCount > 0 || hasSummary);
+  const sourceLines = useMemo(() => prepareTranscriptSource(transcriptContent), [transcriptContent]);
+  const transcriptWordCount = useMemo(() => countTranscriptWords(sourceLines), [sourceLines]);
+  const hasText = sourceLines.lines.length > 0;
+  const hasExportableContent = !failedContentLooksLikeErrorOnly && (hasText || hasSummary);
   const summaryStatus = String(transcript?.summaryStatus || (hasSummary ? "completed" : "idle")).toLowerCase();
   const summaryStepLower = String(transcript?.step || "").toLowerCase();
   const updatedAtMs = Date.parse(String(transcript?.updatedAt || ""));
-  const canSummarize = transcript.status === "completed" && transcriptWordCount > 0;
+  const canSummarize = transcript.status === "completed" && hasText;
   const isSummaryStep =
     canSummarize &&
     (summaryStatus === "pending" || (summaryStatus === "idle" && !hasSummary && summaryStepLower.includes("summariz")));
@@ -582,98 +567,18 @@ export default function TranscriptDetail() {
     [backLink, id, queryClient, setLocation, t],
   );
 
-  const [panels, setAccordionValue] = useState<string[]>(() => [hasSummary ? "summary" : "transcript"]);
-  const [comparing, setComparing] = useState(false);
-  const compareActive = comparing && hasSummary && canCompare;
-  const accordionValue = compareActive ? ["summary", "transcript"] : panels;
-
-  // Find in transcript.
-  const transcriptBlocks = useMemo(() => parseTranscriptContent(transcriptContent), [transcriptContent]);
-  const canFindInTranscript =
-    transcriptBlocks.length > 0 && !transcriptQuery.isLoading && transcript.status !== "processing";
-  const [findOpen, setFindOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState("");
-  const [activeMatch, setActiveMatch] = useState(0);
-  const [selectedSpeaker, setSelectedSpeaker] = useState<string | null>(null);
-  const [findFocusRequest, setFindFocusRequest] = useState(0);
-  // A background summary should never take the user away from a search.
-  const hadSummary = useRef(hasSummary);
-  useEffect(() => {
-    if (hasSummary && !hadSummary.current && !findOpen) setAccordionValue(["summary"]);
-    hadSummary.current = hasSummary;
-  }, [findOpen, hasSummary]);
-  const findInputRef = useRef<HTMLInputElement | null>(null);
-  const findToggleRef = useRef<HTMLButtonElement | null>(null);
-  const restoreFindToggleFocusRef = useRef(false);
-  const transcriptContentRef = useRef<HTMLDivElement | null>(null);
-  const deferredFindQuery = useDeferredValue(findOpen ? findQuery : "");
-  const searching = Boolean(deferredFindQuery.trim());
-  const transcriptSearchIndex = useMemo(
-    () => (searching ? prepareTranscriptSearchIndex(transcriptBlocks) : []),
-    [searching, transcriptBlocks],
-  );
-  const findMatches = useMemo(
-    () => findPreparedTranscriptMatches(transcriptSearchIndex, deferredFindQuery),
-    [deferredFindQuery, transcriptSearchIndex],
-  );
-  const matchesByBlock = useMemo(() => {
-    const grouped = new Map<number, BlockMatches>();
-    findMatches.forEach((match, index) => {
-      const entry = grouped.get(match.blockIndex);
-      if (entry) entry.matches.push(match);
-      else grouped.set(match.blockIndex, { offset: index, matches: [match] });
-    });
-    return grouped;
-  }, [findMatches]);
-  const activeMatchIndex = findMatches.length ? Math.min(activeMatch, findMatches.length - 1) : -1;
-
-  useEffect(() => {
-    setActiveMatch(0);
-  }, [deferredFindQuery]);
-
-  const openFind = useCallback(() => {
-    setAccordionValue((current) =>
-      isMobile ? ["transcript"] : current.includes("transcript") ? current : [...current, "transcript"],
-    );
-    setFindOpen(true);
-    setFindFocusRequest((request) => request + 1);
-  }, [isMobile]);
-  const closeFind = useCallback((returnFocus = true) => {
-    restoreFindToggleFocusRef.current = returnFocus;
-    setFindOpen(false);
-    setFindQuery("");
-    setActiveMatch(0);
-  }, []);
-  const stepFind = useCallback(
-    (direction: 1 | -1) => {
-      const total = findMatches.length;
-      setActiveMatch((current) => Math.max(0, cycleMatchIndex(Math.min(current, total - 1), total, direction)));
-    },
-    [findMatches.length],
-  );
-
-  useEffect(() => {
-    if (!findFocusRequest) return;
-    const input = findInputRef.current;
-    if (!input) return;
-    input.focus();
-    input.select();
-  }, [findFocusRequest, findOpen]);
-
-  useEffect(() => {
-    if (findOpen || !restoreFindToggleFocusRef.current) return;
-    restoreFindToggleFocusRef.current = false;
-    findToggleRef.current?.focus();
-  }, [findOpen]);
-
-  const findShortcut = useWorkspaceShortcut("F", openFind, canFindInTranscript);
-
-  useEffect(() => {
-    if (activeMatchIndex < 0) return;
-    const mark = transcriptContentRef.current?.querySelector<HTMLElement>('mark[data-active="true"]');
-    if (!mark || typeof mark.scrollIntoView !== "function") return;
-    mark.scrollIntoView({ block: "center", inline: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-  }, [activeMatchIndex, findMatches]);
+  const {
+    visible: accordionValue,
+    compareActive,
+    changePanels: choosePanels,
+    showMobile,
+    revealTranscript,
+    toggleCompare,
+  } = useReaderPanels(hasSummary, isMobile, canCompare);
+  const canFindInTranscript = hasText && !transcriptQuery.isLoading && transcript.status !== "processing";
+  const original = canFindInTranscript && accordionValue.includes("transcript") ? sourceLines : null;
+  const transcriptBlocks = useMemo(() => (original ? parseTranscriptContent(original) : []), [original]);
+  const find = useTranscriptFind(transcriptBlocks, canFindInTranscript, revealTranscript);
   const showSummaryToc =
     !compareActive &&
     summaryFormat === "html" &&
@@ -748,14 +653,12 @@ export default function TranscriptDetail() {
   };
 
   function changePanels(next: string[]) {
-    setComparing(false);
-    setAccordionValue(next);
-    if (!next.includes("transcript") && findOpen) closeFind(false);
+    choosePanels(next);
+    if (!next.includes("transcript") && find.open) find.close(false);
   }
   function showMobileSection() {
-    changePanels([showOriginal ? "transcript" : "summary"]);
-    mainScrollRef.current?.scrollTo?.({ top: 0, behavior: "instant" });
-    window.scrollTo?.({ top: 0, behavior: "instant" });
+    if (!showOriginal && find.open) find.close(false);
+    showMobile(showOriginal ? "transcript" : "summary");
   }
 
   return (
@@ -763,6 +666,7 @@ export default function TranscriptDetail() {
       className={`transcript-detail-page min-h-full bg-background${hasSummary ? " has-summary-reader" : ""}`}
       data-page-accent={pageAccent(home)}
       data-compare={compareActive}
+      data-searching={find.open || undefined}
     >
       <div className="transcript-detail-header-sticky sticky top-0 z-30">
         <header
@@ -786,6 +690,7 @@ export default function TranscriptDetail() {
               </Link>
               {!isMobile && metadata}
             </div>
+            {find.open && <TranscriptFindBar {...find.bar} />}
             <div className="reader-actions">
               {podcastEpisode && (
                 <ListenInReader
@@ -823,23 +728,23 @@ export default function TranscriptDetail() {
                       className="reader-compare"
                       aria-pressed={compareActive}
                       title={t("Compare summary and transcript")}
-                      onClick={() => setComparing((previous) => !previous)}
+                      onClick={toggleCompare}
                     >
                       <Columns2 aria-hidden="true" />
                       {t("Side by side")}
                     </Button>
                   )
                 ))}
-              {canFindInTranscript && !findOpen && (
+              {canFindInTranscript && !find.open && (
                 <Button
-                  ref={findToggleRef}
+                  ref={find.toggleRef}
                   type="button"
                   variant="ghost"
                   size="icon"
                   className="reader-find"
-                  onClick={openFind}
+                  onClick={find.show}
                   aria-label={t("Find in transcript")}
-                  title={t("Find in transcript ({{shortcut}})", { shortcut: findShortcut })}
+                  title={t("Find in transcript ({{shortcut}})", { shortcut: find.shortcut })}
                   data-transcript-find-toggle=""
                 >
                   <Search aria-hidden="true" />
@@ -891,17 +796,6 @@ export default function TranscriptDetail() {
             </div>
           </div>
           {!isMobile && titleHeading}
-          {canFindInTranscript && findOpen && (
-            <TranscriptFindBar
-              inputRef={findInputRef}
-              query={findQuery}
-              total={findMatches.length}
-              activeMatch={activeMatchIndex}
-              onQueryChange={setFindQuery}
-              onStep={stepFind}
-              onClose={() => closeFind()}
-            />
-          )}
         </header>
       </div>
       <div className="transcript-detail-scroll">
@@ -1073,22 +967,16 @@ export default function TranscriptDetail() {
                   {copySection("transcript")}
                 </div>
                 <AccordionContent tabIndex={0} className="reader-content">
-                  <div ref={transcriptContentRef} className="transcript-content">
+                  <div ref={find.contentRef} className="transcript-content">
                     {transcriptQuery.isLoading ? (
                       t("Loading…")
                     ) : transcript.status === "processing" ? (
-                      <span className="text-muted-foreground italic"></span>
-                    ) : transcriptBlocks.length > 0 ? (
-                      <TranscriptBlocksView
-                        blocks={transcriptBlocks}
-                        matchesByBlock={matchesByBlock}
-                        activeMatch={activeMatchIndex}
-                        selectedSpeaker={selectedSpeaker}
-                        onSelectSpeaker={setSelectedSpeaker}
-                      />
-                    ) : (
+                      <span className="text-muted-foreground">{t("Processing…")}</span>
+                    ) : !hasText ? (
                       t("No transcript text captured.")
-                    )}
+                    ) : original ? (
+                      <TranscriptBlocksView blocks={transcriptBlocks} {...find.results} />
+                    ) : null}
                   </div>
                 </AccordionContent>
               </AccordionItem>
