@@ -22,6 +22,7 @@ import { mayHaveStarted, mediaRecovery, type MediaRecovery } from "@/lib/media-r
 import { MediaHelp } from "@/components/media-help";
 import { onTranscriptDeleted, invalidateTranscripts } from "@/lib/transcript-cache";
 import { startFileUploadBatch } from "@/lib/file-upload-store";
+import { reviewMatch, notifyFileMatches } from "@/components/file-import-feedback";
 import { isScriberId } from "@/lib/api-types";
 
 export function FileTranscriptRetryButton({
@@ -123,6 +124,12 @@ export function FileTranscriptRetryButton({
       const result = await startFileUploadBatch([file], {
         getServerProcessingText: () => ({ key: "Preparing audio…" }),
       });
+      if (result.duplicateIds?.length) {
+        setChooseFileOpen(false);
+        if (ownsNavigation()) reviewMatch(result.duplicateIds[0], setLocation);
+        else notifyFileMatches(result.duplicateIds, setLocation);
+        return;
+      }
       const failure = result.failures[0];
       if (failure) {
         const help = failure.recovery;

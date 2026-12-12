@@ -2,9 +2,11 @@ import { apiUrl } from "@/lib/backend";
 import { isScriberId, type ApiMessageResponse, type FileTranscribeResponse } from "@/lib/api-types";
 import { mayHaveStarted, mediaRecovery, type MediaRecovery } from "./media-recovery";
 import { translateNow, type TranslationValues } from "@/i18n";
+import { readMediaDuplicate, type MediaDuplicate } from "./media-duplicates";
 import { updateMediaEstimate, type MediaEstimateState } from "./media-estimate";
 
-export type FileUploadStatus = "idle" | "uploading" | "server_processing" | "completed" | "failed" | "unconfirmed";
+export type FileUploadStatus =
+  "idle" | "uploading" | "server_processing" | "completed" | "failed" | "unconfirmed" | "duplicate";
 export type FileUploadItemStatus = Exclude<FileUploadStatus, "idle"> | "queued";
 
 export interface FileUploadLocalizedText {
@@ -22,6 +24,8 @@ export interface FileUploadQueueItem {
   statusText: string;
   statusValues?: TranslationValues;
   recovery?: MediaRecovery;
+  duplicate?: MediaDuplicate;
+  canRestart?: boolean;
 }
 
 export interface FileUploadBatchFailure {
@@ -33,6 +37,8 @@ export interface FileUploadBatchResult {
   responses: FileTranscribeResponse[];
   failures: FileUploadBatchFailure[];
   canceled: number;
+  /** Queue IDs only. Keep the existing record and file handle out of the result. */
+  duplicateIds?: string[];
 }
 
 export interface FileUploadSnapshot {
@@ -42,6 +48,8 @@ export interface FileUploadSnapshot {
   totalFiles: number;
   completedFiles: number;
   failedFiles: number;
+  duplicateFiles?: number;
+  reviewId?: string;
   updatedAt: number;
 }
 
@@ -53,6 +61,8 @@ const FILE_UPLOAD_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 // Bound simultaneous local copies and ffmpeg preparation; admitted provider jobs
 // run independently in the backend's durable job scheduler.
 const MAX_PARALLEL_FILE_IMPORTS = 2;
+const MAX_RESTART_FILES = 16;
+const RESTART_WINDOW_MS = 15 * 60 * 1000;
 let snapshot: FileUploadSnapshot = {
   status: "idle",
   progress: 0,
@@ -60,11 +70,74 @@ let snapshot: FileUploadSnapshot = {
   totalFiles: 0,
   completedFiles: 0,
   failedFiles: 0,
+  duplicateFiles: 0,
   updatedAt: 0,
 };
 let running = 0;
 const pending = new Map<string, { run: () => Promise<void>; cancel: () => void }>();
 const listeners = new Set<() => void>();
+
+// Keep handles out of snapshots and batch results. A single timer releases
+// even the last selection when the user has left the File page.
+const restarts = new Map<string, { file: File; text: FileUploadLocalizedText; expiresAt: number }>();
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleExpiry() {
+  if (expiryTimer !== undefined || !restarts.size) return;
+  const next = Math.min(...Array.from(restarts.values(), (entry) => entry.expiresAt));
+  expiryTimer = setTimeout(
+    () => {
+      expiryTimer = undefined;
+      const now = Date.now();
+      const previousSize = restarts.size;
+      for (const [id, entry] of restarts) {
+        if (entry.expiresAt <= now) restarts.delete(id);
+      }
+      if (restarts.size !== previousSize) publishItems(snapshot.items.slice());
+      scheduleExpiry();
+    },
+    Math.max(0, next - Date.now()),
+  );
+}
+
+function retainRestart(id: string, file: File, text: FileUploadLocalizedText) {
+  if (restarts.size >= MAX_RESTART_FILES) restarts.delete(restarts.keys().next().value!);
+  restarts.set(id, { file, text, expiresAt: Date.now() + RESTART_WINDOW_MS });
+  scheduleExpiry();
+}
+
+function takeRestart(id: string) {
+  const entry = restarts.get(id);
+  if (!entry) return;
+  restarts.delete(id);
+  if (!restarts.size) {
+    clearTimeout(expiryTimer);
+    expiryTimer = undefined;
+  }
+  return entry;
+}
+
+// A delete may overtake a pending HTTP reply. Remember it only for the
+// uploads in flight at that instant, never in the durable history.
+const checking = new Set<Set<string>>();
+
+export function updateFileMatch(transcriptId: string, change: "completed" | "deleted") {
+  const remove = change === "deleted";
+  if (remove) for (const deleted of checking) deleted.add(transcriptId);
+  if (!snapshot.duplicateFiles) return;
+  const items: FileUploadQueueItem[] = [];
+  let changed = false;
+  for (const item of snapshot.items) {
+    if (item.duplicate?.id !== transcriptId || (!remove && item.duplicate.status === "completed")) {
+      items.push(item);
+      continue;
+    }
+    changed = true;
+    if (remove) takeRestart(item.id);
+    else items.push({ ...item, duplicate: { ...item.duplicate, status: "completed" } });
+  }
+  if (changed) publishItems(items);
+}
 
 class FileUploadError extends Error {
   constructor(
@@ -72,6 +145,7 @@ class FileUploadError extends Error {
     readonly correlationId?: string,
     readonly unconfirmed = false,
     readonly httpStatus?: number,
+    readonly code?: "duplicate_check_unavailable" | "file_provider_unavailable",
   ) {
     super(message);
   }
@@ -80,16 +154,25 @@ class FileUploadError extends Error {
 function publishItems(items: FileUploadQueueItem[]) {
   let completedFiles = 0;
   let failedFiles = 0;
+  let duplicateFiles = 0;
   let transferred = 0;
   let active = false;
   let preparing = false;
   let unconfirmed = false;
-  for (const item of items) {
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
     transferred += item.progress;
     switch (item.status) {
       case "completed":
         completedFiles++;
         break;
+      case "duplicate": {
+        duplicateFiles++;
+        const canRestart = restarts.has(item.id);
+        // Expiration and eviction only replace the affected notice rows.
+        if (item.canRestart !== canRestart) items[index] = { ...item, canRestart };
+        break;
+      }
       case "failed":
         failedFiles++;
         break;
@@ -108,10 +191,16 @@ function publishItems(items: FileUploadQueueItem[]) {
   else if (preparing) status = "server_processing";
   else if (unconfirmed) status = "unconfirmed";
   else if (failedFiles) status = "failed";
+  else if (duplicateFiles) status = "duplicate";
   snapshot = {
     items,
     completedFiles,
     failedFiles,
+    duplicateFiles,
+    reviewId:
+      snapshot.reviewId && items.some((item) => item.id === snapshot.reviewId && item.duplicate)
+        ? snapshot.reviewId
+        : undefined,
     status,
     totalFiles: items.length,
     progress: items.length ? Math.round(transferred / items.length) : 0,
@@ -139,6 +228,14 @@ export function getFileUploadSnapshot(): FileUploadSnapshot {
   return snapshot;
 }
 
+/** One-shot keyboard focus request, also consumed if the File page mounts after navigation. */
+export function reviewFileImport(id?: string) {
+  if (id && !snapshot.items.some((item) => item.id === id && item.duplicate)) return false;
+  snapshot = { ...snapshot, reviewId: id };
+  listeners.forEach((listener) => listener());
+  return true;
+}
+
 export function isFileUploadActive(): boolean {
   return running > 0 || pending.size > 0;
 }
@@ -151,7 +248,8 @@ export function removeFileImport(id: string): boolean {
     waiting.cancel();
   } else {
     const item = snapshot.items.find((item) => item.id === id);
-    if (item?.status !== "failed" && item?.status !== "unconfirmed") return false;
+    if (item?.status !== "failed" && item?.status !== "unconfirmed" && item?.status !== "duplicate") return false;
+    takeRestart(id);
   }
   publishItems(snapshot.items.filter((item) => item.id !== id));
   return true;
@@ -169,11 +267,15 @@ function pumpQueue() {
   }
 }
 
+type UploadReply = { response: FileTranscribeResponse } | { duplicate: MediaDuplicate };
+type DuplicatePolicy = "check" | "allow";
+
 function uploadSingleFile(
   file: File,
   itemId: string,
   serverProcessingText: FileUploadLocalizedText,
-): Promise<FileTranscribeResponse> {
+  policy: DuplicatePolicy,
+): Promise<UploadReply> {
   const phaseStartedAt = Date.now();
   const upload = { id: itemId, phase: "local-copy", unit: "bytes" } as const;
   let transfer = updateMediaEstimate(null, { ...upload, atMs: phaseStartedAt, completed: 0 });
@@ -184,8 +286,9 @@ function uploadSingleFile(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     let serverPhase = false;
+    let settled = false;
     const switchToServerPhase = () => {
-      if (serverPhase) return;
+      if (settled || serverPhase) return;
       serverPhase = true;
       updateQueueItem(itemId, {
         status: "server_processing",
@@ -196,12 +299,12 @@ function uploadSingleFile(
         statusValues: serverProcessingText.values,
       });
     };
-    xhr.open("POST", apiUrl("/api/file/transcribe"));
+    xhr.open("POST", apiUrl(`/api/file/transcribe?duplicates=${policy}`));
     xhr.withCredentials = true;
     xhr.timeout = FILE_UPLOAD_TIMEOUT_MS;
     let percent = 0;
     xhr.upload.onprogress = (event) => {
-      if (serverPhase || !Number.isSafeInteger(event.loaded) || event.loaded <= 0) return;
+      if (settled || serverPhase || !Number.isSafeInteger(event.loaded) || event.loaded <= 0) return;
       const total = event.lengthComputable && event.total > 0 ? event.total : null;
       if (total && event.loaded >= total) {
         switchToServerPhase();
@@ -223,37 +326,145 @@ function uploadSingleFile(
     };
     xhr.upload.onload = switchToServerPhase;
     // Once the bytes have arrived a lost acknowledgement is not proof of failure.
-    const interrupted = (message: string) => reject(new FileUploadError(message, undefined, serverPhase));
+    const interrupted = (message: string) => {
+      if (settled) return;
+      settled = true;
+      reject(new FileUploadError(message, undefined, serverPhase));
+    };
     xhr.onerror = () => interrupted("Network error during file upload");
     xhr.ontimeout = () => interrupted("File upload timed out");
     xhr.onabort = () => interrupted("File upload was canceled");
     xhr.onload = () => {
-      let parsed: Partial<FileTranscribeResponse> & ApiMessageResponse & { success?: boolean } = {};
+      if (settled) return;
+      settled = true;
+      let parsed: Partial<FileTranscribeResponse> & ApiMessageResponse & { success?: boolean; code?: unknown } = {};
       try {
         const body = JSON.parse(xhr.responseText);
         if (body && typeof body === "object" && !Array.isArray(body)) parsed = body;
       } catch {
         // A non-JSON response must still settle the request and free its slot.
       }
+      if (xhr.status === 409) {
+        const duplicate = readMediaDuplicate(parsed, "file");
+        if (duplicate) {
+          resolve({ duplicate });
+          return;
+        }
+      }
       const success = xhr.status >= 200 && xhr.status < 300;
       if (
         success &&
+        !("duplicate" in parsed) &&
         isScriberId(parsed.id) &&
         parsed.success !== false &&
         (parsed.type === undefined || parsed.type === "file") &&
         (parsed.status === "processing" || parsed.status === "completed")
       ) {
-        resolve(parsed as FileTranscribeResponse);
+        resolve({ response: parsed as FileTranscribeResponse });
         return;
       }
       const reference = isScriberId(parsed.correlationId)
         ? parsed.correlationId
         : xhr.getResponseHeader("X-Scriber-Correlation-Id");
       const message = typeof parsed.message === "string" ? parsed.message.trim() : "";
-      reject(new FileUploadError(message || "Upload failed", reference ?? undefined, success, xhr.status));
+      const checkUnavailable =
+        (xhr.status === 409 && policy === "check" && "duplicate" in parsed) ||
+        (xhr.status === 503 && parsed.code === "duplicate_check_unavailable");
+      const code = checkUnavailable
+        ? "duplicate_check_unavailable"
+        : xhr.status === 500 && parsed.code === "file_provider_unavailable"
+          ? "file_provider_unavailable"
+          : undefined;
+      reject(new FileUploadError(message || "Upload failed", reference ?? undefined, success, xhr.status, code));
     };
     xhr.send(formData);
   });
+}
+
+type Outcome =
+  { response: FileTranscribeResponse } | { failure: FileUploadBatchFailure } | { duplicateId: string } | null;
+
+function queuedItem(id: string, file: File): FileUploadQueueItem {
+  return { id, fileName: file.name, status: "queued", progress: 0, statusText: "Queued" };
+}
+
+function queueFile(
+  id: string,
+  file: File,
+  getServerProcessingText: StartFileUploadBatchOptions["getServerProcessingText"],
+  policy: DuplicatePolicy,
+) {
+  return new Promise<Outcome>((resolve) => {
+    pending.set(id, {
+      cancel: () => resolve(null),
+      async run() {
+        const deleted = new Set<string>();
+        checking.add(deleted);
+        try {
+          const text = getServerProcessingText(file);
+          const reply = await uploadSingleFile(file, id, text, policy);
+          if ("duplicate" in reply) {
+            if (deleted.has(reply.duplicate.id)) {
+              throw new FileUploadError("History changed", undefined, false, 409, "duplicate_check_unavailable");
+            }
+            if (policy === "check") retainRestart(id, file, text);
+            updateQueueItem(id, {
+              status: "duplicate",
+              duplicate: reply.duplicate,
+              statusText: "Already in history",
+              statusValues: undefined,
+              progress: 100,
+              transfer: undefined,
+              phaseStartedAt: undefined,
+            });
+            resolve({ duplicateId: id });
+            return;
+          }
+          updateQueueItem(id, {
+            status: "completed",
+            progress: 100,
+            statusText: "Transcription started…",
+            transfer: undefined,
+          });
+          resolve(reply);
+        } catch (error) {
+          // Classify once before either the queue or a caller can retain
+          // a response string (which might include a URL or file path).
+          const recovery = mediaRecovery({ source: "file", stage: "upload", error });
+          const failure = { fileName: file.name, recovery };
+          const uncertain = mayHaveStarted(recovery);
+          updateQueueItem(id, {
+            status: uncertain ? "unconfirmed" : "failed",
+            statusText: uncertain ? "Upload not confirmed" : "Upload failed",
+            progress: 100,
+            transfer: undefined,
+            recovery,
+          });
+          resolve({ failure });
+        } finally {
+          checking.delete(deleted);
+        }
+      },
+    });
+  });
+}
+
+// Dismissing a notice, restarting it or removing a waiting entry must never
+// change which admissions belong to an earlier batch.
+async function runBatch(items: FileUploadQueueItem[], results: Promise<Outcome>[]): Promise<FileUploadBatchResult> {
+  publishItems(items);
+  pumpQueue();
+  const responses: FileTranscribeResponse[] = [];
+  const failures: FileUploadBatchFailure[] = [];
+  let canceled = 0;
+  const duplicateIds: string[] = [];
+  for (const result of await Promise.all(results)) {
+    if (!result) canceled++;
+    else if ("duplicateId" in result) duplicateIds.push(result.duplicateId);
+    else if ("response" in result) responses.push(result.response);
+    else failures.push(result.failure);
+  }
+  return { responses, failures, canceled, ...(duplicateIds.length ? { duplicateIds } : {}) };
 }
 
 export async function startFileUploadBatch(
@@ -261,63 +472,24 @@ export async function startFileUploadBatch(
   { getServerProcessingText }: StartFileUploadBatchOptions,
 ): Promise<FileUploadBatchResult> {
   if (!files.length) throw new Error(translateNow("No files selected."));
-  const items: FileUploadQueueItem[] = files.map((file) => ({
-    id: crypto.randomUUID(),
-    fileName: file.name,
-    status: "queued",
-    progress: 0,
-    statusText: "Queued",
-  }));
   const previous = isFileUploadActive()
     ? snapshot.items
-    : snapshot.items.filter((item) => item.status === "unconfirmed");
-  // Settle each batch from its own results. Dismissing a notice or removing a
-  // waiting entry must never change the result of a different queued file.
-  type Outcome = { response: FileTranscribeResponse } | { failure: FileUploadBatchFailure } | null;
-  const results = files.map(
-    (file, index) =>
-      new Promise<Outcome>((resolve) => {
-        const { id } = items[index];
-        pending.set(id, {
-          cancel: () => resolve(null),
-          async run() {
-            try {
-              const response = await uploadSingleFile(file, id, getServerProcessingText(file));
-              updateQueueItem(id, {
-                status: "completed",
-                progress: 100,
-                statusText: "Transcription started…",
-                transfer: undefined,
-              });
-              resolve({ response });
-            } catch (error) {
-              // Classify once before either the queue or a caller can retain
-              // a response string (which might include a URL or file path).
-              const recovery = mediaRecovery({ source: "file", stage: "upload", error });
-              const failure = { fileName: file.name, recovery };
-              const uncertain = mayHaveStarted(recovery);
-              updateQueueItem(id, {
-                status: uncertain ? "unconfirmed" : "failed",
-                statusText: uncertain ? "Upload not confirmed" : "Upload failed",
-                progress: 100,
-                transfer: undefined,
-                recovery,
-              });
-              resolve({ failure });
-            }
-          },
-        });
-      }),
-  );
-  publishItems([...previous, ...items]);
-  pumpQueue();
-  const responses: FileTranscribeResponse[] = [];
-  const failures: FileUploadBatchFailure[] = [];
-  let canceled = 0;
-  for (const result of await Promise.all(results)) {
-    if (!result) canceled++;
-    else if ("response" in result) responses.push(result.response);
-    else failures.push(result.failure);
+    : snapshot.items.filter((item) => item.status === "unconfirmed" || item.canRestart);
+  const items = files.map((file) => queuedItem(crypto.randomUUID(), file));
+  const results = files.map((file, index) => queueFile(items[index].id, file, getServerProcessingText, "check"));
+  return runBatch([...previous, ...items], results);
+}
+
+/** Consume one explicit decision before any queue listener can act on it again. */
+export function restartFileImport(id: string): Promise<FileUploadBatchResult> | null {
+  const entry = takeRestart(id);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    // The WebView may have suspended our timer while the app was hidden.
+    updateQueueItem(id, { canRestart: false });
+    return null;
   }
-  return { responses, failures, canceled };
+  const items = snapshot.items.filter((item) => item.id !== id);
+  items.push(queuedItem(id, entry.file));
+  return runBatch(items, [queueFile(id, entry.file, () => entry.text, "allow")]);
 }

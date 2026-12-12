@@ -15,12 +15,23 @@ class UploadRequest {
   responseText = "";
   statusText = "";
   correlationHeader: string | null = null;
-  open() {}
+  url = "";
+  file: FormDataEntryValue | null = null;
+  open(method: string, url: string) {
+    expect(method).toBe("POST");
+    this.url = url;
+  }
   getResponseHeader(name: string) {
     return name.toLowerCase() === "x-scriber-correlation-id" ? this.correlationHeader : null;
   }
-  send() {
+  send(body: FormData) {
+    this.file = body.get("file");
     UploadRequest.requests.push(this);
+  }
+  reply(status: number, body: unknown) {
+    this.status = status;
+    this.responseText = JSON.stringify(body);
+    this.onload?.();
   }
   finish(id: string, status = 200, correlationId?: unknown) {
     this.status = status;
@@ -34,6 +45,16 @@ class UploadRequest {
 }
 
 const [idA, idB, idC, idD] = ["a", "b", "c", "d"].map((char) => char.repeat(32));
+const match = {
+  id: idA,
+  type: "file",
+  status: "completed",
+  title: "Existing audio",
+  date: "2026-10-12",
+  duration: "03:24",
+};
+const checkUrl = "/api/file/transcribe?duplicates=check";
+const allowUrl = "/api/file/transcribe?duplicates=allow";
 const files = (...names: string[]) => names.map((name) => new File(["audio"], name));
 const options = { getServerProcessingText: () => ({ key: "Preparing audio…" }) };
 const settle = async () => {
@@ -48,6 +69,211 @@ afterEach(() => {
 });
 
 describe("file upload queue", () => {
+  it("updates matching import notices and discards a late hit on a deleted transcript", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const result = store.startFileUploadBatch(files("copy-a.wav", "copy-b.wav", "copy-c.wav"), options);
+    const [first, second, third] = store.getFileUploadSnapshot().items;
+    UploadRequest.requests[0].reply(409, { duplicate: { ...match, status: "processing" } });
+    UploadRequest.requests[1].reply(409, { duplicate: { ...match, id: idB } });
+    await settle();
+    store.updateFileMatch(idA, "completed");
+    expect(store.getFileUploadSnapshot().items[0].duplicate?.status).toBe("completed");
+    store.updateFileMatch(idA, "deleted");
+    UploadRequest.requests[2].reply(409, { duplicate: match });
+    const batch = await result;
+    expect(batch.duplicateIds).toEqual([first.id, second.id]);
+    expect(batch.failures[0].recovery.kind).toBe("duplicateCheck");
+    expect(store.getFileUploadSnapshot().items.map((i) => i.id)).toEqual([second.id, third.id]);
+    expect(store.restartFileImport(first.id)).toBeNull();
+    expect(store.restartFileImport(third.id)).toBeNull();
+    expect(UploadRequest.requests).toHaveLength(3);
+  });
+
+  it("keeps a duplicate across navigation and new batches without reporting a new admission", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const leave = store.subscribeFileUpload(vi.fn());
+    const batch = store.startFileUploadBatch(files("private.wav"), options);
+    leave();
+    const [request] = UploadRequest.requests;
+    expect(request.url).toBe(checkUrl);
+    request.reply(409, { duplicate: match });
+    expect(await batch).toEqual({
+      responses: [],
+      failures: [],
+      canceled: 0,
+      duplicateIds: [store.getFileUploadSnapshot().items[0].id],
+    });
+    expect(store.isFileUploadActive()).toBe(false);
+    const snapshot = store.getFileUploadSnapshot();
+    expect(snapshot).toMatchObject({
+      status: "duplicate",
+      totalFiles: 1,
+      duplicateFiles: 1,
+      completedFiles: 0,
+      failedFiles: 0,
+      items: [{ status: "duplicate", duplicate: match, canRestart: true }],
+    });
+    const [item] = snapshot.items;
+    expect(item.transfer).toBeUndefined();
+    expect(item.recovery).toBeUndefined();
+    expect(Object.values(item)).not.toContain(request.file);
+    const next = store.startFileUploadBatch(files("new.wav"), options);
+    expect(store.getFileUploadSnapshot().items[0]).toBe(item);
+    expect(store.removeFileImport(item.id)).toBe(true);
+    expect(store.restartFileImport(item.id)).toBeNull();
+    expect(UploadRequest.requests.map((xhr) => xhr.url)).toEqual([checkUrl, checkUrl]);
+    UploadRequest.requests[1].finish(idB);
+    expect((await next).responses).toHaveLength(1);
+    expect(store.getFileUploadSnapshot().status).toBe("completed");
+  });
+
+  it("consumes the exact original file once before notifying listeners and clears stale upload state", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const [original] = files("same.wav");
+    const text = vi.fn(() => ({ key: "Optimizing audio…" }));
+    const batch = store.startFileUploadBatch([original], { getServerProcessingText: text });
+    const [first] = UploadRequest.requests;
+    first.reply(409, { duplicate: { ...match, status: "processing" } });
+    await batch;
+    const [item] = store.getFileUploadSnapshot().items;
+    expect(item.duplicate?.status).toBe("processing");
+    expect(store.restartFileImport(match.id)).toBeNull();
+    const reentrant = vi.fn(() => store.restartFileImport(item.id));
+    const leave = store.subscribeFileUpload(reentrant);
+    const restart = store.restartFileImport(item.id);
+    leave();
+    expect(reentrant).toHaveReturnedWith(null);
+    expect(store.restartFileImport(item.id)).toBeNull();
+    expect(UploadRequest.requests).toHaveLength(2);
+    const second = UploadRequest.requests[1];
+    expect(second.url).toBe(allowUrl);
+    expect(second.file).toBe(original);
+    first.upload.onload?.();
+    first.upload.onprogress?.({ lengthComputable: true, loaded: 1, total: 2 });
+    const current = store.getFileUploadSnapshot();
+    expect(current).toMatchObject({ duplicateFiles: 0, items: [{ id: item.id, status: "uploading", progress: 0 }] });
+    expect(current.items[0].duplicate).toBeUndefined();
+    expect(current.items[0].canRestart).toBeFalsy();
+    second.upload.onload?.();
+    expect(store.getFileUploadSnapshot().items[0].statusText).toBe("Optimizing audio…");
+    expect(text).toHaveBeenCalledOnce();
+    second.finish(idB);
+    expect(await restart).toMatchObject({ responses: [{ id: idB }], failures: [], canceled: 0 });
+    expect(store.getFileUploadSnapshot()).toMatchObject({ status: "completed", completedFiles: 1, totalFiles: 1 });
+    expect(store.restartFileImport(item.id)).toBeNull();
+  });
+
+  it("queues a restart behind earlier work, allows withdrawal, and isolates the original batch", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const batch = store.startFileUploadBatch(files("same.wav", "same.wav", "third.wav", "last.wav"), options);
+    const [first] = store.getFileUploadSnapshot().items;
+    UploadRequest.requests[0].reply(409, { duplicate: match });
+    await settle();
+    expect(UploadRequest.requests).toHaveLength(3);
+    const restart = store.restartFileImport(first.id);
+    expect(store.getFileUploadSnapshot().items.at(-1)).toMatchObject({ id: first.id, status: "queued" });
+    UploadRequest.requests[1].finish(idB);
+    await settle();
+    expect(UploadRequest.requests[3].url).toBe(checkUrl);
+    expect(store.removeFileImport(first.id)).toBe(true);
+    expect(await restart).toEqual({ canceled: 1, failures: [], responses: [] });
+    expect(store.restartFileImport(first.id)).toBeNull();
+    UploadRequest.requests[2].finish(idC);
+    UploadRequest.requests[3].finish(idD, 413);
+    expect(await batch).toMatchObject({
+      responses: [{ id: idB }, { id: idC }],
+      failures: [{ fileName: "last.wav" }],
+      duplicateIds: [first.id],
+      canceled: 0,
+    });
+    expect(UploadRequest.requests).toHaveLength(4);
+    expect(store.isFileUploadActive()).toBe(false);
+  });
+
+  it("cannot turn a second conflict into another permission to retransmit", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const batch = store.startFileUploadBatch(files("same.wav"), options);
+    UploadRequest.requests[0].reply(409, { duplicate: match });
+    await batch;
+    const [item] = store.getFileUploadSnapshot().items;
+    const restart = store.restartFileImport(item.id);
+    UploadRequest.requests[1].reply(409, { duplicate: match });
+    expect(await restart).toMatchObject({ responses: [], failures: [], duplicateIds: [item.id] });
+    expect(store.getFileUploadSnapshot().items[0]).toMatchObject({ status: "duplicate", canRestart: false });
+    expect(store.restartFileImport(item.id)).toBeNull();
+    expect(UploadRequest.requests.map((xhr) => xhr.url)).toEqual([checkUrl, allowUrl]);
+  });
+
+  it.each([
+    [409, { duplicate: { ...match, type: "youtube" } }, "duplicateCheck"],
+    [409, { duplicate: { id: idA, title: "token=private" } }, "duplicateCheck"],
+    [409, { message: "Other conflict" }, "import"],
+    [409, { code: "duplicate_check_unavailable" }, "import"],
+    [503, { code: "duplicate_check_unavailable" }, "duplicateCheck"],
+    [500, { code: "file_provider_unavailable" }, "fileProvider"],
+    [503, { code: "token=private" }, "unconfirmed"],
+    [200, { id: idB, status: "processing", duplicate: match }, "unconfirmed"],
+  ] as const)("never accepts an unexpected conflict or response code %i %# as a match", async (status, body, kind) => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const batch = store.startFileUploadBatch(files("one.wav"), options);
+    UploadRequest.requests[0].reply(status, body);
+    const result = await batch;
+    expect(result).toMatchObject({ responses: [], failures: [{ recovery: { kind } }] });
+    const snapshot = store.getFileUploadSnapshot();
+    expect(snapshot.duplicateFiles).toBe(0);
+    expect(store.restartFileImport(snapshot.items[0].id)).toBeNull();
+    expect(JSON.stringify({ result, snapshot })).not.toContain("token=private");
+    expect(UploadRequest.requests).toHaveLength(1);
+  });
+
+  it("bounds original files and expires restart permission while keeping matches readable", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    vi.useFakeTimers();
+    const selection = files(...Array.from({ length: 17 }, (_, i) => `file-${i}.wav`));
+    const batch = store.startFileUploadBatch(selection, options);
+    for (let i = 0; i < selection.length; i++) {
+      UploadRequest.requests[i].reply(409, { duplicate: match });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(await batch).toEqual({
+      responses: [],
+      failures: [],
+      canceled: 0,
+      duplicateIds: store.getFileUploadSnapshot().items.map((i) => i.id),
+    });
+    const items = store.getFileUploadSnapshot().items;
+    expect(items.filter((item) => item.canRestart)).toHaveLength(16);
+    expect(store.restartFileImport(items[0].id)).toBeNull();
+    await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+    const retained = store.getFileUploadSnapshot().items;
+    expect(retained.every((item) => item.duplicate?.id === idA && !item.canRestart)).toBe(true);
+    expect(store.restartFileImport(items[1].id)).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(UploadRequest.requests).toHaveLength(17);
+  });
+
+  it("checks expiry even when the WebView has suspended the timer", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    vi.useFakeTimers();
+    const batch = store.startFileUploadBatch(files("old.wav"), options);
+    UploadRequest.requests[0].reply(409, { duplicate: match });
+    await batch;
+    const [item] = store.getFileUploadSnapshot().items;
+    vi.setSystemTime(Date.now() + 16 * 60 * 1000);
+    expect(store.restartFileImport(item.id)).toBeNull();
+    expect(store.getFileUploadSnapshot().items[0]).toMatchObject({ duplicate: match, canRestart: false });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(UploadRequest.requests).toHaveLength(1);
+  });
+
   it("publishes only changed progress and still enters server processing after rounded 100%", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
     const { startFileUploadBatch, getFileUploadSnapshot, subscribeFileUpload } = await import("./file-upload-store");

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import { FileTranscriptRetryButton } from "./file-transcript-retry-button";
 import { forgetTranscript } from "@/lib/transcript-cache";
-import { startFileUploadBatch } from "@/lib/file-upload-store";
+import { startFileUploadBatch, reviewFileImport } from "@/lib/file-upload-store";
 import { mediaRecovery } from "@/lib/media-recovery";
 
 const { navigate, toast } = vi.hoisted(() => ({ navigate: vi.fn(), toast: vi.fn() }));
@@ -12,7 +12,11 @@ const { navigate, toast } = vi.hoisted(() => ({ navigate: vi.fn(), toast: vi.fn(
 const request = vi.fn<typeof fetch>();
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
-vi.mock("@/lib/file-upload-store", () => ({ startFileUploadBatch: vi.fn() }));
+vi.mock("@/lib/file-upload-store", () => ({
+  startFileUploadBatch: vi.fn(),
+  reviewFileImport: vi.fn(),
+  getFileUploadSnapshot: () => ({ items: [] }),
+}));
 vi.mock("wouter", () => ({ useLocation: () => ["/file", navigate] }));
 
 function mount(props: { resumeAvailable?: boolean } = { resumeAvailable: false }, cachedEligibility?: boolean) {
@@ -48,6 +52,7 @@ describe("File transcript retry", () => {
         new Response(JSON.stringify({ id: "a".repeat(32), status: "failed", type: "file", resumeAvailable: false })),
     );
     vi.mocked(startFileUploadBatch).mockReset();
+    vi.mocked(reviewFileImport).mockReset().mockReturnValue(true);
     toast.mockReset();
     navigate.mockReset();
   });
@@ -86,6 +91,27 @@ describe("File transcript retry", () => {
     });
     return view;
   }
+
+  it.each(["/file", "/transcript/previous"])(
+    "takes a retry in %s to the matching notice, without claiming a second job",
+    async (path) => {
+      window.history.replaceState({}, "", path);
+      vi.mocked(startFileUploadBatch).mockResolvedValue({
+        failures: [],
+        responses: [],
+        canceled: 0,
+        duplicateIds: ["queue-A"],
+      });
+      await chooseOriginal(
+        Promise.resolve(Response.json({ id: "a".repeat(32), status: "failed", type: "file", resumeAvailable: false })),
+      );
+      await waitFor(() => expect(reviewFileImport).toHaveBeenCalledExactlyOnceWith("queue-A"));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(toast).not.toHaveBeenCalled();
+      if (path === "/file") expect(navigate).not.toHaveBeenCalled();
+      else expect(navigate).toHaveBeenCalledExactlyOnceWith("/file");
+    },
+  );
 
   it.each(["canceled", "deleted", "unmounted"] as const)(
     "never hands off a file if its pending recheck was %s",

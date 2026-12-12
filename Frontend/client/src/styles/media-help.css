@@ -106,3 +106,17 @@
 .media-help[data-variant="history"] {
   margin-bottom: 0.5rem;
 }
+
+.media-duplicate {
+  --notice-color: var(--primary);
+}
+.media-duplicate[data-variant="inline"] strong {
+  font-size: var(--font-size-ui-micro);
+  color: hsl(var(--primary));
+}
+.media-duplicate[data-variant="panel"] {
+  margin-bottom: 1.25rem;
+}
+.media-duplicate .media-help-actions {
+  gap: 0.25rem;
+}

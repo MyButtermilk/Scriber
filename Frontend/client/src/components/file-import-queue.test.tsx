@@ -88,3 +88,29 @@ it("renders a bounded preview and leaves waiting file labels alone when upload p
   expect({ mounted, reads }).toEqual({ mounted: 4, reads: 0 });
   expect(screen.getAllByRole("progressbar")[0]).toHaveAttribute("aria-valuenow", "35");
 });
+
+it("keeps an expired choice readable without offering to resend a released file", () => {
+  render(
+    <LocaleProvider>
+      <FileImportQueue
+        items={[
+          {
+            id: "q",
+            fileName: "copy.wav",
+            status: "duplicate",
+            progress: 100,
+            statusText: "Already in history",
+            canRestart: false,
+            duplicate: { id: "old", type: "file", status: "completed", title: "copy.wav", date: "", duration: "--:--" },
+          },
+        ]}
+      />
+    </LocaleProvider>,
+  );
+  expect(screen.getByRole("button", { name: "Open existing transcript" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Transcribe again…" })).toBeNull();
+  expect(screen.getByText(/choose the file again/i)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Dismiss notice for copy.wav" })).toBeVisible();
+  expect(screen.getAllByText("copy.wav")).toHaveLength(1);
+  expect(document.body).not.toHaveTextContent("--:--");
+});

@@ -2,6 +2,22 @@ import type { TranslationCatalog } from "@/i18n/types";
 
 export const transcriptionTranslations = {
   "Some uploads need attention": "Einige Importe brauchen deine Aufmerksamkeit",
+  "Dismiss notice": "Hinweis schließen",
+  "Already in history": "Schon im Verlauf",
+  "Already in progress": "Wird bereits verarbeitet",
+  "Already transcribed": "Bereits transkribiert",
+  "Transcribe again…": "Neu transkribieren …",
+  "To start over, choose the file again.": "Für einen neuen Auftrag wähle die Datei noch einmal aus.",
+  "Open existing transcript": "Transkript öffnen",
+  "View progress": "Fortschritt ansehen",
+  "Review in Files": "In Dateien prüfen",
+  "You can open the existing entry for “{{file}}”.": "Für „{{file}}“ kannst du den vorhandenen Eintrag öffnen.",
+  "{{count}} files already have entries. You can review each one.":
+    "Für {{count}} Dateien gibt es schon Einträge. Du kannst sie einzeln prüfen.",
+  "“{{title}}” is already being processed. A second job will run independently and may be charged separately.":
+    "„{{title}}“ wird bereits verarbeitet. Ein zweiter Auftrag läuft unabhängig davon und kann weitere Kosten verursachen.",
+  "The existing text for “{{title}}” will stay in your history. A new transcription and any automatic summary may be charged separately.":
+    "Der bisherige Text zu „{{title}}“ bleibt erhalten. Für die neue Transkription und eine automatische Zusammenfassung können erneut Kosten anfallen.",
   "Updating status…": "Status wird aktualisiert …",
   "{{size}} left to transfer": "Noch {{size}} zu übertragen",
   "Start again…": "Neu starten …",

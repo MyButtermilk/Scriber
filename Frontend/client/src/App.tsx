@@ -6,6 +6,7 @@ import { activeMeetingPath } from "@/lib/active-meeting-query";
 import { queryClient } from "./lib/queryClient";
 import { createTranscriptInvalidator, forgetTranscript, onTranscriptDeleted } from "@/lib/transcript-cache";
 import { mediaProgressFor } from "@/lib/media-progress";
+import { updateFileMatch } from "@/lib/file-upload-store";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
@@ -190,6 +191,7 @@ function QueryInvalidationBridge() {
         else if (reason === "deleted") forgetTranscript(client, transcriptId);
         else if (reason === "cancel_requested" || (status ? status !== "processing" : reason === "job_done")) {
           progress.clear(transcriptId);
+          if (msg.transcriptType === "file" && status === "completed") updateFileMatch(transcriptId, "completed");
         }
       }
       transcripts.queue(transcriptId, msg.transcriptType);
@@ -200,6 +202,7 @@ function QueryInvalidationBridge() {
 
   useEffect(() => transcripts.clear, [transcripts]);
   useEffect(() => onTranscriptDeleted(client, progress.clear), [client, progress]);
+  useEffect(() => onTranscriptDeleted(client, (id) => updateFileMatch(id, "deleted")), [client]);
   useEffect(() => progress.reset, [progress]);
   useEffect(() => {
     if (isConnected) {

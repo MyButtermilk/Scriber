@@ -278,6 +278,68 @@ describe("File transcription recovery", () => {
     expect(invalidate).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["completed", "processing"] as const)(
+    "offers a %s match, then requires a separate restart decision",
+    async (status) => {
+      const urls: string[] = [];
+      toast.mockClear();
+      navigate.mockClear();
+      class CheckedUpload {
+        upload = {};
+        onload?: () => void;
+        status = 409;
+        responseText = JSON.stringify({
+          duplicate: {
+            id: "existing-A",
+            type: "file",
+            status,
+            title: "Budget 2026.wav",
+            date: "2026-10-12",
+            duration: "03:24",
+          },
+        });
+        open(_method: string, url: string) {
+          urls.push(url);
+        }
+        send() {
+          if (urls.length > 1) {
+            this.status = 202;
+            this.responseText = JSON.stringify({ id: "c".repeat(32), status: "processing" });
+          }
+          queueMicrotask(() => this.onload?.());
+        }
+      }
+      vi.stubGlobal("XMLHttpRequest", CheckedUpload);
+      const { container } = mount({ status: "completed" });
+      fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, {
+        target: { files: [new File(["same"], "copy.wav")] },
+      });
+      const open = await screen.findByRole("button", {
+        name: status === "completed" ? "Open existing transcript" : "View progress",
+      });
+      expect(screen.getByText("Import notices")).toBeVisible();
+      expect(screen.queryByText("Preparing files")).toBeNull();
+      expect(screen.getByText(/Budget 2026.wav/)).toBeVisible();
+      expect(document.body).toHaveTextContent("03:24");
+      expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "File uploaded" }));
+      expect(navigate).not.toHaveBeenCalled();
+      fireEvent.click(open);
+      expect(navigate).toHaveBeenCalledWith("/transcript/existing-A");
+      const again = screen.getByRole("button", { name: "Transcribe again…" });
+      fireEvent.click(again);
+      const dialog = await screen.findByRole("alertdialog");
+      expect(dialog).toHaveTextContent(/charged separately/);
+      expect(dialog).toHaveTextContent(/copy.wav/);
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(urls).toEqual(["/api/file/transcribe?duplicates=check"]);
+      fireEvent.click(again);
+      fireEvent.click(screen.getByRole("button", { name: "Start another transcription" }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "File uploaded" })));
+      expect(urls).toEqual(["/api/file/transcribe?duplicates=check", "/api/file/transcribe?duplicates=allow"]);
+      expect(screen.queryByText("Import notices")).toBeNull();
+    },
+  );
+
   it("keeps transcription retry available when a failed record retains a pending summary marker", async () => {
     mount({ summaryStatus: "pending" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Retry transcription" })).toBeEnabled());

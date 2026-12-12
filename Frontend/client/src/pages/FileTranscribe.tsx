@@ -7,7 +7,8 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { FileImportQueue } from "@/components/file-import-queue";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
-import { toast } from "@/hooks/use-toast";
+import { useLocation } from "wouter";
+import { finishFileImport } from "@/components/file-import-feedback";
 import {
   HistoryFailure,
   TranscriptHistoryActions,
@@ -21,16 +22,16 @@ import { TranscriptSummaryButton } from "@/components/transcript-summary-button"
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
 import { MediaProcessingQueue } from "@/components/media-processing-queue";
 import { ErrorShake } from "@/components/ui/error-shake";
-import { mayHaveStarted } from "@/lib/media-recovery";
 import { useMediaHistory } from "@/hooks/use-media-history";
 import {
   getFileUploadSnapshot,
+  restartFileImport,
   startFileUploadBatch,
   subscribeFileUpload,
   type FileUploadLocalizedText,
 } from "@/lib/file-upload-store";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
-import { formatNumberNow, translateNow, useI18n } from "@/i18n";
+import { useI18n } from "@/i18n";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 
 const DEFAULT_COMPRESSION_THRESHOLD_BYTES = 50 * 1024 * 1024;
@@ -186,7 +187,22 @@ function LiveFileImports({ refreshHistory, onHistory }: { refreshHistory: () => 
     // The batch callback refreshes the terminal state even if the tab closes.
     if (isUploading && uploadSnapshot.completedFiles > 0) refreshHistory();
   }, [isUploading, uploadSnapshot.completedFiles, refreshHistory]);
-  return <FileImportQueue items={uploadSnapshot.items} onHistory={onHistory} />;
+  const [, navigate] = useLocation();
+  const restart = useCallback(
+    (id: string) => {
+      const batch = restartFileImport(id);
+      if (batch) void finishFileImport(batch, refreshHistory, navigate);
+    },
+    [navigate, refreshHistory],
+  );
+  return (
+    <FileImportQueue
+      items={uploadSnapshot.items}
+      onHistory={onHistory}
+      onRestart={restart}
+      reviewId={uploadSnapshot.reviewId}
+    />
+  );
 }
 
 const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory: () => void }) {
@@ -225,53 +241,17 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
     return { summary, details };
   }, [compressionThresholdBytes, fileUploadLimits, formatNumber, rawAudioLimit, t]);
 
+  const [, navigate] = useLocation();
   const uploadFiles = useCallback(
-    async (files: File[]) => {
+    (files: File[]) => {
       const selectedFiles = files.filter(Boolean);
-      if (selectedFiles.length === 0) return;
-      try {
-        const result = await startFileUploadBatch(selectedFiles, {
-          getServerProcessingText: (file) => inferServerProcessingText(file, compressionThresholdBytes),
-        });
-        if (!result.responses.length && !result.failures.length) return;
-        const failure = result.failures.find((entry) => mayHaveStarted(entry.recovery)) || result.failures[0];
-        refreshHistory();
-        if (failure) {
-          // Keep the inline remedy and its buttons unobstructed. A background
-          // import still needs a notification when this section is out of view.
-          const notice = document.querySelector("#file-import-list [role=alert]")?.getBoundingClientRect();
-          if (notice && notice.top < window.innerHeight - 40 && notice.bottom > 40) return;
-          const { recovery } = failure;
-          toast({
-            title: result.responses.length ? translateNow("Some uploads need attention") : translateNow(recovery.title),
-            description: translateNow("{{file}}: {{error}}", {
-              file: failure.fileName,
-              error: translateNow(recovery.guidance),
-            }),
-            variant: mayHaveStarted(recovery) ? "default" : "destructive",
-            duration: 8000,
-          });
-        } else {
-          toast({
-            title: result.responses.length === 1 ? translateNow("File uploaded") : translateNow("Files uploaded"),
-            description:
-              result.responses.length === 1
-                ? translateNow("Transcription started…")
-                : translateNow("{{count}} transcriptions started…", {
-                    count: formatNumberNow(result.responses.length),
-                  }),
-            duration: 3000,
-          });
-        }
-      } catch {
-        toast({
-          title: translateNow("Upload failed"),
-          variant: "destructive",
-          duration: 5000,
-        });
-      }
+      if (!selectedFiles.length) return;
+      const batch = startFileUploadBatch(selectedFiles, {
+        getServerProcessingText: (file) => inferServerProcessingText(file, compressionThresholdBytes),
+      });
+      void finishFileImport(batch, refreshHistory, navigate);
     },
-    [compressionThresholdBytes, refreshHistory],
+    [compressionThresholdBytes, refreshHistory, navigate],
   );
 
   const { getRootProps, getInputProps, open, isDragActive, fileRejections } = useDropzone({
