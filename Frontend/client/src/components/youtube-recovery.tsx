@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { MediaDuplicateNotice } from "@/components/media-duplicate";
 import { useI18n } from "@/i18n";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { mayHaveStarted, transcriptRecovery } from "@/lib/media-recovery";
@@ -28,17 +29,28 @@ interface Props {
 
 export function YoutubeRecovery({ submission, onHistory, transcript, partial }: Props) {
   const { t } = useI18n();
-  const { failure, start, pending, busy, confirmation } = submission;
+  const { failure, start, pending, busy, duplicate, confirmation } = submission;
   const item = failure?.item || transcript;
   const recovery = failure?.recovery || (transcript && transcriptRecovery(transcript));
   const notice = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (failure) notice.current?.scrollIntoView?.({ block: "nearest" });
-  }, [failure]);
+    if (failure || duplicate?.match) notice.current?.scrollIntoView?.({ block: "nearest" });
+  }, [failure, duplicate?.match]);
   const videoId = item && submissionVideoId(item);
   return (
     <>
-      {item && recovery && (
+      {duplicate && (
+        <div ref={notice}>
+          <MediaDuplicateNotice
+            match={duplicate.match}
+            title={duplicate.title}
+            busy={busy}
+            onRestart={duplicate.restart}
+            onDismiss={duplicate.dismiss}
+          />
+        </div>
+      )}
+      {!duplicate && item && recovery && (
         <div ref={notice} className={transcript ? "space-y-3" : "space-y-3 mb-5"}>
           <MediaHelp
             recovery={recovery}
@@ -86,6 +98,11 @@ export function YoutubeRecovery({ submission, onHistory, transcript, partial }: 
                   { title: confirmation.title },
                 )}
               </AlertDialogDescription>
+              {confirmation.openExisting && (
+                <Button variant="outline" type="button" onClick={confirmation.openExisting}>
+                  {t("View progress")}
+                </Button>
+              )}
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>

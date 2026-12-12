@@ -6,6 +6,7 @@ import { LocaleProvider, LANGUAGE_STORAGE_KEY, formatFullDateTimeLabel, formatRe
 import type { TranscriptHistoryItem, YouTubeSearchItem } from "@/lib/api-types";
 import { apiRequest } from "@/lib/queryClient";
 import { transcriptHistoryQueryKey } from "@/hooks/use-transcript-history-query";
+import { forgetTranscript } from "@/lib/transcript-cache";
 import Youtube from "./Youtube";
 
 const createdId = "0123456789ab4def8123456789abcdef";
@@ -206,6 +207,109 @@ describe("YouTube page", () => {
     expect(request).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "A video" }));
     expect(navigate.mock.calls[0][0]).toBe("/transcript/video");
+  });
+
+  it.each(["completed", "processing"] as const)(
+    "offers the %s match returned by the service before another paid job",
+    async (status) => {
+      const client = new QueryClient();
+      request
+        .mockResolvedValueOnce(Response.json({ items: [hit] }))
+        .mockResolvedValueOnce(
+          Response.json(
+            { duplicate: video({ status, title: "Existing cut", id: "archive_42" }), secret: "do-not-log" },
+            { status: 409 },
+          ),
+        )
+        .mockResolvedValueOnce(Response.json({ id: createdId }));
+      mount(client);
+      findVideo("film");
+      fireEvent.click(await screen.findByRole("button", { name: "Start transcription for Short film" }));
+      const existing = await screen.findByRole("button", {
+        name: status === "completed" ? "Open existing transcript" : "View progress",
+      });
+      expect(request.mock.calls[1][0]).toBe("/api/youtube/transcribe?duplicates=check");
+      expect(screen.getByText(/Existing cut/)).toBeVisible();
+      expect(document.body).not.toHaveTextContent("do-not-log");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(client.getQueryData(transcriptHistoryQueryKey("youtube", ""))).toBeUndefined();
+      expect(navigate).not.toHaveBeenCalled();
+      fireEvent.click(existing);
+      expect(navigate).toHaveBeenCalledWith("/transcript/archive_42");
+      const again = screen.getByRole("button", { name: "Transcribe again…" });
+      fireEvent.click(again);
+      expect(screen.getByRole("alertdialog")).toHaveTextContent(/charged separately/);
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(request).toHaveBeenCalledTimes(2);
+      fireEvent.click(again);
+      fireEvent.click(screen.getByRole("button", { name: "Start another transcription" }));
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/transcript/${createdId}`));
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(request.mock.calls[2][0]).toBe("/api/youtube/transcribe?duplicates=allow");
+      expect(request.mock.calls[2][1].body).toBe(request.mock.calls[1][1].body);
+    },
+  );
+
+  it.each([
+    [409, { duplicate: video({ id: "../private" }) }],
+    [409, { duplicate: video({ type: "file" }) }],
+    [503, { code: "duplicate_check_unavailable", message: "db private path" }],
+  ] as const)("treats a failed or implausible history check as safe to check again (%#)", async (status, body) => {
+    request
+      .mockResolvedValueOnce(Response.json({ items: [hit] }))
+      .mockResolvedValueOnce(Response.json(body, { status }))
+      .mockResolvedValueOnce(Response.json({ id: createdId }));
+    mount();
+    findVideo("film");
+    fireEvent.click(await screen.findByRole("button", { name: "Start transcription for Short film" }));
+    expect(await screen.findByText("History check unavailable")).toBeVisible();
+    expect(document.body).not.toHaveTextContent("private");
+    expect(navigate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/transcript/${createdId}`));
+    expect(request.mock.calls.slice(1).map(([url]) => url)).toEqual(
+      Array(2).fill("/api/youtube/transcribe?duplicates=check"),
+    );
+  });
+
+  it.each(["before", "after"] as const)("does not revive a matching transcript deleted %s receipt", async (when) => {
+    const client = new QueryClient();
+    let finish!: (response: Response) => void;
+    request.mockResolvedValueOnce(Response.json({ items: [hit] })).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    mount(client);
+    findVideo("film");
+    fireEvent.click(await screen.findByRole("button", { name: "Start transcription for Short film" }));
+    if (when === "before") act(() => forgetTranscript(client, "gone"));
+    await act(async () => finish(Response.json({ duplicate: video({ id: "gone" }) }, { status: 409 })));
+    if (when === "after") {
+      fireEvent.click(await screen.findByRole("button", { name: "Transcribe again…" }));
+      act(() => forgetTranscript(client, "gone"));
+    }
+    expect(screen.queryByRole("button", { name: "Open existing transcript" })).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("uses the same checked start for a browser handoff and never opens a duplicate without a click", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/youtube?browserVideo=0wEjbSYNUM8&browserRequest=0123456789abcdef0123456789abcdef",
+    );
+    request.mockResolvedValueOnce(Response.json({ duplicate: video({ id: "old" }) }, { status: 409 }));
+    mount();
+    expect(await screen.findByRole("button", { name: "Open existing transcript" })).toBeVisible();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toBe("/api/youtube/transcribe?duplicates=check");
+    expect(navigate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+    expect(screen.queryByText("Already transcribed")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("lets the user review a source before an explicit transcription start", async () => {
@@ -736,7 +840,7 @@ describe("YouTube page", () => {
       expect(screen.getByText("Stopped")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "Retry transcription for Interrupted" }));
       await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
-      expect(request.mock.calls[2][0]).toBe("/api/youtube/transcribe");
+      expect(request.mock.calls[2][0]).toBe("/api/youtube/transcribe?duplicates=check");
       expect(JSON.parse(request.mock.calls[2][1].body).url).toBe(sourceUrl);
       expect(navigate).not.toHaveBeenCalled();
     },

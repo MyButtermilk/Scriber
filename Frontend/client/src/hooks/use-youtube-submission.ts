@@ -11,7 +11,14 @@ import {
 import { isScriberId, type TranscriptHistoryItem, type YouTubeSearchItem } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { parseBrowserYoutubeImport } from "@/lib/browser-youtube-import";
-import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
+import {
+  DuplicateCheckUnavailable,
+  readMediaDuplicate,
+  readMediaSubmission,
+  type DuplicatePolicy,
+  type MediaDuplicate,
+} from "@/lib/media-duplicates";
 import { ApiRequestError } from "@/lib/request-errors";
 import { mayHaveStarted, mediaRecovery, transcriptRecovery, type MediaRecovery } from "@/lib/media-recovery";
 import { readMediaRetryState } from "@/lib/media-retry";
@@ -30,23 +37,34 @@ export function submissionVideoId(item: Source) {
   return "videoId" in item && item.videoId !== videoId ? "" : videoId;
 }
 
-async function submit(item: Source, videoId: string): Promise<TranscriptHistoryItem> {
+async function submit(
+  item: Source,
+  videoId: string,
+  policy: DuplicatePolicy,
+): Promise<TranscriptHistoryItem | { duplicate: MediaDuplicate }> {
   const url = youtubeWatchUrl(videoId);
   const channel = ("channel" in item && item.channel) || item.channelTitle || "";
   const thumbnailUrl = youtubeThumbnailUrl(item.thumbnailUrl);
-  const result = await fetchJsonWithTimeout<Partial<TranscriptHistoryItem>>(apiUrl("/api/youtube/transcribe"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({
-      url,
-      title: item.title,
-      channelTitle: channel,
-      thumbnailUrl,
-      duration: item.duration,
-      videoId,
-    }),
-  });
+  const reply = await fetchAndReadWithTimeout(
+    apiUrl(`/api/youtube/transcribe?duplicates=${policy}`),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({
+        url,
+        title: item.title,
+        channelTitle: channel,
+        thumbnailUrl,
+        duration: item.duration,
+        videoId,
+      }),
+    },
+    15_000,
+    (response) => readMediaSubmission<Partial<TranscriptHistoryItem>>(response, "youtube"),
+  );
+  if ("duplicate" in reply) return reply;
+  const result = reply.accepted;
   // The backend creates a fresh uuid4().hex. Never route to an arbitrary
   // response string or seed history with an unrelated job or raw diagnostics.
   if (
@@ -89,21 +107,24 @@ export function useYoutubeSubmission({ readerId, active }: SubmissionOptions = {
   const submissions = youtubeSubmissionsFor(client);
   const busy = useSyncExternalStore(submissions.subscribe, submissions.isBusy);
   const [, navigate] = useLocation();
-  const request = useRef<{ item: Source; controller: AbortController } | null>(null);
+  const request = useRef<{ item: Source; controller: AbortController; deleted: Set<string> } | null>(null);
   const [pending, setPending] = useState<Source | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
-  const [confirm, setConfirm] = useState<Source | null>(null);
+  const [confirm, setConfirm] = useState<{ item: Source; existing?: string } | null>(null);
+  const [duplicate, setDuplicate] = useState<{ item: Source; match: MediaDuplicate } | null>(null);
 
   useEffect(() => {
     const unsubscribe = onTranscriptDeleted(client, (id) => {
       const running = request.current;
+      running?.deleted.add(id);
       if (running && "id" in running.item && running.item.id === id) {
         running.controller.abort();
         request.current = null;
         setPending(null);
       }
       setFailure((old) => (old && "id" in old.item && old.item.id === id ? null : old));
-      setConfirm((old) => (old && "id" in old && old.id === id ? null : old));
+      setConfirm((old) => (old && (old.existing === id || ("id" in old.item && old.item.id === id)) ? null : old));
+      setDuplicate((old) => (old && (old.match.id === id || ("id" in old.item && old.item.id === id)) ? null : old));
     });
     return () => {
       unsubscribe();
@@ -113,7 +134,7 @@ export function useYoutubeSubmission({ readerId, active }: SubmissionOptions = {
   }, [client, readerId]);
 
   const send = useCallback(
-    async (item: Source) => {
+    async (item: Source, policy: DuplicatePolicy = "check") => {
       const videoId = submissionVideoId(item);
       if (!videoId) {
         setFailure({
@@ -125,8 +146,10 @@ export function useYoutubeSubmission({ readerId, active }: SubmissionOptions = {
       if (!submissions.begin()) return;
       const controller = new AbortController();
       const { signal } = controller;
-      request.current = { item, controller };
+      const deleted = new Set<string>();
+      request.current = { item, controller, deleted };
       setFailure(null);
+      setDuplicate(null);
       setPending(item);
       let submitted = false;
       try {
@@ -146,7 +169,14 @@ export function useYoutubeSubmission({ readerId, active }: SubmissionOptions = {
         // Only the read above may be cancelled. A POST may already be paid,
         // so leaving the page only detaches its communication with the UI.
         submitted = true;
-        const queued = await submit(item, videoId);
+        const queued = await submit(item, videoId, policy);
+        if ("duplicate" in queued) {
+          if (signal.aborted) return;
+          const match = queued.duplicate;
+          if (deleted.has(match.id) || ("id" in item && item.id === match.id)) throw new DuplicateCheckUnavailable(409);
+          setDuplicate({ item, match });
+          return;
+        }
         if (queued.status === "processing") submissions.remember(videoId, "queued");
         client.setQueryData<HistoryData>(transcriptHistoryQueryKey("youtube", ""), (previous) =>
           prependTranscriptHistoryItem(previous, queued),
@@ -203,25 +233,51 @@ export function useYoutubeSubmission({ readerId, active }: SubmissionOptions = {
       const matchingJob = (entry: TranscriptHistoryItem) =>
         entry.status === "processing" && !isCompletedStep(entry.step) && youtubeVideoId(entry.sourceUrl) === videoId;
       const cached = client.getQueryData<HistoryData>(transcriptHistoryQueryKey("youtube", ""));
-      const running = active?.some(matchingJob) || cached?.pages.some((page) => page.items.some(matchingJob));
-      if (sameFailure || uncertain || running || submissions.wasSubmitted(videoId)) setConfirm(item);
-      else return send(item);
+      let running = active?.find(matchingJob);
+      if (!running && cached) {
+        for (const page of cached.pages) {
+          running = page.items.find(matchingJob);
+          if (running) break;
+        }
+      }
+      if (sameFailure || uncertain || running || submissions.wasSubmitted(videoId)) {
+        const existing = running && readMediaDuplicate({ duplicate: running }, "youtube")?.id;
+        setConfirm({ item, existing });
+      } else return send(item);
     },
     [active, client, confirm, failure, send, submissions],
   );
 
+  const confirmedId = confirm?.existing;
   return {
     busy,
     pending,
     failure,
-    clearRecovery: () => setFailure(null),
+    clearRecovery: () => {
+      setFailure(null);
+      setDuplicate(null);
+    },
+    duplicate: duplicate && {
+      match: duplicate.match,
+      title: duplicate.item.title || duplicate.match.title,
+      restart: () => {
+        void send(duplicate.item, "allow");
+      },
+      dismiss: () => setDuplicate(null),
+    },
     start,
     confirmation: confirm && {
-      title: confirm.title,
+      title: confirm.item.title,
+      openExisting: confirmedId
+        ? () => {
+            setConfirm(null);
+            navigate(`/transcript/${encodeURIComponent(confirmedId)}`);
+          }
+        : undefined,
       cancel: () => setConfirm(null),
       submit: () => {
         setConfirm(null);
-        void send(confirm);
+        void send(confirm.item, confirm.existing ? "allow" : "check");
       },
     },
   };

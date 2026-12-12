@@ -368,7 +368,10 @@ export default function Youtube() {
     }
   };
 
-  useBrowserYoutubeImport({ busy: startPending || !!submission.confirmation, onImport: startTranscription });
+  useBrowserYoutubeImport({
+    busy: startPending || !!submission.confirmation || !!submission.duplicate,
+    onImport: startTranscription,
+  });
 
   const retryYoutubeTranscription = useCallback(
     (event: React.MouseEvent, item: TranscriptHistoryItem) => {

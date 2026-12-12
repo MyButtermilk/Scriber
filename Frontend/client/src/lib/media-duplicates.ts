@@ -1,3 +1,5 @@
+import { ApiRequestError, responseRequestError } from "./request-errors";
+
 export interface MediaDuplicate {
   id: string;
   type: "file" | "youtube";
@@ -35,4 +37,38 @@ export function readMediaDuplicate(payload: unknown, source: MediaDuplicate["typ
     date: date.length <= 64 && !privateText.test(date) ? date.trim() : "",
     duration: /^(?:(?:\d{1,5}:)?\d{1,3}:\d{2}|--:--)$/.test(duration) ? duration : "",
   };
+}
+
+export type DuplicatePolicy = "check" | "allow";
+
+export class DuplicateCheckUnavailable extends ApiRequestError {
+  readonly code = "duplicate_check_unavailable";
+  constructor(status: number) {
+    super(`${status}: Could not check history`);
+  }
+}
+
+/** A conflict never acknowledges a new job. Resume also uses 409 for a blocked checkpoint. */
+export async function readMediaSubmission<T>(
+  response: Response,
+  source: MediaDuplicate["type"],
+): Promise<{ accepted: T } | { duplicate: MediaDuplicate }> {
+  if (response.ok) {
+    const accepted = await response.json();
+    if (accepted && typeof accepted === "object" && "duplicate" in accepted)
+      throw new Error("Ambiguous transcription response");
+    return { accepted };
+  }
+  if (response.status !== 409 && response.status !== 503) throw await responseRequestError(response);
+
+  const payload = await response.json().catch(() => null);
+  if (response.status === 409 && payload && typeof payload === "object" && "duplicate" in payload) {
+    const duplicate = readMediaDuplicate(payload, source);
+    if (duplicate) return { duplicate };
+    throw new DuplicateCheckUnavailable(response.status);
+  }
+  if (response.status === 503 && payload?.code === "duplicate_check_unavailable")
+    throw new DuplicateCheckUnavailable(response.status);
+  const message = typeof payload?.message === "string" ? payload.message : response.statusText;
+  throw new ApiRequestError(`${response.status}: ${message}`, payload?.reference);
 }

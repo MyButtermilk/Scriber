@@ -400,7 +400,9 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert 'historyStatus === "failed"' in source
     assert "onTranscriptionRetry(event, item)" in source
     assert 't("Retry transcription")' in source
-    assert 'apiUrl("/api/youtube/transcribe")' in submission
+    assert "apiUrl(`/api/youtube/transcribe?duplicates=${policy}`)" in submission
+    assert 'policy: DuplicatePolicy = "check"' in submission
+    assert 'readMediaSubmission<Partial<TranscriptHistoryItem>>(response, "youtube")' in submission
     assert 'stage: "start", error: "Missing video URL"' in submission
     assert "A new transcription attempt for “{{title}}” has been queued." in submission
     assert "isRetryingTranscription={retryingTranscriptId === item.id}" in source
@@ -481,7 +483,9 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
     assert "searchRequestRef.current?.abort()" in youtube_source
     submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
     lock = (frontend / "lib" / "youtube-submissions.ts").read_text(encoding="utf-8")
-    assert submission.index("if (!submissions.begin()) return;") < submission.index("await submit(item, videoId)")
+    assert submission.index("if (!submissions.begin()) return;") < submission.index(
+        "await submit(item, videoId, policy)"
+    )
     assert "submissions.finish();" in submission
     assert_source_contains_tokens(lock, "if (this.busy) return false; this.busy = true;")
 
@@ -499,7 +503,7 @@ def test_youtube_async_start_only_navigates_from_a_mounted_origin() -> None:
     assert "!parseBrowserYoutubeImport(window.location.search)" in submission[owns_request:navigation]
     assert "request.current?.controller.abort();" in submission[:update]
     check = submission.index("await readMediaRetryState(")
-    send = submission.index("await submit(item, videoId)")
+    send = submission.index("await submit(item, videoId, policy)")
     assert check < submission.index("if (signal.aborted) return;", check) < send < update
 
 
@@ -546,7 +550,7 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert "useYoutubeSubmission({ readerId: props.transcript.id })" in recovery
     assert_source_contains_tokens(
         submission,
-        'apiUrl("/api/youtube/transcribe"), { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",',
+        'apiUrl(`/api/youtube/transcribe?duplicates=${policy}`), { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",',
     )
     for source in (youtube_source, detail_source, recovery):
         assert "/api/youtube/transcribe" not in source
