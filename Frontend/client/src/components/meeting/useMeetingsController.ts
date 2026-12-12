@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { useMeetingControl } from "./useMeetingControl";
-import { useMeetingPlayback } from "./useMeetingPlayback";
+import { useMeetingPlayback, type SampleSource } from "./useMeetingPlayback";
 import { meetingDefault, testSignal } from "./meeting-audio";
 import { apiUrl } from "@/lib/backend";
 import { apiRequest } from "@/lib/queryClient";
@@ -19,7 +19,6 @@ import { openSettingsSection } from "@/lib/open-settings-section";
 import {
   applyMeetingActionItem,
   applyMeetingNoteEvent,
-  applyMeetingSpeakerName,
   applyMeetingSpeakerProfileSplit,
   applyMeetingSummaryEvent,
   applyMeetingTranscriptEditedEvent,
@@ -45,9 +44,7 @@ import type {
   MeetingNote,
   MeetingProviderProfile,
   MeetingSegment,
-  MeetingSpeakerAssignmentsResponse,
   MeetingSummary,
-  SpeakerProfilesResponse,
 } from "@/lib/api-types";
 import { formatImportDuration, waitForRouteCommit, type MeetingReprocessMode } from "./meeting-helpers";
 import { useMeetingsState } from "./useMeetingsState";
@@ -581,66 +578,9 @@ export function useMeetingsController(selectedId: string) {
         description: t(error.message),
       }),
   });
-  const speakerMutation = useMutation({
-    mutationFn: ({ id, speakerId, displayName }: { id: string; speakerId: string; displayName: string }) =>
-      apiJson<{ apiVersion: string; success: boolean }>("PATCH", `/api/meetings/${id}/speakers/${speakerId}`, {
-        displayName,
-      }),
-    onSuccess: (_payload, variables) => {
-      applyMeetingSpeakerName(queryClient, variables.id, variables.speakerId, variables.displayName);
-    },
-    onError: (error) => actionError(t("Speaker name was not saved"), error),
-  });
-  const speakerProfileNameMutation = useMutation({
-    mutationFn: ({ profileId, displayName }: { profileId: string; displayName: string }) =>
-      apiJson<{
-        apiVersion: string;
-        id: string;
-        displayName: string;
-        isNamed: boolean;
-        updatedAt: string;
-      }>("PATCH", `/api/meetings/speaker-profiles/${profileId}`, { displayName }),
-    onSuccess: (profile) => {
-      // Settings reads this exact query key. Update it synchronously so a user
-      // who navigates there immediately sees the name they just saved here.
-      queryClient.setQueryData<SpeakerProfilesResponse>(["/api/meetings/speaker-profiles"], (current) =>
-        current
-          ? {
-              ...current,
-              items: current.items.map((item) =>
-                item.id === profile.id
-                  ? { ...item, displayName: profile.displayName, isNamed: true, updatedAt: profile.updatedAt }
-                  : item,
-              ),
-            }
-          : current,
-      );
-      if (detail?.id) {
-        queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
-          ["/api/meetings", detail.id, "speaker-assignments"],
-          (current) =>
-            current
-              ? {
-                  ...current,
-                  items: current.items.map((item) =>
-                    item.profileMatch?.profileId === profile.id
-                      ? { ...item, profileMatch: { ...item.profileMatch, displayName: profile.displayName } }
-                      : item,
-                  ),
-                }
-              : current,
-        );
-      }
-      void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"], exact: true });
-      if (detail?.id) void refreshMeetingDetail(queryClient, detail.id);
-      toast({
-        title: t("Saved voice name updated"),
-        description: t("{{name}} will be used for future voice matches.", { name: profile.displayName }),
-      });
-    },
-    onError: (error) => actionError(t("Saved voice name was not updated"), error),
-  });
+  const splitSpeakerKey = ["/api/meetings", selectedId, "split-profile"];
   const splitSpeakerMutation = useMutation({
+    mutationKey: splitSpeakerKey,
     mutationFn: ({ id, speakerId }: { id: string; speakerId: string }) =>
       apiJson<{
         meetingId: string;
@@ -648,13 +588,13 @@ export function useMeetingsController(selectedId: string) {
         oldProfileId: string;
         newProfileId: string;
       }>("POST", `/api/meetings/${id}/speakers/${speakerId}/split-profile`),
-    onSuccess: (_payload, variables) => {
-      applyMeetingSpeakerProfileSplit(queryClient, variables.id, variables.speakerId);
+    onSuccess: (payload, variables) => {
+      applyMeetingSpeakerProfileSplit(queryClient, variables.id, variables.speakerId, payload.newProfileId);
       void refreshMeetingDetail(queryClient, variables.id);
       void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
       toast({ title: t("Speaker will be recognized separately") });
     },
-    onError: (error) => actionError(t("Speaker could not be separated"), error),
+    onError: () => toast({ variant: "destructive", title: t("Speaker could not be separated") }),
   });
   const chatMutation = useMutation({
     mutationFn: ({ id, question }: { id: string; question: string }) =>
@@ -988,7 +928,7 @@ export function useMeetingsController(selectedId: string) {
     return detail?.aecEnabled ? 3 : 2;
   }, [detail?.aecEnabled, detail?.captureMetadata.sources]);
   const playSpeakerSnippet = useCallback(
-    (speakerId: string) => {
+    (speakerId: string, source: SampleSource = "assignments") => {
       const segment = speakerSamples.get(speakerId);
       if (!segment) {
         setPlaybackError("No saved voice sample is available for this speaker.");
@@ -1004,7 +944,7 @@ export function useMeetingsController(selectedId: string) {
         setPlaybackError("No saved voice sample of at least 5 seconds is available for this speaker.");
         return;
       }
-      playSegment(sampleWindow.startMs, { speakerId, endMs: sampleWindow.endMs });
+      playSegment(sampleWindow.startMs, { speakerId, endMs: sampleWindow.endMs, source });
     },
     [speakerSamples, playbackMixEndMs, playbackMixOriginMs, playSegment, setPlaybackError],
   );
@@ -1060,9 +1000,11 @@ export function useMeetingsController(selectedId: string) {
     undoSegment,
     recoveryMutation,
     reprocessMutation,
-    speakerMutation,
-    speakerProfileNameMutation,
     splitSpeakerMutation,
+    separateVoice: (id: string, speakerId: string, onSuccess: () => void) => {
+      if (!queryClient.isMutating({ mutationKey: splitSpeakerKey }))
+        splitSpeakerMutation.mutate({ id, speakerId }, { onSuccess });
+    },
     chatMutation,
     meetings,
     meetingsTotal,

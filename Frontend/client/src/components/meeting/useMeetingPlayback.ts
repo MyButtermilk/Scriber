@@ -4,7 +4,8 @@ import type { MeetingAudioAsset } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { captureMeetingPlaybackRequest, meetingTimeToAssetTimeSeconds } from "@/lib/meeting-playback";
 
-type Snippet = { speakerId: string; endMs: number };
+export type SampleSource = "assignments" | "names";
+type Snippet = { speakerId: string; endMs: number; source: SampleSource };
 type Mix = { kind: "mix"; seekMs: number | null; snippet?: Snippet };
 type Voice = { kind: "voice"; profileId: string; audio: HTMLAudioElement };
 type Owner = Mix | Voice;
@@ -75,6 +76,18 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
       else audio.load();
     },
     [clear, handlePlaybackMetadata],
+  );
+
+  const stopSample = useCallback(
+    (source: SampleSource) => {
+      const current = owner.current;
+      if (current?.kind === "voice" && source === "names") clear();
+      if (current?.kind === "mix" && current.snippet?.source === source) {
+        clear();
+        audioRef.current?.pause();
+      }
+    },
+    [clear],
   );
 
   function syncVoiceVolume() {
@@ -160,6 +173,7 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
     setPlaybackError,
     playbackMeetingTimeMs,
     sample,
+    stopSample,
     playSegment,
     playSavedVoicePreview,
     handlePlaybackMetadata,

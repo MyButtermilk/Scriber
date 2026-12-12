@@ -279,7 +279,7 @@ export function SettingsDialogs({ ctrl }: { ctrl: SettingsController }) {
       <AlertDialog
         open={Boolean(speakerProfilePendingDelete)}
         onOpenChange={(open) => {
-          if (!open) ctrl.setSpeakerProfilePendingDelete(null);
+          if (!open && !ctrl.removeSpeakerProfile.isPending) ctrl.setSpeakerProfilePendingDelete(null);
         }}
       >
         <AlertDialogContent>
@@ -291,14 +291,14 @@ export function SettingsDialogs({ ctrl }: { ctrl: SettingsController }) {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogCancel disabled={ctrl.removeSpeakerProfile.isPending}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              disabled={ctrl.speakerProfileMutation.isPending}
+              disabled={ctrl.removeSpeakerProfile.isPending}
               onClick={(event) => {
                 event.preventDefault();
-                if (speakerProfilePendingDelete)
-                  ctrl.speakerProfileMutation.mutate({ action: "delete", id: speakerProfilePendingDelete.id });
+                if (speakerProfilePendingDelete && !ctrl.removeSpeakerProfile.isPending)
+                  ctrl.removeSpeakerProfile.mutate(speakerProfilePendingDelete.id);
               }}
             >
               {t("Delete speaker")}

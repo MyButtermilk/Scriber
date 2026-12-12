@@ -6,14 +6,17 @@ import type {
 
 export interface MeetingSpeakerMergeOption {
   profileId: string;
-  speakerId: string;
+  speakerId?: string;
   displayName: string;
   speakerLabel: string;
   isNamed: boolean;
 }
 
 /** One selectable row per durable profile represented in this meeting. */
-export function meetingSpeakerMergeOptions(items: readonly MeetingSpeakerAssignment[]): MeetingSpeakerMergeOption[] {
+export function meetingSpeakerMergeOptions(
+  items: readonly MeetingSpeakerAssignment[],
+  unnamedVoice = "Unnamed voice profile",
+): MeetingSpeakerMergeOption[] {
   const seen = new Set<string>();
   const options: MeetingSpeakerMergeOption[] = [];
   for (const item of items) {
@@ -21,7 +24,7 @@ export function meetingSpeakerMergeOptions(items: readonly MeetingSpeakerAssignm
     if (!profileId || seen.has(profileId)) continue;
     seen.add(profileId);
     const canonicalProfileName =
-      item.profileDisplayName?.trim() || item.profileMatch?.displayName.trim() || "Unnamed voice profile";
+      item.profileDisplayName?.trim() || item.profileMatch?.displayName.trim() || unnamedVoice;
     options.push({
       profileId,
       speakerId: item.speakerId,
@@ -70,6 +73,7 @@ export function applySpeakerAssignmentConfirmation(
             confirmedAttendee: response.assignment.confirmedAttendee,
             confirmedCustomName: response.assignment.customDisplayName ?? null,
             participantLinkSource: response.assignment.source || undefined,
+            suggestions: response.assignment.source && !response.assignment.customDisplayName ? item.suggestions : [],
           }
         : item,
     ),

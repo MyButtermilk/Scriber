@@ -132,6 +132,8 @@ async def press_key(cdp: CdpClient, key: str, virtual_key: int, *, modifiers: in
                 "key": key,
                 "code": code,
                 "windowsVirtualKeyCode": virtual_key,
+                # Chromium activates native buttons on the generated keypress.
+                **({"text": "\r"} if key == "Enter" and event_type == "keyDown" else {}),
                 "modifiers": modifiers,
             },
             timeout=5,

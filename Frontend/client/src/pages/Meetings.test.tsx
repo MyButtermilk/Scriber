@@ -384,6 +384,7 @@ function samplePlayers(ready = true) {
     meetingId: detail.id,
     label: name,
     displayName: name,
+    displayNameSource: "manual",
     sourceHint: "system",
     confidence: 1,
     createdAt: detail.createdAt,
@@ -427,6 +428,96 @@ function samplePlayers(ready = true) {
   const savedButtons = screen.getAllByText("Saved sample").map((node) => node.closest("button")!);
   return { audio, mixButtons, savedButtons, samples, play, unmount };
 }
+
+function editName(id: string) {
+  fireEvent.click(screen.getByTestId("edit-" + id));
+  return screen.getByTestId(id);
+}
+
+it("never saves a meeting alias on blur or writes it to a linked voice profile", async () => {
+  samplePlayers();
+  const field = editName("meeting-speaker-name-speaker-0");
+  fireEvent.change(field, { target: { value: "  Project    room  " } });
+  fireEvent.blur(field);
+  await act(async () => {});
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+  observed.apiRequest.mockResolvedValueOnce(
+    Response.json({
+      assignment: {
+        speakerId: "speaker-0",
+        displayName: "Project room",
+        customDisplayName: "Project room",
+        confirmedAttendee: null,
+        source: "custom_name",
+        confirmedAt: "2026-09-10T12:00:00Z",
+      },
+      requiresConfirmation: false,
+    }),
+  );
+  const save = screen.getByRole("button", { name: "Save name" });
+  act(() => {
+    save.click();
+    save.click();
+  });
+  await waitFor(() => expect(field).not.toBeInTheDocument());
+  expect(observed.apiRequest.mock.calls).toEqual([
+    ["PATCH", "/api/meetings/meeting-1/speakers/speaker-0/attendee", { displayName: "Project room", confirmed: true }],
+  ]);
+  const detail = client.getQueryData<MeetingDetail>(["/api/meetings", "meeting-1"]);
+  expect(detail?.speakers[0].displayName).toBe("Project room");
+  expect(detail?.segments[0].speakerLabel).toBe("Project room");
+  expect(detail?.segments[1].speakerLabel).not.toBe("Project room");
+  expect(screen.getByTestId("edit-meeting-voice-name-profile-0")).toHaveTextContent("Ada");
+});
+
+it("requires a separate decision to rename a saved voice and preserves a rejected draft", async () => {
+  samplePlayers();
+  const field = editName("meeting-voice-name-profile-0");
+  fireEvent.change(field, { target: { value: "Ada Lovelace" } });
+  fireEvent.blur(field);
+  await act(async () => {});
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+  expect(screen.getByText(/future voice matches/i)).toBeVisible();
+  const save = screen.getByRole("button", { name: "Save profile name" });
+  observed.apiRequest.mockRejectedValueOnce(new Error("Secret server path"));
+  fireEvent.click(save);
+  await screen.findByText("Saved voice name was not updated");
+  expect(screen.queryByText(/Secret server path/)).toBeNull();
+  expect(field).toHaveValue("Ada Lovelace");
+  expect(save).toBeEnabled();
+  observed.apiRequest.mockResolvedValueOnce(
+    Response.json({
+      id: "profile-0",
+      displayName: "Ada Lovelace",
+      isNamed: true,
+      updatedAt: "2026-09-10T12:00:00Z",
+    }),
+  );
+  fireEvent.click(save);
+  await waitFor(() => expect(field).not.toBeInTheDocument());
+  expect(observed.apiRequest).toHaveBeenCalledTimes(2);
+  expect(observed.apiRequest).toHaveBeenLastCalledWith("PATCH", "/api/meetings/speaker-profiles/profile-0", {
+    displayName: "Ada Lovelace",
+  });
+  expect(screen.getByTestId("edit-meeting-speaker-name-speaker-0")).toHaveTextContent("Ada");
+  expect(screen.getByTestId("edit-meeting-voice-name-profile-0")).toHaveTextContent("Ada Lovelace");
+});
+
+it("cancels a name edit before closing the speaker panel and ends its preview on close", async () => {
+  const { savedButtons, samples } = samplePlayers();
+  const field = editName("meeting-speaker-name-speaker-0");
+  fireEvent.change(field, { target: { value: "Draft" } });
+  fireEvent.keyDown(field, { key: "Escape" });
+  const button = screen.getByTestId("edit-meeting-speaker-name-speaker-0");
+  expect(button).toHaveFocus();
+  expect(button).toHaveTextContent("Ada");
+  fireEvent.click(savedButtons[0]);
+  fireEvent.keyDown(savedButtons[0], { key: "Escape" });
+  expect(screen.getByRole("button", { name: "Speaker names and samples" })).toHaveFocus();
+  expect(samples[0].pause).toHaveBeenCalledOnce();
+  expect(samples[0].hasAttribute("src")).toBe(false);
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+});
 
 it("releases the speaker time limit when the listener seeks manually", async () => {
   const { audio, mixButtons } = samplePlayers();
@@ -747,7 +838,7 @@ it("opens only one of filters and speaker names at a time and returns focus on E
   expect(filter).toHaveAttribute("aria-expanded", "false");
   expect(names).toHaveAttribute("aria-expanded", "true");
   expect(screen.queryByText("Meeting sample")).toBeNull();
-  fireEvent.keyDown(screen.getByTestId("meeting-speaker-name-speaker-1"), { key: "Escape" });
+  fireEvent.keyDown(screen.getByTestId("edit-meeting-speaker-name-speaker-1"), { key: "Escape" });
   expect(names).toHaveFocus();
   expect(names).toHaveAttribute("aria-expanded", "false");
 });

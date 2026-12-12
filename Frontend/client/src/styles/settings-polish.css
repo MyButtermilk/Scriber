@@ -584,3 +584,27 @@
   display: block;
   overflow: visible;
 }
+
+.settings-voice-row {
+  --meeting-quiet: hsl(var(--muted-foreground));
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.625rem;
+  flex-wrap: wrap;
+  border: 1px solid hsl(var(--border));
+  border-radius: 1rem;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+.settings-voice-row .meeting-edit-name:not([data-editing]) {
+  flex: 1 1 11rem;
+}
+.settings-voice-row .meeting-edit-name > button {
+  justify-content: space-between;
+  width: 100%;
+  gap: 0.75rem;
+}
+.settings-voice-row + .meeting-merge-voices {
+  border-top: 1px solid hsl(var(--border));
+}

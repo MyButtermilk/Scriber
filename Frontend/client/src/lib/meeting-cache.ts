@@ -1,5 +1,6 @@
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { REST_API_VERSION } from "./api-types";
+import { applySpeakerAssignmentConfirmation } from "./meeting-speaker-assignments";
 import type {
   MeetingActionItem,
   MeetingCapabilities,
@@ -7,11 +8,14 @@ import type {
   MeetingNote,
   MeetingProcessingProgress,
   MeetingSegment,
+  MeetingSpeakerAssignmentConfirmationResponse,
   MeetingSpeakerAssignmentsResponse,
   MeetingState,
   MeetingSummary,
   MeetingsResponse,
   MeetingTranscriptCheckpoint,
+  SpeakerProfilesResponse,
+  SpeakerProfileSummary,
 } from "@/lib/api-types";
 
 const ACTIVE_MEETING_STATES = new Set<MeetingState>([
@@ -312,13 +316,13 @@ export function applyMeetingNoteEvent(queryClient: QueryClient, meetingId: strin
   });
 }
 
-/** Keep the transcript and assignment card in sync after an inline speaker rename. */
-export function applyMeetingSpeakerName(
+/** Only the confirmed name applies to this meeting. Keep the durable voice and all other suggestions intact. */
+export function applyMeetingSpeakerAssignment(
   queryClient: QueryClient,
   meetingId: string,
-  speakerId: string,
-  displayName: string,
+  response: MeetingSpeakerAssignmentConfirmationResponse,
 ): void {
+  const { speakerId, displayName, source } = response.assignment;
   queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) =>
     current
       ? {
@@ -328,7 +332,7 @@ export function applyMeetingSpeakerName(
               ? {
                   ...speaker,
                   displayName,
-                  displayNameSource: "manual",
+                  displayNameSource: source ? "manual" : speaker.label === displayName ? "anonymous" : "profile",
                 }
               : speaker,
           ),
@@ -353,39 +357,72 @@ export function applyMeetingSpeakerName(
   );
   queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
     ["/api/meetings", meetingId, "speaker-assignments"],
-    (current) =>
-      current
-        ? {
-            ...current,
-            items: current.items.map((item) =>
-              item.speakerId === speakerId
-                ? {
-                    ...item,
-                    currentDisplayName: displayName,
-                    // The backend treats a manual rename as a new identity decision: it
-                    // clears the confirmed Outlook participant link and renames a linked
-                    // Voice Library profile. Cached suggestions were derived from the old
-                    // identity, so none of them are safe to keep for this speaker.
-                    confirmedAttendee: null,
-                    confirmedCustomName: null,
-                    participantLinkSource: "",
-                    profileMatch: item.profileMatch
-                      ? {
-                          ...item.profileMatch,
-                          displayName,
-                        }
-                      : null,
-                    suggestions: [],
-                  }
-                : item,
-            ),
-          }
-        : current,
+    (current) => applySpeakerAssignmentConfirmation(current, response),
   );
+  void queryClient.invalidateQueries({ queryKey: ["/api/meetings", meetingId, "email-preview"], exact: true });
+  // Clearing an alias may restore a durable profile or an anonymous label.
+  if (!source) void refreshMeetingDetail(queryClient, meetingId);
+}
+
+export type SavedVoiceName = Pick<SpeakerProfileSummary, "id" | "displayName" | "isNamed" | "updatedAt">;
+
+/** A library rename affects automatic matches, never a manually assigned meeting name. */
+export function applySavedVoiceName(client: QueryClient, profile: SavedVoiceName) {
+  const profiles = ["/api/meetings/speaker-profiles"];
+  client.setQueryData<SpeakerProfilesResponse>(
+    profiles,
+    (current) =>
+      current && {
+        ...current,
+        items: current.items.map((item) =>
+          item.id === profile.id
+            ? {
+                ...item,
+                displayName: profile.displayName,
+                isNamed: profile.isNamed,
+                updatedAt: profile.updatedAt,
+              }
+            : item,
+        ),
+      },
+  );
+  client.setQueriesData<MeetingSpeakerAssignmentsResponse>(
+    { predicate: ({ queryKey: key }) => key[0] === "/api/meetings" && key[2] === "speaker-assignments" },
+    (current) =>
+      current && {
+        ...current,
+        items: current.items.map((item) => {
+          if (item.profileId !== profile.id && item.profileMatch?.profileId !== profile.id) return item;
+          return {
+            ...item,
+            profileDisplayName: profile.displayName,
+            profileIsNamed: profile.isNamed,
+            profileMatch:
+              item.profileMatch?.profileId === profile.id
+                ? { ...item.profileMatch, displayName: profile.displayName }
+                : item.profileMatch,
+          };
+        }),
+      },
+  );
+  // The backend owns match thresholds. Reload only linked meeting details so
+  // unrelated, one-off speaker suggestions survive this change.
+  void client.invalidateQueries({
+    predicate: ({ queryKey: key, state }) =>
+      key[0] === "/api/meetings" &&
+      key.length === 2 &&
+      Boolean((state.data as MeetingDetail | undefined)?.speakers?.some((s) => s.profileId === profile.id)),
+  });
+  void client.invalidateQueries({ queryKey: profiles, exact: true });
 }
 
 /** A split invalidates the local match, but preserves unrelated paid suggestions. */
-export function applyMeetingSpeakerProfileSplit(queryClient: QueryClient, meetingId: string, speakerId: string): void {
+export function applyMeetingSpeakerProfileSplit(
+  queryClient: QueryClient,
+  meetingId: string,
+  speakerId: string,
+  newProfileId: string,
+): void {
   queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
     ["/api/meetings", meetingId, "speaker-assignments"],
     (current) =>
@@ -396,7 +433,11 @@ export function applyMeetingSpeakerProfileSplit(queryClient: QueryClient, meetin
               item.speakerId === speakerId
                 ? {
                     ...item,
+                    profileId: newProfileId,
+                    profileDisplayName: null,
+                    profileIsNamed: false,
                     profileMatch: null,
+                    suggestions: item.suggestions.filter((suggestion) => suggestion.source !== "voice_profile"),
                   }
                 : item,
             ),

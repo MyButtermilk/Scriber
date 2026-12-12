@@ -324,7 +324,7 @@ class FrontendSmokeBackend:
         app.router.add_put("/api/meetings/{meeting_id}/notes", self.meeting_note)
         app.router.add_post("/api/meetings/{meeting_id}/notes", self.meeting_note)
         app.router.add_patch("/api/meetings/{meeting_id}/action-items/{item_id}", self.meeting_action_item)
-        app.router.add_patch("/api/meetings/{meeting_id}/speakers/{speaker_id}", self.meeting_speaker)
+        app.router.add_patch("/api/meetings/{meeting_id}/speakers/{speaker_id}/attendee", self.meeting_speaker)
         app.router.add_patch("/api/meetings/{meeting_id}/segments/{segment_id}", self.meeting_segment_edit)
         app.router.add_post("/api/meetings/{meeting_id}/segments/{segment_id}/undo", self.meeting_segment_undo)
         app.router.add_get("/api/meetings/{meeting_id}/export/{format}", self.meeting_export)
@@ -1002,6 +1002,38 @@ class FrontendSmokeBackend:
         meeting["transcriptionMode"] = "live_final"
         meeting["segments"][0]["text"] = "Wir können die fertigen Entwürfe am Freitag vorstellen."
         meeting["segments"][1]["text"] = "Das passt. Ich reserviere den Raum für 10 Uhr und schicke die Einladung."
+        if meeting_id in {"example-speakers", "example-people"}:
+            meeting["captureMetadata"]["calendarEvent"] = None
+            speakers = meeting["speakers"]
+            speakers[0]["profileId"] = "profile-smoke-a"
+            speakers.append(
+                {
+                    **speakers[1],
+                    "id": "speaker-smoke-3",
+                    "label": "Speaker 3",
+                    "profileId": None,
+                    "displayName": "Konferenzraum Verwaltung und Gebäudetechnik",
+                    "participantLinkSource": "custom_name",
+                    "displayNameSource": "manual",
+                }
+            )
+            if meeting_id == "example-people":
+                meeting["captureMetadata"]["calendarEvent"] = {
+                    "subject": "Büroplanung",
+                    "organizer": {"name": "Marlene Schuster", "participantId": "host", "address": "host@example.com"},
+                    "participants": [
+                        {"name": "Grace Hopper", "participantId": "guest", "address": "person@example.com"},
+                        {
+                            "name": "Julia Weber-Hoffmann von der Planungsgruppe",
+                            "participantId": "optional",
+                            "address": "julia.weber-hoffmann@example.com",
+                            "type": "optional",
+                        },
+                        {"name": "Room", "participantId": "room", "address": "room@example.com", "type": "resource"},
+                    ],
+                    "start_at": meeting["startedAt"],
+                    "end_at": meeting["endedAt"],
+                }
         if meeting_id == "example-long":
             base = meeting["segments"]
             meeting["segments"] = [
@@ -1252,9 +1284,28 @@ class FrontendSmokeBackend:
         payload = await request.json()
         assert self.meeting is not None
         speaker = next(value for value in self.meeting["speakers"] if value["id"] == request.match_info["speaker_id"])
-        speaker["displayName"] = str(payload.get("displayName") or speaker["displayName"])
+        if payload.get("confirmed") is not True or set(payload) != {"confirmed", "displayName"}:
+            return web.json_response({"message": "Expected a confirmed local label"}, status=400)
+        name = " ".join(payload["displayName"].split())
+        speaker.update(displayName=name, displayNameSource="manual", participantLinkSource="custom_name")
+        for segment in self.meeting["segments"]:
+            if segment["speakerId"] == speaker["id"]:
+                segment["speakerLabel"] = name
         self.meeting_requests.append("speaker")
-        return web.json_response({"apiVersion": "1", "success": True})
+        return web.json_response(
+            {
+                "apiVersion": "1",
+                "requiresConfirmation": False,
+                "assignment": {
+                    "speakerId": speaker["id"],
+                    "displayName": name,
+                    "customDisplayName": name,
+                    "source": "custom_name",
+                    "confirmedAttendee": None,
+                    "confirmedAt": datetime.now(UTC).isoformat(),
+                },
+            }
+        )
 
     async def meeting_speaker_assignments(self, request: web.Request) -> web.Response:
         if not self.meeting or request.match_info["meeting_id"] != self.meeting["id"]:
@@ -1265,24 +1316,46 @@ class FrontendSmokeBackend:
                 "speakerLabel": speaker["label"],
                 "currentDisplayName": speaker["displayName"],
                 "sourceHint": speaker["sourceHint"],
-                "profileId": None,
+                "profileId": speaker["profileId"],
                 "profileDisplayName": None,
                 "profileIsNamed": False,
                 "profileMatch": None,
                 "suggestions": [],
                 "confirmedAttendee": None,
-                "confirmedCustomName": None,
-                "participantLinkSource": "",
+                "confirmedCustomName": speaker["displayName"]
+                if speaker.get("participantLinkSource") == "custom_name"
+                else None,
+                "participantLinkSource": speaker.get("participantLinkSource", ""),
             }
             for speaker in self.meeting["speakers"]
         ]
+        calendar_event = self.meeting["captureMetadata"].get("calendarEvent")
+        if self.meeting["id"] in {"example-people", "example-speakers"}:
+            for index in range(2):
+                profile = self.speaker_profiles[index]
+                items[index].update(profileDisplayName=profile["displayName"], profileIsNamed=profile["isNamed"])
+            items[1]["profileMatch"] = {
+                "profileId": "profile-smoke-b",
+                "displayName": "Grace Hopper",
+                "confidence": 0.92,
+                "evidenceCount": 4,
+            }
+            if calendar_event:
+                items[1]["suggestions"] = [
+                    {
+                        "attendee": calendar_event["participants"][0],
+                        "source": "voice_profile",
+                        "confidence": 0.92,
+                        "reason": "",
+                    }
+                ]
         return web.json_response(
             {
                 "apiVersion": "1",
-                "calendarEvent": self.meeting["captureMetadata"].get("calendarEvent"),
+                "calendarEvent": calendar_event,
                 "items": items,
                 "requiresConfirmation": True,
-                "llmSuggestionAvailable": False,
+                "llmSuggestionAvailable": self.meeting["id"] == "example-people",
                 "llmModel": "synthetic",
             }
         )
@@ -4278,22 +4351,56 @@ async def exercise_meeting_end_to_end(
 })()
 """,
     )
-    speaker_changed = await cdp.evaluate(
-        r"""
-(() => {
-  const input = document.querySelector('[data-testid="meeting-speaker-name-speaker-smoke-1"]');
-  if (!input) return { ok: false, reason: 'missing speaker rename control' };
-  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  valueSetter.call(input, 'Alex Morgan');
-  input.dispatchEvent(new Event('input', { bubbles: true }));
-  input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
-  return { ok: true };
-})()
-""",
-        timeout=5,
+    # The source name and the durable voice are deliberately different.
+    # Losing focus must never confirm either change.
+    local_name = "meeting-speaker-name-speaker-smoke-2"
+    profile_writes = backend.meeting_requests.count("speaker-profile-rename")
+    local_writes = backend.meeting_requests.count("speaker")
+    await click_visible_target(
+        cdp, label="edit-local-speaker", selector=f'[data-testid="edit-{local_name}"]', timeout_sec=timeout_sec
     )
-    if not speaker_changed or not speaker_changed.get("ok"):
-        raise RuntimeError(f"Could not rename meeting speaker: {speaker_changed}")
+    await wait_for_interaction_state(
+        cdp,
+        label="local-name-selected",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const field = document.activeElement;
+      return {{ok: field?.dataset.testid === '{local_name}' && field.selectionStart === 0 && field.selectionEnd === field.value.length}};
+    }})()""",
+    )
+    await cdp.call("Input.insertText", {"text": "Project   room"}, timeout=5)
+    await press_key(cdp, "Tab", 9)
+    await wait_for_interaction_state(
+        cdp,
+        label="local-name-before-save",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const field = document.querySelector('[data-testid="{local_name}"]');
+      return {{ok: field?.value === 'Project   room' && document.activeElement !== field}};
+    }})()""",
+    )
+    if screenshot_dir:
+        await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-name-edit", reset_scroll=False)
+    if backend.meeting_requests.count("speaker") != local_writes:
+        raise RuntimeError("Meeting name was saved on blur")
+    await click_visible_target(
+        cdp, label="save-meeting-only-name", selector=".meeting-name-form button[type=submit]", timeout_sec=timeout_sec
+    )
+    local_assignment = await wait_for_interaction_state(
+        cdp,
+        label="speaker-alias-and-voice",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const button = document.querySelector('[data-testid="edit-{local_name}"]');
+      const profile = document.querySelector('[data-testid="edit-meeting-voice-name-profile-smoke-b"]');
+      const transcript = document.querySelector('button[data-speaker-id="speaker-smoke-2"]');
+      return {{ok: button?.innerText.trim() === 'Project room' && profile?.innerText.trim() === 'Grace Hopper'
+        && transcript?.innerText.trim() === 'Project room', stableVoice:profile?.innerText.trim() === 'Grace Hopper',
+        nameUpdated: transcript?.innerText.trim() === 'Project room', focusReturned:document.activeElement === button}};
+    }})()""",
+    )
+    local_assignment["writes"] = backend.meeting_requests.count("speaker") - local_writes
+    local_assignment["profileWrites"] = backend.meeting_requests.count("speaker-profile-rename") - profile_writes
 
     await click_button("Notes")
     note_changed = await cdp.evaluate(
@@ -4682,6 +4789,9 @@ async def exercise_meeting_end_to_end(
         and bool(transcript_seek and transcript_seek.get("ok"))
         and bool(speaker_focus_clicked and speaker_focus_clicked.get("ok"))
         and bool(speaker_assignment_focus and speaker_assignment_focus.get("ok"))
+        and local_assignment["writes"] == 1
+        and local_assignment["profileWrites"] == 0
+        and local_assignment["focusReturned"]
         and bool(speaker_sample_clicked and speaker_sample_clicked.get("ok"))
         and bool(speaker_sample_playback and speaker_sample_playback.get("ok"))
         and bool(transcript_correction and transcript_correction.get("ok"))
@@ -4711,6 +4821,7 @@ async def exercise_meeting_end_to_end(
         "transcriptSearch": transcript_search,
         "transcriptSeek": transcript_seek,
         "speakerAssignmentFocus": speaker_assignment_focus,
+        "localAssignment": local_assignment,
         "speakerSamplePlayback": speaker_sample_playback,
         "manualPlayback": manual,
         "transcriptCorrection": transcript_correction,
@@ -5206,10 +5317,14 @@ async def exercise_meeting_identity_settings(
     return { ok: false, waiting: 'profile-editor' };
   }
   if (stage === 5) {
-    const input = section.querySelector('input[aria-label="Name saved speaker Speaker a1b2c3"]');
-    const save = Array.from(section.querySelectorAll('button')).find((node) => (node.textContent || '').trim() === 'Save');
+    const input = section.querySelector('[data-testid="meeting-voice-name-profile-smoke-a"]');
+    const save = input?.closest('form')?.querySelector('button[type="submit"]');
     if (!input || !save) return { ok: false, waiting: 'profile-editor-controls' };
-    setNativeValue(input, 'Ada Lovelace');
+    if (input.value !== 'Ada Lovelace') {
+      setNativeValue(input, 'Ada Lovelace');
+      return {ok:false,waiting:'profile-draft'};
+    }
+    if (save.disabled) return {ok:false,waiting:'profile-ready'};
     save.click();
     window.__scriberMeetingIdentityStage = 6;
     return { ok: false, waiting: 'profile-rename' };
@@ -9533,6 +9648,8 @@ LAYOUT_PAGES = {
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
     "/meetings/example-long": "main [data-testid='meeting-detail-stop']",
+    "/meetings/example-speakers": "main [data-testid='meeting-speaker-assignments']",
+    "/meetings/example-people": "main [data-testid='meeting-speaker-assignments']",
 }
 LAYOUT_HEIGHTS = {320: 720, 390: 844, 768: 900, 960: 640, 1024: 768, 1280: 860, 1440: 960, 1920: 1080}
 
@@ -10234,6 +10351,89 @@ async def inspect_connection_states(
     }
 
 
+async def exercise_speaker_confirmation(
+    cdp: CdpClient, output: Path, label: str, *, suggestions: bool, timeout_sec: float
+) -> dict[str, Any]:
+    """Keyboard preview and cancellation. Never submit the paid or permanent action."""
+    if suggestions:
+        trigger = ".meeting-assignment-info button"
+    else:
+        await click_visible_target(
+            cdp, label="expand-voice-merge", selector=".meeting-merge-voices summary", timeout_sec=timeout_sec
+        )
+        await wait_for_interaction_state(
+            cdp,
+            label="choose-two-voices",
+            timeout_sec=timeout_sec,
+            expression="({ok:document.querySelectorAll('.meeting-merge-fields select').length===2})",
+        )
+        for index in (0, 1):
+            await cdp.evaluate(f"document.querySelectorAll('.meeting-merge-fields select')[{index}].focus()")
+            await press_key(cdp, "ArrowDown", 40)
+        trigger = ".meeting-merge-voices > button"
+    await wait_for_interaction_state(
+        cdp,
+        label="available-review",
+        timeout_sec=timeout_sec,
+        expression=f"""(() => {{
+      const button = document.querySelector({json.dumps(trigger)});
+      if(button && !button.disabled) button.focus();
+      return {{ok:button && document.activeElement===button}};
+    }})()""",
+    )
+    await press_key(cdp, "Enter", 13)
+    await wait_for_interaction_state(
+        cdp,
+        label="guard-voice-dialog",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const modal=document.querySelector('[role=alertdialog]');
+          return {ok:modal?.querySelector('button')===document.activeElement,visible:!!modal,
+              active:document.activeElement?.tagName, dialogFocused:modal?.contains(document.activeElement),
+              expanded:document.activeElement?.getAttribute('aria-expanded')};
+        })()""",
+    )
+    result = await cdp.evaluate(r"""(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve=>setTimeout(resolve,300));
+      const dialog=document.querySelector('[role=alertdialog]');
+      const buttons=[...dialog.querySelectorAll('button')];
+      const rect=dialog.getBoundingClientRect();
+      const bounds=rect.left>=0 && rect.right<=innerWidth+1 && rect.top>=0 && rect.bottom<=innerHeight+1;
+      const visible=buttons.every(button=>{
+        const r=button.getBoundingClientRect();
+        return r.height>=32 && r.left>=rect.left && r.right<=rect.right+1 && button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      });
+      const copy=dialog.innerText;
+      const review=copy.includes('synthetic') ? !copy.includes('@') :
+        copy.includes('Speaker a1b2c3') && copy.includes('Grace Hopper') &&
+        copy.indexOf('Grace Hopper')<copy.indexOf('Speaker a1b2c3');
+      return {bounds,visible,review,cancelFocused:document.activeElement===buttons[0],overflow:dialog.scrollWidth-dialog.clientWidth};
+    })()""")
+    await capture_page_screenshot(cdp, output_dir=output, label=label, reset_scroll=False)
+    await press_key(cdp, "Escape", 27)
+    await wait_for_interaction_state(
+        cdp,
+        label="dismiss-voice-review",
+        timeout_sec=timeout_sec,
+        expression=f"""({{
+      ok: !document.querySelector('[role=alertdialog]') && document.activeElement === document.querySelector({json.dumps(trigger)})
+    }})""",
+    )
+    if not suggestions:
+        await click_visible_target(
+            cdp, label="collapse-voice-merge", selector=".meeting-merge-voices summary", timeout_sec=timeout_sec
+        )
+    result["ok"] = (
+        result["bounds"]
+        and result["visible"]
+        and result["review"]
+        and result["cancelFocused"]
+        and result["overflow"] <= 1
+    )
+    return result
+
+
 async def exercise_live_meeting_scroll(
     cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float
 ) -> dict[str, Any]:
@@ -10376,6 +10576,7 @@ async def inspect_layouts(
               text: document.body?.innerText.slice(0, 180)
             }}))()""",
         )
+        speaker_panel = route in {"/meetings/example-speakers", "/meetings/example-people"}
         for width_index, width in enumerate(args.widths):
             last_width = width_index == len(args.widths) - 1
             await cdp.call(
@@ -10387,6 +10588,33 @@ async def inspect_layouts(
                     "deviceScaleFactor": 1,
                 },
             )
+            if speaker_panel and width_index == 0:
+                # The first Tab on a fresh page precedes the click used to open
+                # a disclosure. Checking that Tab afterwards tests a different path.
+                if args.accessibility and not args.layout_end:
+                    initial_focus = await inspect_keyboard(cdp)
+                await click_visible_target(
+                    cdp,
+                    label="review-speaker-assignments",
+                    selector="[data-testid='meeting-speaker-assignments'] > summary",
+                    timeout_sec=args.page_timeout_sec,
+                )
+                await wait_for_interaction_state(
+                    cdp,
+                    label="speaker-assignment-list",
+                    timeout_sec=args.page_timeout_sec,
+                    expression="({ok:document.querySelectorAll('[data-speaker-assignment-id]').length === 3})",
+                )
+            if speaker_panel and not args.layout_end:
+                await cdp.evaluate(r"""(async () => {
+                  await document.fonts.ready;
+                  const list = document.querySelector('[data-testid="meeting-speaker-assignments"]');
+                  list.scrollIntoView({block:'start',behavior:'instant'});
+                  const bar = document.querySelector('main [data-page-intro]');
+                  if(getComputedStyle(bar).position === 'sticky') {
+                    document.querySelector('[data-app-scroll-container]').scrollBy({top:-bar.getBoundingClientRect().height,behavior:'instant'});
+                  }
+                })()""")
             if args.layout_end:
                 await cdp.evaluate(r"""(async () => {
                   await document.fonts.ready;
@@ -10527,6 +10755,28 @@ async def inspect_layouts(
                     and not live["secondBar"]
                     and 0 < live["mounted"] < 40
                 )
+            if speaker_panel and not args.layout_end:
+                positions = await cdp.evaluate(r"""(() => {
+                  const rows = [...document.querySelectorAll('[data-speaker-assignment-id]')];
+                  const top = rows[0], second = rows[1], last=rows[2];
+                  const pick = node=>node.querySelector('[data-speaker-assignment-trigger]');
+                  const identities=rows.map(row=>pick(row)).map(el=>el.tagName);
+                  const clipped=[...document.querySelectorAll('[data-speaker-assignment-id] [role=combobox]>span, [data-speaker-assignment-id] strong')]
+                    .filter(el=>el.scrollWidth>el.clientWidth+1 || el.scrollHeight>el.clientHeight+1);
+                  const bottom = node => Math.round(node.querySelector('button[type=submit]').getBoundingClientRect().bottom);
+                  return {identities,clipped:clipped.length,firstActionBottom:bottom(top),secondActionBottom:bottom(second),
+                    separateClearAction:!last.querySelector('button[type=submit]') && !!last.querySelector('.meeting-assignment-clear')};
+                })()""")
+                state["speakerReview"] = positions
+                has_people = route.endswith("-people")
+                state["ok"] = (
+                    state["ok"]
+                    and not positions["clipped"]
+                    and positions["separateClearAction"]
+                    and positions["identities"] == ["BUTTON" if has_people else "INPUT"] * 3
+                    and positions["firstActionBottom"] <= state["height"]
+                    and (has_people or positions["secondActionBottom"] <= state["height"])
+                )
             if radii := state["micRadii"]:
                 state["ok"] = (
                     state["ok"]
@@ -10535,7 +10785,10 @@ async def inspect_layouts(
                     and radii["inner"] + radii["padding"] == radii["outer"]
                 )
             state["screenshot"] = await capture_page_screenshot(
-                cdp, output_dir=output, label=f"{slug}-{width}-{args.layout}", reset_scroll=not args.layout_end
+                cdp,
+                output_dir=output,
+                label=f"{slug}-{width}-{args.layout}",
+                reset_scroll=not (args.layout_end or speaker_panel),
             )
             if not args.items and route in {"/", "/file", "/youtube", "/meetings", "/podcasts"}:
                 state["ok"] = state["ok"] and state["emptyLibrary"] and not state["mountedHistoryCards"]
@@ -10553,8 +10806,17 @@ async def inspect_layouts(
                     and report["forcedColors"] == (args.accessibility == "contrast")
                 )
                 if last_width and not args.layout_end:
-                    state["keyboard"] = await inspect_keyboard(cdp)
+                    state["keyboard"] = initial_focus if speaker_panel else await inspect_keyboard(cdp)
                     state["ok"] = state["ok"] and state["keyboard"]["ok"]
+            if speaker_panel and (width_index == 0 or last_width) and not args.layout_end:
+                state["speakerConfirmation"] = await exercise_speaker_confirmation(
+                    cdp,
+                    output,
+                    f"{slug}-review-{width}-{args.layout}",
+                    suggestions=route.endswith("-people"),
+                    timeout_sec=args.page_timeout_sec,
+                )
+                state["ok"] = state["ok"] and state["speakerConfirmation"]["ok"]
             if route == "/meetings/example-long" and last_width and not (args.accessibility or args.layout_end):
                 state["liveReading"] = await exercise_live_meeting_scroll(cdp, backend, args.page_timeout_sec)
                 state["ok"] = state["ok"] and state["liveReading"]["ok"]

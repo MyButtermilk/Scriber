@@ -618,7 +618,11 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
     client = REPO_ROOT / "Frontend" / "client" / "src"
     settings = _settings_sources()
     meetings = _meetings_sources()
-    assignments = (client / "components" / "meeting" / "SpeakerAttendeeAssignments.tsx").read_text(encoding="utf-8")
+    meeting = client / "components" / "meeting"
+    assignments = (meeting / "SpeakerAttendeeAssignments.tsx").read_text(encoding="utf-8")
+    speaker = (meeting / "SpeakerAssignmentRow.tsx").read_text(encoding="utf-8")
+    confirm = (meeting / "useSpeakerAssignment.ts").read_text(encoding="utf-8")
+    editor = (meeting / "SpeakerNameControl.tsx").read_text(encoding="utf-8")
 
     assert "outlookDisconnectOpen" in settings
     assert "Disconnect Outlook?" in settings
@@ -631,15 +635,19 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
 
     assert "<SpeakerAttendeeAssignments" in meetings
     assert "speaker-assignments/suggest" in assignments
-    assert "confirmed: true" in assignments
-    assert "participantId" in assignments
-    assert "suggestionSource" in assignments
+    assert "useSpeakerAssignment(" in speaker and "useSpeakerAssignment(" in editor
+    assert "onBlur" not in editor
+    assert "confirmed: true" in confirm
+    assert "/speakers/${speakerId}/attendee" in confirm
+    assert "participantId" in confirm and "suggestionSource" in confirm
+    assert "Save profile name" in editor and "Save name" in editor
     assert 'contact.type === "resource"' in assignments
-    assert "declined invitation" in assignments
+    assert "declined invitation" in speaker
     assert "Saved voice and account matches run first on this device." in assignments
     assert "Outlook email addresses are not sent." in assignments
     assert "Every suggestion stays unconfirmed until you approve it." in assignments
-    assert "Confirmed mappings improve speaker names in the transcript." in assignments
+    assert "Only people from the calendar event can receive an email." in assignments
+    assert "provider may charge" in assignments and "Request suggestions" in assignments
 
 
 def test_meeting_workspace_guards_async_state_and_touch_delete_controls() -> None:

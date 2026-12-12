@@ -532,12 +532,8 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
           onPlaySpeaker={ctrl.playSpeakerSnippet}
           playingSpeakerId={ctrl.sample?.speakerId}
           focusRequest={ctrl.speakerAssignmentRequest}
-          onAssignmentsChanged={() => {
-            void ctrl.queryClient.invalidateQueries({
-              queryKey: ["/api/meetings", detail.id],
-              exact: true,
-            });
-          }}
+          genericNames={genericSpeakerNames}
+          onStopSample={ctrl.stopSample}
         />
       )}
 

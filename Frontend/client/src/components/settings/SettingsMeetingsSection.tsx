@@ -14,7 +14,9 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { useIsMutating } from "@tanstack/react-query";
+import { SpeakerNameControl } from "@/components/meeting/SpeakerNameControl";
+import { VoiceProfileMerge } from "@/components/meeting/VoiceProfileMerge";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
@@ -49,15 +51,11 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
     speakerDiarizationFallbackEnabled,
     diarizationComponent,
     voiceprintLibraryOptIn,
-    mergeTargetProfileId,
-    mergeSourceProfileId,
-    speakerProfileName,
     voiceLibraryDeletePending,
     playingSpeakerProfileId,
     speakerProfilesQuery,
     speakerModelQuery,
     outlookQuery,
-    speakerProfileMutation,
     speakerModelMutation,
     outlookMutation,
     outlookCredentialStatusUnavailable,
@@ -67,6 +65,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
     formatTimestamp,
     updateMeetingPreferences,
   } = ctrl;
+  const changingVoice = useIsMutating({ mutationKey: ["/api/meetings/speaker-profiles"] }) > 0;
 
   return (
     <SectionPanel
@@ -523,7 +522,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                       size="sm"
                       variant="ghost"
                       className="text-destructive hover:text-destructive"
-                      disabled={voiceLibraryDeletePending || speakerProfileMutation.isPending}
+                      disabled={voiceLibraryDeletePending || changingVoice}
                       onClick={() => ctrl.setVoiceLibraryDeleteOpen(true)}
                     >
                       <Trash2 className="mr-1.5 h-3.5 w-3.5" />
@@ -638,75 +637,30 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               </p>
             )}
             {speakerProfilesQuery.data?.items.map((profile) => (
-              <div
-                key={profile.id}
-                className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border px-2.5 py-2"
-              >
-                {ctrl.editingSpeakerProfileId === profile.id ? (
-                  <Input
-                    autoFocus
-                    value={speakerProfileName}
-                    onChange={(event) => ctrl.setSpeakerProfileName(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && speakerProfileName.trim())
-                        speakerProfileMutation.mutate({
-                          action: "rename",
-                          id: profile.id,
-                          displayName: speakerProfileName,
-                        });
-                      if (event.key === "Escape") ctrl.setEditingSpeakerProfileId("");
-                    }}
-                    className="h-8 min-w-0 flex-1 text-xs"
-                    aria-label={t("Name saved speaker {{name}}", { name: profile.displayName })}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className="min-w-0 flex-1 rounded-md px-1 py-0.5 text-left transition-transform duration-150 active:scale-[0.98]"
-                    onClick={() => {
-                      ctrl.setEditingSpeakerProfileId(profile.id);
-                      ctrl.setSpeakerProfileName(profile.displayName);
-                    }}
-                    title={t("Rename saved speaker")}
-                  >
-                    <span className="block truncate text-xs font-semibold text-foreground">{profile.displayName}</span>
-                    <span className="block text-ui-micro text-muted-foreground">
-                      {profile.enrolled
-                        ? t(
-                            profile.sampleCount === 1
-                              ? "Named voice sample saved. {{count}} sample total."
-                              : "Named voice sample saved. {{count}} samples total.",
-                            { count: formatNumber(profile.sampleCount) },
-                          )
-                        : t(
-                            profile.sampleCount === 1
-                              ? profile.isNamed
-                                ? "{{count}} meeting match. Name saved."
-                                : "{{count}} meeting match. Choose a name."
-                              : profile.isNamed
-                                ? "{{count}} meeting matches. Name saved."
-                                : "{{count}} meeting matches. Choose a name.",
-                            { count: formatNumber(profile.sampleCount) },
-                          )}
-                    </span>
-                  </button>
-                )}
-                {ctrl.editingSpeakerProfileId === profile.id && (
-                  <Button
-                    size="sm"
-                    className="h-8"
-                    disabled={!speakerProfileName.trim() || speakerProfileMutation.isPending}
-                    onClick={() =>
-                      speakerProfileMutation.mutate({
-                        action: "rename",
-                        id: profile.id,
-                        displayName: speakerProfileName,
-                      })
-                    }
-                  >
-                    {t("Save")}
-                  </Button>
-                )}
+              <div key={profile.id} className="settings-voice-row">
+                <SpeakerNameControl
+                  name={profile.displayName}
+                  profileId={profile.id}
+                  description={
+                    profile.enrolled
+                      ? t(
+                          profile.sampleCount === 1
+                            ? "Named voice sample saved. {{count}} sample total."
+                            : "Named voice sample saved. {{count}} samples total.",
+                          { count: formatNumber(profile.sampleCount) },
+                        )
+                      : t(
+                          profile.sampleCount === 1
+                            ? profile.isNamed
+                              ? "{{count}} meeting match. Name saved."
+                              : "{{count}} meeting match. Choose a name."
+                            : profile.isNamed
+                              ? "{{count}} meeting matches. Name saved."
+                              : "{{count}} meeting matches. Choose a name.",
+                          { count: formatNumber(profile.sampleCount) },
+                        )
+                  }
+                />
                 {profile.preview ? (
                   <Button
                     type="button"
@@ -741,7 +695,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                   size="icon"
                   variant="ghost"
                   className="h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive active:scale-[0.96]"
-                  disabled={speakerProfileMutation.isPending || voiceLibraryDeletePending}
+                  disabled={changingVoice || voiceLibraryDeletePending}
                   onClick={() => ctrl.setSpeakerProfilePendingDelete({ id: profile.id, name: profile.displayName })}
                   aria-label={t("Delete saved speaker {{name}}", { name: profile.displayName })}
                 >
@@ -749,59 +703,15 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 </Button>
               </div>
             ))}
-            {(speakerProfilesQuery.data?.items.length ?? 0) >= 2 && (
-              <div className="rounded-lg border border-border p-3">
-                <p className="text-xs font-semibold text-foreground">{t("Merge duplicate speakers")}</p>
-                <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
-                  {t("Keep the correct speaker and merge the duplicate into it.")}
-                </p>
-                <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
-                  <Select value={mergeTargetProfileId} onValueChange={ctrl.setMergeTargetProfileId}>
-                    <SelectTrigger className="h-9 min-w-0 text-xs" aria-label={t("Saved speaker to keep")}>
-                      <SelectValue placeholder={t("Keep speaker…")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {speakerProfilesQuery.data?.items.map((profile) => (
-                        <SelectItem key={profile.id} value={profile.id}>
-                          {profile.displayName}, {formatNumber(profile.sampleCount)}{" "}
-                          {profile.sampleCount === 1 ? t("sample") : t("samples")}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Select value={mergeSourceProfileId} onValueChange={ctrl.setMergeSourceProfileId}>
-                    <SelectTrigger className="h-9 min-w-0 text-xs" aria-label={t("Duplicate saved speaker")}>
-                      <SelectValue placeholder={t("Merge duplicate…")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {speakerProfilesQuery.data?.items
-                        .filter((profile) => profile.id !== mergeTargetProfileId)
-                        .map((profile) => (
-                          <SelectItem key={profile.id} value={profile.id}>
-                            {profile.displayName}, {formatNumber(profile.sampleCount)}{" "}
-                            {profile.sampleCount === 1 ? t("sample") : t("samples")}
-                          </SelectItem>
-                        ))}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-9 sm:col-span-2"
-                    disabled={
-                      !mergeTargetProfileId ||
-                      !mergeSourceProfileId ||
-                      mergeTargetProfileId === mergeSourceProfileId ||
-                      ctrl.mergeProfilesMutation.isPending
-                    }
-                    onClick={() => ctrl.mergeProfilesMutation.mutate()}
-                  >
-                    {t("Merge speakers")}
-                  </Button>
-                </div>
-              </div>
-            )}
+            <VoiceProfileMerge
+              options={(speakerProfilesQuery.data?.items ?? []).map((profile) => ({
+                profileId: profile.id,
+                displayName: profile.displayName,
+                speakerLabel:
+                  formatNumber(profile.sampleCount) + " " + (profile.sampleCount === 1 ? t("sample") : t("samples")),
+                isNamed: profile.isNamed,
+              }))}
+            />
           </div>
         </SettingsSubsection>
 
