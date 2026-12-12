@@ -32,26 +32,6 @@
   }
 }
 
-.transcript-detail-header-shell {
-  background: transparent;
-  box-shadow: none;
-}
-
-.transcript-detail-header-sticky {
-  background: hsl(var(--background));
-  pointer-events: none;
-}
-
-.transcript-detail-header-shell {
-  width: 100%;
-  max-width: 1040px;
-  margin-inline: auto;
-  padding: 0.625rem 0;
-  border: 0;
-  border-radius: 0;
-  pointer-events: auto;
-}
-
 .section-count-badge {
   background: hsl(var(--foreground) / 0.05);
   box-shadow: inset 0 0 0 1px hsl(var(--foreground) / 0.06);

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useMediaQuery } from "./use-media-query";
 
 // A notebook-sized window and a maximized desktop can have different preferences.
 const NARROW_SIDEBAR = "(max-width: 1079px)";
@@ -18,22 +19,13 @@ function readCollapsed(narrow: boolean) {
 }
 
 export function useSidebar() {
-  const [narrow, setNarrow] = useState(() => window.matchMedia?.(NARROW_SIDEBAR)?.matches ?? false);
+  const narrow = useMediaQuery(NARROW_SIDEBAR);
   const [preferences, setPreferences] = useState(() => ({
     narrow: readCollapsed(true),
     wide: readCollapsed(false),
   }));
   const size = narrow ? "narrow" : "wide";
   const collapsed = preferences[size];
-
-  useEffect(() => {
-    const query = window.matchMedia?.(NARROW_SIDEBAR);
-    if (!query) return;
-    const sync = () => setNarrow(query.matches);
-    sync();
-    query.addEventListener("change", sync);
-    return () => query.removeEventListener("change", sync);
-  }, []);
 
   function toggle() {
     setPreferences({ ...preferences, [size]: !collapsed });

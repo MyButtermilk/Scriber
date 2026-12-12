@@ -294,6 +294,8 @@ export const transcriptionTranslations = {
   "Failed to stop": "Beenden fehlgeschlagen",
   "Failed to stop task.": "Die Aufgabe konnte nicht beendet werden.",
   "Go back": "Zurück",
+  "Compare summary and transcript": "Zusammenfassung und Transkript vergleichen",
+  "Side by side": "Nebeneinander",
   "Loading…": "Wird geladen …",
   "No source URL is available for this transcript.": "Für dieses Transkript ist keine Quell-URL verfügbar.",
   "No summary yet. Select “Summarize” in the header to generate one.":

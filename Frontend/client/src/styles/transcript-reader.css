@@ -1,0 +1,262 @@
+.transcript-detail-page {
+  --reader-padding: clamp(1rem, 3.1vw, 3.25rem);
+}
+.transcript-detail-header-sticky {
+  background: hsl(var(--background));
+  padding: 1.25rem var(--reader-padding) 1rem;
+}
+.transcript-detail-header-shell,
+.transcript-detail-shell {
+  width: 100%;
+  max-width: 1040px;
+  margin-inline: auto;
+}
+.transcript-detail-scroll {
+  padding: 0 var(--reader-padding) 1.5rem;
+}
+.reader-toolbar,
+.reader-origin,
+.reader-actions,
+.reader-origin a,
+.reader-metadata,
+.reader-metadata > span {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.reader-toolbar,
+.reader-actions {
+  flex-wrap: wrap;
+}
+.reader-actions {
+  margin-left: auto;
+  justify-content: flex-end;
+}
+.reader-origin {
+  gap: 1rem;
+}
+.reader-origin a {
+  font-size: var(--font-size-ui-body);
+  font-weight: 550;
+  padding: 0.5rem;
+  margin-left: -0.5rem;
+  border-radius: 0.5rem;
+  color: hsl(var(--primary));
+  min-height: 2.5rem;
+  white-space: nowrap;
+}
+.reader-origin a:hover,
+.reader-compare[aria-pressed="true"] {
+  background: hsl(var(--primary) / 0.09);
+  color: hsl(var(--primary));
+}
+.reader-compare[aria-pressed="true"] {
+  border-color: hsl(var(--primary) / 0.6);
+}
+.reader-metadata {
+  flex-wrap: wrap;
+  column-gap: 1rem;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-ui-caption);
+  font-variant-numeric: tabular-nums;
+}
+.reader-origin .reader-metadata {
+  border-left: 1px solid hsl(var(--border));
+  padding-left: 1rem;
+}
+.reader-title {
+  font-size: clamp(1.25rem, 1.9vw, 1.75rem);
+  line-height: 1.3;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.transcript-detail-header-shell .reader-title {
+  margin-top: 0.875rem;
+  max-height: min(8rem, 22dvh);
+  overflow: auto;
+}
+.transcript-detail-header-shell [data-transcript-find-bar] {
+  margin-top: 0.75rem;
+  width: min(30rem, 100%);
+  border-radius: 0.75rem;
+  background: hsl(var(--card));
+  border: 1px solid hsl(var(--border));
+  box-shadow: var(--surface-shadow);
+  padding: 0.25rem 0.25rem 0.25rem 0.75rem;
+  height: auto;
+}
+.transcript-detail-header-shell [data-transcript-find-bar]:focus-within {
+  border-color: hsl(var(--primary));
+  box-shadow: 0 0 0 3px hsl(var(--primary) / 0.09);
+}
+[data-transcript-find-bar] input {
+  flex: 1;
+}
+[data-transcript-find-bar] button {
+  min-width: 2rem;
+  min-height: 2rem;
+}
+.transcript-detail-accordion {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+.transcript-detail-accordion > .neu-recording-row {
+  min-width: 0;
+  container: reader / inline-size;
+}
+[data-transcript-section-header] {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0 0.5rem 0 0;
+  min-height: 3.375rem;
+}
+[data-transcript-section-header] > h3 {
+  flex: 1;
+  min-width: 0;
+}
+[data-transcript-section-header] > h3 button {
+  min-width: 0;
+  padding: 1rem;
+  gap: 0.75rem;
+  justify-content: flex-start;
+  line-height: 1.4;
+  border-radius: 1rem;
+}
+[data-transcript-section-header] > h3 button:hover {
+  text-decoration: none;
+  color: hsl(var(--primary));
+}
+[data-transcript-section-header] > h3 button:focus-visible {
+  outline-offset: -3px;
+}
+[data-transcript-section-header] > h3 .t-acc-chevron {
+  order: -1;
+}
+.reader-copy {
+  flex: none;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-ui-caption);
+}
+.reader-copy[data-copied="true"] {
+  color: hsl(var(--primary));
+}
+.transcript-detail-accordion .t-acc-presence[aria-hidden="true"] {
+  display: none;
+}
+
+/* The reader swaps complete documents. Animating their entire grid or blurring
+   the text creates work proportional to the document length on every switch. */
+.transcript-detail-page .transcript-detail-accordion .t-acc-presence :is(.t-acc-panel, .reader-content) {
+  transition: none;
+  filter: none;
+}
+.reader-content {
+  padding: 0.5rem clamp(1rem, 3cqw, 2rem) 2rem;
+}
+.reader-content > :is(.transcript-content, .summary-document) {
+  max-width: 78ch;
+  margin-inline: auto;
+}
+.transcript-content {
+  overflow-wrap: anywhere;
+}
+.transcript-content [data-transcript-timestamp] {
+  color: hsl(var(--muted-foreground));
+}
+@container reader (max-width:31rem) {
+  .reader-copy {
+    width: 2.5rem;
+    padding: 0;
+  }
+  .reader-copy span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    white-space: nowrap;
+    clip-path: inset(50%);
+  }
+  [data-transcript-section-header] > h3 button {
+    padding-inline: 0.875rem 0;
+    gap: 0.5rem;
+  }
+}
+@media (max-width: 767px) {
+  .transcript-detail-header-sticky {
+    padding-block: 0.625rem;
+  }
+  .reader-mobile-title {
+    padding: 0.25rem 0 0.375rem;
+  }
+  .reader-mobile-title .reader-metadata {
+    margin-top: 0.5rem;
+  }
+  .reader-toolbar,
+  .reader-actions {
+    gap: 0.25rem;
+  }
+  .reader-toolbar .reader-origin a {
+    padding: 0.5rem;
+    color: hsl(var(--foreground));
+    min-width: 2.5rem;
+    justify-content: center;
+  }
+  .reader-actions button:not([aria-label]) {
+    padding-inline: 0.625rem;
+  }
+  .reader-title {
+    font-size: 1.25rem;
+  }
+  .reader-content {
+    padding-inline: 0.875rem;
+  }
+  .transcript-detail-accordion {
+    gap: 0.75rem;
+  }
+  .transcript-detail-accordion [data-state="open"] {
+    scroll-margin-block-start: 7.5rem;
+  }
+}
+@media (max-width: 500px) {
+  .reader-origin a span {
+    display: none;
+  }
+}
+@media (max-width: 360px) {
+  .reader-jump svg {
+    display: none;
+  }
+  .reader-actions {
+    max-width: calc(100% - 2.5rem);
+  }
+}
+@media (min-width: 1040px) {
+  .transcript-detail-page[data-compare="true"] :is(.transcript-detail-header-shell, .transcript-detail-shell) {
+    max-width: 1320px;
+  }
+  .transcript-detail-page[data-compare="true"] .transcript-detail-accordion {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .transcript-detail-page[data-compare="true"] .transcript-detail-accordion > .neu-recording-row {
+    height: 100%;
+    min-height: 0;
+  }
+}
+@media (max-height: 580px) and (min-width: 768px) {
+  .transcript-detail-header-sticky {
+    padding-block: 0.625rem;
+  }
+  .transcript-detail-header-shell .reader-title {
+    font-size: 1.125rem;
+    margin-top: 0.5rem;
+  }
+  .has-summary-reader .transcript-detail-accordion {
+    min-height: 13rem;
+  }
+}

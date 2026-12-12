@@ -23,7 +23,10 @@ vi.mock("react-markdown", async (importOriginal) => {
 });
 
 vi.mock("@/contexts/WebSocketContext", () => ({ useWebSocketContext: () => ({ isConnected: true }) }));
-vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
+const { readerSize } = vi.hoisted(() => ({ readerSize: { mobile: false } }));
+vi.mock("@/hooks/use-media-query", () => ({
+  useMediaQuery: (query: string) => (query.includes("max-width") ? readerSize.mobile : !readerSize.mobile),
+}));
 const { markPodcastTranscriptRead } = vi.hoisted(() => ({ markPodcastTranscriptRead: vi.fn(async () => {}) }));
 vi.mock("@/lib/podcast-progress", () => ({ markPodcastTranscriptRead }));
 const { saveTranscriptExport, saveTranscriptPdfExport } = vi.hoisted(() => ({
@@ -38,6 +41,7 @@ const { defaultFetch } = vi.hoisted(() => ({
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn(defaultFetch) }));
 // restoreMocks does not reset vi.fn implementations; a test override must not leak.
 beforeEach(() => {
+  readerSize.mobile = false;
   vi.mocked(fetchWithTimeout).mockImplementation(defaultFetch);
 });
 
@@ -179,6 +183,71 @@ describe("completed transcript", () => {
     expect(await screen.findByRole("heading", { name: "Saved summary" })).toBeInTheDocument();
     await waitFor(() => expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true"));
     expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("preserves the active match and focus when a background summary arrives", async () => {
+    const user = userEvent.setup();
+    const record = completed("a", canonicalContent, { summaryStatus: "pending" });
+    const { client, container } = mountRoute({ a: record }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    await user.type(input, "uber{Enter}");
+    const active = () => container.querySelector('mark[data-active="true"]');
+    expect(active()).toHaveTextContent("über");
+    client.setQueryData(["/api/transcripts", "a"], {
+      ...record,
+      summary: "## Just arrived",
+      summaryStatus: "completed",
+    });
+    await screen.findByRole("button", { name: "Copy summary" });
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+    expect(active()).toHaveTextContent("über");
+    expect(input).toHaveFocus();
+  });
+
+  it("compares both documents and restores the previous panels on exit", async () => {
+    const user = userEvent.setup();
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Action points" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Action points" });
+    const compare = screen.getByRole("button", { name: "Side by side" });
+    expect(compare).toHaveAttribute("aria-pressed", "false");
+    await user.click(compare);
+    expect(compare).toHaveAttribute("aria-pressed", "true");
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true");
+    await user.click(compare);
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+    await user.click(compare);
+    await user.click(sectionTrigger(/^Summary/));
+    expect(compare).toHaveAttribute("aria-pressed", "false");
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("switches directly between the summary and original on small screens", async () => {
+    readerSize.mobile = true;
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Action points" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Action points" });
+    expect(screen.queryByRole("button", { name: "Side by side" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Transcript" }));
+    expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+    pressFind();
+    const jump = screen
+      .getAllByRole("button", { name: "Summary" })
+      .find((button) => !button.hasAttribute("aria-expanded"))!;
+    await user.click(jump);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+    expect(jump).toHaveFocus();
+    pressFind();
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
   });
 
   it("resets page state when navigating to another transcript", async () => {

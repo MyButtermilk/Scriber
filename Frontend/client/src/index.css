@@ -9,6 +9,7 @@
 @import "./styles/controls.css";
 @import "./styles/dropdowns.css";
 @import "./styles/summary-document.css";
+@import "./styles/transcript-reader.css";
 @import "./styles/transitions.css";
 
 @custom-variant dark (&:is(.dark *));

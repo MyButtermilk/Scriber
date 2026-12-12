@@ -2884,12 +2884,72 @@ async def exercise_summary_reading_track(cdp: CdpClient, *, timeout_sec: float) 
         "ok": all(item.get("ok") for item in (initial, wheel, navigation, transcript, restored_page))
         and viewport_restored,
         "viewport": SUMMARY_READING_TRACK_VIEWPORT,
-        "state": {**initial, "wheel": wheel, "navigation": navigation, "transcript": transcript},
+        "state": {
+            **initial,
+            "wheel": wheel,
+            "navigation": navigation,
+            "transcript": transcript,
+        },
         "originalViewport": original_viewport,
         "restoredViewport": restored_viewport,
         "viewportRestored": viewport_restored,
         "pageRestored": bool(restored_page.get("ok")),
     }
+
+
+async def exercise_summary_comparison(
+    cdp: CdpClient, *, timeout_sec: float, screenshot_dir: Path | None
+) -> dict[str, Any]:
+    # Use the restored notebook viewport. Both documents need real, independent
+    # scroll surfaces and the previous accordion choice must survive the round trip.
+    await click_visible_target(
+        cdp, label="compare-documents", selector="button.reader-compare", timeout_sec=timeout_sec
+    )
+    comparison = await wait_for_interaction_state(
+        cdp,
+        label="summary-comparison",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const regions = [...document.querySelectorAll('.transcript-detail-accordion > [data-state="open"] > .t-acc-presence')];
+  const [left, right] = regions.map(node => node.getBoundingClientRect());
+  if (!left || !right) return {ok:false, panels:regions.length};
+  const topDelta = Math.abs(left.top - right.top);
+  const gap = right.left - left.right;
+  const outer = document.querySelector('[data-app-scroll-container]');
+  const styles = regions.map(node => {
+    const content = getComputedStyle(node.querySelector('.reader-content'));
+    return {overflow: getComputedStyle(node).overflowY, filter: content.filter,
+      opacity: content.opacity, overflowX: node.scrollWidth - node.clientWidth};
+  });
+  const independent = styles.every(item => item.overflow === 'auto' && item.overflowX <= 1);
+  const readable = styles.every(item => item.filter === 'none' && item.opacity === '1');
+  return {topDelta, gap, styles, independent, readable, width: left.width, height: left.height,
+    ok: topDelta <= 1 && gap >= 10 && independent && readable && left.width > 330 && right.width > 330
+      && right.right <= innerWidth && left.height > 250 && Math.abs(left.height - right.height) <= 1
+      && outer.scrollHeight - outer.clientHeight <= 1
+      && !!regions[1].querySelector('.transcript-content') && !!regions[0].querySelector('.summary-document')};
+})()
+""",
+    )
+    if screenshot_dir:
+        comparison["screenshot"] = await capture_page_screenshot(
+            cdp, output_dir=screenshot_dir, label="transcript-comparison", reset_scroll=False
+        )
+    await click_visible_target(
+        cdp, label="leave-comparison", selector='button.reader-compare[aria-pressed="true"]', timeout_sec=timeout_sec
+    )
+    await wait_for_interaction_state(
+        cdp,
+        label="summary-restored",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => ({ok: !!document.querySelector('button.reader-compare[aria-pressed="false"]') &&
+             !!document.querySelector('.transcript-summary-panel[data-state="open"]') &&
+             !!document.querySelector('.transcript-detail-accordion > [data-state="closed"]:not(.transcript-summary-panel)')}))()
+""",
+    )
+    return {"name": "summary-comparison", **comparison}
 
 
 async def exercise_dark_boot_shell(
@@ -8967,6 +9027,11 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     interaction_checks.append(
                         await exercise_summary_reading_track(cdp, timeout_sec=args.page_timeout_sec)
                     )
+                    interaction_checks.append(
+                        await exercise_summary_comparison(
+                            cdp, timeout_sec=args.page_timeout_sec, screenshot_dir=screenshot_dir
+                        )
+                    )
                 if interaction_checks:
                     scenario["interactionChecks"] = interaction_checks
                     scenario["ok"] = bool(scenario["ok"]) and all(item.get("ok") for item in interaction_checks)
@@ -9286,7 +9351,8 @@ def build_validate_result(args: argparse.Namespace) -> dict[str, Any]:
                     "originalViewport": {"viewportWidth": 1280, "viewportHeight": 900, "devicePixelRatio": 1},
                     "restoredViewport": {"viewportWidth": 1280, "viewportHeight": 900, "devicePixelRatio": 1},
                     "viewportRestored": True,
-                }
+                },
+                {"name": "summary-comparison", "ok": True},
             ]
             if route == "/transcript/file-00001"
             else [],

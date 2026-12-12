@@ -109,45 +109,22 @@
    TRANSCRIPT SUMMARY DOCUMENT + CONTENTS
    ============================================ */
 
-.transcript-detail-shell {
-  width: 100%;
-  max-width: 1040px;
-  margin-inline: auto;
-}
-
 .transcript-summary-layout,
 .transcript-detail-accordion {
   min-width: 0;
 }
 
 .transcript-summary-layout {
-  /* Warm editorial palette inspired by Anthropic's restrained paper-and-clay language.
-     The model supplies semantics only; these app-owned tokens supply presentation. */
-  --summary-surface: #f7f3ea;
-  --summary-surface-elevated: #fbf8f2;
-  --summary-ink: #292522;
-  --summary-heading: #201d1a;
-  --summary-muted: #625a52;
-  --summary-accent: #b24c2d;
-  --summary-border: #d9cfc2;
-  --summary-soft: #efe5d8;
-  --summary-code: #ece3d7;
-  --summary-stripe: #f1eadf;
-  --summary-shadow: rgb(88 60 42 / 0.11);
-}
-
-.dark .transcript-summary-layout {
-  --summary-surface: #24211e;
-  --summary-surface-elevated: #2b2723;
-  --summary-ink: #ede4d8;
-  --summary-heading: #fff8ee;
-  --summary-muted: #bfb2a3;
-  --summary-accent: #f19a78;
-  --summary-border: #554b42;
-  --summary-soft: #342c27;
-  --summary-code: #302a25;
-  --summary-stripe: #2b2723;
-  --summary-shadow: rgb(5 4 3 / 0.32);
+  --summary-surface: hsl(var(--primary) / 0.045);
+  --summary-surface-elevated: hsl(var(--card));
+  --summary-ink: hsl(var(--foreground) / 0.92);
+  --summary-heading: hsl(var(--foreground));
+  --summary-muted: hsl(var(--muted-foreground));
+  --summary-accent: hsl(var(--primary));
+  --summary-border: hsl(var(--border));
+  --summary-soft: hsl(var(--primary) / 0.08);
+  --summary-code: hsl(var(--muted));
+  --summary-stripe: hsl(var(--primary) / 0.035);
 }
 
 .summary-toc {
@@ -181,19 +158,16 @@
 }
 
 .summary-document[data-summary-format="html"] > .summary-overview {
-  border: 1px solid var(--summary-border);
-  border-left: 4px solid var(--summary-accent);
-  border-radius: 0.85rem;
+  border-radius: 0.875rem;
   background: var(--summary-surface);
-  box-shadow: 0 12px 30px -24px var(--summary-shadow);
-  padding: 1.2rem 1.25rem 1.25rem;
+  padding: clamp(1rem, 3cqw, 1.5rem);
 }
 
 .summary-document[data-summary-format="html"] > .summary-overview > h2 {
   margin: 0;
   border: 0;
   padding: 0;
-  font-size: clamp(1.5rem, 4vw, 1.85rem);
+  font-size: clamp(1.25rem, 3cqw, 1.65rem);
   line-height: 1.18;
 }
 
@@ -236,11 +210,11 @@
   width: 1.35rem;
   height: 1.35rem;
   place-items: center;
-  border: 1px solid color-mix(in srgb, var(--summary-accent) 46%, var(--summary-border));
+  background: var(--summary-soft);
   border-radius: 999px;
   color: var(--summary-accent);
-  content: counter(summary-takeaway, decimal-leading-zero);
-  font-size: 0.63rem;
+  content: counter(summary-takeaway);
+  font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
   font-weight: 700;
   line-height: 1;
@@ -572,7 +546,7 @@
   outline-offset: 2px;
 }
 
-@media (min-width: 640px) {
+@container reader (min-width: 31rem) {
   .summary-document .summary-snapshot--facts {
     display: grid;
     grid-template-columns: minmax(8rem, 0.34fr) minmax(0, 1fr);
@@ -589,11 +563,13 @@
   }
 }
 
-@media (min-width: 768px) {
+@container reader (min-width: 36rem) {
   .summary-document .summary-snapshot--takeaways.is-compact {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
 
+@media (min-width: 768px) {
   /* Let the actual toolbar height determine the reading space, including wrapped
      titles. The app viewport stays still; each open document scrolls inside its card. */
   .app-scroll-viewport > div:has(> .transcript-detail-page.has-summary-reader) {
@@ -669,14 +645,6 @@
 
   .has-summary-reader .transcript-detail-accordion > .neu-recording-row > .t-acc-presence::-webkit-scrollbar-track {
     margin-block: 6px;
-  }
-
-  /* Inside the viewport-bound split reader, prevent the collapsing accordion's
-     grid-template-rows animation from measuring unconstrained multi-page text
-     and momentarily crushing/flickering the sibling Summary card. */
-  .has-summary-reader .transcript-detail-accordion .t-acc-panel,
-  .has-summary-reader .transcript-detail-accordion .t-acc-panel-inner {
-    transition: none;
   }
 
   @supports not selector(::-webkit-scrollbar) {
