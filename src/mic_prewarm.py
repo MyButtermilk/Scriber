@@ -264,6 +264,17 @@ class RustAudioPrewarmManager:
         with self._lock:
             return bool(self._prewarm_id or self._pending_stop_prewarm_id)
 
+    @property
+    def capture_pause_settled(self) -> bool:
+        """A pending native stop still needs the idle watchdog's retry."""
+        with self._lock:
+            return self._paused_for_active_capture and not (
+                self._prewarm_id
+                or self._pending_stop_prewarm_id
+                or self._start_in_progress
+                or self._active_capture_attached
+            )
+
     def diagnostic_snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
