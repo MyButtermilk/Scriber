@@ -7,6 +7,7 @@ import contextlib
 import sys
 from typing import Any
 
+from src import cohere_model as cohere
 from src.api.live_mic_routes import LiveMicOutcome, LiveMicStartCommand, PushToTalkCommand
 from src.core.provider_errors import ProviderUserError
 from src.core.rest_contracts import REST_API_VERSION
@@ -39,14 +40,20 @@ class _WebApiLiveMicControlMixin:
         async_finalization: bool,
         quiet_recording: bool,
         service_name: str = "",
+        local_model: str | None = None,
     ) -> float | None:
         elapsed = 0.0
         if current is not None and current._started_at_monotonic is not None:
             elapsed = max(0.0, _wa().time.monotonic() - current._started_at_monotonic)
         if service_name == "onnx_local":
-            # Local inference of the buffered recording, plus a first model
-            # load, runs after stop; a fixed 30 seconds failed long dictations.
-            return min(_wa()._LIVE_MIC_ASYNC_STOP_TIMEOUT_MAX_SECONDS, max(30.0, 8.0 + elapsed * 0.35))
+            # The CPU-only Q4 recognizer can take over half the audio duration,
+            # plus the first session load. This is a ceiling, not a required wait.
+            budget = (
+                max(45.0, 30.0 + elapsed)
+                if (local_model or _wa().Config.ONNX_MODEL) == cohere.MODEL_ID
+                else max(30.0, 8.0 + elapsed * 0.35)
+            )
+            return min(_wa()._LIVE_MIC_ASYNC_STOP_TIMEOUT_MAX_SECONDS, budget)
         if not async_finalization:
             return None
         if quiet_recording:
@@ -678,6 +685,7 @@ class _WebApiLiveMicControlMixin:
                 async_finalization=async_finalization,
                 quiet_recording=quiet_recording,
                 service_name=str(getattr(pipeline, "service_name", "") or ""),
+                local_model=getattr(pipeline, "onnx_model_name", None),
             )
             is_realtime_service = (
                 pipeline

@@ -971,10 +971,11 @@ async def test_long_dictation_stop_budget_grows_for_whole_recording_uploads(monk
 
 
 @pytest.mark.asyncio
-async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation():
+async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation(monkeypatch, failed_session_database):
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "parakeet-primeline")
     ctl = ScriberWebController(asyncio.get_running_loop())
 
-    def budget(elapsed_seconds: float, *, quiet: bool = False) -> float | None:
+    def budget(elapsed_seconds: float, *, quiet: bool = False, model: str | None = None) -> float | None:
         record = _make_record(f"onnx-{elapsed_seconds}-{quiet}")
         record._started_at_monotonic = time.monotonic() - elapsed_seconds
         return ctl._live_mic_stop_timeout_seconds(
@@ -984,6 +985,7 @@ async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation():
             ),
             quiet_recording=quiet,
             service_name="onnx_local",
+            local_model=model,
         )
 
     # The buffered recording is transcribed on this machine after stop. A fixed
@@ -992,6 +994,15 @@ async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation():
     assert budget(20, quiet=True) == 30.0
     assert budget(600) == pytest.approx(218, abs=1)
     assert budget(3600) == 600.0
+
+    # The larger CPU decoder shares one session with file imports. Use the
+    # actual armed model even if Settings changes before the stop command.
+    assert budget(3, model="cohere-transcribe-2") == 45.0
+    assert budget(180, model="cohere-transcribe-2") == pytest.approx(210, abs=1)
+    assert budget(3600, model="cohere-transcribe-2") == 600.0
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "cohere-transcribe-2")
+    assert budget(180, model="parakeet-primeline") == pytest.approx(71, abs=1)
+    assert budget(180) == pytest.approx(210, abs=1)
 
     ctl.shutdown()
 
@@ -1762,6 +1773,43 @@ async def test_update_settings_rejects_invalid_onnx_selection_before_mutation(mo
     assert web_api.Config.ONNX_MODEL == "parakeet-primeline"
     assert web_api.Config.ONNX_QUANTIZATION == "int8"
     ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cohere_settings_select_q4_atomically_and_reject_a_missing_model_before_live_capture(
+    monkeypatch, tmp_path, failed_session_database
+):
+    from src import cohere_model as cohere, onnx_stt
+
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setenv("SCRIBER_STT_FALLBACKS", "openai")
+    monkeypatch.setenv("SCRIBER_ONNX_MODEL", "parakeet-primeline")
+    monkeypatch.setenv("SCRIBER_ONNX_QUANTIZATION", "int8")
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "parakeet-primeline")
+    monkeypatch.setattr(web_api.Config, "ONNX_QUANTIZATION", "int8")
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", False)
+    monkeypatch.setattr(web_api.Config, "DEFAULT_STT_SERVICE", "onnx_local")
+    monkeypatch.setattr(web_api.Config, "persist_settings_files", MagicMock())
+    monkeypatch.setattr(onnx_stt, "get_model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    try:
+        with pytest.raises(ValueError, match="is not supported"):
+            await ctl.update_settings({"onnxModel": cohere.MODEL_ID, "onnxQuantization": "int8"})
+        assert web_api.Config.ONNX_MODEL == "parakeet-primeline"
+        settings = await ctl.update_settings({"onnxModel": cohere.MODEL_ID})
+        assert settings["onnxModel"] == cohere.MODEL_ID and settings["onnxQuantization"] == "q4"
+        assert ctl._provider_candidates() == ["onnx_local"]
+        issue = await ctl.start_listening()
+        assert issue and issue.code == "onnx_model_missing" and issue.message == cohere.MISSING_ERROR
+        assert not ctl._is_listening
+        with pytest.raises(ValueError, match="is not supported"):
+            await ctl.update_settings({"onnxModel": "parakeet-primeline", "onnxQuantization": "q4"})
+        assert web_api.Config.ONNX_MODEL == cohere.MODEL_ID and web_api.Config.ONNX_QUANTIZATION == "q4"
+        restored = await ctl.update_settings({"onnxModel": "parakeet-primeline"})
+        assert restored["onnxQuantization"] == "int8"
+    finally:
+        ctl.shutdown()
 
 
 @pytest.mark.asyncio

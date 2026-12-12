@@ -190,6 +190,7 @@ def test_backend_runtime_import_check_covers_audio_startup_dependencies():
     assert "pyloudnorm" not in required_modules
     assert "onnxruntime" in required_modules
     assert "onnx_asr" in required_modules
+    assert {"src.cohere_transcribe", "soxr"} <= required_modules
     assert "yt_dlp" in required_modules
     assert "yt_dlp_ejs" in required_modules
     assert "sherpa_onnx" not in required_modules
@@ -224,7 +225,7 @@ def test_backend_runtime_import_check_covers_audio_startup_dependencies():
 def test_frozen_runtime_contract_covers_direct_pipecat_pipeline_imports():
     frozen_modules = {module for module, _reason in RUNTIME_REQUIRED_IMPORTS}
 
-    assert RUNTIME_CONTRACT_REVISION == 11
+    assert RUNTIME_CONTRACT_REVISION == 12
     assert {
         "pipecat.pipeline.pipeline",
         "pipecat.pipeline.worker",
@@ -251,6 +252,8 @@ def test_frozen_runtime_contract_covers_direct_pipecat_pipeline_imports():
         "numpy",
         "onnxruntime",
         "sounddevice",
+        "soxr",
+        "onnx_asr",
         "sqlite3",
         "ssl",
     } <= frozen_modules
@@ -749,6 +752,7 @@ def test_standard_requirements_include_audio_runtime_dependencies():
     assert "scipy" not in requirements
     assert "onnxruntime" in requirements
     assert "onnx-asr[cpu,hub]>=0.10.2,<0.11" in requirements
+    assert "soxr>=1.0,<2" in requirements
     assert "sherpa-onnx==1.13.4" not in requirements
     assert "pipecat-ai[silero]==1.14.0" in requirements
     assert "yt-dlp[default]==2026.8.19" in requirements

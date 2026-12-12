@@ -1044,7 +1044,10 @@ class _WebApiJobsRoutesMixin:
                     raise TranscriptPersistenceError("Persisted provider vocabulary no longer matches settings")
 
         if not allow_unready_provider and not durable_recovery:
-            _wa()._validate_provider_ready(route.provider)
+            if route.provider == "onnx_local":
+                _wa()._validate_local_provider_ready(route.provider, model=route.model)
+            else:
+                _wa()._validate_provider_ready(route.provider)
         return route
 
     def _validate_live_provider_ready(self, provider: str) -> None:

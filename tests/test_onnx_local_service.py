@@ -210,6 +210,28 @@ async def test_cancelled_live_dictation_discards_audio_without_inference(recogni
     assert not any(isinstance(frame, TranscriptionFrame) for frame in down)
 
 
+@pytest.mark.parametrize(
+    ("selected", "format_name", "frozen", "expected"),
+    [
+        ("parakeet-primeline", "int8", "cohere-transcribe-2", "q4"),
+        ("cohere-transcribe-2", "q4", "parakeet-primeline", "int8"),
+        ("parakeet-primeline", "fp32", "parakeet-primeline", "fp32"),
+    ],
+)
+def test_frozen_local_file_model_keeps_a_compatible_format(monkeypatch, selected, format_name, frozen, expected):
+    from src.config import Config
+
+    monkeypatch.setattr(onnx_local_service, "is_onnx_available", lambda: True)
+    monkeypatch.setattr(Config, "ONNX_MODEL", selected)
+    monkeypatch.setattr(Config, "ONNX_QUANTIZATION", format_name)
+    pipeline = ScriberPipeline(service_name="onnx_local", execution_route={"model": frozen, "language": "de"})
+    service = pipeline._create_stt_service(object(), for_file=True)
+    assert service._local_settings == {"model": frozen, "language": "de", "quantization": expected}
+    assert service._max_buffer_secs == 30
+    live = ScriberPipeline(service_name="onnx_local")._create_stt_service(object())
+    assert live._model_name == selected and live._quantization == format_name
+
+
 @dataclass
 class _AbortRequested(DataFrame):
     pass

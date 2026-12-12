@@ -1,0 +1,197 @@
+"""Cohere uses the regular ONNX lifecycle, but never downloads during recognition."""
+
+import hashlib
+import os
+import wave
+from pathlib import Path
+from unittest.mock import Mock
+
+import huggingface_hub
+import pytest
+
+from src import cohere_model as cohere, onnx_stt
+from src.core.error_taxonomy import ErrorCategory
+from src.core.provider_errors import provider_user_error
+
+MODEL = cohere.MODEL_ID
+ASSETS = {"tokenizer.json": b"vocab", "onnx/encoder_q4.onnx": b"first", "onnx/decoder_q4.onnx": b"second"}
+
+
+@pytest.fixture
+def model_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(onnx_stt, "get_model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(onnx_stt, "_model_cache", {})
+    monkeypatch.setattr(onnx_stt, "_download_state", {})
+    monkeypatch.setattr(onnx_stt, "_list_repo_files", lambda *_: pytest.fail("unversioned repository query"))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **_: pytest.fail("unscoped download"))
+    monkeypatch.setattr(
+        cohere, "FILES", {name: (len(data), hashlib.sha256(data).hexdigest()) for name, data in ASSETS.items()}
+    )
+    root = cohere.directory(tmp_path)
+
+    def transfer(*, repo_id, filename, local_dir, token, revision, force_download, tqdm_class):
+        assert local_dir == root and filename in ASSETS
+        assert repo_id == cohere.REPO and token is False and revision == cohere.REVISION
+        path = root / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert force_download == path.exists()
+        with tqdm_class(total=len(ASSETS[filename]), unit="B") as progress:
+            path.write_bytes(ASSETS[filename])
+            progress.update(path.stat().st_size)
+        return str(path)
+
+    hub = Mock(side_effect=transfer)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hub)
+    return root, hub
+
+
+def test_catalog_is_pinned_data_only_and_reports_the_size_of_the_required_files():
+    info = onnx_stt.get_model_info(MODEL)
+    assert info and info["runtime"] == "onnxruntime" and info["supports_language_param"]
+    assert info["supported_quantizations"] == ["q4"] and not info["supports_timestamps"]
+    assert "de" in info["languages"] and len(info["languages"]) == 14
+    assert len(bytes.fromhex(cohere.REVISION)) == 20
+    assert set(onnx_stt._build_allow_patterns(MODEL, "q4")) == set(cohere.FILES)
+    assert sum(size for size, _ in cohere.FILES.values()) == 1_419_328_103
+    assert all(len(bytes.fromhex(digest)) == 32 for _, digest in cohere.FILES.values())
+    assert {name for name in cohere.FILES if not name.endswith(".json")} == {
+        "LICENSE",
+        "onnx/encoder_q4.onnx",
+        "onnx/decoder_q4.onnx",
+    }
+    assert onnx_stt.DEFAULT_MODEL == "nemo-parakeet-tdt-0.6b-v3"
+
+
+@pytest.mark.asyncio
+async def test_download_progress_and_verification_precede_ready_and_do_not_run_during_polling(model_cache, monkeypatch):
+    root, hub = model_cache
+    events = []
+    assert await onnx_stt.download_model(MODEL, on_progress=lambda pct, text: events.append((pct, text)))
+    assert hub.call_count == len(ASSETS)
+    assert [p for p, _ in events] == sorted(p for p, _ in events)
+    assert events[-2:] == [(99.9, "Verifying model files..."), (100.0, "Download complete!")]
+    assert cohere.installed(root)
+    monkeypatch.setattr(cohere, "matches", lambda *_: pytest.fail("hashing the full model during polling"))
+    monkeypatch.setattr(onnx_stt, "_cached_snapshot", lambda *_: None)
+    for selected in ("int8", "fp32", "q4"):
+        listing = onnx_stt.list_available_models(selected)
+        assert [item["id"] for item in listing if item["downloaded"]] == [MODEL]
+    assert not onnx_stt.is_model_downloaded(MODEL, "int8")
+    assert await onnx_stt.download_model(MODEL)
+    assert hub.call_count == len(ASSETS)
+
+
+@pytest.mark.asyncio
+async def test_no_implicit_download_or_unverified_load_even_if_a_model_is_preloaded(model_cache, monkeypatch):
+    root, hub = model_cache
+    monkeypatch.setattr(onnx_stt, "_get_onnx_asr", lambda: pytest.fail("unrelated ASR or VAD download"))
+    with pytest.raises(ValueError, match="not supported"):
+        await onnx_stt.download_model(MODEL, "int8")
+    with pytest.raises(ValueError, match="not supported"):
+        onnx_stt.load_model(MODEL, "fp32")
+    assert not await onnx_stt.start_model_preload(MODEL)
+    with pytest.raises(FileNotFoundError, match="Download Cohere"):
+        await onnx_stt.transcribe_audio_bytes(b"\0\0", model_name=MODEL)
+    hub.assert_not_called()
+    assert await onnx_stt.download_model(MODEL)
+    changed = root / "onnx/encoder_q4.onnx"
+    original = changed.stat()
+    changed.write_bytes(b"other")
+    os.utime(changed, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert cohere.installed(root)  # A cheap status fingerprint is not a trusted signature.
+    with pytest.raises(ValueError, match="verification failed"):
+        onnx_stt.load_model(MODEL)
+    assert not cohere.installed(root)
+    hub.reset_mock()
+    assert await onnx_stt.download_model(MODEL)
+    hub.assert_called_once()
+    assert hub.call_args.kwargs["filename"] == "onnx/encoder_q4.onnx"
+    assert hub.call_args.kwargs["force_download"]
+    assert cohere.installed(root)
+
+
+@pytest.mark.asyncio
+async def test_partial_download_is_resumable_and_never_exposes_a_signed_url(model_cache):
+    root, hub = model_cache
+    transfer = hub.side_effect
+
+    def interrupt(**args):
+        if args["filename"].startswith("onnx/"):
+            raise OSError("https://example.invalid/secret?signature=do-not-log")
+        return transfer(**args)
+
+    hub.side_effect = interrupt
+    events = []
+    assert not await onnx_stt.download_model(MODEL, on_progress=lambda _, text: events.append(text))
+    assert not cohere.installed(root)
+    assert "secret" not in repr(events) and events[-1] == cohere.DOWNLOAD_ERROR
+    assert onnx_stt.get_model_status(MODEL)["message"] == cohere.DOWNLOAD_ERROR
+    hub.reset_mock()
+    hub.side_effect = transfer
+    assert await onnx_stt.download_model(MODEL)
+    assert [call.kwargs["filename"] for call in hub.call_args_list] == list(ASSETS)[1:]
+
+
+@pytest.mark.asyncio
+async def test_invalid_remote_contents_never_get_a_marker_or_ready_event(model_cache):
+    root, hub = model_cache
+    transfer = hub.side_effect
+
+    def corrupt(**args):
+        result = transfer(**args)
+        if args["filename"] == "tokenizer.json":
+            Path(result).write_bytes(b"wrong")
+        return result
+
+    hub.side_effect = corrupt
+    events = []
+    assert not await onnx_stt.download_model(MODEL, on_progress=lambda pct, _: events.append(pct))
+    assert max(events) < 100 and not cohere.installed(root)
+    assert onnx_stt.get_model_status(MODEL)["message"] == cohere.VERIFICATION_ERROR
+
+
+@pytest.mark.asyncio
+async def test_file_pcm_and_preload_share_one_verified_session_and_delete_only_this_revision(
+    model_cache, monkeypatch, tmp_path
+):
+    from src import cohere_transcribe
+
+    root, hub = model_cache
+    assert await onnx_stt.download_model(MODEL)
+    hub.reset_mock()
+    create = Mock()
+    create.return_value.recognize.return_value = "Guten Morgen."
+    monkeypatch.setattr(cohere_transcribe, "CohereTranscribe", create)
+    monkeypatch.setattr(onnx_stt, "_get_onnx_asr", lambda: pytest.fail("no Silero needed"))
+    assert await onnx_stt.start_model_preload(MODEL)
+    path = tmp_path / "source.wav"
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(b"\1\0" * 8000)
+    assert await onnx_stt.transcribe_audio(str(path), MODEL, "de-DE") == "Guten Morgen."
+    assert await onnx_stt.transcribe_audio_bytes(path.read_bytes(), model_name=MODEL) == "Guten Morgen."
+    create.assert_called_once_with(root, quantization="q4")
+    file_call, pcm_call = create.return_value.recognize.call_args_list
+    assert file_call.kwargs["language"] == "de-DE"
+    assert pcm_call.kwargs == {"sample_rate": 16000, "language": None}
+    assert pcm_call.args[0].shape == (8000,)
+    hub.assert_not_called()
+    sibling = root.with_name("unrelated")
+    sibling.mkdir()
+    with onnx_stt._download_lock:
+        assert not onnx_stt.delete_model(MODEL)
+    assert onnx_stt.delete_model(MODEL)
+    assert not root.exists() and sibling.exists() and path.exists()
+    assert not onnx_stt._model_cache
+    assert onnx_stt.get_model_status(MODEL)["status"] == "not_downloaded"
+    assert not onnx_stt.delete_model(MODEL)
+
+
+@pytest.mark.parametrize(
+    ("message", "code"),
+    [(cohere.MISSING_ERROR, "onnx_model_missing"), (cohere.VERIFICATION_ERROR, "onnx_model_verification_failed")],
+)
+def test_safe_actionable_local_guidance(message, code):
+    error = provider_user_error("onnx_local", RuntimeError(f"onnx_local error: {message}"))
+    assert error.code == code and error.message == message
+    assert error.category is ErrorCategory.CONFIG_INVALID and not error.retryable

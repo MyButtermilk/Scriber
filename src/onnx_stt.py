@@ -29,6 +29,7 @@ from typing import Any
 
 from loguru import logger
 
+from src import cohere_model as cohere
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, wav_pcm_transcode_args
 from src.runtime.media_tools import require_media_tool
 from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
@@ -144,6 +145,18 @@ ONNX_MODELS: dict[str, dict[str, Any]] = {
             "MODEL_LICENSE.md",
             "mel_fbanks_nemo128.bin",
         ],
+    },
+    cohere.MODEL_ID: {
+        "name": "Cohere Transcribe 2",
+        "description": "Cohere Transcribe 2 – 14 languages with automatic language detection (Q4)",
+        "languages": cohere.LANGUAGES.copy(),
+        "size_mb": 1420,
+        "size_mb_by_quantization": {cohere.QUANTIZATION: 1420},
+        "supported_quantizations": [cohere.QUANTIZATION],
+        "supports_timestamps": False,
+        "supports_language_param": True,
+        "hf_repo": cohere.REPO,
+        "runtime": "onnxruntime",
     },
 }
 
@@ -275,7 +288,7 @@ def _set_download_state(
     *,
     quantization: str | None = None,
 ) -> None:
-    _, quantization_label = _normalize_quantization(quantization)
+    _, quantization_label = _normalize_quantization(quantization, model_name)
     with _download_state_lock:
         _download_state[(model_name, quantization_label)] = {
             "status": status,
@@ -310,11 +323,9 @@ def _notify_transcription_progress(
         logger.debug("ONNX transcription progress callback failed: {}", type(exc).__name__)
 
 
-def _normalize_quantization(quantization: str | None) -> tuple[str | None, str]:
-    """Return (onnx_quantization, label) where fp32 maps to None for onnx-asr."""
-    if not quantization:
-        return None, "int8"
-    q = str(quantization).strip().lower()
+def _normalize_quantization(quantization: str | None, model_name: str) -> tuple[str | None, str]:
+    """Return (runtime format, label) where fp32 maps to None for onnx-asr."""
+    q = str(quantization or cohere.default_quantization(model_name)).strip().lower()
     if q in ("fp32", "float32", "full"):
         return None, "fp32"
     return q, q
@@ -352,6 +363,8 @@ def _resolve_repo_id(model_name: str, quantization_label: str) -> str | None:
 
 def _build_allow_patterns(model_name: str, quantization_label: str) -> list[str]:
     """Build allow_patterns for snapshot_download based on model + quantization."""
+    if model_name == cohere.MODEL_ID:
+        return list(cohere.FILES)
     info = ONNX_MODELS.get(model_name, {})
     if _uses_archive(model_name, quantization_label):
         return [info[key] for key in ("archive", "manifest", "sha256_file") if info.get(key)]
@@ -587,7 +600,7 @@ def get_download_state(
 ) -> dict[str, Any]:
     with _download_state_lock:
         if quantization is not None:
-            _, quantization_label = _normalize_quantization(quantization)
+            _, quantization_label = _normalize_quantization(quantization, model_name)
             return dict(_download_state.get((model_name, quantization_label), {}))
         matching = [state for (candidate, _label), state in _download_state.items() if candidate == model_name]
         if not matching:
@@ -633,11 +646,13 @@ def is_model_downloaded(model_name: str, quantization: str | None = None) -> boo
         return False
 
     try:
-        _, q_label = _normalize_quantization(quantization)
+        _, q_label = _normalize_quantization(quantization, model_name)
         supported = _get_supported_quantizations(model_name)
         if q_label not in supported:
             return False
 
+        if model_name == cohere.MODEL_ID:
+            return cohere.installed(cohere.directory(get_model_cache_dir()))
         if _uses_archive(model_name, q_label):
             return _archive_is_extracted(model_name, q_label)
 
@@ -678,7 +693,7 @@ def list_available_models(quantization: str | None = None) -> list[dict]:
     return [
         {**details, "supportsTimestamps": info["supports_timestamps"]}
         for model_id, info in ONNX_MODELS.items()
-        if (details := model_details(model_id, quantization)) is not None
+        if (details := model_details(model_id, cohere.default_quantization(model_id, quantization))) is not None
     ]
 
 
@@ -693,7 +708,12 @@ def _download_model_files(
     from huggingface_hub.utils import LocalEntryNotFoundError
     from huggingface_hub.utils.tqdm import tqdm
 
-    files = _list_repo_files(repo_id, allow_patterns)
+    managed = cohere.directory(cache_dir) if repo_id == cohere.REPO else None
+    if managed is None:
+        files = _list_repo_files(repo_id, allow_patterns)
+    else:
+        progress(0.0, "Checking local files...")
+        files = [{"filename": name, "size": size} for name, (size, _) in cohere.FILES.items()]
     if not files:
         # Metadata can be unavailable even when the Hub can resolve a snapshot.
         class FileCountProgress(tqdm):
@@ -752,14 +772,27 @@ def _download_model_files(
 
     for count, item in enumerate(files, start=1):
         filename = item["filename"]
-        try:
-            local = Path(
-                hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir, local_files_only=True)
-            )
-        except LocalEntryNotFoundError:
-            local = Path(
-                hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir, tqdm_class=ByteProgress)
-            )
+        if managed is not None:
+            local = managed / filename
+            if not cohere.matches(managed, filename):
+                hf_hub_download(
+                    repo_id=repo_id,
+                    filename=filename,
+                    revision=cohere.REVISION,
+                    local_dir=managed,
+                    token=False,
+                    force_download=local.exists(),
+                    tqdm_class=ByteProgress,
+                )
+        else:
+            try:
+                local = Path(
+                    hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir, local_files_only=True)
+                )
+            except LocalEntryNotFoundError:
+                local = Path(
+                    hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir, tqdm_class=ByteProgress)
+                )
         if not _nonempty_file(local):
             raise FileNotFoundError(f"Missing file in downloaded model: {filename}")
         completed += item["size"]
@@ -767,6 +800,9 @@ def _download_model_files(
             report_bytes(completed, force=True)
         else:
             progress(min(99.9, 100 * count / len(files)), f"Downloading files {count}/{len(files)}...")
+    if managed is not None:
+        progress(99.9, "Verifying model files...")
+        cohere.verify(managed, publish=True)
 
 
 async def download_model(
@@ -788,7 +824,7 @@ async def download_model(
         logger.error(f"Unknown model: {model_name}")
         return False
 
-    _quantization_onnx, q_label = _normalize_quantization(quantization)
+    _quantization_onnx, q_label = _normalize_quantization(quantization, model_name)
     supported = _get_supported_quantizations(model_name)
     if q_label not in supported:
         _set_download_state(
@@ -853,13 +889,18 @@ async def download_model(
                 _set_download_state(model_name, "ready", 100.0, "Download complete", quantization=q_label)
                 _notify_download_progress(on_progress, 100.0, "Download complete!")
 
-                logger.info(f"Model downloaded to cache: {cache_dir}")
+                logger.info("Model downloaded: {}", model_name)
                 return True
 
-            except Exception as e:
-                logger.error(f"Failed to download model {model_name}: {e}")
-                _set_download_state(model_name, "error", -1.0, str(e), quantization=q_label)
-                _notify_download_progress(on_progress, -1.0, f"Download failed: {e}")
+            except Exception as exc:
+                logger.error("Model download failed for {} (error_type={})", model_name, type(exc).__name__)
+                message = str(exc)
+                if model_name == cohere.MODEL_ID and message != cohere.VERIFICATION_ERROR:
+                    message = cohere.DOWNLOAD_ERROR
+                _set_download_state(model_name, "error", -1.0, message, quantization=q_label)
+                _notify_download_progress(
+                    on_progress, -1.0, message if model_name == cohere.MODEL_ID else f"Download failed: {message}"
+                )
                 return False
 
     # Run download in thread pool to not block event loop
@@ -873,7 +914,7 @@ async def download_model(
 
 def load_model(
     model_name: str = DEFAULT_MODEL,
-    quantization: str = "int8",
+    quantization: str | None = None,
     use_vad: bool = True,
 ):
     """Load one model instance at a time to avoid duplicate multi-GB sessions."""
@@ -882,11 +923,14 @@ def load_model(
 
 
 def _session_key(model_name: str, quantization_label: str, use_vad: bool) -> str:
+    if model_name == cohere.MODEL_ID:
+        # The decoder already handles long audio. Reuse it for both live PCM and files.
+        use_vad = False
     return f"{model_name}_{quantization_label}_{use_vad}"
 
 
-def _preload_downloaded_model(model_name: str, quantization: str, use_vad: bool) -> bool:
-    _, label = _normalize_quantization(quantization)
+def _preload_downloaded_model(model_name: str, quantization: str | None, use_vad: bool) -> bool:
+    _, label = _normalize_quantization(quantization, model_name)
     with _model_load_lock:
         if _session_key(model_name, label, use_vad) in _model_cache:
             return True
@@ -907,7 +951,7 @@ def _log_model_preload_result(future: asyncio.Future) -> None:
 
 def start_model_preload(
     model_name: str,
-    quantization: str = "int8",
+    quantization: str | None = None,
     use_vad: bool = False,
 ) -> asyncio.Future:
     """Load an already downloaded model while a recording is still running.
@@ -921,38 +965,14 @@ def start_model_preload(
     return future
 
 
-def _load_model_impl(
-    model_name: str = DEFAULT_MODEL,
-    quantization: str = "int8",
-    use_vad: bool = True,
-):
-    """
-    Load an ONNX model (downloads if not present).
+def _open_recognizer(model_name: str, q_label: str, quantization: str | None, use_vad: bool) -> Any:
+    cache_dir = get_model_cache_dir()
+    if model_name == cohere.MODEL_ID:
+        root = cohere.directory(cache_dir)
+        cohere.verify(root)
+        from src.cohere_transcribe import CohereTranscribe
 
-    Args:
-        model_name: Name of the model to load
-        quantization: "int8" (fastest), "fp16", or "fp32" (most accurate)
-        use_vad: Enable Voice Activity Detection for long audio
-
-    Returns:
-        Loaded onnx_asr model object
-    """
-    global _model_cache
-
-    if model_name not in ONNX_MODELS:
-        raise ValueError(f"Unknown ONNX model: {model_name}")
-    quantization_onnx, q_label = _normalize_quantization(quantization)
-    cache_key = _session_key(model_name, q_label, use_vad)
-    if cache_key in _model_cache:
-        logger.debug(f"Returning cached model: {cache_key}")
-        return _model_cache[cache_key]
-
-    supported = _get_supported_quantizations(model_name)
-    if q_label not in supported:
-        raise ValueError(f"Quantization not supported for {model_name}: {q_label}")
-
-    # Ensure cache directory is initialized for HuggingFace downloads.
-    get_model_cache_dir()
+        return CohereTranscribe(root, quantization=q_label)
 
     onnx_asr = _get_onnx_asr()
     model_arg = _resolve_repo_id(model_name, q_label) if q_label == "fp16" else model_name
@@ -964,20 +984,42 @@ def _load_model_impl(
         model_arg = _resolve_repo_id(model_name, q_label) or model_name
         model_path = _snapshot_model_path(model_name, q_label)
 
-    logger.info(f"Loading ONNX model: {model_name} (quantization={q_label})")
+    model = onnx_asr.load_model(model_arg, path=model_path, quantization=quantization)
 
+    if use_vad:
+        # Load Silero VAD for handling long audio files
+        try:
+            vad = onnx_asr.load_vad("silero")
+            model = model.with_vad(vad)
+            logger.debug("Silero VAD enabled for long audio support")
+        except Exception as vad_err:
+            logger.warning(f"Could not load VAD, long audio may fail: {vad_err}")
+    return model
+
+
+def _load_model_impl(
+    model_name: str = DEFAULT_MODEL,
+    quantization: str | None = None,
+    use_vad: bool = True,
+):
+    """Open one local recognizer. Cohere requires a previously verified download."""
+    global _model_cache
+
+    if model_name not in ONNX_MODELS:
+        raise ValueError(f"Unknown ONNX model: {model_name}")
+    quantization_onnx, q_label = _normalize_quantization(quantization, model_name)
+    cache_key = _session_key(model_name, q_label, use_vad)
+    if cache_key in _model_cache:
+        logger.debug(f"Returning cached model: {cache_key}")
+        return _model_cache[cache_key]
+
+    supported = _get_supported_quantizations(model_name)
+    if q_label not in supported:
+        raise ValueError(f"Quantization not supported for {model_name}: {q_label}")
+
+    logger.info("Loading ONNX model: {} (quantization={})", model_name, q_label)
     try:
-        model = onnx_asr.load_model(model_arg, path=model_path, quantization=quantization_onnx)
-
-        if use_vad:
-            # Load Silero VAD for handling long audio files
-            try:
-                vad = onnx_asr.load_vad("silero")
-                model = model.with_vad(vad)
-                logger.debug("Silero VAD enabled for long audio support")
-            except Exception as vad_err:
-                logger.warning(f"Could not load VAD, long audio may fail: {vad_err}")
-
+        model = _open_recognizer(model_name, q_label, quantization_onnx, use_vad)
         evicted_cache_keys = [key for key in _model_cache if key != cache_key]
         _model_cache.clear()
         _model_cache[cache_key] = model
@@ -991,7 +1033,7 @@ def _load_model_impl(
         return model
 
     except Exception as e:
-        logger.error(f"Failed to load model {model_name}: {e}")
+        logger.error("Failed to load model {} (error_type={})", model_name, type(e).__name__)
         raise
 
 
@@ -1038,13 +1080,17 @@ def _recognition_result_to_text(result: Any) -> str:
 
 def _audio_bytes_to_float32(audio_bytes: bytes, sample_rate: int, channels: int = 1) -> tuple[Any, int]:
     """Decode raw PCM16 or integer WAV into normalized mono model input."""
-    import numpy as np
-
     width = 2
     if audio_bytes.startswith(b"RIFF") and audio_bytes[8:12] == b"WAVE":
         with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
             sample_rate, channels, width = wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
             audio_bytes = wav.readframes(wav.getnframes())
+    return _pcm_to_float32(audio_bytes, width, channels), sample_rate
+
+
+def _pcm_to_float32(audio_bytes: bytes, width: int, channels: int) -> Any:
+    """Decode interleaved integer PCM without reading the whole source into memory."""
+    import numpy as np
 
     if width == 3:
         # Place the 24 signed bits in the high bytes of a little-endian int32.
@@ -1062,7 +1108,7 @@ def _audio_bytes_to_float32(audio_bytes: bytes, sample_rate: int, channels: int 
     audio /= 1 << (8 * width - 1)
     if channels > 1:
         audio = audio.reshape(-1, channels).mean(axis=1)
-    return audio, sample_rate
+    return audio
 
 
 def _is_riff_wave_file(path: Path) -> bool:
@@ -1111,7 +1157,7 @@ async def _prepare_onnx_audio_path(audio_path: str | Path) -> tuple[Path, Path |
 
 
 async def _recognition_model(
-    model_name: str, quantization: str, use_vad: bool, language: str
+    model_name: str, quantization: str | None, use_vad: bool, language: str
 ) -> tuple[Any, str | None]:
     loop = asyncio.get_running_loop()
     model = await asyncio.shield(loop.run_in_executor(_executor, load_model, model_name, quantization, use_vad))
@@ -1123,7 +1169,7 @@ async def transcribe_audio(
     audio_path: str,
     model_name: str = DEFAULT_MODEL,
     language: str = "auto",
-    quantization: str = "int8",
+    quantization: str | None = None,
     use_vad: bool = True,
     on_progress: Callable[[str], None] | None = None,
 ) -> str:
@@ -1182,7 +1228,7 @@ async def transcribe_audio_bytes(
     sample_rate: int = 16000,
     model_name: str = DEFAULT_MODEL,
     language: str = "auto",
-    quantization: str = "int8",
+    quantization: str | None = None,
     use_vad: bool = False,
     channels: int = 1,
 ) -> str:
@@ -1199,13 +1245,33 @@ async def transcribe_audio_bytes(
     return await asyncio.shield(loop.run_in_executor(_executor, _transcribe))
 
 
+def _delete_cohere_model() -> bool:
+    # Never scan or delete a shared Hugging Face repository or another revision.
+    if not _download_lock.acquire(blocking=False):
+        return False
+    try:
+        with _model_load_lock:
+            root = cohere.directory(get_model_cache_dir())
+            if not root.is_dir():
+                return False
+            _model_cache.pop(_session_key(cohere.MODEL_ID, cohere.QUANTIZATION, False), None)
+            shutil.rmtree(root)
+            _set_download_state(cohere.MODEL_ID, "not_downloaded", 0.0, "Deleted")
+            return True
+    except (OSError, ValueError) as exc:
+        logger.warning("Cannot delete the Cohere model (error_type={})", type(exc).__name__)
+        return False
+    finally:
+        _download_lock.release()
+
+
 def delete_model(model_name: str, quantization: str | None = None) -> bool:
     """
     Delete a downloaded model from the cache.
 
     Args:
         model_name: Name of the model to delete
-        quantization: Quantization to delete (int8/fp16/fp32). If None, delete all.
+        quantization: Format to delete. If None, delete all formats for this model.
 
     Returns:
         True if deleted, False otherwise
@@ -1213,20 +1279,20 @@ def delete_model(model_name: str, quantization: str | None = None) -> bool:
     if model_name not in ONNX_MODELS:
         return False
     if quantization:
-        _, requested_quantization = _normalize_quantization(quantization)
+        _, requested_quantization = _normalize_quantization(quantization, model_name)
         supported_quantizations = _get_supported_quantizations(model_name)
         if requested_quantization not in supported_quantizations:
             raise ValueError(f"Quantization not supported for {model_name}: {requested_quantization}")
     if is_model_downloading(model_name):
         logger.warning(f"Refusing to delete model while download is active: {model_name}")
         return False
+    if model_name == cohere.MODEL_ID:
+        return _delete_cohere_model()
 
     # Unload from memory first
     unload_model(model_name)
 
     try:
-        import shutil
-
         from huggingface_hub import constants, scan_cache_dir
 
         repo_ids: list[str] = []

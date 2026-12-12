@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from aiohttp import web
 from loguru import logger
 
+from src import cohere_model as cohere
 from src.config import Config
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
@@ -104,7 +105,7 @@ async def model_status(request: web.Request) -> web.Response:
     model_id = request.match_info.get("model_id", "")
     if not model_id:
         return web.json_response({"message": "Missing model ID"}, status=400)
-    quantization = request.query.get("quantization") or Config.ONNX_QUANTIZATION
+    quantization = request.query.get("quantization") or cohere.default_quantization(model_id, Config.ONNX_QUANTIZATION)
 
     try:
 
@@ -133,9 +134,11 @@ async def download_model_route(request: web.Request) -> web.Response:
         return web.json_response({"message": "JSON body must be an object"}, status=400)
 
     model_id = body.get("modelId", "")
-    quantization = body.get("quantization") or Config.ONNX_QUANTIZATION
-    if not model_id:
+    if not isinstance(model_id, str) or not model_id:
         return web.json_response({"message": "Missing modelId"}, status=400)
+    quantization = body.get("quantization") or cohere.default_quantization(model_id, Config.ONNX_QUANTIZATION)
+    if not isinstance(quantization, str):
+        return web.json_response({"message": "Invalid quantization"}, status=400)
 
     try:
         from src.onnx_stt import download_model, get_model_status
@@ -251,10 +254,17 @@ async def download_model_route(request: web.Request) -> web.Response:
                     "quantization": quantization,
                 }
             )
+        failure = "Download failed"
+        if model_id == cohere.MODEL_ID:
+            failure = (
+                cohere.VERIFICATION_ERROR
+                if final_status.get("message") == cohere.VERIFICATION_ERROR
+                else cohere.DOWNLOAD_ERROR
+            )
         return web.json_response(
             {
                 "success": False,
-                "message": "Download failed",
+                "message": failure,
                 "modelId": model_id,
                 "quantization": quantization,
             },
@@ -263,9 +273,10 @@ async def download_model_route(request: web.Request) -> web.Response:
 
     except ValueError as e:
         return web.json_response({"message": str(e)}, status=400)
-    except Exception as e:
-        logger.exception(f"Failed to download model {model_id}")
-        return web.json_response({"message": str(e)}, status=500)
+    except Exception as exc:
+        logger.error("Model download failed for {} (error_type={})", model_id, type(exc).__name__)
+        message = cohere.DOWNLOAD_ERROR if model_id == cohere.MODEL_ID else "Download failed"
+        return web.json_response({"message": message}, status=500)
     finally:
         if progress_tasks is not None:
             remaining = await progress_tasks.close(
@@ -285,7 +296,7 @@ async def delete_model_route(request: web.Request) -> web.Response:
     model_id = request.match_info.get("model_id", "")
     if not model_id:
         return web.json_response({"message": "Missing model ID"}, status=400)
-    quantization = request.query.get("quantization") or Config.ONNX_QUANTIZATION
+    quantization = request.query.get("quantization") or cohere.default_quantization(model_id, Config.ONNX_QUANTIZATION)
 
     try:
 

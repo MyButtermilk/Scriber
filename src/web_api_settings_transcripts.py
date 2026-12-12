@@ -7,6 +7,7 @@ import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from src import cohere_model as cohere
 from src.api.transcript_routes import CancellationPersistenceUnavailable, SummaryOutcome, TranscriptRecovery
 from src.audio_devices import normalize_device_name
 from src.core.media_progress import MediaProgressSample
@@ -230,7 +231,6 @@ class _WebApiSettingsTranscriptsMixin:
             validated_mode = _wa()._validate_mode(payload["mode"])
         if "defaultSttService" in payload and isinstance(payload["defaultSttService"], str):
             validated_service = _wa()._validate_default_stt_service(payload["defaultSttService"])
-            _wa()._validate_local_provider_ready(validated_service)
         if "sonioxMode" in payload and isinstance(payload["sonioxMode"], str):
             validated_soniox_mode = _wa()._validate_soniox_mode(payload["sonioxMode"])
         if "sonioxRegion" in payload:
@@ -282,14 +282,18 @@ class _WebApiSettingsTranscriptsMixin:
             str,
         )
         if has_onnx_model or has_onnx_quantization:
+            requested_model = payload["onnxModel"].strip() if has_onnx_model else _wa().Config.ONNX_MODEL
+            preferred = cohere.default_quantization(requested_model, _wa().Config.ONNX_QUANTIZATION)
             selected_model, selected_quantization = _wa()._validate_onnx_selection(
-                payload["onnxModel"] if has_onnx_model else _wa().Config.ONNX_MODEL,
-                payload["onnxQuantization"] if has_onnx_quantization else _wa().Config.ONNX_QUANTIZATION,
+                requested_model,
+                payload["onnxQuantization"] if has_onnx_quantization else preferred,
             )
             if has_onnx_model:
                 validated_onnx_model = selected_model
-            if has_onnx_quantization:
+            if has_onnx_quantization or selected_quantization != _wa().Config.ONNX_QUANTIZATION:
                 validated_onnx_quantization = selected_quantization
+        if validated_service is not None:
+            _wa()._validate_local_provider_ready(validated_service, model=validated_onnx_model)
         if "overlayVisualizerStyle" in payload:
             if not isinstance(payload["overlayVisualizerStyle"], str):
                 raise ValueError("Overlay visualizer style must be a string.")

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from dotenv import dotenv_values, load_dotenv
 
+from src import cohere_model as cohere
 from src.runtime.paths import env_path, migrate_legacy_runtime_data, repo_root, settings_path
 from src.soniox_region import (
     DEFAULT_SONIOX_REGION as SONIOX_DEFAULT_REGION,
@@ -728,9 +729,8 @@ ${output}"""
     )
 
     # ONNX Local STT settings
-    # Supported models include Parakeet/Canary ONNX snapshots and the fp32 DeskScribe Primeline package.
     ONNX_MODEL = os.getenv("SCRIBER_ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
-    ONNX_QUANTIZATION = os.getenv("SCRIBER_ONNX_QUANTIZATION", "int8")  # int8 | fp16 | fp32
+    ONNX_QUANTIZATION = cohere.default_quantization(ONNX_MODEL, os.getenv("SCRIBER_ONNX_QUANTIZATION"))
     ONNX_USE_GPU = os.getenv("SCRIBER_ONNX_USE_GPU", "0") in ("1", "true", "True")
 
     # Audio settings

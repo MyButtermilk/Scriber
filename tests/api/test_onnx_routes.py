@@ -387,3 +387,69 @@ def test_controller_adapter_matches_the_onnx_port(assert_protocol_contract):
         ScriberWebController,
         methods={"broadcast"},
     )
+
+
+@pytest.mark.asyncio
+async def test_cohere_routes_choose_q4_while_an_int8_model_is_selected(monkeypatch, tmp_path):
+    import hashlib
+
+    from src import cohere_model as cohere, onnx_stt
+    from src.config import Config
+
+    monkeypatch.setattr(Config, "ONNX_QUANTIZATION", "int8")
+    monkeypatch.setattr(onnx_stt, "get_model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(onnx_stt, "_download_state", {})
+    monkeypatch.setattr(onnx_stt, "_model_cache", {})
+    monkeypatch.setattr(cohere, "FILES", {"config.json": (2, hashlib.sha256(b"{}").hexdigest())})
+    root = cohere.directory(tmp_path)
+    root.mkdir(parents=True)
+    (root / "config.json").write_bytes(b"{}")
+    controller = _StubController()
+    client = await _client(controller)
+    endpoint = f"/api/onnx/models/{cohere.MODEL_ID}"
+    try:
+        assert not (await (await client.get(endpoint)).json())["downloaded"]
+        rejected = await client.post("/api/onnx/download", json={"modelId": cohere.MODEL_ID, "quantization": "fp32"})
+        assert rejected.status == 400
+        response = await client.post("/api/onnx/download", json={"modelId": cohere.MODEL_ID})
+        assert response.status == 200 and (await response.json())["quantization"] == "q4"
+        assert controller.events[-1]["status"] == "ready" and controller.events[-1]["quantization"] == "q4"
+        status = await (await client.get(endpoint)).json()
+        assert status["downloaded"] and status["supportedQuantizations"] == ["q4"]
+        assert not (await (await client.get(f"{endpoint}?quantization=int8")).json())["downloaded"]
+        assert (await client.delete(endpoint)).status == 200
+        assert not root.exists()
+        assert Config.ONNX_QUANTIZATION == "int8"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [True, False])
+async def test_cohere_error_uses_same_safe_text_for_http_and_progress(monkeypatch, tmp_path, corrupt):
+    import hashlib
+
+    import huggingface_hub
+
+    from src import cohere_model as cohere, onnx_stt
+
+    def transfer(*, local_dir, filename, **_kwargs):
+        if not corrupt:
+            raise OSError("private URL with secret query")
+        local_dir.mkdir(parents=True)
+        (local_dir / filename).write_bytes(b"xx")
+
+    monkeypatch.setattr(onnx_stt, "get_model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(onnx_stt, "_download_state", {})
+    monkeypatch.setattr(cohere, "FILES", {"config.json": (2, hashlib.sha256(b"{}").hexdigest())})
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", transfer)
+    controller = _StubController()
+    client = await _client(controller)
+    try:
+        response = await client.post("/api/onnx/download", json={"modelId": cohere.MODEL_ID})
+        expected = cohere.VERIFICATION_ERROR if corrupt else cohere.DOWNLOAD_ERROR
+        assert response.status == 500 and (await response.json())["message"] == expected
+        assert controller.events[-1]["message"] == expected
+        assert "secret" not in repr(controller.events)
+    finally:
+        await client.close()

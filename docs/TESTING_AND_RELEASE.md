@@ -792,6 +792,13 @@ scripts\project-python.cmd scripts\smoke_diarization_worker_resource.py `
   flags. This context is local to the Podcast client, with no process-wide SSL
   monkey patch. Dependency changes must remain identical in the release and
   test constraint files so an older cached runtime cannot omit the package.
+- Runtime contract revision 12 declares the existing pinned `soxr` dependency
+  for Cohere's streaming resampler. The runtime probe converts one second of
+  generated silence from 48 to 16 kHz and checks the bundled `nemo128` feature
+  extractor on CPU. It needs no microphone, Hub connection or model weights.
+  Run `tests/test_cohere_model.py` and `tests/test_cohere_transcribe.py` for
+  offline download, session, token, resampling and chunk-boundary coverage.
+  Real inference requires the separate verified Q4 download in Settings.
 - Provider tests for custom Pipecat services must run with deprecation warnings
   promoted to errors and assert complete Pipecat `STTSettings`. Lifecycle
   coverage also verifies that only the expected Windows Proactor WinError 10054
