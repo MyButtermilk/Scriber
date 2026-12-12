@@ -867,7 +867,10 @@ describe("Podcasts", () => {
     mount([subscription()]);
     const row = (await screen.findByText("Understanding tomorrow")).closest("article")!;
     expect(within(row).getByText("Transcription provider missing")).toBeVisible();
-    expect(within(row).getByRole("link", { name: "Open Settings" })).toHaveAttribute("href", "/settings");
+    expect(within(row).getByRole("link", { name: "Open Settings" })).toHaveAttribute(
+      "href",
+      "/settings#setting-provider-filter",
+    );
   });
 
   it("shows relative episode dates with the full date as a tooltip", async () => {

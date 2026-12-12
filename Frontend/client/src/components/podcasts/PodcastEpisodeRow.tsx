@@ -23,6 +23,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/i18n";
+import { recordingSettingPath } from "@/lib/settings-presentation";
 import { podcastEpisodeIsBusy, podcastStatusLabels, type PodcastEpisode } from "@/lib/podcast-types";
 import { podcastFailureKind, podcastFailureLabels } from "./episode-failure";
 
@@ -173,7 +174,7 @@ export function PodcastEpisodeRow({
         )}
         {failure === "provider_missing" && (
           <Button variant="ghost" size="sm" className="h-8 gap-1.5 text-xs" asChild>
-            <Link href="/settings">
+            <Link href={recordingSettingPath("setting-provider-filter")}>
               <Settings2 className="h-3.5 w-3.5" />
               {t("Open Settings")}
             </Link>

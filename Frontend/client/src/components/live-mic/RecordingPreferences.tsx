@@ -1,9 +1,9 @@
 import { memo } from "react";
-import { useLocation } from "wouter";
+import { Link } from "wouter";
 import { AudioLines, ChevronRight, Languages, Mic, type LucideIcon } from "lucide-react";
 import { useI18n } from "@/i18n";
 import type { SettingsResponse } from "@/lib/api-types";
-import { openSettingsSection } from "@/lib/open-settings-section";
+import { recordingSettingPath, type RecordingField } from "@/lib/settings-presentation";
 import {
   LANGUAGE_OPTIONS,
   serviceToTranscriptionModel,
@@ -12,7 +12,6 @@ import {
 
 /** The configured defaults, without opening a device or exposing endpoint IDs. */
 export const RecordingPreferences = memo(function RecordingPreferences({ settings }: { settings?: SettingsResponse }) {
-  const [, navigate] = useLocation();
   const { t } = useI18n();
   const model = settings?.defaultSttService
     ? serviceToTranscriptionModel(settings.defaultSttService, settings.sonioxMode ?? "realtime")
@@ -30,20 +29,13 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
   const shortName = model === "onnx_local" ? t("Local") : provider?.label.split(" ")[0] || providerName;
   const preferred = language?.value === "auto" ? t("Auto") : language ? t(language.label) : t("Choose language");
 
-  function shortcut(
-    section: "transcription" | "providers" | "language",
-    Icon: LucideIcon,
-    label: string,
-    value: string,
-    brief?: string,
-  ) {
+  function shortcut(target: RecordingField, Icon: LucideIcon, label: string, value: string, brief?: string) {
     return (
-      <button
-        type="button"
+      <Link
+        href={recordingSettingPath(target)}
         title={`${label} · ${value}`}
         aria-label={`${label} · ${value}`}
         className="recorder-preference"
-        onClick={() => openSettingsSection(section, navigate)}
       >
         <span className="recorder-pref-label">
           <Icon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
@@ -52,15 +44,15 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
         </span>
         <span className={brief ? "recorder-pref-full" : undefined}>{value}</span>
         {brief && <span className="recorder-pref-brief">{brief}</span>}
-      </button>
+      </Link>
     );
   }
 
   return (
     <div className="recorder-preferences" role="group" aria-label={t("Recording settings")}>
-      {shortcut("transcription", Mic, t("Microphone"), mic)}
-      {shortcut("providers", AudioLines, t("Provider"), providerName, shortName)}
-      {shortcut("language", Languages, t("Language"), preferred)}
+      {shortcut("setting-mic", Mic, t("Microphone"), mic)}
+      {shortcut("setting-provider-filter", AudioLines, t("Provider"), providerName, shortName)}
+      {shortcut("setting-language", Languages, t("Language"), preferred)}
     </div>
   );
 });

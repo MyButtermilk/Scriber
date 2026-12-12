@@ -3,18 +3,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { LiveTranscript } from "./LiveTranscript";
 import { RecordingPreferences } from "./RecordingPreferences";
-import { SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 
-const { navigate, toast } = vi.hoisted(() => ({ navigate: vi.fn(), toast: vi.fn() }));
+const toast = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-toast", () => ({ toast }));
-vi.mock("wouter", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("wouter")>()),
-  useLocation: () => ["/", navigate],
-}));
 
 beforeEach(() => {
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-  sessionStorage.removeItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY);
 });
 
 afterEach(() => {
@@ -99,14 +93,12 @@ it("links to the correct settings sections without displaying device IDs or maki
   );
   expect(container.innerHTML).not.toContain("endpoint");
   expect(screen.queryByText("Favorite input")).toBeNull();
-  for (const [label, section] of [
-    ["Microphone · Choose input", "transcription"],
-    ["Provider · Soniox Async", "providers"],
-    ["Language · German", "language"],
+  for (const [label, target] of [
+    ["Microphone · Choose input", "setting-mic"],
+    ["Provider · Soniox Async", "setting-provider-filter"],
+    ["Language · German", "setting-language"],
   ]) {
-    fireEvent.click(screen.getByRole("button", { name: label }));
-    expect(sessionStorage.getItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY)).toBe(section);
-    expect(navigate).toHaveBeenLastCalledWith("/settings");
+    expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", "/settings#" + target);
   }
   expect(fetch).not.toHaveBeenCalled();
 });

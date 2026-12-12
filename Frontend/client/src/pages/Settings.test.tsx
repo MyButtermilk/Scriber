@@ -6,9 +6,12 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { getAutostartStatus } from "@/lib/backend";
-import { defaultPostProcessingPrompt, type SettingsSectionKey } from "@/lib/settings-presentation";
+import {
+  defaultPostProcessingPrompt,
+  SETTINGS_SECTION_IDS,
+  type SettingsSectionKey,
+} from "@/lib/settings-presentation";
 import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-section";
-import { SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
 import {
   TRANSCRIPTION_MODEL_OPTIONS,
@@ -99,8 +102,12 @@ afterEach(() => {
 function navigate(section: SettingsSectionKey) {
   fireEvent.click(document.querySelector('[data-settings-nav-section="' + section + '"]')!);
 }
-function mount(initial: SettingsSectionKey = "transcription") {
-  sessionStorage.setItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY, initial);
+function mount(initial: SettingsSectionKey | null = "transcription") {
+  if (initial) {
+    const original = window.location.href;
+    history.replaceState(null, "", "/settings#" + SETTINGS_SECTION_IDS[initial]);
+    onTestFinished(() => history.replaceState(null, "", original));
+  }
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
@@ -232,9 +239,6 @@ it("section nav scrolls only the app viewport, clamped to its range, so the layo
 });
 
 it("opens the tray update destination immediately inside Settings without overwriting a later selection", async () => {
-  const original = window.location.href;
-  history.replaceState(null, "", "/settings");
-  onTestFinished(() => history.replaceState(null, "", original));
   const view = mount("providers");
   await waitFor(() => expect(view.container.querySelector("#settings-providers")).not.toBeNull());
   const route = vi.fn();
@@ -242,24 +246,43 @@ it("opens the tray update destination immediately inside Settings without overwr
   expect(view.container.querySelector("#settings-updates")).not.toBeNull();
   expect(window.location.hash).toBe("#settings-updates");
   expect(route).not.toHaveBeenCalled();
-  expect(sessionStorage.getItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY)).toBeNull();
   navigate("language");
   expect(view.container.querySelector("#settings-language")).not.toBeNull();
   openDesktopPath("/meetings", route);
   expect(route).toHaveBeenCalledWith("/meetings");
 });
 
-it("uses the section URL when session storage is disabled", () => {
-  const setter = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-    throw new Error("unavailable");
-  });
+it("opens a shareable section link without writing temporary state", () => {
+  const write = vi.spyOn(Storage.prototype, "setItem");
   const route = vi.fn();
-  try {
-    openSettingsSection("updates", route);
-    expect(route).toHaveBeenCalledWith("/settings#settings-updates");
-  } finally {
-    setter.mockRestore();
-  }
+  openSettingsSection("updates", route);
+  expect(route).toHaveBeenCalledWith("/settings#settings-updates");
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["setting-mic", "settings-transcription"],
+  ["setting-provider-filter", "settings-providers"],
+  ["setting-language", "settings-language"],
+])("opens %s after the settings response and keeps focus there", async (target, section) => {
+  const original = window.location.href;
+  history.replaceState(null, "", "/settings#" + target);
+  onTestFinished(() => history.replaceState(null, "", original));
+  mount(null);
+  await waitFor(() => expect(document.getElementById(target)).toHaveFocus());
+  expect(document.getElementById(section)).toContainElement(document.getElementById(target));
+  expect(window.location.hash).toBe("#" + target);
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("does not focus arbitrary elements from the fragment or trigger changes", async () => {
+  const original = window.location.href;
+  history.replaceState(null, "", "/settings#setting-warm");
+  onTestFinished(() => history.replaceState(null, "", original));
+  mount(null);
+  await waitFor(() => expect(document.getElementById("setting-warm")).toBeInTheDocument());
+  expect(document.getElementById("setting-warm")).not.toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
 });
 
 it("reports only the primary settings error when settings and microphones both fail", async () => {

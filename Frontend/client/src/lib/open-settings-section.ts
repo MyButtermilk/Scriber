@@ -1,5 +1,4 @@
 import { SETTINGS_SECTION_IDS, settingsSectionFromHash, type SettingsSectionKey } from "@/lib/settings-presentation";
-import { SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 
 type Navigate = (path: string) => void;
 
@@ -10,13 +9,7 @@ export function openSettingsSection(section: SettingsSectionKey, navigate: Navig
     const event = new CustomEvent("scriber-open-settings-section", { detail: { section }, cancelable: true });
     if (!window.dispatchEvent(event)) return;
   }
-  try {
-    window.sessionStorage.setItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY, section);
-  } catch {
-    navigate("/settings#" + SETTINGS_SECTION_IDS[section]);
-    return;
-  }
-  navigate("/settings");
+  navigate("/settings#" + SETTINGS_SECTION_IDS[section]);
 }
 
 export function openDesktopPath(path: string, navigate: Navigate) {

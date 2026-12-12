@@ -2412,7 +2412,35 @@ async def exercise_interface_locale_switch(
 """,
     )
 
-    await cdp.call("Page.navigate", {"url": f"{frontend_base_url}/settings#settings-language"}, timeout=10)
+    await cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": 390, "height": 604, "deviceScaleFactor": 1.25, "mobile": False},
+    )
+    await click_visible_target(
+        cdp,
+        label="spoken language shortcut",
+        selector='.recorder-preference[href="/settings#setting-language"]',
+        timeout_sec=timeout_sec,
+    )
+    shortcut = await wait_for_interaction_state(
+        cdp,
+        label="spoken language shortcut focuses a visible control",
+        timeout_sec=timeout_sec,
+        expression=r"""
+(() => {
+  const target = document.querySelector('#setting-language');
+  const label = target?.querySelector('input:checked + label');
+  if (!label) return {ok:false};
+  const {x,y,width,height} = label.getBoundingClientRect();
+  const inView = label.contains(document.elementFromPoint(x+width/2, y+height/2));
+  return {
+    ok: target === document.activeElement && inView && location.hash === '#setting-language' && !scrollY,
+    inView, focused: document.activeElement?.id, top:y, bottom:y+height, outerScroll:scrollY
+  };
+})()
+""",
+    )
+    await cdp.call("Page.reload", timeout=10)
     persisted = await wait_for_interaction_state(
         cdp,
         label="German interface locale persistence",
@@ -2422,6 +2450,8 @@ async def exercise_interface_locale_switch(
   const text = document.body ? document.body.innerText : '';
   return {
     ok: document.readyState === 'complete'
+      && performance.getEntriesByType("navigation")[0]?.type === "reload"
+      && document.activeElement?.id === 'setting-language'
       && document.documentElement?.lang === 'de'
       && window.localStorage.getItem('scriber-ui-locale') === 'de'
       && text.includes('Einstellungen')
@@ -2434,6 +2464,7 @@ async def exercise_interface_locale_switch(
 })()
 """,
     )
+    await cdp.call("Emulation.clearDeviceMetricsOverride", timeout=5)
     await click_visible_target(
         cdp,
         label="switch interface back to English",
@@ -2470,6 +2501,7 @@ async def exercise_interface_locale_switch(
         "initialLocale": "en",
         "german": german,
         "persistedAfterNavigation": persisted,
+        "spokenLanguageShortcut": shortcut,
         "restored": restored,
     }
 

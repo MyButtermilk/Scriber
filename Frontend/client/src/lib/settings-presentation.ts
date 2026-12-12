@@ -17,6 +17,26 @@ export const SETTINGS_SECTION_IDS = {
 export type SettingsSectionKey = keyof typeof SETTINGS_SECTION_IDS;
 export const SETTINGS_SECTION_KEYS = Object.keys(SETTINGS_SECTION_IDS) as SettingsSectionKey[];
 
+// Only published controls can receive focus from a link. Keep private settings,
+// provider keys and query values out of the URL.
+const RECORDING_FIELDS = {
+  "setting-mic": "transcription",
+  "setting-provider-filter": "providers",
+  "setting-language": "language",
+} as const satisfies Record<string, SettingsSectionKey>;
+
+export type RecordingField = keyof typeof RECORDING_FIELDS;
+export function recordingSettingPath(target: RecordingField) {
+  return "/settings#" + target;
+}
+
+export function settingsDestination(hash: string): { section: SettingsSectionKey; target?: string } | undefined {
+  const section = settingsSectionFromHash(hash);
+  if (section) return { section };
+  const field = Object.entries(RECORDING_FIELDS).find(([id]) => hash === "#" + id);
+  return field ? { section: field[1], target: field[0] } : undefined;
+}
+
 const GERMAN_DEFAULT_POST_PROCESSING_PROMPT = `Glätte das folgende Speech-to-Text-Transkript sprachlich, typografisch und strukturell, ohne Inhalt zu verändern, zu kürzen, zu interpretieren oder neue Informationen hinzuzufügen.
 
 Verbindliche Regeln:
