@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { isYoutubeChannelId } from "./api-types";
 import { YOUTUBE_SUBSCRIPTIONS_STORAGE_KEY as storageKey } from "./storage-keys";
 
 export const MAX_YOUTUBE_SUBSCRIPTIONS = 100;
@@ -14,10 +15,6 @@ export interface YoutubeSubscription {
 
 type Channel = { channelId: string; title: string; seenThrough: number; confirmedAt: number };
 type Result = "added" | "exists" | "full" | "invalid";
-
-function isChannelId(value: unknown): value is string {
-  return typeof value === "string" && /^UC[a-zA-Z0-9_-]{22}$/.test(value);
-}
 
 function validTime(value: unknown, now: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= now;
@@ -51,7 +48,7 @@ function channelsFrom(data: unknown, now: number) {
   for (const row of data) {
     if (!row || typeof row !== "object") continue;
     const { channelId, seenThrough, confirmedAt } = row;
-    if (!isChannelId(channelId) || channels.has(channelId)) continue;
+    if (!isYoutubeChannelId(channelId) || channels.has(channelId)) continue;
     const title = validTime(confirmedAt, now) && now - confirmedAt < titleLifetime ? channelName(row.title) : "";
     channels.set(channelId, {
       channelId,
@@ -172,7 +169,7 @@ function createStore() {
       return sessionOnly;
     },
     subscribe(channelId: string, title: string, latestPublishedAtMs?: number): Result {
-      if (!isChannelId(channelId)) return "invalid";
+      if (!isYoutubeChannelId(channelId)) return "invalid";
       let result: Result = "added";
       refresh((rows, now) => {
         if (rows.some((row) => row.channelId === channelId)) result = "exists";

@@ -1008,12 +1008,18 @@ export interface TranscriptDeleteResponse {
   message?: string;
 }
 
+/** Public YouTube channel IDs use the UC prefix and 22 opaque characters. */
+export function isYoutubeChannelId(value: unknown): value is string {
+  return typeof value === "string" && /^UC[a-zA-Z0-9_-]{22}$/.test(value);
+}
+
 export interface YouTubeSearchItem {
   videoId: string;
   url: string;
   title: string;
   description: string;
   channelTitle: string;
+  channelId?: string;
   publishedAt: string;
   thumbnailUrl: string;
   duration: string;

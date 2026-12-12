@@ -1,5 +1,5 @@
 import type { MouseEvent } from "react";
-import type { YouTubeSearchItem } from "@/lib/api-types";
+import { isYoutubeChannelId, type YouTubeSearchItem } from "@/lib/api-types";
 import { isTauriRuntime } from "@/lib/backend";
 
 const VIDEO_ID = /^[a-zA-Z0-9_-]{11}$/;
@@ -93,6 +93,7 @@ export function youtubeSearchResults(payload: unknown, expectedVideoId?: string)
       title: text(item.title),
       description: text(item.description),
       channelTitle: text(item.channelTitle),
+      ...(isYoutubeChannelId(item.channelId) ? { channelId: item.channelId } : {}),
       publishedAt: Number.isFinite(Date.parse(publishedAt)) ? publishedAt : "",
       thumbnailUrl: youtubeThumbnailUrl(item.thumbnailUrl),
       duration: text(item.duration),
