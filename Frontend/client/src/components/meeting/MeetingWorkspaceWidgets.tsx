@@ -120,7 +120,7 @@ export function ActionItems({
               checked={item.status === "done"}
               disabled={saving}
               onClick={() => onChange(item, { status: item.status === "done" ? "open" : "done" })}
-              className={`mt-1 flex h-6 w-6 items-center justify-center rounded-full border active:scale-[0.97] [&>svg]:h-3.5 [&>svg]:w-3.5 ${item.status === "done" ? "border-emerald-500 bg-emerald-500 text-white" : "border-border hover:border-primary"}`}
+              className={`mt-1 flex h-6 w-6 items-center justify-center rounded-full border active:scale-[0.97] [&>svg]:h-3.5 [&>svg]:w-3.5 ${item.status === "done" ? "border-success bg-success text-primary-foreground" : "border-border hover:border-primary"}`}
               ariaLabel={item.status === "done" ? t("Reopen action item") : t("Complete action item")}
             />
             <div key={item.updatedAt} className="min-w-0 space-y-2">
@@ -213,7 +213,7 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
         {formatOffset(elapsedMs)}
       </p>
       {showProviderLimit && (
-        <p className="mt-1 text-ui-micro font-semibold text-amber-700 dark:text-amber-300" role="status">
+        <p className="mt-1 text-ui-micro font-semibold text-warning" role="status">
           {providerRemainingMs > 0
             ? t("Final transcript time remaining: {{time}}", { time: formatOffset(providerRemainingMs) })
             : t("This transcription option has reached its time limit")}
@@ -249,7 +249,7 @@ export const MeetingCheckpointStatus = memo(function MeetingCheckpointStatus({
     ? t("{{seconds}} s ago", { seconds: formatNumber(Number(ageLabel[1])) })
     : t(freshness.ageLabel);
   return (
-    <span className={freshness.stale ? "text-amber-700 dark:text-amber-300" : undefined}>
+    <span className={freshness.stale ? "text-warning" : undefined}>
       {t("Protected through {{time}} · {{age}} · {{current}}/{{expected}} audio sources", {
         time: formatOffset(checkpoint.cutoffMs),
         age: localizedAge,
@@ -313,9 +313,9 @@ export const MeetingLevelMeter = memo(function MeetingLevelMeter({
               paused
                 ? "text-muted-foreground"
                 : status === "signal"
-                  ? "text-emerald-700 dark:text-emerald-300"
+                  ? "text-success"
                   : status === "stale"
-                    ? "text-amber-700 dark:text-amber-300"
+                    ? "text-warning"
                     : "text-muted-foreground"
             }
           >

@@ -1,7 +1,3 @@
-[data-page-accent] {
-  --page-accent: var(--primary);
-}
-
 .page-intro {
   position: relative;
   padding-bottom: 1.25rem;
@@ -39,6 +35,6 @@
 
 .transcription-neutral-state,
 .file-upload-error {
-  background: var(--workspace-soft);
-  box-shadow: inset 0 0 0 1px var(--workspace-border);
+  background: hsl(var(--muted) / 0.62);
+  box-shadow: inset 0 0 0 1px hsl(var(--border));
 }

@@ -54,21 +54,18 @@ function VoiceSampleActions({ ctrl }: { ctrl: SettingsController }) {
   return (
     <>
       {isPending && (
-        <div
-          className="rounded-lg border border-blue-500/30 bg-blue-50 px-3 py-3 dark:bg-blue-950/25"
-          aria-live="polite"
-        >
+        <div className="rounded-lg border border-info/35 bg-info/10 px-3 py-3" aria-live="polite">
           <div className="flex items-start gap-3">
-            <Mic className="mt-0.5 h-5 w-5 shrink-0 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+            <Mic className="mt-0.5 h-5 w-5 shrink-0 text-info" aria-hidden="true" />
             <div className="min-w-0 flex-1">
-              <p className="text-sm font-semibold text-blue-950 dark:text-blue-100">
+              <p className="text-sm font-semibold text-foreground">
                 {preparing
                   ? t("Starting the microphone")
                   : processing
                     ? t("Creating the voice profile")
                     : t("Listening to {{name}}", { name: voiceEnrollmentName.trim() })}
               </p>
-              <p className="mt-1 text-xs leading-5 text-blue-900/80 dark:text-blue-100/80">
+              <p className="mt-1 text-xs leading-5 text-info">
                 {processing
                   ? t("Scriber is finishing the sample on this device. Keep the app open.")
                   : t("Speak naturally in a quiet room until the recording finishes. Keep Scriber open.")}
@@ -81,7 +78,7 @@ function VoiceSampleActions({ ctrl }: { ctrl: SettingsController }) {
 
       {isError && (
         <div
-          className="flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-900 dark:bg-amber-950/30 dark:text-amber-100"
+          className="flex items-start gap-2.5 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2.5 text-xs leading-5 text-warning"
           role="alert"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -95,8 +92,8 @@ function VoiceSampleActions({ ctrl }: { ctrl: SettingsController }) {
       )}
 
       {!isPending && (
-        <div className="flex items-start gap-2.5 rounded-lg bg-slate-50 px-3 py-2.5 text-xs leading-5 text-slate-600 dark:bg-slate-900/60 dark:text-slate-300">
-          <Shield className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-300" aria-hidden="true" />
+        <div className="flex items-start gap-2.5 rounded-lg bg-muted/65 px-3 py-2.5 text-xs leading-5 text-muted-foreground">
+          <Shield className="mt-0.5 h-4 w-4 shrink-0 text-info" aria-hidden="true" />
           <p>
             {t(
               "Scriber listens for about 8 seconds and keeps a short local reference clip so you can verify the saved name. Nothing is uploaded.",
@@ -176,23 +173,23 @@ export function SettingsDialogs({ ctrl }: { ctrl: SettingsController }) {
 
           {voiceEnrollmentMutation.isSuccess ? (
             <div className="space-y-4" aria-live="polite">
-              <div className="flex items-start gap-3 rounded-lg border border-emerald-500/35 bg-emerald-50 px-3 py-3 dark:bg-emerald-950/25">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950">
+              <div className="flex items-start gap-3 rounded-lg border border-success/35 bg-success/10 px-3 py-3">
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-success text-primary-foreground">
                   <SuccessCheckIcon className="h-5 w-5" />
                 </span>
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                  <p className="text-sm font-semibold text-foreground">
                     {voiceEnrollmentMutation.data.profile.displayName} {t("is ready")}
                   </p>
-                  <p className="mt-1 text-xs leading-5 text-emerald-900/80 dark:text-emerald-100/80">
+                  <p className="mt-1 text-xs leading-5 text-success">
                     {t(
                       "Scriber can now match this voice in future meetings. You can rename or delete it from the list at any time.",
                     )}
                   </p>
                 </div>
               </div>
-              <div className="flex items-start gap-2.5 rounded-lg bg-slate-50 px-3 py-2.5 text-xs leading-5 text-slate-600 dark:bg-slate-900/60 dark:text-slate-300">
-                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-300" aria-hidden="true" />
+              <div className="flex items-start gap-2.5 rounded-lg bg-muted/65 px-3 py-2.5 text-xs leading-5 text-muted-foreground">
+                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-info" aria-hidden="true" />
                 <p>{t("A short reference clip was saved locally so you can verify the name. Nothing was uploaded.")}</p>
               </div>
               <div className="flex justify-end">
@@ -215,7 +212,7 @@ export function SettingsDialogs({ ctrl }: { ctrl: SettingsController }) {
                   placeholder={t("For example, Alex")}
                   aria-describedby="voice-enrollment-name-help"
                 />
-                <p id="voice-enrollment-name-help" className="text-[11px] leading-4 text-muted-foreground">
+                <p id="voice-enrollment-name-help" className="text-ui-micro leading-4 text-muted-foreground">
                   {t("This name appears beside matching transcript segments.")}
                 </p>
               </div>
@@ -246,12 +243,12 @@ export function SettingsDialogs({ ctrl }: { ctrl: SettingsController }) {
                 </Select>
                 <div
                   id="voice-enrollment-microphone-help"
-                  className="min-h-4 text-[11px] leading-4 text-muted-foreground"
+                  className="min-h-4 text-ui-micro leading-4 text-muted-foreground"
                 >
                   {voiceEnrollmentDevicesQuery.isLoading ? (
                     <WavePhysicsLoader size="inline" label={t("Looking for microphones")} />
                   ) : voiceEnrollmentDevicesQuery.isError ? (
-                    <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-amber-700 dark:text-amber-300">
+                    <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-warning">
                       {t("Microphone choices could not be loaded. Windows default can still be used.")}
                       <button
                         type="button"

@@ -29,7 +29,7 @@ export function MeetingNotesEditor({ autosave, rows = 5, textareaClassName }: Me
         className={textareaClassName}
       />
       {isDirty && !teardownSafe ? (
-        <p className="flex items-center text-xs text-amber-700 dark:text-amber-300" role="alert">
+        <p className="flex items-center text-xs text-warning" role="alert">
           <AlertTriangle className="mr-2 h-3.5 w-3.5 shrink-0" />
           {t("This note is too large for a shutdown save. Wait for Saved before closing Scriber.")}
         </p>

@@ -932,7 +932,7 @@ export default function TranscriptDetail() {
             <div className="space-y-2">
               <QueryErrorState
                 title={t(isFailedYoutubeTranscript ? "YouTube transcription failed" : "Transcription failed")}
-                className="text-foreground [&>svg]:text-red-500 dark:[&>svg]:text-red-400"
+                className="text-foreground [&>svg]:text-destructive"
                 description={failedMessage || t("The transcription failed. Please try again.")}
                 onRetry={
                   isFailedYoutubeTranscript
@@ -1004,7 +1004,7 @@ export default function TranscriptDetail() {
                         </span>
                       )}
                       {isSummaryStepStale && (
-                        <span className="text-xs text-amber-600 ml-2">{t("Summarization interrupted")}</span>
+                        <span className="text-xs text-warning ml-2">{t("Summarization interrupted")}</span>
                       )}
                       {isSummaryFailed && (
                         <span className="text-xs text-destructive ml-2">{t("Summarization failed")}</span>

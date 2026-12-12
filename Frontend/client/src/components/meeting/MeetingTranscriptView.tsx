@@ -168,7 +168,7 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
       </div>
       {segment.alignmentQuality === "estimated" && (
         <span
-          className="mt-1 block font-sans text-ui-micro font-medium text-amber-700 dark:text-amber-300"
+          className="mt-1 block font-sans text-ui-micro font-medium text-warning"
           title={t("Exact word timing was not available, so this time was estimated.")}
         >
           {t("Estimated timing")}

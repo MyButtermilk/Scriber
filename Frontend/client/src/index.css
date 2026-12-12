@@ -45,6 +45,9 @@
 
   --color-destructive: hsl(var(--destructive));
   --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-success: hsl(var(--success));
+  --color-warning: hsl(var(--warning));
+  --color-info: hsl(var(--info));
 
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
@@ -170,6 +173,9 @@
   --accent-foreground: 179 82% 19%;
   --destructive: 354 70% 43%;
   --destructive-foreground: 0 0% 100%;
+  --success: 156 78% 24%;
+  --warning: 31 90% 30%;
+  --info: 202 84% 32%;
   --border: 203 20% 87%;
   --input: 204 18% 80%;
   --ring: 177 84% 27%;
@@ -377,6 +383,9 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   --accent-foreground: 169 66% 76%;
   --destructive: 354 88% 73%;
   --destructive-foreground: 357 70% 13%;
+  --success: 155 56% 68%;
+  --warning: 39 92% 70%;
+  --info: 199 84% 73%;
   --border: 208 15% 24%;
   --input: 207 14% 32%;
   --ring: 171 62% 60%;
@@ -610,18 +619,6 @@ html[data-theme-reveal-active="true"] .theme-reveal-overlay {
   padding-inline: clamp(1.125rem, 3.1vw, 3.25rem);
   padding-top: clamp(1.25rem, 2.4vw, 2.25rem);
   padding-bottom: 2.5rem;
-  --live-core: hsl(var(--card));
-  --live-control: hsl(var(--muted));
-  --live-transcript: hsl(var(--card));
-  --live-well: hsl(var(--muted));
-  --live-hairline: hsl(var(--border));
-  --live-highlight: hsl(var(--card) / 0.42);
-  --live-shadow: hsl(var(--shadow-color) / 0.15);
-  --live-card: hsl(var(--card));
-  --live-card-hover: color-mix(in srgb, hsl(var(--card)) 95%, hsl(var(--primary)));
-  --live-card-shadow: hsl(var(--shadow-color) / 0.08);
-  --workspace-border: hsl(var(--border));
-  --workspace-soft: hsl(var(--muted) / 0.62);
 }
 
 .ui-cta {

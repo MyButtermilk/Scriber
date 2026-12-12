@@ -445,17 +445,17 @@
 }
 
 .meetings-page .meetings-citation {
-  color: hsl(var(--page-accent));
-  background: hsl(var(--page-accent) / 0.08);
+  color: hsl(var(--primary));
+  background: hsl(var(--primary) / 0.08);
   border-color: transparent;
   font-weight: 500;
 }
 
 .meetings-page button:hover .meetings-citation {
-  background: hsl(var(--page-accent) / 0.16);
+  background: hsl(var(--primary) / 0.16);
 }
 .meetings-page .meetings-level-bar {
-  background: hsl(var(--page-accent));
+  background: hsl(var(--primary));
 }
 
 .meeting-assignments {
@@ -794,7 +794,7 @@
 }
 
 .meetings-page .meetings-view-link[aria-current="page"] {
-  color: hsl(var(--page-accent));
+  color: hsl(var(--primary));
 }
 
 .meetings-page .meetings-view-link[aria-current="page"]::after {

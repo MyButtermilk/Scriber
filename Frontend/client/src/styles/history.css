@@ -268,11 +268,7 @@
 }
 
 .history-failure[data-summary="true"] {
-  color: hsl(33 90% 34%);
-}
-
-.dark .history-failure[data-summary="true"] {
-  color: hsl(43 94% 69%);
+  color: hsl(var(--warning));
 }
 
 .history-failure summary {
@@ -367,7 +363,7 @@
   align-items: center;
   gap: 0.9rem;
   padding: 1rem;
-  border: 1px solid var(--workspace-border);
+  border: 1px solid hsl(var(--border));
   border-radius: var(--radius-card);
   background: hsl(var(--card));
 }

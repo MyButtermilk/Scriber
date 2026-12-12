@@ -58,9 +58,9 @@ function CredentialSettings({ ctrl }: PanelProps) {
     >
       <div className="flex flex-1 flex-col gap-3.5">
         {ctrl.missingActiveCredentialRequirements.length > 0 && (
-          <div className="rounded-xl border border-slate-200/80 bg-slate-50 p-2.5 text-[11px] leading-[15px] text-slate-600 dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)] dark:text-slate-400">
+          <div className="rounded-xl border border-border bg-muted/65 p-2.5 text-ui-micro leading-[15px] text-muted-foreground">
             <div className="flex gap-2">
-              <Key className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+              <Key className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
               <div>
                 <p className="font-semibold">{t("Credential required before model selection.")}</p>
                 <p className="mt-1">
@@ -71,7 +71,7 @@ function CredentialSettings({ ctrl }: PanelProps) {
                       <button
                         type="button"
                         onClick={() => ctrl.openCredentialDialog(requirement)}
-                        className="rounded-md px-1.5 py-0.5 font-semibold text-foreground underline decoration-slate-300 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="rounded-md px-1.5 py-0.5 font-semibold text-foreground underline decoration-input underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         {t(requirement.label)}
                       </button>
@@ -85,7 +85,7 @@ function CredentialSettings({ ctrl }: PanelProps) {
         )}
 
         {!ctrl.hasAnyManagedCloudSttCredential && (
-          <div className="rounded-xl bg-slate-50 p-2.5 text-[11px] leading-[15px] text-slate-500 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-card)]">
+          <div className="rounded-xl bg-muted/65 p-2.5 text-ui-micro leading-[15px] text-muted-foreground ring-1 ring-inset ring-border/80">
             {t("No cloud STT credentials are saved yet.")}
           </div>
         )}
@@ -221,7 +221,7 @@ function SummarySettings({ ctrl }: PanelProps) {
             {ctrl.summaryModelGroups.map((group) => (
               <div key={group.key} className="settings-model-section">
                 <div className="mb-1">
-                  <h3 className="text-[13px] !font-bold leading-4 text-slate-950 dark:text-slate-100">{group.label}</h3>
+                  <h3 className="text-ui-caption !font-bold leading-4 text-foreground">{group.label}</h3>
                 </div>
                 <div className="settings-model-grid">
                   {group.items.map((option) => (
@@ -308,7 +308,7 @@ function SystemSettings({ ctrl }: PanelProps) {
 
         {desktopUpdateProgress && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between gap-3 text-[11px] text-slate-500">
+            <div className="flex items-center justify-between gap-3 text-ui-micro text-muted-foreground">
               <span>{t(desktopUpdateProgress.message)}</span>
               {typeof desktopUpdateProgress.percent === "number" && (
                 <span>{formatNumber(desktopUpdateProgress.percent)}%</span>
@@ -322,7 +322,7 @@ function SystemSettings({ ctrl }: PanelProps) {
           <div className="grid gap-2 sm:grid-cols-2">
             <Button
               variant="outline"
-              className="h-8 text-[12px]"
+              className="h-8 text-ui-micro"
               onClick={ctrl.handleCheckDesktopUpdate}
               disabled={isCheckingDesktopUpdate || isInstallingDesktopUpdate}
             >
@@ -335,7 +335,7 @@ function SystemSettings({ ctrl }: PanelProps) {
             </Button>
             {ctrl.showDesktopUpdateInstall && (
               <Button
-                className="h-8 text-[12px]"
+                className="h-8 text-ui-micro"
                 onClick={ctrl.handleInstallDesktopUpdate}
                 disabled={!desktopUpdate.available || isCheckingDesktopUpdate || isInstallingDesktopUpdate}
               >
@@ -352,7 +352,7 @@ function SystemSettings({ ctrl }: PanelProps) {
             <div className="grid grid-cols-2 gap-2">
               <Button
                 variant="outline"
-                className="h-8 text-[12px]"
+                className="h-8 text-ui-micro"
                 onClick={ctrl.handleRemindDesktopUpdateLater}
                 disabled={isCheckingDesktopUpdate || isInstallingDesktopUpdate}
               >
@@ -360,7 +360,7 @@ function SystemSettings({ ctrl }: PanelProps) {
               </Button>
               <Button
                 variant="outline"
-                className="h-8 text-[12px]"
+                className="h-8 text-ui-micro"
                 onClick={ctrl.handleSkipDesktopUpdateVersion}
                 disabled={isCheckingDesktopUpdate || isInstallingDesktopUpdate}
               >
@@ -371,7 +371,7 @@ function SystemSettings({ ctrl }: PanelProps) {
           <Button
             variant="ghost"
             size="sm"
-            className="h-8 justify-start px-1 text-[12px]"
+            className="h-8 justify-start px-1 text-ui-micro"
             onClick={ctrl.handleOpenDesktopUpdateReleaseNotes}
             disabled={isInstallingDesktopUpdate}
           >

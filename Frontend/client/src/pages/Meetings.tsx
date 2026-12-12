@@ -138,7 +138,7 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
 
       {!selectedId && !capabilitiesQuery.isLoading && !capabilitiesQuery.data?.nativeMeetingCapture && (
         <div
-          className="mb-4 flex items-start gap-3 rounded-2xl border border-amber-300/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100"
+          className="mb-4 flex items-start gap-3 rounded-2xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning"
           role="status"
         >
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />

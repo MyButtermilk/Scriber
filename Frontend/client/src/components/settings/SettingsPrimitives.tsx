@@ -146,7 +146,7 @@ export function ProviderIcon({
   return (
     <span
       className={cn(
-        "flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white p-1 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.08)]",
+        "flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white p-1 ring-1 ring-inset ring-black/10",
         className,
       )}
     >
@@ -357,7 +357,7 @@ export function CustomOpenRouterModelForm({
         }}
         placeholder="author/model"
         aria-invalid={invalid}
-        className="h-9 min-w-0 flex-1 bg-white/70 font-mono text-xs dark:bg-[var(--live-well)]"
+        className="h-9 min-w-0 flex-1 bg-background/70 font-mono text-xs"
       />
       <Button type="submit" size="sm" variant="outline" disabled={!value.trim()} className="h-9 shrink-0">
         {t("Use custom model")}
@@ -389,12 +389,12 @@ export function CustomOpenRouterModelField({
     >
       <CustomOpenRouterModelForm id={id} store={store} invalid={invalid} onValueChange={onValueChange} onUse={onUse} />
       {invalid ? (
-        <p className="text-ui-micro font-medium leading-4 text-red-600 dark:text-red-300">
+        <p className="text-ui-micro font-medium leading-4 text-destructive">
           {t("Enter a canonical OpenRouter model code such as author/model.")}
         </p>
       ) : null}
       {selectedModel ? (
-        <p className="flex items-center gap-1.5 text-ui-micro font-medium leading-4 text-blue-700 dark:text-blue-300">
+        <p className="flex items-center gap-1.5 text-ui-micro font-medium leading-4 text-info">
           <ProviderIcon icon="openrouter" label="OpenRouter" className="h-5 w-5 rounded p-1" />
           {t("Active custom model: {{model}}", { model: selectedModel })}
         </p>
@@ -494,8 +494,8 @@ export function SonioxRegionPicker({
                 className={cn(
                   "flex min-h-[64px] cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5 outline-none transition-[background-color,box-shadow,transform] duration-150 active:scale-[0.99]",
                   selected
-                    ? "bg-blue-50 text-blue-950 shadow-[inset_0_0_0_1.5px_rgba(37,99,235,0.38)] dark:bg-blue-950/35 dark:text-blue-100"
-                    : "bg-slate-50 text-slate-800 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.08)] hover:bg-slate-100/80 dark:bg-[var(--live-card)] dark:text-slate-200 dark:hover:bg-[var(--live-card-hover)]",
+                    ? "bg-primary/[0.08] text-foreground ring-1 ring-inset ring-primary/60"
+                    : "bg-muted/65 text-foreground ring-1 ring-inset ring-border hover:bg-muted",
                 )}
               >
                 <input
@@ -504,19 +504,17 @@ export function SonioxRegionPicker({
                   value={option.value}
                   checked={selected}
                   onChange={() => onValueChange(option.value)}
-                  className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                 />
                 <span className="min-w-0">
                   <span className="block text-[11.5px] font-semibold leading-4">{option.label}</span>
-                  <span className="mt-1 block text-ui-micro leading-[15px] text-slate-500 dark:text-slate-400">
-                    {option.detail}
-                  </span>
+                  <span className="mt-1 block text-ui-micro leading-[15px] text-muted-foreground">{option.detail}</span>
                 </span>
               </label>
             );
           })}
         </div>
-        <div className="text-[11px] leading-4 text-slate-600 dark:text-slate-400">
+        <div className="text-ui-micro leading-4 text-muted-foreground">
           <InfoTooltip label={t("EU access must be enabled by Soniox first")}>
             <p>
               {t(
@@ -528,7 +526,7 @@ export function SonioxRegionPicker({
             <button
               type="button"
               onClick={() => void openExternalHelpUrl(API_KEY_HELP_LINKS.soniox.href)}
-              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-slate-300 underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-input underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {t("Open Soniox API Console")}
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -536,7 +534,7 @@ export function SonioxRegionPicker({
             <button
               type="button"
               onClick={() => void openExternalHelpUrl(SONIOX_REGION_SUPPORT_URL)}
-              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-slate-300 underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-input underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {t("Email Soniox support")}
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -544,7 +542,7 @@ export function SonioxRegionPicker({
             <button
               type="button"
               onClick={() => void openExternalHelpUrl(SONIOX_DATA_RESIDENCY_URL)}
-              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-slate-300 underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex items-center gap-1 rounded-md font-medium underline decoration-input underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {t("Read the official setup guide")}
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -654,7 +652,7 @@ export function ApiCredentialRow({
                     <button
                       type="button"
                       onClick={() => onShowChange(!show)}
-                      className="inline-flex h-8 w-8 items-center justify-center text-slate-500 transition-colors hover:text-slate-950 dark:hover:text-slate-100"
+                      className="inline-flex h-8 w-8 items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
                       aria-label={show ? t("Hide credential") : t("Show credential")}
                     >
                       {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}

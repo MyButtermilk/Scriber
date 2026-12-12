@@ -32,6 +32,13 @@
     inset 0 0 0 1px hsl(var(--foreground) / 0.07);
 }
 
+.dark .segmented-control {
+  background: hsl(var(--shadow-color) / 0.38);
+}
+.dark .segmented-control::before {
+  background: hsl(var(--secondary));
+}
+
 .segmented-control:has(> button:last-child:is([aria-pressed="true"], [data-state="on"]))::before {
   transform: translateX(100%);
 }

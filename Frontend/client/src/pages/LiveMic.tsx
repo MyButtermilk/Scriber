@@ -699,7 +699,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 
           {isRecording && inputWarning && (
             <div
-              className="mt-3 space-y-3 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-200"
+              className="mt-3 space-y-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning"
               role="alert"
             >
               <p>{t(inputWarning)}</p>
@@ -711,7 +711,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                       type="button"
                       variant="secondary"
                       size="sm"
-                      className="h-8 bg-amber-200/15 text-amber-800 hover:bg-amber-200/25 dark:text-amber-100"
+                      className="h-8 bg-warning/10 text-warning hover:bg-warning/20"
                       onClick={() => handleInputWarningAction(action)}
                     >
                       {t(action.label)}

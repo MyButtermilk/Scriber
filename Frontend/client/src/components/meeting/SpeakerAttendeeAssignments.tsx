@@ -493,10 +493,7 @@ export function SpeakerAttendeeAssignments({
                         <div className="flex flex-wrap items-center gap-2">
                           <p className="truncate text-sm font-semibold">{speakerName}</p>
                           {itemResolved && (
-                            <Badge
-                              variant="outline"
-                              className="border-emerald-500/40 text-ui-micro text-emerald-700 dark:text-emerald-300"
-                            >
+                            <Badge variant="outline" className="border-success/35 text-ui-micro text-success">
                               <Check className="mr-1 h-3 w-3" />
                               {item.confirmedCustomName ? t("Meeting name") : t("Confirmed")}
                             </Badge>

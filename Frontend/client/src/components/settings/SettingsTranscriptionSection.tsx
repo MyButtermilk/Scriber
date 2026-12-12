@@ -56,11 +56,11 @@ const CleanupModelSelect = memo(function CleanupModelSelect({
   return (
     <>
       <Select value={value} onValueChange={onChange}>
-        <SelectTrigger id={id} className="h-10 bg-white/70 dark:bg-[var(--live-well)]">
+        <SelectTrigger id={id} className="h-10 bg-background/70">
           {selected ? (
             <div className="flex min-w-0 items-center gap-2 text-left">
               <ProviderIcon icon={selected.icon} label={selected.label} className="h-5 w-5 rounded" />
-              <span className="min-w-0 truncate text-[12px] font-semibold">{selected.label}</span>
+              <span className="min-w-0 truncate text-ui-micro font-semibold">{selected.label}</span>
             </div>
           ) : (
             <SelectValue placeholder={placeholder} />
@@ -74,12 +74,12 @@ const CleanupModelSelect = memo(function CleanupModelSelect({
                 <span className="flex min-w-0 items-center gap-2 py-0.5">
                   <ProviderIcon icon={option.icon} label={option.label} className="h-5 w-5 rounded" />
                   <span className="min-w-0">
-                    <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
-                    <span className="block truncate text-ui-micro leading-3 text-slate-500 dark:text-slate-400">
+                    <span className="block truncate text-ui-micro font-semibold leading-4">{option.label}</span>
+                    <span className="block truncate text-ui-micro leading-3 text-muted-foreground">
                       {option.detail}
                     </span>
                     {disabledReason ? (
-                      <span className="mt-0.5 inline-flex w-fit text-ui-micro font-medium leading-3 text-slate-500 dark:text-slate-400">
+                      <span className="mt-0.5 inline-flex w-fit text-ui-micro font-medium leading-3 text-muted-foreground">
                         {disabledReason}
                       </span>
                     ) : null}
@@ -94,7 +94,7 @@ const CleanupModelSelect = memo(function CleanupModelSelect({
         <button
           type="button"
           onClick={() => openCredentialDialog(requirement)}
-          className="inline-flex w-fit items-center gap-1 rounded-md px-1.5 py-1 text-ui-micro font-medium leading-4 text-slate-600 underline decoration-slate-300 underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-slate-400"
+          className="inline-flex w-fit items-center gap-1 rounded-md px-1.5 py-1 text-ui-micro font-medium leading-4 text-muted-foreground underline decoration-input underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {missingReason}
         </button>
@@ -135,7 +135,7 @@ function TextSettings({ ctrl }: PanelProps) {
             store={ctrl.customVocabularyStore}
             onBlur={ctrl.handleCustomVocabBlur}
             placeholder={t("Enter terms, one per line...")}
-            className="min-h-36 resize-y bg-white/70 font-mono text-[12px] leading-5 dark:bg-[var(--live-well)]"
+            className="min-h-36 resize-y bg-background/70 font-mono text-ui-micro leading-5"
           />
         </FieldShell>
       </div>
@@ -246,11 +246,11 @@ function TextSettings({ ctrl }: PanelProps) {
                     void ctrl.handlePostProcessingPromptBlur();
                   }}
                   placeholder={defaultPostProcessingPrompt(locale)}
-                  className="min-h-[64px] resize-none overflow-hidden break-words bg-white/70 text-sm transition-[height,box-shadow,transform,border-color] duration-300 ease-out focus:-translate-y-0.5 focus:border-blue-300 focus:shadow-[0_18px_45px_-30px_rgba(37,99,235,0.75)] motion-reduce:transform-none motion-reduce:transition-none dark:bg-[var(--live-well)] dark:focus:border-blue-700"
+                  className="min-h-[64px] resize-none overflow-hidden break-words bg-background/70 text-sm transition-[height,box-shadow,transform,border-color] duration-300 ease-out focus:-translate-y-0.5 focus:border-ring focus:shadow-[0_18px_45px_-30px_rgba(37,99,235,0.75)] motion-reduce:transform-none motion-reduce:transition-none"
                   disabled={!postProcessingEnabled}
                 />
                 <div className="mt-2 flex min-w-0 flex-wrap items-center justify-between gap-2">
-                  <p className="min-w-[220px] flex-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+                  <p className="min-w-[220px] flex-1 text-ui-micro leading-4 text-muted-foreground">
                     {t("Use")} <span className="font-mono">${"{output}"}</span>{" "}
                     {t("where the raw transcript should be inserted.")}
                   </p>
@@ -276,15 +276,11 @@ function TextSettings({ ctrl }: PanelProps) {
 function LocalModelSettings({ ctrl }: PanelProps) {
   const { t, selectedOnnxModel, supportedQuantizations, formatNumber } = ctrl;
   return (
-    <div
-      id="setting-onnx"
-      tabIndex={-1}
-      className="rounded-xl bg-white/70 p-3 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-well)]"
-    >
+    <div id="setting-onnx" tabIndex={-1} className="rounded-xl bg-background/70 p-3 ring-1 ring-inset ring-border/80">
       <div className="mb-3 flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[13px] font-bold text-slate-950 dark:text-slate-100">{t("ONNX model")}</p>
-          <p className="mt-0.5 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+          <p className="text-ui-caption font-bold text-foreground">{t("ONNX model")}</p>
+          <p className="mt-0.5 text-ui-micro leading-4 text-muted-foreground">
             {t("Whisper / Parakeet local ONNX Runtime")}
           </p>
         </div>
@@ -296,9 +292,11 @@ function LocalModelSettings({ ctrl }: PanelProps) {
       </div>
 
       {ctrl.onnxAvailable === null ? (
-        <p className="text-[12px] text-slate-500">{t("Loading local models...")}</p>
+        <p className="text-ui-micro text-muted-foreground">{t("Loading local models...")}</p>
       ) : ctrl.onnxAvailable === false ? (
-        <p className="text-[12px] leading-4 text-slate-500">{t(ctrl.onnxMessage || "onnx-asr is not installed.")}</p>
+        <p className="text-ui-micro leading-4 text-muted-foreground">
+          {t(ctrl.onnxMessage || "onnx-asr is not installed.")}
+        </p>
       ) : (
         <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -306,7 +304,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
               <Select value={ctrl.onnxModel} onValueChange={ctrl.handleOnnxModelChange}>
                 <SelectTrigger id="onnx-model" className="h-9">
                   {selectedOnnxModel ? (
-                    <span className="min-w-0 truncate text-left text-[12px] font-semibold">
+                    <span className="min-w-0 truncate text-left text-ui-micro font-semibold">
                       {selectedOnnxModel.name}
                     </span>
                   ) : (
@@ -317,8 +315,8 @@ function LocalModelSettings({ ctrl }: PanelProps) {
                   {ctrl.onnxModels.map((model) => (
                     <SelectItem key={model.id} value={model.id} className="py-2">
                       <span className="flex min-w-0 flex-col">
-                        <span className="truncate text-[12px] font-semibold leading-4">{model.name}</span>
-                        <span className="truncate text-ui-micro leading-3 text-slate-500 dark:text-slate-400">
+                        <span className="truncate text-ui-micro font-semibold leading-4">{model.name}</span>
+                        <span className="truncate text-ui-micro leading-3 text-muted-foreground">
                           {ctrl.formatOnnxRuntime(model.runtime)} ·{" "}
                           {ctrl.formatSize(
                             model.sizeMbByQuantization?.[model.supportedQuantizations?.[0] || ""] ?? model.sizeMb,
@@ -350,7 +348,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
             </FieldShell>
           </div>
           {selectedOnnxModel?.description ? (
-            <div className="space-y-0.5 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+            <div className="space-y-0.5 text-ui-micro leading-4 text-muted-foreground">
               <p>{t(selectedOnnxModel.description)}</p>
               <p>
                 {ctrl.formatOnnxRuntime(selectedOnnxModel.runtime)}
@@ -362,7 +360,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
           {selectedOnnxModel?.status === "downloading" && (
             <div className="space-y-1.5">
               <Progress value={selectedOnnxModel.progress || 0} />
-              <p className="flex items-center gap-2 text-[11px] text-slate-500">
+              <p className="flex items-center gap-2 text-ui-micro text-muted-foreground">
                 <WavePhysicsLoader size="micro" />
                 {localizeOnnxDownloadMessage(selectedOnnxModel.message, t, formatNumber)}
                 <span className="ml-auto">{formatNumber(Math.round(selectedOnnxModel.progress || 0))}%</span>
@@ -423,17 +421,17 @@ function ProviderSettings({ ctrl }: PanelProps) {
     >
       <div className="provider-selection">
         <div className="min-w-0">
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">{t("Current provider")}</p>
+          <p className="text-ui-micro font-semibold text-muted-foreground">{t("Current provider")}</p>
           <div className="mt-1 flex items-center gap-2">
             <ProviderIcon icon={selectedProviderModelOption?.icon} label={ctrl.compactTranscriptionModelLabel} />
             <div className="min-w-0">
-              <p className="break-words text-[14px] font-semibold text-slate-950 dark:text-slate-100">
+              <p className="break-words text-[14px] font-semibold text-foreground">
                 {ctrl.compactTranscriptionModelLabel}
               </p>
               {selectedProviderModelOption?.model ? (
-                <p className="break-words text-[11px] text-slate-500 dark:text-slate-400">
+                <p className="break-words text-ui-micro text-muted-foreground">
                   {t("Model Name")}:{" "}
-                  <strong className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                  <strong className="font-mono font-semibold text-foreground">
                     {selectedProviderModelOption.model}
                   </strong>
                 </p>
@@ -441,7 +439,7 @@ function ProviderSettings({ ctrl }: PanelProps) {
             </div>
           </div>
         </div>
-        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+        <span className="text-ui-micro font-medium text-muted-foreground">
           {t("{{ready}} of {{total}} providers ready", {
             ready: formatNumber(ctrl.readyProviderCount),
             total: formatNumber(ctrl.providerModelOptions.length),
@@ -486,12 +484,12 @@ function ProviderSettings({ ctrl }: PanelProps) {
               key={group.key}
               role="radiogroup"
               aria-label={t("{{group}} transcription providers", { group: group.label })}
-              className="border-t border-slate-200/80 pt-3 first:border-t-0 first:pt-0 dark:border-[var(--workspace-border)]"
+              className="border-t border-border pt-3 first:border-t-0 first:pt-0"
             >
               <div className="mb-2 px-1">
                 <div className="min-w-0">
-                  <h3 className="text-[13px] !font-bold leading-4 text-slate-950 dark:text-slate-100">{group.label}</h3>
-                  <p className="mt-0.5 text-[11px] leading-4 text-slate-500 dark:text-slate-400">{group.description}</p>
+                  <h3 className="text-ui-caption !font-bold leading-4 text-foreground">{group.label}</h3>
+                  <p className="mt-0.5 text-ui-micro leading-4 text-muted-foreground">{group.description}</p>
                 </div>
               </div>
               <div className="settings-model-grid">
@@ -538,7 +536,7 @@ function RecordingSettings({ ctrl }: PanelProps) {
     >
       <div className="space-y-3">
         <SettingsSubsection id="setting-mic" title={t("Microphone input")} icon={Mic}>
-          <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
+          <div className="divide-y divide-border">
             <SettingLine
               label={t("Input device")}
               description={t("Mark a microphone with the star to prefer it when connected.")}
@@ -563,7 +561,7 @@ function RecordingSettings({ ctrl }: PanelProps) {
         </SettingsSubsection>
 
         <SettingsSubsection id="setting-recording" title={t("Recording control")} icon={Keyboard}>
-          <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
+          <div className="divide-y divide-border">
             <SettingLine
               id="setting-hotkey"
               label={t("Global hotkey")}

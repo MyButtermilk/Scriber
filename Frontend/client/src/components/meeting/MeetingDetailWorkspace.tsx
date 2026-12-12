@@ -329,16 +329,10 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
       </header>
 
       {lastExport && (
-        <div
-          className="border-b border-emerald-300/60 bg-emerald-500/10 px-5 py-3 text-emerald-950 dark:text-emerald-100 sm:px-6"
-          role="status"
-        >
+        <div className="border-b border-success/35 bg-success/10 px-5 py-3 text-success sm:px-6" role="status">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3">
-              <CheckCircle2
-                className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300"
-                aria-hidden="true"
-              />
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-hidden="true" />
               <div className="min-w-0">
                 <p className="text-sm font-semibold">
                   {lastExport.desktop
@@ -415,7 +409,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground"
             role="status"
           >
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
+            <ShieldCheck className="h-3.5 w-3.5 text-success" />
             <MeetingCheckpointStatus
               checkpoint={latestCheckpoint}
               expectedTrackCount={ctrl.expectedCheckpointTrackCount}
@@ -442,7 +436,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                   <div
                     key={`${source}-${liveStatuses[source]!.status}`}
                     role="status"
-                    className={`rounded-lg border px-3 py-2 text-xs ${liveStatuses[source]!.status === "recovered" ? "border-emerald-300/60 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100" : "border-amber-300/60 bg-amber-500/10 text-amber-900 dark:text-amber-100"}`}
+                    className={`rounded-lg border px-3 py-2 text-xs ${liveStatuses[source]!.status === "recovered" ? "border-success/35 bg-success/10 text-success" : "border-warning/35 bg-warning/10 text-warning"}`}
                   >
                     {source === "microphone" ? t("Microphone") : t("System audio")}:{" "}
                     {liveStatuses[source]!.status === "reconnecting"
@@ -500,7 +494,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
 
       {(detail.errorMessage || analysisFailure) && (
         <div
-          className="mt-4 rounded-xl border border-amber-300/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100"
+          className="mt-4 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning"
           role="alert"
         >
           {analysisFailure ? (
@@ -593,7 +587,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
       )}
       {ctrl.outputsStale && (
         <div
-          className="mx-5 mt-3 flex flex-col gap-3 rounded-xl border border-amber-300/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-950 dark:text-amber-100 sm:mx-6 sm:flex-row sm:items-center sm:justify-between"
+          className="mx-5 mt-3 flex flex-col gap-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning sm:mx-6 sm:flex-row sm:items-center sm:justify-between"
           role="status"
         >
           <div className="min-w-0">

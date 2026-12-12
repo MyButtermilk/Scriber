@@ -571,15 +571,10 @@
   margin: 0.875rem 0 0.625rem;
 }
 
-/*
- * Saved confirmation on credential dialogs: the CTA keeps its shape and
- * charges with a success tint. The .ui-cta gradient ignores Tailwind bg-*
- * utilities, so the tint goes through the accent token instead.
- */
-.ui-cta.settings-cta-saved {
-  --page-accent: 161 94% 30%;
-  --page-accent-cta: 161 94% 30%;
-  --page-accent-ink: #ffffff;
+.ui-cta.settings-cta-saved:disabled {
+  color: hsl(var(--success));
+  background: hsl(var(--success) / 0.1);
+  box-shadow: inset 0 0 0 1px hsl(var(--success) / 0.3);
 }
 .update-facts {
   display: grid;
@@ -592,9 +587,6 @@
 .update-facts p + p {
   margin-top: 0.25rem;
 }
-.settings-section .text-slate-500 {
-  color: hsl(var(--muted-foreground));
-}
 .settings-line-control [role="combobox"] {
   height: auto;
   min-height: 2.5rem;
@@ -606,9 +598,4 @@
 .settings-line-control [role="combobox"] > span {
   display: block;
   overflow: visible;
-}
-@container setting (max-width: 34rem) {
-  #setting-mode .lucide {
-    display: none;
-  }
 }

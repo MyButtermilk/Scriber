@@ -115,7 +115,7 @@ export function MeetingDetailSidebar({ ctrl }: { ctrl: MeetingsController }) {
               <div className="flex items-center justify-between gap-3">
                 <span className="text-xs font-medium">{t("Render-active attenuation")}</span>
                 <span
-                  className={`font-mono text-sm font-semibold tabular-nums ${typeof aecMetrics.echoReductionDb === "number" && aecMetrics.echoReductionDb > 0 ? "text-emerald-600 dark:text-emerald-300" : "text-muted-foreground"}`}
+                  className={`font-mono text-sm font-semibold tabular-nums ${typeof aecMetrics.echoReductionDb === "number" && aecMetrics.echoReductionDb > 0 ? "text-success" : "text-muted-foreground"}`}
                 >
                   {typeof aecMetrics.echoReductionDb === "number"
                     ? `${formatNumber(aecMetrics.echoReductionDb, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} dB`

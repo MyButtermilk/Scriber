@@ -270,7 +270,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         {showRecordingAction && (
           <CommandGroup heading={t("Actions")}>
             <CommandItem disabled={pending !== null} value="action:toggle-recording" onSelect={handleToggleRecording}>
-              {isRecording ? <Square className="size-[18px] text-red-500" /> : <Mic className="size-[18px]" />}
+              {isRecording ? <Square className="size-[18px] text-destructive" /> : <Mic className="size-[18px]" />}
               <span>{recordingLabel}</span>
               {recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}
             </CommandItem>

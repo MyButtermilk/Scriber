@@ -83,7 +83,7 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
                   title={missing ? t("Selected device unavailable") : fullName}
                   aria-describedby={source === "system" ? "meeting-devices-note" : undefined}
                   onChange={(event) => setValue(event.target.value)}
-                  className="mt-2 h-10 w-full min-w-0 truncate rounded-lg border border-input bg-background px-3 text-[13px] focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60 aria-invalid:border-amber-600"
+                  className="mt-2 h-10 w-full min-w-0 truncate rounded-lg border border-input bg-background px-3 text-[13px] focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60 aria-invalid:border-warning"
                 >
                   <option value="">{defaultName}</option>
                   {missing && (
@@ -106,13 +106,7 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
                 {result && (
                   <div className="mt-2 text-xs" role="status">
                     <div className="flex flex-wrap items-center justify-between gap-x-2">
-                      <span
-                        className={
-                          status === "signal"
-                            ? "text-emerald-700 dark:text-emerald-300"
-                            : "text-amber-700 dark:text-amber-300"
-                        }
-                      >
+                      <span className={status === "signal" ? "text-success" : "text-warning"}>
                         {status === "signal"
                           ? t("Signal received")
                           : status === "error"

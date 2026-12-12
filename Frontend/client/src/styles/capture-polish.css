@@ -134,12 +134,8 @@
 }
 
 .file-history-icon--media[data-kind="video"] {
-  color: hsl(204 75% 37%);
-  background: hsl(203 84% 47% / 0.095);
-}
-
-.dark .file-history-icon--media[data-kind="video"] {
-  color: hsl(202 86% 74%);
+  color: hsl(var(--info));
+  background: hsl(var(--info) / 0.095);
 }
 
 .file-history-icon--danger {
@@ -148,12 +144,8 @@
 }
 
 .file-history-icon--warning {
-  color: hsl(33 90% 34%);
-  background: hsl(39 86% 54% / 0.13);
-}
-
-.dark .file-history-icon--warning {
-  color: hsl(43 94% 69%);
+  color: hsl(var(--warning));
+  background: hsl(var(--warning) / 0.11);
 }
 
 .file-history-icon--stopped {
@@ -291,7 +283,7 @@
 }
 
 .file-import-list {
-  background: var(--live-core);
+  background: hsl(var(--card));
 }
 
 .file-import-progress {

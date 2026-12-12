@@ -157,7 +157,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 )}
                 {ctrl.meetingImportExceedsProviderDuration && (
                   <div
-                    className="mt-2 rounded-lg border border-amber-300/60 bg-amber-500/10 px-3 py-2.5 text-xs leading-5 text-amber-900 dark:text-amber-100"
+                    className="mt-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2.5 text-xs leading-5 text-warning"
                     role="alert"
                   >
                     {t(
@@ -380,7 +380,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 </span>
                 {!detail?.reprocessing?.speakerIdentityAvailable &&
                   detail?.reprocessing?.speakerIdentityUnavailableReason && (
-                    <span className="mt-2 block text-[11px] leading-4 text-amber-700 dark:text-amber-300">
+                    <span className="mt-2 block text-[11px] leading-4 text-warning">
                       {t(detail.reprocessing.speakerIdentityUnavailableReason)}
                     </span>
                   )}
@@ -412,14 +412,14 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                   {detail?.reprocessing?.selectedFinalProvider || t("Selected provider")} ·{" "}
                   {detail?.reprocessing?.selectedFinalModel || t("Selected model")}
                 </span>
-                <span className="mt-1.5 block text-[11px] leading-4 text-amber-700 dark:text-amber-300">
+                <span className="mt-1.5 block text-[11px] leading-4 text-warning">
                   {t(
                     "This option sends the complete recording to the configured transcription provider and may incur normal provider costs.",
                   )}
                 </span>
                 {!detail?.reprocessing?.fullTranscriptAvailable &&
                   detail?.reprocessing?.fullTranscriptUnavailableReason && (
-                    <span className="mt-2 block text-[11px] leading-4 text-amber-700 dark:text-amber-300">
+                    <span className="mt-2 block text-[11px] leading-4 text-warning">
                       {t(detail.reprocessing.fullTranscriptUnavailableReason)}
                     </span>
                   )}
@@ -428,7 +428,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
           </fieldset>
           {detail?.reprocessing?.unavailableReason && (
             <p
-              className="rounded-xl border border-amber-300/60 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-100"
+              className="rounded-xl border border-warning/35 bg-warning/10 px-3 py-2.5 text-xs text-warning"
               role="status"
             >
               {t(detail.reprocessing.unavailableReason)}

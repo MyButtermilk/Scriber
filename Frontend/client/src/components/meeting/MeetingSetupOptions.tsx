@@ -47,7 +47,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
             </>
           )}
           {selectedProfile && !selectedProfile.available && (
-            <p className="mb-3 text-xs text-amber-700 dark:text-amber-300">{t(selectedProfile.unavailableReason)}</p>
+            <p className="mb-3 text-xs text-warning">{t(selectedProfile.unavailableReason)}</p>
           )}
           <Button
             type="button"
@@ -62,9 +62,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
       </div>
       <details className="meeting-readiness group">
         <summary className="cursor-pointer list-none marker:content-none">
-          <ShieldCheck
-            className={`h-4 w-4 ${longSessionReady ? "text-emerald-600 dark:text-emerald-300" : "text-amber-600 dark:text-amber-300"}`}
-          />
+          <ShieldCheck className={`h-4 w-4 ${longSessionReady ? "text-success" : "text-warning"}`} />
           <span className="text-sm font-medium">
             {longSessionReady ? t("Ready for a long meeting") : t("Check before a long meeting")}
           </span>
@@ -92,13 +90,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
           <div className="mt-3 divide-y divide-border/60">
             <div className="flex items-center justify-between gap-3 py-2.5 text-xs">
               <span className="text-muted-foreground">{t("Audio recording")}</span>
-              <span
-                className={
-                  capabilitiesQuery.data?.nativeMeetingCapture
-                    ? "text-emerald-600 dark:text-emerald-300"
-                    : "text-amber-700 dark:text-amber-300"
-                }
-              >
+              <span className={capabilitiesQuery.data?.nativeMeetingCapture ? "text-success" : "text-warning"}>
                 {capabilitiesQuery.data?.nativeMeetingCapture ? t("Ready") : t("Unavailable")}
               </span>
             </div>
@@ -112,13 +104,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
             </div>
             <div className="flex items-center justify-between gap-3 py-2.5 text-xs">
               <span className="text-muted-foreground">{t("Free storage")}</span>
-              <span
-                className={
-                  longSession?.storageReady
-                    ? "text-emerald-600 dark:text-emerald-300"
-                    : "text-amber-700 dark:text-amber-300"
-                }
-              >
+              <span className={longSession?.storageReady ? "text-success" : "text-warning"}>
                 {longSession?.availableFreeBytes != null
                   ? formatImportBytes(longSession.availableFreeBytes, formatNumber)
                   : t("Not checked")}
@@ -130,13 +116,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
             </div>
             <div className="flex items-center justify-between gap-3 py-2.5 text-xs">
               <span className="text-muted-foreground">{t("Speaker names")}</span>
-              <span
-                className={
-                  finalProviderCapability?.batchDiarization
-                    ? "text-emerald-600 dark:text-emerald-300"
-                    : "text-amber-700 dark:text-amber-300"
-                }
-              >
+              <span className={finalProviderCapability?.batchDiarization ? "text-success" : "text-warning"}>
                 {finalProviderCapability?.batchDiarization ? t("Included") : t("Up to 60 min")}
               </span>
             </div>
