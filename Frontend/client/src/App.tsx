@@ -500,7 +500,7 @@ function DesktopUpdateAutoCheckBridge() {
 function RuntimeShell() {
   const isOnline = useBackendOnline();
   const queryClient = useQueryClient();
-  const websocketEnabled = isOnline;
+  useDeviceChangeRefresh(isOnline);
 
   useEffect(() => {
     if (!isOnline) return;
@@ -513,7 +513,7 @@ function RuntimeShell() {
   }, [isOnline]);
 
   return (
-    <WebSocketProvider path="/ws" autoReconnect={true} reconnectDelay={1000} enabled={websocketEnabled}>
+    <WebSocketProvider path="/ws" autoReconnect={true} reconnectDelay={1000} enabled={isOnline}>
       <FrontendPerformanceFlushBridge />
       <RecordingErrorToastBridge />
       <PostProcessingFallbackToastBridge />
@@ -552,8 +552,6 @@ function App() {
       cancelled = true;
     };
   }, []);
-
-  useDeviceChangeRefresh(backendBaseReady);
 
   if (!backendBaseReady) {
     return (

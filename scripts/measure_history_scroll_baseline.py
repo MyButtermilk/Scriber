@@ -195,6 +195,8 @@ class MockBackend:
 
         app = web.Application(middlewares=[cors_middleware])
         app.router.add_get("/api/health", self.health)
+        app.router.add_get("/api/runtime", self.health)
+        app.router.add_post("/api/runtime/frontend-ready", self.health)
         app.router.add_get("/api/settings", self.settings)
         app.router.add_get("/api/transcripts", self.transcripts)
         app.router.add_get("/ws", self.websocket)
@@ -392,7 +394,8 @@ async def wait_for_history_ready(cdp: CdpClient, *, timeout_sec: float) -> dict[
     ready: !!root && document.querySelectorAll('.perf-scroll-item').length > 0,
     virtualized: !!root,
     visibleCards: document.querySelectorAll('.perf-scroll-item').length,
-    failed: /Could not load|Backend Not Available|No recordings match|No files match|No videos match/.test(text),
+    failed: !!document.querySelector('[data-connection-state="session"], [data-connection-state="unavailable"]')
+      || /Could not load|No recordings match|No files match|No videos match/.test(text),
     bodyText: text.slice(0, 500)
   };
 })()
@@ -517,7 +520,10 @@ async def run_scenario(
     await cdp.call("Page.navigate", {"url": f"{frontend_base_url}{route}{separator}view={view}"}, timeout=10)
     await wait_for_history_ready(cdp, timeout_sec=args.page_timeout_sec)
     scroll = await measure_scroll(cdp, args)
-    request_log = list(backend.request_log)
+    # Idle tab preloads run alongside the visible history. Their first pages
+    # must not inflate pagination coverage or request counts for this route.
+    history_type = {"/": "mic", "/youtube": "youtube", "/file": "file"}.get(route.partition("?")[0])
+    request_log = [entry for entry in backend.request_log if not history_type or entry["type"] == history_type]
     returned_items = sum(int(entry["returned"]) for entry in request_log)
     offsets = [int(entry["offset"]) for entry in request_log]
     max_visible_cards = round(float(scroll.get("maxVisibleCards") or 0))

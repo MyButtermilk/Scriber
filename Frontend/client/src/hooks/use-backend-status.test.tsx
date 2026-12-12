@@ -99,6 +99,8 @@ describe("HTTP readiness", () => {
     const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
     await settle();
     expect(result.current.isChecking).toBe(true);
+    expect(result.current.isOnline).toBe(false);
+    expect(result.current.hasConnected).toBe(false);
     await act(async () => vi.advanceTimersByTimeAsync(3001));
     expect(result.current.isChecking).toBe(false);
     expect(result.current.error).toBe("Connection timed out");
@@ -129,6 +131,8 @@ describe("backend status invalidation", () => {
     const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
     await settle();
 
+    expect(result.current.isOnline).toBe(false);
+    expect(result.current.hasConnected).toBe(false);
     expect(native.listen).toHaveBeenCalledWith("backend-status-changed", expect.any(Function));
     expect(native.invoke).not.toHaveBeenCalled();
     await act(async () => registration.resolve(native.unlisten));

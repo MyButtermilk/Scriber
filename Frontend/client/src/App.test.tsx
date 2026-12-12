@@ -1,12 +1,13 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
-import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { queryClient } from "@/lib/queryClient";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 
 const observed = vi.hoisted(() => ({
+  handlers: new Set<(message: ScriberWebSocketMessage) => void>(),
   pageRenders: 0,
   transportRenders: 0,
   checkNow: undefined as (() => Promise<boolean>) | undefined,
@@ -52,7 +53,16 @@ vi.mock("@/components/ui/toaster", () => ({ Toaster: () => null }));
 vi.mock("@/components/ui/toast", () => ({ ToastAction: () => null }));
 vi.mock("@/components/ui/wave-physics-loader", () => ({ WavePhysicsLoader: () => null }));
 vi.mock("@/contexts/WebSocketContext", () => ({
-  useSharedWebSocket: vi.fn(() => ({ isConnected: false })),
+  useSharedWebSocket(handler: (message: ScriberWebSocketMessage) => void) {
+    // Match subscriptions, including cleanup. A render is not a new subscriber.
+    useEffect(() => {
+      observed.handlers.add(handler);
+      return () => {
+        observed.handlers.delete(handler);
+      };
+    }, [handler]);
+    return { isConnected: false };
+  },
   WebSocketProvider: ({ children, enabled }: { children: ReactNode; enabled: boolean }) => {
     observed.transportRenders += 1;
     return (
@@ -122,9 +132,22 @@ afterEach(() => {
 });
 
 function receive(message: ScriberWebSocketMessage) {
-  const handlers = new Set(vi.mocked(useSharedWebSocket).mock.calls.map(([handler]) => handler));
-  act(() => handlers.forEach((handler) => handler(message)));
+  act(() => observed.handlers.forEach((handler) => handler(message)));
 }
+
+it("does not start the transport before the initial health response", async () => {
+  let reply!: (response: Response) => void;
+  observed.fetch.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      reply = resolve;
+    }),
+  );
+  render(<App />);
+  await settle();
+  expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "false");
+  await act(async () => reply(health(true)));
+  expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "true");
+});
 
 it("invalidates a burst once, including global search but keeping unrelated tabs fresh", async () => {
   render(<App />);

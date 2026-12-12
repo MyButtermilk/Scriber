@@ -62,7 +62,9 @@ function isManagedBackendStarting(status: TauriBackendStatus): boolean {
 }
 
 export function BackendStatusProvider({ children }: { children: ReactNode }) {
-  const [isOnline, setIsOnline] = useState(true); // Assume online initially
+  // Don't mount the workspace, preload transcript data or open a socket
+  // until the first authoritative health and session check has succeeded.
+  const [isOnline, setIsOnline] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [hasConnected, setHasConnected] = useState(false);
   const [backendStarting, setBackendStarting] = useState(false);
