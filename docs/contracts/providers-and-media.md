@@ -546,13 +546,41 @@ Validate accepted authentication with a real download before reporting sign-in r
   30-second flush chunks. Pipecat no longer carries the legacy transport
   `vad_analyzer` parameter, so file transcription must not depend on transport
   VAD frames to trigger ONNX recognition. Long files and Live Mic dictations
-  beyond five minutes must flush completed chunks instead of dropping earlier
-  PCM; each chunk ends in the quietest 100 ms of its last 10 seconds so no word
-  is split. CancelFrame and the terminal-transcription skip mark discard the
-  buffer without inference. Live Mic starts loading an already downloaded
-  model at StartFrame (never a download), and its stop budget is
-  `max(30, 8 + 0.35 × recording length)` seconds, capped at 600, because the
-  buffered recording is transcribed locally after stop.
+  beyond five minutes flush each completed chunk and preserve every sample.
+  The service looks for a quiet 100 ms interval in the last ten seconds to
+  reduce cuts inside words. Cancellation and the skip flag discard the buffer
+  without inference. StartFrame preloads only an installed model. The stop
+  budget in seconds is `max(30, 8 + 0.35 × recording length)` for the existing
+  ONNX models and `max(45, 30 + recording length)` for Cohere's CPU decoder.
+  Both have a 600-second ceiling. Completion releases the wait immediately.
+  A selected `onnx_local` primary never falls through to a cloud STT fallback.
+  Separate caption, analysis, summary and text cleanup choices still apply.
+- `src/cohere_model.py` pins the public
+  [ryusei-46 export](https://huggingface.co/ryusei-46/cohere-transcribe-2-ONNX/tree/e801bb77ee513e893d351fc9690a3dc60a892dfe)
+  of Cohere Transcribe 2. Only explicit model download can fetch its nine
+  allowlisted files, with no Hub token or remote code. A mismatched file is
+  replaced independently. Require verified SHA-256 values before publishing
+  readiness and before opening a cold session. Polls use the marker, lengths
+  and modification timestamps. Deletion is confined to this managed revision.
+  `src/cohere_transcribe.py` uses the packaged `nemo128` feature extractor,
+  the Q4 cross-attention encoder and cached autoregressive decoder on CPU.
+  Audio is mono at 16 kHz. Resample streams with `soxr`, split at quiet points
+  within 30 seconds, and pass each sample once. Automatic detection and
+  explicit language prompts return plain text without word timestamps.
+  The two CPU sessions are shared across live and file paths under one
+  inference lock. The alignment output and a second Silero model are unused.
+  The local provider session reserves its model for the entire buffered
+  pipeline, including the final flush. Cancellation signals the CPU worker
+  between decoder calls. Discard partial text and leave temporary WAV cleanup
+  with the worker until it has stopped. For YouTube, defer checking the
+  frozen audio model until captions and durable results have been ruled out.
+- New local Meeting captures and imports pin `initialOnnxModel` before
+  calendar lookup or upload. Both tracks and retries use the original choice.
+  Explicit full retranscription takes precedence. Existing recordings without
+  the new field retain the previous resolution. Keep model files available
+  throughout active capture, pause, import and finalization. An idle Cohere
+  session may release RAM during capture and reload after stop.
+- Preserve the existing Parakeet download formats.
   Primeline Parakeet support uses ready Hugging Face artifacts only; Scriber
   must not quantize this model on end-user machines. Preserve `fp32` through
   `geier/deskscribe-parakeet-primeline-onnx` with the manifest/checksum-backed

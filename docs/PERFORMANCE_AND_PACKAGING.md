@@ -174,6 +174,77 @@ page or a loading screen. A separate run of `scripts/smoke_real_file_upload_brow
 verified recovery and two independent uploads through the Python backend.
 It held the worker at the queue so no external provider received audio.
 
+### Active Meeting recording (2026-12-12)
+
+Run `scripts\project-python.cmd scripts/measure_meeting_recording.py --minutes 120`
+from the repository root. The fixture creates a temporary database with one
+new live sentence every four seconds. It commits microphone, system and
+cleaned microphone chunks every 30 seconds. The final rotation measures peak
+Python allocations separately, leaving 239 timed rotations. The row counts
+are SQLite logical changes during the chunk commits. They do not measure bytes
+written to disk. The two-hour snapshots had identical SHA-256 digests.
+
+| Two hours, 1,800 sentences, 720 chunks | Before | With indexed checkpoint bases |
+| --- | ---: | ---: |
+| SQLite row changes | 68,160 | 2,360 |
+| Process CPU for timed rotations | 63.67 s | 4.41 s |
+| Sum of timed rotations | 64.88 s | 4.71 s |
+| Median per rotation | 292.01 ms | 15.54 ms |
+| 95th percentile | 420.54 ms | 41.34 ms |
+| Last rotation, peak traced allocations | 9,713,947 B | 807,894 B |
+
+With `--minutes 300`, the same check covered 4,500 sentences and 1,800 chunks.
+It recorded 5,960 row changes, a 21.10 ms median and a 50.17 ms 95th percentile
+across 599 timed rotations.
+
+Use `--scenario capture` to feed three byte streams of synthetic ten-millisecond
+packets through the recorder threads. The source is in memory. WAV and SQLite
+writes are real. For 9,000 packets plus three terminal packets, five trials
+and one separate allocation trace gave the following results.
+
+| Thirty seconds of input | Before | With packet reads |
+| --- | ---: | ---: |
+| Raw read calls | 18,003 | 9,003 |
+| Median process CPU | 109.38 ms | 93.75 ms |
+| Median elapsed time | 105.10 ms | 84.92 ms |
+| Peak traced allocations | 4,100,949 B | 957,393 B |
+
+The WAV digests matched, including with fragmented reads. These accelerated
+tests isolate persistence and packet handling. They do not measure total
+desktop CPU usage, battery life, a physical audio driver or a Teams call.
+The preview subscription test separately counted 500 legacy events, 200
+visible meter events, 20 activity events and zero hidden meter events over ten
+simulated seconds. The choice of view did not change live PCM delivery.
+
+### Cohere Transcribe 2 offline recognition (2026-12-12)
+
+The verified community Q4 export at revision
+`e801bb77ee513e893d351fc9690a3dc60a892dfe` contains 1,419,328,103 bytes
+across the nine selected files. The model is optional and is never part of
+the installer. A local Windows test used Python 3.14.9, ONNX Runtime 1.24.4,
+two CPU threads per speech graph and synthetic 16 kHz speech. Hub offline
+mode was enabled. A Python audit hook rejected DNS lookups and socket connects.
+The two speech sessions used the CPU execution provider with fallback disabled.
+
+| Local step | First or warm | Elapsed |
+| --- | --- | ---: |
+| Verify files and open the model | First | 13.50 s |
+| German WAV, 8.61 s, explicit language | Warm | 4.36 s |
+| Same German speech as 100 ms PCM input to Live Mic, automatic | Warm | 4.36 s |
+| English WAV, 7.98 s, explicit language | Warm | 5.09 s |
+| Same English speech through Live Mic, automatic | Warm | 5.58 s |
+| German WAV, 38.42 s with four sentence groups | Warm | 22.65 s |
+
+The two short texts each matched across file and Live Mic paths. A second
+run used the full file pipeline including FFmpeg and Pipecat. It took
+21.30 seconds cold for German, 3.80 seconds warm for English and 16.34 seconds
+for the longer German sample. Two final frames contained all four sentence
+groups. The three jobs shared one model and recorded zero network attempts.
+Process working set peaked at 1,809 MiB and fell to 118 MiB after explicit
+release. The separate direct recognition run peaked at 1,872 MiB.
+These single-host observations cover the synthetic samples only. They are
+neither a word-error-rate benchmark nor a memory requirement for the full app.
+
 ### Podcast library reads (2026-12-12)
 
 Run `scripts\project-python.cmd scripts/diagnostics/benchmark_podcast_library.py --iterations 9`

@@ -198,6 +198,14 @@
   runs may use the explicit
   `SCRIBER_QUICKJS_DEV_WRAPPER_PATH` override, but never an arbitrary `qjs`
   from `PATH`.
+- `src/onnx_catalog.py` projects public metadata without importing the
+  speech runtime. `src/onnx_stt.py` owns the download state, session cache
+  and recognition entry points for local speech models. `src/cohere_model.py`
+  verifies the pinned Q4 files. `src/cohere_transcribe.py` implements CPU inference
+  and `src/onnx_local_service.py` buffers Pipecat audio.
+- `src/api/onnx_routes.py` serves the model catalog, individual status,
+  downloads and deletion. `SettingsTranscriptionSection.tsx` separates
+  model preparation from selection of the active transcription provider.
 - `src/database.py`: SQLite WAL persistence, metadata loading, FTS5 search.
 - `src/podcasts/`: public-only RSS/directory transport, durable subscription and
   episode state, temporary processing downloads, independent feed refresh, and three concurrent
@@ -210,10 +218,11 @@
   best-effort ready notifications; a delayed notification must not block download
   removal or clear a successor retry's ownership. Its processor alone adapts to
   File admission and Transcript summaries. Commit the transcript ID before
-  admission and resume that identity;
-  only explicit retry may allocate a new attempt after failure. The first
-  subscription queues its latest episode, subsequent new episodes queue while
-  the app runs. Preserve the per-episode/cache limits and cancellation barriers.
+  admission and resume that identity. Only explicit retry may allocate a new
+  attempt after failure. The UI defaults to manual processing. An automatic
+  subscription queues only the eligible newest episode at creation. Its rules
+  apply to new discoveries while the app runs. Preserve the per-episode/cache
+  limits and cancellation barriers.
   File's `stopped` status is terminal unsuccessful work; explicit episode retry
   allocates a fresh transcript identity. Summary registration ends in the
   summary function's identity-checked `finally`, even when its caller is a

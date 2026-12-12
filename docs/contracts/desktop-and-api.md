@@ -336,6 +336,12 @@ method, offer manual paste. Delivery never changes the clipboard or overlay.
   low-level `subscribe` API receives all three by default. The main app
   subscribes to transcript progress. Refresh cached histories and details
   after reconnect so missed changes do not leave a stale transcript.
+  A client can send `meeting_levels:meter`, `meeting_levels:presence` or
+  `meeting_levels:off` on its authenticated socket. The first is for visible
+  meters, the second is for the small activity indicator. Hidden views opt
+  out. Preserve the old cadence until a client requests a mode. This controls
+  only visual feedback. Keep recording, live speech and lifecycle events
+  independent of the meter subscription.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
 - `GET /api/settings` reads the current runtime configuration under the same
   lock as `PUT /api/settings`. A GET can reconcile an unconfirmed change once
@@ -344,48 +350,85 @@ method, offer manual paste. Delivery never changes the clipboard or overlay.
   including `postProcessingEngine`, `localPolishingVariant` and unmasked
   `apiKeys`. Keep these values out of logs. Persistence is debounced, so the
   response confirms runtime state without guaranteeing a completed disk write.
+- `GET /api/onnx/models` separates installed files from the selected model
+  and active speech provider. Use `POST /api/onnx/download` with
+  `{"modelId":"cohere-transcribe-2","quantization":"q4"}` for the optional
+  export. Treat the verification phase as pending. The UI applies model and
+  format together, waits for installation and confirms `defaultSttService`
+  separately before claiming that recognition runs locally. Deleting a model
+  in use returns HTTP 409. No client should retry a removal in the background.
+- File and YouTube starts opt into a duplicate check with `?duplicates=check`.
+  HTTP 409 with a validated `duplicate` object identifies a prior or running
+  transcript. Offer to open it. Only an explicit restart uses
+  `?duplicates=allow`. HTTP 503 with `duplicate_check_unavailable` means the
+  check failed before a job was created. HTTP 400 with `onnx_model_missing`
+  links to `/settings#setting-onnx`. A timeout or unusable success response
+  still requires reconciliation. Never infer from it that no job was started.
+- `POST /api/youtube/channel` resolves a public `source` (handle, channel ID
+  or supported HTTPS channel link) using the configured YouTube Data API key.
+  The result contains `channelId`, `title`, `url` and up to 25 public videos in
+  `items`. Keep errors to a stable `code` and a user-safe `message`. The app
+  stores subscriptions and seen markers locally. It does not subscribe the
+  user's YouTube account. Only explicit actions fetch updates, advance read
+  markers or submit a video. Batch refresh allows three concurrent channels.
+- `POST /api/podcasts/subscriptions` accepts `feedUrl` and an optional boolean
+  `autoProcess`. Directory and RSS entry default to manual in the UI and send
+  the chosen value explicitly. Omitting it still means `true` for older clients.
+  When enabled at creation, only the newest supported episode can queue, and
+  only with an unambiguous publisher GUID. There is no older substitute.
+  To apply rules before any paid work, subscribe manually, preview and save
+  the rules, then enable automatic processing for future discoveries.
 - `GET /api/podcasts/episodes` searches the local library. Optional `subscription`
   scopes it to one current subscription. Without an ID, supply a nonempty `q`
-  or a `filter` other than `all`. Match `q` (up to 500 characters) literally
-  against podcast and episode titles with Unicode case folding. `filter=transcript`
-  checks the linked File transcript's saved completion status without loading
-  text. `filter=unread` selects completed episodes neither read nor played.
-  Return `{items, total}` with each item's `subscriptionId`, up to 50 items at
-  `offset` (0–100000), newest first with the episode ID breaking ties.
+  or a `filter` other than `all`. Match trimmed `q` (up to 500 characters) as a
+  literal substring of podcast or episode titles after NFC normalization and
+  Unicode case folding. `filter=transcript` accepts completed File transcripts
+  even after summary failure. Exclude pending deletions without loading text.
+  `filter=unread` selects completed episodes neither read nor played.
+  Return uncached `{items, total}` with each item's `subscriptionId`, up to 50
+  items at `offset` (0–100000), ordered by publication, discovery and ID descending.
   `GET /api/podcasts/subscriptions/{id}/episodes` also accepts `q` and `filter`
-  and preserves its existing `view=unread` contract. Searches never mark
-  episodes seen or read, schedule work or call the external directory.
+  and preserves its existing `view=unread` contract. Reject conflicting `view`
+  and `filter` values. Searches never mark episodes seen or read, schedule work
+  or call the external directory.
 - Both episode lists and the episode in `GET /api/podcasts/transcripts/{id}`
   include `mediaVersion` for local playback positions. Use the first 16 lowercase
   hex characters of SHA-256 over the UTF-8 enclosure URL including the query,
   excluding the fragment. Treat it as an opaque change detector. A rotated
   signature can invalidate a position even for unchanged audio. Never return
   the media URL itself. A missing transcript link still returns `{episode: null}`.
+  Keep resume positions in local webview storage. Only actual playback sets
+  `playedAt` automatically. Opening a page or a resume choice starts no stream.
 - `GET /api/podcasts` includes each subscription's local `rules`. An unrestricted
   subscription has `{"include":[],"exclude":[],"maxDurationMinutes":null}`.
-  Existing subscriptions keep their previous behavior after migration. An
+  Migration keeps each `autoProcess` setting and adds unrestricted rules. An
   unreadable stored rule set is returned as `null` and prevents new automatic
   jobs until the user saves valid rules. The library response is uncached.
 - `POST /api/podcasts/subscriptions/{id}/rules/preview` accepts only `{rules}`
   with all three fields. Use a request body to keep title terms out of URLs.
   Return an uncached `{items}` for up to the 20 newest locally known episodes
   in library order. Each item contains `id`, `title`, `durationSeconds` and
-  `reason` (`match`, `excluded`, `no_match`, `too_long`, `unknown_duration`).
-  Check only title and duration. No refresh, scheduler startup, downloads,
-  processing, progress marks or transcript reads belong to this operation.
-  The editor requires a successful preview for the exact draft before saving.
+  `reason` (`match`, `excluded`, `no_match`, `unknown_title`, `too_long`,
+  `unknown_duration`, `uncertain_identity`). Apply the same title, duration and
+  identity checks as discovery. A match does not imply a new or queued episode.
+  Preview never starts the scheduler, migrates data, refreshes feeds, reads
+  transcripts, downloads audio or marks progress. The editor requires a
+  successful preview of the current draft to save rules.
 - `PATCH /api/podcasts/subscriptions/{id}` accepts either `{rules}` as above
   or the existing `{autoProcess: boolean}`. Both return `{ok:true}`. Unknown
   subscriptions return 404. Reject malformed or mixed updates with 400.
   Both title lists accept up to 12 trimmed, nonempty terms of at most 64
   characters each. Use literal substrings with NFC and Unicode case folding.
   Any exclusion wins. An empty inclusion list accepts all remaining titles,
-  otherwise require at least one inclusion. The optional limit is an integer
-  from 1 to 1440 minutes or `null`. With a limit, missing or nonpositive
-  durations and episodes longer than the limit require a manual start.
+  otherwise require at least one inclusion. Title rules require a complete
+  episode title. The optional limit is an integer from 1 to 1440 minutes or
+  `null`. With a limit, unknown, invalid or longer durations require a manual
+  start. Feed metadata cannot cap provider charges.
   Rules only restrict automatic queuing of newly discovered eligible episodes
   during refresh when `autoProcess` is on. Editing rules never toggles that
   switch, revisits existing jobs, or changes manual queue and retry semantics.
+  Enabling it never backfills. Disabling it releases queued episodes without
+  a transcript ID and leaves active work alone.
   Keep rule terms and preview rows out of logs, events and provider requests.
 - `GET /api/transcripts/{id}?view=recovery` checks saved progress on demand.
   The response contains only `id`, `type`, `status` and the boolean

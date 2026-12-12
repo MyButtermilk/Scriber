@@ -108,6 +108,13 @@ continues automatically.
 - Durable progress, retry, cancel, and recovery state
 - Transcript and summary saved beside every other source
 
+Open **Subscriptions** to preview a public channel by `@handle`,
+channel link or ID. You can also select the channel name on a video result.
+Scriber needs a YouTube Data API key for this lookup. Subscriptions are local
+to Scriber. They do not change your YouTube account. You choose when to
+refresh, mark uploads as seen or transcribe a video. A matching completed or
+running transcription is offered before starting another job.
+
 #### When YouTube requires sign-in
 
 Choose **Sign in to YouTube** in Scriber's recovery message or Settings. Scriber
@@ -159,17 +166,21 @@ Privacy details are documented in the
 ### 🎧 Follow podcasts and keep their ideas searchable
 
 Search podcasts without another account or API key, or paste a public RSS feed.
-Subscribing with automatic processing starts the latest episode; older episodes
-remain available for manual processing. Scriber checks feeds every 30 minutes
-while running and processes up to three new episodes at a time using the
-transcription provider and summary model selected in Settings. Those providers'
-normal usage charges still apply.
+New subscriptions start in manual mode. For automatic processing, preview
+rules against the latest episodes before enabling them. You can include
+keywords, exclude trailers or other titles, and limit episode length. Scriber
+checks feeds every 30 minutes while running. Up to three episodes can run at
+once, using your configured providers and their normal usage charges.
 
 New episodes are marked **New** until you have seen them, and ready episodes stay
 **Unread** until you open the transcript or play the audio. The Podcasts tab
 counts both, an **Unread** filter lists what is left to read, and you can mark an
 episode or a whole podcast as read. A notification announces newly found episodes
 and every episode that becomes ready to read, with a direct link to it.
+
+Search saved podcast and episode titles offline across subscriptions. Narrow
+the results with **With transcript** or **Unread**. Scriber remembers your position
+locally for longer episodes. After a restart, playback waits for your click.
 
 Pause automatic processing for an individual subscription, stream audio from the
 publisher, open transcripts and summaries, or retry a failed step. Listening
@@ -184,6 +195,11 @@ an explicit retry before Scriber creates another provider attempt.
 ### 📁 Bring recordings in without upload gymnastics
 
 Drop in audio, video, or several files at once. Scriber extracts audio, compresses large inputs when useful, tracks the queue, and keeps completed work organized.
+
+If the same source bytes were previously identified, Scriber offers the
+existing transcript or the running job first, even after a rename. You can
+still start a separate transcription. Older files without a source fingerprint
+cannot be matched reliably.
 
 ![Scriber file transcription and processing queue](docs/screenshots/file_upload.png)
 
@@ -371,7 +387,23 @@ a US project key does not provide EU data residency.
 
 ### Local ONNX
 
-Download supported ONNX models from Settings and transcribe locally without an STT API key. Scriber uses prepared model artifacts rather than asking end users to install or run NeMo and Torch.
+In **Settings → Speech recognition**, select a local model and download it
+once. Choose **Use Local ONNX** to switch from a cloud provider. The model
+selection and the active provider are separate. Parakeet TDT v3 remains the
+default local model. No speech recognition API key is needed.
+
+[**Cohere Transcribe 2**](https://huggingface.co/ryusei-46/cohere-transcribe-2-ONNX)
+is an optional community ONNX export of the full model. The Q4 download is
+about 1.42 GB. Scriber verifies the files and runs recognition on the CPU.
+Automatic language detection and explicit selection cover Arabic, Chinese,
+Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish,
+Portuguese, Spanish and Vietnamese. This integration returns text without
+word timestamps. The first use loads the model while you dictate.
+
+Local recognition never sends audio to a configured cloud fallback. Online
+video and podcast retrieval, live meeting captions and optional cloud text
+cleanup or summaries are separate features. Check those choices before
+working offline.
 
 ### Local transcript polishing (GGUF)
 

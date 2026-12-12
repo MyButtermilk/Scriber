@@ -145,6 +145,19 @@ Already implemented and should not be regressed:
   downsample, and encoded PCM scratch buffers across frames.
 - Meeting checkpoint payload growth is linear/bounded through schema-v3
   base/delta compaction and pruning; do not restore cumulative snapshots.
+  Use the checkpoint index to locate a candidate base. Recheck its hashed
+  bytes and retain full validation when the transcript changes. Preserve the digest
+  and recovery of all three tracks. Measure logical row changes separately
+  from physical writes with `scripts/measure_meeting_recording.py`.
+- Reuse the LocalVQE compute pool for a whole session with idle polling
+  disabled. Keep frame and hop lengths, the native fallback and pinned
+  output comparisons intact. A buffered pipe read can consume a header
+  and body together. Short reads, terminal packets and partial writes must
+  preserve all samples or surface a capture error.
+- Subscribe visible Meeting meters to bounded samples and the compact
+  recording indicator to activity only. Hidden pages can suspend meter
+  events, playback indexing and UI updates. Reconcile transcript and state
+  changes on return. Never apply the UI sample rate to recorded or live PCM.
 - Long Meeting analysis is chunk-budgeted, concurrency-limited, hierarchically
   reduced, and persistently cached. Meeting finalization renews its durable
   lease, applies duration-scaled provider budgets, and deduplicates cross-track
