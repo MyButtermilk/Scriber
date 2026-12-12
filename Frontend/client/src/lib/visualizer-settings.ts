@@ -35,7 +35,3 @@ export async function loadVisualizerSettings(signal?: AbortSignal): Promise<Visu
     overlayStyle: normalizeOverlayVisualizerStyle(settings.overlayVisualizerStyle),
   };
 }
-
-export async function loadVisualizerBarCount(signal?: AbortSignal): Promise<number> {
-  return (await loadVisualizerSettings(signal)).barCount;
-}

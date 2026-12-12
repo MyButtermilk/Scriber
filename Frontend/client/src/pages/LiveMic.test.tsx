@@ -8,21 +8,23 @@ import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { TranscriptHistoryItem } from "@/lib/api-types";
+import type { SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { useBackendActions } from "@/hooks/use-backend-status";
 import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
 import LiveMic from "./LiveMic";
 
-const { start, stop, toast, socket, history, loadMore, recordingHotkey } = vi.hoisted(() => ({
+const { start, stop, toast, socket, history, loadMore, recordingSettings } = vi.hoisted(() => ({
   start: vi.fn(),
   stop: vi.fn(),
   toast: vi.fn(),
   history: [] as TranscriptHistoryItem[],
   loadMore: vi.fn(),
   socket: { listener: null as ((message: ScriberWebSocketMessage) => void) | null },
-  recordingHotkey: { value: null as { hotkey: string; mode: "toggle" | "push_to_talk" } | null },
+  recordingSettings: { value: null as SettingsResponse | null },
 }));
-vi.mock("@/hooks/use-recording-hotkey", () => ({ useRecordingHotkey: () => recordingHotkey.value }));
+vi.mock("@/hooks/use-recording-settings", () => ({
+  useRecordingSettings: () => ({ visualizerBarCount: 32, ...recordingSettings.value }),
+}));
 vi.mock("@/contexts/WebSocketContext", () => ({
   useSharedWebSocket: (listener: (message: ScriberWebSocketMessage) => void) => {
     socket.listener = listener;
@@ -54,11 +56,6 @@ vi.mock("@/hooks/use-transcript-history-query", () => ({
     fetchNextPage: loadMore,
   }),
 }));
-vi.mock("@/lib/visualizer-settings", () => ({
-  DEFAULT_VISUALIZER_BAR_COUNT: 32,
-  loadVisualizerBarCount: async () => 32,
-  normalizeVisualizerBarCount: (value: number) => value,
-}));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 
 vi.mock("@tanstack/react-virtual", async (importOriginal) => {
@@ -67,7 +64,7 @@ vi.mock("@tanstack/react-virtual", async (importOriginal) => {
 });
 afterEach(() => {
   history.length = 0;
-  recordingHotkey.value = null;
+  recordingSettings.value = null;
   vi.unstubAllGlobals();
 });
 beforeEach(() => {
@@ -341,6 +338,37 @@ describe("Live Mic render isolation", () => {
     vi.useRealTimers();
   });
 
+  it("only shows a second stop button while the main recording control is outside the viewport", async () => {
+    let report!: (entries: { isIntersecting: boolean }[]) => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: typeof report) {
+          report = callback;
+        }
+        observe() {}
+        disconnect = disconnect;
+      },
+    );
+    mount();
+    stop.mockClear();
+    send({ type: "session_started", sessionId: "live", session: {} });
+    send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
+    act(() => report([{ isIntersecting: false }]));
+    const actions = screen.getAllByRole("button", { name: "Stop recording" });
+    expect(actions).toHaveLength(2);
+    await act(async () => fireEvent.click(actions[0]));
+    expect(stop).toHaveBeenCalledOnce();
+    act(() => report([{ isIntersecting: true }]));
+    expect(screen.getAllByRole("button", { name: "Stop recording" })).toHaveLength(1);
+    send({ type: "session_finished", sessionId: "live", session: { id: "result", content: "Meeting" } });
+    expect(disconnect).toHaveBeenCalled();
+    expect(screen.getByRole("link", { name: "Open transcript" })).toHaveAttribute("href", "/transcript/result");
+    send({ type: "session_started", sessionId: "next", session: {} });
+    expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
+  });
+
   it("measures the waveform on resize only and draws all bars with one fill per frame", () => {
     const pending = new Map<number, FrameRequestCallback>();
     let id = 0;
@@ -365,22 +393,33 @@ describe("Live Mic render isolation", () => {
     const { container, unmount } = mount();
     send({ type: "session_started", sessionId: "live", session: {} });
     send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
-    send({ type: "audio_level", sessionId: "live", rms: 0.02 });
-    for (let frame = 1; frame <= 60; frame++) step(frame * 34);
+    for (let frame = 1; frame <= 60; frame++) {
+      send({ type: "audio_level", sessionId: "live", rms: 0.02 });
+      step(frame * 34);
+    }
     expect(measure).toHaveBeenCalledTimes(1);
     expect(ctx.roundRect).toHaveBeenCalledTimes(60 * 32);
     expect(ctx.fill).toHaveBeenCalledTimes(60);
-    const ripples = container.querySelectorAll(".glossy-mic-ripple");
-    expect(ripples.length).toBeGreaterThan(0);
-    expect(ripples.length).toBeLessThanOrEqual(5);
-    fireEvent.animationEnd(ripples[0]);
-    expect(ripples[0].isConnected).toBe(false);
+    const ring = container.querySelector(".recorder-halo") as HTMLElement;
+    expect(ring.style.transform).toMatch(/^scale\(1\./);
+    expect(container.querySelectorAll(".recorder-halo")).toHaveLength(1);
+    // Without incoming levels the meter decays, then stops scheduling work.
+    for (let frame = 61; frame <= 96; frame++) step(frame * 34);
+    expect(ring.style.transform).toEqual("scale(1)");
+    expect(pending.size).toBe(0);
+    const draws = ctx.fill.mock.calls.length;
+    send({ type: "audio_level", sessionId: "other", rms: 0.04 });
+    step(3400);
+    expect(ctx.fill).toHaveBeenCalledTimes(draws);
+    send({ type: "audio_level", sessionId: "live", rms: 0.03 });
+    step(3450);
+    expect(ctx.fill).toHaveBeenCalledTimes(draws + 1);
 
     const canvas = screen.getByLabelText("Recording audio level") as HTMLCanvasElement;
     const oldWidth = canvas.width;
     measure.mockReturnValue(new DOMRect(0, 0, 640, 64));
     window.dispatchEvent(new Event("resize"));
-    step(2100);
+    step(3500);
     expect(canvas.width).toBe(oldWidth * 2);
     expect(measure).toHaveBeenCalledTimes(2);
     unmount();
@@ -582,7 +621,7 @@ describe("Live Mic start hint", () => {
 
   it("shows the configured global hotkey as one keycap per key", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-    recordingHotkey.value = { hotkey: "Ctrl + Alt + X", mode: "toggle" };
+    recordingSettings.value = { hotkey: "Ctrl + Alt + X", mode: "toggle" };
     mount();
     const hint = screen.getByTestId("live-mic-hotkey-hint");
     expect(Array.from(hint.querySelectorAll("kbd.hotkey-keycap"), (key) => key.textContent)).toEqual([
@@ -590,10 +629,10 @@ describe("Live Mic start hint", () => {
       "Alt",
       "X",
     ]);
-    expect(hint).toHaveTextContent(/^Start with Ctrl\s*\+\s*Alt\s*\+\s*X or the microphone button$/);
+    expect(hint).toHaveTextContent(/^Ctrl\s*\+\s*Alt\s*\+\s*X$/);
     // The start instruction appears once: it is not repeated in the transcript area.
     expect(screen.queryByText(/global hotkey/)).toBeNull();
-    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("No speech captured yet.");
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Your transcript will appear here.");
   });
 
   it("localizes keycap labels and uses hold wording for push-to-talk", () => {
@@ -603,28 +642,26 @@ describe("Live Mic start hint", () => {
     expect(hotkeyKeyLabels("Ctrl + Meta + F9", german)).toEqual(["Strg", "Win", "F9"]);
     expect(hotkeyKeyLabels("", german)).toEqual([]);
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-    recordingHotkey.value = { hotkey: "Ctrl + Space", mode: "push_to_talk" };
+    recordingSettings.value = { hotkey: "Ctrl + Space", mode: "push_to_talk" };
     mount();
-    expect(screen.getByTestId("live-mic-hotkey-hint")).toHaveTextContent(
-      /^Hold Ctrl\s*\+\s*Space or use the microphone button$/,
-    );
+    expect(screen.getByTestId("live-mic-hotkey-hint")).toHaveTextContent(/^Hold Ctrl\s*\+\s*Space$/);
   });
 
   it("falls back to the microphone button hint while the hotkey is unknown", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     mount();
     expect(screen.queryByTestId("live-mic-hotkey-hint")).toBeNull();
-    expect(screen.getByText("Use the microphone button to start")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start recording" })).toHaveTextContent("Start recording");
   });
 
   it("hides the hotkey hint once a recording runs", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-    recordingHotkey.value = { hotkey: "ctrl+shift+d", mode: "toggle" };
+    recordingSettings.value = { hotkey: "ctrl+shift+d", mode: "toggle" };
     mount();
-    expect(screen.getByTestId("live-mic-hotkey-hint")).toHaveTextContent("Start with");
+    expect(screen.getByTestId("live-mic-hotkey-hint")).toHaveTextContent("Ctrl + Shift + D");
     state({ sessionId: "s1", listening: true, recordingState: "recording", status: "Listening", transcribing: false });
     expect(screen.queryByTestId("live-mic-hotkey-hint")).toBeNull();
-    expect(screen.getByText("Use the microphone button to stop")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop recording" })).toHaveTextContent("Stop recording");
   });
 });
 

@@ -196,6 +196,9 @@ export function AppLayout({ children, path }: AppLayoutProps) {
   const [location] = useLocation();
   const { t } = useI18n();
   const currentKey = path || location;
+  // Only the narrow document reader uses window scrolling. Virtual histories
+  // need a bounded element on every screen, including small windows.
+  const reader = location.startsWith("/transcript/");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -226,7 +229,12 @@ export function AppLayout({ children, path }: AppLayoutProps) {
   }, [currentKey]);
 
   return (
-    <div className="app-window-frame flex min-h-[100dvh] flex-col overflow-clip bg-background font-sans md:h-[100dvh]">
+    <div
+      className={cn(
+        "app-window-frame flex min-h-[100dvh] flex-col overflow-clip bg-background font-sans",
+        reader ? "md:h-[100dvh]" : "h-[100dvh]",
+      )}
+    >
       <a
         href="#main-content"
         className={cn(
@@ -241,7 +249,7 @@ export function AppLayout({ children, path }: AppLayoutProps) {
       <ActiveMeetingPill />
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">
-        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-background px-2 py-1 md:hidden">
+        <header className="sticky top-0 z-30 flex shrink-0 items-center justify-between border-b border-border bg-background px-2 py-1 md:hidden">
           <div className="flex min-w-0 items-center gap-1.5">
             <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
               <SheetTrigger asChild>
@@ -288,10 +296,18 @@ export function AppLayout({ children, path }: AppLayoutProps) {
         </aside>
 
         <main id="main-content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
-          <div className="relative min-w-0 flex-1 bg-background md:overflow-hidden">
+          <div
+            className={cn(
+              "relative min-h-0 min-w-0 flex-1 bg-background",
+              reader ? "md:overflow-hidden" : "overflow-hidden",
+            )}
+          >
             <div
               ref={scrollContainerRef}
-              className="app-scroll-viewport h-full min-w-0 md:overflow-x-hidden md:overflow-y-auto"
+              className={cn(
+                "app-scroll-viewport h-full min-w-0",
+                reader ? "md:overflow-x-hidden md:overflow-y-auto" : "overflow-x-hidden overflow-y-auto",
+              )}
               data-app-scroll-container="true"
             >
               <div className="min-h-full min-w-0 bg-background">

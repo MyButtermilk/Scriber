@@ -16,7 +16,7 @@ import {
   type MeetingPlaybackRequest,
 } from "@/lib/meeting-playback";
 import { genericMeetingSpeakerLabels } from "@/lib/meeting-display";
-import { SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
+import { openSettingsSection } from "@/lib/open-settings-section";
 import {
   applyMeetingActionItem,
   applyMeetingNoteEvent,
@@ -1177,14 +1177,7 @@ export function useMeetingsController(selectedId: string) {
     },
     [segmentStarts, playSegment],
   );
-  const openMeetingSettings = useCallback(() => {
-    try {
-      window.sessionStorage.setItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY, "meetings");
-    } catch {
-      // Settings still opens when session storage is unavailable.
-    }
-    setLocation("/settings");
-  }, [setLocation]);
+  const openMeetingSettings = useCallback(() => openSettingsSection("meetings", setLocation), [setLocation]);
   const openReprocessDialog = useCallback(() => {
     const availability = detail?.reprocessing;
     reprocessMutation.reset();

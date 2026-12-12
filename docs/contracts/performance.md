@@ -84,6 +84,13 @@ Already implemented and should not be regressed:
 - Live Mic interim text, elapsed time, status and warnings stay inside the
   memoized `LiveMicStage`; history query, search and cards stay in the page.
   The stage receives only the history refresh callback for a finished session.
+  The command palette and recorder share the settings cache. Read the meter
+  bar count from this snapshot without starting a second settings request or
+  opening an audio device. The static ribbon indicates no microphone level.
+  Only the recording canvas and halo receive live input. Coalesce samples,
+  use one canvas fill per draw, and stop scheduling frames after decay.
+  Manual transcript scrolling pauses following until the user returns to
+  the bottom, jumps to the latest text, or starts a new recording.
 - The Meetings page owns each note queue, pagehide flush and autosave delay
   without subscribing to drafts; `MeetingNotesEditor` subscribes through
   `useMeetingNotesAutosaveSnapshot`. Restart the delay only when draft text or
@@ -103,7 +110,9 @@ Already implemented and should not be regressed:
   and row-local feedback; serialize raw structured JSON only when opened.
 - Paginated transcript endpoints and virtualized history lists.
 - Shared history virtualizers and the Live Mic/YouTube/File callers keep stable
-  item-key functions; scrolling must not reconstruct every loaded row's key.
+  item-key functions. Scrolling must not reconstruct every loaded row's key.
+  Bound the history viewport on narrow windows too. The transcript reader
+  retains document scrolling below 768 px.
   Completed summary renderers skip unrelated UI updates but invalidate when
   content or locale changes. Intl formatter caches are bounded to 32 instances
   per kind, retain no rendered text, and reset date formatters on window focus.

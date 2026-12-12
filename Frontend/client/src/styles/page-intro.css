@@ -52,26 +52,6 @@
   pointer-events: auto;
 }
 
-.live-mic-stage-shell {
-  padding: 1px;
-  border-radius: 26px;
-  background: var(--workspace-border);
-  box-shadow:
-    0 26px 56px -46px var(--live-shadow),
-    inset 0 1px 0 var(--live-highlight);
-}
-
-.live-mic-stage-core {
-  display: grid;
-  min-height: 354px;
-  overflow: hidden;
-  border-radius: 25px;
-  background: var(--live-core);
-  box-shadow:
-    inset 0 1px 1px var(--live-highlight),
-    inset 0 0 0 1px var(--live-hairline);
-}
-
 .meetings-history-rail,
 .meetings-workspace-panel {
   border: 1px solid var(--workspace-border);
@@ -117,70 +97,6 @@
   .meeting-detail-actions {
     justify-content: flex-end;
   }
-}
-
-.live-mic-control-deck {
-  isolation: isolate;
-  background: radial-gradient(circle at 50% 48%, hsl(var(--primary) / 0.08) 0%, transparent 42%), var(--live-control);
-}
-
-.live-mic-control-deck::before {
-  content: "";
-  position: absolute;
-  width: 250px;
-  height: 250px;
-  border-radius: 999px;
-  background: radial-gradient(circle, hsl(var(--primary) / 0.09), transparent 68%);
-  opacity: 0.8;
-  transform: translateZ(0);
-  pointer-events: none;
-  z-index: -1;
-}
-
-.live-mic-control-deck::after {
-  content: "";
-  position: absolute;
-  right: 0;
-  bottom: 9%;
-  width: 1px;
-  height: 82%;
-  background: linear-gradient(180deg, transparent, var(--live-hairline) 18%, var(--live-hairline) 82%, transparent);
-  pointer-events: none;
-}
-
-.live-mic-page .glossy-mic-wrapper {
-  --outer-size: 164px;
-  --trench-size: 130px;
-  --button-size: 100px;
-  --icon-size: 35px;
-}
-
-.live-mic-transcript-deck {
-  background: var(--live-transcript);
-}
-
-.live-mic-transcript-well {
-  position: relative;
-  overflow: hidden;
-  border-radius: 22px;
-  background: var(--live-well);
-  box-shadow:
-    inset 0 1px 8px color-mix(in srgb, var(--live-shadow) 30%, transparent),
-    inset 0 1px 0 var(--live-highlight),
-    inset 0 0 0 1px var(--live-hairline);
-}
-
-.live-mic-transcript-well::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, var(--live-highlight), transparent 22%, transparent 78%, rgba(0, 0, 0, 0.025));
-  opacity: 0.3;
-  pointer-events: none;
-}
-
-.live-mic-signal-bed {
-  box-shadow: inset 0 1px 0 var(--live-hairline);
 }
 
 .live-mic-search,
@@ -464,40 +380,7 @@
   }
 }
 
-@media (min-width: 1024px) {
-  .live-mic-stage-core {
-    grid-template-columns: minmax(320px, 0.78fr) minmax(0, 1.22fr);
-  }
-}
-
-@media (max-width: 1023px) {
-  .live-mic-control-deck::after {
-    right: 9%;
-    bottom: 0;
-    width: 82%;
-    height: 1px;
-    background: linear-gradient(90deg, transparent, var(--live-hairline) 18%, var(--live-hairline) 82%, transparent);
-  }
-}
-
 @media (max-width: 767px) {
-  .live-mic-stage-shell {
-    padding: 1px;
-    border-radius: 24px;
-  }
-
-  .live-mic-stage-core {
-    min-height: 0;
-    border-radius: 26px;
-  }
-
-  .live-mic-page .glossy-mic-wrapper {
-    --outer-size: 148px;
-    --trench-size: 118px;
-    --button-size: 92px;
-    --icon-size: 34px;
-  }
-
   .youtube-search-shell,
   .file-upload-shell {
     padding: 1px;
@@ -601,10 +484,4 @@
   .transcription-thumbnail {
     transform: none !important;
   }
-}
-
-.dark .neu-mic-button:active {
-  box-shadow:
-    inset 8px 8px 16px rgba(0, 0, 0, 0.35),
-    inset -8px -8px 16px rgba(70, 80, 100, 0.1);
 }

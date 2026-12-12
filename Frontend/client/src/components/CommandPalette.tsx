@@ -29,8 +29,9 @@ import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/Web
 import { toast } from "@/hooks/use-toast";
 import { presentLiveMicControlFailure, requestLiveMicStart, requestLiveMicStop } from "@/lib/live-mic-control";
 import { createLiveMicSessionMessageGate, createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
-import type { BackendStateResponse, SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { foldSearchText } from "@/lib/transcript-content";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useBackendActions } from "@/hooks/use-backend-status";
 import { useI18n } from "@/i18n";
 
@@ -134,25 +135,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     };
   }, [handleWsMessage]);
 
-  // Load settings to get the configured hotkey
-  const { data: settings } = useQuery<SettingsResponse>({
-    queryKey: ["/api/settings"],
-    queryFn: async ({ signal }) => {
-      const res = await fetchWithTimeout(
-        apiUrl("/api/settings"),
-        {
-          credentials: "include",
-          signal,
-        },
-        10_000,
-      );
-      if (!res.ok) throw new Error(t("Failed to load settings"));
-      return (await res.json()) as SettingsResponse;
-    },
-    staleTime: 60000, // Cache for 1 minute
-  });
-
-  // Get display hotkey from settings
+  const settings = useRecordingSettings();
   const recordingHotkey = settings?.hotkey || settings?.hotkeyRaw || "";
   const inputRef = useRef<HTMLInputElement>(null);
 

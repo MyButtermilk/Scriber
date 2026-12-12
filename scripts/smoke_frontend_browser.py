@@ -7908,8 +7908,12 @@ async def exercise_mobile_route_layouts(
   const scrollWidth = Math.max(doc.scrollWidth || 0, body?.scrollWidth || 0);
   const overflowX = Math.max(0, scrollWidth - window.innerWidth);
   const mainTextLength = (main?.innerText || '').trim().length;
+  const historyRoot = main.querySelector('[data-history-virtualized="true"]');
+  const historyViewport = historyRoot?.closest('[data-app-scroll-container]');
+  const mountedCards = historyRoot?.querySelectorAll('.perf-scroll-item').length ?? 0;
   return {{
     ok: overflowX <= 2
+      && (!historyRoot || (historyViewport?.clientHeight <= innerHeight && mountedCards <= 32))
       && mainTextLength > 0
       && (!desktopSidebar || sidebarStyle.display === 'none' || route.startsWith('/transcript/'))
       && tooSmallControls.length === 0,
@@ -7918,6 +7922,7 @@ async def exercise_mobile_route_layouts(
     scrollWidth,
     overflowX,
     mainTextLength,
+    mountedCards,
     desktopSidebarDisplay: sidebarStyle ? sidebarStyle.display : '',
     visibleControlCount: visibleControls.length,
     tooSmallControls
@@ -8304,6 +8309,14 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
   return {
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
+    mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
+    viewportHeight: viewport.clientHeight, pageHeight: root.scrollHeight,
+    clippedText: controls.filter(node => {
+      const box = node.getBoundingClientRect();
+      return box.width > 2 && box.height > 2 && box.top < innerHeight && box.bottom > 0
+        && node.scrollWidth - node.clientWidth > 3 && node.offsetWidth >= 40
+        && node.tagName === 'BUTTON' && !node.classList.contains('truncate');
+    }).map(n => (n.ariaLabel || n.innerText || '').slice(0, 64)),
     clipped: clipped.map(n => (n.ariaLabel || n.innerText || '').slice(0, 64)),
     pageErrors, unhandledRejections,
   };

@@ -3,17 +3,8 @@ import type { SettingsResponse } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 
-export interface RecordingHotkey {
-  /** Display form from settings, for example "Ctrl + Alt + X". */
-  hotkey: string;
-  mode: "toggle" | "push_to_talk";
-}
-
-/**
- * The configured global recording hotkey, or null while settings are unknown.
- * Shares the ["/api/settings"] cache that Settings updates after a save.
- */
-export function useRecordingHotkey(): RecordingHotkey | null {
+/** One settings snapshot for the recorder, meter, keyboard hints and command palette. */
+export function useRecordingSettings(): SettingsResponse | undefined {
   const { data } = useQuery<SettingsResponse>({
     queryKey: ["/api/settings"],
     queryFn: async ({ signal }) => {
@@ -24,7 +15,5 @@ export function useRecordingHotkey(): RecordingHotkey | null {
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
-  const hotkey = String(data?.hotkey || data?.hotkeyRaw || "").trim();
-  if (!hotkey) return null;
-  return { hotkey, mode: data?.mode === "push_to_talk" ? "push_to_talk" : "toggle" };
+  return data;
 }

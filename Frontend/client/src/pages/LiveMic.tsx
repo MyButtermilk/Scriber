@@ -1,6 +1,6 @@
-import { useEffect, useState, useCallback, memo, useMemo, useRef, type RefObject } from "react";
+import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { Clock, Globe, Mic } from "lucide-react";
+import { Clock, Globe, Mic, Square } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,13 +9,15 @@ import {
   TranscriptHistoryDate,
 } from "@/components/transcript-history-card";
 import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
-import { PageIntro } from "@/components/page-intro";
+import { RecordingHeader } from "@/components/live-mic/RecordingHeader";
+import { RecordingPreferences } from "@/components/live-mic/RecordingPreferences";
+import { LiveTranscript } from "@/components/live-mic/LiveTranscript";
+import { SoundRibbon } from "@/components/live-mic/SoundRibbon";
 import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
 import { VirtualTranscriptHistory } from "@/components/virtual-transcript-history";
 import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
 import { EmptyState } from "@/components/ui/empty-state";
-import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useQueryClient } from "@tanstack/react-query";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
@@ -25,11 +27,8 @@ import { toast } from "@/hooks/use-toast";
 import { showRecordingErrorToast } from "@/lib/recording-error-toast";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { formatDurationLikeYoutube } from "@/lib/duration";
-import {
-  DEFAULT_VISUALIZER_BAR_COUNT,
-  loadVisualizerBarCount,
-  normalizeVisualizerBarCount,
-} from "@/lib/visualizer-settings";
+import { normalizeVisualizerBarCount } from "@/lib/visualizer-settings";
+import { LANGUAGE_OPTIONS } from "@/lib/transcription-options";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { transcriptHistoryPeriod } from "@/lib/transcript-history-period";
 import {
@@ -40,11 +39,10 @@ import {
 } from "@/lib/live-mic-control";
 import { useBackendActions } from "@/hooks/use-backend-status";
 import { createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
-import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
-import { HotkeySentence } from "@/components/hotkey-keycaps";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
+import { useMicMeter } from "@/hooks/use-mic-meter";
+import { HotkeyKeycaps, HotkeySentence } from "@/components/hotkey-keycaps";
 import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
-
-import { overlayVisualizerLevelFromRms } from "@/lib/native-overlay-visualizer";
 
 type LiveRecordingState = "idle" | "initializing" | "recording" | "finalizing" | "completed" | "failed";
 type WebSocketStateMessage = Extract<ScriberWebSocketMessage, { type: "state" }>;
@@ -80,15 +78,7 @@ function localizedTranscriptLanguage(value: string | null | undefined, t: Return
   const source = String(value || "").trim();
   if (!source) return t("Unknown language");
   const baseCode = source.toLowerCase().split(/[-_]/, 1)[0];
-  const labelByCode: Record<string, string> = {
-    auto: "Auto-detect",
-    de: "German",
-    en: "English",
-    es: "Spanish",
-    fr: "French",
-    it: "Italian",
-  };
-  return t(labelByCode[baseCode] || source);
+  return t(LANGUAGE_OPTIONS.find((option) => option.value === baseCode)?.label || source);
 }
 
 // Memoized TranscriptCard to prevent unnecessary re-renders
@@ -195,16 +185,6 @@ const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCard
   );
 });
 
-interface GlossyMicButtonProps {
-  isActive: boolean;
-  disabled?: boolean;
-  busy?: boolean;
-  label: string;
-  wrapperRef: RefObject<HTMLDivElement | null>;
-  rippleRef: RefObject<HTMLDivElement | null>;
-  onToggle: () => void;
-}
-
 interface InputWarningAction {
   id: string;
   label: string;
@@ -246,148 +226,6 @@ function normalizeInputWarningActions(value: unknown): InputWarningAction[] {
   return normalized;
 }
 
-function createWaveform(canvas: HTMLCanvasElement, barCount: number) {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const count = normalizeVisualizerBarCount(barCount);
-  const primary = getComputedStyle(document.documentElement).getPropertyValue("--primary").trim() || "220 60% 50%";
-  const center = (count - 1) / 2;
-  const shapes = Array.from({ length: count }, (_, index) => 1 - ((index - center) / center) ** 2 * 0.65);
-  let width = 0;
-  let height = 0;
-  let barWidth = 0;
-  let gap = 0;
-  let maxHeight = 0;
-  let smoothed = 0;
-
-  const resize = () => {
-    const rect = canvas.getBoundingClientRect();
-    width = Math.max(1, Math.floor(rect.width));
-    height = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-    canvas.width = Math.floor(width * dpr);
-    canvas.height = Math.floor(height * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = `hsl(${primary})`;
-    gap = Math.max(1, Math.min(4, width / (count * 6)));
-    barWidth = Math.max(1, (width - gap * (count - 1)) / count);
-    maxHeight = Math.max(8, height - 8);
-  };
-  resize();
-  const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
-  observer?.observe(canvas);
-  window.addEventListener("resize", resize);
-
-  return {
-    draw(time: number, level: number) {
-      smoothed = smoothed * 0.72 + level * 0.28;
-      ctx.clearRect(0, 0, width, height);
-      ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const motion = 0.78 + Math.sin(time * 0.008 + i * 0.7) * 0.22;
-        const size = Math.max(4, smoothed * maxHeight * shapes[i] * motion);
-        ctx.roundRect(i * (barWidth + gap), (height - size) / 2, barWidth, size, barWidth / 2);
-      }
-      ctx.fill();
-    },
-    dispose() {
-      observer?.disconnect();
-      window.removeEventListener("resize", resize);
-    },
-  };
-}
-
-function addRipple(container: HTMLDivElement, gain: number) {
-  if (container.childElementCount >= 5) container.firstElementChild?.remove();
-  const ripple = document.createElement("span");
-  ripple.className = "glossy-mic-ripple";
-  ripple.style.setProperty("--scale-target", (1.3 + gain * 0.8).toFixed(3));
-  ripple.style.setProperty("--ripple-alpha", (0.4 + gain * 0.5).toFixed(3));
-  ripple.addEventListener("animationend", () => ripple.remove(), { once: true });
-  container.append(ripple);
-}
-
-function useMicVisuals(active: boolean, recording: boolean, barCount: number) {
-  const audioLevelRef = useRef(0);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const rippleRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const button = wrapperRef.current;
-    const rings = rippleRef.current;
-    const wave = recording && canvasRef.current ? createWaveform(canvasRef.current, barCount) : undefined;
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    const animateButton = active && !reduced;
-    button?.style.setProperty("--audio-gain", active && reduced ? "0.350" : "0");
-    if (!animateButton && !wave) return;
-
-    let gain = 0;
-    let lastRipple = 0;
-    let lastFrame = 0;
-    let frameId: number;
-    function tick(now: number) {
-      frameId = requestAnimationFrame(tick);
-      if (now - lastFrame < 33) return;
-      lastFrame = now;
-      const raw = audioLevelRef.current;
-      const level = overlayVisualizerLevelFromRms(raw > 1 ? raw / 100 : raw);
-      wave?.draw(now, level);
-      if (!animateButton) return;
-      gain = gain * 0.75 + level * 0.25;
-      button?.style.setProperty("--audio-gain", gain.toFixed(3));
-      if (rings && gain > 0.25 && now - lastRipple > 350 - gain * 200) {
-        addRipple(rings, gain);
-        lastRipple = now;
-      }
-    }
-    frameId = requestAnimationFrame(tick);
-    return () => {
-      cancelAnimationFrame(frameId);
-      wave?.dispose();
-      rings?.replaceChildren();
-    };
-  }, [active, recording, barCount]);
-
-  return { audioLevelRef, canvasRef, wrapperRef, rippleRef };
-}
-
-const GlossyMicButton = memo(function GlossyMicButton({
-  isActive,
-  disabled = false,
-  busy = false,
-  label,
-  wrapperRef,
-  rippleRef,
-  onToggle,
-}: GlossyMicButtonProps) {
-  return (
-    <div ref={wrapperRef} className={`glossy-mic-wrapper ${isActive ? "is-recording" : ""}`}>
-      <div className="glossy-mic-outer-ring">
-        <div className="glossy-mic-trench">
-          <div className="glossy-mic-pulse-glow" />
-          <div ref={rippleRef} className="glossy-mic-ripple-container" aria-hidden="true" />
-          <button
-            type="button"
-            id="live-mic-toggle-button"
-            className="glossy-mic-central-button"
-            onClick={onToggle}
-            disabled={disabled}
-            aria-busy={busy}
-            aria-label={label}
-          >
-            <span className="glossy-mic-layer glossy-mic-idle-layer" />
-            <span className="glossy-mic-layer glossy-mic-recording-layer" />
-            <span className="glossy-mic-layer glossy-mic-flare-layer" />
-            <span className="glossy-mic-gloss-highlight" />
-            <Mic className="glossy-mic-icon" />
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-});
-
 interface LiveMicStageProps {
   onSessionFinished: () => void;
 }
@@ -398,9 +236,9 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const { t } = useI18n();
   const { checkNow: checkBackendStatus } = useBackendActions();
   const queryClient = useQueryClient();
-  const recordingHotkey = useRecordingHotkey();
-  const [isRecording, setIsRecording] = useState(false);
+  const settings = useRecordingSettings();
   const [recordingState, setRecordingState] = useState<LiveRecordingState>("idle");
+  const isRecording = recordingState === "recording";
   const [micStartPending, setMicStartPending] = useState(false);
   const [nativeCleanupPending, setNativeCleanupPending] = useState(false);
   const [elapsed, setElapsed] = useState(0);
@@ -409,11 +247,11 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const [inputWarningActions, setInputWarningActions] = useState<InputWarningAction[]>([]);
   const [finalText, setFinalText] = useState("");
   const [interimText, setInterimText] = useState("");
-  const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
+  const [lastTranscriptId, setLastTranscriptId] = useState("");
   const [toggleAction, setToggleAction] = useState<"start" | "stop" | null>(null);
   const toggleRequestInFlightRef = useRef(false);
   const recordingStartedAtMsRef = useRef<number | null>(null);
-  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const hasActiveSession =
     nativeCleanupPending ||
     micStartPending ||
@@ -422,10 +260,9 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     recordingState === "finalizing";
   const isMicCaptureActive =
     nativeCleanupPending || recordingState === "initializing" || recordingState === "recording";
-  const { audioLevelRef, canvasRef, wrapperRef, rippleRef } = useMicVisuals(
-    isMicCaptureActive,
+  const { updateLevel, canvasRef, haloRef } = useMicMeter(
     isRecording,
-    visualizerBarCount,
+    normalizeVisualizerBarCount(settings?.visualizerBarCount),
   );
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
@@ -433,23 +270,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
   const finalTextRevisionRef = useRef({ revision: 0, sessionId: null as string | null });
   const interimTextRevisionRef = useRef({ revision: 0, sessionId: null as string | null });
-
-  const refreshVisualizerBarCount = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const count = await loadVisualizerBarCount(signal);
-      setVisualizerBarCount(count);
-    } catch (e: any) {
-      if (e?.name !== "AbortError") {
-        setVisualizerBarCount(DEFAULT_VISUALIZER_BAR_COUNT);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void refreshVisualizerBarCount(controller.signal);
-    return () => controller.abort();
-  }, [refreshVisualizerBarCount]);
 
   useEffect(() => {
     if (!isRecording) return;
@@ -464,15 +284,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     const interval = window.setInterval(syncElapsed, 500);
     return () => window.clearInterval(interval);
   }, [isRecording]);
-
-  useEffect(() => {
-    if (!isRecording || !transcriptScrollRef.current) return;
-    const frame = window.requestAnimationFrame(() => {
-      const transcript = transcriptScrollRef.current;
-      if (transcript) transcript.scrollTop = transcript.scrollHeight;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [finalText, interimText, isRecording]);
 
   const applyInputWarning = useCallback((message: unknown, code: unknown, actions: unknown) => {
     const normalizedMessage = String(message || "").trim();
@@ -503,6 +314,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       }
       const newSession = activeSessionIdRef.current !== null && previousSessionId !== activeSessionIdRef.current;
       if (newSession) {
+        setLastTranscriptId("");
         recordingStartedAtMsRef.current = null;
         setElapsed(0);
       }
@@ -511,7 +323,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       setMicStartPending(state.micStartPending === true);
       setNativeCleanupPending(state.nativeCleanupPending === true);
       setRecordingState(nextState);
-      setIsRecording(nextState === "recording");
       if (nextState === "recording") {
         const current = state.current as Record<string, unknown> | null | undefined;
         const rawStartedAt = String(current?.processingStartedAt || current?.createdAt || "");
@@ -523,7 +334,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         }
       }
       if (nextState !== "recording") {
-        audioLevelRef.current = 0;
+        updateLevel(0);
       }
       setStatus(state.status || "Stopped");
       applyInputWarning(state.inputWarning, state.inputWarningCode, state.inputWarningActions);
@@ -532,7 +343,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         if (!preserveInterimText) setInterimText("");
       }
     },
-    [applyInputWarning, audioLevelRef],
+    [applyInputWarning, updateLevel],
   );
 
   const handleInputWarningAction = useCallback(
@@ -584,9 +395,8 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
               setNativeCleanupPending(msg.nativeCleanupPending);
             }
             setRecordingState(nextState);
-            setIsRecording(nextState === "recording");
             if (nextState !== "recording") {
-              audioLevelRef.current = 0;
+              updateLevel(0);
             }
           }
           setStatus(msg.status || "Stopped");
@@ -596,7 +406,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
             break;
           }
-          audioLevelRef.current = Number(msg.rms) || 0;
+          updateLevel(Number(msg.rms) || 0);
           break;
         case "input_warning":
           if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
@@ -638,15 +448,15 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           }
           break;
         case "session_started":
+          setLastTranscriptId("");
           if (msgSessionId) {
             activeSessionIdRef.current = msgSessionId;
           }
-          audioLevelRef.current = 0;
+          updateLevel(0);
           setMicStartPending(false);
           recordingStartedAtMsRef.current = Date.now();
           setElapsed(0);
           setRecordingState("initializing");
-          setIsRecording(false);
           setStatus("Preparing microphone...");
           applyInputWarning("", "", []);
           setFinalText("");
@@ -656,9 +466,8 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
             break;
           }
-          audioLevelRef.current = 0;
+          updateLevel(0);
           setRecordingState("finalizing");
-          setIsRecording(false);
           setStatus("Transcribing...");
           break;
         case "session_finished":
@@ -666,12 +475,12 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
             break;
           }
           activeSessionIdRef.current = null;
-          audioLevelRef.current = 0;
+          updateLevel(0);
           setRecordingState("idle");
-          setIsRecording(false);
           setStatus("Stopped");
           applyInputWarning("", "", []);
           if (msg.session?.content) {
+            setLastTranscriptId(msg.session.status === "failed" ? "" : String(msg.session.id ?? ""));
             setFinalText(String(msg.session.content));
             setInterimText("");
           }
@@ -687,29 +496,19 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
             // for example a transcript still finalizing, is unaffected.
             break;
           }
-          audioLevelRef.current = 0;
+          updateLevel(0);
           setRecordingState("idle");
-          setIsRecording(false);
           setStatus("Stopped");
           applyInputWarning("", "", []);
           break;
         case "settings_updated":
-          void refreshVisualizerBarCount();
-          // The hotkey hint reads the shared settings cache.
           void queryClient.invalidateQueries({ queryKey: ["/api/settings"], exact: true });
           break;
         default:
           break;
       }
     },
-    [
-      applyBackendStateSnapshot,
-      applyInputWarning,
-      audioLevelRef,
-      onSessionFinished,
-      queryClient,
-      refreshVisualizerBarCount,
-    ],
+    [applyBackendStateSnapshot, applyInputWarning, updateLevel, onSessionFinished, queryClient],
   );
 
   // PERFORMANCE: Uses singleton WebSocket connection (shared across all pages)
@@ -830,192 +629,154 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     }
   }, [checkBackendStatus, isMicCaptureActive, micStartPending]);
 
-  const stageStatusLabel =
-    toggleAction === "start"
-      ? t("Starting")
-      : toggleAction === "stop"
-        ? t("Stopping")
-        : nativeCleanupPending
-          ? t("Stopping")
-          : micStartPending
-            ? t("Preparing next recording")
-            : isRecording
-              ? t("Listening")
-              : isPreparing
-                ? t("Preparing microphone")
-                : isTranscribing
-                  ? t("Transcribing")
-                  : isConnected
-                    ? t("Ready")
-                    : t("Offline");
+  const clock = formatTime(elapsed);
+  const controlDisabled = toggleAction !== null || (!isConnected && !isMicCaptureActive && !micStartPending);
+  const controlBusy = toggleAction !== null || micStartPending || isPreparing;
 
-  const stageStatusHint =
-    toggleAction === "start"
-      ? t("Connecting to your input device")
-      : toggleAction === "stop"
-        ? t("Saving your recording")
-        : nativeCleanupPending
-          ? t("Use the microphone button to stop")
-          : micStartPending
-            ? t("Starts as soon as the microphone is ready")
-            : isRecording
-              ? t("Use the microphone button to stop")
-              : isPreparing
-                ? t("Connecting to your input device")
-                : isTranscribing
-                  ? t("You can start your next recording now")
-                  : isConnected
-                    ? t("Use the microphone button to start")
-                    : t("Reconnecting to Scriber");
+  function recordingPrompt() {
+    if (toggleAction === "start")
+      return {
+        status: t("Starting"),
+        action: t("Starting recording"),
+        hint: t("Connecting to your input device"),
+      };
+    if (toggleAction === "stop")
+      return {
+        status: t("Stopping"),
+        action: t("Stopping recording"),
+        hint: t("Saving your recording"),
+      };
+    if (nativeCleanupPending)
+      return {
+        status: t("Stopping"),
+        action: t("Stop recording"),
+        hint: t("Use the microphone button to stop"),
+      };
+    if (micStartPending)
+      return {
+        status: t("Preparing next recording"),
+        action: t("Cancel next recording"),
+        hint: t("Starts as soon as the microphone is ready"),
+      };
+    if (isRecording) return { status: t("Listening"), action: t("Stop recording") };
+    if (isPreparing)
+      return {
+        status: t("Preparing microphone"),
+        action: t("Stop recording"),
+        hint: t("Connecting to your input device"),
+      };
+    if (isTranscribing)
+      return {
+        status: t("Transcribing"),
+        action: t("Start next recording"),
+        hint: t("You can start your next recording now"),
+      };
+    if (!isConnected) return { status: t("Offline"), action: t("Start recording"), hint: t("Reconnecting to Scriber") };
 
-  const isReadyToStart =
-    toggleAction === null &&
-    !nativeCleanupPending &&
-    !micStartPending &&
-    !isRecording &&
-    !isPreparing &&
-    !isTranscribing &&
-    isConnected;
-  const hotkeyKeys = hotkeyKeyLabels(recordingHotkey?.hotkey, t);
-  const stageHint =
-    isReadyToStart && hotkeyKeys.length > 0 ? (
-      <span data-testid="live-mic-hotkey-hint">
-        <HotkeySentence
-          template={
-            recordingHotkey?.mode === "push_to_talk"
-              ? t("Hold {{hotkey}} or use the microphone button")
-              : t("Start with {{hotkey}} or the microphone button")
-          }
-          keys={hotkeyKeys}
-        />
-      </span>
-    ) : (
-      stageStatusHint
-    );
+    const keys = hotkeyKeyLabels(settings?.hotkey || settings?.hotkeyRaw, t);
+    return {
+      status: t("Ready"),
+      action: t("Start recording"),
+      hint: keys.length > 0 && (
+        <span data-testid="live-mic-hotkey-hint">
+          {settings?.mode === "push_to_talk" ? (
+            <HotkeySentence template={t("Hold {{hotkey}}")} keys={keys} />
+          ) : (
+            <HotkeyKeycaps keys={keys} />
+          )}
+        </span>
+      ),
+    };
+  }
+
+  const prompt = recordingPrompt();
+  const canStop = isMicCaptureActive || micStartPending;
+  const phase = isRecording
+    ? "recording"
+    : controlBusy || isTranscribing
+      ? "pending"
+      : isConnected
+        ? "ready"
+        : "offline";
+  const placeholder = hasActiveSession
+    ? localizedLiveStatus(status, isTranscribing ? "Transcribing..." : "Listening", t)
+    : t("Your transcript will appear here.");
 
   return (
-    <section className="live-mic-stage-shell">
-      <div className="live-mic-stage-core">
-        <div className="live-mic-control-deck relative flex min-h-[270px] flex-col items-center justify-center px-6 py-6 lg:min-h-0 lg:py-7">
-          <div className="absolute left-5 top-5 inline-flex items-center gap-2 rounded-full bg-white/75 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-card)] dark:text-slate-300">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isRecording
-                  ? "bg-red-500 shadow-[0_0_0_4px_rgba(239,68,68,0.12)]"
-                  : toggleAction !== null || micStartPending || isPreparing || isTranscribing
-                    ? "bg-amber-400"
-                    : isConnected
-                      ? "bg-emerald-500"
-                      : "bg-slate-400"
-              }`}
-              aria-hidden="true"
-            />
-            {stageStatusLabel}
+    <>
+      <RecordingHeader
+        active={isMicCaptureActive && !micStartPending}
+        control={toggleRef}
+        onStop={handleToggle}
+        disabled={controlDisabled}
+        elapsed={clock}
+      />
+      <section className="recorder" data-phase={phase} aria-label={t("Live transcription")}>
+        <div className="recorder-console">
+          <div className="recorder-readout">
+            <span className="recorder-status">{prompt.status}</span>
+            <span role="timer" className="recorder-clock">
+              {clock}
+            </span>
           </div>
-
-          <div className="flex flex-col items-center justify-center gap-3 pt-5">
-            {/* Controls */}
-            <GlossyMicButton
-              isActive={isMicCaptureActive}
-              disabled={toggleAction !== null || (!isConnected && !isMicCaptureActive && !micStartPending)}
-              busy={toggleAction !== null || micStartPending || isPreparing}
-              label={
-                toggleAction === "start"
-                  ? t("Starting recording")
-                  : toggleAction === "stop"
-                    ? t("Stopping recording")
-                    : micStartPending
-                      ? t("Cancel next recording")
-                      : isMicCaptureActive
-                        ? t("Stop recording")
-                        : isTranscribing
-                          ? t("Start next recording")
-                          : t("Start recording")
-              }
-              wrapperRef={wrapperRef}
-              rippleRef={rippleRef}
-              onToggle={handleToggle}
-            />
-
-            <div className="flex min-h-11 flex-col items-center justify-center gap-0.5">
-              <p className="live-mic-stage-hint text-center text-[12px] font-medium text-foreground/85">{stageHint}</p>
-              <p
-                className={`font-mono text-[13px] font-semibold tabular-nums transition-colors duration-200 ${isMicCaptureActive ? "text-red-500" : "text-muted-foreground"}`}
-              >
-                {formatTime(elapsed)}
-              </p>
-            </div>
+          <div className="recorder-switch">
+            <SoundRibbon />
+            <button
+              ref={toggleRef}
+              type="button"
+              id="live-mic-toggle-button"
+              className="recorder-trigger"
+              onClick={handleToggle}
+              disabled={controlDisabled}
+              aria-busy={controlBusy}
+              aria-label={prompt.action}
+              data-stop={canStop}
+            >
+              <span className="recorder-disc">
+                <span className="recorder-halo" ref={haloRef} />
+                {canStop ? (
+                  <Square className="size-7 fill-current" aria-hidden="true" />
+                ) : (
+                  <Mic className="size-9" aria-hidden="true" />
+                )}
+              </span>
+              <span>{prompt.action}</span>
+            </button>
+          </div>
+          <div className="recorder-hint">
+            {isRecording ? (
+              <canvas
+                ref={canvasRef}
+                className="h-8 w-full max-w-[224px]"
+                aria-label={t("Recording audio level")}
+                role="img"
+              />
+            ) : (
+              prompt.hint
+            )}
           </div>
         </div>
 
-        <div className="live-mic-transcript-deck flex min-w-0 flex-col p-5 md:p-6 lg:p-7">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-heading text-[18px] font-semibold tracking-[-0.015em] text-foreground">
-                {!hasActiveSession && finalText ? t("Last transcript") : t("Live transcript")}
-              </h2>
-              <p className="mt-1 text-[11.5px] leading-4 text-muted-foreground">
-                {!hasActiveSession && finalText
-                  ? t("Saved to Recent recordings.")
-                  : t("Speech appears here while you record.")}
-              </p>
-            </div>
-            {(micStartPending || isPreparing || isTranscribing) && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-ui-micro font-semibold text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
-                <WavePhysicsLoader size="micro" />
-                {stageStatusLabel}
-              </span>
-            )}
-          </div>
-
-          {/* Live text sits directly on the transcript column; no inset well. */}
-          <div className="live-mic-transcript-surface flex min-h-[140px] flex-1 text-left md:min-h-[168px]">
-            <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-              {micStartPending
-                ? t("Next recording queued. Starts as soon as the microphone is ready.")
-                : isRecording
-                  ? t("Recording started.")
-                  : isPreparing
-                    ? t("Preparing microphone.")
-                    : isTranscribing
-                      ? t("Transcribing recording.")
-                      : t("Recording stopped.")}
-            </p>
-            <div
-              ref={transcriptScrollRef}
-              data-testid="live-mic-transcript-output"
-              className="relative max-h-[228px] w-full overflow-y-auto overscroll-contain pr-1"
-              aria-label={!hasActiveSession && finalText ? t("Last saved transcript") : t("Live transcript")}
-            >
-              {isRecording || finalText || interimText ? (
-                <p className="max-w-[70ch] text-[17px] font-medium leading-relaxed md:text-[19px]">
-                  {finalText || interimText ? (
-                    <>
-                      <span className="text-foreground/90">{finalText}</span>
-                      {interimText && (
-                        <span className="text-muted-foreground italic">
-                          {finalText ? " " : ""}
-                          {interimText}
-                        </span>
-                      )}
-                    </>
-                  ) : isRecording ? (
-                    <span className="text-foreground/90">{localizedLiveStatus(status, "Listening", t)}…</span>
-                  ) : (
-                    <span className="text-muted-foreground">{t("No speech was detected.")}</span>
-                  )}
-                </p>
-              ) : isPreparing || isTranscribing ? (
-                <p className="text-[14px] text-muted-foreground">
-                  {localizedLiveStatus(status, isTranscribing ? "Transcribing..." : "Preparing microphone...", t)}
-                </p>
-              ) : (
-                <p className="live-mic-transcript-placeholder text-[17px] font-medium leading-relaxed md:text-[19px]">
-                  {t("No speech captured yet.")}
-                </p>
-              )}
-            </div>
-          </div>
+        <div className="recorder-document">
+          <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {micStartPending
+              ? t("Next recording queued. Starts as soon as the microphone is ready.")
+              : isRecording
+                ? t("Recording started.")
+                : isPreparing
+                  ? t("Preparing microphone.")
+                  : isTranscribing
+                    ? t("Transcribing recording.")
+                    : t("Recording stopped.")}
+          </p>
+          <LiveTranscript
+            recording={isRecording}
+            active={hasActiveSession}
+            text={finalText}
+            interim={interimText}
+            placeholder={placeholder}
+            lastId={lastTranscriptId}
+          />
 
           {isRecording && inputWarning && (
             <div
@@ -1041,20 +802,10 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
               )}
             </div>
           )}
-
-          {isRecording ? (
-            <div className="live-mic-signal-bed mt-3 overflow-hidden rounded-lg px-1">
-              <canvas
-                ref={canvasRef}
-                className="h-12 w-full md:h-16"
-                aria-label={t("Recording audio level")}
-                role="img"
-              />
-            </div>
-          ) : null}
+          {!hasActiveSession && <RecordingPreferences settings={settings} />}
         </div>
-      </div>
-    </section>
+      </section>
+    </>
   );
 });
 
@@ -1091,11 +842,9 @@ export default function LiveMic() {
       data-page-accent="voice"
       data-page-shell="live-mic"
     >
-      <PageIntro title={t("Live transcription")} />
+      <LiveMicStage onSessionFinished={refreshHistory} />
 
-      <div className="space-y-7">
-        <LiveMicStage onSessionFinished={refreshHistory} />
-
+      <div className="mt-7">
         {/* History Section */}
         <section className="live-mic-history space-y-4 pb-2">
           <TranscriptionHistoryToolbar
