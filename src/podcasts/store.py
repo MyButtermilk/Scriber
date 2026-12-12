@@ -16,6 +16,8 @@ from src.runtime.paths import database_path
 # A ready episode is unread until its transcript is opened or its audio played.
 _UNREAD = "status='completed' AND read_at='' AND played_at=''"
 _NEEDS_ATTENTION = f"(seen_at='' OR ({_UNREAD}))"
+_ACTIVE = "status IN ('queued','downloading','admitting','transcribing','summarizing')"
+_RETAINED_AUDIO = "status='completed' AND downloaded_bytes<>0"
 MAX_SEEN_BATCH = 200
 
 
@@ -79,7 +81,11 @@ class PodcastStore:
                 );
                 CREATE INDEX IF NOT EXISTS podcast_episode_queue ON episodes(status, discovered_at);
                 CREATE INDEX IF NOT EXISTS podcast_episode_transcript ON episodes(transcript_id);
-                CREATE INDEX IF NOT EXISTS podcast_episode_subscription ON episodes(subscription_id, published_at DESC);
+                -- Cover title and transcript searches without reading descriptions
+                -- or media URLs. The old two-column index is its leading prefix.
+                CREATE INDEX IF NOT EXISTS podcast_episode_listing
+                    ON episodes(subscription_id, published_at DESC, discovered_at DESC, id DESC, transcript_id, title);
+                DROP INDEX IF EXISTS podcast_episode_subscription;
             """)
             # Cover artwork is additive: older subscriptions start without one
             # and receive it from their next successful feed refresh.
@@ -100,6 +106,15 @@ class PodcastStore:
                 con.execute("UPDATE episodes SET read_at=updated_at WHERE status='completed'")
             if "played_at" not in columns:
                 con.execute("ALTER TABLE episodes ADD COLUMN played_at TEXT NOT NULL DEFAULT ''")
+            # Build after migrating older libraries. Polling should not read each
+            # episode's large description or enclosure URL just to add up badges.
+            con.execute("""CREATE INDEX IF NOT EXISTS podcast_episode_library
+                           ON episodes(subscription_id, status, seen_at, read_at, played_at)""")
+            con.execute(f"""CREATE INDEX IF NOT EXISTS podcast_episode_unread
+                            ON episodes(status, read_at, played_at, published_at DESC, discovered_at DESC, id DESC, subscription_id)
+                            WHERE {_UNREAD}""")
+            con.execute(f"""CREATE INDEX IF NOT EXISTS podcast_episode_retained_audio
+                            ON episodes(id) WHERE {_RETAINED_AUDIO}""")
             # Playback now streams. Retire old audio-only requests without
             # turning them into new transcription/provider attempts.
             con.execute("UPDATE episodes SET status='completed',download_only=0,error='' WHERE download_only=1")
@@ -115,14 +130,20 @@ class PodcastStore:
             return [
                 dict(row)
                 for row in con.execute(f"""
-                SELECT s.*, (SELECT COUNT(*) FROM episodes e WHERE e.subscription_id=s.id) episode_count,
-                (SELECT COUNT(*) FROM episodes e WHERE e.subscription_id=s.id AND e.status='completed') completed_count,
-                (SELECT COUNT(*) FROM episodes e WHERE e.subscription_id=s.id AND e.seen_at='') new_count,
-                (SELECT COUNT(*) FROM episodes e WHERE e.subscription_id=s.id AND {_UNREAD}) unread_count,
-                (SELECT COUNT(*) FROM episodes e WHERE e.subscription_id=s.id AND {_NEEDS_ATTENTION}) attention_count
-                FROM subscriptions s ORDER BY s.created_at DESC
+                SELECT s.*, COUNT(e.subscription_id) episode_count,
+                    COUNT(*) FILTER (WHERE e.status='completed') completed_count,
+                    COUNT(*) FILTER (WHERE e.seen_at='') new_count,
+                    COUNT(*) FILTER (WHERE {_UNREAD}) unread_count,
+                    COUNT(*) FILTER (WHERE {_NEEDS_ATTENTION}) attention_count,
+                    COUNT(*) FILTER (WHERE {_ACTIVE}) active_count
+                FROM subscriptions s LEFT JOIN episodes e ON e.subscription_id=s.id
+                GROUP BY s.rowid ORDER BY s.created_at DESC
             """)
             ]
+
+    def refresh_targets(self) -> list[dict[str, str]]:
+        with self._connect() as con:
+            return [dict(row) for row in con.execute("SELECT id,feed_url FROM subscriptions ORDER BY created_at DESC")]
 
     def subscription(self, identifier: str) -> dict[str, Any] | None:
         with self._connect() as con:
@@ -298,9 +319,37 @@ class PodcastStore:
                 for row in con.execute("SELECT id,extension FROM episodes WHERE subscription_id=?", (identifier,))
             ]
 
-    def completed_episodes(self) -> list[dict[str, Any]]:
+    def completed_audio_candidates(self, filenames: set[str]) -> list[dict[str, str]]:
+        """Check retained byte counts and files renamed before the count was committed."""
+        columns = "SELECT id, extension, transcript_id FROM episodes"
         with self._connect() as con:
-            return [dict(row) for row in con.execute("SELECT * FROM episodes WHERE status='completed'")]
+            con.execute("BEGIN")
+            # The general status index also matches and would visit every
+            # completed episode even when the retained-audio index is empty.
+            rows = [
+                dict(row)
+                for row in con.execute(f"{columns} INDEXED BY podcast_episode_retained_audio WHERE {_RETAINED_AUDIO}")
+            ]
+            identifiers = list({name.partition(".")[0] for name in filenames})
+            for start in range(0, len(identifiers), 500):
+                batch = identifiers[start : start + 500]
+                placeholders = ",".join("?" * len(batch))
+                # Resolve file IDs first. Combining the IN list directly with
+                # the status predicate can scan all completions for several IDs.
+                rows.extend(
+                    dict(row)
+                    for row in con.execute(
+                        f"""WITH present AS MATERIALIZED (
+                                SELECT id, extension, transcript_id, status, downloaded_bytes
+                                FROM episodes WHERE id IN ({placeholders})
+                            )
+                            SELECT id, extension, transcript_id FROM present
+                            WHERE status='completed' AND downloaded_bytes=0""",
+                        batch,
+                    )
+                    if f"{row['id']}{row['extension']}" in filenames
+                )
+            return rows
 
     def episodes(
         self,
@@ -326,11 +375,15 @@ class PodcastStore:
                 # Seeing an episode never removes it from the unread view.
                 conditions.append(_UNREAD)
             if query:
-                con.create_function("podcast_casefold", 1, _search_key, deterministic=True)
-                params["query"] = _search_key(query)
+                # Return one boolean per title instead of re-encoding each folded
+                # title for SQLite. The search string never enters SQL or a log.
+                needle = _search_key(query)
+                con.create_function(
+                    "podcast_title_matches", 1, lambda title: needle in _search_key(title), deterministic=True
+                )
                 conditions.append("""(e.subscription_id IN (
-                    SELECT id FROM subscriptions WHERE instr(podcast_casefold(title), :query)
-                ) OR instr(podcast_casefold(e.title), :query))""")
+                    SELECT id FROM subscriptions WHERE podcast_title_matches(title)
+                ) OR podcast_title_matches(e.title))""")
             if transcript_only:
                 # An attempt ID is reserved before admission. Confirm a durable,
                 # still-present text even if its subsequent summary failed.
@@ -500,8 +553,4 @@ class PodcastStore:
 
     def active_count(self) -> int:
         with self._connect() as con:
-            return int(
-                con.execute(
-                    "SELECT COUNT(*) FROM episodes WHERE status IN ('queued','downloading','admitting','transcribing','summarizing')"
-                ).fetchone()[0]
-            )
+            return int(con.execute(f"SELECT COUNT(*) FROM episodes WHERE {_ACTIVE}").fetchone()[0])

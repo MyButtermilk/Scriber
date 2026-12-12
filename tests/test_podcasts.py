@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -403,6 +404,39 @@ async def test_oversized_stream_removes_partial_download(tmp_path: Path) -> None
         await transport.download("https://example.com/audio", target, max_bytes=8)
     assert not target.exists()
     assert not target.with_suffix(".mp3.part").exists()
+
+
+@pytest.mark.asyncio
+async def test_library_poll_counts_every_state_once_and_refresh_needs_only_feeds(tmp_path: Path, monkeypatch) -> None:
+    service = PodcastService(tmp_path, PodcastProcessor(FakeController(tmp_path)), transport=FakeTransport())
+    store = service._store
+    try:
+        await service.library()
+        empty = store.add("https://example.com/empty", _feed(), auto_process=False)
+        show = store.add("https://example.com/feed", _feed(*range(1, 11)), auto_process=False)
+        ids = [row["id"] for row in store.episodes(show)["items"]]
+        for i, status in enumerate(("queued", "downloading", "admitting", "transcribing", "summarizing")):
+            store.update(ids[i], status=status)
+        for identifier in ids[5:9]:
+            store.update(identifier, status="completed")
+        store.set_progress(ids[6], read=True)
+        store.set_progress(ids[7], played=True)
+        with store._connect() as con:
+            con.execute("UPDATE episodes SET seen_at='' WHERE id IN (?,?)", (ids[5], ids[9]))
+        # A separate active-count query could report a different snapshot.
+        monkeypatch.setattr(store, "active_count", Mock(side_effect=AssertionError("second read")))
+        library = await service.library()
+        counts = {row["id"]: row for row in library["subscriptions"]}
+        keys = ("episode_count", "completed_count", "new_count", "unread_count", "attention_count", "active_count")
+        assert [counts[empty][key] for key in keys] == [0] * len(keys)
+        assert [counts[show][key] for key in keys] == [10, 4, 2, 2, 3, 5]
+        assert [library[key] for key in ("newCount", "unreadCount", "attentionCount", "activeCount")] == [2, 2, 3, 5]
+        assert all(set(row) == {"id", "feed_url"} for row in store.refresh_targets())
+        monkeypatch.setattr(store, "subscriptions", Mock(side_effect=AssertionError("unused badges")))
+        await service._refresh()
+        assert service._http.feed_calls == 2
+    finally:
+        await service.close()
 
 
 def test_store_initial_subscription_queues_only_latest_and_refresh_deduplicates(tmp_path: Path) -> None:
@@ -879,6 +913,49 @@ def test_cache_size_tolerates_files_removed_during_the_scan(tmp_path: Path, monk
     monkeypatch.setattr(podcast_service.os, "scandir", missing_directory)
     assert service._cache_size() == 0
     assert service._audio_names() == set()
+
+
+def test_cleanup_candidate_reads_are_bounded_by_retained_audio(tmp_path: Path, monkeypatch) -> None:
+    store = PodcastStore(tmp_path / "subscriptions.db")
+    store.initialize()
+    show = store.add("https://example.com/feed", _feed(1, 2, 3, 4), auto_process=False)
+    counted, renamed, wrong_suffix, unfinished = [row["id"] for row in store.episodes(show)["items"]]
+    store.update(counted, status="completed", downloaded_bytes=42, transcript_id="a" * 32)
+    store.update(renamed, status="completed", transcript_id="b" * 32)
+    store.update(wrong_suffix, status="completed", transcript_id="c" * 32)
+    store.update(unfinished, status="failed", downloaded_bytes=10, transcript_id="d" * 32)
+    filenames = {f"{renamed}.mp3", f"{wrong_suffix}.ogg", f"{unfinished}.mp3", f"{counted}.mp3"}
+    steps = 0
+    connect = store._connect
+
+    def count_step():
+        nonlocal steps
+        steps += 1
+        return 0
+
+    @contextmanager
+    def measured_connection():
+        with connect() as con:
+            con.set_progress_handler(count_step, 1)
+            yield con
+
+    monkeypatch.setattr(store, "_connect", measured_connection)
+    expected = store.completed_audio_candidates(filenames)
+    assert sorted(row["id"] for row in expected) == sorted((counted, renamed))
+    assert all(set(row) == {"id", "extension", "transcript_id"} for row in expected)
+    baseline = steps
+    with connect() as con:
+        con.executemany(
+            """INSERT INTO episodes (
+                id,subscription_id,guid,title,description,media_url,extension,published_at,discovered_at,updated_at,status
+            ) VALUES (?1,?2,?1,'Old','',?1,'.mp3','','','','completed')""",
+            ((f"{i:032x}", show) for i in range(2000)),
+        )
+    steps = 0
+    assert store.completed_audio_candidates(filenames) == expected
+    # Bound SQLite work independently of wall-clock speed and query-plan wording.
+    assert steps < baseline * 2
+    assert [row["id"] for row in store.completed_audio_candidates(set())] == [counted]
 
 
 @pytest.mark.asyncio

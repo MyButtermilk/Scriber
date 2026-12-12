@@ -174,6 +174,39 @@ page or a loading screen. A separate run of `scripts/smoke_real_file_upload_brow
 verified recovery and two independent uploads through the Python backend.
 It held the worker at the queue so no external provider received audio.
 
+### Podcast library reads (2026-12-12)
+
+Run `scripts\project-python.cmd scripts/diagnostics/benchmark_podcast_library.py --iterations 9`
+from the repository root. To measure the baseline, use the same script in a
+checkout of `39f4cdaa`. The script creates disposable SQLite databases under
+`tmp/` with 100 synthetic subscriptions, long Unicode titles and descriptions,
+six active episodes, and two possible retained audio files. One has a byte
+counter and no file, the other has a file and a zero counter. The processor
+and HTTP transport are mocks. No subscription refresh or provider work runs.
+
+Windows, Python 3.14.9, SQLite 3.53.1. Values are elapsed milliseconds in the
+Python service, excluding HTTP and rendering. Each process discarded one
+warm-up and measured nine passes. The table shows the median of three process
+medians per version. Baseline runs preceded the revised runs.
+
+| Service operation | 2,400 before | 2,400 after | 20,000 before | 20,000 after |
+| --- | ---: | ---: | ---: | ---: |
+| Subscription list and counters | 20.77 | 7.98 | 75.19 | 16.17 |
+| First page of one subscription | 3.98 | 4.77 | 4.84 | 5.29 |
+| Unread filter across subscriptions | 11.36 | 5.54 | 68.70 | 9.68 |
+| Literal title search | 15.40 | 11.74 | 80.98 | 48.93 |
+| Readable transcript filter | 14.16 | 9.84 | 68.45 | 34.83 |
+| Retained audio check | 23.46 | 4.83 | 187.45 | 4.35 |
+
+Both versions returned the same counters, page identifiers, totals and audio
+candidates (result digests `14c02eacefa26e6b` and `e2745853563eeb38`).
+The library now groups counters in one read. Refresh reads only feed targets.
+Audio cleanup looks up indexed candidates and files found on disk before
+checking transcript and summary state. Indexes add storage and maintenance on
+writes. The synthetic podcast database grew from 5.74 to 6.50 MiB and from
+46.99 to 53.32 MiB respectively. The single-subscription first page was
+slightly slower in both samples. No write or cold-start speedup is claimed.
+
 ### Frontend verification toolchain (2026-10-18)
 
 The current frontend verification path uses Bun 1.4.3 for both type projects

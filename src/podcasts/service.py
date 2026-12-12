@@ -118,7 +118,7 @@ class PodcastService:
             "newCount": sum(row["new_count"] for row in subscriptions),
             "unreadCount": sum(row["unread_count"] for row in subscriptions),
             "attentionCount": sum(row["attention_count"] for row in subscriptions),
-            "activeCount": await asyncio.to_thread(self._store.active_count),
+            "activeCount": sum(row["active_count"] for row in subscriptions),
             "refreshIntervalMinutes": int(self._refresh_seconds / 60),
             "cacheLimitBytes": MAX_CACHE_BYTES,
             "running": True,
@@ -412,8 +412,8 @@ class PodcastService:
             pass
         return names
 
-    def _completed_audio_snapshot(self) -> tuple[list[dict[str, Any]], set[str]]:
-        return self._store.completed_episodes(), self._audio_names()
+    def _completed_audio_snapshot(self) -> list[dict[str, str]]:
+        return self._store.completed_audio_candidates(self._audio_names())
 
     async def _prune_completed_audio(self) -> None:
         # Also releases downloads retained by older versions or an interrupted
@@ -422,15 +422,8 @@ class PodcastService:
         # run outside it so a held download can never stall subscription edits.
         # Deletion only frees space, so capacity checks stay conservative.
         async with self._subscription_lock:
-            episodes, present = await asyncio.to_thread(self._completed_audio_snapshot)
-            # A legacy audio-only download may have been renamed before its
-            # byte count committed. Disk presence remains authoritative.
-            candidates = [
-                episode
-                for episode in episodes
-                if episode["id"] not in self._active_episodes
-                and (episode["downloaded_bytes"] or f"{episode['id']}{episode['extension']}" in present)
-            ]
+            episodes = await asyncio.to_thread(self._completed_audio_snapshot)
+            candidates = [episode for episode in episodes if episode["id"] not in self._active_episodes]
         for episode in candidates:
             try:
                 if episode["id"] in self._active_episodes:
@@ -506,7 +499,7 @@ class PodcastService:
     async def _refresh(self) -> None:
         discovered: list[dict[str, Any]] = []
         queued_total = 0
-        for subscription in await asyncio.to_thread(self._store.subscriptions):
+        for subscription in await asyncio.to_thread(self._store.refresh_targets):
             started = time.monotonic()
             try:
                 feed = await self._http.feed(subscription["feed_url"])
