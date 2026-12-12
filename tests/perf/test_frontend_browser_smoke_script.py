@@ -80,6 +80,15 @@ def test_layout_smoke_covers_every_workspace_and_only_navigates_known_routes():
         smoke_frontend_browser.parse_args(["--layout", "en-light", "--routes", "//example.invalid"])
 
 
+def test_layout_end_only_applies_to_workspace_layouts() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-light", "--routes", "/settings", "--layout-end"])
+    assert args.layout_end and args.routes == ["/settings"]
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout-end"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-light", "--layout-end", "--auxiliary-windows"])
+
+
 def test_auxiliary_windows_use_their_own_layout_scenarios() -> None:
     args = smoke_frontend_browser.parse_args(["--layout", "en-dark", "--auxiliary-windows"])
     assert args.auxiliary_windows is True

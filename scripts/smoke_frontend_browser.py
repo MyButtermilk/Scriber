@@ -4367,6 +4367,7 @@ async def wait_for_settings_patches(
             and any(patch.get("language") == "de" for patch in patches)
             and any(patch.get("defaultSttService") == "mistral_async" for patch in patches)
             and any(patch.get("overlayVisualizerStyle") == "energy_wave" for patch in patches)
+            and [patch["visualizerBarCount"] for patch in patches if "visualizerBarCount" in patch] == [46]
             and any(patch.get("customVocab") == "Scriber, Gemini 3.5, Quality Loop" for patch in patches)
             and any(
                 patch.get("summarizationPrompt") == "Bitte fasse Entscheidungen und offene Risiken knapp zusammen."
@@ -5183,13 +5184,31 @@ async def exercise_settings_choices(cdp: CdpClient, *, timeout_sec: float) -> di
     )
     await open_section("transcription")
     await click('#setting-overlay button[role="radio"]', "Energy wave")
+    await cdp.evaluate(
+        """document.querySelector('#setting-overlay [role=slider][aria-label="Visualizer bars"]').focus()""",
+        timeout=5,
+    )
+    for event_type in ("keyDown", "keyUp"):
+        await cdp.call(
+            "Input.dispatchKeyEvent",
+            {"type": event_type, "key": "ArrowRight", "code": "ArrowRight", "windowsVirtualKeyCode": 39},
+            timeout=5,
+        )
+    await open_section("language")
+    await open_section("transcription")
     visualizer = await wait_for_interaction_state(
         cdp,
         label="settings-overlay",
         timeout_sec=timeout_sec,
         expression="""(() => {
           const active = document.querySelector('#setting-overlay [role=radio][aria-checked=true]')?.textContent.trim();
-          return {ok: active === "Energy wave", active};
+          const bars = document.querySelector('#setting-overlay [role=slider]')?.getAttribute('aria-valuenow');
+          const samples = [...document.querySelectorAll('#setting-overlay canvas[data-render-profile="static-sample"]')];
+          const visible = samples.filter(canvas => {
+            const ctx = canvas.getContext("2d");
+            return ctx.getImageData(0, 0, canvas.width, canvas.height).data.some(channel => channel > 0);
+          }).length;
+          return {ok: active === "Energy wave" && bars === "46" && visible === 3, active, bars, visible};
         })()""",
     )
     return {"ok": True, "provider": provider, "summaries": models, "visualizer": visualizer}
@@ -9132,6 +9151,13 @@ async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: st
                     "deviceScaleFactor": 1,
                 },
             )
+            if args.layout_end:
+                await cdp.evaluate(r"""(async () => {
+                  await document.fonts.ready;
+                  const viewport = document.querySelector('[data-app-scroll-container]');
+                  const target = viewport.scrollHeight > viewport.clientHeight ? viewport : document.scrollingElement;
+                  target.scrollTo({ top: target.scrollHeight, behavior: 'instant' });
+                })()""")
             state = await cdp.evaluate(r"""
 (async () => {
   await document.fonts.ready;
@@ -9583,6 +9609,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Measure WebView tray and recording overlay layouts with synthetic events. Requires --layout.",
     )
+    parser.add_argument(
+        "--layout-end",
+        action="store_true",
+        help="Inspect controls at the bottom of long pages instead of the initial viewport.",
+    )
     parser.add_argument("--widths", nargs="+", type=int, choices=sorted(LAYOUT_HEIGHTS), default=[1280, 960, 390])
     parser.add_argument("--items", type=int, default=120)
     parser.add_argument("--browser", default="")
@@ -9595,6 +9626,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-tab-max-ms", type=float, default=2000.0)
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
+    if args.layout_end and (not args.layout or args.auxiliary_windows):
+        parser.error("--layout-end requires a workspace layout")
     if args.auxiliary_windows and (not args.layout or args.routes):
         parser.error("--auxiliary-windows requires --layout and has its own scenarios")
     if args.layout:

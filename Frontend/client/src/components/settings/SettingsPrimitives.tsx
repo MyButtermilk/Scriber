@@ -1,20 +1,8 @@
-import {
-  ArrowRight,
-  BarChart3,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  Globe,
-  Key,
-  Keyboard,
-  Save,
-  type LucideIcon,
-} from "lucide-react";
-import { memo, useEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
+import { ArrowRight, ExternalLink, Eye, EyeOff, Globe, Key, Keyboard, Save, type LucideIcon } from "lucide-react";
+import { memo, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { Slider } from "@/components/ui/slider";
 import {
   Dialog,
   DialogContent,
@@ -26,15 +14,8 @@ import {
 import { SuccessCheckIcon, TransitionIcon, TransitionText } from "@/components/ui/transition-state";
 import { TransitionTooltip } from "@/components/ui/transition-tooltip";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
-import { toast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
-import type { OverlayVisualizerStyle } from "@/lib/api-types";
-import {
-  MAX_VISUALIZER_BAR_COUNT,
-  MIN_VISUALIZER_BAR_COUNT,
-  normalizeVisualizerBarCount,
-} from "@/lib/visualizer-settings";
 import { useI18n } from "@/i18n";
 import {
   API_KEY_HELP_LINKS,
@@ -44,7 +25,6 @@ import {
   SONIOX_DATA_RESIDENCY_URL,
   SONIOX_REGION_SUPPORT_URL,
   hasValue,
-  localizedSettingsError,
   maskedSecret,
   openExternalHelpUrl,
   type ApiKeyHelpKey,
@@ -465,80 +445,6 @@ export function DraftTextarea({ store, onChange, ...props }: DraftTextareaProps)
         onChange?.(event);
       }}
     />
-  );
-}
-
-export function VisualizerBarCountSetting({
-  initialCount,
-  overlayStyle,
-  onSave,
-}: {
-  initialCount: number;
-  overlayStyle: OverlayVisualizerStyle;
-  onSave: (count: number) => Promise<unknown>;
-}) {
-  const { t, locale, formatNumber } = useI18n();
-  const [visualizerBarCount, setVisualizerBarCount] = useState(initialCount);
-  const savedCountRef = useRef(initialCount);
-  const draftRevisionRef = useRef(0);
-  const pendingWritesRef = useRef(0);
-
-  useEffect(() => {
-    savedCountRef.current = initialCount;
-    draftRevisionRef.current += 1;
-    setVisualizerBarCount(initialCount);
-  }, [initialCount]);
-
-  const handleChange = (value: number[]) => {
-    draftRevisionRef.current += 1;
-    setVisualizerBarCount(normalizeVisualizerBarCount(value[0], savedCountRef.current));
-  };
-  const handleCommit = async (value: number[]) => {
-    const savedVisualizerBarCount = savedCountRef.current;
-    const count = normalizeVisualizerBarCount(value[0], savedVisualizerBarCount);
-    // Returning to the saved value must still follow an outstanding write.
-    if (count === savedVisualizerBarCount && pendingWritesRef.current === 0) return;
-    const revision = draftRevisionRef.current;
-    pendingWritesRef.current += 1;
-    try {
-      await onSave(count);
-      savedCountRef.current = count;
-    } catch (error) {
-      // A failed older commit must not move a newer drag back underneath the pointer.
-      if (revision === draftRevisionRef.current) setVisualizerBarCount(savedCountRef.current);
-      toast({
-        title: t("Save failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        duration: 4000,
-      });
-    } finally {
-      pendingWritesRef.current -= 1;
-    }
-  };
-
-  return (
-    <SettingLine
-      label={t("Visualizer bars")}
-      description={
-        overlayStyle === "bars"
-          ? t("Current count: {{count}}", { count: formatNumber(visualizerBarCount) })
-          : t("Controls Live Mic and the classic bar overlay.")
-      }
-    >
-      <div className="flex w-full items-center gap-2">
-        <BarChart3 className="h-4 w-4 shrink-0 text-slate-500" />
-        <Slider
-          aria-label={t("Visualizer bars")}
-          value={[visualizerBarCount]}
-          onValueChange={handleChange}
-          onValueCommit={handleCommit}
-          min={MIN_VISUALIZER_BAR_COUNT}
-          max={MAX_VISUALIZER_BAR_COUNT}
-          step={1}
-          className="min-w-[132px] flex-1"
-        />
-      </div>
-    </SettingLine>
   );
 }
 

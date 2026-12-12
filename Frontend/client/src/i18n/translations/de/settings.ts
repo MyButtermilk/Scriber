@@ -80,7 +80,7 @@ export const settingsTranslations = {
     "Remote-Desktop-Kürzel konnten nicht aktiviert werden. Verwende eine Zusatztaste mit Buchstabe, Ziffer, Funktionstaste, Leertaste, Enter, Tab oder Escape und versuche es erneut.",
   "Stop after silence": "Bei Stille stoppen",
   "Automatically stops Live Mic after you finish speaking. Applies to new recordings.":
-    "Stoppt Live Mic automatisch, wenn du nicht mehr sprichst. Gilt für neue Aufnahmen.",
+    "Beendet neue Diktate automatisch nach der gewählten Sprechpause.",
   "Silence duration": "Dauer der Stille",
   "1 second": "1 Sekunde",
   "{{seconds}} seconds": "{{seconds}} Sekunden",
@@ -558,29 +558,27 @@ export const settingsTranslations = {
   "Configure the main hotkey, trigger mode, and recording overlay.":
     "Konfiguriere den Haupt-Hotkey, den Auslösemodus und die Aufnahmeeinblendung.",
   "Recording mode": "Aufnahmemodus",
-  "Choose how the hotkey behaves.": "Lege fest, wie sich der Hotkey verhält.",
+  "Choose how the hotkey behaves.": "Zum Diktieren einmal drücken oder gedrückt halten.",
   Toggle: "Umschalten",
   "Push-to-talk": "Gedrückt halten",
-  "Silero voice detection": "Silero-Spracherkennung",
+  "Silero voice detection": "Pausenerkennung mit Silero",
   "Native realtime streams do not need local Silero segmentation. The provider stream or recording stop controls finalization.":
-    "Native Echtzeitstreams benötigen keine lokale Silero-Segmentierung. Der Anbieterstream oder das Aufnahmeende steuert die Finalisierung.",
+    "Für das gewählte Echtzeitmodell ist keine zusätzliche Pausenerkennung nötig.",
   "Optional. Detect pauses for segmented and async transcription. When off, Silero is not loaded and the recording is transcribed as one continuous segment.":
-    "Optional. Erkennt Pausen für segmentierte und asynchrone Transkriptionen. Wenn deaktiviert, wird Silero nicht geladen und die Aufnahme als ein zusammenhängender Abschnitt transkribiert.",
+    "Teilt die Aufnahme bei Sprechpausen. Ist die Option aus, wird die Aufnahme am Stück transkribiert.",
   "Global hotkey": "Globales Tastenkürzel",
   "Shortcut to start or stop recording.": "Tastenkürzel zum Starten oder Beenden der Aufnahme.",
   "Record hotkey": "Aufnahme-Hotkey festlegen",
   "Press the key combination you want to use as a shortcut.":
     "Drücke die Tastenkombination, die du als Hotkey verwenden möchtest.",
   "Hotkey capture area": "Eingabebereich für den Hotkey",
-  "Overlay visualization": "Darstellung der Aufnahmeeinblendung",
-  "Choose how microphone activity appears in the recording overlay.":
-    "Lege fest, wie Mikrofonaktivität in der Aufnahmeeinblendung dargestellt wird.",
-  "Overlay visualization style": "Darstellungsstil der Aufnahmeeinblendung",
+  "Overlay visualization": "Aufnahmeanzeige",
+  "Overlay visualization style": "Stil der Aufnahmeanzeige",
   Bars: "Balken",
   "Energy wave": "Energiewelle",
-  "Visualizer bars": "Visualizer-Balken",
-  "Current count: {{count}}": "Aktuelle Anzahl: {{count}}",
-  "Controls Live Mic and the classic bar overlay.": "Steuert Live-Mikrofon und die klassische Balken-Einblendung.",
+  "Visualizer bars": "Anzahl der Balken",
+  "Current count: {{count}}": "Aktuell {{count}}",
+  "Controls Live Mic and the classic bar overlay.": "Gilt für das Live-Mikrofon und die Balkenanzeige.",
   "Transcript context": "Transkriptkontext",
   "Give providers and summaries the domain terms and summary behavior they need.":
     "Stelle Anbietern und Zusammenfassungen die benötigten Fachbegriffe und Vorgaben bereit.",

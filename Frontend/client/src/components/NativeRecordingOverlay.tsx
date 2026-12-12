@@ -7,17 +7,14 @@ import { isTauriRuntime, loadBackendBaseUrlFromTauri, setTrayRecordingState } fr
 import { requestLiveMicStop } from "@/lib/live-mic-control";
 import { createLiveMicSessionMessageGate } from "@/lib/runtime-message-state";
 import { createNativeOverlayStateGate } from "@/lib/native-overlay-state";
-import MicrophoneEnergyField from "@/components/MicrophoneEnergyField";
-import MicrophoneBlueFlame, { BLUE_FLAME_PILL_BACKGROUND } from "@/components/MicrophoneBlueFlame";
+import { RecordingVisualizer } from "./RecordingVisualizer";
+import { overlayBackground, PILL_HEIGHT, PILL_WIDTH } from "@/lib/overlay-palette";
 import type { OverlayVisualizerStyle } from "@/lib/api-types";
-import OverlayCanvas, { type CreateRenderer, type VisualizerProps } from "./OverlayCanvas";
-import { BAR_BACKGROUND, barColor } from "@/lib/overlay-palette";
 import {
   DEFAULT_OVERLAY_VISUALIZER_STYLE,
   DEFAULT_VISUALIZER_BAR_COUNT,
   loadVisualizerSettings,
   normalizeOverlayVisualizerStyle,
-  normalizeVisualizerBarCount,
 } from "@/lib/visualizer-settings";
 import { useBackendSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useI18n } from "@/i18n";
@@ -37,25 +34,13 @@ type OverlayEventPayload = {
   lastRms?: number;
 };
 
-const WAVEFORM_CANVAS_WIDTH = 162;
-const WAVEFORM_CANVAS_HEIGHT = 29;
 const PILL_PADDING = 5;
-const STOP_BUTTON_SIZE = 31;
+const STOP_BUTTON_SIZE = PILL_HEIGHT - PILL_PADDING * 2;
 const STOP_ICON_SIZE = 12;
-const OVERLAY_CONTENT_WIDTH = STOP_BUTTON_SIZE + WAVEFORM_CANVAS_WIDTH;
-const PILL_WIDTH = OVERLAY_CONTENT_WIDTH + PILL_PADDING * 2;
-const PILL_HEIGHT = STOP_BUTTON_SIZE + PILL_PADDING * 2;
+const OVERLAY_CONTENT_WIDTH = PILL_WIDTH - PILL_PADDING * 2;
 const PILL_RADIUS = PILL_HEIGHT / 2;
-const ENERGY_WAVE_PLOT_X = 0;
-const ENERGY_WAVE_PLOT_Y = (PILL_HEIGHT - WAVEFORM_CANVAS_HEIGHT) / 2;
-const ENERGY_WAVE_PLOT_WIDTH = PILL_WIDTH;
 const OVERLAY_DROP_SHADOW = "0 7px 15px -6px rgba(7, 19, 31, 0.42), 0 15px 28px -15px rgba(7, 19, 31, 0.30)";
 const OVERLAY_INSET_SHADOW = "inset 0 0 0 1px rgba(255, 255, 255, 0.10)";
-const ENERGY_PILL_BACKGROUND = [
-  "radial-gradient(ellipse 72% 175% at 66% 50%, rgba(40, 91, 132, 0.62) 0%, rgba(22, 57, 86, 0.30) 52%, rgba(7, 19, 31, 0) 100%)",
-  "linear-gradient(90deg, #07131f 0%, #0a1c2d 28%, #0d263b 62%, #071522 100%)",
-].join(", ");
-const BAR_IDLE_LEVEL = 0.06;
 const NATIVE_RMS_FALLBACK_AFTER_MS = 250;
 
 const ERROR_PILL_BACKGROUND = "linear-gradient(90deg, #2a0a0e 0%, #3b0d14 50%, #26080c 100%)";
@@ -128,67 +113,6 @@ function devOverlayStyleOverrideFromLocation(): OverlayVisualizerStyle | null {
 
 function devOverlayStyleFromLocation(): OverlayVisualizerStyle {
   return devOverlayStyleOverrideFromLocation() ?? DEFAULT_OVERLAY_VISUALIZER_STYLE;
-}
-
-function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount: number }) {
-  const count = normalizeVisualizerBarCount(barCount);
-  const createBars = useCallback<CreateRenderer>(
-    ({ ctx, width, height, pixelRatio }) => {
-      const display = new Float32Array(count).fill(BAR_IDLE_LEVEL);
-      const fall = new Float32Array(count);
-      const gravity = 0.8;
-      const riseSpeed = 0.6;
-      const inset = 15;
-      const usableWidth = Math.max(1, width - 2 * inset);
-      const gap = Math.max(0.5, Math.min(1.8, usableWidth / Math.max(1, count * 7)));
-      const barWidth = Math.max(0.7, (usableWidth - gap * (count - 1)) / count);
-      const centerY = height / 2;
-      const maxHeight = Math.min(24, height - PILL_PADDING * 2);
-      const radius = Math.min(barWidth / 2, 2);
-      const center = (count - 1) / 2;
-      const bars = Array.from({ length: count }, (_, index) => {
-        const distance = Math.abs(index - center) / center;
-        return {
-          x: inset + index * (barWidth + gap),
-          frequency: 1 - distance * distance * 0.6,
-          scale: 0.5 + 0.5 * (1 - distance),
-        };
-      });
-
-      return (level, now, deltaMs, reduced) => {
-        let settled = true;
-        const dt = Math.min(0.05, Math.max(0.001, deltaMs / 1000));
-        for (let i = 0; i < count; i++) {
-          const bar = bars[i];
-          const wave = reduced ? 1 : 0.84 + 0.16 * Math.sin(i * 0.52 + now * 0.01);
-          const target = Math.fround(level * bar.frequency * wave);
-          const current = display[i];
-          if (reduced) {
-            display[i] = Math.max(BAR_IDLE_LEVEL, target);
-            fall[i] = 0;
-          } else if (target > current) {
-            display[i] = current + (target - current) * riseSpeed;
-            fall[i] = 0;
-          } else if (current > BAR_IDLE_LEVEL) {
-            fall[i] += gravity * dt;
-            display[i] = Math.max(BAR_IDLE_LEVEL, current - fall[i]);
-          }
-          if (display[i] > BAR_IDLE_LEVEL) settled = false;
-          const adjustedLevel = display[i] * bar.scale;
-          const barHeight = Math.max(3, 1 / pixelRatio, adjustedLevel * maxHeight);
-          const y = centerY - barHeight / 2;
-          ctx.fillStyle = barColor(adjustedLevel);
-          ctx.beginPath();
-          ctx.roundRect(bar.x, y, barWidth, barHeight, radius);
-          ctx.fill();
-        }
-        return settled;
-      };
-    },
-    [count],
-  );
-
-  return <OverlayCanvas {...props} variant="bars" createRenderer={createBars} />;
 }
 
 function StatusContent({
@@ -288,10 +212,6 @@ export default function NativeRecordingOverlay() {
   const settingsLoaded = useRef(false);
   const isDevOverlayPreview = !isTauriRuntime() && devOverlayModeFromLocation() !== "hidden";
   const visible = mode !== "hidden";
-  const energyWaveSelected = overlayVisualizerStyle === "energy_wave";
-  const energyWaveActive = mode === "recording" && overlayVisualizerStyle === "energy_wave";
-  const blueFlameActive = mode === "recording" && overlayVisualizerStyle === "blue_flame";
-  const barsActive = mode === "recording" && overlayVisualizerStyle === "bars";
 
   const refreshVisualizerSettings = useCallback(async () => {
     visualizerSettingsRequestRef.current?.abort();
@@ -481,37 +401,15 @@ export default function NativeRecordingOverlay() {
               boxShadow: mode === "error" ? ERROR_INSET_SHADOW : OVERLAY_INSET_SHADOW,
               width: PILL_WIDTH,
               height: PILL_HEIGHT,
-              background:
-                mode === "error"
-                  ? ERROR_PILL_BACKGROUND
-                  : energyWaveSelected
-                    ? ENERGY_PILL_BACKGROUND
-                    : overlayVisualizerStyle === "blue_flame"
-                      ? BLUE_FLAME_PILL_BACKGROUND
-                      : BAR_BACKGROUND,
+              background: mode === "error" ? ERROR_PILL_BACKGROUND : overlayBackground[overlayVisualizerStyle],
             }}
           >
-            {energyWaveActive && (
-              <MicrophoneEnergyField
+            {mode === "recording" && (
+              <RecordingVisualizer
                 active
                 rmsRef={rmsRef}
-                width={PILL_WIDTH}
-                height={PILL_HEIGHT}
-                background={ENERGY_PILL_BACKGROUND}
-                plotX={ENERGY_WAVE_PLOT_X}
-                plotY={ENERGY_WAVE_PLOT_Y}
-                plotWidth={ENERGY_WAVE_PLOT_WIDTH}
-                plotHeight={WAVEFORM_CANVAS_HEIGHT}
-              />
-            )}
-            {blueFlameActive && <MicrophoneBlueFlame active rmsRef={rmsRef} width={PILL_WIDTH} height={PILL_HEIGHT} />}
-            {barsActive && (
-              <OverlayBarWaveform
-                active
-                rmsRef={rmsRef}
+                style={overlayVisualizerStyle}
                 barCount={visualizerBarCount}
-                width={PILL_WIDTH}
-                height={PILL_HEIGHT}
               />
             )}
             <div

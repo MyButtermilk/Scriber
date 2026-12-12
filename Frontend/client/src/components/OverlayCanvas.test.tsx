@@ -5,6 +5,7 @@ import MicrophoneBlueFlame from "./MicrophoneBlueFlame";
 
 import MicrophoneEnergyField from "./MicrophoneEnergyField";
 import NativeRecordingOverlay from "./NativeRecordingOverlay";
+import { RecordingVisualizer } from "./RecordingVisualizer";
 import { DEFAULT_VISUALIZER_BAR_COUNT } from "@/lib/visualizer-settings";
 import { ENERGY_WAVE_STRAND_COUNT } from "@/lib/native-overlay-visualizer";
 
@@ -161,6 +162,26 @@ describe("MicrophoneEnergyField", () => {
     expect(context.createLinearGradient).toHaveBeenCalledTimes(1);
     expect(context.createRadialGradient).toHaveBeenCalledTimes(1);
   });
+});
+
+it("draws three static setting samples and updates only the bars when the count changes", () => {
+  const { context } = drawingHarness();
+  const previews = (barCount: number) => (
+    <>
+      <RecordingVisualizer style="bars" preview barCount={barCount} />
+      <RecordingVisualizer style="energy_wave" preview barCount={45} />
+      <RecordingVisualizer style="blue_flame" preview barCount={45} />
+    </>
+  );
+  const view = render(previews(45));
+  expect(view.container.querySelectorAll('canvas[data-render-profile="static-sample"]')).toHaveLength(3);
+  const strokes = vi.mocked(context.stroke).mock.calls.length;
+  expect(strokes).toBeGreaterThan(0);
+  vi.mocked(context.roundRect).mockClear();
+  view.rerender(previews(78));
+  expect(context.roundRect).toHaveBeenCalledTimes(78);
+  expect(context.stroke).toHaveBeenCalledTimes(strokes);
+  expect(requestAnimationFrame).not.toHaveBeenCalled();
 });
 
 it("draws the configured bars once per frame without catching up missed frames", () => {

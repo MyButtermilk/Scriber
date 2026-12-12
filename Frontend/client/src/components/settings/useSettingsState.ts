@@ -167,12 +167,10 @@ export function useSettingsState() {
   const [postProcessingEngine, setPostProcessingEngine] = useState<PostProcessingEngine>("cloud");
   const [localPolishingVariant, setLocalPolishingVariant] = useState<LocalPolishingVariant>("qad_q4_0");
   const [language, setLanguage] = useState("auto");
-  const [initialVisualizerBarCount, setInitialVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
+  const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
   const [overlayVisualizerStyle, setOverlayVisualizerStyle] = useState<OverlayVisualizerStyle>(
     DEFAULT_OVERLAY_VISUALIZER_STYLE,
   );
-  const [overlayVisualizerStyleSaving, setOverlayVisualizerStyleSaving] = useState(false);
-  const overlayVisualizerStyleSavingRef = useRef(false);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartAvailable, setAutostartAvailable] = useState(false);
   const [diagnosticLoggingEnabled, setDiagnosticLoggingEnabled] = useState(true);
@@ -564,8 +562,7 @@ export function useSettingsState() {
         setVoiceprintLibraryOptIn(settings.voiceprintLibraryOptIn === true);
         setPostProcessingEnabled(settings.postProcessingEnabled !== false);
         postProcessingPromptStore.set(settings.postProcessingPrompt || defaultPostProcessingPrompt(getCurrentLocale()));
-        const loadedVisualizerBarCount = normalizeVisualizerBarCount(settings.visualizerBarCount);
-        setInitialVisualizerBarCount(loadedVisualizerBarCount);
+        setVisualizerBarCount(normalizeVisualizerBarCount(settings.visualizerBarCount));
         setOverlayVisualizerStyle(normalizeOverlayVisualizerStyle(settings.overlayVisualizerStyle));
         setDiagnosticLoggingEnabled(settings.diagnosticLoggingEnabled !== false);
         setMicAlwaysOn(settings.micAlwaysOn === true);
@@ -1102,12 +1099,10 @@ export function useSettingsState() {
     setLocalPolishingVariant,
     language,
     setLanguage,
-    initialVisualizerBarCount,
+    visualizerBarCount,
+    setVisualizerBarCount,
     overlayVisualizerStyle,
     setOverlayVisualizerStyle,
-    overlayVisualizerStyleSaving,
-    setOverlayVisualizerStyleSaving,
-    overlayVisualizerStyleSavingRef,
     autostartEnabled,
     setAutostartEnabled,
     autostartAvailable,

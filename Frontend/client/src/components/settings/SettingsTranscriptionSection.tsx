@@ -1,9 +1,8 @@
 import { memo, useMemo, useState } from "react";
-import { BarChart3, Cloud, Download, FileText, Flame, Keyboard, Mic, Sparkles, ToggleLeft, Trash2 } from "lucide-react";
+import { Cloud, Download, FileText, Keyboard, Mic, Sparkles, Trash2 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Progress } from "@/components/ui/progress";
@@ -15,6 +14,7 @@ import { localizeOnnxDownloadMessage } from "@/lib/onnx-download-message";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import { LocalPolishingSettings } from "@/components/settings/LocalPolishingSettings";
 import { LiveMicAutoStopSettings } from "@/components/settings/LiveMicAutoStopSettings";
+import { RecordingOverlaySettings } from "./RecordingOverlaySettings";
 import {
   type SummarizationModelOption,
   expandPromptTextarea,
@@ -31,7 +31,6 @@ import {
   SectionPanel,
   SettingLine,
   SettingsSubsection,
-  VisualizerBarCountSetting,
 } from "./SettingsPrimitives";
 import type { SettingsController } from "./useSettingsController";
 
@@ -583,16 +582,15 @@ function RecordingSettings({ ctrl }: PanelProps) {
               <ToggleGroup
                 type="single"
                 aria-label={t("Recording mode")}
+                role="radiogroup"
                 value={ctrl.recordingMode}
                 onValueChange={(value) => value && void ctrl.handleRecordingModeChange(value)}
                 className="grid w-full max-w-full grid-cols-2 rounded-lg bg-slate-100 p-1 dark:bg-[var(--live-well)]"
               >
                 <ToggleGroupItem value="start_stop" className="text-ui-caption">
-                  <ToggleLeft className="h-4 w-4" />
                   {t("Toggle")}
                 </ToggleGroupItem>
                 <ToggleGroupItem value="press_hold" className="text-ui-caption">
-                  <Mic className="h-4 w-4" />
                   {t("Push-to-talk")}
                 </ToggleGroupItem>
               </ToggleGroup>
@@ -621,7 +619,6 @@ function RecordingSettings({ ctrl }: PanelProps) {
             </SettingLine>
 
             <div id="setting-autostop" tabIndex={-1}>
-              {" "}
               <LiveMicAutoStopSettings
                 enabled={ctrl.micAutoStopEnabled}
                 silenceSeconds={ctrl.micAutoStopSilenceSeconds}
@@ -646,53 +643,7 @@ function RecordingSettings({ ctrl }: PanelProps) {
               </SettingLine>
             )}
 
-            <div className="space-y-2.5 py-3" id="setting-overlay" tabIndex={-1}>
-              <div className="flex items-center gap-1">
-                <Label className="text-[13px] font-semibold text-slate-950 dark:text-slate-100">
-                  {t("Overlay visualization")}
-                </Label>
-                <InfoTooltip label={t("Overlay visualization")} compact>
-                  {t("Choose how microphone activity appears in the recording overlay.")}
-                </InfoTooltip>
-              </div>
-              <ToggleGroup
-                type="single"
-                value={ctrl.overlayVisualizerStyle}
-                onValueChange={(value) => value && void ctrl.handleOverlayVisualizerStyleChange(value)}
-                disabled={ctrl.overlayVisualizerStyleSaving}
-                aria-busy={ctrl.overlayVisualizerStyleSaving}
-                aria-label={t("Overlay visualization style")}
-                className="grid w-full grid-cols-1 gap-2 sm:grid-cols-3"
-              >
-                <ToggleGroupItem
-                  value="bars"
-                  className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
-                >
-                  <BarChart3 className="h-4 w-4" />
-                  {t("Bars")}
-                </ToggleGroupItem>
-                <ToggleGroupItem
-                  value="energy_wave"
-                  className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
-                >
-                  <Sparkles className="h-4 w-4" />
-                  {t("Energy wave")}
-                </ToggleGroupItem>
-                <ToggleGroupItem
-                  value="blue_flame"
-                  className="h-10 justify-start gap-2.5 rounded-lg border border-slate-200/80 px-3 text-[12px] text-slate-600 data-[state=on]:border-slate-400 data-[state=on]:bg-slate-100 data-[state=on]:text-slate-950 dark:border-[var(--workspace-border)] dark:text-slate-400 dark:data-[state=on]:border-slate-500 dark:data-[state=on]:bg-[var(--live-well)] dark:data-[state=on]:text-slate-100"
-                >
-                  <Flame className="h-4 w-4" />
-                  {t("Blue flame")}
-                </ToggleGroupItem>
-              </ToggleGroup>
-            </div>
-
-            <VisualizerBarCountSetting
-              initialCount={ctrl.initialVisualizerBarCount}
-              overlayStyle={ctrl.overlayVisualizerStyle}
-              onSave={(count) => ctrl.updateSettings({ visualizerBarCount: count })}
-            />
+            <RecordingOverlaySettings ctrl={ctrl} />
           </div>
         </SettingsSubsection>
       </div>

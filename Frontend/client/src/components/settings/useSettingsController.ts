@@ -195,10 +195,6 @@ export function useSettingsController() {
     setPostProcessingEngine,
     localPolishingVariant,
     setLocalPolishingVariant,
-    overlayVisualizerStyle,
-    setOverlayVisualizerStyle,
-    setOverlayVisualizerStyleSaving,
-    overlayVisualizerStyleSavingRef,
     setAutostartEnabled,
     setAutostartAvailable,
     diagnosticLoggingEnabled,
@@ -910,25 +906,16 @@ export function useSettingsController() {
     if (!success && postProcessingPromptStore.get() === postProcessingPrompt) postProcessingPromptStore.set(previous);
   };
 
-  const handleOverlayVisualizerStyleChange = async (value: string) => {
+  const saveOverlayStyle = useOptimisticSetting(state, state.overlayVisualizerStyle, state.setOverlayVisualizerStyle);
+  const handleOverlayVisualizerStyleChange = (value: string) => {
     const style = normalizeOverlayVisualizerStyle(value);
-    if (overlayVisualizerStyleSavingRef.current || style === overlayVisualizerStyle) {
-      return;
-    }
-    const previousStyle = overlayVisualizerStyle;
-    overlayVisualizerStyleSavingRef.current = true;
-    setOverlayVisualizerStyleSaving(true);
-    setOverlayVisualizerStyle(style);
-    try {
-      const updatedSettings = await updateSettings({ overlayVisualizerStyle: style });
-      setOverlayVisualizerStyle(normalizeOverlayVisualizerStyle(updatedSettings.overlayVisualizerStyle));
-    } catch (e) {
-      setOverlayVisualizerStyle(previousStyle);
-      settingsError(e);
-    } finally {
-      overlayVisualizerStyleSavingRef.current = false;
-      setOverlayVisualizerStyleSaving(false);
-    }
+    if (value && style !== state.overlayVisualizerStyle)
+      void saveOverlayStyle(style, { overlayVisualizerStyle: style });
+  };
+
+  const saveBarCount = useOptimisticSetting(state, state.visualizerBarCount, state.setVisualizerBarCount);
+  const handleVisualizerBarCountChange = (count: number) => {
+    if (count !== state.visualizerBarCount) void saveBarCount(count, { visualizerBarCount: count });
   };
 
   const handleDiagnosticLoggingChange = async (enabled: boolean) => {
@@ -1133,6 +1120,7 @@ export function useSettingsController() {
     handleCustomVocabBlur,
     handleSummarizationPromptBlur,
     handleOverlayVisualizerStyleChange,
+    handleVisualizerBarCountChange,
     handleDiagnosticLoggingChange,
     handleAutostartChange,
     handleCheckDesktopUpdate,

@@ -160,14 +160,16 @@ def test_windows_taskbar_identity_uses_the_contrast_safe_tray_artwork() -> None:
     assert taskbar_frame.size == tray_frame.size == (32, 32)
     mean_channel_delta = sum(
         abs(taskbar_channel - tray_channel)
-        for taskbar_pixel, tray_pixel in zip(taskbar_frame.getdata(), tray_frame.getdata(), strict=True)
+        for taskbar_pixel, tray_pixel in zip(
+            taskbar_frame.get_flattened_data(), tray_frame.get_flattened_data(), strict=True
+        )
         for taskbar_channel, tray_channel in zip(taskbar_pixel, tray_pixel, strict=True)
     ) / (32 * 32 * 4)
     assert mean_channel_delta < 1.0
     assert (
         sum(
             alpha >= 220 and red >= 235 and green >= 235 and blue >= 235
-            for red, green, blue, alpha in taskbar_frame.getdata()
+            for red, green, blue, alpha in taskbar_frame.get_flattened_data()
         )
         >= 450
     )
@@ -211,7 +213,8 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 
         normal = Image.frombytes("RGBA", (size, size), (icon_dir / f"tray-normal-{size}.rgba").read_bytes())
         assert sum(
-            alpha >= 200 and red >= 225 and green >= 225 and blue >= 225 for red, green, blue, alpha in normal.getdata()
+            alpha >= 200 and red >= 225 and green >= 225 and blue >= 225
+            for red, green, blue, alpha in normal.get_flattened_data()
         ) >= round(size * size * 0.40)
 
     for state in ("normal", "update", "recording"):
@@ -236,7 +239,7 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 
         white_disc_pixels = sum(
             alpha >= 220 and red >= 235 and green >= 235 and blue >= 235
-            for red, green, blue, alpha in state_icon.getdata()
+            for red, green, blue, alpha in state_icon.get_flattened_data()
         )
         assert white_disc_pixels >= 320
 
@@ -246,17 +249,17 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
         dark_taskbar = Image.new("RGBA", (16, 16), (32, 34, 37, 255))
         composited = Image.alpha_composite(dark_taskbar, small)
         light_pixels = sum(
-            red >= 205 and green >= 205 and blue >= 205 for red, green, blue, _alpha in composited.getdata()
+            red >= 205 and green >= 205 and blue >= 205 for red, green, blue, _alpha in composited.get_flattened_data()
         )
         assert light_pixels >= 65
 
     update_blue_pixels = sum(
         alpha >= 180 and blue >= 150 and blue > red * 1.4 and blue > green * 1.1
-        for red, green, blue, alpha in icons["update"].getdata()
+        for red, green, blue, alpha in icons["update"].get_flattened_data()
     )
     recording_red_pixels = sum(
         alpha >= 180 and red >= 160 and red > green * 1.5 and red > blue * 1.5
-        for red, green, blue, alpha in icons["recording"].getdata()
+        for red, green, blue, alpha in icons["recording"].get_flattened_data()
     )
     assert update_blue_pixels >= 50
     assert recording_red_pixels >= 50
@@ -498,8 +501,9 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert 'saveHotkeySetting("hotkey", hotkey,' in settings_source
     assert 'mode: mode === "press_hold" ? "push_to_talk" : "toggle"' in settings_source
     assert "await saveRecordingMode(mode, patch)" in settings_source
-    assert "onSave={(count) => ctrl.updateSettings({ visualizerBarCount: count })}" in settings_source
-    assert "await onSave(count);" in settings_source
+    assert "useOptimisticSetting(state, state.visualizerBarCount, state.setVisualizerBarCount)" in settings_source
+    assert "saveBarCount(count, { visualizerBarCount: count })" in settings_source
+    assert "saveOverlayStyle(style, { overlayVisualizerStyle: style })" in settings_source
     assert "fetchWithTimeout(" in visualizer_helper_source
     assert '{ credentials: "include", signal }' in visualizer_helper_source
 

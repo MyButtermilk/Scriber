@@ -59,6 +59,8 @@ let finishMicrophones: (response: Response) => void;
 let finishAutostart: (status: { enabled: boolean; available: boolean }) => void;
 
 beforeEach(() => {
+  // Rendering is exercised with a real drawing harness in OverlayCanvas.test.
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.stubGlobal("scrollTo", vi.fn());
   vi.stubGlobal(
     "ResizeObserver",
@@ -88,6 +90,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   client.clear();
   invalidateSettingsBootstrap();
@@ -749,6 +752,40 @@ it("dragging the bar-count slider updates only its control and saves once on com
   expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
   fireEvent.blur(slider);
   await waitFor(() => expect(settingsPuts()).toEqual([{ visualizerBarCount: 65 }]));
+});
+
+it("keeps the most recent overlay style and rolls a failed save back to the last success", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "bars" });
+  const first = deferNextResponse();
+  const energy = screen.getByRole("radio", { name: "Energy wave" });
+  const flame = screen.getByRole("radio", { name: "Blue flame" });
+  fireEvent.click(energy);
+  await waitFor(() => expect(settingsPuts()).toEqual([{ overlayVisualizerStyle: "energy_wave" }]));
+  fireEvent.click(flame);
+  expect(flame).toHaveAttribute("aria-checked", "true");
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  await act(async () => first(Response.json({ overlayVisualizerStyle: "energy_wave" })));
+  await waitFor(() =>
+    expect(settingsPuts()).toEqual([
+      { overlayVisualizerStyle: "energy_wave" },
+      { overlayVisualizerStyle: "blue_flame" },
+    ]),
+  );
+  expect(energy).toHaveAttribute("aria-checked", "true");
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("retains the saved bar count across settings section switches", async () => {
+  await mountLoaded({ visualizerBarCount: 45 });
+  const slider = screen.getByLabelText("Visualizer bar count");
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json({ visualizerBarCount: 68 }));
+  fireEvent.change(slider, { target: { value: "68" } });
+  await act(async () => fireEvent.blur(slider));
+  expect(settingsPuts()).toEqual([{ visualizerBarCount: 68 }]);
+  navigate("language");
+  expect(screen.queryByLabelText("Visualizer bar count")).toBeNull();
+  navigate("transcription");
+  expect(screen.getByLabelText("Visualizer bar count")).toHaveValue("68");
 });
 
 it("rolls a failed bar-count commit back to the last saved count", async () => {
