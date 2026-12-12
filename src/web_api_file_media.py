@@ -34,6 +34,7 @@ from src.data.transcript_artifact_store import (
     SourceAssetState,
     StageUnit,
 )
+from src.data.transcription_part_store import TranscriptionPartOutcomeUnknown
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.provider_http import ProviderRequestAcceptanceUnknown
 from src.transcript_artifacts import (
@@ -60,7 +61,7 @@ _PROVIDER_STEPS: tuple[tuple[str, MediaPhase, str], ...] = (
     ("Uploading", "uploading", "uploading"),
     ("Processing", "transcribing", "provider_processing"),
     ("Transcribing", "transcribing", "transcribing"),
-    ("Retrieving", "finalizing", "retrieving"),
+    ("Retrieving", "transcribing", "retrieving"),
     ("Complete", "finalizing", "provider_completed"),
     ("Waiting before retrying", "retrying", ""),
 )
@@ -980,6 +981,10 @@ class _WebApiFileMediaMixin:
         fence_persisted: bool,
         error: Exception,
     ) -> None:
+        # A previous attempt can still own an in-flight part even when the
+        # current worker has not sent any data.
+        if isinstance(error, TranscriptionPartOutcomeUnknown):
+            return
         if not getattr(pipeline, "_provider_request_started", False):
             if fence_persisted:
                 await self._mark_job_provider_request_safe_to_retry(rec, provider=provider)
@@ -1450,7 +1455,7 @@ class _WebApiFileMediaMixin:
             subject = "YouTube download" if youtube and not provider_phase else f"{label} transcription"
             detail = f"{subject} timed out."
             message = f"{label} transcription timed out"
-        elif isinstance(exc, ProviderRequestAcceptanceUnknown):
+        elif isinstance(exc, (ProviderRequestAcceptanceUnknown, TranscriptionPartOutcomeUnknown)):
             detail = "The provider request outcome is unknown. Automatic replay was disabled."
         elif isinstance(exc, _TranscriptionValidationError):
             detail = str(exc)
@@ -1505,7 +1510,11 @@ class _WebApiFileMediaMixin:
         rec.updated_at = _wa().datetime.now().isoformat()
         if rec.status != "completed" and not rec._persistence_failed:
             await self._save_transcript_to_db_async(rec, terminal_parent_transition=rec.status in {"failed", "stopped"})
-        await self._broadcast_history_updated(record=rec, reason="job_done")
+        reason = "job_done"
+        if rec.status == "processing":
+            sample = rec._media_progress.sample
+            reason = "retry_scheduled" if sample and sample.phase == "retrying" else "progress"
+        await self._broadcast_history_updated(record=rec, reason=reason)
 
     async def _run_file_transcription(
         self,

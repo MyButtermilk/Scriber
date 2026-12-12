@@ -19,6 +19,7 @@ from src.core.media_progress import MediaProgress, MediaProgressSample, estimate
 from src.core.ws_contracts import WSContractError, transcript_progress_event, validate_event_payload
 from src.data.job_store import JobType
 from src.data.transcript_artifact_store import TranscriptArtifactStore
+from src.data.transcription_part_store import TranscriptionPartOutcomeUnknown
 from src.transcript_artifacts import freeze_provider_route
 from src.web_api import ScriberWebController, TranscriptRecord
 from src.youtube_download import DownloadProgress, YouTubeDownloadError
@@ -63,6 +64,7 @@ def record(transcript_id="file-1", kind="file"):
     ("kind", "failure", "hint"),
     [
         ("file", TimeoutError("private response?token=secret"), "timed out"),
+        ("file", TranscriptionPartOutcomeUnknown(), "request outcome is unknown"),
         ("youtube", YouTubeDownloadError("Private video at https://private.url/?token=secret"), "private video"),
         ("youtube", YouTubeDownloadError("Sign in to confirm your age: token=secret"), "sign-in"),
         ("youtube", YouTubeDownloadError("socket.gaierror: getaddrinfo failed token=secret"), "connect"),
@@ -388,6 +390,20 @@ async def test_slow_estimate_does_not_block_worker_or_apply_after_timeout(contro
 
 
 @pytest.mark.asyncio
+async def test_unknown_part_keeps_the_request_fence_without_sending_new_audio(controller, monkeypatch):
+    reset = AsyncMock()
+    monkeypatch.setattr(controller, "_mark_job_provider_request_safe_to_retry", reset)
+    await controller._check_provider_request_failure(
+        record(),
+        "openrouter",
+        SimpleNamespace(_provider_request_started=False),
+        True,
+        TranscriptionPartOutcomeUnknown(),
+    )
+    reset.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_scheduled_retry_replaces_measurement_and_old_provider_cannot_restore_it(controller, monkeypatch):
     rec = record()
     controller._add_to_history(rec)
@@ -401,6 +417,10 @@ async def test_scheduled_retry_replaces_measurement_and_old_provider_cannot_rest
     monkeypatch.setattr(controller, "_retry_delay_seconds", lambda _: 5)
     monkeypatch.setattr(controller, "_schedule_retry_scan", Mock())
     assert await controller._schedule_retry_if_allowed(rec, TimeoutError("provider timeout"))
+    notify = AsyncMock()
+    monkeypatch.setattr(controller, "_broadcast_history_updated", notify)
+    await controller._finish_media_job(rec, workflow="file", provider="soniox", started_at=time.monotonic())
+    notify.assert_awaited_once_with(record=rec, reason="retry_scheduled")
     step("Uploading audio...")
     parts(2, 4, 20)
     sample = (await controller.get_transcript(rec.id))["progress"]
@@ -504,6 +524,9 @@ async def test_progress_hook_is_attempt_bound_and_cannot_replay_or_abort_provide
             kwargs["on_progress"]("Transcribing part 2 of 3...")
             kwargs["on_progress"]("Waiting before retrying transcription...")
             kwargs["on_progress"]("Transcribing part 2 of 3...")
+            kwargs["on_progress"]("Retrieving transcript...")
+            assert rec._media_progress.sample.phase == "transcribing"
+            assert rec._media_progress.sample.completed == 1
             kwargs["on_transcription"]("Synthetic transcript.", True)
 
         return SimpleNamespace(transcribe_file_direct=transcribe)

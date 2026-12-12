@@ -839,6 +839,7 @@ async def transcribe_with_openrouter_audio_transcription(
     timeout_secs: float = 900.0,
     request_word_timestamps: bool = False,
     before_request: Callable[[], Awaitable[None]] | None = None,
+    on_unsent: Callable[[], Awaitable[None]] | None = None,
     on_rejection: Callable[[int], None] | None = None,
     on_success: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
@@ -895,6 +896,8 @@ async def transcribe_with_openrouter_audio_transcription(
                     request_word_timestamps=request_word_timestamps,
                 )
             body, pending_cancel = await await_with_delayed_cancellation(preparation)
+            tracker = None
+            response = None
             try:
                 if pending_cancel is not None:
                     raise pending_cancel
@@ -909,6 +912,10 @@ async def transcribe_with_openrouter_audio_transcription(
                     # Local multipart spooling is still safely resumable. Place
                     # the durable acceptance fence immediately before HTTP.
                     await before_request()
+                tracking: dict[str, Any] = {}
+                if on_unsent is not None and hasattr(aiohttp, "UploadTracker"):
+                    tracker = aiohttp.UploadTracker()
+                    tracking["upload_tracker"] = tracker
                 async with session.post(
                     OPENROUTER_STT_URL,
                     data=body,
@@ -919,6 +926,7 @@ async def transcribe_with_openrouter_audio_transcription(
                         "X-OpenRouter-Title": "Scriber",
                     },
                     timeout=aiohttp.ClientTimeout(total=max(0.001, deadline - loop.time())),
+                    **tracking,
                 ) as response:
                     raw = await read_response_text_limited(response, 64 * 1024 * 1024)
                     if response.status < 400:
@@ -948,6 +956,19 @@ async def transcribe_with_openrouter_audio_transcription(
                     ):
                         raise error
                     delay = _openrouter_retry_delay(getattr(response, "headers", {}).get("Retry-After"), attempt)
+            except aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError:
+                # Only a failed initial connection proves the provider saw no body.
+                # A redirect can fail to connect *after* a paid POST: aiohttp
+                # resets bytes_written on each transport attempt.
+                if (
+                    on_unsent is not None
+                    and response is None
+                    and tracker is not None
+                    and tracker.attempts == 1
+                    and tracker.bytes_written == 0
+                ):
+                    await on_unsent()
+                raise
             finally:
                 await to_thread_cancellation_barrier(body.close)
 
@@ -1049,6 +1070,7 @@ async def transcribe_openrouter_file(
                     timeout_secs=timeout_secs,
                     request_word_timestamps=words,
                     before_request=before_request if checkpoint else None,
+                    on_unsent=(lambda: checkpoint.undo_unsent_start(part.index)) if checkpoint else None,
                     on_rejection=on_rejection if checkpoint else None,
                     on_success=on_success if checkpoint else None,
                 )

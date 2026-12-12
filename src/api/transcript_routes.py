@@ -45,6 +45,16 @@ class TranscriptView:
 
 
 @dataclass(frozen=True)
+class TranscriptRecovery:
+    """Public state for checking whether a saved transcription can resume."""
+
+    id: str
+    type: str
+    status: str
+    resume_available: bool
+
+
+@dataclass(frozen=True)
 class SummaryOutcome:
     """The domain result of one summary attempt.
 
@@ -83,6 +93,8 @@ class TranscriptsControllerPort(Protocol):
     ) -> dict[str, Any]: ...
 
     async def get_transcript(self, transcript_id: str) -> dict[str, Any] | None: ...
+
+    async def transcript_recovery(self, transcript_id: str) -> TranscriptRecovery | None: ...
 
     async def recent_transcripts_for_tray(self) -> dict[str, Any]: ...
 
@@ -204,6 +216,21 @@ async def list_transcripts(request: web.Request) -> web.Response:
 
 
 async def transcript_detail(request: web.Request) -> web.Response:
+    if request.query.get("view") == "recovery":
+        headers = {"Cache-Control": "no-store"}
+        try:
+            state = await _controller(request).transcript_recovery(_transcript_id(request))
+        except Exception as exc:
+            logger.bind(event="transcript_recovery_failed", error_type=type(exc).__name__).error(
+                "Could not check saved transcription progress"
+            )
+            return web.json_response({"message": "Could not check saved progress."}, status=503, headers=headers)
+        if state is None:
+            return web.json_response({"message": "Not found"}, status=404, headers=headers)
+        return web.json_response(
+            {"id": state.id, "type": state.type, "status": state.status, "resumeAvailable": state.resume_available},
+            headers=headers,
+        )
     record = await _controller(request).get_transcript(request.match_info["id"])
     if not record:
         return web.json_response({"message": "Not found"}, status=404)

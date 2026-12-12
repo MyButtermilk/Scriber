@@ -1,16 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import sqlite3
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 
-from src import database
+from src import audio_prepare, database, openrouter_audio, web_api
+from src.api.file_transcription_routes import register_file_transcription_routes
+from src.api.transcript_routes import TranscriptRecovery, register_transcript_routes
 from src.config import Config
+from src.core.provider_audio_formats import AudioInputFormat
 from src.data.job_store import JobStatus, JobStore, JobType
 from src.web_api import ScriberWebController, TranscriptRecord
 
@@ -66,6 +74,112 @@ async def failed_checkpoint_job(path, *, unknown=False):
     assert store.mark_failed(job.id, last_error="interrupted")
     database.save_transcript(rec)
     return controller, store, job, rec, source, route
+
+
+@pytest.mark.asyncio
+async def test_recovery_reads_only_status_and_checkpoint_evidence(isolated_database):
+    controller, store, _, rec, source, _ = await failed_checkpoint_job(isolated_database)
+    assert not controller.has_transcript_record(rec.id)
+    reads = set()
+
+    def authorize(action, table, column, _db, _trigger):
+        if action == sqlite3.SQLITE_READ:
+            reads.add((table, column))
+        return sqlite3.SQLITE_OK
+
+    try:
+        with closing(sqlite3.connect(isolated_database, check_same_thread=False)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.set_authorizer(authorize)
+            with (
+                patch.object(database, "_get_connection", return_value=conn),
+                patch.object(store, "_connect", return_value=conn),
+                patch.object(controller, "_transcript_detail_fields", side_effect=AssertionError),
+            ):
+                assert await controller.transcript_recovery(rec.id) == TranscriptRecovery(
+                    rec.id, "file", "failed", True
+                )
+                source.unlink()
+                assert await controller.transcript_recovery(rec.id) == TranscriptRecovery(
+                    rec.id, "file", "failed", False
+                )
+        assert {column for table, column in reads if table == "transcripts"} == {"id", "type", "status", "step"}
+        assert {table for table, _ in reads} == {
+            "transcripts",
+            "jobs",
+            "transcription_checkpoints",
+            "transcription_parts",
+        }
+        assert not any(column in {"payload", "manifest", "request_shape"} for _, column in reads)
+        assert not controller.has_transcript_record(rec.id)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_prefers_live_state_and_skips_unrelated_jobs(isolated_database):
+    controller, store, _, rec, _, _ = await failed_checkpoint_job(isolated_database)
+    try:
+        with (
+            patch.object(database, "get_transcript_state", side_effect=AssertionError),
+            patch.object(database, "get_transcript", side_effect=AssertionError),
+        ):
+            record = replace(rec, status="stopped", _content_loaded=False, _summary_loaded=False)
+            controller._add_to_history(record)
+            assert await controller.transcript_recovery(rec.id) == TranscriptRecovery(rec.id, "file", "stopped", True)
+            assert not record._content_loaded and not record._summary_loaded
+            with patch.object(store, "transcript_resume_available", side_effect=AssertionError):
+                for kind, status in (("youtube", "processing"), ("file", "completed"), ("mic", "failed")):
+                    controller._add_to_history(replace(record, type=kind, status=status))
+                    assert await controller.transcript_recovery(rec.id) == TranscriptRecovery(
+                        rec.id, kind, status, False
+                    )
+                controller._add_to_history(replace(record, step="Deleting"))
+                assert await controller.transcript_recovery(rec.id) is None
+        # A persisted intent can survive a restart before the deletion finishes.
+        controller._remove_from_history(rec.id)
+        database.save_transcript(replace(rec, step="Deleting"))
+        assert await controller.transcript_recovery(rec.id) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage,action", [("metadata", "delete"), ("eligibility", "delete"), ("eligibility", "resume")])
+async def test_recovery_rechecks_live_state_after_concurrent_changes(isolated_database, monkeypatch, stage, action):
+    controller, store, _, rec, _, _ = await failed_checkpoint_job(isolated_database)
+    owner, method = (
+        (database, "get_transcript_state") if stage == "metadata" else (store, "transcript_resume_available")
+    )
+    read = getattr(owner, method)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked(transcript_id):
+        result = read(transcript_id)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(owner, method, blocked)
+    task = asyncio.create_task(controller.transcript_recovery(rec.id))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        if action == "delete":
+            assert (await controller.delete_transcript_record(rec.id))[0] == "deleted"
+            expected = None
+        else:
+            controller._add_to_history(replace(rec, status="processing", step="Queued (resumed)"))
+            expected = TranscriptRecovery(rec.id, "file", "processing", False)
+        release.set()
+        assert await task == expected
+        assert await controller.transcript_recovery(rec.id) == expected
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -243,3 +357,152 @@ async def test_youtube_first_audio_refinement_preserves_frozen_response_contract
         route.timestamp_mode,
     )
     store.close()
+
+
+@pytest.fixture
+def youtube_audio(monkeypatch):
+    """Keep the real preparation, split, checkpoint and merge code. Replace only the media tools."""
+    duration_ms = 7_260_000  # One minute longer than the two-hour request limit.
+    durations = {}
+
+    async def download(_url, *, output_dir, on_progress):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / "audio.webm"
+        path.write_bytes(b"fixture-original-opus")
+        return path
+
+    def probe(path):
+        fmt = AudioInputFormat.WEBM_OPUS if path.suffix == ".webm" else AudioInputFormat.MP3
+        return audio_prepare.ProbedAudioInput(
+            fmt, fmt.container.value, fmt.codec.value, 16000, 1, durations.get(path, duration_ms), path.stat().st_size
+        )
+
+    async def convert(_command, target):
+        target.write_bytes(b"fixture-prepared-mp3")
+
+    async def split(command, target):
+        start = float(command[command.index("-ss") + 1])
+        durations[target] = round(float(command[command.index("-t") + 1]) * 1000)
+        target.write_bytes(b"first" if start == 0 else b"second")
+
+    async def cut(_ffmpeg, _source, candidate, _minimum, _maximum):
+        return candidate
+
+    for module in (audio_prepare, openrouter_audio):
+        monkeypatch.setattr(module, "probe_audio_input_file", probe)
+        monkeypatch.setattr(module, "require_media_tool", lambda _name: "fixture-ffmpeg")
+    monkeypatch.setattr(audio_prepare, "_run_generated_preparation", convert)
+    monkeypatch.setattr(openrouter_audio, "_run_part_command", split)
+    monkeypatch.setattr(openrouter_audio, "_silence_cut", cut)
+    monkeypatch.setattr(web_api, "_probe_media_duration_seconds", lambda _source: duration_ms / 1000)
+    captions = AsyncMock(return_value=None)
+    audio = AsyncMock(side_effect=download)
+    monkeypatch.setattr(web_api, "download_youtube_transcript", captions)
+    monkeypatch.setattr(web_api, "download_youtube_audio", audio)
+    return captions, audio
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefer_captions,lost_response",
+    [(True, False), (False, False), (True, True)],
+    ids=["fallback-429", "audio-only-429", "unknown-outcome"],
+)
+async def test_youtube_resume_api_reuses_only_confirmed_parts(
+    isolated_database, monkeypatch, youtube_audio, prefer_captions, lost_response
+):
+    captions, audio = youtube_audio
+    uploads = []
+
+    async def session_view(*, provider, marker):
+        assert provider == "openrouter_stt"
+
+        @asynccontextmanager
+        async def post(_url, *, data, **_kwargs):
+            marker("first_request_chunk_sent")
+            uploads.append(base64.b64decode(json.load(data)["input_audio"]["data"]))
+            if len(uploads) == 2 and lost_response:
+                raise TimeoutError
+            status = 429 if len(uploads) == 2 else 200
+            payload = {"error": {"code": 429}} if status == 429 else {"text": uploads[-1].decode()}
+            yield SimpleNamespace(
+                status=status,
+                headers={"Retry-After": "3600"},
+                text=AsyncMock(return_value=json.dumps(payload)),
+            )
+
+        return SimpleNamespace(post=post)
+
+    monkeypatch.setattr(Config, "YOUTUBE_PREFER_CAPTIONS", True)
+    monkeypatch.setattr(Config, "SPEAKER_DIARIZATION_FALLBACK_ENABLED", False)
+    monkeypatch.setattr(Config, "DEFAULT_OPENROUTER_STT_MODEL", "microsoft/mai-transcribe-2.5")
+    monkeypatch.setattr(Config, "get_api_key", lambda _provider: "fixture-key")
+    monkeypatch.setattr(web_api, "_validate_provider_ready", lambda _provider: None)
+    store = JobStore(isolated_database)
+
+    def new_controller():
+        controller = ScriberWebController(asyncio.get_running_loop(), job_store=store)
+        controller._provider_http_transport = SimpleNamespace(session_view=session_view)
+        monkeypatch.setattr(controller, "_provider_candidates", lambda: ["openrouter_stt"])
+        monkeypatch.setattr(controller, "_schedule_retry_scan", Mock())
+        return controller
+
+    async def call(method, path):
+        request = make_mocked_request(method, path, match_info={"id": rec.id}, app=app)
+        route = await app.router.resolve(request)
+        return await route.handler(request)
+
+    controller = new_controller()
+    try:
+        rec = await controller.start_youtube_transcription(
+            {"url": "https://www.youtube.com/watch?v=abc123deFGH", "preferCaptions": prefer_captions}
+        )
+        await asyncio.gather(*controller._running_tasks.values())
+        job = store.get_by_transcript_id(rec.id)
+        assert uploads == [b"first", b"second"]
+        assert job.status == JobStatus.FAILED
+        source = store.checkpoint_source_path(job.id)
+        assert source.read_bytes() == b"fixture-original-opus"
+        assert list(source.parent.iterdir()) == [source]
+
+        # Also exercise a restart without in-memory route or caption preferences.
+        await controller._wait_for_detached_tasks()
+        store.close()
+        controller = new_controller()
+        app = web.Application()
+        register_transcript_routes(app, controller=controller, renderer=Mock())
+        register_file_transcription_routes(app, controller=controller)
+        assert await controller.resume_pending_jobs() == 0
+        path = f"/api/transcripts/{rec.id}"
+        detail = await call("GET", path)
+        assert detail.status == 200
+        full = json.loads(detail.text)
+        assert full["resumeAvailable"] is (not lost_response)
+        recovery = await call("GET", path + "?view=recovery")
+        assert recovery.status == 200
+        assert json.loads(recovery.text) == {key: full[key] for key in ("id", "type", "status", "resumeAvailable")}
+        response = await call("POST", f"{path}/resume-file")
+        await asyncio.gather(*controller._running_tasks.values())
+        final = store.get_by_transcript_id(rec.id)
+        assert final.id == job.id
+        audio.assert_awaited_once()
+        assert captions.await_count == int(prefer_captions)
+        if lost_response:
+            assert response.status == 409
+            assert final.status == JobStatus.FAILED
+            assert final.attempts == 1
+            assert uploads == [b"first", b"second"]
+            return
+        assert response.status == 202
+        assert json.loads(response.text) == {"success": True, "id": rec.id}
+        assert final.attempts == 2
+        assert final.status == JobStatus.COMPLETED
+        assert final.payload["executedRoute"] == job.payload["executionRoute"]
+        assert uploads == [b"first", b"second", b"second"]
+        completed = json.loads((await call("GET", path)).text)
+        assert completed["resumeAvailable"] is False
+        assert [word for word in completed["content"].split() if not word.startswith("[")] == ["first", "second"]
+        assert not source.exists()
+    finally:
+        await controller._wait_for_detached_tasks()
+        store.close()

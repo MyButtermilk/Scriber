@@ -237,6 +237,10 @@ class DurableTranscriptionCheckpoint:
                 (self.job_id, index),
             )
 
+    async def undo_unsent_start(self, index: int) -> None:
+        """Undo this attempt's part start only with live proof that the request was never sent."""
+        await to_thread_cancellation_barrier(self._undo_unsent_start, index)
+
     def _save_success(self, index: int, payload: dict[str, Any]) -> None:
         serialized = _json(payload)
         with self._transaction() as conn:

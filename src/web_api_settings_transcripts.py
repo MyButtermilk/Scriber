@@ -7,7 +7,7 @@ import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from src.api.transcript_routes import CancellationPersistenceUnavailable, SummaryOutcome
+from src.api.transcript_routes import CancellationPersistenceUnavailable, SummaryOutcome, TranscriptRecovery
 from src.audio_devices import normalize_device_name
 from src.core.media_progress import MediaProgressSample
 from src.core.provider_capabilities import get_capabilities
@@ -1057,6 +1057,34 @@ class _WebApiSettingsTranscriptsMixin:
             rec.summary_updated_at = stored.get("summaryUpdatedAt", rec.summary_updated_at)
             rec._summary_loaded = True
         return rec
+
+    async def transcript_recovery(self, transcript_id: str) -> TranscriptRecovery | None:
+        """Check eligibility without loading transcript bodies or processing evidence."""
+        if self.transcript_was_deleted(transcript_id):
+            return None
+        state = None
+        if not self.has_transcript_record(transcript_id):
+            state = await asyncio.to_thread(_wa().db.get_transcript_state, transcript_id)
+            if self.transcript_was_deleted(transcript_id):
+                return None
+        record = self._get_history_record(transcript_id)
+        if record is not None:
+            if record.step == "Deleting":
+                return None
+            state = (record.type, record.status)
+        if state is None:
+            return None
+        kind, status = state
+        available = False
+        if kind in ("file", "youtube") and status in ("failed", "stopped"):
+            available = await asyncio.to_thread(self._job_store.transcript_resume_available, transcript_id)
+            # A deletion or resume may have won while the worker checked the source.
+            current = self._get_history_record(transcript_id)
+            if self.transcript_was_deleted(transcript_id) or (current is not None and current.step == "Deleting"):
+                return None
+            if current is not None and (current.type, current.status) != state:
+                return TranscriptRecovery(transcript_id, current.type, current.status, False)
+        return TranscriptRecovery(transcript_id, kind, status, available)
 
     def _transcript_detail_fields(self, transcript_id: str) -> dict[str, Any]:
         """Collect the UI-only fields in one worker, exposing only supported evidence."""

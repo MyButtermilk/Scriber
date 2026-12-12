@@ -403,6 +403,11 @@ class _WebApiYoutubeMixin:
             if isinstance(rec._youtube_prefer_captions, bool)
             else bool(_wa().Config.YOUTUBE_PREFER_CAPTIONS)
         )
+        # A part checkpoint binds this job to its downloaded audio. Captions
+        # published in the meantime must not replace that frozen route.
+        job_id = self._job_ids_by_transcript.get(rec.id)
+        if prefer_captions and job_id:
+            prefer_captions = not await asyncio.to_thread(self._job_store.has_transcription_checkpoint, job_id)
         if prefer_captions:
             rec.step = "Checking YouTube captions..."
             rec.updated_at = _wa().datetime.now().isoformat()

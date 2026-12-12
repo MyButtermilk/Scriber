@@ -476,6 +476,16 @@ def get_transcript(transcript_id: str) -> dict | None:
         return None
 
 
+def get_transcript_state(transcript_id: str) -> tuple[str, str] | None:
+    """Read only type and status for recovery. Let storage errors propagate."""
+    with _get_connection() as conn:
+        row = conn.execute(
+            "SELECT type, status FROM transcripts WHERE id = ? AND step IS NOT 'Deleting'",
+            (transcript_id,),
+        ).fetchone()
+        return (row["type"], row["status"]) if row is not None else None
+
+
 def transcript_exists_or_raise(transcript_id: str) -> bool:
     """Check exact parent existence without collapsing storage failure into absence."""
     with _get_connection() as conn:

@@ -319,6 +319,15 @@
   subscribes to transcript progress. Refresh cached histories and details
   after reconnect so missed changes do not leave a stale transcript.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
+- `GET /api/transcripts/{id}?view=recovery` checks saved progress on demand.
+  The response contains only `id`, `type`, `status` and the boolean
+  `resumeAvailable`. Read the live record or just its type and status in SQLite.
+  Only failed or stopped File and YouTube transcripts need the latest job's
+  checkpoint and retained source check. Keep these responses uncached. Missing
+  or deleting transcripts return 404 and unavailable storage returns 503.
+  This read never queues work. An explicit `POST /api/transcripts/{id}/resume-file`
+  rechecks ownership, source hash, frozen route and pending provider requests.
+  The default detail response remains unchanged.
 - Active File and YouTube history, search and detail responses may include
   `progress`. Each sample fully replaces the previous one. It contains `phase`
   (`captions`, `download`, `preparing`, `uploading`, `transcribing`, `finalizing`,
@@ -336,6 +345,10 @@
   `history_updated` for lifecycle changes and active summary ownership. Ignore
   superseded samples and clear them on cancellation, deletion or a terminal
   status. A pending summary only shows progress with a live worker.
+  A scheduled retry reports `processing` and reason `retry_scheduled`.
+  Preserve its countdown even on an earlier backend reporting `job_done`
+  for a single attempt. Retrieving the provider output remains part of
+  transcription until the result is available.
 - `/api/health`, `/api/runtime`, and frontend-ready payloads are versioned and
   validated through `src/core/rest_contracts.py`.
 - Add or update contract tests when changing payload shape.

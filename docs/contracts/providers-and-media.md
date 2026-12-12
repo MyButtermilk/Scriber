@@ -97,11 +97,16 @@ Validate accepted authentication with a real download before reporting sign-in r
   exists. Retain owned source audio while resume requires it, and delete the
   checkpoints with transcript deletion. Soniox can resume known remote IDs
   through polling; a lost create response is not an idempotent request.
+  For checkpointed OpenRouter uploads, release only the exact part of the
+  current attempt when the HTTP client reports an initial connection failure
+  or connect timeout, one transport attempt, zero bytes written and no response.
+  A redirect, missing telemetry or lost response leaves the part protected.
 - Caption-first YouTube jobs persist the audio STT route only as
   `plannedFallbackRoute`. They select one actual `executionRoute` after caption
   resolution, and `executedRoute` must later match that selection. A successful
   caption run must never be reported as if the planned billable audio fallback
-  executed.
+  executed. When a YouTube audio checkpoint exists, continue from that
+  audio and skip any new caption lookup, even if captions are now available.
 - File and YouTube progress belongs to the current in-memory attempt. Keep
   status, summary ownership, cancellation, retry and paid-call fences authoritative.
   Drop late callbacks after an attempt changes. A phase with no measurement has
