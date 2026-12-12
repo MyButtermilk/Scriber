@@ -89,6 +89,15 @@ def test_layout_end_only_applies_to_workspace_layouts() -> None:
         smoke_frontend_browser.parse_args(["--layout", "de-light", "--layout-end", "--auxiliary-windows"])
 
 
+def test_connection_states_are_isolated_from_other_browser_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark", "--connection-states"])
+    assert args.connection_states
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--connection-states"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-light", "--connection-states", "--auxiliary-windows"])
+
+
 def test_auxiliary_windows_use_their_own_layout_scenarios() -> None:
     args = smoke_frontend_browser.parse_args(["--layout", "en-dark", "--auxiliary-windows"])
     assert args.auxiliary_windows is True

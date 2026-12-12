@@ -40,7 +40,10 @@ vi.mock("@/hooks/use-device-change-refresh", () => ({ useDeviceChangeRefresh: vi
 vi.mock("@/hooks/use-toast", () => ({ toast: observed.toast, dismiss: observed.dismiss }));
 vi.mock("@/i18n", () => ({ useI18n: () => ({ t: observed.translate }) }));
 vi.mock("@/components/theme-provider", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock("@/components/layout/AppLayout", () => ({ AppLayout: ({ children }: { children: ReactNode }) => children }));
+vi.mock("@/components/layout/AppLayout", async () => {
+  const { BackendOfflineBanner } = await import("@/components/BackendOfflineBanner");
+  return { AppLayout: BackendOfflineBanner };
+});
 vi.mock("@/components/AppErrorBoundary", () => ({
   AppErrorBoundary: ({ children }: { children: ReactNode }) => children,
 }));
@@ -62,12 +65,15 @@ vi.mock("@/contexts/WebSocketContext", () => ({
 vi.mock("@/components/BackendOfflineBanner", async () => {
   const { useBackendStatus } = await import("@/hooks/use-backend-status");
   return {
-    BackendOfflineBanner: function StatusObserver() {
+    BackendOfflineBanner: function StatusObserver({ children }: { children: ReactNode }) {
       const status = useBackendStatus();
       return (
-        <output data-testid="status">
-          {status.isChecking ? "checking" : `${status.isOnline}:${status.checkCount}`}
-        </output>
+        <>
+          <output data-testid="status">
+            {status.isChecking ? "checking" : `${status.isOnline}:${status.checkCount}`}
+          </output>
+          {children}
+        </>
       );
     },
   };

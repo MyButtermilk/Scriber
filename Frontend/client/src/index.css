@@ -2,6 +2,7 @@
 @import "tw-animate-css";
 @import "./components/ui/info-tooltip.css";
 @import "./styles/page-intro.css";
+@import "./styles/workspace-state.css";
 @import "./styles/recorder.css";
 @import "./styles/history.css";
 @import "./styles/videos.css";

@@ -10,7 +10,8 @@ import { RouteDocumentTitle } from "@/components/RouteDocumentTitle";
 import { ThemeProvider } from "@/components/theme-provider";
 import { BackendStatusProvider, useBackendOnline } from "@/hooks/use-backend-status";
 import { useDeviceChangeRefresh } from "@/hooks/use-device-change-refresh";
-import { BackendOfflineBanner } from "@/components/BackendOfflineBanner";
+import { StartingScriber } from "@/components/BackendOfflineBanner";
+import { AppWindowFrame } from "@/components/layout/AppWindowFrame";
 import { PodcastNotificationBridge } from "@/components/PodcastNotificationBridge";
 import { useSharedWebSocket, WebSocketProvider, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import {
@@ -81,7 +82,11 @@ function TabRoutes() {
   const [location, setLocation] = useLocation();
   return (
     <AppLayout path={location}>
-      <AppErrorBoundary variant="route" resetKey={location} onNavigateHome={() => setLocation("/")}>
+      <AppErrorBoundary
+        variant="route"
+        resetKey={location}
+        onNavigateHome={location === "/" ? undefined : () => setLocation("/")}
+      >
         <Suspense fallback={<PageLoader />}>
           <Switch>
             <Route path="/" component={LiveMic} />
@@ -518,7 +523,6 @@ function RuntimeShell() {
       <TrayRecordingStateBridge />
       <TauriNavigationBridge />
       <DesktopUpdateAutoCheckBridge />
-      <BackendOfflineBanner />
       <Router />
     </WebSocketProvider>
   );
@@ -554,7 +558,9 @@ function App() {
   if (!backendBaseReady) {
     return (
       <ThemeProvider defaultTheme="system" storageKey="scriber-theme">
-        <PageLoader />
+        <AppWindowFrame>
+          <StartingScriber />
+        </AppWindowFrame>
       </ThemeProvider>
     );
   }

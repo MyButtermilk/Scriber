@@ -128,6 +128,7 @@ class FrontendSmokeBackend:
         self.settings = self._default_settings()
         self.websockets: set[web.WebSocketResponse] = set()
         self.session_token_required = False
+        self.health_ready = True
         self.session_token = "smoke-session-token"
         self.transcript_detail_counts: dict[str, int] = {}
         self.transcript_exports: list[dict[str, str]] = []
@@ -404,7 +405,7 @@ class FrontendSmokeBackend:
         return web.json_response(
             {
                 "ok": True,
-                "ready": True,
+                "ready": self.health_ready,
                 "apiVersion": "1",
                 "runtimeMode": "frontend-browser-smoke",
                 "workerVersion": "0.1.0",
@@ -2242,7 +2243,7 @@ async def wait_for_route_ready(
   const normalizedText = text.toLocaleLowerCase();
   const smoke = window.__scriberSmoke || {{}};
   const missing = expected.filter((item) => !normalizedText.includes(String(item).toLocaleLowerCase()));
-  const hasOfflineBanner = text.includes("Backend Not Available");
+  const hasOfflineBanner = !!document.querySelector('[data-connection-state]');
   const hasQueryError = /Could not load|Failed to load|Please retry loading/.test(text);
   const historyRoot = document.querySelector('[data-history-virtualized="true"]');
   const result = {{
@@ -3071,7 +3072,7 @@ async def wait_for_fast_tab_ready(
     ready: window.location.pathname === {json.dumps(route)}
       && document.readyState === 'complete'
       && missing.length === 0
-      && !bodyText.includes('Backend Not Available')
+      && !document.querySelector('[data-connection-state]')
       && !/Could not load|Failed to load|Please retry loading/.test(bodyText),
     route: window.location.pathname,
     missing,
@@ -8818,8 +8819,9 @@ async def inspect_token_required_browser_state(
   const websocketErrors = (smoke.consoleErrors || [])
     .filter((message) => String(message).includes('WebSocket error'));
   return {
-    ok: text.includes('Backend Not Available') && text.includes('desktop session token') && websocketErrors.length <= 2,
-    hasOfflineBanner: text.includes('Backend Not Available'),
+    ok: !!document.querySelector('[data-connection-state="session"]') && !document.querySelector('main')
+      && text.includes('Open Scriber on your desktop') && text.includes('desktop session token') && websocketErrors.length <= 2,
+    hasOfflineBanner: !!document.querySelector('[data-connection-state="session"]'),
     hasTokenMessage: text.includes('desktop session token'),
     websocketErrorCount: websocketErrors.length,
     consoleErrors: smoke.consoleErrors || []
@@ -9117,6 +9119,115 @@ if (new URLSearchParams(location.search).has('tray')) {
     return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
 
 
+async def inspect_connection_states(
+    cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
+) -> dict[str, Any]:
+    """Exercise the rendered app and its real health probes without unavailable external services."""
+    locale, theme = args.layout.split("-")
+    output = Path(args.evidence_dir or Path(args.output).with_suffix(""))
+    await cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+            "source": f"localStorage.setItem('scriber-theme', '{theme}'); localStorage.setItem('scriber-ui-locale', '{locale}');"
+        },
+    )
+    samples = []
+
+    async def size(width: int) -> None:
+        await cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": width,
+                "height": LAYOUT_HEIGHTS[width],
+                "mobile": False,
+                "deviceScaleFactor": 1,
+            },
+        )
+
+    async def check(label: str, condition: str) -> None:
+        await wait_for_interaction_state(
+            cdp,
+            label=label,
+            timeout_sec=max(15, args.page_timeout_sec),
+            expression="(() => { const field=document.querySelector('[data-transcript-find-bar] input');"
+            + "const phase=document.querySelector('[data-connection-state]')?.dataset.connectionState;"
+            + "return {ok:Boolean("
+            + condition
+            + "), phase, route:location.pathname, focused:document.activeElement?.tagName}; })()",
+        )
+
+    async def capture(label: str, width: int) -> None:
+        result = await cdp.evaluate("""(async () => {
+          await document.fonts.ready;
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const state = document.querySelector('[data-connection-state]') || document.querySelector('.workspace-message');
+          const overflow = Math.max(document.documentElement.scrollWidth - innerWidth, state.scrollWidth - state.clientWidth);
+          const controls = [...state.querySelectorAll('button,a')];
+          const clipped = controls.some(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width < 1 || rect.left < 0 || rect.right > innerWidth || rect.bottom > innerHeight;
+          });
+          const {pageErrors, unhandledRejections} = window.__scriberSmoke;
+          return {ok: !clipped && !overflow && !pageErrors.length && !unhandledRejections.length,
+            width: innerWidth, overflow, clipped, pageErrors, unhandledRejections};
+        })()""")
+        result["screenshot"] = await capture_page_screenshot(
+            cdp,
+            output_dir=output,
+            label=f"{label}-{width}-{args.layout}",
+            reset_scroll=False,
+        )
+        result["state"] = label
+        samples.append(result)
+
+    backend.health_ready = False
+    await size(args.widths[0])
+    await cdp.call("Page.navigate", {"url": base_url + "/transcript/file-00001"})
+    await check("starting", "phase === 'starting' && !document.querySelector('main')")
+    await capture("starting", args.widths[0])
+    await check("startup-recovery", "phase === 'unavailable' && document.querySelector('.connection-screen button')")
+    for width in args.widths:
+        await size(width)
+        await capture("unavailable", width)
+    await size(args.widths[0])
+    backend.health_ready = True
+    await click_visible_target(
+        cdp, label="Retry", selector=".connection-screen button", timeout_sec=args.page_timeout_sec
+    )
+    await check("recovered", "!phase && document.querySelector('[data-transcript-find-toggle]')")
+    await click_visible_target(
+        cdp, label="Find", selector="[data-transcript-find-toggle]", timeout_sec=args.page_timeout_sec
+    )
+    await check("reader-focus", "field && field === document.activeElement")
+    await cdp.call("Input.insertText", {"text": "recording"})
+    await cdp.evaluate("""(() => {
+        const input = document.activeElement;
+        window.__readerInput = input;
+        input.setSelectionRange(2, 6);
+    })()""")
+    backend.health_ready = False
+    await cdp.evaluate("window.dispatchEvent(new Event('focus'))")
+    same_field = (
+        "field && field === window.__readerInput && field === document.activeElement "
+        "&& field.value === 'recording' && field.selectionStart === 2 && field.selectionEnd === 6"
+    )
+    await check("offline-reader", "phase === 'reconnecting' && " + same_field)
+    await capture("reconnecting", args.widths[0])
+    backend.health_ready = True
+    await cdp.evaluate("window.dispatchEvent(new Event('focus'))")
+    await check("reconnected-reader", "!phase && " + same_field)
+    await cdp.call("Page.navigate", {"url": base_url + "/missing-page"})
+    await check("missing-route", "document.querySelector('.workspace-message a')")
+    await capture("missing", args.widths[0])
+    backend.session_token_required = True
+    await cdp.call("Page.navigate", {"url": base_url + "/"})
+    await check("session-required", "phase === 'session' && !document.querySelector('main')")
+    for width in args.widths:
+        await size(width)
+        await capture("session", width)
+    return {"ok": all(item["ok"] for item in samples), "samples": samples, "selectionPreserved": True}
+
+
 async def inspect_layouts(cdp: CdpClient, args: argparse.Namespace, base_url: str) -> dict[str, Any]:
     """Reproduce responsive layouts with synthetic records in an isolated Chrome profile."""
     locale, theme = args.layout.split("-")
@@ -9231,6 +9342,8 @@ async def run_browser_smoke(args: argparse.Namespace) -> dict[str, Any]:
             await install_page_error_capture(cdp)
 
             frontend_base_url = f"http://127.0.0.1:{frontend_port}"
+            if args.connection_states:
+                return await inspect_connection_states(cdp, args, frontend_base_url, backend)
             if args.auxiliary_windows:
                 return await inspect_window_layouts(cdp, args, frontend_base_url, backend.base_url)
             if args.layout:
@@ -9605,6 +9718,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Measure localized route layouts and save PNGs instead of exercising interactions.",
     )
     parser.add_argument(
+        "--connection-states",
+        action="store_true",
+        help="Simulate startup delay, disconnect and session loss. Requires --layout.",
+    )
+    parser.add_argument(
         "--auxiliary-windows",
         action="store_true",
         help="Measure WebView tray and recording overlay layouts with synthetic events. Requires --layout.",
@@ -9626,7 +9744,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-tab-max-ms", type=float, default=2000.0)
     parser.add_argument("--evidence-dir", default="")
     args = parser.parse_args(argv)
-    if args.layout_end and (not args.layout or args.auxiliary_windows):
+    if args.connection_states and (not args.layout or args.auxiliary_windows or args.routes):
+        parser.error("--connection-states requires --layout and has its own scenarios")
+    if args.layout_end and (not args.layout or args.auxiliary_windows or args.connection_states):
         parser.error("--layout-end requires a workspace layout")
     if args.auxiliary_windows and (not args.layout or args.routes):
         parser.error("--auxiliary-windows requires --layout and has its own scenarios")

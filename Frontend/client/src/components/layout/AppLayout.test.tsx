@@ -7,6 +7,7 @@ import { memoryLocation } from "wouter/memory-location";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { AppLayout } from "./AppLayout";
 
+vi.mock("@/hooks/use-backend-status", () => ({ useBackendStatus: () => ({ isOnline: true }) }));
 vi.mock("@/components/DesktopTitleBar", () => ({
   DesktopTitleBar: () => null,
 }));

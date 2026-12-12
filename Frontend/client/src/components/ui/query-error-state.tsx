@@ -1,6 +1,5 @@
 import { AlertCircle, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 
@@ -19,22 +18,18 @@ export function QueryErrorState({
 }: QueryErrorStateProps) {
   const { t } = useI18n();
   return (
-    <Alert variant="destructive" className={cn("relative", className)}>
-      <AlertCircle className="h-4 w-4" />
-      <AlertTitle>{t(title)}</AlertTitle>
-      <AlertDescription className="pr-20">{t(description)}</AlertDescription>
+    <div role="alert" className={cn("query-error", className)}>
+      <AlertCircle aria-hidden="true" />
+      <div>
+        <h3>{t(title)}</h3>
+        <p>{t(description)}</p>
+      </div>
       {onRetry && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="absolute right-3 top-1/2 -translate-y-1/2"
-          onClick={onRetry}
-        >
-          <RotateCcw className="mr-1 h-3.5 w-3.5" />
+        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          <RotateCcw aria-hidden="true" />
           {t("Retry")}
         </Button>
       )}
-    </Alert>
+    </div>
   );
 }

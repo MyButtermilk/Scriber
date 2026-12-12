@@ -16,7 +16,8 @@ import {
 import { cn } from "@/lib/utils";
 import { SidebarSearch } from "@/components/ui/sidebar-search";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { DesktopTitleBar } from "@/components/DesktopTitleBar";
+import { BackendOfflineBanner } from "@/components/BackendOfflineBanner";
+import { AppWindowFrame } from "./AppWindowFrame";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -193,13 +194,22 @@ function Navigation({ collapsed = false, onToggle, onNavigate, onSearch }: Navig
 }
 
 export function AppLayout({ children, path }: AppLayoutProps) {
-  useHistoryNavigation();
   const [location] = useLocation();
-  const { t } = useI18n();
   const currentKey = path || location;
-  // Only the narrow document reader uses window scrolling. Virtual histories
-  // need a bounded element on every screen, including small windows.
-  const reader = location.startsWith("/transcript/");
+  // Only the narrow reader uses document scrolling. All histories stay bounded.
+  return (
+    <AppWindowFrame documentScroll={currentKey.startsWith("/transcript/")}>
+      <BackendOfflineBanner>
+        <Workspace currentKey={currentKey}>{children}</Workspace>
+      </BackendOfflineBanner>
+    </AppWindowFrame>
+  );
+}
+
+function Workspace({ children, currentKey }: { children: React.ReactNode; currentKey: string }) {
+  useHistoryNavigation();
+  const { t } = useI18n();
+  const reader = currentKey.startsWith("/transcript/");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [inlineMeeting, setInlineMeeting] = useState("");
   const [commandOpen, setCommandOpen] = useState(false);
@@ -231,12 +241,7 @@ export function AppLayout({ children, path }: AppLayoutProps) {
   }, [currentKey]);
 
   return (
-    <div
-      className={cn(
-        "app-window-frame flex min-h-[100dvh] flex-col overflow-clip bg-background font-sans",
-        reader ? "md:h-[100dvh]" : "h-[100dvh]",
-      )}
-    >
+    <>
       <a
         href="#main-content"
         className={cn(
@@ -247,7 +252,6 @@ export function AppLayout({ children, path }: AppLayoutProps) {
         {t("Skip to main content")}
       </a>
 
-      <DesktopTitleBar />
       <ActiveMeetingPill inlineMeeting={inlineMeeting} />
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">
@@ -326,6 +330,6 @@ export function AppLayout({ children, path }: AppLayoutProps) {
       <Suspense fallback={null}>
         {commandOpen && <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} />}
       </Suspense>
-    </div>
+    </>
   );
 }

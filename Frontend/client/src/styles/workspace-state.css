@@ -1,0 +1,137 @@
+.connection-screen,
+.app-window-frame > .workspace-message {
+  display: grid;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  background: radial-gradient(ellipse at 50% 25%, hsl(var(--primary) / 0.055), transparent 52%), hsl(var(--background));
+}
+.workspace-message {
+  display: grid;
+  min-height: min(68dvh, 38rem);
+  place-items: center;
+  padding: clamp(1.25rem, 5vw, 4rem);
+  text-align: center;
+  color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
+}
+.workspace-message > div {
+  max-width: 29rem;
+}
+.workspace-state-art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  margin: 0 auto clamp(1rem, 3.2dvh, 2rem);
+  width: min(100%, 16.25rem);
+}
+.workspace-state-art > :first-child {
+  position: absolute;
+  width: 100%;
+  color: hsl(var(--primary) / 0.42);
+}
+.workspace-state-icon {
+  width: 4rem;
+  height: 4rem;
+  padding: 1rem;
+  border-radius: 50%;
+  color: hsl(var(--primary));
+  background: var(--tint);
+}
+.workspace-message h1 {
+  font-size: clamp(1.4rem, 3vw, 1.875rem);
+  line-height: 1.2;
+  letter-spacing: -0.035em;
+  font-weight: 600;
+  outline: none;
+  text-wrap: balance;
+}
+.workspace-message p {
+  margin-top: 0.75rem;
+  line-height: 1.6;
+  font-size: var(--font-size-ui-body);
+  color: hsl(var(--muted-foreground));
+  text-wrap: pretty;
+}
+.workspace-message-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 1.5rem;
+}
+.workspace-message-actions button,
+.workspace-message-actions a {
+  min-height: 2.625rem;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-connection-state="starting"] .workspace-state-art > svg {
+    animation: connect-signal 1.5s ease-in-out infinite alternate;
+  }
+}
+@keyframes connect-signal {
+  from {
+    opacity: 0.45;
+    transform: scaleY(0.5);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+.connection-notice {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.375rem 1rem;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--font-size-ui-body-sm);
+  color: hsl(var(--foreground));
+  background-color: var(--tint);
+}
+.connection-notice > svg,
+.query-error > svg {
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+}
+.connection-notice > svg {
+  color: hsl(var(--primary));
+}
+.query-error {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  align-items: center;
+  gap: 0.75rem;
+  border: 1px solid hsl(var(--destructive) / 0.25);
+  border-radius: 1rem;
+  padding: 1rem;
+  color: hsl(var(--foreground));
+  background: hsl(var(--destructive) / 0.045);
+  font-size: var(--font-size-ui-body-sm);
+  overflow-wrap: anywhere;
+}
+.query-error > svg {
+  align-self: flex-start;
+  margin-top: 0.125rem;
+  color: hsl(var(--destructive));
+}
+.query-error > div {
+  min-width: 0;
+  flex: 1 1 min(calc(100% - 2rem), 15rem);
+}
+.query-error h3 {
+  font-weight: 600;
+}
+.query-error p {
+  margin-top: 0.25rem;
+  line-height: 1.55;
+  color: hsl(var(--muted-foreground));
+}
+.query-error button {
+  margin-left: auto;
+}

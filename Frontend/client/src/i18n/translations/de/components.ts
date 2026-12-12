@@ -196,7 +196,7 @@ export const componentTranslations = {
   "Restart Application": "Scriber neu starten",
   "Restart Backend": "Lokalen Dienst neu starten",
   Retry: "Erneut versuchen",
-  "Retry Connection": "Verbindung erneut versuchen",
+  "Retry Connection": "Erneut verbinden",
   "Retry summary": "Zusammenfassung erneut erstellen",
   "Service unavailable": "Dienst nicht erreichbar",
   "Retry summary for {{title}}": "Zusammenfassung für {{title}} erneut erstellen",
@@ -215,6 +215,17 @@ export const componentTranslations = {
   Slide: "Folie",
   "Start Live Transcription": "Diktat starten",
   "Starting Scriber": "Scriber wird gestartet",
+  "Connecting to the local transcription service…": "Verbindung zum lokalen Transkriptionsdienst wird hergestellt …",
+  "Local service unavailable": "Lokaler Dienst nicht erreichbar",
+  "Scriber will keep trying to connect. If this continues, restart the local service from the tray menu.":
+    "Scriber versucht es automatisch erneut. Bleibt die Verbindung unterbrochen, starte den lokalen Dienst über das Scriber-Symbol in der Taskleiste neu.",
+  "Open Scriber on your desktop": "Scriber auf dem Desktop öffnen",
+  "Incompatible service version": "Die Versionen passen nicht zusammen",
+  "Close and reopen the desktop app so Scriber and its local service use the same version.":
+    "Schließe die Desktop-App und öffne sie erneut, damit Scriber und der lokale Dienst dieselbe Version verwenden.",
+  "Scriber is taking longer than usual": "Der Start dauert länger als üblich",
+  "The local service is still starting. Scriber will reconnect automatically when it is ready.":
+    "Der lokale Dienst startet noch. Scriber verbindet sich automatisch, sobald er bereit ist.",
   "Startup timings": "Startzeiten",
   Stage: "Phase",
   "Stop Recording": "Aufnahme stoppen",
@@ -243,7 +254,7 @@ export const componentTranslations = {
     "Das Desktop-Backend wird gestartet. Dies dauert nach dem Start normalerweise nur wenige Sekunden.",
   "Theme mode options": "Optionen für den Darstellungsmodus",
   "This backend requires a Scriber desktop session token. Open Scriber from the installed desktop app.":
-    "Dieses Backend benötigt ein Scriber-Desktop-Sitzungstoken. Öffne Scriber über die installierte Desktop-App.",
+    "Für den Zugriff ist eine Desktop-Sitzung erforderlich. Öffne die installierte Scriber-App über das Windows-Startmenü.",
   "This summary did not contain displayable safe HTML.":
     "Diese Zusammenfassung enthielt kein darstellbares, sicheres HTML.",
   "This transcript may have been deleted or doesn't exist.":
