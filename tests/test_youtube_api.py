@@ -36,6 +36,36 @@ def test_extract_youtube_video_id_supports_live_urls():
     assert extract_youtube_video_id("youtube.com/live/-Ppvp4uM7Kw") == "-Ppvp4uM7Kw"
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        "WWW.YOUTU.BE/-Ppvp4uM7Kw?t=1",
+        "www.youtube-nocookie.com/embed/-Ppvp4uM7Kw",
+        "//www.youtube.com/watch?list=PLdemo&v=-Ppvp4uM7Kw",
+        "https://youtube.com/shorts/-Ppvp4uM7Kw?v=abcdefghijk",
+    ],
+)
+def test_video_link_keeps_the_selected_video(link):
+    assert is_youtube_url_like(link)
+    assert extract_youtube_video_id(link) == "-Ppvp4uM7Kw"
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://notyoutube.com/watch?v=-Ppvp4uM7Kw",
+        "https://example.com/redirect?to=https://youtu.be/-Ppvp4uM7Kw",
+        "https://youtube.com/watch?v=-Ppvp4uM7KwExtra",
+        "https://youtu.be/-Ppvp4uM7KwExtra",
+        "https://youtube.com/watch?prev=-Ppvp4uM7Kw",
+        "https://youtube.com/watch?v=-Ppvp4uM7Kw&v=abcdefghijk",
+        "https://[broken/watch?v=-Ppvp4uM7Kw",
+    ],
+)
+def test_video_link_does_not_guess_a_video_from_an_unrelated_or_ambiguous_url(link):
+    assert extract_youtube_video_id(link) is None
+
+
 def test_youtube_url_like_detects_unknown_youtube_urls_for_better_errors():
     assert is_youtube_url_like("https://www.youtube.com/live/-Ppvp4uM7Kw")
     assert is_youtube_url_like("https://www.youtube.com/channel/example")
@@ -51,7 +81,7 @@ async def test_search_youtube_videos_merges_duration_details():
     search_payload = {
         "items": [
             {
-                "id": {"videoId": "abc"},
+                "id": {"videoId": "abcdefghijk"},
                 "snippet": {
                     "title": "First",
                     "description": "Desc",
@@ -61,7 +91,7 @@ async def test_search_youtube_videos_merges_duration_details():
                 },
             },
             {
-                "id": {"videoId": "def"},
+                "id": {"videoId": "lmnopqrstuv"},
                 "snippet": {
                     "title": "Second",
                     "description": "",
@@ -76,8 +106,8 @@ async def test_search_youtube_videos_merges_duration_details():
     }
     videos_payload = {
         "items": [
-            {"id": "abc", "contentDetails": {"duration": "PT12M34S"}},
-            {"id": "def", "contentDetails": {"duration": "PT1H2M3S"}},
+            {"id": "abcdefghijk", "contentDetails": {"duration": "PT12M34S"}},
+            {"id": "lmnopqrstuv", "contentDetails": {"duration": "PT1H2M3S"}},
         ]
     }
 
@@ -87,7 +117,7 @@ async def test_search_youtube_videos_merges_duration_details():
 
     assert out["nextPageToken"] == "NEXT"
     assert out["totalResults"] == 2
-    assert [item["videoId"] for item in out["items"]] == ["abc", "def"]
+    assert [item["videoId"] for item in out["items"]] == ["abcdefghijk", "lmnopqrstuv"]
     assert out["items"][0]["duration"] == "12:34"
     assert out["items"][0]["durationSeconds"] == 754
     assert out["items"][1]["duration"] == "1:02:03"
@@ -134,13 +164,13 @@ async def test_youtube_json_reader_rejects_unknown_remote_charset_cleanly():
 @pytest.mark.asyncio
 async def test_search_youtube_videos_tolerates_malformed_statistics():
     search_payload = {
-        "items": [{"id": {"videoId": "abc"}, "snippet": {}}],
+        "items": [{"id": {"videoId": "abcdefghijk"}, "snippet": {}}],
         "pageInfo": {"totalResults": "unknown", "resultsPerPage": "2"},
     }
     videos_payload = {
         "items": [
             {
-                "id": "abc",
+                "id": "abcdefghijk",
                 "contentDetails": {"duration": "PT1S"},
                 "statistics": {"viewCount": "private", "likeCount": None},
             }
@@ -153,6 +183,41 @@ async def test_search_youtube_videos_tolerates_malformed_statistics():
     assert out["totalResults"] == 0
     assert out["resultsPerPage"] == 2
     assert out["items"][0]["viewCount"] == 0
+
+
+@pytest.mark.asyncio
+async def test_video_search_keeps_one_valid_row_per_video_in_original_order():
+    results = {
+        "items": [
+            {"id": {"videoId": "abc&v=wrong"}},
+            {"id": {"videoId": "abcdefghijk"}, "snippet": {"title": " First ", "channelTitle": None}},
+            {"id": {"videoId": "abcdefghijk"}, "snippet": {"title": "Duplicate"}},
+            {"id": {"videoId": "lmnopqrstuv"}, "snippet": None},
+        ],
+        "pageInfo": None,
+    }
+    request = AsyncMock(side_effect=[results, {"items": None}])
+    with patch("src.youtube_api._request_json", new=request):
+        async with ClientSession() as session:
+            page = await search_youtube_videos("k", "query", session=session)
+    assert request.await_args.args[2]["id"] == "abcdefghijk,lmnopqrstuv"
+    assert [item["title"] for item in page["items"]] == ["First", ""]
+    assert page["items"][0]["channelTitle"] == ""
+
+
+@pytest.mark.asyncio
+async def test_direct_video_lookup_never_substitutes_another_video():
+    requested = "abcdefghijk"
+    other = {"id": "lmnopqrstuv", "snippet": {"title": "Unrelated"}}
+    matching = {"id": requested, "snippet": {"title": " Expected "}, "contentDetails": None, "statistics": []}
+    request = AsyncMock(side_effect=[{"items": [other]}, {"items": [None, other, matching]}])
+    with patch("src.youtube_api._request_json", new=request):
+        async with ClientSession() as session:
+            assert await get_video_by_id("k", requested, session=session) is None
+            result = await get_video_by_id("k", requested, session=session)
+    assert result["videoId"] == requested
+    assert result["title"] == "Expected"
+    assert result["durationSeconds"] == result["viewCount"] == 0
 
 
 @pytest.mark.asyncio

@@ -39,7 +39,11 @@ def clean_post_processing_output(text: str) -> str:
 
 
 def post_processing_output_token_budget(raw_text: str) -> int:
-    words = max(1, len((raw_text or "").split()))
+    return _output_token_budget_for_words(len((raw_text or "").split()))
+
+
+def _output_token_budget_for_words(word_count: int) -> int:
+    words = max(1, word_count)
     multiplier = env_float(
         "SCRIBER_POST_PROCESSING_TOKEN_MULTIPLIER",
         2.2,
@@ -155,7 +159,8 @@ async def post_process_live_transcript(
 
     selected_model = model or Config.POST_PROCESSING_MODEL or Config.DEFAULT_POST_PROCESSING_MODEL
     prompt = build_post_processing_prompt(transcript)
-    max_output_tokens = post_processing_output_token_budget(transcript)
+    raw_words = len(transcript.split())
+    max_output_tokens = _output_token_budget_for_words(raw_words)
     deadline_seconds = live_post_processing_timeout_seconds()
     openrouter_max_semantic_attempts = live_post_processing_openrouter_max_semantic_attempts()
     if diagnostics is not None:
@@ -165,7 +170,7 @@ async def post_process_live_transcript(
                 "engine": "cloud",
                 "model": selected_model,
                 "rawChars": len(transcript),
-                "rawWords": len(transcript.split()),
+                "rawWords": raw_words,
                 "promptChars": len(prompt),
                 "maxOutputTokens": max_output_tokens,
                 "deadlineMs": deadline_seconds * 1000.0,

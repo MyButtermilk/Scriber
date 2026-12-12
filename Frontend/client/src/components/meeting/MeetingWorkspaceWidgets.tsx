@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { readMeetingLevel, type createMeetingLevels } from "./meeting-audio";
 import { ChevronLeft, ChevronRight, Headphones, Mic2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AnimatedCheckbox } from "@/components/ui/animated-checkbox";
@@ -30,7 +31,7 @@ export function CitationBadges({
         const label = alphabeticalLabel(index);
         return (
           <button type="button" key={citation} onClick={() => onCitation?.(citation)}>
-            <Badge variant="outline" className="text-ui-micro hover:border-primary">
+            <Badge variant="outline" className="meetings-citation text-ui-micro">
               {startMs == null
                 ? t("Segment {{label}}", { label })
                 : t("Segment {{label}} · from {{time}}", { label, time: formatMeetingOffset(startMs) })}
@@ -164,7 +165,6 @@ export function ActionItems({
   );
 }
 
-
 export const MeetingElapsedTime = memo(function MeetingElapsedTime({
   startedAt,
   audioGaps,
@@ -208,9 +208,9 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
       className="order-first text-left sm:order-none sm:text-center"
       aria-label={t("Meeting elapsed time {{time}}", { time: formatOffset(elapsedMs) })}
     >
-      <p className="font-mono text-2xl font-semibold tabular-nums tracking-tight">{formatOffset(elapsedMs)}</p>
-      <p className="mt-0.5 text-ui-micro font-semibold uppercase tracking-[0.14em] text-primary">
-        {paused ? t("Recording paused") : t("Recording")}
+      <p className="flex items-center gap-2 font-mono text-lg font-semibold tabular-nums tracking-tight">
+        <span aria-hidden="true" className={`size-2 rounded-full ${paused ? "bg-amber-500" : "bg-red-500"}`} />
+        {formatOffset(elapsedMs)}
       </p>
       {showProviderLimit && (
         <p className="mt-1 text-ui-micro font-semibold text-amber-700 dark:text-amber-300" role="status">
@@ -267,39 +267,66 @@ export const MeetingLevelMeter = memo(function MeetingLevelMeter({
 }: {
   source: "microphone" | "system";
   paused: boolean;
-  levels: { current: Record<"microphone" | "system", number> };
+  levels: { current: ReturnType<typeof createMeetingLevels> };
 }) {
   const { t } = useI18n();
   const barRef = useRef<HTMLDivElement>(null);
+  const [status, setStatus] = useState<ReturnType<typeof readMeetingLevel>["status"]>("waiting");
   useEffect(() => {
-    let frame = 0;
+    if (paused) {
+      if (barRef.current) barRef.current.style.transform = "scaleX(0)";
+      setStatus("waiting");
+      return;
+    }
+    const started = performance.now();
     const paint = () => {
-      const value = paused ? 0 : levels.current[source];
-      if (barRef.current) {
-        barRef.current.style.transform = `scaleX(${Math.min(1, Math.max(0.02, value * 2.4))})`;
-      }
-      frame = window.requestAnimationFrame(paint);
+      const now = performance.now();
+      const { status, percent } = readMeetingLevel(levels.current[source], now);
+      if (barRef.current) barRef.current.style.transform = `scaleX(${percent / 100})`;
+      setStatus(status === "waiting" && now - started >= 3000 ? "stale" : status);
     };
-    frame = window.requestAnimationFrame(paint);
-    return () => window.cancelAnimationFrame(frame);
+    paint();
+    const timer = window.setInterval(paint, 100);
+    return () => window.clearInterval(timer);
   }, [levels, paused, source]);
+  const label = paused
+    ? t("Paused")
+    : status === "signal"
+      ? t("Signal received")
+      : status === "quiet"
+        ? t("Quiet")
+        : status === "stale"
+          ? t("No recent level")
+          : t("Waiting for audio");
   return (
-    <div className="flex min-w-0 items-center gap-3 rounded-lg border border-border/55 bg-background/35 px-3 py-2">
+    <div className="flex min-w-0 items-center gap-3 py-1">
       {source === "microphone" ? (
-        <Mic2 className="h-4 w-4 shrink-0 text-primary" />
+        <Mic2 className="h-4 w-4 shrink-0 meetings-accent-text" />
       ) : (
-        <Headphones className="h-4 w-4 shrink-0 text-primary" />
+        <Headphones className="h-4 w-4 shrink-0 meetings-accent-text" />
       )}
       <div className="min-w-0 flex-1">
-        <div className="mb-1 flex items-center justify-between text-[11px]">
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 text-xs">
           <span className="font-medium">{source === "microphone" ? t("Microphone") : t("System audio")}</span>
-          <span className="text-emerald-600 dark:text-emerald-300">{paused ? t("Paused") : t("Healthy")}</span>
+          <span
+            className={
+              paused
+                ? "text-muted-foreground"
+                : status === "signal"
+                  ? "text-emerald-700 dark:text-emerald-300"
+                  : status === "stale"
+                    ? "text-amber-700 dark:text-amber-300"
+                    : "text-muted-foreground"
+            }
+          >
+            {label}
+          </span>
         </div>
         <div className="h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
           <div
             ref={barRef}
-            className="h-full origin-left rounded-full bg-primary motion-reduce:transition-none"
-            style={{ transform: "scaleX(0.02)" }}
+            className="h-full origin-left rounded-full meetings-level-bar transition-transform duration-100 motion-reduce:transition-none"
+            style={{ transform: "scaleX(0)" }}
           />
         </div>
       </div>
@@ -364,11 +391,21 @@ export const MeetingWorkspaceTabs = memo(function MeetingWorkspaceTabs({
   const scroll = (direction: -1 | 1) => {
     scrollerRef.current?.scrollBy({ left: direction * 220, behavior: "smooth" });
   };
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    const selected = scroller?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (!scroller || !selected) return;
+    const bounds = scroller.getBoundingClientRect();
+    const tab = selected.getBoundingClientRect();
+    if (tab.left < bounds.left + 32) scroller.scrollLeft += tab.left - bounds.left - 32;
+    else if (tab.right > bounds.right - 32) scroller.scrollLeft += tab.right - bounds.right + 32;
+    updateOverflow();
+  }, [value, t, updateOverflow]);
   return (
     <div className="relative border-b border-border/60">
       <nav
         ref={scrollerRef}
-        className="flex gap-1 overflow-x-auto px-11 sm:px-12"
+        className="meetings-view-list flex gap-1 overflow-x-auto px-6"
         aria-label={t("Meeting workspace views")}
         onScroll={updateOverflow}
       >
@@ -378,7 +415,7 @@ export const MeetingWorkspaceTabs = memo(function MeetingWorkspaceTabs({
             data-testid={`meeting-workspace-tab-${view}`}
             type="button"
             onClick={() => onChange(view)}
-            className={`whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium active:scale-[0.97] ${value === view ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
+            className="meetings-view-link whitespace-nowrap px-2.5 py-3 text-[13px] font-medium text-muted-foreground transition-colors hover:text-foreground"
             aria-current={value === view ? "page" : undefined}
           >
             {t(label)}
@@ -389,7 +426,7 @@ export const MeetingWorkspaceTabs = memo(function MeetingWorkspaceTabs({
         type="button"
         onClick={() => scroll(-1)}
         disabled={!overflow.left}
-        className="absolute inset-y-0 left-0 grid w-10 place-items-center border-r border-border/50 bg-card/95 text-muted-foreground disabled:opacity-30"
+        className="meetings-view-arrow absolute inset-y-0 left-0 grid w-8 place-items-center text-muted-foreground disabled:hidden"
         aria-label={t("Previous meeting views")}
       >
         <ChevronLeft className="h-4 w-4" />
@@ -398,7 +435,7 @@ export const MeetingWorkspaceTabs = memo(function MeetingWorkspaceTabs({
         type="button"
         onClick={() => scroll(1)}
         disabled={!overflow.right}
-        className="absolute inset-y-0 right-0 grid w-10 place-items-center border-l border-border/50 bg-card/95 text-muted-foreground disabled:opacity-30"
+        className="meetings-view-arrow absolute inset-y-0 right-0 grid w-8 place-items-center text-muted-foreground disabled:hidden"
         aria-label={t("More meeting views")}
       >
         <ChevronRight className="h-4 w-4" />

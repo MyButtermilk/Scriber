@@ -53,6 +53,12 @@ class _FakeMicPrewarmManager:
             self.stop_calls += 1
         return self.active
 
+    def update_input_devices(self, devices) -> None:
+        pass
+
+    def finish_capture_without_prewarm(self) -> None:
+        self.active = False
+
     def quiesce_for_device_refresh(self) -> None:
         self.quiesce_calls += 1
         self.active = False
@@ -2113,6 +2119,41 @@ async def test_settings_round_trip_meeting_pipeline_preferences(monkeypatch, tmp
         await ctl.update_settings({"meetingTranscriptionMode": "minute_chunks"})
     assert web_api.Config.MEETING_TRANSCRIPTION_MODE == "final_only"
     ctl.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("always_on", [True, False])
+async def test_webcam_idle_policy_releases_mic_and_allows_switch_to_headset(monkeypatch, tmp_path, always_on):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", False)
+    monkeypatch.setattr(web_api.Config, "MIC_POST_RECORDING_PREWARM_SECONDS", 120)
+    monkeypatch.setattr(web_api.Config, "MIC_DEVICE", "Mikrofon (Insta360 Link)")
+    monkeypatch.setattr(web_api.Config, "FAVORITE_MIC", "")
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    manager = ctl._mic_prewarm
+    commands = []
+
+    def shell_call(command, *_args, **_kwargs):
+        commands.append(command)
+        return {"success": True, "payload": {"prewarmId": "session", "stopped": True}}
+
+    monkeypatch.setattr(manager, "_shell_call", shell_call)
+    monkeypatch.setattr(manager, "_device_selection_payload", lambda *_args, **_kwargs: {})
+    manager.update_input_devices([{"deviceId": "Mikrofon (Insta360 Link)"}, {"deviceId": "USB Headset"}])
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", always_on)
+    try:
+        assert not await ctl._sync_idle_mic_prewarm_after_settings()
+        await ctl._pause_idle_mic_prewarm_for_capture()
+        ctl._resume_idle_mic_prewarm_after_capture()
+        await ctl._run_mic_watchdog_check()
+        assert ctl._mic_post_recording_prewarm_handle is None
+        assert commands == []
+        monkeypatch.setattr(web_api.Config, "MIC_DEVICE", "USB Headset")
+        assert await ctl._sync_idle_mic_prewarm_after_settings(force_route_restart=True) is always_on
+        assert commands == (["audioPrewarmStart"] if always_on else [])
+    finally:
+        ctl.shutdown()
 
 
 @pytest.mark.asyncio
@@ -4837,9 +4878,11 @@ async def test_warm_live_start_does_not_submit_runtime_loader_to_threadpool(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("webcam", [False, True])
 async def test_cold_runtime_failure_releases_claim_and_stops_unretained_prewarm(
     monkeypatch,
     tmp_path,
+    webcam,
 ):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
@@ -4854,6 +4897,10 @@ async def test_cold_runtime_failure_releases_claim_and_stops_unretained_prewarm(
     ctl = ScriberWebController(asyncio.get_running_loop())
     manager = _FakeRustMicPrewarmManager()
     ctl._mic_prewarm = manager
+    manager.webcam_mic = webcam
+    if webcam:
+        monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", True)
+        monkeypatch.setattr(web_api.Config, "MIC_POST_RECORDING_PREWARM_SECONDS", 120)
 
     def fail_runtime_import():
         raise RuntimeError("synthetic pipeline import failure")
@@ -4944,13 +4991,15 @@ async def test_early_pipeline_failure_releases_claim_and_temporary_prewarm(
 
 
 @pytest.mark.asyncio
-async def test_explicit_stop_during_cold_start_aborts_before_provider_activation(monkeypatch):
+@pytest.mark.usefixtures("failed_session_database")
+@pytest.mark.parametrize("blocked_phase", ["prewarm", "import"])
+async def test_explicit_stop_during_cold_start_aborts_before_provider_activation(monkeypatch, blocked_phase):
     ctl = ScriberWebController(asyncio.get_running_loop())
     manager = _FakeRustMicPrewarmManager()
     ctl._mic_prewarm = manager
     _PrewarmAwarePipeline.instances.clear()
-    import_started = threading.Event()
-    finish_import = threading.Event()
+    phase_started = threading.Event()
+    finish_phase = threading.Event()
 
     monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", False, raising=False)
     monkeypatch.setattr(
@@ -4961,16 +5010,28 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
     )
     monkeypatch.setattr(web_api, "ScriberPipeline", None)
 
+    def wait_if_selected(phase):
+        if blocked_phase == phase:
+            phase_started.set()
+            assert finish_phase.wait(timeout=1.0)
+
+    resume = manager.resume_after_active_capture
+
+    def start_prewarm(**kwargs):
+        wait_if_selected("prewarm")
+        return resume(**kwargs)
+
+    monkeypatch.setattr(manager, "resume_after_active_capture", start_prewarm)
+
     def load_runtime():
         if web_api.ScriberPipeline is not None:
             return web_api.ScriberPipeline
-        import_started.set()
-        assert finish_import.wait(timeout=1.0)
+        wait_if_selected("import")
         web_api.ScriberPipeline = _PrewarmAwarePipeline
         return _PrewarmAwarePipeline
 
     with (
-        patch("src.web_api._load_scriber_pipeline_runtime", side_effect=load_runtime),
+        patch("src.web_api._load_scriber_pipeline_runtime", side_effect=load_runtime) as loader,
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
@@ -4984,7 +5045,7 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
     ):
         start_task = asyncio.create_task(ctl.start_listening())
         assert await asyncio.wait_for(
-            asyncio.to_thread(import_started.wait, 1.0),
+            asyncio.to_thread(phase_started.wait, 1.0),
             timeout=1.5,
         )
 
@@ -4998,10 +5059,12 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
         }
         assert queued_stop is not None
 
-        finish_import.set()
+        finish_phase.set()
         await asyncio.wait_for(start_task, timeout=2.0)
         await asyncio.wait_for(asyncio.shield(queued_stop), timeout=2.0)
 
+    if blocked_phase == "prewarm":
+        loader.assert_not_called()
     assert _PrewarmAwarePipeline.instances == []
     assert manager.stop_reasons == ["live_mic_cold_start_failed"]
     assert ctl._persistent_audio_claim is None

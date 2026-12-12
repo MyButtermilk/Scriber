@@ -169,18 +169,21 @@ function uploadSingleFile(
     xhr.ontimeout = () => reject(new Error(translateNow("File upload timed out")));
     xhr.onabort = () => reject(new Error(translateNow("File upload was canceled")));
     xhr.onload = () => {
-      let parsed: Partial<FileTranscribeResponse> & ApiMessageResponse;
+      let parsed: Partial<FileTranscribeResponse> & ApiMessageResponse = {};
       try {
-        parsed = JSON.parse(xhr.responseText || "{}");
+        const body = JSON.parse(xhr.responseText);
+        if (body && typeof body === "object" && !Array.isArray(body)) parsed = body;
       } catch {
-        parsed = {};
+        // A non-JSON response must still settle the request and free its slot.
       }
-      if (xhr.status >= 200 && xhr.status < 300 && typeof parsed.id === "string" && parsed.id) {
+      const success = xhr.status >= 200 && xhr.status < 300;
+      if (success && typeof parsed.id === "string" && parsed.id.trim()) {
         resolve(parsed as FileTranscribeResponse);
       } else {
+        const message = typeof parsed.message === "string" ? parsed.message.trim() : "";
         reject(
           new FileUploadError(
-            parsed.message ? translateNow(parsed.message) : xhr.statusText || translateNow("Upload failed"),
+            message ? translateNow(message) : (!success && xhr.statusText) || translateNow("Upload failed"),
             uploadCorrelationId(parsed.correlationId) ||
               uploadCorrelationId(xhr.getResponseHeader("X-Scriber-Correlation-Id")),
           ),

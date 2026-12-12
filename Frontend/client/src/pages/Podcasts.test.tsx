@@ -232,6 +232,39 @@ describe("Podcasts", () => {
     expect(container.querySelector("audio")).toBeNull();
   });
 
+  it("only links to admitted transcripts while preserving the failed download reference", async () => {
+    const downloading = episode({ status: "downloading", transcriptId: "a".repeat(32) });
+    const failed = episode({
+      id: "c".repeat(32),
+      status: "failed",
+      failureKind: "download",
+      error: "The podcast host is currently unavailable. Try again later.",
+      transcriptId: "d".repeat(32),
+    });
+    const summaryFailed = episode({
+      id: "e".repeat(32),
+      status: "failed",
+      failureKind: "summary",
+      transcriptId: "f".repeat(32),
+    });
+    const missing = episode({
+      id: "1".repeat(32),
+      status: "failed",
+      failureKind: "transcription",
+      error: "The linked transcript is unavailable. Retry this episode to create it again.",
+      transcriptId: "2".repeat(32),
+    });
+    request.mockResolvedValue({
+      json: async () => ({ items: [downloading, failed, summaryFailed, missing], total: 4 }),
+    });
+    mount([subscription()]);
+    expect(await screen.findByText(`Reference: ${failed.transcriptId}`)).toBeVisible();
+    expect(screen.getByRole("link", { name: "Open transcript" })).toHaveAttribute(
+      "href",
+      `/transcript/${summaryFailed.transcriptId}`,
+    );
+  });
+
   it("explains background scope and provider costs through an accessible info control", async () => {
     mount();
     await screen.findByText("Your next good listen starts here");
@@ -283,6 +316,26 @@ describe("Podcasts", () => {
     } finally {
       visibility.mockRestore();
     }
+  });
+
+  it("does not show or post a stale New marker after switching away and back", async () => {
+    const first = subscription({ newCount: 1 });
+    const other = subscription({ id: "c".repeat(32), title: "Other podcast" });
+    const fresh = episode({ isNew: true });
+    request.mockImplementation(async (_method: string, path: string) => ({
+      json: async () => (path.includes(first.id) ? { items: [fresh], total: 1 } : { items: [], total: 0 }),
+    }));
+    mount([first, other]);
+    expect(await screen.findByText("New")).toBeVisible();
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith("POST", "/api/podcasts/episodes/seen", { ids: [fresh.id] }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Other podcast/ }));
+    await screen.findByText(/No audio episodes are available/);
+    fireEvent.click(screen.getByRole("button", { name: /Thoughtful conversations/ }));
+    await screen.findByText(fresh.title);
+    expect(screen.queryByText("New")).toBeNull();
+    expect(request.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
   });
 
   it("filters to unread episodes and marks one as read from its options", async () => {
@@ -338,8 +391,8 @@ describe("Podcasts", () => {
     expect(await screen.findByText(/You're all caught up/)).toBeVisible();
   });
 
-  it("counts playing the downloaded audio as listening once", async () => {
-    const ready = episode({ status: "completed", transcriptId: "d".repeat(32), downloadedBytes: 500, isUnread: true });
+  it("does not mark a failed stream as listened before playback starts", async () => {
+    const ready = episode({ status: "completed", transcriptId: "d".repeat(32), isUnread: true });
     request.mockImplementation(async (_method: string, path: string) => ({
       json: async () => (path.includes("/episodes?") ? { items: [ready], total: 1 } : { ok: true }),
     }));
@@ -347,9 +400,28 @@ describe("Podcasts", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
     const audio = container.querySelector("audio")!;
     fireEvent.play(audio);
+    fireEvent.error(audio);
+    await screen.findByText("Not read or listened");
+    expect(request.mock.calls.filter(([method]) => method === "PATCH")).toHaveLength(0);
+  });
+
+  it("marks the actual stream once even after buffering and resuming", async () => {
+    const ready = episode({ status: "completed", transcriptId: "d".repeat(32), downloadedBytes: 500, isUnread: true });
+    request.mockImplementation(async (_method: string, path: string) => ({
+      json: async () => (path.includes("/episodes?") ? { items: [ready], total: 1 } : { ok: true }),
+    }));
+    const { container } = mount([subscription({ unreadCount: 1, attentionCount: 1 })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
+    const audio = container.querySelector("audio")!;
+    fireEvent.playing(audio);
+    fireEvent.playing(audio);
     await waitFor(() =>
       expect(request).toHaveBeenCalledWith("PATCH", `/api/podcasts/episodes/${ready.id}`, { played: true }),
     );
+    await waitFor(() => expect(request.mock.calls.filter(([method]) => method === "GET")).toHaveLength(2));
+    fireEvent.playing(audio);
+    await screen.findByText("Understanding tomorrow");
+    expect(request.mock.calls.filter(([method]) => method === "PATCH")).toHaveLength(1);
   });
 
   it("keeps an episode and its player open after listening moved it out of the unread view", async () => {
@@ -369,7 +441,7 @@ describe("Podcasts", () => {
     const { container } = mount([subscription({ unreadCount: 1, attentionCount: 1 })]);
     fireEvent.click(await screen.findByRole("button", { name: "Still open (1)" }));
     fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
-    fireEvent.play(container.querySelector("audio")!);
+    fireEvent.playing(container.querySelector("audio")!);
     await waitFor(() =>
       expect(request).toHaveBeenCalledWith(
         "GET",
@@ -388,6 +460,54 @@ describe("Podcasts", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close player" }));
     expect(await screen.findByText(/You're all caught up/)).toBeVisible();
+  });
+
+  it("returns to the preceding unread page after its last episode leaves the filter", async () => {
+    const first = episode({ title: "Earlier page", status: "completed", isUnread: true });
+    const last = episode({ id: "c".repeat(32), title: "Last page", status: "completed", isUnread: true });
+    let read = false;
+    request.mockImplementation(async (method: string, path: string) => {
+      if (method === "PATCH") read = true;
+      return {
+        json: async () =>
+          path.includes("/episodes?")
+            ? { items: path.includes("offset=50") ? (read ? [] : [last]) : [first], total: read ? 50 : 51 }
+            : { ok: true },
+      };
+    });
+    mount([subscription({ unreadCount: 51, attentionCount: 51 })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Still open (51)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
+    await screen.findByText("Last page");
+    fireEvent.keyDown(screen.getByRole("button", { name: "Episode options" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Mark as read" }));
+    expect(await screen.findByText("Earlier page")).toBeVisible();
+    expect(screen.queryByText(/You're all caught up/)).toBeNull();
+  });
+
+  it("does not carry the unread filter or another show's player into a new subscription", async () => {
+    const first = subscription({ unreadCount: 1, attentionCount: 1 });
+    const added = subscription({ id: "e".repeat(32), title: "New show", feedUrl: "https://example.com/new" });
+    const oldEpisode = episode({ status: "completed", isUnread: true });
+    const newEpisode = episode({ id: "c".repeat(32), title: "First episode of new show" });
+    request.mockImplementation(async (method: string, path: string) => ({
+      json: async () => {
+        if (method === "POST") return { id: added.id };
+        if (path.includes(added.id)) return { items: path.includes("view=unread") ? [] : [newEpisode], total: 1 };
+        return { items: [oldEpisode], total: 1 };
+      },
+    }));
+    const { container } = mount([first, added]);
+    fireEvent.click(await screen.findByRole("button", { name: "Still open (1)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Listen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Podcast RSS feed URL" }), {
+      target: { value: added.feedUrl },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
+    expect(await screen.findByText(newEpisode.title)).toBeVisible();
+    expect(screen.queryByText(oldEpisode.title)).toBeNull();
+    expect(container.querySelector("audio")).toBeNull();
   });
 
   it("marks a whole podcast as read", async () => {

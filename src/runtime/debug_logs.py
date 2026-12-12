@@ -91,6 +91,7 @@ _PUBLIC_NUMERIC_META_KEY_RE = re.compile(r"(?:_ms|Ms|_count|Count|_chars|Chars|_
 _CORRELATION_ID_RE = re.compile(r"(?:tr_)?([0-9a-f]{32})")
 _WORKFLOW_ID_RE = re.compile(r"[0-9a-f]{32}")
 _PUBLIC_LINK_ID_KEYS = ("episode_id", "subscription_id", "job_id", "transcript_id")
+_PUBLIC_META_GROUPS = {"audio_start", "error_causes", "nested"}
 _MAX_PUBLIC_META_DEPTH = 4
 # Keep the interactive console light even when it opens an older structured log
 # whose ``meta`` still contains an O(n²) timing matrix. The complete record stays
@@ -189,15 +190,20 @@ def _read_entries(path: Path, *, stat: Any, start_offset: int, limit: int) -> tu
             return cached[1], cached[2]
 
     text, truncated = _read_tail(path, start_offset=start_offset)
-    lines = text.splitlines()
-    truncated = truncated or len(lines) > limit
-    start_line = max(1, len(lines) - limit + 1)
+    # JSON strings can contain literal Unicode line separators. Only LF
+    # delimits JSONL records, including on Windows (strip removes the CR).
+    lines = text.removesuffix("\n").split("\n") if path.suffix.lower() == ".jsonl" else text.splitlines()
+    recent: list[DebugLogEntry] = []
+    for index in range(len(lines) - 1, -1, -1):
+        entry = _parse_log_line(lines[index], source=path.name, line_number=index + 1)
+        if entry is None:
+            continue
+        recent.append(entry)
+        if len(recent) == limit:
+            truncated = truncated or index > 0
+            break
     entries = _resolve_time_only_timestamps(
-        tuple(
-            entry
-            for offset, line in enumerate(lines[-limit:])
-            if (entry := _parse_log_line(line, source=path.name, line_number=start_line + offset)) is not None
-        ),
+        tuple(reversed(recent)),
         fallback_timestamp_ms=stat.st_mtime * 1000.0,
     )
     # If a writer changed the file while it was read, return this bounded view
@@ -297,13 +303,14 @@ def _parse_log_line(line: str, *, source: str, line_number: int) -> DebugLogEntr
     if not raw_line:
         return None
 
-    if source.endswith(".jsonl") or raw_line.startswith("{"):
+    is_jsonl = source.lower().endswith(".jsonl")
+    if is_jsonl or raw_line.startswith("{"):
         # Decode before projecting/redacting: redacting serialized text can
         # miss escaped credentials or invalidate JSON containing quoted paths.
-        parsed = _parse_json_log_line(raw_line, source=source, line_number=line_number)
-        if parsed is not None:
-            return parsed
-        if source.endswith(".jsonl"):
+        payload = _decode_log_object(raw_line)
+        if payload is not None:
+            return _project_log_object(payload, source=source, line_number=line_number)
+        if is_jsonl:
             # A partial write/tail or corrupt structured record is not a safe
             # plain-text event: its extras may contain private transcript data.
             return None
@@ -327,7 +334,7 @@ def _parse_log_line(line: str, *, source: str, line_number: int) -> DebugLogEntr
             source=source,
             line=line_number,
             level=_infer_level(text),
-            timestamp_ms=_safe_int(shell.group("timestamp_ms")),
+            timestamp_ms=_timestamp_ms(shell.group("timestamp_ms")),
             message=text,
         )
 
@@ -339,48 +346,49 @@ def _parse_log_line(line: str, *, source: str, line_number: int) -> DebugLogEntr
     )
 
 
-def _parse_json_log_line(message: str, *, source: str, line_number: int) -> DebugLogEntry | None:
+def _decode_log_object(message: str) -> dict[str, Any] | None:
     try:
         payload = json.loads(message)
-    except Exception:
+    except ValueError, RecursionError:
+        # Includes invalid JSON, oversized integers and excessive nesting.
         return None
-    if not isinstance(payload, dict):
-        return None
+    return payload if isinstance(payload, dict) else None
 
+
+def _log_text(value: Any) -> str:
+    # Never stringify a container: its children have not been allowlisted.
+    return redact_text(value).strip() if isinstance(value, str) else ""
+
+
+def _project_log_object(payload: dict[str, Any], *, source: str, line_number: int) -> DebugLogEntry:
     record = payload.get("record")
     if isinstance(record, dict):
-        # Only decoded, redacted values may enter the public projection/cache.
-        text = redact_text(str(record.get("message") or "")).strip()
+        text = _log_text(record.get("message"))
         level_data = record.get("level")
-        level_name = ""
-        if isinstance(level_data, dict):
-            level_name = str(level_data.get("name") or "")
+        level = level_data.get("name") if isinstance(level_data, dict) else None
         time_data = record.get("time")
         timestamp = None
         if isinstance(time_data, dict):
-            timestamp = redact_text(str(time_data.get("repr") or time_data.get("timestamp") or "")) or None
+            timestamp = _log_text(time_data.get("repr")) or _timestamp_text(time_data.get("timestamp"))
+        timestamp_ms = None
         extra = record.get("extra")
-        component = redact_text(str(extra.get("component") or "")) if isinstance(extra, dict) else ""
-        return DebugLogEntry(
-            source=source,
-            line=line_number,
-            level=_normalize_level(level_name or _infer_level(text)),
-            timestamp=timestamp,
-            component=component or None,
-            context=_public_log_context(extra),
-            message=text or "Structured diagnostic event",
-        )
+    else:
+        text = _log_text(payload.get("message")) or _log_text(payload.get("event"))
+        level = payload.get("level")
+        timestamp = _timestamp_text(payload.get("timestamp"))
+        timestamp_ms = _timestamp_ms(payload.get("timestampMs"))
+        extra = payload
 
-    text = redact_text(str(payload.get("message") or payload.get("event") or "Structured diagnostic event")).strip()
+    component = _log_text(extra.get("component")) if isinstance(extra, dict) else ""
     return DebugLogEntry(
         source=source,
         line=line_number,
-        level=_normalize_level(str(payload.get("level") or _infer_level(text))),
-        timestamp=redact_text(str(payload.get("timestamp") or "")) or None,
-        timestamp_ms=_safe_int(payload.get("timestampMs")),
-        component=redact_text(str(payload.get("component") or "")) or None,
-        context=_public_log_context(payload),
-        message=text,
+        level=_normalize_level(level) if isinstance(level, str) and level else _infer_level(text),
+        timestamp=timestamp,
+        timestamp_ms=timestamp_ms,
+        component=component or None,
+        context=_public_log_context(extra),
+        message=text or "Structured diagnostic event",
     )
 
 
@@ -448,6 +456,9 @@ def _public_meta_value(
         return value if _is_workflow_id(value) else None
 
     if isinstance(value, dict):
+        # A safe leaf name does not authorize its parent or its siblings.
+        if key is not None and key not in _PUBLIC_META_GROUPS:
+            return None
         public: dict[str, Any] = {}
         for raw_key, raw_value in value.items():
             if budget[0] <= 0:
@@ -467,6 +478,8 @@ def _public_meta_value(
         return public or None
 
     if isinstance(value, (list, tuple)):
+        if key not in {"error_causes", "error_stack"}:
+            return None
         public_items: list[Any] = []
         for item in value[:64]:
             if budget[0] <= 0:
@@ -502,7 +515,12 @@ def _is_public_meta_key(key: str, value: Any) -> bool:
 
 
 def _is_finite_number(value: Any) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _infer_level(message: str) -> str:
@@ -530,11 +548,19 @@ def _normalize_level(level: str) -> str:
     return "INFO"
 
 
-def _safe_int(value: Any) -> int | None:
-    try:
-        return int(value)
-    except Exception:
+def _timestamp_text(value: Any) -> str | None:
+    return str(value) if _is_finite_number(value) else _log_text(value) or None
+
+
+def _timestamp_ms(value: Any) -> int | None:
+    if isinstance(value, bool):
         return None
+    try:
+        milliseconds = int(value)
+    except TypeError, ValueError, OverflowError:
+        return None
+    # Restrict to the range representable by the console's JavaScript Date.
+    return milliseconds if abs(milliseconds) <= 8_640_000_000_000_000 else None
 
 
 def _resolve_time_only_timestamps(
@@ -614,7 +640,7 @@ def _entry_sort_value(entry: DebugLogEntry, fallback_timestamp_ms: float) -> flo
         normalized = timestamp.replace("Z", "+00:00")
         try:
             return datetime.fromisoformat(normalized).timestamp() * 1000.0
-        except ValueError:
+        except ValueError, OSError, OverflowError:
             pass
 
         time_match = _TIME_ONLY_RE.match(timestamp)

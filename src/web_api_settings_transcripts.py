@@ -610,9 +610,18 @@ class _WebApiSettingsTranscriptsMixin:
 
         from src.summarization import summarize_text
 
-        view = await self.transcript_view(transcript_id)
+        # A concurrent request can finish a paid generation while this one
+        # is still loading an evicted transcript. Reserve the read first.
+        # Auto-summary retains priority while File/YouTube are completing.
+        if self._summary_running(transcript_id):
+            return SummaryOutcome(kind="already_running")
+        self._summary_reads.add(transcript_id)
+        try:
+            view = await self.transcript_view(transcript_id)
+        finally:
+            self._summary_reads.discard(transcript_id)
         record = self._get_history_record(transcript_id)
-        if view is None:
+        if view is None or self.transcript_was_deleted(transcript_id):
             return SummaryOutcome(kind="not_found")
 
         if not view.content.strip():
@@ -621,17 +630,23 @@ class _WebApiSettingsTranscriptsMixin:
             return SummaryOutcome(kind="not_completed")
 
         summary_task = asyncio.current_task()
-        if summary_task is None or not self._register_summary_task(transcript_id, summary_task):
+        # The finally below releases this call. A persistent podcast worker
+        # must not accumulate one done callback for every processed episode.
+        if summary_task is None or not self._register_summary_task(
+            transcript_id, summary_task, unregister_on_done=False
+        ):
             return SummaryOutcome(kind="already_running")
 
-        async def persist_detached_failure(error: str) -> None:
+        async def persist_detached_failure(error: str, *, reason: str = "summary_failed") -> None:
             try:
-                await asyncio.to_thread(
+                updated = await asyncio.to_thread(
                     _wa().db.update_transcript_summary_state,
                     transcript_id,
                     status="failed",
                     error=error,
                 )
+                if updated:
+                    await self._broadcast_history_updated(reason=reason)
             except Exception as persist_error:
                 _wa().logger.error(
                     "Failed to persist summary failure state for {}: {}",
@@ -660,6 +675,7 @@ class _WebApiSettingsTranscriptsMixin:
                 )
                 if not updated:
                     return SummaryOutcome(kind="not_found")
+                await self._broadcast_history_updated(reason="summary_pending")
 
             model = getattr(_wa().Config, "SUMMARIZATION_MODEL", "") or _wa().Config.DEFAULT_SUMMARIZATION_MODEL
             summary = await summarize_text(view.content, model, duration=view.duration)
@@ -682,6 +698,7 @@ class _WebApiSettingsTranscriptsMixin:
                 updated = await asyncio.to_thread(_wa().db.update_transcript_summary, transcript_id, summary)
                 if not updated:
                     return SummaryOutcome(kind="not_found")
+                await self._broadcast_history_updated(reason="summary_completed")
                 _wa().logger.info(f"Summarized transcript: {transcript_id} ({len(summary)} chars)")
             return SummaryOutcome(kind="completed", summary=summary)
         except asyncio.CancelledError:
@@ -690,7 +707,7 @@ class _WebApiSettingsTranscriptsMixin:
                 await self._save_transcript_summary_state_async(record)
                 await self._broadcast_history_updated(record=record, reason="summary_canceled")
             else:
-                await persist_detached_failure("Summary canceled")
+                await persist_detached_failure("Summary canceled", reason="summary_canceled")
             raise
         except ValueError as exc:
             await mark_failed(exc)
@@ -915,6 +932,12 @@ class _WebApiSettingsTranscriptsMixin:
     async def transcript_for_tray_copy(self, transcript_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._transcript_artifacts.read_for_tray_copy, transcript_id)
 
+    def _include_summary_owner(self, item: dict[str, Any]) -> None:
+        # Pending is durable, the worker is process-local. A restart can
+        # leave a retryable summary behind in both history and detail.
+        if item.get("summaryStatus") == "pending":
+            item["summaryRunning"] = self._summary_running(item["id"])
+
     async def list_transcripts(
         self,
         *,
@@ -995,6 +1018,8 @@ class _WebApiSettingsTranscriptsMixin:
                 limit=remaining,
             )
             items = live_slice + db_result.get("items", [])
+            for item in items:
+                self._include_summary_owner(item)
             total = live_count + int(db_result.get("total", 0))
             return {
                 "items": items,
@@ -1031,6 +1056,8 @@ class _WebApiSettingsTranscriptsMixin:
             exclude_ids=tuple(rec.id for rec in active_records if rec.id),
         )
         items = active_slice + list(db_result.get("items", []))
+        for item in items:
+            self._include_summary_owner(item)
         total = active_count + int(db_result.get("total", 0))
         return {
             "items": items,
@@ -1098,4 +1125,5 @@ class _WebApiSettingsTranscriptsMixin:
                 result["diarizationFallback"], result["chunkBoundaryWarnings"] = await asyncio.to_thread(
                     completion_evidence
                 )
+            self._include_summary_owner(result)
         return result

@@ -68,6 +68,7 @@ import {
 } from "@/lib/podcast-types";
 
 const LIBRARY_KEY = PODCAST_LIBRARY_KEY;
+const EPISODES_PER_PAGE = 50;
 
 /** Only a page the user can see may mark episodes as seen. */
 function usePageVisible(): boolean {
@@ -140,6 +141,7 @@ export default function Podcasts() {
   // Episodes stay marked "New" for this visit after the server records them as seen.
   const [newThisVisit, setNewThisVisit] = useState<ReadonlySet<string>>(() => new Set());
   const seenRequestedRef = useRef<Set<string>>(new Set());
+  const pendingPlayed = useRef(new Set<string>());
   const pageVisible = usePageVisible();
   const requestedSubscription = new URLSearchParams(useSearch()).get("subscription") ?? "";
   const [, navigate] = useLocation();
@@ -186,6 +188,15 @@ export default function Podcasts() {
   }, [selected?.id]);
 
   useEffect(() => {
+    // Reading or playing the last item can remove an entire unread page.
+    // Keep an active stream mounted until the listener closes it.
+    const total = episodes.data?.total;
+    if (!player && total !== undefined && offset > 0 && offset >= total) {
+      setOffset(Math.floor(Math.max(0, total - 1) / EPISODES_PER_PAGE) * EPISODES_PER_PAGE);
+    }
+  }, [episodes.data?.total, offset, player]);
+
+  useEffect(() => {
     if (!pageVisible) return;
     const unseen = (episodes.data?.items ?? [])
       .filter((episode) => episode.isNew && !seenRequestedRef.current.has(episode.id))
@@ -194,12 +205,22 @@ export default function Podcasts() {
     for (const id of unseen) seenRequestedRef.current.add(id);
     setNewThisVisit((previous) => new Set([...previous, ...unseen]));
     void apiRequest("POST", "/api/podcasts/episodes/seen", { ids: unseen })
-      .then(() => queryClient.invalidateQueries({ queryKey: LIBRARY_KEY }))
+      .then(() => {
+        // Only this visit keeps its badge. Cached pages must reflect the
+        // confirmed update when the user switches subscriptions and returns.
+        const marked = new Set(unseen);
+        queryClient.setQueriesData<PodcastEpisodePage>({ queryKey: [PODCAST_EPISODES_KEY, selected?.id] }, (page) =>
+          page?.items.some((item) => item.isNew && marked.has(item.id))
+            ? { ...page, items: page.items.map((item) => (marked.has(item.id) ? { ...item, isNew: false } : item)) }
+            : undefined,
+        );
+        return queryClient.invalidateQueries({ queryKey: LIBRARY_KEY });
+      })
       .catch(() => {
         // The episodes stay new on the server and are marked again next time.
         for (const id of unseen) seenRequestedRef.current.delete(id);
       });
-  }, [episodes.data, pageVisible, queryClient]);
+  }, [episodes.data, pageVisible, queryClient, selected?.id]);
   const search = useQuery<{ items: PodcastSearchResult[] }>({
     queryKey: ["/api/podcasts/search", submittedSearch],
     queryFn: async () =>
@@ -232,6 +253,9 @@ export default function Podcasts() {
       );
       refreshData();
     },
+    onSettled: (_result, _error, { id, body }) => {
+      if (body.played) pendingPlayed.current.delete(id);
+    },
     onError: showActionError,
   });
   const listedEpisodes = episodes.data?.items ?? [];
@@ -240,7 +264,15 @@ export default function Podcasts() {
       ? [...listedEpisodes.slice(0, player.index), player.episode, ...listedEpisodes.slice(player.index)]
       : listedEpisodes;
   const markPlayed = (episode: PodcastEpisode) => {
-    if (!episode.playedAt && !progress.isPending) progress.mutate({ id: episode.id, body: { played: true } });
+    if (episode.playedAt || player?.episode.playedAt || pendingPlayed.current.has(episode.id)) return;
+    pendingPlayed.current.add(episode.id);
+    progress.mutate({ id: episode.id, body: { played: true } });
+  };
+  const selectedChange = (id: string) => {
+    setSelectedId(id);
+    setOffset(0);
+    setView("all");
+    setPlayer(null);
   };
   const mutation = useMutation({
     mutationFn: async ({ method, path, body }: { method: string; path: string; body?: unknown }) => {
@@ -248,15 +280,12 @@ export default function Podcasts() {
     },
     onSuccess: (result, variables) => {
       if (result.id) {
-        setSelectedId(result.id);
-        setOffset(0);
+        selectedChange(result.id);
         setShowFeed(false);
         setFeedUrl("");
       }
       if (variables.method === "DELETE" && variables.path.includes("/subscriptions/")) {
-        setSelectedId("");
-        setOffset(0);
-        setPlayer(null);
+        selectedChange("");
       }
       refreshData();
     },
@@ -268,12 +297,6 @@ export default function Podcasts() {
   const searchSubmit = (event: FormEvent) => {
     event.preventDefault();
     setSubmittedSearch(searchText.trim());
-  };
-  const selectedChange = (id: string) => {
-    setSelectedId(id);
-    setOffset(0);
-    setView("all");
-    setPlayer(null);
   };
   const viewChange = (next: PodcastEpisodeView) => {
     setView(next);
@@ -302,6 +325,17 @@ export default function Podcasts() {
     const isNew = episode.isNew || newThisVisit.has(episode.id);
     const canMarkRead = episode.status === "completed" || Boolean(episode.readAt || episode.playedAt);
     const failure = podcastFailureKind(episode);
+    // The attempt ID is reserved before download, before there is a transcript
+    // to open. Keep it as a support reference even on pre-admission failures.
+    const canOpenTranscript =
+      episode.transcriptId &&
+      (episode.status === "transcribing" ||
+        episode.status === "summarizing" ||
+        episode.status === "completed" ||
+        failure === "summary" ||
+        failure === "processing" ||
+        (failure === "transcription" &&
+          episode.error !== "The linked transcript is unavailable. Retry this episode to create it again."));
     return (
       <article
         key={episode.id}
@@ -385,7 +419,7 @@ export default function Podcasts() {
               </p>
             )}
             <div className="flex flex-wrap items-center gap-1 pt-1">
-              {episode.transcriptId && (
+              {canOpenTranscript && (
                 <Button variant="ghost" size="sm" className="h-8 gap-1.5 px-2 text-xs" asChild>
                   <Link href={`/transcript/${episode.transcriptId}`}>
                     {t("Open transcript")}
@@ -482,7 +516,7 @@ export default function Podcasts() {
                 }
                 className="mt-3 h-10 w-full max-w-lg"
                 aria-label={episode.title}
-                onPlay={() => markPlayed(episode)}
+                onPlaying={() => markPlayed(episode)}
               />
             )}
           </div>
@@ -918,7 +952,7 @@ export default function Podcasts() {
                   : t("No audio episodes are available in this feed yet.")}
               </p>
             )}
-            {(episodes.data?.total ?? 0) > 50 && (
+            {(offset > 0 || (episodes.data?.total ?? 0) > EPISODES_PER_PAGE) && (
               <div className="flex items-center justify-between border-t border-border py-4">
                 <span className="text-xs text-muted-foreground">
                   {t("{{count}} episodes", { count: formatNumber(episodes.data?.total ?? 0) })}
@@ -930,7 +964,7 @@ export default function Podcasts() {
                     className="h-8 w-8"
                     disabled={offset === 0}
                     onClick={() => {
-                      setOffset(Math.max(0, offset - 50));
+                      setOffset(Math.max(0, offset - EPISODES_PER_PAGE));
                       setPlayer(null);
                     }}
                     aria-label={t("Previous page")}
@@ -941,9 +975,9 @@ export default function Podcasts() {
                     size="icon"
                     variant="outline"
                     className="h-8 w-8"
-                    disabled={offset + 50 >= (episodes.data?.total ?? 0)}
+                    disabled={offset + EPISODES_PER_PAGE >= (episodes.data?.total ?? 0)}
                     onClick={() => {
-                      setOffset(offset + 50);
+                      setOffset(offset + EPISODES_PER_PAGE);
                       setPlayer(null);
                     }}
                     aria-label={t("Next page")}

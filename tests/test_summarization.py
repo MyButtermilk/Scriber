@@ -1110,6 +1110,73 @@ async def test_live_mic_does_not_report_failed_fallback_as_used(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize(
+    ("model", "provider", "credential"),
+    [
+        ("openai/gpt-oss-120b:cerebras", "openrouter", "OPENROUTER_API_KEY"),
+        ("gemini-flash-latest", "gemini", "GOOGLE_API_KEY"),
+        ("muse-spark-1.3", "meta", "MODEL_API_KEY"),
+        ("cerebras/gemma-4-31b", "cerebras", "CEREBRAS_API_KEY"),
+    ],
+)
+async def test_live_mic_uses_existing_lease_and_timeout_without_payload_replay(
+    monkeypatch: pytest.MonkeyPatch, model: str, provider: str, credential: str, interrupted: bool
+):
+    events: list[str] = []
+
+    class Transport:
+        @asynccontextmanager
+        async def borrow(self):
+            events.append("borrow")
+            try:
+                yield self
+            finally:
+                events.append("release")
+
+        async def session_view(self, *, provider):
+            events.append(provider)
+            return self
+
+        @asynccontextmanager
+        async def post(self, _url, *, timeout, **_kwargs):
+            events.append("post")
+            assert timeout.total == summarization._summary_timeout_seconds()
+            yield self
+
+        status = 200
+
+        async def text(self):
+            if interrupted:
+                raise ClientPayloadError("private response fragment")
+            if provider == "gemini":
+                return json.dumps({"candidates": [{"content": {"parts": [{"text": "cleaned"}]}}]})
+            return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "cleaned"}}]})
+
+    def unexpected_session(**_kwargs):
+        pytest.fail("Live Mic must use the active transport lease")
+
+    monkeypatch.setattr("aiohttp.ClientSession", unexpected_session)
+    monkeypatch.setattr(summarization.Config, credential, "test-key")
+    monkeypatch.setenv("SCRIBER_SUMMARY_FALLBACK_TO_OPENROUTER", "0")
+
+    request = summarization.generate_live_mic_text(
+        "clean this dictation",
+        model,
+        max_output_tokens=768,
+        provider_http_transport=Transport(),  # type: ignore[arg-type]
+    )
+    if interrupted:
+        with pytest.raises(summarization.ProviderTransportError) as error:
+            await request
+        assert "private response fragment" not in str(error.value)
+    else:
+        assert await request == "cleaned"
+    assert events == ["borrow", provider, "post", "release"]
+    assert summarization._live_mic_provider_http_transport_override.get() is None
+
+
+@pytest.mark.asyncio
 async def test_live_mic_openrouter_borrows_bounded_session_without_closing_it(monkeypatch: pytest.MonkeyPatch):
     borrowed = object()
     providers: list[str] = []

@@ -78,6 +78,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   per-file byte ceiling; its 10-GB stored-file quota is not an upload limit.
   Keep local ingestion bounds distinct from these provider limits. See the
   dated official-source table in `docs/ARCHITECTURE.md` before changing them.
+  File selection follows `src/api/upload_policy.py` and checks the raw audio
+  limit only for audio inputs. Show individual rejections in mixed batches.
+  Every upload must release its queue slot, including malformed responses.
+  A successful admission requires a nonempty transcript ID.
   Preserve fitting files intact. Necessary audio parts retain a versioned
   original-time manifest and short overlap, prefer locally detected pauses,
   and are individually size/duration checked before HTTP.
@@ -312,7 +316,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   summary routing. The complete primary/fallback route holds one provider-HTTP
   transport lease: shutdown seals new work immediately but the last active
   borrower owns cancellation-safe session closure, so it cannot close the pool
-  between primary and fallback. `SCRIBER_LIVE_POST_PROCESSING_TIMEOUT_SEC` may
+  between primary and fallback. OpenRouter, Cerebras, Gemini and Meta use that
+  lease when available and keep their per-request timeouts. Cloud adapter
+  imports can overlap recording without starting a generation.
+  `SCRIBER_LIVE_POST_PROCESSING_TIMEOUT_SEC` may
   tune the deadline from 0.05 to 30 seconds for diagnostics. A provider failure
   or deadline expiry retains and inserts the raw transcript immediately.
   Only a successfully accepted cloud fallback may request the authenticated
@@ -353,9 +360,13 @@ Validate accepted authentication with a real download before reporting sign-in r
   up to 10,000 terms for 2.5 and 200 for 2.
 - Azure MAI upload preparation is latency-first: existing MP3 uploads directly,
   non-MP3 inputs are transcoded to mono 64k MP3, and live PCM buffers are encoded
-  to MP3 before upload. The shipped control remains post-stop FFmpeg MP3;
-  capture-time FFmpeg MP3 is production-safe but default-off after its mixed
-  canonical A/B result. Do not restore WAV upload without measured provider need.
+  to MP3 before upload. The Live Mic controller enables capture-time encoding
+  by default with a post-stop PCM fallback before upload. Standalone services
+  and the replay control default to post-stop encoding. Live Mic can send a
+  rewound, in-memory MP3 spool up to 2 MiB as a known-size multipart payload.
+  Stream larger or disk-backed spools and preserve the original source for
+  replay transports. Keep the pool's connection deadlines separate from the
+  overall response budget. Do not restore WAV upload without measured provider need.
 - `openrouter_stt` is the separate active OpenRouter route for Microsoft
   MAI-Transcribe-2.5. Keep its exact model fixed to
   `microsoft/mai-transcribe-2.5`, reuse the existing `OPENROUTER_API_KEY` used
@@ -526,6 +537,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   default. Keep `youtubePreferCaptions` persistent in writable runtime settings,
   fall back to provider audio transcription when captions are unavailable, and
   do not expose the preference as an inline control on the YouTube page.
+  Resolve the video ID from the selected YouTube host and path or a single
+  watch query parameter. Discard results from superseded searches. Serialize
+  manual starts, history retries and browser imports. Keep a pending browser
+  handoff until it can start, and preserve the current page on late responses.
 - Standard YouTube builds pin `yt-dlp[default]==2026.8.19` with matching
   `yt-dlp-ejs==0.8.0` and the locked QuickJS-ng `0.15.0` engine behind
   `scriber-quickjs-wrapper`. Stage `qjs.exe`, `qjs-engine.exe`,

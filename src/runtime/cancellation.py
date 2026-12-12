@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ async def _observe_completion(
     worker: asyncio.Future[Any],
     *,
     failure_during_cancellation_message: str,
+    cancel_requested: threading.Event | None = None,
 ) -> tuple[Any, asyncio.CancelledError | None]:
     """Observe *worker* without creating a cancelable proxy for its result.
 
@@ -56,6 +58,8 @@ async def _observe_completion(
             # ``Task.cancel`` more than once. Keep observing until the durable
             # or ownership-changing boundary has really completed.
             pending_cancel = exc
+            if cancel_requested is not None:
+                cancel_requested.set()
 
     try:
         result = worker.result()
@@ -97,6 +101,8 @@ async def to_thread_cancellation_barrier(function: Callable[..., Any], *args: An
 
 async def await_with_delayed_cancellation(
     awaitable: Awaitable[Any],
+    *,
+    cancel_requested: threading.Event | None = None,
 ) -> tuple[Any, asyncio.CancelledError | None]:
     """Finish an ownership-changing await before delivering cancellation.
 
@@ -106,6 +112,8 @@ async def await_with_delayed_cancellation(
     helper observes the worker to completion and returns the pending
     ``CancelledError`` beside its result.  The caller can first record resource
     ownership, then re-raise cancellation through its normal cleanup path.
+    The optional event lets a multi-stage worker skip further work while
+    still finishing any ownership change already in flight.
     """
 
     # ``Awaitable`` includes both coroutine objects and already scheduled
@@ -115,5 +123,6 @@ async def await_with_delayed_cancellation(
     result, pending_cancel = await _observe_completion(
         worker,
         failure_during_cancellation_message=("Ownership-changing await failed while its caller was canceling"),
+        cancel_requested=cancel_requested,
     )
     return result, pending_cancel

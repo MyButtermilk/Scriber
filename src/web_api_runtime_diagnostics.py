@@ -22,6 +22,39 @@ from src.runtime.env_values import env_int
 from src.runtime.shell_ipc import diagnostic_snapshot as shell_ipc_diagnostic_snapshot
 from src.web_api_models import TranscriptPersistenceError, TranscriptRecord
 
+_HOT_PATH_SUMMARY_LABELS = {
+    "activation_received_to_final_text_observed_ms": "text visible",
+    "hotkey_received_to_final_text_observed_ms": "hotkey to visible",
+    "button_received_to_final_text_observed_ms": "button to visible",
+    "stop_requested_to_final_text_observed_ms": "stop to visible",
+    "provider_final_received_to_final_text_observed_ms": "provider to visible",
+    "activation_received_to_mic_ready_ms": "mic ready",
+    "activation_received_to_first_audible_audio_frame_ms": "audio ready",
+    "hotkey_received_to_mic_ready_ms": "mic ready",
+    "hotkey_received_to_first_audible_audio_frame_ms": "audio ready",
+    "stop_requested_to_provider_final_received_ms": "final transcript",
+    "stop_requested_to_first_paste_ms": "paste returned",
+}
+# The full pairwise report stays in the metrics store. Keep log metadata bounded.
+_HOT_PATH_LOG_METRICS = (
+    *_HOT_PATH_SUMMARY_LABELS,
+    "stop_requested_to_encoder_tail_started_ms",
+    "encoder_tail_started_to_encoder_tail_completed_ms",
+    "encoder_tail_completed_to_request_started_ms",
+    "stop_requested_to_request_started_ms",
+    "request_started_to_first_request_chunk_sent_ms",
+    "first_request_chunk_sent_to_last_request_chunk_sent_ms",
+    "last_request_chunk_sent_to_response_headers_received_ms",
+    "response_headers_received_to_first_response_chunk_received_ms",
+    "first_response_chunk_received_to_provider_final_received_ms",
+    "response_headers_received_to_provider_response_complete_ms",
+    "provider_response_complete_to_provider_final_received_ms",
+    "provider_final_received_to_post_processing_started_ms",
+    "post_processing_started_to_post_processing_completed_ms",
+    "post_processing_completed_to_first_paste_ms",
+    "provider_final_received_to_first_paste_ms",
+)
+
 
 def _wa() -> Any:
     return sys.modules["src.web_api"]
@@ -29,6 +62,10 @@ def _wa() -> Any:
 
 class _WebApiRuntimeDiagnosticsMixin:
     """Recording state, hot-path tracer, overlay commands, DB transcript persistence, and runtime diagnostics."""
+
+    _hot_path_tracers: dict[str, HotPathTracer]
+    _hot_path_reports_emitted: set[str]
+    _metrics_persist_tasks: set[asyncio.Task]
 
     def _set_recording_state(self, target: RecordingState, *, context: str = "") -> None:
         try:
@@ -123,44 +160,27 @@ class _WebApiRuntimeDiagnosticsMixin:
                 return False
             if required_marker and not tracer.has_mark(required_marker):
                 return False
+            if not _wa().Config.DIAGNOSTIC_LOGGING_ENABLED:
+                # Consume the report without computing it. A later stop callback
+                # must not replay this paste after diagnostics are re-enabled.
+                self._hot_path_reports_emitted.add(session_id)
+                return False
             report = tracer.report()
             canonical_kpis = tracer.canonical_kpis()
             report.update(canonical_kpis)
             if report:
                 self._hot_path_reports_emitted.add(session_id)
         if report:
-            key_metric_names = (
-                "activation_received_to_final_text_observed_ms",
-                "hotkey_received_to_final_text_observed_ms",
-                "button_received_to_final_text_observed_ms",
-                "stop_requested_to_final_text_observed_ms",
-                "provider_final_received_to_final_text_observed_ms",
-                "activation_received_to_mic_ready_ms",
-                "activation_received_to_first_audible_audio_frame_ms",
-                "hotkey_received_to_mic_ready_ms",
-                "hotkey_received_to_first_audible_audio_frame_ms",
-                "stop_requested_to_provider_final_received_ms",
-                "stop_requested_to_first_paste_ms",
-            )
-            key_metrics = {key: report[key] for key in key_metric_names if key in report}
-            labels = {
-                "activation_received_to_final_text_observed_ms": "text visible",
-                "hotkey_received_to_final_text_observed_ms": "hotkey to visible",
-                "button_received_to_final_text_observed_ms": "button to visible",
-                "stop_requested_to_final_text_observed_ms": "stop to visible",
-                "provider_final_received_to_final_text_observed_ms": "provider to visible",
-                "activation_received_to_mic_ready_ms": "mic ready",
-                "activation_received_to_first_audible_audio_frame_ms": "audio ready",
-                "hotkey_received_to_mic_ready_ms": "mic ready",
-                "hotkey_received_to_first_audible_audio_frame_ms": "audio ready",
-                "stop_requested_to_provider_final_received_ms": "final transcript",
-                "stop_requested_to_first_paste_ms": "paste returned",
-            }
+            key_metrics = {key: report[key] for key in _HOT_PATH_LOG_METRICS if key in report}
 
             def format_timing(value: float) -> str:
                 return f"{value / 1000.0:.2f} s" if value >= 1000.0 else f"{value:.0f} ms"
 
-            summary = " · ".join(f"{labels[key]} {format_timing(value)}" for key, value in key_metrics.items())
+            summary = " · ".join(
+                f"{label} {format_timing(report[key])}"
+                for key, label in _HOT_PATH_SUMMARY_LABELS.items()
+                if key in report
+            )
             message = f"Live mic timing ({session_id[:8]})"
             if summary:
                 message = f"{message} · {summary}"
@@ -210,7 +230,9 @@ class _WebApiRuntimeDiagnosticsMixin:
                     report_snapshot,
                 )
             except Exception as exc:  # pragma: no cover - best effort persistence
-                _wa().logger.warning(f"Failed to persist hot path timing for {session_id[:8]}: {exc}")
+                _wa().logger.warning(
+                    "Failed to persist hot path timing for {} ({})", session_id[:8], type(exc).__name__
+                )
 
         def start() -> None:
             if self._loop.is_closed():
@@ -223,14 +245,14 @@ class _WebApiRuntimeDiagnosticsMixin:
             task.add_done_callback(self._metrics_persist_tasks.discard)
 
         try:
-            if asyncio.get_running_loop() is self._loop:
-                start()
-            else:
-                self._loop.call_soon_threadsafe(start)
+            # The paste worker has no running loop. Register tasks on the controller loop.
+            self._loop.call_soon_threadsafe(start)
         except RuntimeError, ValueError:
             return
 
     async def _wait_for_pending_metric_writes(self, timeout_seconds: float = 2.0) -> int:
+        # Include registrations queued just before shutdown in the snapshot.
+        await asyncio.sleep(0)
         tasks = {task for task in self._metrics_persist_tasks if not task.done()}
         if not tasks:
             return 0
@@ -741,6 +763,8 @@ class _WebApiRuntimeDiagnosticsMixin:
             content=content,
             summary=field("summary", "summary"),
             summary_format=field("summary_format", "summaryFormat", "markdown") or "markdown",
+            summary_status=field("summary_status", "summaryStatus", "idle"),
+            summary_running=self._summary_running(transcript_id),
             status=field("status", "status"),
             date=field("date", "date"),
             duration=field("duration", "duration"),

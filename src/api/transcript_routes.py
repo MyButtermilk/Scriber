@@ -40,6 +40,8 @@ class TranscriptView:
     status: str
     date: str
     duration: str
+    summary_status: str = "idle"
+    summary_running: bool = False
 
 
 @dataclass(frozen=True)

@@ -945,6 +945,8 @@ export interface TranscriptHistoryItem {
   summary?: string;
   summaryFormat?: SummaryFormat;
   summaryStatus?: SummaryStatus;
+  /** A pending summary can outlive its worker after an application restart. */
+  summaryRunning?: boolean;
   summaryError?: string;
   summaryUpdatedAt?: string;
   content?: string;

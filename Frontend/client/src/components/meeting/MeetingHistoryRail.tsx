@@ -47,16 +47,18 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
             countLabel={t("{{count}} saved", { count: formatNumber(meetingsTotal) })}
             className="meetings-rail-heading flex-row items-center justify-between gap-2 py-1 pl-2 lg:items-center"
             actions={
-              <Button
-                type="button"
-                variant="outline"
-                className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
-                onClick={() => setLocation("/meetings")}
-                aria-label={t("Create meeting")}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t("New")}</span>
-              </Button>
+              selectedId ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+                  onClick={() => setLocation("/meetings")}
+                  aria-label={t("Create meeting")}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{t("New")}</span>
+                </Button>
+              ) : undefined
             }
           />
           <div className="mt-2 grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-3 min-[1100px]:block min-[1100px]:space-y-1">

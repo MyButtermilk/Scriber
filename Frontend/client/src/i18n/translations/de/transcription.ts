@@ -40,6 +40,7 @@ export const transcriptionTranslations = {
   "Audio file": "Audiodatei",
   "Video file": "Videodatei",
   "Audio file exceeds the raw import limit.": "Die Audiodatei überschreitet das Importlimit vor der Optimierung.",
+  "The file is empty.": "Die Datei ist leer.",
   "Not enough disk space to prepare this file.": "Nicht genügend Speicherplatz, um diese Datei vorzubereiten.",
   "Capture thoughts or longer dictation and watch the transcript appear as you speak.":
     "Halte Gedanken oder längere Diktate fest und sieh zu, wie das Transkript beim Sprechen entsteht.",
@@ -303,7 +304,7 @@ export const transcriptionTranslations = {
   Stop: "Beenden",
   "Stopping…": "Wird beendet …",
   "Summarization failed": "Zusammenfassung fehlgeschlagen",
-  "Summarization timed out": "Zeitüberschreitung bei der Zusammenfassung",
+  "Summarization interrupted": "Zusammenfassung unterbrochen",
   Summarize: "Zusammenfassen",
   Summary: "Zusammenfassung",
   "Summary generated": "Zusammenfassung erstellt",
@@ -311,8 +312,8 @@ export const transcriptionTranslations = {
   "Summary generation failed.": "Die Zusammenfassung konnte nicht erstellt werden.",
   "Muse Spark 1.3 Contributor is not available for this Meta project. Choose Muse Spark 1.3 Standard in Settings or request Contributor access in the Meta dashboard, then try again.":
     "Muse Spark 1.3 Contributor ist für dieses Meta-Projekt nicht verfügbar. Wähle in den Einstellungen Muse Spark 1.3 Standard oder beantrage im Meta-Dashboard Zugriff auf Contributor und versuche es anschließend erneut.",
-  "Summary generation timed out. Select “Summarize” in the header to retry.":
-    "Zeitüberschreitung bei der Zusammenfassung. Wähle im Kopfbereich „Zusammenfassen“, um es erneut zu versuchen.",
+  "Summary interrupted. Select “Summarize” in the header to retry.":
+    "Die Zusammenfassung wurde unterbrochen. Wähle oben „Zusammenfassen“, um es erneut zu versuchen.",
   "Summary has been copied.": "Die Zusammenfassung wurde kopiert.",
   "Summary is currently being generated.": "Die Zusammenfassung wird gerade erstellt.",
   "Summary will be available after transcription completes.":

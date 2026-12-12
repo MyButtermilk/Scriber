@@ -1998,6 +1998,31 @@ fn backend_response_reader_enforces_byte_limit() {
 }
 
 #[test]
+fn backend_http_allows_cold_start_only_for_live_mic_start_and_toggle_posts() {
+    for path in [
+        "/api/live-mic/start",
+        "/api/live-mic/start-post-processing",
+        "/api/live-mic/toggle",
+        "/api/live-mic/toggle-post-processing",
+    ] {
+        assert_eq!(
+            super::backend_read_timeout("POST", path),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            super::backend_read_timeout("GET", path),
+            Duration::from_secs(5)
+        );
+    }
+    for path in ["/api/live-mic/stop", "/api/meetings/hotkey"] {
+        assert_eq!(
+            super::backend_read_timeout("POST", path),
+            Duration::from_secs(5)
+        );
+    }
+}
+
+#[test]
 fn backend_http_request_without_body_uses_zero_content_length() {
     let request = build_backend_http_request("POST", "/api/live-mic/toggle", 8765, "", "");
 

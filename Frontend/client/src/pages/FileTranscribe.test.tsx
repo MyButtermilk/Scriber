@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY, formatFullDateTimeLabel, formatRelativeDateLabel } from "@/i18n";
 import type { SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import * as uploads from "@/lib/file-upload-store";
 import FileTranscribe from "./FileTranscribe";
 
 const { history, request, navigate, toast, view, historyInputs } = vi.hoisted(() => ({
@@ -87,6 +88,11 @@ function mount(item: Partial<TranscriptHistoryItem>, settings: Partial<SettingsR
 }
 
 describe("File transcription recovery", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
   beforeEach(() => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     history.length = 0;
@@ -135,9 +141,136 @@ describe("File transcription recovery", () => {
     expect(screen.getByRole("button", { name: "Copy transcript A failed uploaded recording.mp4" })).toBeEnabled();
   });
 
+  it.each(["grid", "list"] as const)(
+    "confirms only finished copies and lets the next %s row copy immediately",
+    async (mode) => {
+      view.mode = mode;
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const writeText = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      history.push({
+        id: "one",
+        title: "First.wav",
+        type: "file",
+        status: "completed",
+        date: "2026-10-02",
+        duration: "1:00",
+      });
+      mount({ id: "two", title: "Next.wav", status: "completed" });
+      request.mockResolvedValueOnce({ ok: true, json: async () => ({ content: "first" }) });
+      request.mockResolvedValueOnce({ ok: true, json: async () => ({ content: "second" }) });
+
+      fireEvent.click(screen.getByRole("button", { name: "Copy transcript First.wav" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("first"));
+      expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
+      finish();
+      await screen.findByRole("button", { name: "Copied" });
+      fireEvent.click(screen.getByRole("button", { name: "Copy transcript Next.wav" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("second"));
+      expect(screen.getByRole("button", { name: "Copy transcript First.wav" })).toBeEnabled();
+    },
+  );
+
+  it("discards a late clipboard response after leaving the File tab", async () => {
+    const writeText = vi.fn();
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const { unmount } = mount({ title: "Later.wav", status: "completed" });
+    const json = vi.fn().mockResolvedValue({ content: "late" });
+    request.mockResolvedValueOnce({ ok: true, json });
+    fireEvent.click(screen.getByRole("button", { name: "Copy transcript Later.wav" }));
+    unmount();
+    expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+    await waitFor(() => expect(json).toHaveBeenCalled());
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("refreshes file history once for one admitted upload", async () => {
+    class SuccessfulUpload {
+      upload = {};
+      status = 200;
+      responseText = JSON.stringify({ id: "new", status: "processing" });
+      onload?: () => void;
+      open() {}
+      send() {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", SuccessfulUpload);
+    const { container } = mount({ status: "completed" });
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    fireEvent.change(input, { target: { files: [new File(["audio"], "meeting.wav")] } });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "File uploaded" })));
+    expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps transcription retry available when a failed record retains a pending summary marker", async () => {
     mount({ summaryStatus: "pending" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Retry transcription" })).toBeEnabled());
+  });
+
+  it.each(["pending", "failed"] as const)(
+    "keeps stopped files terminal despite a stale %s summary",
+    (summaryStatus) => {
+      mount({ status: "stopped", summaryStatus });
+      expect(screen.getByText("Stopped")).toBeVisible();
+      expect(screen.queryByText("Summarizing")).toBeNull();
+      expect(screen.queryByRole("button", { name: /retry summary/i })).toBeNull();
+    },
+  );
+
+  it("admits only supported, nonempty files and identifies every rejection in a mixed selection", async () => {
+    const upload = vi.spyOn(uploads, "startFileUploadBatch").mockResolvedValue({ responses: [], failures: [] });
+    const { container } = mount({ status: "completed" });
+    const good = new File(["audio"], "meeting.M4A");
+    const wrong = new File(["audio"], "wrong.opus", { type: "audio/opus" });
+    const missing = new File([], "empty.mp4", { type: "video/mp4" });
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    fireEvent.change(input, { target: { files: [good, wrong, missing] } });
+
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(upload.mock.calls[0][0].map((file) => file.name)).toEqual(["meeting.M4A"]);
+    expect(screen.getByText(/wrong\.opus: Choose a supported audio or video file/)).toBeVisible();
+    expect(screen.getByText(/empty\.mp4: The file is empty/)).toBeVisible();
+    fireEvent.change(input, { target: { files: [good] } });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows the raw import limit separately from the optimized provider audio limit", async () => {
+    const upload = vi.spyOn(uploads, "startFileUploadBatch").mockResolvedValue({ responses: [], failures: [] });
+    const { container } = mount(
+      { status: "completed" },
+      {
+        fileUploadLimits: {
+          provider: "openai_async",
+          providerLabel: "OpenAI",
+          usesDirectProviderLimit: true,
+          rawAudioIngestMaxBytes: 2 * 1024 ** 3,
+          rawAudioIngestMaxLabel: "2GB",
+          audioMaxBytes: 25 * 1024 ** 2,
+          audioMaxLabel: "25MB",
+          videoMaxBytes: null,
+          videoMaxLabel: null,
+          compressionThresholdBytes: 25 * 1024 ** 2,
+          compressionThresholdLabel: "25MB",
+        },
+      },
+    );
+    expect(screen.getByText("Up to 2 GB · large files are optimized automatically")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Upload limits" }));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("OpenAI accepts audio up to 25 MB");
+    const media = (name: string, size: number) =>
+      Object.defineProperty(new File(["sample"], name), "size", { value: size });
+    const limit = 2 * 1024 ** 3;
+    const files = [media("fits.wav", limit), media("large.wav", limit + 1), media("large.MP4", limit + 1)];
+    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, { target: { files } });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(upload.mock.calls[0][0].map((file) => file.name)).toEqual(["fits.wav", "large.MP4"]);
+    expect(screen.getByText(/large\.wav: Audio file exceeds the raw import limit/)).toBeVisible();
   });
 
   it.each(["grid", "list"] as const)("resumes saved paid progress from %s without another upload", async (mode) => {
@@ -239,8 +372,8 @@ describe("File transcription recovery", () => {
     expect(reference).toHaveAttribute("title", "Reference: failed-file");
   });
 
-  it("retries only the summary when transcription succeeded", async () => {
-    mount({ status: "completed", summaryStatus: "failed" });
+  it.each(["failed", "pending"] as const)("retries only the summary for an inactive %s job", async (summaryStatus) => {
+    mount({ status: "completed", summaryStatus, summaryRunning: false });
     fireEvent.click(screen.getByRole("button", { name: "Retry summary for A failed uploaded recording.mp4" }));
     await waitFor(() =>
       expect(request).toHaveBeenCalledWith(

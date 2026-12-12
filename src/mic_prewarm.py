@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import threading
 import time
 from collections import deque
@@ -21,7 +22,9 @@ from src.audio_devices import (
 )
 from src.config import Config
 from src.runtime.audio_frame_pipe import AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_VERSION
-from src.runtime.shell_ipc import call_shell_ipc
+from src.runtime.shell_ipc import LIVE_MIC_START_TIMEOUT_SECONDS, call_shell_ipc
+
+_WEBCAM_MIC = re.compile(r"\b(?:insta360\s+link\w*|web[ -]?cam(?:era)?|usb[ -]?(?:camera|kamera))\b", re.I)
 
 try:
     HAS_SOUNDDEVICE = find_spec("sounddevice") is not None
@@ -32,6 +35,11 @@ except Exception:
 sd: Any | None = None
 _SOUNDDEVICE_IMPORT_LOCK = threading.Lock()
 _SOUNDDEVICE_IMPORT_ATTEMPTED = False
+
+
+def idle_mic_always_on(manager: Any) -> bool:
+    """Keep the saved preference intact when a camera temporarily owns the route."""
+    return bool(Config.MIC_ALWAYS_ON) and getattr(manager, "webcam_mic", False) is not True
 
 
 def _load_sounddevice_once() -> Any | None:
@@ -188,6 +196,9 @@ class RustAudioPrewarmManager:
         self._last_committed_prewarm_payload: dict[str, Any] = {}
         self._last_committed_stream_signature: dict[str, Any] = {}
         self._route_generation = 0
+        self._available_inputs: set[str] = set()
+        self._default_input = ""
+        self._resolved_webcam_route: tuple[str, str] | None = None
         self._temporary_idle_prewarm = False
         self._paused_for_active_capture = False
         self._paused_for_device_refresh = False
@@ -239,6 +250,36 @@ class RustAudioPrewarmManager:
         self._last_health_error = ""
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=_PREWARM_RECENT_EVENT_LIMIT)
 
+    def update_input_devices(self, devices: list[dict[str, str]]) -> None:
+        """Use DeviceMonitor's existing snapshot, without opening any endpoint."""
+        inputs = set()
+        default = ""
+        for item in devices:
+            name = normalize_device_name(item.get("deviceId", ""))
+            if not name or name == "default":
+                continue
+            inputs.add(name)
+            if item.get("label", "").endswith(" (Default)"):
+                default = name
+        with self._lock:
+            self._available_inputs = inputs
+            self._default_input = default
+            self._resolved_webcam_route = None
+
+    @property
+    def webcam_mic(self) -> bool:
+        """Do not hold a combined camera/mic open between explicit captures."""
+        with self._lock:
+            if self._resolved_webcam_route == (Config.MIC_DEVICE, Config.FAVORITE_MIC):
+                return True
+            for name in (Config.FAVORITE_MIC, Config.MIC_DEVICE):
+                normalized = normalize_device_name(name)
+                if normalized in {"", "default", "none"}:
+                    continue
+                if normalized in self._available_inputs:
+                    return bool(_WEBCAM_MIC.search(normalized))
+            return bool(_WEBCAM_MIC.search(self._default_input))
+
     @property
     def is_active(self) -> bool:
         with self._lock:
@@ -248,6 +289,7 @@ class RustAudioPrewarmManager:
         with self._lock:
             return {
                 "configured": bool(Config.MIC_ALWAYS_ON),
+                "webcamMic": self.webcam_mic,
                 "engine": self.engine,
                 "active": bool(self._prewarm_id),
                 "temporaryIdlePrewarm": bool(self._temporary_idle_prewarm),
@@ -398,8 +440,14 @@ class RustAudioPrewarmManager:
         prebuffer_ms: int | None = None,
         expected_generation: int | None = None,
     ) -> bool:
+        # A cold hotkey start explicitly requests a prebuffer while Pipecat
+        # loads. It is part of the recording, unlike a post-dictation timer.
+        recording_start = temporary and prebuffer_ms is not None
         with self._lock:
             if expected_generation is not None and self._start_generation != expected_generation:
+                return False
+            if not recording_start and self.webcam_mic:
+                self._pending_active_capture_resume_attempt_at = 0.0
                 return False
             if (
                 self._paused_for_active_capture
@@ -441,8 +489,18 @@ class RustAudioPrewarmManager:
             # metadata is not copied into a transport that does not need it.
             configured_device = str(payload.pop("_configuredDevice", "default"))
             favorite_mic = str(payload.pop("_favoriteMic", ""))
+            # Legacy numeric selections only acquire a label during resolution.
+            if _WEBCAM_MIC.search(str(payload.get("portAudioLabel") or "")):
+                with self._lock:
+                    if self._start_generation == start_generation:
+                        self._resolved_webcam_route = (configured_device, favorite_mic)
+                    if not recording_start:
+                        self._pending_active_capture_resume_attempt_at = 0.0
+                        return False
             shell_started = time.monotonic()
-            response = self._shell_call("audioPrewarmStart", payload, timeout_seconds=2.0)
+            response = self._shell_call(
+                "audioPrewarmStart", payload, timeout_seconds=LIVE_MIC_START_TIMEOUT_SECONDS if recording_start else 2.0
+            )
             shell_response_ms = round(max(0.0, time.monotonic() - shell_started) * 1000.0, 3)
             response_payload = response.get("payload") if isinstance(response, dict) else None
             if not isinstance(response_payload, dict):
@@ -460,6 +518,7 @@ class RustAudioPrewarmManager:
                 keep_started_session = (
                     self._start_generation == start_generation
                     and bool(Config.MIC_ALWAYS_ON or temporary)
+                    and (recording_start or not self.webcam_mic)
                     and not (self._paused_for_active_capture or self._paused_for_device_refresh)
                 )
                 if keep_started_session:
@@ -1064,6 +1123,12 @@ class RustAudioPrewarmManager:
             self._record_event_locked("pause_active_capture", "active_capture")
         self.stop(reason="active_capture")
 
+    def finish_capture_without_prewarm(self) -> None:
+        """Allow future route changes without starting another audio client."""
+        with self._lock:
+            if not self._active_capture_attached:
+                self._paused_for_active_capture = False
+
     def resume_after_active_capture(
         self,
         *,
@@ -1095,6 +1160,7 @@ class RustAudioPrewarmManager:
 
     def quiesce_for_device_refresh(self) -> None:
         with self._lock:
+            self._resolved_webcam_route = None
             # Native capture may already have consumed this ID while Python
             # still awaits its first live frame. Keep that provisional handoff
             # intact; the capture owner performs the eventual idle resume.
@@ -1186,6 +1252,8 @@ class RustAudioPrewarmManager:
             pending_stop = self._pending_stop_prewarm_id
             temporary_idle_prewarm = bool(self._temporary_idle_prewarm)
         if pending_stop and not self._stop_owned_prewarm(pending_stop, reason="pending_stop_retry"):
+            return False
+        if self.webcam_mic and not self.is_active:
             return False
         if not Config.MIC_ALWAYS_ON and not temporary_idle_prewarm:
             self.stop(reason=f"{reason}:disabled")

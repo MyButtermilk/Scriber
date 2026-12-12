@@ -56,11 +56,15 @@ class PodcastProcessor:
         transcript_id: str,
         plan: FileUploadPlan | None,
         stage: Callable[[str], Awaitable[None]],
+        *,
+        retry_summary: bool = False,
     ) -> None:
         view = await self.view(transcript_id)
         if view is None:
             if plan is None:
-                plan = self.plan()
+                # The service had already found the transcript. Losing it
+                # during a resume must never cause a new paid admission.
+                raise PodcastError("The linked transcript is unavailable. Retry this episode to create it again.")
             workspace = self._controller.file_upload_root / f"podcast-{transcript_id}"
             target = workspace / f"episode{source.suffix}"
             adopted = False
@@ -95,18 +99,28 @@ class PodcastProcessor:
                         "Podcast transcription failed. Open the transcript for details or retry the episode."
                     )
                 await asyncio.sleep(self._poll_seconds)
-            if view.summary.strip():
+            if view.summary.strip() and not view.summary_running:
                 return
+            can_start = not view.summary_running and (view.summary_status == "idle" or retry_summary)
             await stage("summarizing")
+            # File may have finished its own summary during the stage write.
+            # Once another owner has been observed, only read its result.
             while True:
-                outcome = await self._controller.summarize_transcript(transcript_id)
-                if outcome.kind == "completed":
-                    return
-                if outcome.kind != "already_running":
-                    raise PodcastError(
-                        "The transcript is ready, but its summary failed. Check the summary model and retry."
-                    )
-                await asyncio.sleep(self._poll_seconds)
                 view = await self.view(transcript_id)
-                if view is not None and view.summary.strip():
+                if view is None or view.status != "completed":
+                    raise PodcastError("The linked transcript is unavailable. Retry this episode to create it again.")
+                if view.summary_running:
+                    can_start = False
+                elif view.summary.strip():
                     return
+                elif can_start and (view.summary_status == "idle" or retry_summary):
+                    can_start = False
+                    outcome = await self._controller.summarize_transcript(transcript_id)
+                    if outcome.kind == "completed" and outcome.summary.strip():
+                        return
+                    if outcome.kind != "already_running":
+                        break
+                else:
+                    break
+                await asyncio.sleep(self._poll_seconds)
+            raise PodcastError("The transcript is ready, but its summary failed. Check the summary model and retry.")

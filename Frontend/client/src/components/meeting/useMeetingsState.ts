@@ -1,3 +1,4 @@
+import { createMeetingLevels, updateMeetingLevel } from "./meeting-audio";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -80,7 +81,7 @@ export function useMeetingsState(selectedId: string) {
   const [workspaceView, setWorkspaceView] = useState<MeetingWorkspaceView>("transcript");
   const chatQuestionStore = useTextDraftStore();
   const [chatAnswer, setChatAnswer] = useState<{ content: string; citations: string[] } | null>(null);
-  const audioLevelsRef = useRef({ microphone: 0, system: 0 });
+  const audioLevelsRef = useRef(createMeetingLevels());
   const audioRef = useRef<HTMLAudioElement>(null);
   const meetingImportRef = useRef<HTMLInputElement>(null);
   const meetingImportIdRef = useRef("");
@@ -190,16 +191,6 @@ export function useMeetingsState(selectedId: string) {
     enabled: newMeetingSetupEnabled,
     refetchInterval: selectedId ? false : 15_000,
   });
-  useEffect(() => {
-    const inventory = audioDevicesQuery.data;
-    if (!inventory?.available) return;
-    setMicrophoneEndpointHash((current) =>
-      current && !inventory.capture.some((endpoint) => endpoint.endpointIdHash === current) ? "" : current,
-    );
-    setRenderEndpointHash((current) =>
-      current && !inventory.render.some((endpoint) => endpoint.endpointIdHash === current) ? "" : current,
-    );
-  }, [audioDevicesQuery.data]);
   const detectionQuery = useQuery<MeetingDetectionResponse>({
     queryKey: ["/api/meetings/detection"],
     queryFn: ({ signal }) => fetchJson("/api/meetings/detection", signal),
@@ -420,7 +411,7 @@ export function useMeetingsState(selectedId: string) {
     setWebhookPreview(null);
     setWebhookConfirmed(false);
     setWebhookSecret("");
-    audioLevelsRef.current = { microphone: 0, system: 0 };
+    audioLevelsRef.current = createMeetingLevels();
     setMeetingProgress(null);
     setLiveStatuses({ microphone: null, system: null });
     pendingPlaybackRef.current = null;
@@ -496,8 +487,9 @@ export function useMeetingsState(selectedId: string) {
         ) {
           setMeetingProgress(null);
         }
-        if (message.meeting.id === selectedId && TERMINAL_MEETING_STATES.has(message.meeting.state)) {
-          audioLevelsRef.current = { microphone: 0, system: 0 };
+        if (message.meeting.id === selectedId &&
+            (message.meeting.state === "paused" || TERMINAL_MEETING_STATES.has(message.meeting.state))) {
+          audioLevelsRef.current = createMeetingLevels();
         }
       }
       if (
@@ -556,7 +548,7 @@ export function useMeetingsState(selectedId: string) {
       }
       if (message.type === "meeting_audio_level" && message.meetingId === selectedId) {
         if (message.source === "microphone" || message.source === "system") {
-          audioLevelsRef.current[message.source] = message.rms;
+          updateMeetingLevel(audioLevelsRef.current[message.source], message.rms, performance.now());
         }
       }
       if (

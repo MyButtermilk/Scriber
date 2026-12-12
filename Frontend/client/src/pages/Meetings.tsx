@@ -34,12 +34,15 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
       data-websocket-connected={meetingWsConnected ? "true" : "false"}
     >
       <PageIntro
+        className={selectedId ? "meetings-detail-intro" : undefined}
         eyebrow={t("Meeting workspace")}
         title={t("Meetings")}
-        description={t("Record, review, summarize, and follow up in one place.")}
+        description={t(
+          "Choose the output you use in Teams. Scriber saves both audio tracks locally without accessing video.",
+        )}
         accent="meetings"
         titleAccessory={
-          activeMeeting ? (
+          activeMeeting && activeMeeting.id !== selectedId ? (
             <Badge variant="outline" className={stateTone(activeMeeting.state)}>
               {stateLabel(activeMeeting.state, t)}
             </Badge>
@@ -83,7 +86,9 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
               <Button
                 type="button"
                 variant="outline"
-                disabled={meetingImportBusy || Boolean(activeMeeting)}
+                disabled={
+                  meetingImportBusy || Boolean(activeMeeting) || ctrl.deviceTestPending || ctrl.startMutation.isPending
+                }
                 onClick={() => meetingImportRef.current?.click()}
               >
                 {meetingImportBusy ? <WavePhysicsLoader size="inline" /> : <FileUp />}
@@ -115,7 +120,9 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
       <h2 className="sr-only">{t("Meeting workspace")}</h2>
       <div className="grid min-h-[680px] flex-1 gap-4 min-[1100px]:grid-cols-[244px_minmax(0,1fr)]">
         <MeetingHistoryRail ctrl={ctrl} />
-        <main className="meetings-workspace-panel min-w-0 overflow-hidden rounded-[26px]">
+        <main
+          className={`meetings-workspace-panel min-w-0 overflow-hidden rounded-[26px] ${!selectedId ? "max-[1100px]:row-start-1" : ""}`}
+        >
           {!selectedId ? (
             <MeetingNewSetupPanel ctrl={ctrl} />
           ) : detailQuery.isLoading ? (

@@ -15,15 +15,18 @@ fn workspace_path_for_hotkey_action(path: &str) -> Option<&'static str> {
     (path == MEETING_HOTKEY_BACKEND_PATH).then_some(MEETING_WORKSPACE_PATH)
 }
 
+fn can_start_live_mic(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/live-mic/start"
+            | "/api/live-mic/start-post-processing"
+            | "/api/live-mic/toggle"
+            | "/api/live-mic/toggle-post-processing"
+    )
+}
+
 fn should_attach_benchmark_hotkey_marker(path: &str, recording_active: bool) -> bool {
-    !recording_active
-        && matches!(
-            path,
-            "/api/live-mic/start"
-                | "/api/live-mic/start-post-processing"
-                | "/api/live-mic/toggle"
-                | "/api/live-mic/toggle-post-processing"
-        )
+    !recording_active && can_start_live_mic(path)
 }
 
 fn should_show_initializing_overlay_for_hotkey(path: &str, recording_active: bool) -> bool {
@@ -387,6 +390,16 @@ fn request_backend_json(access: &BackendAccess, method: &str, path: &str) -> Res
     request_backend_json_with_body(access, method, path, None)
 }
 
+fn backend_read_timeout(method: &str, path: &str) -> Duration {
+    // Cold starts await the six-second prewarm request and load the pipeline
+    // runtime before replying. Never retry a toggle after a read timeout.
+    if method == "POST" && can_start_live_mic(path) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
 fn request_backend_json_with_body(
     access: &BackendAccess,
     method: &str,
@@ -397,7 +410,7 @@ fn request_backend_json_with_body(
     let addr = SocketAddr::from((host, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
         .map_err(|err| format!("could not connect to backend: {err}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(backend_read_timeout(method, path)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let body_text = body.map(Value::to_string).unwrap_or_default();

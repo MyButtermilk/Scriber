@@ -358,7 +358,7 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert "(await res.json()) as TranscriptDetailResponse" in source
     assert "type YouTubeSearchItem = {" not in source
     assert "/api/youtube/thumbnail?url=" in source
-    assert "youtube\\.com\\/live\\/" in source
+    assert "/api/youtube/video?url=${encodeURIComponent(q)}" in source
     assert "encodeURIComponent(value)" in source
     assert 'decoding="async"' in source
     assert 'referrerPolicy="no-referrer"' in source
@@ -371,7 +371,8 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert 'if (item.summaryStatus === "failed") return "summary_failed";' in source
     assert 'historyStatus === "summary_failed"' in source
     assert "TranscriptSummaryRetryButton" in source
-    assert "onSummaryRetryComplete" in source
+    assert "onComplete={onTranscriptChange}" in source
+    assert "onStop={() => onTranscriptChange(item.id)}" in source
     assert 'historyStatus === "failed"' in source
     assert "onTranscriptionRetry(event, item)" in source
     assert 't("Retry transcription")' in source
@@ -382,7 +383,8 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
         in source
     )
     assert "isRetryingTranscription={retryingTranscriptId === item.id}" in source
-    assert source.count('? t("Summarizing…")') == 2
+    assert '? t("Summarizing…")' in source
+    assert source.count("{statusControls}") == 2
     assert "border-red-200 bg-red-50/95" in source
     assert "const isProcessing = isVisiblyProcessing(item);" not in source
     assert "youtubePreferCaptions" in api_types
@@ -404,23 +406,32 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
         for page in ("LiveMic.tsx", "Youtube.tsx", "FileTranscribe.tsx")
     }
 
-    for source in page_sources.values():
-        assert "const copyingRef = useRef<string | null>(null);" in source
-        assert "if (copyingRef.current) return;" in source
-        assert "copyingRef.current = id;" in source
-        assert "const copyResetTimerRef = useRef<number | null>(null);" in source
-        assert "window.clearTimeout(copyResetTimerRef.current);" in source
+    for page in ("Youtube.tsx", "FileTranscribe.tsx"):
+        source = page_sources[page]
+        assert "const copyRequestRef = useRef<AbortController | null>(null);" in source
+        assert "if (copyRequestRef.current) return;" in source
+        assert "copyRequestRef.current = request;" in source
+        assert "copyRequestRef.current?.abort()" in source
+        assert "copyRequestRef.current = null;" in source
+        assert source.index("await navigator.clipboard.writeText(") < source.index("setCopiedId(id)")
+        assert "window.clearTimeout(timer)" in source
 
     live_source = page_sources["LiveMic.tsx"]
+    assert "const copyingRef = useRef<string | null>(null);" in live_source
+    assert "if (copyingRef.current) return;" in live_source
+    assert "copyingRef.current = id;" in live_source
+    assert "const copyResetTimerRef = useRef<number | null>(null);" in live_source
+    assert "window.clearTimeout(copyResetTimerRef.current);" in live_source
     assert "const deletingRef = useRef<string | null>(null);" in live_source
     assert "if (deletingRef.current) return;" in live_source
     assert "const toggleRequestInFlightRef = useRef(false);" in live_source
     assert "if (toggleRequestInFlightRef.current) return;" in live_source
 
     youtube_source = page_sources["Youtube.tsx"]
-    assert "const searchRequestInFlightRef = useRef(false);" in youtube_source
-    assert "if (!q || searchRequestInFlightRef.current) return;" in youtube_source
-    assert "searchRequestInFlightRef.current = true;" in youtube_source
+    assert "const searchRequestRef = useRef<AbortController | null>(null);" in youtube_source
+    assert "if (!q || searchRequestRef.current) return;" in youtube_source
+    assert "searchRequestRef.current = request;" in youtube_source
+    assert "searchRequestRef.current?.abort()" in youtube_source
     assert "const startRequestInFlightRef = useRef<string | null>(null);" in youtube_source
     assert "if (!item?.url || startRequestInFlightRef.current) return;" in youtube_source
     assert "startRequestInFlightRef.current = requestKey;" in youtube_source
@@ -466,7 +477,7 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert "fetchWithTimeout(" in visualizer_helper_source
     assert '{ credentials: "include", signal }' in visualizer_helper_source
 
-    assert 'fetchWithTimeout(url, { credentials: "include" }, 30_000)' in youtube_source
+    assert 'fetchWithTimeout(apiUrl(url), { credentials: "include", signal: request.signal }, 30_000)' in youtube_source
     assert_source_contains_tokens(youtube_source, 'fetchWithTimeout(apiUrl("/api/youtube/transcribe"), {')
     assert 'credentials: "include",' in youtube_source
     assert re.search(r'fetchWithTimeout\(\s*apiUrl\("/api/youtube/transcribe"\),\s*\{', detail_source)

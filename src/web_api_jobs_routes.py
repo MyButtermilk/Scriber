@@ -128,7 +128,13 @@ class _WebApiJobsRoutesMixin:
                 break
             self._job_ids_by_transcript.pop(evict_id, None)
 
-    def _register_summary_task(self, transcript_id: str, task: asyncio.Task) -> bool:
+    def _summary_running(self, transcript_id: str) -> bool:
+        owner = self._summary_tasks.get(transcript_id)
+        return transcript_id in self._summary_reads or (owner is not None and not owner.done())
+
+    def _register_summary_task(
+        self, transcript_id: str, task: asyncio.Task, *, unregister_on_done: bool = True
+    ) -> bool:
         """Register one in-flight summary request per transcript."""
         existing = self._summary_tasks.get(transcript_id)
         if existing is task:
@@ -136,7 +142,8 @@ class _WebApiJobsRoutesMixin:
         if existing is not None and not existing.done():
             return False
         self._summary_tasks[transcript_id] = task
-        task.add_done_callback(lambda completed: self._unregister_summary_task(transcript_id, completed))
+        if unregister_on_done:
+            task.add_done_callback(lambda completed: self._unregister_summary_task(transcript_id, completed))
         return True
 
     def _unregister_summary_task(self, transcript_id: str, task: asyncio.Task) -> None:

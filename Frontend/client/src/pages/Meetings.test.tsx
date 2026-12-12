@@ -6,6 +6,7 @@ import type { MeetingDetail, MeetingImportJob, MeetingSegment } from "@/lib/api-
 import { MEETING_HISTORY_QUERY_KEY } from "@/lib/meeting-cache";
 import { MEETING_IMPORTS_QUERY_KEY } from "@/lib/meeting-import-cache";
 import { createReviewPlaybackLookup } from "@/lib/meeting-review-timeline";
+import { createMeetingLevels, readMeetingLevel, updateMeetingLevel } from "@/components/meeting/meeting-audio";
 import Meetings from "./Meetings";
 
 const observed = vi.hoisted(() => ({
@@ -163,6 +164,163 @@ beforeEach(() => {
 afterEach(() => {
   client.clear();
   vi.unstubAllGlobals();
+});
+
+const devicesKey = ["/api/meetings/audio-devices"];
+const laptop = { endpointIdHash: "internal", friendlyName: "Laptop", isDefault: true };
+const webcam = { endpointIdHash: "camera", friendlyName: "Insta360 Link", isDefault: false };
+const speakers = { endpointIdHash: "speakers", friendlyName: "Speakers", isDefault: true };
+const headset = { endpointIdHash: "headset", friendlyName: "USB headset", isDefault: false };
+const inventory = { available: true, capture: [laptop, webcam], render: [speakers, headset] };
+const signal = { audioFrames: 100, frames: 10, active: true, rms: 0.1, errorCode: "" };
+
+function renderSetup(devices: typeof inventory = inventory) {
+  client.setQueryData(devicesKey, devices);
+  client.setQueryData(["/api/meetings/capabilities"], { nativeMeetingCapture: true });
+  client.setQueryData(["/api/meeting-profiles"], {
+    profiles: [{ id: "studio", available: true, stages: [], aecEnabled: false }],
+    defaultProfileId: "studio",
+    providerCapabilities: {},
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <LocaleProvider>
+        <Meetings />
+      </LocaleProvider>
+    </QueryClientProvider>,
+  );
+  return {
+    microphone: screen.getByLabelText("Microphone") as HTMLSelectElement,
+    output: screen.getByLabelText("Speakers / meeting audio") as HTMLSelectElement,
+    test: screen.getByRole("button", { name: "Test microphone and playback" }),
+    start: screen.getByRole("button", { name: "Start meeting" }) as HTMLButtonElement,
+  };
+}
+
+it("uses the Windows console default even when the call device is listed first", () => {
+  const calls = { ...headset, isDefault: true, defaultRoles: ["communications"] };
+  const consoleDevice = { ...speakers, defaultRoles: ["console"] };
+  const { output } = renderSetup({ ...inventory, render: [calls, consoleDevice] });
+  expect(output.selectedOptions[0].textContent).toBe("Default · Speakers");
+  expect(screen.getByText("USB headset (default for calls)")).toBeTruthy();
+  fireEvent.change(output, { target: { value: "headset" } });
+  expect(screen.queryByLabelText("Play test sound")).toBeNull();
+});
+
+it("tests the chosen routes without playing a tone on a different device and rejects silent PCM", async () => {
+  const { microphone, output, test, start } = renderSetup();
+  fireEvent.change(microphone, { target: { value: "camera" } });
+  fireEvent.change(output, { target: { value: "headset" } });
+  expect(screen.queryByLabelText("Play test sound")).toBeNull();
+  let finish!: (response: Response) => void;
+  observed.apiRequest.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  fireEvent.click(test);
+  await waitFor(() => expect(start.disabled).toBe(true));
+  expect(observed.apiRequest).toHaveBeenCalledWith("POST", "/api/meetings/device-test", {
+    microphoneNativeEndpointIdHash: "camera",
+    renderNativeEndpointIdHash: "headset",
+    aecEnabled: false,
+    durationMs: 3000,
+    playTestTone: false,
+  });
+  finish(Response.json({ sources: { microphone: signal, system: { ...signal, rms: 0 } } }));
+  await screen.findByText("No sound detected");
+  expect(screen.getByText("Check the audio test results. You can still start recording.")).toBeTruthy();
+  expect(screen.getAllByText("Signal received")).toHaveLength(1);
+  expect(start.disabled).toBe(false);
+  fireEvent.change(microphone, { target: { value: "" } });
+  expect(screen.queryByText("Signal received")).toBeNull();
+  fireEvent.change(output, { target: { value: "" } });
+  fireEvent.click(screen.getByLabelText("Play test sound"));
+  observed.apiRequest.mockResolvedValueOnce(Response.json({ sources: {} }));
+  fireEvent.click(test);
+  await waitFor(() =>
+    expect(observed.apiRequest).toHaveBeenCalledWith(
+      "POST",
+      "/api/meetings/device-test",
+      expect.objectContaining({ renderNativeEndpointIdHash: "", playTestTone: false }),
+    ),
+  );
+  await screen.findAllByText("Could not read");
+});
+
+it("keeps an unplugged microphone selected and prevents recording from a different one", async () => {
+  const { microphone, start, test } = renderSetup();
+  fireEvent.change(microphone, { target: { value: "camera" } });
+  act(() => {
+    client.setQueryData(devicesKey, { ...inventory, capture: [laptop] });
+  });
+  await screen.findByText("Selected device unavailable");
+  expect(microphone.value).toBe("camera");
+  expect(start.disabled).toBe(true);
+  expect(test.hasAttribute("disabled")).toBe(true);
+  act(() => {
+    client.setQueryData(devicesKey, inventory);
+  });
+  await waitFor(() => expect(start.disabled).toBe(false));
+  expect(microphone.value).toBe("camera");
+  observed.apiRequest.mockResolvedValueOnce(Response.json(meeting()));
+  fireEvent.click(start);
+  await waitFor(() =>
+    expect(observed.apiRequest).toHaveBeenCalledWith(
+      "POST",
+      "/api/meetings",
+      expect.objectContaining({ microphoneNativeEndpointIdHash: "camera" }),
+    ),
+  );
+});
+
+it("discards a pending test if the Windows default changes before results arrive", async () => {
+  const { test, start } = renderSetup();
+  let finish!: (response: Response) => void;
+  observed.apiRequest.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  fireEvent.click(test);
+  await waitFor(() => expect(start.disabled).toBe(true));
+  act(() => {
+    client.setQueryData(devicesKey, { ...inventory, capture: [{ ...webcam, isDefault: true }] });
+  });
+  await screen.findByText("Default · Insta360 Link");
+  finish(Response.json({ sources: { microphone: signal, system: signal } }));
+  await waitFor(() => expect(start.disabled).toBe(false));
+  expect(screen.queryByText("Signal received")).toBeNull();
+});
+
+it("distinguishes live signal, quiet PCM and missing updates for each track", () => {
+  const { microphone, system } = createMeetingLevels();
+  expect(readMeetingLevel(microphone, 0).status).toBe("waiting");
+  updateMeetingLevel(microphone, 0.1, 100);
+  updateMeetingLevel(system, 0, 100);
+  expect(readMeetingLevel(microphone, 100)).toEqual({ status: "signal", percent: 67 });
+  expect(readMeetingLevel(system, 100)).toEqual({ status: "quiet", percent: 0 });
+  updateMeetingLevel(microphone, 0, 400);
+  expect(readMeetingLevel(microphone, 500).status).toBe("signal");
+  expect(readMeetingLevel(microphone, 2000).status).toBe("quiet");
+  updateMeetingLevel(microphone, Number.NaN, 3500);
+  expect(readMeetingLevel(microphone, 3600)).toEqual({ status: "stale", percent: 0 });
+});
+
+it("keeps the transcript controls hidden until speech arrives and shows a paused empty state", async () => {
+  const detail = meeting();
+  const first = detail.segments[0];
+  detail.segments = [];
+  detail.state = "paused";
+  renderMeeting(detail);
+  expect(screen.getByText("Recording paused")).toBeTruthy();
+  expect(screen.queryByLabelText("Search this meeting transcript")).toBeNull();
+  act(() => {
+    client.setQueryData(["/api/meetings", detail.id], { ...detail, state: "recording", segments: [first] });
+  });
+  await screen.findByLabelText("Search this meeting transcript");
 });
 
 function renderMeeting(detail = meeting()) {

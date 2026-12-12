@@ -49,6 +49,77 @@ def _install_fake_sounddevice(monkeypatch):
     return fake_sd
 
 
+@pytest.mark.parametrize("always_on", [True, False])
+def test_webcam_microphone_is_not_kept_open_between_dictations(monkeypatch, always_on):
+    webcam = "Mikrofon (Insta360 Link)"
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", always_on)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default")
+    monkeypatch.setattr(Config, "FAVORITE_MIC", webcam)
+    commands = []
+
+    def shell_call(command, *_args, **_kwargs):
+        commands.append(command)
+        return {"success": True, "payload": {"prewarmId": "unexpected"}}
+
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    monkeypatch.setattr(
+        manager,
+        "_device_selection_payload",
+        lambda *_args, **_kwargs: {"devicePreference": "1", "portAudioLabel": webcam},
+    )
+    assert not manager.resume_after_active_capture(temporary=not always_on)
+    assert not manager.is_active
+    assert not manager.ensure_healthy(reason="watchdog")
+    assert commands == []
+
+
+def test_webcam_hotplug_keeps_favorite_and_restores_non_camera_prewarm(monkeypatch):
+    webcam = "Mikrofon (4- Insta360 Link)"
+    internal = {"deviceId": "Microphone Array", "label": "Microphone Array (Default)"}
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default")
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "Mikrofon (Insta360 Link)")
+    commands = []
+
+    def shell_call(command, *_args, **_kwargs):
+        commands.append(command)
+        return {"success": True, "payload": {"prewarmId": "session", "stopped": True}}
+
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    monkeypatch.setattr(manager, "_device_selection_payload", lambda *_args, **_kwargs: {})
+    manager.update_input_devices([internal])
+    assert manager.start_if_enabled()
+    manager.quiesce_for_device_refresh()
+    manager.update_input_devices([internal, {"deviceId": webcam, "label": webcam}])
+    assert not manager.resume_after_device_refresh()
+    assert manager.webcam_mic and not manager.is_active
+    assert not manager.restart_for_route_change()
+    assert not manager.ensure_healthy()
+    assert commands == ["audioPrewarmStart", "audioPrewarmStop"]
+    assert manager.resume_after_active_capture(temporary=True, prebuffer_ms=6000)
+    manager.stop(reason="live_mic_cold_start_failed")
+    assert not manager.resume_after_active_capture()
+    manager.update_input_devices([internal])
+    assert manager.resume_after_active_capture()
+    assert Config.MIC_ALWAYS_ON and Config.FAVORITE_MIC == "Mikrofon (Insta360 Link)"
+    assert commands[-3:] == ["audioPrewarmStart", "audioPrewarmStop", "audioPrewarmStart"]
+
+
+def test_default_webcam_yields_to_explicit_headset(monkeypatch):
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "")
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default")
+    manager = RustAudioPrewarmManager()
+    manager.update_input_devices(
+        [
+            {"deviceId": "HD Webcam", "label": "HD Webcam (Default)"},
+            {"deviceId": "USB Headset", "label": "USB Headset"},
+        ]
+    )
+    assert manager.webcam_mic
+    monkeypatch.setattr(Config, "MIC_DEVICE", "USB Headset")
+    assert not manager.webcam_mic
+
+
 def test_default_device_selection_does_not_load_sounddevice(monkeypatch):
     monkeypatch.setattr(Config, "MIC_DEVICE", "default", raising=False)
     monkeypatch.setattr(Config, "FAVORITE_MIC", "", raising=False)
@@ -489,6 +560,24 @@ def test_rust_audio_prewarm_rejects_config_route_change_without_resolving_device
     assert snapshot["adoptionDeviceIdentityRejectionCount"] == 1
     assert snapshot["lastAdoptionRejectionReason"] == "device_route_generation_mismatch"
     assert "prewarm-stale-route" not in str(snapshot)
+
+
+@pytest.mark.parametrize(("prebuffer_ms", "expected_timeout"), [(None, 2.0), (6000, 6.0)])
+def test_prewarm_extends_start_deadline_only_for_explicit_recording(monkeypatch, prebuffer_ms, expected_timeout):
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False, raising=False)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default", raising=False)
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "", raising=False)
+    timeouts = []
+
+    def shell_call(command, payload, *, timeout_seconds):
+        assert command == "audioPrewarmStart"
+        timeouts.append(timeout_seconds)
+        return {"success": True, "payload": {"prewarmId": "prewarm-temporary"}}
+
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    monkeypatch.setattr(manager, "_device_selection_payload", lambda *_args, **_kwargs: {})
+    assert manager.start_if_enabled(temporary=True, prebuffer_ms=prebuffer_ms) is True
+    assert timeouts == [expected_timeout]
 
 
 def test_rust_audio_prewarm_manager_adopts_temporary_session_without_always_on(monkeypatch):

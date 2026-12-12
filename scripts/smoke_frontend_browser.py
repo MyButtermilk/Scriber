@@ -3135,14 +3135,16 @@ async def exercise_meeting_end_to_end(
     await wait_button("Test microphone and playback")
     await click_button("Test microphone and playback")
     await wait_text("meeting-device-test", "Speaker sound played")
+    await wait_text("meeting-device-test-signal", "Signal received")
     if screenshot_dir is not None:
         await cdp.evaluate(
             r"""
 (() => {
-  const heading = Array.from(document.querySelectorAll('h2'))
-    .find((node) => (node.textContent || '').includes('Ready the room'));
+  const heading = document.querySelector('.meetings-new-meeting-scroll h2');
   const scroller = heading?.closest('.overflow-y-auto');
   if (scroller) scroller.scrollTop = 0;
+  const appScroller = heading?.closest('[data-app-scroll-container]');
+  if (appScroller) appScroller.scrollTop = 0;
   window.scrollTo(0, 0);
   return { ok: !!heading, resetNestedScroller: !!scroller };
 })()
@@ -3158,7 +3160,7 @@ async def exercise_meeting_end_to_end(
 (() => {
   const button = Array.from(document.querySelectorAll('button'))
     .find((node) => (node.textContent || '').includes('Test microphone and playback'));
-  button?.closest('.rounded-2xl')?.scrollIntoView({ block: 'center' });
+  button?.closest('section')?.scrollIntoView({ block: 'center' });
   return { ok: !!button };
 })()
 """,

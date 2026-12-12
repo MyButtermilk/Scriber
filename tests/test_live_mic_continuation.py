@@ -168,6 +168,22 @@ async def continuation(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_batch_response_timing_stays_with_its_recording_during_continuation(continuation):
+    ctl = continuation.controller
+    first, first_record = await continuation.start("Erster Gedanke.")
+    first_stop = continuation.stop()
+    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    _, second_record = await continuation.start("Nachtrag.")
+
+    # Bounded reads stream the response body and can bypass aiohttp's chunk hook.
+    first.callbacks["on_provider_response_complete"]()
+    assert ctl._hot_path_has_mark(first_record.id, "provider_response_complete")
+    assert not ctl._hot_path_has_mark(second_record.id, "provider_response_complete")
+    first.provider_gate.set()
+    await asyncio.wait_for(first_stop, 2)
+
+
+@pytest.mark.asyncio
 async def test_capture_restarts_before_old_provider_finishes_and_late_text_stays_separate(continuation):
     ctl = continuation.controller
     first, first_record = await continuation.start("Erster Gedanke.")

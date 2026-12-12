@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import { Check, ChevronRight, Copy } from "lucide-react";
 import type { RuntimeLogContext, RuntimeLogContextValue } from "@/lib/api-types";
+import { firstValidDurationMs, PASTE_TIMING_NOTE } from "@/lib/runtime-diagnostics";
 import { useI18n } from "@/i18n";
 
 type RuntimeLogMessageProps = {
@@ -15,14 +16,40 @@ type DisplayMetric = {
   key: string;
   label: string;
   value: string;
-  group?: "startup" | "finalization";
 };
 
-const HOT_PATH_METRICS: Array<[string, string, "startup" | "finalization"]> = [
-  ["hotkey_received_to_mic_ready_ms", "Microphone ready", "startup"],
-  ["hotkey_received_to_first_audible_audio_frame_ms", "Audio ready", "startup"],
-  ["stop_requested_to_provider_final_received_ms", "Final transcript", "finalization"],
-  ["stop_requested_to_first_paste_ms", "Text inserted", "finalization"],
+type TimingField = [key: string, label: string, fallbackKey?: string];
+
+const STARTUP_TIMINGS: TimingField[] = [
+  ["hotkey_received_to_mic_ready_ms", "Microphone ready", "activation_received_to_mic_ready_ms"],
+  [
+    "hotkey_received_to_first_audible_audio_frame_ms",
+    "Audio ready",
+    "activation_received_to_first_audible_audio_frame_ms",
+  ],
+];
+
+const FINALIZATION_TOTALS: TimingField[] = [
+  ["stop_requested_to_provider_final_received_ms", "Final transcript"],
+  ["stop_requested_to_first_paste_ms", "Paste request returned"],
+];
+
+const FINALIZATION_STAGES: TimingField[] = [
+  ["stop_requested_to_encoder_tail_started_ms", "Stop → final encoding"],
+  ["encoder_tail_started_to_encoder_tail_completed_ms", "Audio encoding tail"],
+  ["encoder_tail_completed_to_request_started_ms", "Encoding end → request"],
+  ["stop_requested_to_request_started_ms", "Stop → request"],
+  ["request_started_to_first_request_chunk_sent_ms", "Request → upload"],
+  ["first_request_chunk_sent_to_last_request_chunk_sent_ms", "Audio upload"],
+  ["last_request_chunk_sent_to_response_headers_received_ms", "Upload end → headers"],
+  ["response_headers_received_to_first_response_chunk_received_ms", "Headers → first data"],
+  ["first_response_chunk_received_to_provider_final_received_ms", "First data → transcript"],
+  ["response_headers_received_to_provider_response_complete_ms", "Read response body"],
+  ["provider_response_complete_to_provider_final_received_ms", "Response end → transcript"],
+  ["provider_final_received_to_post_processing_started_ms", "Wait for post-processing"],
+  ["post_processing_started_to_post_processing_completed_ms", "Post-processing"],
+  ["post_processing_completed_to_first_paste_ms", "Post-processing → paste"],
+  ["provider_final_received_to_first_paste_ms", "Transcript → paste"],
 ];
 
 const CONTEXT_LABELS: Array<[keyof RuntimeLogContext, string]> = [
@@ -35,10 +62,6 @@ const CONTEXT_LABELS: Array<[keyof RuntimeLogContext, string]> = [
 ];
 
 const LONG_MESSAGE_PREVIEW_CHARS = 320;
-
-function isFiniteNumber(value: RuntimeLogContextValue | undefined): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
 
 function formatDuration(value: number, formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string) {
   if (value >= 10_000) {
@@ -69,14 +92,15 @@ function countPrimitiveFields(value: RuntimeLogContextValue | RuntimeLogContext)
 }
 
 function hotPathMetrics(
+  fields: TimingField[],
   context: RuntimeLogContext | null | undefined,
   formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string,
 ): DisplayMetric[] {
   const meta = context?.meta;
   if (!meta) return [];
-  return HOT_PATH_METRICS.flatMap(([key, label, group]) => {
-    const value = meta[key];
-    return isFiniteNumber(value) ? [{ key, label, value: formatDuration(value, formatNumber), group }] : [];
+  return fields.flatMap(([key, label, fallbackKey]) => {
+    const value = firstValidDurationMs(meta[key], fallbackKey && meta[fallbackKey]);
+    return value === null ? [] : [{ key, label, value: formatDuration(value, formatNumber) }];
   });
 }
 
@@ -104,8 +128,9 @@ function technicalContextRows(
     const value = context[key];
     return typeof value === "string" && value.trim() ? [[label, value] as [string, string]] : [];
   });
-  if (typeof context.durationMs === "number" && Number.isFinite(context.durationMs)) {
-    rows.push(["Duration", formatDuration(context.durationMs, formatNumber)]);
+  const durationMs = firstValidDurationMs(context.durationMs);
+  if (durationMs !== null) {
+    rows.push(["Duration", formatDuration(durationMs, formatNumber)]);
   }
   if (typeof context.milestone === "boolean") {
     rows.push(["Milestone", context.milestone ? t("Yes") : t("No")]);
@@ -132,11 +157,16 @@ export const RuntimeLogMessage = memo(function RuntimeLogMessage({
 }: RuntimeLogMessageProps) {
   const { formatNumber, t } = useI18n();
   const isLongMessage = message.length > LONG_MESSAGE_PREVIEW_CHARS || message.split("\n").length > 6;
-  const timingMetrics = hotPathMetrics(context, formatNumber);
-  const startupMetrics = timingMetrics.filter((metric) => metric.group === "startup");
-  const finalizationMetrics = timingMetrics.filter((metric) => metric.group === "finalization");
-  const configMetrics = configurationMetrics(context);
-  const summaryMetrics = timingMetrics.length ? timingMetrics : configMetrics;
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const startupMetrics = hotPathMetrics(STARTUP_TIMINGS, context, formatNumber);
+  const finalizationTotals = hotPathMetrics(FINALIZATION_TOTALS, context, formatNumber);
+  const summaryMetrics =
+    startupMetrics.length || finalizationTotals.length
+      ? [...startupMetrics, ...finalizationTotals]
+      : configurationMetrics(context);
+  const finalizationMetrics = detailsOpen
+    ? [...finalizationTotals, ...hotPathMetrics(FINALIZATION_STAGES, context, formatNumber)]
+    : [];
   const contextRows = context ? technicalContextRows(context, formatNumber, t) : [];
   const contextFieldCount = context ? countPrimitiveFields(context) : 0;
   const fullMessageCopyKey = `${copyKey}:message`;
@@ -158,7 +188,7 @@ export const RuntimeLogMessage = memo(function RuntimeLogMessage({
       )}
 
       {context && (
-        <details className="debug-log-details">
+        <details className="debug-log-details" onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
           <summary>
             <ChevronRight className="debug-log-details-chevron" aria-hidden="true" />
             <span>{t("Technical details")}</span>
@@ -208,6 +238,9 @@ export const RuntimeLogMessage = memo(function RuntimeLogMessage({
                     </div>
                   ))}
                 </dl>
+                {finalizationTotals.some((metric) => metric.key === "stop_requested_to_first_paste_ms") && (
+                  <p className="mt-2 text-xs text-muted-foreground">{t(PASTE_TIMING_NOTE)}</p>
+                )}
               </section>
             )}
 

@@ -37,3 +37,15 @@ test("latencies keep the newest valid measurement for each exact stage", () => {
     [null, null, null],
   );
 });
+
+test("the latest button activation replaces stale hotkey timings and valid hotkey values take precedence", () => {
+  const logs = [
+    entry({ meta: { hotkey_received_to_mic_ready_ms: 99 } }),
+    entry({ meta: { activation_received_to_mic_ready_ms: 45 } }),
+  ];
+  assert.equal(runtimeLatencySamples(logs)[0].durationMs, 45);
+  logs.push(entry({ meta: { activation_received_to_mic_ready_ms: 10, hotkey_received_to_mic_ready_ms: 0 } }));
+  assert.equal(runtimeLatencySamples(logs)[0].durationMs, 0);
+  logs.push(entry({ meta: { activation_received_to_mic_ready_ms: 15, hotkey_received_to_mic_ready_ms: -1 } }));
+  assert.equal(runtimeLatencySamples(logs)[0].durationMs, 15);
+});

@@ -23,7 +23,8 @@ from src.runtime.audio_frame_pipe import (
     AudioFrameSequenceGuard,
     decode_audio_frame_header,
 )
-from src.runtime.shell_ipc import call_shell_ipc
+from src.runtime.cancellation import to_thread_cancellation_barrier
+from src.runtime.shell_ipc import LIVE_MIC_START_TIMEOUT_SECONDS, call_shell_ipc
 
 
 def _mic():
@@ -242,7 +243,7 @@ class RustCaptureWavArtifact:
         return True
 
     async def release_async(self) -> bool:
-        return bool(await _mic()._run_bounded_blocking_transition(self.release))
+        return bool(await to_thread_cancellation_barrier(self.release))
 
     def diagnostic_snapshot(self) -> dict:
         return {
@@ -424,6 +425,8 @@ class RustPrototypeFrameSource(AudioFrameSource):
         self.capture_route_source = "freshResolution"
         self.device_selection_ms = None
         self.capture_start_response_ms = None
+        self.capture_start_queue_ms: float | None = None
+        self.capture_start_transport_ms: float | None = None
         self.first_live_frame_wait_ms = None
         self.adopted_prewarm: dict | None = None
         self.frame_pipe_reader_end_reason = "notStarted"
@@ -626,7 +629,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
         self._mark_start("audio_capture_start_ipc_started")
         capture_start_started = time.monotonic()
         self._native_audio_stop_state = None
-        response = self._shell_call("audioCaptureStart", payload, timeout_seconds=2.0)
+        response = self._shell_call("audioCaptureStart", payload, timeout_seconds=LIVE_MIC_START_TIMEOUT_SECONDS)
         self.capture_start_response_ms = round(
             max(0.0, time.monotonic() - capture_start_started) * 1000.0,
             3,
@@ -635,6 +638,9 @@ class RustPrototypeFrameSource(AudioFrameSource):
         if not isinstance(response, dict):
             self.fallback_reason = "rustCaptureInvalidResponse"
             raise RuntimeError("Rust audio capture start returned an invalid response")
+        timings = response.get("clientTimingsMs")
+        self.capture_start_queue_ms = timings.get("queue") if isinstance(timings, dict) else None
+        self.capture_start_transport_ms = timings.get("transport") if isinstance(timings, dict) else None
         response_payload = response.get("payload") if isinstance(response, dict) else None
         if not isinstance(response_payload, dict):
             response_payload = {}
@@ -957,6 +963,9 @@ class RustPrototypeFrameSource(AudioFrameSource):
             "captureRouteSource": self.capture_route_source,
             "deviceSelectionMs": self.device_selection_ms,
             "captureStartResponseMs": self.capture_start_response_ms,
+            "captureStartQueueMs": self.capture_start_queue_ms,
+            "captureStartTransportMs": self.capture_start_transport_ms,
+            "captureStartTimeoutMs": LIVE_MIC_START_TIMEOUT_SECONDS * 1000.0,
             "firstLiveFrameWaitMs": self.first_live_frame_wait_ms,
             "adoptedPrewarm": self._redacted_adopted_prewarm(),
             "streamIdHash": _hash_private_hint(self.stream_id),

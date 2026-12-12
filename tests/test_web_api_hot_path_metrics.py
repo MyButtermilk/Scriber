@@ -3,27 +3,132 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from src import database
+from src.config import Config
 from src.data.latency_metrics_store import LatencyMetricsStore
 from src.web_api import ScriberWebController
 
 
+@pytest.fixture(autouse=True)
+def isolate_controller_database(tmp_path, monkeypatch):
+    database._close_all_connections()
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False)
+    monkeypatch.setattr(Config, "DIAGNOSTIC_LOGGING_ENABLED", True)
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    yield
+    database._close_all_connections()
+
+
 @pytest.mark.asyncio
-async def test_hot_path_report_persisted_only_once(tmp_path):
+@pytest.mark.parametrize("injection_worker", [False, True])
+async def test_hot_path_report_persisted_only_once(tmp_path, injection_worker):
     loop = asyncio.get_running_loop()
     metrics_store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
     ctl = ScriberWebController(loop, latency_metrics_store=metrics_store)
     session_id = "session-hot-path"
 
     ctl._start_hot_path_tracer(session_id)
-    ctl._mark_hot_path(session_id, "first_paste")
-    ctl._emit_hot_path_report_once(session_id)
-    ctl._emit_hot_path_report_once(session_id)
-    await ctl._wait_for_pending_metric_writes()
+    ctl._emit_workflow_event = MagicMock()
+
+    def paste_done():
+        ctl._mark_hot_path(session_id, "first_paste")
+        return ctl._emit_hot_path_report_once(session_id)
+
+    emitted = await asyncio.to_thread(paste_done) if injection_worker else paste_done()
+    assert emitted is True
+    assert ctl._emit_hot_path_report_once(session_id, required_marker=None) is False
+    ctl._emit_workflow_event.assert_called_once()
+    ctl._clear_hot_path_tracer(session_id)
+    ctl.begin_shutdown()
+    assert await ctl._wait_for_pending_metric_writes() == 0
 
     rows = metrics_store.latest(limit=10)
     assert len(rows) == 1
     assert rows[0].session_id == session_id
     assert rows[0].total_ms >= 0.0
+    metrics_store.close()
+
+
+def test_hot_path_late_write_after_loop_close_is_ignored():
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    ctl = MagicMock(_loop=closed_loop)
+    ScriberWebController._schedule_hot_path_metric_persist(ctl, "late", {"stop_requested_to_first_paste_ms": 1})
+    ctl._metrics_persist_tasks.add.assert_not_called()
+    ctl._latency_metrics_store.record.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_hot_path_disabled_diagnostics_skip_report_and_queued_write(tmp_path, monkeypatch):
+    store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
+    ctl = ScriberWebController(asyncio.get_running_loop(), latency_metrics_store=store)
+    ctl._emit_workflow_event = MagicMock()
+    ctl._schedule_hot_path_metric_persist("queued", {"activation_received_to_first_paste_ms": 1})
+    monkeypatch.setattr(Config, "DIAGNOSTIC_LOGGING_ENABLED", False)
+    ctl._start_hot_path_tracer("disabled")
+    ctl._mark_hot_path("disabled", "first_paste")
+    assert not await asyncio.to_thread(ctl._emit_hot_path_report_once, "disabled")
+    assert await ctl._wait_for_pending_metric_writes() == 0
+    monkeypatch.setattr(Config, "DIAGNOSTIC_LOGGING_ENABLED", True)
+    assert not ctl._emit_hot_path_report_once("disabled", required_marker=None)
+    ctl._emit_workflow_event.assert_not_called()
+    assert store.latest(limit=10) == []
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_hot_path_log_separates_encoder_transport_postprocessing_and_paste(tmp_path):
+    store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
+    ctl = ScriberWebController(asyncio.get_running_loop(), latency_metrics_store=store)
+    ctl._emit_workflow_event = MagicMock()
+    key = "timing"
+    ctl._start_hot_path_tracer(key, start_request_timestamp_ns=1)
+    for ms, marker in enumerate(
+        (
+            "stop_requested",
+            "encoder_tail_started",
+            "encoder_tail_completed",
+            "request_started",
+            "first_request_chunk_sent",
+            "last_request_chunk_sent",
+            "response_headers_received",
+            "first_response_chunk_received",
+            "provider_response_complete",
+            "provider_final_received",
+            "post_processing_started",
+            "post_processing_completed",
+            "unlisted_marker",
+            "first_paste",
+        ),
+        start=1,
+    ):
+        ctl._mark_hot_path(key, marker, timestamp_ns=ms * 1_000_000)
+
+    assert ctl._emit_hot_path_report_once(key)
+    assert await ctl._wait_for_pending_metric_writes() == 0
+    event = ctl._emit_workflow_event.call_args.kwargs
+    meta = event["meta"]
+    assert meta["stop_requested_to_encoder_tail_started_ms"] == 1
+    assert meta["encoder_tail_started_to_encoder_tail_completed_ms"] == 1
+    assert meta["encoder_tail_completed_to_request_started_ms"] == 1
+    assert meta["stop_requested_to_request_started_ms"] == 3
+    assert meta["request_started_to_first_request_chunk_sent_ms"] == 1
+    assert meta["first_request_chunk_sent_to_last_request_chunk_sent_ms"] == 1
+    assert meta["last_request_chunk_sent_to_response_headers_received_ms"] == 1
+    assert meta["response_headers_received_to_first_response_chunk_received_ms"] == 1
+    assert meta["first_response_chunk_received_to_provider_final_received_ms"] == 2
+    assert meta["response_headers_received_to_provider_response_complete_ms"] == 2
+    assert meta["provider_response_complete_to_provider_final_received_ms"] == 1
+    assert meta["provider_final_received_to_post_processing_started_ms"] == 1
+    assert meta["post_processing_started_to_post_processing_completed_ms"] == 1
+    assert meta["post_processing_completed_to_first_paste_ms"] == 2
+    assert meta["provider_final_received_to_first_paste_ms"] == 4
+    assert meta["stop_requested_to_first_paste_ms"] == 13
+    assert not any("unlisted_marker" in field for field in meta)
+    assert len(event["message"]) < 240
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -52,6 +157,7 @@ async def test_hot_path_log_is_human_readable_and_keeps_full_report_out_of_messa
         "activation_received_to_first_audible_audio_frame_ms",
         "stop_requested_to_provider_final_received_ms",
         "stop_requested_to_first_paste_ms",
+        "provider_final_received_to_first_paste_ms",
         "measurement_count",
     }
     await ctl._wait_for_pending_metric_writes()

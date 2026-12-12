@@ -887,6 +887,36 @@ def test_rust_prototype_frame_source_passes_shell_inventory_hash(monkeypatch):
     assert commands[1][1]["nativeEndpointIdHash"] == "insta-hash"
 
 
+def test_slow_rust_capture_start_keeps_one_request_through_sidecar_deadline(monkeypatch):
+    commands: list[str] = []
+    monkeypatch.setattr(microphone, "_rust_audio_device_selection_payload", lambda *_args, **_kwargs: {})
+
+    def shell_call(command, payload, *, timeout_seconds):
+        commands.append(command)
+        if command == "audioCaptureStart":
+            # Five seconds for the sidecar plus a little shell/IPC overhead.
+            if timeout_seconds < 5.2:
+                return {"success": False, "errorCode": "transportError"}
+            assert timeout_seconds <= 6.0
+            return {
+                "success": True,
+                "payload": {"streamId": "late-live", "framePipe": "memory-pipe"},
+                "clientTimingsMs": {"queue": 10.0, "transport": 5190.0},
+            }
+        assert command == "audioCaptureStop"
+        return {"success": True, "payload": {"stopped": True}}
+
+    source = RustPrototypeFrameSource(
+        sample_rate=16000, target_channels=1, block_size=512, device="default", shell_call=shell_call
+    )
+    source.open(lambda *_args: None)
+    source.stop(close=True)
+    assert commands == ["audioCaptureStart", "audioCaptureStop"]
+    assert source.diagnostic_snapshot()["captureStartTimeoutMs"] == 6000
+    assert source.diagnostic_snapshot()["captureStartQueueMs"] == 10.0
+    assert source.diagnostic_snapshot()["captureStartTransportMs"] == 5190.0
+
+
 def test_rust_prototype_frame_source_reads_binary_frame_pipe(monkeypatch):
     audio = np.full((512, 1), 321, dtype=np.int16)
     frame = encode_audio_frame(
@@ -2835,7 +2865,7 @@ async def test_failed_live_ready_does_not_commit_or_publish_ready_and_rolls_back
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked_phase", ["attach", "open", "commit"])
+@pytest.mark.parametrize("blocked_phase", ["attach", "open", "open_failed", "commit"])
 async def test_cancelled_start_waits_for_native_ownership_transition_and_rolls_back(
     monkeypatch,
     blocked_phase,
@@ -2858,6 +2888,9 @@ async def test_cancelled_start_waits_for_native_ownership_transition_and_rolls_b
         def open(self, callback):
             events.append("open")
             block_if_selected("open")
+            if blocked_phase == "open_failed":
+                block_if_selected("open_failed")
+                raise RuntimeError("Late capture start failure")
             return super().open(callback)
 
         def start(self) -> None:
@@ -2894,6 +2927,7 @@ async def test_cancelled_start_waits_for_native_ownership_transition_and_rolls_b
         block_size=512,
         keep_alive=True,
         prewarm_manager=BlockingPrewarmManager(),
+        on_ready=lambda: events.append("ready"),
     )
     mic._create_audio_task = lambda: None
 
@@ -2903,27 +2937,27 @@ async def test_cancelled_start_waits_for_native_ownership_transition_and_rolls_b
     mic._drain_queue = fake_drain_queue
     mic._create_frame_source = lambda: fake_source
 
-    fail_safe = threading.Timer(1.0, release_transition.set)
-    fail_safe.start()
     start_task = asyncio.create_task(mic.start(microphone.StartFrame()))
     try:
-        while not transition_entered.is_set():
-            await asyncio.sleep(0.005)
+        assert await asyncio.to_thread(transition_entered.wait, 1.0)
         start_task.cancel()
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        start_task.cancel()
+        await asyncio.sleep(0)
         assert not start_task.done()
-        release_transition.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(start_task, timeout=1.0)
     finally:
-        fail_safe.cancel()
+        release_transition.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(start_task, timeout=1.0)
 
+    assert "ready" not in events
+    assert ("commit" in events) == (blocked_phase == "commit")
     assert rollback_ids == ["prewarm-rust-cancel"]
     assert events.index(f"{blocked_phase}-returned") < events.index("rollback")
     assert fake_source.stream.active is False
-    if blocked_phase in {"open", "commit"}:
+    if blocked_phase in {"open", "open_failed", "commit"}:
         assert fake_source.stream.closed is True
-        assert "stop:True" in events
+        assert events.count("stop:True") == 1
     else:
         assert fake_source.open_calls == 0
 
@@ -3185,6 +3219,7 @@ def test_microphone_startup_diagnostics_exclude_content_and_endpoint_identity():
         _first_frame_timeout_seconds=3.0,
         diagnostic_snapshot=lambda: {
             "firstLiveFrameWaitMs": 750.0,
+            "captureStartTimeoutMs": 6000.0,
             "deviceSelectionMs": float("nan"),
             "captureRouteSource": "prewarmLease",
             "sidecarStopConfirmed": True,
@@ -3200,6 +3235,7 @@ def test_microphone_startup_diagnostics_exclude_content_and_endpoint_identity():
     result = mic.startup_diagnostics()
 
     assert result["firstLiveFrameWaitMs"] == 750.0
+    assert result["captureStartTimeoutMs"] == 6000.0
     assert result["firstLiveFrameTimeoutMs"] == 3000.0
     assert result["deviceSelectionMs"] is None
     assert result["prewarmRequested"] is True

@@ -229,6 +229,7 @@ describe("File transcript retry", () => {
       target: { files: [new File(["fixture"], "recording.mp4")] },
     });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByRole("button", { name: "Resume transcription" })).toBeEnabled();
     expect(startFileUploadBatch).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
   });

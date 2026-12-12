@@ -74,6 +74,7 @@ _AZURE_MAI_CONTENT_TYPES = {
     ".flac": "audio/flac",
 }
 _AZURE_MAI_PRE_CONNECT_RETRY_DELAYS = (0.25, 0.75)
+_LIVE_MP3_INLINE_LIMIT = 2 * 1024 * 1024
 
 AzureMaiRawTransport = Callable[..., Awaitable[tuple[int, str]]]
 
@@ -609,7 +610,14 @@ async def _azure_mai_http_raw_transport(
     audio_preparation_implementation: str | None = None,
     on_success_response: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[int, str]:
-    del audio_preparation_implementation
+    # A per-request total replaces aiohttp's session timeouts. Keep the
+    # configured connection limits for Live Mic even with a long response budget.
+    pool_timeout = getattr(session, "timeout", None) if audio_preparation_implementation else None
+    timeout = aiohttp.ClientTimeout(
+        total=timeout_secs,
+        connect=getattr(pool_timeout, "connect", None),
+        sock_connect=getattr(pool_timeout, "sock_connect", None),
+    )
     data = aiohttp.FormData()
     data.add_field("audio", audio_source, filename=filename, content_type=content_type)
     data.add_field("definition", json.dumps(definition), content_type="application/json")
@@ -617,7 +625,7 @@ async def _azure_mai_http_raw_transport(
         url,
         data=data,
         headers={"Ocp-Apim-Subscription-Key": speech_key},
-        timeout=aiohttp.ClientTimeout(total=timeout_secs),
+        timeout=timeout,
     ) as resp:
         raw = await read_response_text_limited(resp, 64 * 1024 * 1024)
         if resp.status < 400 and on_success_response is not None:
@@ -939,6 +947,16 @@ class AzureMaiTranscribeSTTService(STTService):
         return await self._transcribe_mp3(mp3_bytes)
 
     async def _transcribe_mp3(self, mp3_source: bytes | BinaryIO) -> str:
+        # A known-size bytes payload avoids an executor dispatch per read.
+        # Only inspect the in-memory backing store of our finished encoder
+        # spools. Never read a file on the event loop or alter replay input.
+        if self._raw_transport is None and isinstance(mp3_source, tempfile.SpooledTemporaryFile):
+            memory = getattr(mp3_source, "_file", None)
+            if isinstance(memory, io.BytesIO) and memory.tell() == 0:
+                with memory.getbuffer() as view:
+                    size = view.nbytes
+                if 0 < size <= _LIVE_MP3_INLINE_LIMIT:
+                    mp3_source = memory.getvalue()
 
         async def _call(session: aiohttp.ClientSession) -> dict[str, Any]:
             return await transcribe_with_azure_mai(

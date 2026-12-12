@@ -1,10 +1,81 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import type { RuntimeLogContext } from "@/lib/api-types";
 import { RuntimeLogMessage } from "./RuntimeLogMessage";
 
 beforeEach(() => localStorage.setItem(LANGUAGE_STORAGE_KEY, "en"));
+
+function renderTimings(meta: RuntimeLogContext["meta"]) {
+  return render(
+    <LocaleProvider>
+      <RuntimeLogMessage
+        message="Live mic timing"
+        context={{ stage: "hot_path_report", meta }}
+        copyKey="timing"
+        copiedKey=""
+        onCopy={vi.fn()}
+      />
+    </LocaleProvider>,
+  );
+}
+
+it("keeps a four-value summary and shows the transport and local waits only in the details", async () => {
+  renderTimings({
+    activation_received_to_mic_ready_ms: 85,
+    activation_received_to_first_audible_audio_frame_ms: 151,
+    stop_requested_to_provider_final_received_ms: 1420,
+    stop_requested_to_first_paste_ms: 1510,
+    encoder_tail_started_to_encoder_tail_completed_ms: 35,
+    stop_requested_to_request_started_ms: 60,
+    last_request_chunk_sent_to_response_headers_received_ms: 815,
+    response_headers_received_to_provider_response_complete_ms: 128,
+    provider_response_complete_to_provider_final_received_ms: 17,
+    provider_final_received_to_post_processing_started_ms: 0,
+    post_processing_started_to_post_processing_completed_ms: 25,
+    post_processing_completed_to_first_paste_ms: 65,
+  });
+  const summary = within(screen.getByLabelText("Key diagnostic values"));
+  expect(summary.getAllByRole("term").map((item) => item.textContent)).toEqual([
+    "Microphone ready",
+    "Audio ready",
+    "Final transcript",
+    "Paste request returned",
+  ]);
+  expect(summary.getByText("85.0 ms")).toBeVisible();
+  expect(summary.getByText("1.51 s")).toBeVisible();
+  expect(screen.queryByText("Audio encoding tail")).toBeNull();
+  fireEvent.click(screen.getByText("Technical details"));
+  const details = within(await screen.findByRole("region", { name: "Finalization timings" }));
+  expect(details.getByText("Audio encoding tail")).toBeVisible();
+  expect(details.getByText("Upload end → headers")).toBeVisible();
+  expect(details.getByText("Read response body")).toBeVisible();
+  expect(details.getByText("Response end → transcript")).toBeVisible();
+  expect(details.getByText("Wait for post-processing")).toBeVisible();
+  expect(details.getByText("0.0 ms")).toBeVisible();
+  expect(details.getByText("Post-processing → paste")).toBeVisible();
+  expect(details.getByText(/target app may show the text later/i)).toBeVisible();
+});
+
+it("prefers valid hotkey values without duplicates and omits unavailable or invalid timings", async () => {
+  renderTimings({
+    activation_received_to_mic_ready_ms: 105,
+    hotkey_received_to_mic_ready_ms: 57,
+    activation_received_to_first_audible_audio_frame_ms: 85,
+    hotkey_received_to_first_audible_audio_frame_ms: -2,
+    stop_requested_to_first_paste_ms: -1,
+    first_request_chunk_sent_to_last_request_chunk_sent_ms: Number.NaN,
+    first_response_chunk_received_to_provider_final_received_ms: 18,
+    post_processing_started_to_post_processing_completed_ms: -10,
+  });
+  fireEvent(window, new StorageEvent("storage", { key: LANGUAGE_STORAGE_KEY, newValue: "de" }));
+  const summary = within(await screen.findByLabelText("Wichtige Diagnosewerte"));
+  expect(summary.getAllByRole("definition").map((item) => item.textContent)).toEqual(["57,0 ms", "85,0 ms"]);
+  fireEvent.click(screen.getByText("Technische Details"));
+  const details = within(await screen.findByRole("region", { name: "Zeiten nach dem Stopp" }));
+  expect(details.getAllByRole("term").map((item) => item.textContent)).toEqual(["Erste Daten → Transkript"]);
+  expect(details.getByText("18,0 ms")).toBeVisible();
+});
 
 it("does not serialize closed JSON, serializes once when opened, and copies exact redacted context", async () => {
   const context: RuntimeLogContext = { event: "completed", meta: { count: 12, model: "test-model" } };

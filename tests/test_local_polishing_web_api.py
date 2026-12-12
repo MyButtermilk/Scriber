@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from src import database, web_api
+from src import database, web_api, web_api_ws_polishing
 from src.config import Config
 from src.data.audio_admission_store import AudioAdmissionStore
 from src.local_polishing import (
@@ -27,6 +28,48 @@ from src.web_api import ScriberWebController, TranscriptRecord
 
 def _sha(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "engine", "loaded", "should_import"),
+    [
+        (True, "cloud", False, True),
+        (True, "cloud", True, False),
+        (False, "cloud", False, False),
+        (True, "local", False, False),
+    ],
+)
+async def test_live_mic_preloads_only_cold_cloud_polishing_off_loop(
+    monkeypatch, enabled, engine, loaded, should_import
+):
+    imports = []
+    pending = []
+    modules = {"src.web_api": web_api}
+    if loaded:
+        modules["src.post_processing"] = object()
+
+    def load_module(name):
+        imports.append((name, threading.get_ident()))
+
+    monkeypatch.setattr(web_api_ws_polishing, "sys", SimpleNamespace(modules=modules))
+    monkeypatch.setattr(web_api_ws_polishing, "import_module", load_module)
+    monkeypatch.setattr(Config, "POST_PROCESSING_ENGINE", engine)
+    monkeypatch.setattr(Config, "POST_PROCESSING_MODEL", "openai/gpt-oss-120b:cerebras")
+    prewarm = AsyncMock()
+    controller = SimpleNamespace(
+        _shutting_down=False,
+        _loop=asyncio.get_running_loop(),
+        _provider_http_transport=SimpleNamespace(prewarm_origin=prewarm),
+        _spawn_detached=lambda coro, *, name: pending.append(coro),
+    )
+    ScriberWebController._schedule_live_provider_tls_prewarm(controller, "azure_mai", post_process=enabled)
+    assert not imports
+    await asyncio.gather(*pending)
+    assert [name for name, _ in imports] == (["src.post_processing"] if should_import else [])
+    assert all(thread != threading.get_ident() for _, thread in imports)
+    providers = [call.kwargs["provider"] for call in prewarm.await_args_list]
+    assert providers == (["azure_mai", "openrouter"] if enabled and engine == "cloud" else ["azure_mai"])
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 from datetime import UTC
+from importlib import import_module
 from typing import Any
 
 from aiohttp import web
@@ -134,6 +135,7 @@ class _WebApiWsPolishingMixin:
         prewarm_origin = getattr(transport, "prewarm_origin", None)
         if not callable(prewarm_origin):
             return
+        spawn = self._spawn_detached
         targets: list[tuple[str, str]] = []
         prov = str(provider or "").strip().lower()
         if prov == "azure_mai":
@@ -154,6 +156,14 @@ class _WebApiWsPolishingMixin:
             targets.append(("https://asr.api.speechmatics.com/v2/jobs", "speechmatics_async"))
 
         if post_process and str(_wa().Config.POST_PROCESSING_ENGINE or "cloud").strip().lower() == "cloud":
+            # The first import also loads the model adapters. Do that work off
+            # the event loop while recording, without creating a prompt or
+            # starting a generation. Stop still imports normally on a miss.
+            if "src.post_processing" not in sys.modules:
+                spawn(
+                    asyncio.to_thread(import_module, "src.post_processing"),
+                    name="live-mic-post-processing-import",
+                )
             pp_model = (
                 str(_wa().Config.POST_PROCESSING_MODEL or _wa().Config.DEFAULT_POST_PROCESSING_MODEL or "")
                 .strip()
@@ -171,7 +181,7 @@ class _WebApiWsPolishingMixin:
             if url in seen:
                 continue
             seen.add(url)
-            self._spawn_detached(
+            spawn(
                 prewarm_origin(url, provider=label),
                 name=f"live-tls-prewarm-{label}",
             )
@@ -907,6 +917,7 @@ class _WebApiWsPolishingMixin:
         raw_text = record.content_text().strip()
         if not raw_text:
             return
+        raw_words = len(raw_text.split())
 
         # Broadcast UI status without blocking the critical-path LLM HTTP request.
         self._spawn_detached(
@@ -932,7 +943,7 @@ class _WebApiWsPolishingMixin:
             "model": selected_model,
             "status": "started",
             "rawChars": len(raw_text),
-            "rawWords": len(raw_text.split()),
+            "rawWords": raw_words,
             "fallbackToRaw": False,
             "postProcessed": False,
         }
@@ -951,7 +962,7 @@ class _WebApiWsPolishingMixin:
             meta={
                 "model": selected_model,
                 "raw_chars": len(raw_text),
-                "raw_words": len(raw_text.split()),
+                "raw_words": raw_words,
             },
         )
 
@@ -1032,7 +1043,7 @@ class _WebApiWsPolishingMixin:
                     "engine": selected_engine,
                     "model": selected_model,
                     "raw_chars": len(raw_text),
-                    "raw_words": len(raw_text.split()),
+                    "raw_words": raw_words,
                     "processed_chars": len(record.content_text()),
                     "provider_response_chars": processing_diagnostics.get("providerResponseChars"),
                     "prompt_chars": processing_diagnostics.get("promptChars"),
@@ -1177,7 +1188,7 @@ class _WebApiWsPolishingMixin:
                     "error": processing_failure_summary,
                     "error_type": processing_failure.__class__.__name__,
                     "raw_chars": len(raw_text),
-                    "raw_words": len(raw_text.split()),
+                    "raw_words": raw_words,
                     "prompt_chars": processing_diagnostics.get("promptChars"),
                     "max_output_tokens": processing_diagnostics.get("maxOutputTokens"),
                     "openrouter_reasoning_effort": processing_diagnostics.get("openRouterReasoningEffort"),

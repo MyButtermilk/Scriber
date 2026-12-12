@@ -195,29 +195,31 @@ def _read_tail(path: Path, *, max_bytes: int = _MAX_LOG_BYTES, start_offset: int
                 handle.seek(start_offset)
             data = handle.read(readable_size)
     text = data.decode("utf-8", errors="replace")
-    if path.suffix == ".jsonl":
-        # Share Loguru's decoded, allowlisted projection with the Debug Console.
+    if path.suffix.lower() == ".jsonl":
+        # Share the decoded, allowlisted projection with the Debug Console.
         # Import lazily because that module uses this module's redaction helpers.
-        from src.runtime.debug_logs import _parse_log_line
+        from src.runtime.debug_logs import _decode_log_object, _project_log_object
 
         lines: list[str] = []
-        for number, line in enumerate(text.splitlines(), start=1):
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
+        for number, line in enumerate(text.split("\n"), start=1):
+            payload = _decode_log_object(line)
+            if payload is None:
                 continue
-            if not isinstance(payload, dict):
-                continue
-            if isinstance(payload.get("record"), dict):
-                entry = _parse_log_line(line, source=path.name, line_number=number)
-                if entry is None:
-                    continue
-                payload = entry.to_public()
+            entry = _project_log_object(payload, source=path.name, line_number=number)
+            if payload.get("event") == "managed_backend_exit" and "record" not in payload:
+                # Preserve native exit evidence without copying arbitrary extras.
+                public = {"event": "managed_backend_exit", "timestampMs": entry.timestamp_ms}
+                for key in ("pidHash", "launchKind", "status"):
+                    value = payload.get(key)
+                    if isinstance(value, str):
+                        public[key] = redact_text(value)
+                    elif key == "status" and type(value) is int:
+                        public[key] = value
             else:
-                # Native crash records have their own schema: preserve exit
-                # codes/lifecycle evidence while redacting decoded values.
-                payload = redact_mapping(payload)
-            lines.append(json.dumps(payload, ensure_ascii=False) + "\n")
+                public = entry.to_public()
+            # Escape unpaired surrogates and Unicode line separators so a
+            # damaged record cannot break the ZIP writer or split a JSON line.
+            lines.append(json.dumps(public, ensure_ascii=True) + "\n")
         return "".join(lines)
     prefix = "[truncated to last complete lines]\n" if readable_size > max_bytes else ""
     return prefix + redact_text(text)

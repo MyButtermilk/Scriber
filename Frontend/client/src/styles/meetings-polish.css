@@ -63,18 +63,117 @@
   }
 }
 
-/* --- New-meeting readiness aside ------------------------------------------
-   The aside sticks below the condensed sticky PageIntro (~80-90px). Its
-   ancestors are content-sized, so their overflow only clips corners; making
-   them non-scrolling lets the sticky position resolve against the app scroll
-   viewport instead of a scroll container that never scrolls. */
-@media (min-width: 1380px) {
-  .meetings-page .meetings-workspace-panel:has(> .meetings-new-meeting-scroll) {
-    overflow: clip;
+/* Setup keeps both routes on the same surface. Secondary information is
+   grouped below the test, with enough room for longer German labels. */
+.meetings-page .meetings-test-strip,
+.meetings-page .meetings-summary,
+.meetings-page .meetings-audio-monitor {
+  background: hsl(var(--page-accent) / 0.075);
+}
+
+.meetings-page .meetings-option-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  padding-block: 0.9rem;
+}
+
+.meetings-page div.meetings-option-line {
+  border-top: 1px solid hsl(var(--border) / 0.6);
+}
+
+.meetings-option-line > svg:first-child {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+
+.meetings-page div.meetings-option-line > svg:first-child {
+  color: hsl(var(--page-accent));
+}
+
+.meetings-page .meetings-citation {
+  color: hsl(var(--page-accent));
+  background: hsl(var(--page-accent) / 0.08);
+  border-color: transparent;
+  font-weight: 500;
+}
+
+.meetings-page button:hover .meetings-citation {
+  background: hsl(var(--page-accent) / 0.16);
+}
+
+.meetings-page summary.meetings-option-line::marker {
+  content: "";
+}
+
+.meetings-page .meetings-history-empty {
+  background: transparent;
+  box-shadow: none;
+  border: none;
+}
+
+.meetings-page .meetings-detail-intro .page-intro__description,
+.meetings-page .meetings-detail-intro .page-intro__eyebrow {
+  display: none;
+}
+
+.meetings-page .meetings-level-bar {
+  background: hsl(var(--page-accent));
+}
+
+.meetings-page .meetings-view-list {
+  scrollbar-width: none;
+  scroll-padding-inline: 2rem;
+}
+
+.meetings-page .meetings-view-link {
+  position: relative;
+}
+
+.meetings-page .meetings-view-link[aria-current="page"] {
+  color: hsl(var(--page-accent));
+}
+
+.meetings-page .meetings-view-link[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0.6rem 0;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.meetings-page .meetings-view-arrow {
+  background: var(--live-core);
+}
+
+.meetings-page .meetings-detail-content > aside {
+  border-top: 1px solid hsl(var(--border) / 0.6);
+  border-left: none;
+  background: transparent;
+}
+
+@container meeting-workspace (min-width: 700px) {
+  .meetings-page .meeting-detail-header {
+    align-items: center;
+    grid-template-columns: minmax(0, 1fr) fit-content(52%);
   }
 
-  .meetings-page .meetings-new-meeting-scroll {
-    overflow: visible;
+  .meetings-page .meeting-detail-actions {
+    justify-content: flex-end;
+  }
+}
+
+@container meeting-workspace (min-width: 930px) {
+  .meetings-page .meetings-detail-content {
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+
+  .meetings-page .meetings-detail-content > aside {
+    border-left: 1px solid hsl(var(--border) / 0.6);
+    border-top: none;
   }
 }
 

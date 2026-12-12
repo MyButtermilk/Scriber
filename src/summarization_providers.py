@@ -8,7 +8,8 @@ import math
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 import aiohttp
@@ -24,6 +25,32 @@ from src.summary_html import normalize_summary_document_html
 def _sm() -> Any:
     """Resolve the owning summarization module so test monkeypatches stay honored."""
     return sys.modules["src.summarization"]
+
+
+@asynccontextmanager
+async def _summary_http_session(provider: str) -> AsyncIterator[Any]:
+    """Use the Live Mic lease when present. Only standalone requests own a session."""
+    timeout_seconds = _sm()._summary_timeout_seconds()
+    timeout = aiohttp.ClientTimeout(
+        total=timeout_seconds,
+        connect=min(15, timeout_seconds),
+        sock_connect=min(15, timeout_seconds),
+        sock_read=timeout_seconds,
+    )
+    try:
+        transport = _sm()._live_mic_provider_http_transport_override.get()
+        if transport is not None:
+            view = await transport.session_view(provider=provider)
+            yield _sm()._RequestTimeoutSessionView(view, timeout)
+            return
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            yield session
+    except aiohttp.ClientError as exc:
+        _sm().logger.error("{} summarization HTTP error ({})", provider, type(exc).__name__)
+        raise provider_transport_error(provider, "summarization", code=type(exc).__name__) from None
+    except json.JSONDecodeError as exc:
+        _sm().logger.error("{} summarization parse error ({})", provider, type(exc).__name__)
+        raise provider_transport_error(provider, "summarization_response", code="invalid_json") from None
 
 
 def _is_meta_model(*args: Any, **kwargs: Any) -> bool:
@@ -551,13 +578,6 @@ async def _summarize_openrouter(
     if not api_key:
         raise ValueError("OpenRouter API key not configured. Please add it in Settings.")
 
-    timeout_seconds = _sm()._summary_timeout_seconds()
-    timeout = aiohttp.ClientTimeout(
-        total=timeout_seconds,
-        connect=min(15, timeout_seconds),
-        sock_connect=min(15, timeout_seconds),
-        sock_read=timeout_seconds,
-    )
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -597,17 +617,7 @@ async def _summarize_openrouter(
         _openrouter_retry_output_cap(initial_models, max_output_tokens) if max_output_tokens is not None else None
     )
 
-    provider_http_transport = _sm()._live_mic_provider_http_transport_override.get()
-    owned_session: aiohttp.ClientSession | None = None
-    if provider_http_transport is not None:
-        session = _sm()._RequestTimeoutSessionView(
-            await provider_http_transport.session_view(provider="openrouter"),
-            timeout,
-        )
-    else:
-        owned_session = aiohttp.ClientSession(timeout=timeout)
-        session = owned_session
-    try:
+    async with _summary_http_session("openrouter") as session:
         attempt_index = 0
         while attempt_index < len(attempts):
             attempt_limit = _sm()._openrouter_semantic_attempt_limit_override.get()
@@ -650,7 +660,7 @@ async def _summarize_openrouter(
                     if (_openrouter_model_family(candidate), None) not in length_limited_attempts
                 ]
                 alternate_models = bounded_attempt_models(alternate_models)
-                alternate_key = (tuple(alternate_models), None)
+                alternate_key: tuple[tuple[str, ...], int | None] = (tuple(alternate_models), None)
                 if alternate_models and alternate_key not in seen_attempts:
                     _sm().logger.warning(
                         "OpenRouter selected {} but it reached its native output limit. "
@@ -833,23 +843,6 @@ async def _summarize_openrouter(
             break
 
         raise RuntimeError(f"OpenRouter returned empty response. detail={last_empty_detail}")
-    except aiohttp.ClientError as e:
-        _sm().logger.error("OpenRouter summarization HTTP error ({})", type(e).__name__)
-        raise provider_transport_error(
-            "openrouter",
-            "summarization",
-            code=type(e).__name__,
-        ) from None
-    except json.JSONDecodeError as e:
-        _sm().logger.error("OpenRouter summarization parse error ({})", type(e).__name__)
-        raise provider_transport_error(
-            "openrouter",
-            "summarization_response",
-            code="invalid_json",
-        ) from None
-    finally:
-        if owned_session is not None:
-            await owned_session.close()
 
 
 async def _post_meta_chat_completion(
@@ -875,14 +868,7 @@ async def _summarize_meta(prompt: str, model: str, max_output_tokens: int | None
     if not _is_meta_model(model):
         raise ValueError(f"Unsupported Meta model: {model}")
 
-    timeout_seconds = _sm()._summary_timeout_seconds()
-    timeout = aiohttp.ClientTimeout(
-        total=timeout_seconds,
-        connect=min(15, timeout_seconds),
-        sock_connect=min(15, timeout_seconds),
-        sock_read=timeout_seconds,
-    )
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
     }
@@ -894,19 +880,12 @@ async def _summarize_meta(prompt: str, model: str, max_output_tokens: int | None
     }
 
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with _summary_http_session("meta") as session:
             data = await _sm()._post_meta_chat_completion(payload, headers, session)
     except ProviderTransportError as exc:
         if model == "muse-spark-1.3-contributor" and exc.status == 404:
             raise _sm().MetaContributorAccessError(_sm()._META_CONTRIBUTOR_ACCESS_MESSAGE) from None
         raise
-    except aiohttp.ClientError as exc:
-        _sm().logger.error("Meta Model API summarization HTTP error ({})", type(exc).__name__)
-        raise provider_transport_error(
-            "meta",
-            "summarization",
-            code=type(exc).__name__,
-        ) from None
 
     content = _extract_openrouter_response_text(data).strip()
     choice = _openrouter_primary_choice(data)
@@ -938,36 +917,19 @@ async def _summarize_cerebras(prompt: str, model: str, max_output_tokens: int | 
     if not api_key:
         raise ValueError("Cerebras API key not configured. Please add it in Settings.")
 
-    timeout_seconds = _sm()._summary_timeout_seconds()
-    timeout = aiohttp.ClientTimeout(
-        total=timeout_seconds,
-        connect=min(15, timeout_seconds),
-        sock_connect=min(15, timeout_seconds),
-        sock_read=timeout_seconds,
-    )
     payload = _build_cerebras_payload(prompt, model, max_output_tokens)
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
 
-    provider_http_transport = _sm()._live_mic_provider_http_transport_override.get()
-    owned_session: aiohttp.ClientSession | None = None
-    if provider_http_transport is not None:
-        session = await provider_http_transport.session_view(provider="cerebras")
-    else:
-        owned_session = aiohttp.ClientSession(timeout=timeout)
-        session = owned_session
-
-    try:
+    async with _summary_http_session("cerebras") as session:
         data = await _post_chat_completion_json(
             provider="cerebras",
             url="https://api.cerebras.ai/v1/chat/completions",
             payload=payload,
             headers=headers,
-            session=_sm()._RequestTimeoutSessionView(session, timeout)
-            if provider_http_transport is not None
-            else session,
+            session=session,
         )
         content = _extract_openrouter_response_text(data).strip()
         if _openrouter_should_retry_with_more_tokens(data):
@@ -984,23 +946,6 @@ async def _summarize_cerebras(prompt: str, model: str, max_output_tokens: int | 
             payload["model"],
         )
         return content
-    except aiohttp.ClientError as e:
-        _sm().logger.error("Cerebras summarization HTTP error ({})", type(e).__name__)
-        raise provider_transport_error(
-            "cerebras",
-            "summarization",
-            code=type(e).__name__,
-        ) from None
-    except json.JSONDecodeError as e:
-        _sm().logger.error("Cerebras summarization parse error ({})", type(e).__name__)
-        raise provider_transport_error(
-            "cerebras",
-            "summarization_response",
-            code="invalid_json",
-        ) from None
-    finally:
-        if owned_session is not None:
-            await owned_session.close()
 
 
 def _build_cerebras_payload(
@@ -1134,17 +1079,9 @@ async def _summarize_gemini(prompt: str, model: str, _max_output_tokens: int | N
         raise ValueError("Gemini API key not configured. Please add it in Settings.")
 
     try:
-        timeout_seconds = _sm()._summary_timeout_seconds()
-        timeout = aiohttp.ClientTimeout(
-            total=timeout_seconds,
-            connect=min(15, timeout_seconds),
-            sock_connect=min(15, timeout_seconds),
-            sock_read=timeout_seconds,
-        )
-
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         http_retries = _env_int("SCRIBER_SUMMARY_GEMINI_RETRIES", 2, min_value=0)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with _summary_http_session("gemini") as session:
             payload = _build_gemini_payload(prompt, model, None)
             data = await _sm()._post_gemini_generate_content(
                 session,
@@ -1187,20 +1124,6 @@ async def _summarize_gemini(prompt: str, model: str, _max_output_tokens: int | N
 
             return content
 
-    except aiohttp.ClientError as e:
-        _sm().logger.error("Gemini summarization HTTP error ({})", type(e).__name__)
-        raise provider_transport_error(
-            "gemini",
-            "summarization",
-            code=type(e).__name__,
-        ) from None
-    except json.JSONDecodeError as e:
-        _sm().logger.error("Gemini summarization parse error ({})", type(e).__name__)
-        raise provider_transport_error(
-            "gemini",
-            "summarization_response",
-            code="invalid_json",
-        ) from None
     except RuntimeError:
         raise
     except Exception as e:

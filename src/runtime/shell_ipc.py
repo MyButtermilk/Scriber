@@ -15,6 +15,9 @@ SHELL_IPC_TOKEN_ENV = "SCRIBER_SHELL_IPC_TOKEN"
 SHELL_IPC_API_VERSION_ENV = "SCRIBER_SHELL_IPC_API_VERSION"
 DEFAULT_API_VERSION = "1"
 DEFAULT_TIMEOUT_SECONDS = 0.75
+# Tauri gives the audio sidecar five seconds to reply. Reserve another
+# second for dispatch, process startup and the shell response acknowledgement.
+LIVE_MIC_START_TIMEOUT_SECONDS = 6.0
 MAX_RESPONSE_BYTES = 512 * 1024
 _RESPONSE_ACK_TYPE = "responseAck"
 _PIPE_NAME_PATTERN = re.compile(
@@ -115,12 +118,14 @@ def call_shell_ipc(
         "payload": payload or {},
     }
     request_line = json.dumps(request, separators=(",", ":")) + "\n"
+    client_timings: dict[str, float] | None = {} if cleaned_command == "audioCaptureStart" else None
     try:
         response_line = _call_shell_ipc_ordered(
             cleaned_command,
             pipe_name,
             request_line,
             max(0.05, float(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)),
+            client_timings=client_timings,
         )
         response = json.loads(response_line)
         if not isinstance(response, dict):
@@ -147,7 +152,6 @@ def call_shell_ipc(
             fallback_reason=_safe_optional_string(fallback_reason),
             response=response,
         )
-        return response
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         _record_result(
@@ -157,7 +161,11 @@ def call_shell_ipc(
             error_code="transportError",
             fallback_reason=message,
         )
-        return _failure("transportError", message)
+        response = _failure("transportError", message)
+    if client_timings is not None:
+        # Local to this call, including failures without a reply from Tauri.
+        response["clientTimingsMs"] = client_timings
+    return response
 
 
 def _configured_pipe_name() -> str:
@@ -390,6 +398,8 @@ def _call_shell_ipc_ordered(
     pipe_name: str,
     request_line: str,
     timeout_seconds: float,
+    *,
+    client_timings: dict[str, float] | None = None,
 ) -> str:
     """Serialize only commands that mutate the same native resource domain."""
     timeout_budget = max(0.05, float(timeout_seconds or DEFAULT_TIMEOUT_SECONDS))
@@ -398,21 +408,24 @@ def _call_shell_ipc_ordered(
         return _call_shell_ipc_windows(pipe_name, request_line, timeout_budget)
 
     domain_lock = _command_domain_locks[domain]
-    deadline = time.monotonic() + timeout_budget
+    queued_at = time.monotonic()
     acquired = domain_lock.acquire(timeout=timeout_budget)
-    if not acquired:
-        raise TimeoutError(f"shell IPC {domain} command queue timed out after {timeout_budget:.3f}s")
     try:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        dequeued_at = time.monotonic()
+        queue_seconds = dequeued_at - queued_at
+        if client_timings is not None:
+            client_timings["queue"] = round(queue_seconds * 1000, 3)
+        remaining = timeout_budget - queue_seconds
+        if not acquired or remaining <= 0:
             raise TimeoutError(f"shell IPC {domain} command queue timed out after {timeout_budget:.3f}s")
-        return _call_shell_ipc_windows(
-            pipe_name,
-            request_line,
-            max(0.05, remaining),
-        )
+        try:
+            return _call_shell_ipc_windows(pipe_name, request_line, max(0.05, remaining))
+        finally:
+            if client_timings is not None:
+                client_timings["transport"] = round((time.monotonic() - dequeued_at) * 1000, 3)
     finally:
-        domain_lock.release()
+        if acquired:
+            domain_lock.release()
 
 
 def _call_shell_ipc_windows(pipe_name: str, request_line: str, timeout_seconds: float) -> str:

@@ -331,6 +331,91 @@ describe("failed transcript", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
   });
 
+  it("keeps the active page when a YouTube retry returns after navigating away", async () => {
+    let finish!: (response: Response) => void;
+    vi.mocked(fetchWithTimeout).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const { client, location } = mountRoute(
+      { a: completed("a", "", { type: "youtube", status: "failed", sourceUrl: "https://youtu.be/abcdefghijk" }) },
+      "/transcript/a",
+    );
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    act(() => location.navigate("/podcasts"));
+    finish(Response.json({ id: "another-video" }));
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["/api/transcripts"] }));
+    expect(location.history.at(-1)).toBe("/podcasts");
+  });
+
+  it.each([true, false])("distinguishes a long summary from an interrupted one (running=%s)", async (running) => {
+    const pending = {
+      status: "completed" as const,
+      updatedAt: "2020-01-01T10:00:00Z",
+      summaryStatus: "pending" as const,
+      summaryRunning: running,
+    };
+    // Evicted rows can retain the final transcription step while the summary runs.
+    mount("Saved content", "Completed", "", "file", pending);
+    await screen.findByText("Saved content");
+    const retry = screen.queryAllByRole("button", { name: "Summarize" });
+    expect(retry.length > 0).toBe(!running);
+    expect(screen.queryByText("Summarizing…") !== null).toBe(running);
+    expect(screen.queryByText("Summarization interrupted") !== null).toBe(!running);
+  });
+
+  it.each(["idle", "failed"] as const)(
+    "never suggests a summary on an empty transcript (%s)",
+    async (summaryStatus) => {
+      mount("", "", "", "youtube", { status: "completed", summaryStatus });
+      await screen.findByRole("heading", { name: "Live Mic" });
+      fireEvent.click(sectionTrigger(/^Summary/i));
+      expect(screen.queryAllByRole("button", { name: /^(Summarize|Retry Summary)$/ })).toHaveLength(0);
+      expect(screen.queryByText(/Select “Summarize”|Use “Retry Summary”/)).toBeNull();
+    },
+  );
+
+  it("stops polling when a transcript is missing and allows an explicit retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = mountRoute({}, "/transcript/gone");
+      const reads = () => client.getQueryState(["/api/transcripts", "gone"])?.dataUpdateCount;
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(reads()).toBe(1);
+      expect(screen.getByText("Could not load transcript")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await act(() => vi.advanceTimersByTimeAsync(10));
+      expect(reads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not keep polling a completed file without speech", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = mount("", "Completed", "", "file", { status: "completed" });
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(client.getQueryState(["/api/transcripts", "failed-mic"])?.dataUpdateCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])("polls an old pending summary only while it has a worker (running=%s)", async (running) => {
+    vi.useFakeTimers();
+    try {
+      const { client } = mount("Saved content", "Completed", "Previous summary", "file", {
+        status: "completed",
+        updatedAt: "2020-01-01T10:00:00Z",
+        summaryStatus: "pending",
+        summaryRunning: running,
+      });
+      await act(() => vi.advanceTimersByTimeAsync(5500));
+      expect(client.getQueryState(["/api/transcripts", "failed-mic"])?.dataUpdateCount).toBe(running ? 3 : 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("copying a long completed summary does not reparse unchanged Markdown", async () => {
     const user = userEvent.setup();
     const summary = Array.from({ length: 200 }, (_, i) => `## Topic ${i}\n\nParagraph **${i}**.`).join("\n\n");
@@ -450,7 +535,7 @@ describe("failed transcript", () => {
   it("does not show stale summary processing after the transcription failed", async () => {
     mount("[Error] Connection failed", "Summarizing...", "", "file", { summaryStatus: "pending" });
     await screen.findByRole("button", { name: "Retry transcription" });
-    expect(screen.queryByText("Summarizing...")).not.toBeInTheDocument();
+    expect(screen.queryByText("Summarizing…")).not.toBeInTheDocument();
   });
 
   it("shows the persisted failure separately from transcript text and actions", async () => {

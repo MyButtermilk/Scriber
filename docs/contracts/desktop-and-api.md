@@ -307,6 +307,10 @@
   keeps technical context and long legacy messages collapsed by default, shows
   named hot-path startup/finalization timings, and offers per-entry copyable
   redacted JSON rather than rendering dictionary dumps inline.
+  Keep the compact timing summary for microphone, audio, transcript and paste
+  completion. Use the same entry's activation timing when the hotkey timing
+  is absent, including button starts. Format individual encoding, HTTP and
+  post-processing spans only when technical details are expanded.
   File/Podcast correlation and explicit job/transcript/episode/subscription
   cross-references are permitted only as validated opaque UUIDs. Keep upload
   references distinct from durable job references and preserve the hand-off.

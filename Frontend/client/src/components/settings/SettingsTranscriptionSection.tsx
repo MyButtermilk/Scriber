@@ -789,7 +789,12 @@ export function SettingsTranscriptionSection({ ctrl }: { ctrl: SettingsControlle
                   </div>
                 )}
 
-                <SettingLine label={t("Mic always on")} description={t("Keep capture pre-warmed for minimum latency.")}>
+                <SettingLine
+                  label={t("Mic always on")}
+                  description={t(
+                    "Keep the microphone ready for faster dictation. Recognized webcam microphones are released between recordings.",
+                  )}
+                >
                   <Switch checked={micAlwaysOn} onCheckedChange={handleMicAlwaysOnChange} />
                 </SettingLine>
               </div>

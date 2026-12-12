@@ -277,9 +277,16 @@ Meetings:
    for compatibility but LocalVQE estimates delay internally.
    Its private endpoint inventory covers capture and render flows; the
    token-protected Meeting API exposes only friendly labels and hashed IDs for
-   explicit route selection. Its explicit local device test reuses the same
-   dual-capture/AEC path for 1.5 seconds, computes only bounded RMS/peak
-   statistics, then destroys the frames without persistence or provider calls.
+   explicit route selection. Automatic selection follows the Windows console
+   role. A separate communications default is labeled for calls. If an explicit
+   endpoint disappears, setup keeps its selection and blocks start until the
+   device returns or the user selects another endpoint.
+   The setup panel requests a three-second local test on the dual-capture/AEC
+   path. It computes bounded RMS/peak statistics and discards the frames without
+   persistence or provider calls. The optional Windows test tone is offered
+   only for default playback. A new selection invalidates the displayed result.
+   Silent PCM below the meter floor of -60 dBFS does not count as a signal.
+   Live meters flag missing updates after three seconds independently per track.
    On pause/stop, the relay also returns bounded render-active energy counters
    and a raw-to-clean microphone attenuation value. Python preserves at most 20
    sanitized native-stop snapshots in meeting metadata; relay errors become a

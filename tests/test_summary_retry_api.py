@@ -57,6 +57,8 @@ async def test_summary_releases_registration_when_call_finishes_in_living_owner(
     await controller._save_transcript_to_db_async(record, require_success=True)
     if in_history:
         controller._add_to_history(record)
+    broadcast = AsyncMock()
+    monkeypatch.setattr(controller, "_broadcast_history_updated", broadcast)
     provider_started = asyncio.Event()
     summary_finished = asyncio.Event()
     release_owner = asyncio.Event()
@@ -94,12 +96,122 @@ async def test_summary_releases_registration_when_call_finishes_in_living_owner(
         persisted = database.get_transcript(record.id)
         assert persisted["status"] == "completed"
         assert persisted["summaryStatus"] == ("completed" if result == "completed" else "failed")
+        reason = {"completed": "summary_completed", "cancelled": "summary_canceled"}.get(result, "summary_failed")
+        assert [call.kwargs["reason"] for call in broadcast.await_args_list] == ["summary_pending", reason]
         if result == "cancelled":
             assert persisted["summaryError"] == "Summary canceled"
     finally:
         release_owner.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_history", [True, False], ids=["live", "detached"])
+async def test_view_tracks_summary_without_restarting_it(summary_controller, monkeypatch, in_history):
+    controller = summary_controller
+    record = _failed_summary_record()
+    await controller._save_transcript_to_db_async(record, require_success=True)
+    if in_history:
+        controller._add_to_history(record)
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    broadcast = AsyncMock()
+    monkeypatch.setattr(controller, "_broadcast_history_updated", broadcast)
+
+    async def failing_summary(*_args, **_kwargs):
+        entered.set()
+        await finish.wait()
+        raise RuntimeError("private failure")
+
+    monkeypatch.setattr(summarization, "summarize_text", failing_summary)
+    owner = asyncio.create_task(controller.summarize_transcript(record.id))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        pending = await controller.transcript_view(record.id)
+        assert pending.summary_running and pending.summary_status == "pending"
+        assert (await controller.get_transcript(record.id))["summaryRunning"] is True
+        assert (await controller.list_transcripts())["items"][0]["summaryRunning"] is True
+    finally:
+        finish.set()
+        outcome = await owner
+    assert outcome.kind == "failed"
+    failed = await controller.transcript_view(record.id)
+    assert not failed.summary_running and failed.summary_status == "failed"
+    assert failed.summary == record.summary and failed.content == record.content
+    assert [call.kwargs["reason"] for call in broadcast.await_args_list] == ["summary_pending", "summary_failed"]
+
+
+@pytest.mark.asyncio
+async def test_pending_summary_after_restart_has_no_running_owner(summary_controller):
+    record = _failed_summary_record()
+    record.mark_summary_pending()
+    await summary_controller._save_transcript_to_db_async(record, require_success=True)
+    detail = await summary_controller.get_transcript(record.id)
+    assert detail["summaryStatus"] == "pending"
+    assert detail["summaryRunning"] is False
+    assert detail["summary"] == record.summary
+    for query in ("", "Durable"):
+        page = await summary_controller.list_transcripts(query=query, transcript_type="youtube")
+        assert page["items"][0]["summaryRunning"] is False
+        assert page["items"][0]["summaryStatus"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_detail_read_releases_summary_reservation(summary_controller, monkeypatch):
+    record = _failed_summary_record()
+    await summary_controller._save_transcript_to_db_async(record, require_success=True)
+    entered = asyncio.Event()
+
+    async def blocked_read(_identifier):
+        entered.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(summary_controller, "transcript_view", blocked_read)
+        task = asyncio.create_task(summary_controller.summarize_transcript(record.id))
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    provider = AsyncMock(return_value="One result")
+    monkeypatch.setattr(summarization, "summarize_text", provider)
+    assert (await summary_controller.summarize_transcript(record.id)).kind == "completed"
+    provider.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_summary_requests_do_not_both_call_provider_during_detail_read(
+    summary_controller, monkeypatch
+):
+    controller = summary_controller
+    record = _failed_summary_record()
+    await controller._save_transcript_to_db_async(record, require_success=True)
+    first_read = asyncio.Event()
+    release = asyncio.Event()
+    original_view = controller.transcript_view
+    provider = AsyncMock(return_value="One result")
+    monkeypatch.setattr(summarization, "summarize_text", provider)
+
+    async def delayed_read(identifier):
+        view = await original_view(identifier)
+        if not first_read.is_set():
+            first_read.set()
+            await release.wait()
+        return view
+
+    monkeypatch.setattr(controller, "transcript_view", delayed_read)
+    first = asyncio.create_task(controller.summarize_transcript(record.id))
+    try:
+        await asyncio.wait_for(first_read.wait(), 5)
+        other = await asyncio.wait_for(controller.summarize_transcript(record.id), 5)
+    finally:
+        release.set()
+        result = await first
+    assert provider.await_count == 1
+    assert result.kind == "completed" and other.kind == "already_running"
+    assert (await original_view(record.id)).summary == "One result"
 
 
 @pytest.mark.asyncio

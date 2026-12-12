@@ -20,7 +20,7 @@ export function useBrowserYoutubeImport({ busy, onImport }: BrowserYoutubeImport
   const queueRef = useRef<BrowserYoutubeImport[]>([]);
   const mountedRef = useRef(false);
   const processingRef = useRef(false);
-  const [completed, setCompleted] = useState(0);
+  const [accepted, setAccepted] = useState<BrowserYoutubeImport | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -37,30 +37,34 @@ export function useBrowserYoutubeImport({ busy, onImport }: BrowserYoutubeImport
       queueRef.current.push(pending);
     }
     if (busy || processingRef.current) return;
-    const imported = queueRef.current.shift();
-    if (!imported) return;
+    if (!accepted) {
+      const imported = queueRef.current.shift();
+      if (!imported) return;
+      processingRef.current = true;
+      // Recheck busy on the next render. A manual start may have begun while
+      // the optional session was in flight. Accept each handoff only once.
+      void apiRequest("POST", "/api/youtube/session/browser-accept", { videoId: imported.item.videoId })
+        .catch(() => undefined)
+        .then(() => {
+          processingRef.current = false;
+          if (mountedRef.current) setAccepted(imported);
+        });
+      return;
+    }
+
     processingRef.current = true;
-    // Let the optional browser session arrive before starting extraction.
-    // Old extensions and denied cookie permission still use the public path.
-    void apiRequest("POST", "/api/youtube/session/browser-accept", { videoId: imported.item.videoId })
-      .catch(() => undefined)
-      .then(() => {
-        if (!mountedRef.current) return;
-        // A newer request stays in the URL until this import settles. It also
-        // keeps the caller from navigating away before the next video starts.
-        if (parseBrowserYoutubeImport(window.location.search)?.requestId === imported.requestId) {
-          const nextSearch = stripBrowserYoutubeImportParams(window.location.search);
-          window.history.replaceState(
-            window.history.state,
-            "",
-            `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`,
-          );
-        }
-        return onImport(imported.item);
-      })
-      .finally(() => {
-        processingRef.current = false;
-        if (mountedRef.current) setCompleted((value) => value + 1);
-      });
-  }, [busy, onImport, search, completed]);
+    // Keep newer requests in the URL so the caller waits before navigating.
+    if (parseBrowserYoutubeImport(window.location.search)?.requestId === accepted.requestId) {
+      const nextSearch = stripBrowserYoutubeImportParams(window.location.search);
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`,
+      );
+    }
+    void Promise.resolve(onImport(accepted.item)).finally(() => {
+      processingRef.current = false;
+      if (mountedRef.current) setAccepted(null);
+    });
+  }, [busy, onImport, search, accepted]);
 }

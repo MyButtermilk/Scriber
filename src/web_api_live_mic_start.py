@@ -20,6 +20,7 @@ from src.core.provider_errors import ProviderUserError
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import session_started_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict
+from src.mic_prewarm import RustAudioPrewarmManager, idle_mic_always_on
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.env_values import env_int
 from src.runtime.provider_replay import (
@@ -38,6 +39,8 @@ def _wa() -> Any:
 
 class _WebApiLiveMicStartMixin:
     """Live microphone session startup, native cleanup retries, and emergency pipeline stop."""
+
+    _mic_prewarm: RustAudioPrewarmManager
 
     async def start_listening(
         self,
@@ -361,18 +364,13 @@ class _WebApiLiveMicStartMixin:
                 elif provider_replay_execution is not None and marker == "target_changed_after_paste":
                     provider_replay_execution.fail("target_mismatch")
 
+            def mark_session(marker: str, timestamp_ns: int | None = None) -> None:
+                self._mark_hot_path(session_id, marker, timestamp_ns=timestamp_ns)
+
             def on_last_audio_chunk_sent():
                 timestamp_ns = _wa().time.perf_counter_ns()
-                self._mark_hot_path(
-                    session_id,
-                    "last_chunk_sent_to_pipeline",
-                    timestamp_ns=timestamp_ns,
-                )
-                self._mark_hot_path(
-                    session_id,
-                    "last_chunk_sent",
-                    timestamp_ns=timestamp_ns,
-                )
+                mark_session("last_chunk_sent_to_pipeline", timestamp_ns)
+                mark_session("last_chunk_sent", timestamp_ns)
 
             def schedule_provider_replay_stop(
                 delay_seconds: float,
@@ -443,11 +441,15 @@ class _WebApiLiveMicStartMixin:
                     failure_code="capture_timeout",
                 )
 
+            def check_start_current(stage: str) -> None:
+                if self._live_mic_start_transition_cancelled(start_generation):
+                    raise _LiveMicStartAborted(f"Live microphone start was cancelled {stage}")
+
             self._active_provider = live_provider
             self._cancel_post_recording_mic_prewarm_timer()
             pipeline_runtime_was_cold = _wa().ScriberPipeline is None
             mic_prewarm_manager = (
-                self._mic_prewarm if _wa().Config.MIC_ALWAYS_ON or self._mic_prewarm.is_active else None
+                self._mic_prewarm if idle_mic_always_on(self._mic_prewarm) or self._mic_prewarm.is_active else None
             )
             recheck_audio_conflict = False
             try:
@@ -455,8 +457,7 @@ class _WebApiLiveMicStartMixin:
                     await self._pause_idle_mic_prewarm_for_capture()
                     recheck_audio_conflict = True
 
-                if self._live_mic_start_transition_cancelled(start_generation):
-                    raise _LiveMicStartAborted("Live microphone start was cancelled before audio admission")
+                check_start_current("before audio admission")
 
                 # Only a real prewarm shutdown creates an ownership-changing
                 # wait that needs the legacy second read. Always-on adoption
@@ -531,6 +532,7 @@ class _WebApiLiveMicStartMixin:
                         self._start_mic_watchdog()
                     if prewarm_pending_cancel is not None:
                         raise prewarm_pending_cancel
+                    check_start_current("during prewarm")
 
                 if pipeline_runtime_was_cold:
                     _runtime_result, runtime_pending_cancel = await await_with_delayed_cancellation(
@@ -539,8 +541,7 @@ class _WebApiLiveMicStartMixin:
                     if runtime_pending_cancel is not None:
                         raise runtime_pending_cancel
 
-                if self._live_mic_start_transition_cancelled(start_generation):
-                    raise _LiveMicStartAborted("Live microphone start was cancelled before provider activation")
+                check_start_current("before provider activation")
 
                 live_execution_route = None
                 speechmatics_capture_time_wav_enabled: bool | None = None
@@ -632,11 +633,7 @@ class _WebApiLiveMicStartMixin:
                         session_id=session_id, pipeline=pipeline
                     ),
                     on_last_audio_chunk_sent=on_last_audio_chunk_sent,
-                    on_audio_start_marker=lambda marker, timestamp_ns=None: self._mark_hot_path(
-                        session_id,
-                        marker,
-                        timestamp_ns=timestamp_ns,
-                    ),
+                    on_audio_start_marker=mark_session,
                     on_provider_replay_fixture_consumed=(
                         on_provider_replay_fixture_consumed if provider_replay_execution is not None else None
                     ),
@@ -674,7 +671,9 @@ class _WebApiLiveMicStartMixin:
                         (lambda: provider_replay_execution.marker("provider_response_complete"))
                         if provider_replay_execution is not None
                         and provider_replay_execution.provider in {"microsoft", "speechmatics"}
-                        else None
+                        # The bounded HTTP reader uses iter_chunked, so aiohttp's
+                        # read() trace alone cannot time the end of the body.
+                        else lambda: mark_session("provider_response_complete")
                     ),
                     soniox_replay_url=(
                         provider_replay_execution.soniox_url if provider_replay_execution is not None else None

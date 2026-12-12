@@ -1079,6 +1079,7 @@ class ScriberWebController(
         # Track running file/YouTube transcription tasks by transcript ID
         self._running_tasks: dict[str, asyncio.Task] = {}
         self._summary_tasks: dict[str, asyncio.Task] = {}
+        self._summary_reads: set[str] = set()
         self._resume_jobs_lock = asyncio.Lock()
         self._shutting_down = False
         self._job_store = job_store or JobStore()
@@ -1394,6 +1395,7 @@ class ScriberWebController(
         }
         self._device_monitor_enabled = not disable_device_monitor
         if not disable_device_monitor:
+            self._device_monitor.on_devices_changed(self._mic_prewarm.update_input_devices)
             self._device_monitor.on_devices_changed(self._on_devices_changed)
             self._device_monitor.on_portaudio_refresh_quiesce(
                 self._mic_prewarm.quiesce_for_device_refresh,

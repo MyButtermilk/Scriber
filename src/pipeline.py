@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import gc
 import hashlib
 import math
 import os
@@ -1373,15 +1372,15 @@ class ScriberPipeline(
                 logger.debug(f"Soniox cleanup warning: {e}")
 
         await self._cleanup_audio_input()
-        self._break_pipeline_cycles(collect=True)
+        self._break_pipeline_cycles()
         self.is_active = False
         if self.on_status_change:
             self.on_status_change("Error" if self._terminal_error else "Stopped")
         if self._terminal_error:
             raise RuntimeError(self._terminal_error)
 
-    def _break_pipeline_cycles(self, *, collect: bool = False) -> None:
-        """Unlink Pipecat processor reference cycles and reap session objects."""
+    def _break_pipeline_cycles(self) -> None:
+        """Release session resources without scanning the entire Python heap on the event loop."""
         pipeline = self.pipeline
         if pipeline is not None:
             steps = getattr(pipeline, "steps", None) or getattr(pipeline, "_processors", None) or ()
@@ -1394,5 +1393,3 @@ class ScriberPipeline(
                 with contextlib.suppress(Exception):
                     step._prev = None
                     step._next = None
-        if collect:
-            gc.collect()

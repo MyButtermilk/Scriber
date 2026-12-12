@@ -25,6 +25,9 @@ Already implemented and should not be regressed:
   cleanup uses exact obsolete filenames plus a non-recursive empty-directory
   removal; never replace it with wildcard or recursive `numpy.libs` deletion.
 - Cached VAD/analyzer setup.
+- Live Mic teardown shuts down session VAD executors and breaks processor links.
+  Leave cyclic collection to Python. A full heap collection on the event loop
+  delays insertion and any replacement recording.
 - No-client WebSocket broadcast fast path.
 - About 60 Hz audio-level throttling.
 - Canonical activation-to-visible-text tracing with separate hotkey/button

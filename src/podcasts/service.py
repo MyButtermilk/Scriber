@@ -76,6 +76,9 @@ class PodcastService:
         self._startup_delay = startup_delay
         self._refresh_seconds = refresh_seconds
         self._active_episodes: set[str] = set()
+        # A recovered queue entry alone cannot authorize another paid summary.
+        # Consume this explicit retry once and only for the same transcript.
+        self._summary_retries: dict[str, tuple[str, str]] = {}
         self._started = False
 
     async def _ensure_ready(self) -> None:
@@ -177,7 +180,12 @@ class PodcastService:
                     target.unlink(missing_ok=True)
                 return self._store.remove(identifier)
 
-            return await to_thread_cancellation_barrier(remove_subscription)
+            removed = await to_thread_cancellation_barrier(remove_subscription)
+            if removed:
+                self._summary_retries = {
+                    key: value for key, value in self._summary_retries.items() if value[0] != identifier
+                }
+            return removed
 
     async def episodes(self, identifier: str, *, offset: int = 0, unread_only: bool = False) -> dict[str, Any]:
         await self._ensure_ready()
@@ -212,6 +220,7 @@ class PodcastService:
             if not episode or episode["status"] not in {"available", "failed"}:
                 return False
             transcript_id = episode["transcript_id"]
+            retry_summary = False
             if transcript_id:
                 view = await self._processor.view(transcript_id)
                 if view is None or view.status in {"failed", "stopped", "canceled", "cancelled"}:
@@ -220,7 +229,13 @@ class PodcastService:
                     await to_thread_cancellation_barrier(
                         self._store.update, identifier, status=episode["status"], transcript_id=transcript_id
                     )
+                elif episode["status"] == "failed" and view.status == "completed":
+                    retry_summary = (
+                        not view.summary_running and not view.summary.strip() and view.summary_status != "idle"
+                    )
             result = await to_thread_cancellation_barrier(self._store.queue, identifier)
+            if result and retry_summary:
+                self._summary_retries[identifier] = (episode["subscription_id"], transcript_id)
         if result:
             self._event(
                 "episode_queued",
@@ -545,6 +560,10 @@ class PodcastService:
 
     async def _process_episode(self, episode: dict[str, Any]) -> dict[str, Any] | None:
         identifier = episode["id"]
+        retry_summary = self._summary_retries.pop(identifier, None) == (
+            episode["subscription_id"],
+            episode["transcript_id"],
+        )
         transcript_id = episode["transcript_id"] or uuid5(NAMESPACE_URL, f"scriber:podcast:{identifier}").hex
         started = time.monotonic()
         await to_thread_cancellation_barrier(
@@ -583,7 +602,11 @@ class PodcastService:
             view = await self._processor.view(transcript_id)
             plan = None
             if view is None:
+                if retry_summary:
+                    raise PodcastError("The linked transcript is unavailable. Retry this episode to create it again.")
                 plan = self._processor.plan()
+            elif view.summary_running:
+                retry_summary = False
             source_reused = target.is_file()
             if view is None and not source_reused:
                 await self._prune_completed_audio()
@@ -623,7 +646,9 @@ class PodcastService:
                 duration_ms=(time.monotonic() - started) * 1000,
                 meta={"downloaded_bytes": size, "source_reused": source_reused},
             )
-            await self._processor.process(target, episode["title"], transcript_id, plan, stage)
+            await self._processor.process(
+                target, episode["title"], transcript_id, plan, stage, retry_summary=retry_summary
+            )
             completed = await asyncio.to_thread(self._store.episode, identifier)
         except asyncio.CancelledError:
             await to_thread_cancellation_barrier(self._store.update, identifier, status="queued")

@@ -87,6 +87,27 @@ describe("useBrowserYoutubeImport", () => {
     expect(onImport).not.toHaveBeenCalled();
   });
 
+  it("preserves an accepted video if a manual start began during session acceptance", async () => {
+    let finish!: (response: Response) => void;
+    vi.mocked(apiRequest).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const onImport = vi.fn();
+    window.history.replaceState(null, "", `/youtube${requestSearch}`);
+    const view = render(<Harness onImport={onImport} />);
+    view.rerender(<Harness busy onImport={onImport} />);
+    await act(async () => finish(new Response("{}")));
+    expect(onImport).not.toHaveBeenCalled();
+    expect(window.location.search).toBe(requestSearch);
+    view.rerender(<Harness onImport={onImport} />);
+    await waitFor(() => expect(onImport).toHaveBeenCalledTimes(1));
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(window.location.search).toBe("");
+  });
+
   it("keeps older extensions usable when optional session transfer fails", async () => {
     vi.mocked(apiRequest).mockRejectedValue(new Error("unavailable"));
     const onImport = vi.fn();

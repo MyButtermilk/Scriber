@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import ParseResult, parse_qs, urlparse
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
@@ -48,38 +49,32 @@ def format_duration(seconds: int) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
-def _normalized_url(value: str) -> str:
+def _parse_youtube_url(value: str) -> ParseResult | None:
     candidate = (value or "").strip()
-    if not candidate:
-        return ""
-    if "://" not in candidate and (
-        candidate.startswith("youtube.com/")
-        or candidate.startswith("www.youtube.com/")
-        or candidate.startswith("m.youtube.com/")
-        or candidate.startswith("music.youtube.com/")
-        or candidate.startswith("youtu.be/")
-        or candidate.startswith("www.youtu.be/")
+    if candidate.startswith("//"):
+        candidate = f"https:{candidate}"
+    elif "/" in candidate and "://" not in candidate:
+        candidate = f"https://{candidate}"
+    try:
+        parsed = urlparse(candidate)
+        if parsed.scheme not in {"http", "https"} or parsed.username is not None:
+            return None
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None
+    if host in _YOUTU_BE_HOSTS or any(
+        host == suffix or host.endswith(f".{suffix}") for suffix in _YOUTUBE_HOST_SUFFIXES
     ):
-        return f"https://{candidate}"
-    return candidate
+        return parsed
+    return None
 
 
 def _is_valid_video_id(value: str) -> bool:
     return bool(_YOUTUBE_VIDEO_ID_RE.fullmatch((value or "").strip()))
 
 
-def _youtube_host(hostname: str | None) -> str:
-    return (hostname or "").lower().strip(".")
-
-
 def is_youtube_url_like(value: str) -> bool:
-    parsed = urlparse(_normalized_url(value))
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return False
-    host = _youtube_host(parsed.hostname)
-    return host in _YOUTU_BE_HOSTS or any(
-        host == suffix or host.endswith(f".{suffix}") for suffix in _YOUTUBE_HOST_SUFFIXES
-    )
+    return _parse_youtube_url(value) is not None
 
 
 def _best_thumbnail_url(thumbnails: Any) -> str:
@@ -159,6 +154,49 @@ async def _request_json(
         raise YouTubeApiError("YouTube API request failed", status=502) from exc
 
 
+def _video_items(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    items = payload.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                yield item
+
+
+def _object_field(item: dict[str, Any], key: str) -> dict[str, Any]:
+    value = item.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _text_field(item: dict[str, Any], key: str) -> str:
+    value = item.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _video_preview(video_id: str, item: dict[str, Any]) -> dict[str, Any]:
+    snippet = _object_field(item, "snippet")
+    return {
+        "videoId": video_id,
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+        "title": _text_field(snippet, "title"),
+        "description": _text_field(snippet, "description"),
+        "channelTitle": _text_field(snippet, "channelTitle"),
+        "publishedAt": _text_field(snippet, "publishedAt"),
+        "thumbnailUrl": _best_thumbnail_url(snippet.get("thumbnails")),
+    }
+
+
+def _video_details(item: dict[str, Any]) -> dict[str, Any]:
+    details = _object_field(item, "contentDetails")
+    statistics = _object_field(item, "statistics")
+    seconds = parse_iso8601_duration(_text_field(details, "duration"))
+    return {
+        "duration": format_duration(seconds),
+        "durationSeconds": seconds,
+        "viewCount": _safe_nonnegative_count(statistics.get("viewCount")),
+        "likeCount": _safe_nonnegative_count(statistics.get("likeCount")),
+    }
+
+
 async def search_youtube_videos(
     api_key: str,
     query: str,
@@ -193,81 +231,40 @@ async def search_youtube_videos(
         search_params["pageToken"] = page_token
 
     search = await _request_json(session, YOUTUBE_SEARCH_URL, search_params, timeout=timeout)
-    items = search.get("items") if isinstance(search.get("items"), list) else []
-
-    ordered_video_ids: list[str] = []
-    base: dict[str, dict[str, Any]] = {}
-
-    for item in items:
-        if not isinstance(item, dict):
+    # Keep the first result for each playable ID in the original search order.
+    results: dict[str, dict[str, Any]] = {}
+    for item in _video_items(search):
+        video_id = _text_field(_object_field(item, "id"), "videoId")
+        if not _is_valid_video_id(video_id) or video_id in results:
             continue
-        item_id = item.get("id")
-        if not isinstance(item_id, dict):
-            continue
-        video_id = item_id.get("videoId")
-        if not isinstance(video_id, str) or not video_id.strip():
-            continue
-        video_id = video_id.strip()
-        snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
-
-        ordered_video_ids.append(video_id)
-        base[video_id] = {
-            "videoId": video_id,
-            "url": f"https://www.youtube.com/watch?v={video_id}",
-            "title": (snippet.get("title") if isinstance(snippet.get("title"), str) else "").strip(),
-            "description": (snippet.get("description") if isinstance(snippet.get("description"), str) else "").strip(),
-            "channelTitle": (
-                snippet.get("channelTitle") if isinstance(snippet.get("channelTitle"), str) else ""
-            ).strip(),
-            "publishedAt": (snippet.get("publishedAt") if isinstance(snippet.get("publishedAt"), str) else "").strip(),
-            "thumbnailUrl": _best_thumbnail_url(snippet.get("thumbnails")),
+        results[video_id] = {
+            **_video_preview(video_id, item),
+            "duration": "",
+            "durationSeconds": 0,
+            "viewCount": 0,
+            "likeCount": 0,
         }
 
-    durations: dict[str, dict[str, Any]] = {}
-    if ordered_video_ids:
+    if results:
         videos_params: dict[str, str] = {
             "part": "contentDetails,statistics",
-            "id": ",".join(ordered_video_ids),
+            "id": ",".join(results),
             "key": api_key,
         }
         videos = await _request_json(session, YOUTUBE_VIDEOS_URL, videos_params, timeout=timeout)
-        for v in videos.get("items") if isinstance(videos.get("items"), list) else []:
-            if not isinstance(v, dict):
-                continue
-            vid = v.get("id")
-            if not isinstance(vid, str) or not vid.strip():
-                continue
-            content_details = v.get("contentDetails") if isinstance(v.get("contentDetails"), dict) else {}
-            iso = content_details.get("duration") if isinstance(content_details.get("duration"), str) else ""
-            seconds = parse_iso8601_duration(iso)
+        for video in _video_items(videos):
+            video_id = _text_field(video, "id")
+            if video_id in results:
+                results[video_id].update(_video_details(video))
 
-            statistics = v.get("statistics") if isinstance(v.get("statistics"), dict) else {}
-            view_count = _safe_nonnegative_count(statistics.get("viewCount"))
-            like_count = _safe_nonnegative_count(statistics.get("likeCount"))
-
-            durations[vid] = {
-                "duration": format_duration(seconds),
-                "durationSeconds": seconds,
-                "viewCount": view_count,
-                "likeCount": like_count,
-            }
-
-    out_items: list[dict[str, Any]] = []
-    for vid in ordered_video_ids:
-        payload = base.get(vid)
-        if not payload:
-            continue
-        payload.update(durations.get(vid, {"duration": "", "durationSeconds": 0, "viewCount": 0, "likeCount": 0}))
-        out_items.append(payload)
-
-    page_info = search.get("pageInfo") if isinstance(search.get("pageInfo"), dict) else {}
+    page_info = _object_field(search, "pageInfo")
     return {
         "query": query,
-        "nextPageToken": search.get("nextPageToken") if isinstance(search.get("nextPageToken"), str) else "",
-        "prevPageToken": search.get("prevPageToken") if isinstance(search.get("prevPageToken"), str) else "",
+        "nextPageToken": _text_field(search, "nextPageToken"),
+        "prevPageToken": _text_field(search, "prevPageToken"),
         "totalResults": _safe_nonnegative_count(page_info.get("totalResults")),
         "resultsPerPage": _safe_nonnegative_count(page_info.get("resultsPerPage")),
-        "items": out_items,
+        "items": list(results.values()),
     }
 
 
@@ -294,75 +291,27 @@ async def get_video_by_id(
         "key": api_key,
     }
     videos = await _request_json(session, YOUTUBE_VIDEOS_URL, videos_params, timeout=timeout)
-    items = videos.get("items") if isinstance(videos.get("items"), list) else []
-
-    if not items:
-        return None
-
-    v = items[0]
-    if not isinstance(v, dict):
-        return None
-
-    vid = v.get("id")
-    if not isinstance(vid, str) or not vid.strip():
-        return None
-
-    snippet = v.get("snippet") if isinstance(v.get("snippet"), dict) else {}
-    content_details = v.get("contentDetails") if isinstance(v.get("contentDetails"), dict) else {}
-    statistics = v.get("statistics") if isinstance(v.get("statistics"), dict) else {}
-
-    iso = content_details.get("duration") if isinstance(content_details.get("duration"), str) else ""
-    seconds = parse_iso8601_duration(iso)
-    view_count = _safe_nonnegative_count(statistics.get("viewCount"))
-    like_count = _safe_nonnegative_count(statistics.get("likeCount"))
-
-    return {
-        "videoId": vid.strip(),
-        "url": f"https://www.youtube.com/watch?v={vid.strip()}",
-        "title": (snippet.get("title") if isinstance(snippet.get("title"), str) else "").strip(),
-        "description": (snippet.get("description") if isinstance(snippet.get("description"), str) else "").strip(),
-        "channelTitle": (snippet.get("channelTitle") if isinstance(snippet.get("channelTitle"), str) else "").strip(),
-        "publishedAt": (snippet.get("publishedAt") if isinstance(snippet.get("publishedAt"), str) else "").strip(),
-        "thumbnailUrl": _best_thumbnail_url(snippet.get("thumbnails")),
-        "duration": format_duration(seconds),
-        "durationSeconds": seconds,
-        "viewCount": view_count,
-        "likeCount": like_count,
-    }
+    for video in _video_items(videos):
+        if _text_field(video, "id") == video_id:
+            return {**_video_preview(video_id, video), **_video_details(video)}
+    return None
 
 
 def extract_youtube_video_id(url: str) -> str | None:
     """Extract video ID from various YouTube URL formats."""
-    raw_url = (url or "").strip()
-    if not raw_url:
+    parsed = _parse_youtube_url(url)
+    if not parsed:
         return None
 
-    parsed = urlparse(_normalized_url(raw_url))
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    host = _youtube_host(parsed.hostname)
+    host = (parsed.hostname or "").lower().rstrip(".")
     path_parts = [part for part in parsed.path.split("/") if part]
-
-    if host in _YOUTU_BE_HOSTS and path_parts and _is_valid_video_id(path_parts[0]):
-        return path_parts[0]
-
-    if any(host == suffix or host.endswith(f".{suffix}") for suffix in _YOUTUBE_HOST_SUFFIXES):
-        query_video = (parse_qs(parsed.query).get("v") or [""])[0]
-        if _is_valid_video_id(query_video):
-            return query_video
-
-        if len(path_parts) >= 2 and path_parts[0].lower() in {"embed", "v", "shorts", "live"}:
-            video_id = path_parts[1]
-            if _is_valid_video_id(video_id):
-                return video_id
-
-    # Regex fallback for legacy callers passing embedded or partially escaped links.
-    match = re.search(
-        r"(?:youtube\.com/(?:watch\?.*v=|embed/|v/|shorts/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})",
-        raw_url,
-        flags=re.IGNORECASE,
-    )
-    if match:
-        return match.group(1)
-
-    return None
+    # A path-based link selects the video itself. Never guess from a nested
+    # URL, an unrelated query parameter or an 11-character prefix.
+    if host in _YOUTU_BE_HOSTS:
+        video_id = path_parts[0] if path_parts else ""
+    elif path_parts and path_parts[0].lower() in {"embed", "v", "shorts", "live"}:
+        video_id = path_parts[1] if len(path_parts) >= 2 else ""
+    else:
+        values = parse_qs(parsed.query, keep_blank_values=True).get("v", [])
+        video_id = values[0] if len(values) == 1 else ""
+    return video_id if _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id) else None

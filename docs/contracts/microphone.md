@@ -17,6 +17,13 @@
   Refresh also retains starts whose native response is still pending, settles
   their cleanup within a bounded wait, and cannot override a newer refresh,
   capture, or shutdown generation.
+- Recognized webcam microphones (including Insta360 Link) are reserved for
+  explicit recordings. Use DeviceMonitor's existing list to check the available
+  favorite, selected input and default, in that order. Check the resolved
+  PortAudio label too. Skip idle and post-recording prewarm, watchdog restarts
+  and capture demotion on these routes. Preserve explicit cold-start buffering
+  and shared WASAPI capture. An unplugged favorite must not disable prewarm on
+  a different microphone. Never change the saved preference or audio route.
 - Persisted `SCRIBER_MIC_ALWAYS_ON=1` prewarm starts only after DeviceMonitor's
   initial PortAudio refresh callback has completed. Startup keeps a bounded
   fallback when initial device discovery cannot finish; do not reintroduce a
@@ -187,6 +194,18 @@
   when available. Non-default Rust capture without a native endpoint hash must
   fail before first frame; it must not silently use the Windows default endpoint
   or attach default-device metadata to a resolved favorite.
+- Explicit Live Mic capture and cold-start prebuffer requests each have a
+  six-second shell IPC budget. This covers the five-second sidecar response
+  deadline plus dispatch and acknowledgement. Idle prewarm keeps its two-second
+  budget. The shell waits up to ten seconds for Live Mic start/toggle HTTP
+  responses to allow for cold runtime loading. Never retry a sent toggle or
+  start command on timeout. On cancellation, settle native ownership and close
+  a late stream before releasing its lease. The three-second first-live-frame
+  deadline starts separately after capture opens. Keep device selection,
+  capture-start IPC and first live frame timings separate. Within the IPC
+  total, `captureStartQueueMs` measures waiting for Python's audio command
+  lock. `captureStartTransportMs` covers the named-pipe exchange with Tauri,
+  including native startup. A queue timeout has no transport measurement.
 - The Rust audio frame-pipe protocol is length-prefixed and versioned. Keep the
   Rust and Python header fixtures in sync when changing it.
 - A successful Rust capture stop ends with exactly one ordered, zero-payload

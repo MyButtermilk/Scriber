@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { meetingDefault, testSignal } from "./meeting-audio";
 import { apiUrl } from "@/lib/backend";
 import { apiRequest } from "@/lib/queryClient";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -149,18 +150,21 @@ export function useMeetingsController(selectedId: string) {
     onError: (error) =>
       toast({ variant: "destructive", title: t("Meeting could not start"), description: t(error.message) }),
   });
+  const deviceTestPending = useIsMutating({ mutationKey: ["meeting-device-test"] }) > 0;
   const deviceTestMutation = useMutation({
-    mutationFn: async () => {
-      const profile =
-        profilesQuery.data?.profiles.find((item) => item.id === profilesQuery.data?.defaultProfileId) ??
-        profilesQuery.data?.profiles[0];
-      const response = await apiRequest("POST", "/api/meetings/device-test", {
-        microphoneNativeEndpointIdHash: microphoneEndpointHash,
-        renderNativeEndpointIdHash: renderEndpointHash,
-        aecEnabled: profile?.aecEnabled ?? true,
-        durationMs: 3_000,
-        playTestTone: true,
-      });
+    mutationKey: ["meeting-device-test"],
+    mutationFn: async ({
+      request,
+    }: {
+      routeKey: string;
+      request: {
+        microphoneNativeEndpointIdHash: string;
+        renderNativeEndpointIdHash: string;
+        aecEnabled: boolean;
+        playTestTone: boolean;
+      };
+    }) => {
+      const response = await apiRequest("POST", "/api/meetings/device-test", { ...request, durationMs: 3_000 });
       return response.json() as Promise<MeetingDeviceTestResponse>;
     },
     onError: (error) =>
@@ -773,7 +777,10 @@ export function useMeetingsController(selectedId: string) {
       });
   }, [meetingsQuery.data?.pages]);
   const meetingsTotal = meetingsQuery.data?.pages[0]?.total ?? meetings.length;
-  const activeMeeting = meetingsQuery.data?.pages.find((page) => page.activeMeeting)?.activeMeeting ?? null;
+  const activeMeeting =
+    capabilitiesQuery.data?.activeMeeting ??
+    meetingsQuery.data?.pages.find((page) => page.activeMeeting)?.activeMeeting ??
+    null;
   const selectedProfile =
     profilesQuery.data?.profiles.find((item) => item.id === profilesQuery.data?.defaultProfileId) ??
     profilesQuery.data?.profiles[0];
@@ -790,30 +797,62 @@ export function useMeetingsController(selectedId: string) {
   const speakerCountLabel = t(renderEndpoints.length === 1 ? "{{count}} speaker choice" : "{{count}} speaker choices", {
     count: formatNumber(renderEndpoints.length),
   });
-  const microphoneSelectDisabled =
-    audioDeviceInitialLoading || audioDeviceInventoryUnavailable || captureEndpoints.length === 0;
-  const renderSelectDisabled =
-    audioDeviceInitialLoading || audioDeviceInventoryUnavailable || renderEndpoints.length === 0;
-  const audioDeviceStatus = audioDeviceInitialLoading
-    ? t("Looking for microphones and speakers…")
-    : audioDevicesQuery.isError
-      ? t("The device list could not be loaded. Scriber will keep the Windows defaults; choose Refresh to try again.")
-      : !audioDeviceInventory?.available
-        ? t("Individual device selection is unavailable. Scriber will use the Windows default microphone and speakers.")
-        : captureEndpoints.length === 0 && renderEndpoints.length === 0
-          ? t("No individual audio devices were returned. Scriber will use the Windows defaults.")
-          : captureEndpoints.length === 0
-            ? t("No individual microphones were returned. Windows default will be used · {{speakers}} available.", {
-                speakers: speakerCountLabel,
-              })
-            : renderEndpoints.length === 0
-              ? t("{{microphones}} available · Windows default speakers will be used.", {
-                  microphones: microphoneCountLabel,
-                })
-              : t("{{microphones}} and {{speakers}} available.", {
-                  microphones: microphoneCountLabel,
+  // Keep explicit selections across hot-plug events. Never switch recording inputs silently.
+  const microphoneMissing =
+    Boolean(microphoneEndpointHash) &&
+    (audioDeviceInventoryUnavailable ||
+      !captureEndpoints.some((item) => item.endpointIdHash === microphoneEndpointHash));
+  const renderMissing =
+    Boolean(renderEndpointHash) &&
+    (audioDeviceInventoryUnavailable || !renderEndpoints.some((item) => item.endpointIdHash === renderEndpointHash));
+  const routeMissing = microphoneMissing || renderMissing;
+  const defaultRender = meetingDefault(renderEndpoints);
+  // Windows PlaySound can only target the default playback device.
+  const canPlayTestTone = !renderEndpointHash || renderEndpointHash === defaultRender?.endpointIdHash;
+  const [toneEnabled, setToneEnabled] = useState(true);
+  const testRequest = {
+    microphoneNativeEndpointIdHash: microphoneEndpointHash,
+    renderNativeEndpointIdHash: renderEndpointHash,
+    aecEnabled: selectedProfile?.aecEnabled ?? true,
+    playTestTone: canPlayTestTone && toneEnabled,
+  };
+  const routeKey = JSON.stringify([
+    testRequest,
+    microphoneEndpointHash || meetingDefault(captureEndpoints)?.endpointIdHash,
+    renderEndpointHash || defaultRender?.endpointIdHash,
+    routeMissing,
+    audioDeviceInventoryUnavailable,
+    selectedId,
+  ]);
+  const testCurrent = deviceTestMutation.variables?.routeKey === routeKey;
+  const { reset: resetDeviceTest, isIdle: testIdle, isPending: testRunning } = deviceTestMutation;
+  useEffect(() => {
+    if (!testCurrent && !testIdle && !testRunning) resetDeviceTest();
+  }, [testCurrent, testIdle, testRunning, resetDeviceTest]);
+  const audioDeviceStatus = routeMissing
+    ? t("Reconnect the selected device or choose another audio source.")
+    : audioDeviceInitialLoading
+      ? t("Looking for microphones and speakers…")
+      : audioDevicesQuery.isError
+        ? t("The device list could not be loaded. Scriber will keep the Windows defaults; choose Refresh to try again.")
+        : !audioDeviceInventory?.available
+          ? t(
+              "Individual device selection is unavailable. Scriber will use the Windows default microphone and speakers.",
+            )
+          : captureEndpoints.length === 0 && renderEndpoints.length === 0
+            ? t("No individual audio devices were returned. Scriber will use the Windows defaults.")
+            : captureEndpoints.length === 0
+              ? t("No individual microphones were returned. Windows default will be used · {{speakers}} available.", {
                   speakers: speakerCountLabel,
-                });
+                })
+              : renderEndpoints.length === 0
+                ? t("{{microphones}} available · Windows default speakers will be used.", {
+                    microphones: microphoneCountLabel,
+                  })
+                : t("{{microphones}} and {{speakers}} available.", {
+                    microphones: microphoneCountLabel,
+                    speakers: speakerCountLabel,
+                  });
   const longSession = capabilitiesQuery.data?.longSession;
   const finalProviderCapability = selectedProfile
     ? profilesQuery.data?.providerCapabilities[selectedProfile.finalProvider]
@@ -847,30 +886,31 @@ export function useMeetingsController(selectedId: string) {
   const detailFinalProviderCapability = detail
     ? profilesQuery.data?.providerCapabilities[detail.finalProvider]
     : undefined;
-  const startBlocked = Boolean(
-    !capabilitiesQuery.data?.nativeMeetingCapture ||
-    capabilitiesQuery.data?.liveMicBusy ||
-    activeMeeting ||
-    !selectedProfile?.available ||
-    calendarSelectionNeedsReview,
-  );
+  const checkingSetup = deviceTestPending || capabilitiesQuery.isLoading || profilesQuery.isLoading;
+  const startBlockReason = () => {
+    if (deviceTestPending) return t("Checking audio for three seconds…");
+    if (checkingSetup) return t("Checking recording settings…");
+    if (activeMeeting) return t("Finish “{{title}}” first.", { title: activeMeeting.title });
+    if (routeMissing) return audioDeviceStatus;
+    if (calendarSelectionNeedsReview) return t("Choose the Outlook meeting again or continue without Outlook.");
+    if (!capabilitiesQuery.data?.nativeMeetingCapture) return t("Meeting recording is unavailable on this PC.");
+    if (capabilitiesQuery.data.liveMicBusy) return t("Finish the Live Mic recording first.");
+    if (!selectedProfile?.available) return t("Choose an available transcription option in Settings.");
+    return null;
+  };
+  const blockReason = startBlockReason();
+  const startBlocked = blockReason !== null;
+  const testWarning = testCurrent && (deviceTestMutation.isError || (deviceTestMutation.isSuccess &&
+    ["microphone", "system"].some((source) => testSignal(deviceTestMutation.data.sources[source]) !== "signal")));
   const meetingStartStatus = startMutation.isPending
     ? t("Starting audio capture…")
-    : activeMeeting
-      ? t("Finish “{{title}}” first.", { title: activeMeeting.title })
-      : calendarSelectionNeedsReview
-        ? t("Choose the Outlook meeting again or continue without Outlook.")
-        : !capabilitiesQuery.data?.nativeMeetingCapture
-          ? t("Meeting recording is unavailable on this PC.")
-          : capabilitiesQuery.data?.liveMicBusy
-            ? t("Finish the Live Mic recording first.")
-            : !selectedProfile?.available
-              ? t("Choose an available transcription option in Settings.")
-              : longSessionReady
-                ? t("Ready to record · safety saves every {{seconds}} seconds", {
-                    seconds: formatNumber(longSession?.checkpointIntervalSeconds ?? 30),
-                  })
-                : t("Ready for a shorter meeting · review the details before a long recording.");
+    : blockReason ?? (testWarning
+      ? t("Check the audio test results. You can still start recording.")
+      : longSessionReady
+        ? t("Ready to record · safety saves every {{seconds}} seconds", {
+            seconds: formatNumber(longSession?.checkpointIntervalSeconds ?? 30),
+          })
+        : t("Ready for a shorter meeting · review the details before a long recording."));
   const meetingImportBusy = meetingImportMutation.isPending || Boolean(meetingImportId);
   const liveSegments = useMemo(() => detail?.segments ?? [], [detail?.segments]);
   const segmentStarts = useMemo(
@@ -1300,8 +1340,15 @@ export function useMeetingsController(selectedId: string) {
     renderEndpoints,
     microphoneCountLabel,
     speakerCountLabel,
-    microphoneSelectDisabled,
-    renderSelectDisabled,
+    microphoneMissing,
+    renderMissing,
+    routeMissing,
+    deviceTestPending,
+    canPlayTestTone,
+    setToneEnabled,
+    testRequest,
+    routeKey,
+    testCurrent,
     audioDeviceStatus,
     longSession,
     finalProviderCapability,
@@ -1315,6 +1362,8 @@ export function useMeetingsController(selectedId: string) {
     detailLiveModel,
     detailFinalProviderCapability,
     startBlocked,
+    checkingSetup,
+    testWarning,
     meetingStartStatus,
     meetingImportBusy,
     liveSegments,

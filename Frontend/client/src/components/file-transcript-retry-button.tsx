@@ -52,7 +52,7 @@ export function FileTranscriptRetryButton({
     },
     staleTime: 10_000,
   });
-  const canResume = resumeAvailable ?? confirmedResume;
+  const canResume = confirmedResume || resumeAvailable === true;
   const podcastQuery = useQuery<{ episode: { id: string; status: string } | null }>({
     queryKey: ["/api/podcasts/transcripts", transcriptId],
     enabled: false,

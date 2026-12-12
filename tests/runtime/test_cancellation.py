@@ -180,6 +180,7 @@ async def test_barrier_worker_failure_after_repeated_cancel_does_not_escape_to_t
 async def test_delayed_cancellation_hands_back_both_the_result_and_the_cancel():
     """The caller records the ownership it just acquired, then unwinds."""
     started, release = threading.Event(), threading.Event()
+    cancel_requested = threading.Event()
     captured: dict[str, object] = {}
 
     def acquire() -> str:
@@ -188,7 +189,9 @@ async def test_delayed_cancellation_hands_back_both_the_result_and_the_cancel():
         return "capture-7"
 
     async def caller() -> None:
-        result, pending = await await_with_delayed_cancellation(asyncio.to_thread(acquire))
+        result, pending = await await_with_delayed_cancellation(
+            asyncio.to_thread(acquire), cancel_requested=cancel_requested
+        )
         captured["result"] = result
         captured["pending"] = pending
         if pending is not None:
@@ -196,8 +199,11 @@ async def test_delayed_cancellation_hands_back_both_the_result_and_the_cancel():
 
     task = asyncio.create_task(caller())
     assert await asyncio.to_thread(started.wait, 2.0)
+    assert not cancel_requested.is_set()
     task.cancel()
     await asyncio.sleep(0)
+    assert cancel_requested.is_set()
+    assert not task.done()
     release.set()
 
     with pytest.raises(asyncio.CancelledError):

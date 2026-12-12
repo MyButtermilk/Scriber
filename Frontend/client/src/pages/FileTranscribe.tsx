@@ -42,16 +42,18 @@ import { formatNumberNow, translateNow, useI18n } from "@/i18n";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 
 const DEFAULT_COMPRESSION_THRESHOLD_BYTES = 50 * 1024 * 1024;
-const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v", ".flv", ".wmv"]);
-
-interface FileDropError {
-  reason: string;
-  fileName?: string;
-}
+// Match src/api/upload_policy.py. MIME types are only a drag-enter hint.
+const ACCEPTED_MEDIA = {
+  "audio/*": [".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac"],
+  "video/*": [".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v", ".flv", ".wmv"],
+};
+const VIDEO_EXTENSIONS = new Set(ACCEPTED_MEDIA["video/*"]);
+const UPLOAD_EXTENSIONS = new Set(Object.values(ACCEPTED_MEDIA).flat());
+const PICKER_ACCEPT = [...UPLOAD_EXTENSIONS].join(",");
 
 function getFileExtension(fileName: string): string {
   const dotIndex = fileName.lastIndexOf(".");
-  return dotIndex >= 0 ? fileName.slice(dotIndex).toLowerCase() : "";
+  return dotIndex > 0 ? fileName.slice(dotIndex).toLowerCase() : "";
 }
 
 function inferServerProcessingText(file: File, compressionThresholdBytes: number): FileUploadLocalizedText {
@@ -98,7 +100,7 @@ function localizedProcessingStep(
   return t(source);
 }
 
-const AUDIO_EXTENSIONS = new Set([".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus", ".wma", ".aif", ".aiff"]);
+const AUDIO_EXTENSIONS = new Set([...ACCEPTED_MEDIA["audio/*"], ".opus", ".wma", ".aif", ".aiff"]);
 
 type FileMediaKind = "audio" | "video" | "unknown";
 
@@ -184,9 +186,11 @@ function FileHistoryIcon({
 
 function fileHistoryStatus(item: TranscriptHistoryItem): FileHistoryStatus {
   if (item.status === "failed") return "failed";
+  if (item.status === "stopped") return "stopped";
+  if (item.status === "completed" && item.summaryStatus === "pending" && item.summaryRunning === false)
+    return "summary_failed";
   if (item.summaryStatus === "pending" || item.status === "processing") return "processing";
   if (item.summaryStatus === "failed") return "summary_failed";
-  if (item.status === "stopped") return "stopped";
   return "ready";
 }
 
@@ -196,6 +200,7 @@ interface FileCardProps {
   viewMode: "list" | "grid";
   isDeleting: boolean;
   isCopying: boolean;
+  copied: boolean;
   onDelete: (e: React.MouseEvent, id: string) => void;
   onCopy: (e: React.MouseEvent, id: string) => void;
   onSummaryRetryComplete: (id: string) => void;
@@ -208,6 +213,7 @@ const FileCard = memo(function FileCard({
   viewMode,
   isDeleting,
   isCopying,
+  copied,
   onDelete,
   onCopy,
   onSummaryRetryComplete,
@@ -297,7 +303,7 @@ const FileCard = memo(function FileCard({
               <CopyActionButton
                 onClick={(e) => onCopy(e, item.id)}
                 disabled={isCopying}
-                copied={isCopying}
+                copied={copied}
                 title={t("Copy transcript")}
                 ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
                 className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
@@ -381,7 +387,7 @@ const FileCard = memo(function FileCard({
                 <CopyActionButton
                   onClick={(e) => onCopy(e, item.id)}
                   disabled={isCopying}
-                  copied={isCopying}
+                  copied={copied}
                   title={t("Copy transcript")}
                   ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
                   size="sm"
@@ -410,11 +416,10 @@ export default function FileTranscribe() {
   const { toast } = useToast();
   const { formatNumber, t } = useI18n();
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [copyingId, setCopyingId] = useState<string | null>(null);
-  const [dropError, setDropError] = useState<FileDropError | null>(null);
+  const [isCopying, setIsCopying] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const deletingRef = useRef<string | null>(null);
-  const copyingRef = useRef<string | null>(null);
-  const copyResetTimerRef = useRef<number | null>(null);
+  const copyRequestRef = useRef<AbortController | null>(null);
   const uploadSnapshot = useSyncExternalStore(subscribeFileUpload, getFileUploadSnapshot, getFileUploadSnapshot);
   const isUploading = uploadSnapshot.status === "uploading" || uploadSnapshot.status === "server_processing";
   const queryClient = useQueryClient();
@@ -427,14 +432,13 @@ export default function FileTranscribe() {
   } = useTranscriptHistoryPanelState({ defaultViewMode: "list" });
   const transcriptsQueryKey = useMemo(() => transcriptHistoryQueryKey("file", debouncedSearch), [debouncedSearch]);
 
-  useEffect(
-    () => () => {
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-      }
-    },
-    [],
-  );
+  useEffect(() => () => copyRequestRef.current?.abort(), []);
+
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = window.setTimeout(() => setCopiedId(null), 1500);
+    return () => window.clearTimeout(timer);
+  }, [copiedId]);
 
   const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "file", q: debouncedSearch });
   const recentFromBackend = transcriptsQuery.items;
@@ -449,6 +453,7 @@ export default function FileTranscribe() {
     refetchOnWindowFocus: false,
   });
   const fileUploadLimits = settingsQuery.data?.fileUploadLimits;
+  const rawAudioLimit = fileUploadLimits?.rawAudioIngestMaxBytes;
   const compressionThresholdBytes =
     Number(fileUploadLimits?.compressionThresholdBytes) || DEFAULT_COMPRESSION_THRESHOLD_BYTES;
   // A short, provider-neutral summary lives in the upload card; the provider
@@ -457,8 +462,10 @@ export default function FileTranscribe() {
     const thresholdLabel = formatByteLimit(compressionThresholdBytes, formatNumber);
     const audioMaxBytes = Number(fileUploadLimits?.audioMaxBytes) || 0;
     const audioLimitLabel = audioMaxBytes > 0 ? formatByteLimit(audioMaxBytes, formatNumber) : "";
-    const summary = audioLimitLabel
-      ? t("Up to {{limit}} · large files are optimized automatically", { limit: audioLimitLabel })
+    const summary = rawAudioLimit
+      ? t("Up to {{limit}} · large files are optimized automatically", {
+          limit: formatByteLimit(rawAudioLimit, formatNumber),
+        })
       : t("Large files are optimized automatically");
 
     const details: string[] = [];
@@ -476,17 +483,18 @@ export default function FileTranscribe() {
       t("Files over {{threshold}} are optimized automatically before transcription.", { threshold: thresholdLabel }),
     );
     return { summary, details };
-  }, [compressionThresholdBytes, fileUploadLimits, formatNumber, t]);
-  const rawAudioLimit = fileUploadLimits?.rawAudioIngestMaxBytes || 2 * 1024 * 1024 * 1024;
+  }, [compressionThresholdBytes, fileUploadLimits, formatNumber, rawAudioLimit, t]);
 
   useEffect(() => {
-    if (uploadSnapshot.completedFiles > 0) {
+    // Surface early results while other files are still being prepared.
+    // The batch callback refreshes the terminal state even if the tab closes.
+    if (isUploading && uploadSnapshot.completedFiles > 0) {
       void queryClient.invalidateQueries({
         predicate: (query) =>
           query.queryKey[0] === "/api/transcripts" && (query.queryKey[1] as { type?: string })?.type === "file",
       });
     }
-  }, [uploadSnapshot.completedFiles, queryClient]);
+  }, [isUploading, uploadSnapshot.completedFiles, queryClient]);
 
   useTranscriptAutoRefresh({
     queryKey: transcriptsQueryKey,
@@ -598,16 +606,18 @@ export default function FileTranscribe() {
   const copyTranscript = useCallback(
     async (e: React.MouseEvent, id: string) => {
       e.stopPropagation();
-      if (copyingRef.current) return;
-
-      copyingRef.current = id;
-      setCopyingId(id);
+      if (copyRequestRef.current) return;
+      const request = new AbortController();
+      copyRequestRef.current = request;
+      setIsCopying(true);
+      setCopiedId(null);
       try {
         // Fetch the full transcript content
         const res = await fetchWithTimeout(
-          apiUrl(`/api/transcripts/${id}`),
+          apiUrl(`/api/transcripts/${encodeURIComponent(id)}`),
           {
             credentials: "include",
+            signal: request.signal,
           },
           15_000,
         );
@@ -615,30 +625,29 @@ export default function FileTranscribe() {
           throw new Error(res.statusText);
         }
         const data = (await res.json()) as TranscriptDetailResponse;
+        if (request.signal.aborted) return;
         const content = data?.content || "";
-        if (!content) {
+        if (!content.trim()) {
           throw new Error(t("No transcript content available"));
         }
         await navigator.clipboard.writeText(content);
+        if (request.signal.aborted) return;
+        setCopiedId(id);
         toast({
           title: t("Copied"),
           description: t("Transcript copied to clipboard."),
           duration: 2000,
         });
-        // Show check mark briefly
-        copyResetTimerRef.current = window.setTimeout(() => {
-          copyingRef.current = null;
-          copyResetTimerRef.current = null;
-          setCopyingId(null);
-        }, 1500);
       } catch (e: any) {
+        if (request.signal.aborted) return;
         toast({
           title: t("Copy failed"),
           description: t(String(e?.message || e)),
           duration: 4000,
         });
-        copyingRef.current = null;
-        setCopyingId(null);
+      } finally {
+        copyRequestRef.current = null;
+        if (!request.signal.aborted) setIsCopying(false);
       }
     },
     [t, toast],
@@ -671,36 +680,23 @@ export default function FileTranscribe() {
     [queryClient],
   );
 
-  const onDrop = useCallback(
-    (acceptedFiles: File[]) => {
-      if (acceptedFiles.length > 0) {
-        setDropError(null);
-        uploadFiles(acceptedFiles);
-      }
-    },
-    [uploadFiles],
-  );
-
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop,
-    accept: {
-      "audio/*": [".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac"],
-      "video/*": [".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v", ".flv", ".wmv"],
-    },
+  const { getRootProps, getInputProps, isDragActive, fileRejections } = useDropzone({
+    onDropAccepted: uploadFiles,
+    accept: ACCEPTED_MEDIA,
     multiple: true,
-    validator: (file) =>
+    minSize: 1,
+    validator: (file) => {
       // During drag-enter the browser may expose only a DataTransferItem;
       // its filename and size become available on drop.
-      file.name && !VIDEO_EXTENSIONS.has(getFileExtension(file.name)) && file.size > rawAudioLimit
-        ? { code: "file-too-large", message: "Audio file exceeds the raw import limit." }
-        : null,
-    onDropRejected: (rejections) => {
-      const first = rejections[0];
-      const reason =
-        first?.errors?.[0]?.code === "file-too-large"
-          ? "Audio file exceeds the raw import limit."
-          : "Choose a supported audio or video file.";
-      setDropError({ reason, fileName: first?.file?.name });
+      if (!file.name) return null;
+      const extension = getFileExtension(file.name);
+      if (!UPLOAD_EXTENSIONS.has(extension)) {
+        return { code: "file-invalid-type", message: "Choose a supported audio or video file." };
+      }
+      if (!VIDEO_EXTENSIONS.has(extension) && rawAudioLimit && file.size > rawAudioLimit) {
+        return { code: "file-too-large", message: "Audio file exceeds the raw import limit." };
+      }
+      return null;
     },
   });
 
@@ -721,7 +717,8 @@ export default function FileTranscribe() {
         item={item}
         viewMode={viewMode}
         isDeleting={deletingId === item.id}
-        isCopying={copyingId === item.id}
+        isCopying={isCopying}
+        copied={copiedId === item.id}
         onDelete={deleteTranscript}
         onCopy={copyTranscript}
         onSummaryRetryComplete={refreshAfterSummaryRetry}
@@ -730,7 +727,8 @@ export default function FileTranscribe() {
       />
     ),
     [
-      copyingId,
+      isCopying,
+      copiedId,
       deleteTranscript,
       deletingId,
       copyTranscript,
@@ -763,7 +761,7 @@ export default function FileTranscribe() {
         })}
         className={`file-upload-shell mb-6 cursor-pointer group ${isDragActive ? "is-drag-active" : ""}`}
       >
-        <input {...getInputProps()} />
+        <input {...getInputProps({ accept: PICKER_ACCEPT })} />
         <div
           className={`file-upload-core flex items-center gap-5 p-6 md:p-7 ${isUploading ? "file-upload-compact" : "flex-col justify-center text-center"}`}
         >
@@ -804,15 +802,23 @@ export default function FileTranscribe() {
           </div>
         </div>
       </div>
-      {dropError && (
-        <ErrorShake active trigger={dropError}>
+      {fileRejections.length > 0 && (
+        <ErrorShake active trigger={fileRejections}>
           <div
-            className="file-upload-error mb-5 break-words rounded-xl px-4 py-3 text-xs leading-5 text-destructive"
+            className="file-upload-error mb-5 max-h-40 overflow-auto break-words rounded-xl px-4 py-3 text-xs leading-5 text-destructive"
             role="alert"
           >
-            {dropError.fileName
-              ? t("{{file}}: {{error}}", { file: dropError.fileName, error: t(dropError.reason) })
-              : t(dropError.reason)}
+            {fileRejections.map(({ file, errors }, index) => {
+              const reason =
+                errors[0]?.code === "file-too-small"
+                  ? t("The file is empty.")
+                  : errors[0]?.code === "file-too-large"
+                    ? t("Audio file exceeds the raw import limit.")
+                    : t("Choose a supported audio or video file.");
+              return (
+                <p key={index}>{file.name ? t("{{file}}: {{error}}", { file: file.name, error: reason }) : reason}</p>
+              );
+            })}
           </div>
         </ErrorShake>
       )}

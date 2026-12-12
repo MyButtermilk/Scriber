@@ -1042,6 +1042,27 @@ Live mic:
   normal pauses between dictations off the PortAudio enumeration path without
   hiding a known route change.
 - Device refresh is deferred while a recording stream is active.
+- On 2026-12-12, a Windows Python 3.14.9 probe timed `ScriberPipeline.stop()`
+  with Azure MAI selected and the runner already finished. Two baseline runs
+  of 12 stops measured 48.7 and 32.7 ms median with forced full collection.
+  The same stop path without forced collection measured 0.022 ms median over
+  12 stops. A separate 500-cycle check assembled Pipecat pipelines with an
+  Azure MAI processor, reset each synthetic 512 KiB PCM spool and stopped each
+  session. All old spools closed, and no session references survived. Peak
+  Python allocations traced during the loop were 1.36 MiB. After one final
+  diagnostic collection no processor references survived.
+- In a local multipart HTTP test on the same day, a receiver checked the
+  synthetic audio bytes for every request. Median times over 15 interleaved
+  samples after warmup were 0.74 vs 0.52 ms for 32,000 bytes, 1.18 vs 0.96 ms
+  for 392,000 bytes and 3.43 vs 2.76 ms for 1,344,000 bytes (borrowed stream
+  vs known-size in-memory MP3). These probes exclude physical capture,
+  external services, installed desktop startup and visible text insertion.
+- A separate loopback check sent 44 synthetic requests through the Azure
+  adapter with the app HTTP pool, ran the paste completion callback on a
+  worker and attempted a second report on the controller loop. The temporary
+  SQLite store contained 44 distinct reports. Each included upload,
+  upload-to-headers, response-body, response-to-transcript and stop-to-paste
+  timings. No historical timing rows were reconstructed.
 - Hot-path tracing begins at controller entry and separates prewarm attach,
   route selection, capture-start IPC, first live frame, mic-ready, and overlay
   presentation. This keeps the user-visible `Preparing` interval attributable

@@ -17,6 +17,7 @@ from pipecat.services.stt_service import SegmentedSTTService
 
 from src.config import Config
 from src.core.error_diagnostics import exception_diagnostics
+from src.mic_prewarm import idle_mic_always_on
 from src.mic_silence_stop import MicSilenceStopObserver
 from src.pipeline_analyzers import (
     LIVE_STT_STOP_VAD_FLUSH_BEFORE_END,
@@ -170,7 +171,7 @@ class _ScriberPipelineLiveAudioMixin:
                     logger.debug(f"Mic prewarm detach before audio cleanup warning: {exc}")
             self._mic_prewarm_handoff_prepared = True
 
-        if not Config.MIC_ALWAYS_ON:
+        if not idle_mic_always_on(manager):
             return False
         if self._mic_prewarm_handoff_resumed:
             return True
@@ -399,7 +400,7 @@ class _ScriberPipelineLiveAudioMixin:
         if not audio_input:
             return
         has_prewarm_manager = self.mic_prewarm_manager is not None
-        resume_prewarm = bool(Config.MIC_ALWAYS_ON and has_prewarm_manager)
+        resume_prewarm = has_prewarm_manager and idle_mic_always_on(self.mic_prewarm_manager)
         prewarm_resumed_before_stop = self._mic_prewarm_handoff_resumed
         async with self._audio_cleanup_lock:
             audio_input = self.audio_input
@@ -489,7 +490,7 @@ class _ScriberPipelineLiveAudioMixin:
                 return
             supports_demote = getattr(audio_input, "supports_in_place_prewarm_demotion", None)
             use_in_place_demote = bool(
-                Config.MIC_ALWAYS_ON
+                idle_mic_always_on(self.mic_prewarm_manager)
                 and self.mic_prewarm_manager is not None
                 and not self._mic_prewarm_handoff_resumed
                 and callable(supports_demote)
@@ -497,7 +498,11 @@ class _ScriberPipelineLiveAudioMixin:
                 and callable(getattr(self.mic_prewarm_manager, "adopt_demoted_prewarm", None))
             )
             prewarm_resumed = True if use_in_place_demote else await self._prepare_mic_prewarm_for_capture_stop_locked()
-            if Config.MIC_ALWAYS_ON and self.mic_prewarm_manager is not None and not prewarm_resumed:
+            if (
+                self.mic_prewarm_manager is not None
+                and idle_mic_always_on(self.mic_prewarm_manager)
+                and not prewarm_resumed
+            ):
                 # Do not create a deliberate privacy-indicator gap when the
                 # overlap-first start fails. Release the lock before falling
                 # back to normal cleanup, which retries before capture closes.

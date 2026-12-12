@@ -1204,6 +1204,168 @@ async def test_cancellation_during_cleanup_finishes_deletion_without_requeuing(t
 
 
 @pytest.mark.asyncio
+async def test_resume_cannot_readmit_a_disappeared_transcript(tmp_path: Path) -> None:
+    controller = FakeController(tmp_path)
+    source = tmp_path / "episode.mp3"
+    source.write_bytes(b"audio")
+    processor = PodcastProcessor(controller, poll_seconds=0.001)
+    with pytest.raises(PodcastError, match="linked transcript is unavailable"):
+        await processor.process(source, "Episode", "existing-id", None, AsyncMock())
+    assert controller.started == []
+    assert source.is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_running", [True, False])
+async def test_failed_file_summary_waits_for_explicit_episode_retry(tmp_path: Path, already_running: bool) -> None:
+    controller = FakeController(tmp_path)
+    processor = PodcastProcessor(controller, poll_seconds=0.001)
+    transport = FakeTransport(_feed(1))
+    service = PodcastService(tmp_path / "podcasts", processor, transport=transport)
+    await service.subscribe("https://example.com/feed")
+    claimed = service._store.claim()
+    original = controller.summarize_transcript
+
+    if already_running:
+        # A concurrent request won the race and failed before the next poll.
+        async def competing_summary(identifier: str) -> SummaryOutcome:
+            if controller.views[identifier].summary_status == "failed":
+                return SummaryOutcome(kind="failed")
+            controller.views[identifier] = replace(controller.views[identifier], summary_status="failed")
+            return SummaryOutcome(kind="already_running")
+
+        summary = AsyncMock(side_effect=competing_summary)
+    else:
+        # File already finished its own attempt before the first podcast poll.
+        admitted = controller.start_file_transcription
+
+        async def failed_auto_summary(*args, **kwargs):
+            result = await admitted(*args, **kwargs)
+            controller.views[result.id] = replace(controller.views[result.id], summary_status="failed")
+            return result
+
+        controller.start_file_transcription = failed_auto_summary
+        summary = AsyncMock(return_value=SummaryOutcome(kind="failed"))
+    controller.summarize_transcript = summary
+    try:
+        await service._process(claimed)
+        failed = service._store.episode(claimed["id"])
+        assert failed["status"] == "failed"
+        assert summary.await_count == int(already_running)
+        assert failed["downloaded_bytes"] > 0
+        assert await service.audio_path(failed["id"]) is not None
+        assert service._store.claim() is None
+
+        controller.summarize_transcript = original
+        assert await service.queue(failed["id"])
+        await service._process(service._store.claim())
+        ready = service._store.episode(failed["id"])
+        assert ready["status"] == "completed" and ready["downloaded_bytes"] == 0
+        assert ready["transcript_id"] == failed["transcript_id"]
+        assert controller.started == controller.summaries == [failed["transcript_id"]]
+        assert len(transport.downloads) == 1
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_processor_waits_for_the_file_summary_without_starting_another(tmp_path: Path) -> None:
+    controller = FakeController(tmp_path)
+    pending = replace(_view("existing"), summary_running=True, summary_status="pending")
+    saved = replace(_view("existing", summary="Existing summary"), summary_status="completed")
+    controller.transcript_view = AsyncMock(side_effect=[pending, pending, saved])
+    controller.summarize_transcript = AsyncMock(return_value=SummaryOutcome(kind="failed"))
+    processor = PodcastProcessor(controller, poll_seconds=0.001)
+    await processor.process(tmp_path / "missing.mp3", "Episode", "existing", None, AsyncMock())
+    controller.summarize_transcript.assert_not_awaited()
+    assert controller.started == []
+
+
+@pytest.mark.asyncio
+async def test_empty_summary_cannot_complete_episode_and_discard_audio(tmp_path: Path) -> None:
+    controller = FakeController(tmp_path)
+    controller.summarize_transcript = AsyncMock(return_value=SummaryOutcome(kind="completed", summary="  "))
+    service = PodcastService(tmp_path / "podcasts", PodcastProcessor(controller), transport=FakeTransport(_feed(1)))
+    try:
+        await service.subscribe("https://example.com/feed")
+        episode = service._store.claim()
+        await service._process(episode)
+        assert service._store.episode(episode["id"])["status"] == "failed"
+        assert await service.audio_path(episode["id"]) is not None
+        assert len(controller.started) == 1
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_workers_cannot_claim_a_summary_retry_before_its_authorization(tmp_path: Path, monkeypatch) -> None:
+    controller = FakeController(tmp_path)
+    transport = FakeTransport(_feed(1))
+    service = PodcastService(tmp_path / "podcasts", PodcastProcessor(controller), transport=transport, startup_delay=0)
+    await service.subscribe("https://example.com/feed")
+    episode = service._store.claim()
+    transcript_id = "a" * 32
+    controller.views[transcript_id] = replace(_view(transcript_id), summary_status="failed")
+    service._store.update(episode["id"], status="failed", transcript_id=transcript_id)
+    committed = asyncio.Event()
+    release = asyncio.Event()
+    claim_started = asyncio.Event()
+    original = podcast_service.to_thread_cancellation_barrier
+
+    async def hold_after_sql_commit(function, *args, **kwargs):
+        if function == service._store.claim:
+            claim_started.set()
+        result = await original(function, *args, **kwargs)
+        if function == service._store.queue:
+            committed.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(podcast_service, "to_thread_cancellation_barrier", hold_after_sql_commit)
+    queued = asyncio.create_task(service.queue(episode["id"]))
+    try:
+        await asyncio.wait_for(committed.wait(), 5)
+        service.start()
+        await asyncio.sleep(0)
+        assert service._subscription_lock.locked()
+        assert not claim_started.is_set()
+        assert not controller.summaries
+        release.set()
+        assert await queued
+        async with asyncio.timeout(10):
+            while (await service.library())["activeCount"]:
+                await asyncio.sleep(0.01)
+        assert controller.summaries == [transcript_id]
+        assert claim_started.is_set()
+        assert controller.started == transport.downloads == []
+        assert not service._summary_retries
+    finally:
+        release.set()
+        await asyncio.gather(queued, return_exceptions=True)
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_queued_summary_retry_does_not_replace_a_deleted_transcript(tmp_path: Path) -> None:
+    controller = FakeController(tmp_path)
+    transport = FakeTransport(_feed(1))
+    service = PodcastService(tmp_path / "podcasts", PodcastProcessor(controller), transport=transport)
+    try:
+        await service.subscribe("https://example.com/feed")
+        episode = service._store.claim()
+        transcript_id = "a" * 32
+        controller.views[transcript_id] = replace(_view(transcript_id), summary_status="failed")
+        service._store.update(episode["id"], status="failed", transcript_id=transcript_id)
+        assert await service.queue(episode["id"])
+        controller.views.clear()
+        await service._process(service._store.claim())
+        assert transport.downloads == controller.started == controller.summaries == []
+        assert service._store.episode(episode["id"])["status"] == "failed"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
 async def test_summary_retry_needs_no_audio_download_and_preserves_transcript(tmp_path: Path) -> None:
     controller = FakeController(tmp_path)
     transport = FakeTransport(_feed(1))

@@ -25,15 +25,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
-import {
-  memo,
-  useState,
-  useEffect,
-  useRef,
-  useCallback,
-  useDeferredValue,
-  useMemo,
-} from "react";
+import { memo, useState, useEffect, useRef, useCallback, useDeferredValue, useMemo } from "react";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import ReactMarkdown from "react-markdown";
@@ -300,6 +292,7 @@ export default function TranscriptDetail() {
   const summaryScrollRef = useRef<HTMLDivElement | null>(null);
   const isMobile = useIsMobile();
   const [isRetryingYoutube, setIsRetryingYoutube] = useState(false);
+  const detailActive = useRef(true);
   const [isExporting, setIsExporting] = useState(false);
   const queryClient = useQueryClient();
   const { isWsConnected } = useTranscriptAutoRefresh({
@@ -324,6 +317,10 @@ export default function TranscriptDetail() {
         // a WS event is missed or delayed.
         return isWsConnected ? 3000 : 1000;
       }
+      if (status === "completed" && !data?.content?.trim()) return false;
+      if (status === "completed" && summaryStatus === "pending" && data?.summaryRunning !== undefined) {
+        return data.summaryRunning ? (isWsConnected ? 2500 : 1200) : false;
+      }
       const updatedAtMs = Date.parse(String(data?.updatedAt || ""));
       const isRecentlyUpdated = Number.isFinite(updatedAtMs) ? Date.now() - updatedAtMs < 5 * 60 * 1000 : true;
       const settings = queryClient.getQueryData<SettingsResponse>(["/api/settings"]);
@@ -339,9 +336,9 @@ export default function TranscriptDetail() {
         // Poll lightly so summary appears even if a WS update was missed.
         return isWsConnected ? 2500 : 1200;
       }
-      // If no data yet (or temporary fetch failure), keep retrying.
-      if (!data) {
-        return 1500;
+      // Bound the automatic retries for missing or deleted transcripts.
+      if (!data && query.state.status === "error") {
+        return query.state.errorUpdateCount < 3 ? 1500 : false;
       }
       return false;
     },
@@ -375,6 +372,8 @@ export default function TranscriptDetail() {
     transcriptData &&
     transcriptData.type !== "mic" &&
     transcriptData.status === "completed" &&
+    transcriptData.content?.trim() &&
+    transcriptData.summaryRunning === undefined &&
     !String(transcriptData.summary || "").trim() &&
     String(transcriptData.summaryStatus || "").toLowerCase() !== "failed",
   );
@@ -437,22 +436,21 @@ export default function TranscriptDetail() {
   const summaryStatus = String(transcript?.summaryStatus || (hasSummary ? "completed" : "idle")).toLowerCase();
   const summaryStepLower = String(transcript?.step || "").toLowerCase();
   const updatedAtMs = Date.parse(String(transcript?.updatedAt || ""));
-  const isSummaryStep = summaryStepLower.includes("summariz");
-  const isSummaryStepFresh = Number.isFinite(updatedAtMs) ? Date.now() - updatedAtMs < 3 * 60 * 1000 : true;
-  const isSummaryInProgress =
-    !isFailedTranscript &&
-    summaryStatus !== "failed" &&
-    !hasSummary &&
-    (summaryStatus === "pending" || (isSummaryStep && isSummaryStepFresh));
-  const isSummaryStepStale = !hasSummary && summaryStatus !== "failed" && isSummaryStep && !isSummaryStepFresh;
-  const isSummaryFailed = summaryStatus === "failed";
+  const canSummarize = transcript.status === "completed" && transcriptWordCount > 0;
+  const isSummaryStep =
+    canSummarize &&
+    (summaryStatus === "pending" || (summaryStatus === "idle" && !hasSummary && summaryStepLower.includes("summariz")));
+  const isSummaryStepFresh =
+    transcript.summaryRunning ?? (!Number.isFinite(updatedAtMs) || Date.now() - updatedAtMs < 3 * 60 * 1000);
+  const isSummaryInProgress = isSummaryStep && isSummaryStepFresh;
+  const isSummaryStepStale = isSummaryStep && !isSummaryStepFresh;
+  const isSummaryFailed = canSummarize && summaryStatus === "failed";
   const summaryFailureMessage = friendlyRequestMessage(
     String(transcript?.summaryError || "").trim(),
     t("Summary generation failed."),
   );
-  const summaryActionLabel = isSummaryFailed ? "Retry Summary" : "Summarize";
   const showHeaderSummaryAction =
-    transcript.status === "completed" && !hasSummary && !isSummaryInProgress && !isSummaryFailed;
+    canSummarize && (!hasSummary || isSummaryStepStale) && !isSummaryInProgress && !isSummaryFailed;
   const isFailedYoutubeTranscript = transcript?.status === "failed" && transcript?.type === "youtube";
   const rawFailureMessage = useMemo(
     () =>
@@ -507,7 +505,7 @@ export default function TranscriptDetail() {
       }
 
       const rec = (await res.json()) as TranscriptHistoryItem;
-      if (!rec?.id) {
+      if (typeof rec?.id !== "string" || !rec.id.trim()) {
         throw new Error(t("Retry started, but no transcript ID was returned."));
       }
 
@@ -517,7 +515,7 @@ export default function TranscriptDetail() {
         duration: 3000,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/transcripts"] });
-      setLocation(`/transcript/${rec.id}`);
+      if (detailActive.current) setLocation(`/transcript/${encodeURIComponent(rec.id.trim())}`);
     } catch (e) {
       toast({
         title: t("Retry failed"),
@@ -542,17 +540,18 @@ export default function TranscriptDetail() {
     transcript?.duration,
   ]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    detailActive.current = true;
+    return () => {
+      detailActive.current = false;
       if (copyResetTimerRef.current !== null) {
         window.clearTimeout(copyResetTimerRef.current);
       }
       if (summaryCopyResetTimerRef.current !== null) {
         window.clearTimeout(summaryCopyResetTimerRef.current);
       }
-    },
-    [],
-  );
+    };
+  }, []);
 
   const handleCopyTranscript = useCallback(async () => {
     try {
@@ -990,22 +989,11 @@ export default function TranscriptDetail() {
                 <FileTranscriptResumeButton key={transcript.id} transcriptId={transcript.id} />
               )}
             {showHeaderSummaryAction && (
-              <div className="hidden md:block">
-                <SummarizeButton
-                  transcriptId={id}
-                  label={summaryActionLabel}
-                  onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
-                />
-              </div>
-            )}
-            {showHeaderSummaryAction && (
-              <div className="md:hidden">
-                <SummarizeButton
-                  transcriptId={id}
-                  label={summaryActionLabel}
-                  onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
-                />
-              </div>
+              <SummarizeButton
+                transcriptId={id}
+                label="Summarize"
+                onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts", id] })}
+              />
             )}
           </div>
         </header>
@@ -1018,7 +1006,7 @@ export default function TranscriptDetail() {
             showSummaryToc ? "transcript-detail-shell has-summary-toc space-y-6" : "transcript-detail-shell space-y-6"
           }
         >
-          {transcriptQuery.isError && (
+          {(transcriptQuery.isError || transcriptData === null) && (
             <QueryErrorState
               title={t("Could not load transcript")}
               description={t("Please retry loading this transcript.")}
@@ -1112,11 +1100,11 @@ export default function TranscriptDetail() {
                     {isSummaryInProgress && (
                       <span className="flex items-center gap-1 text-xs text-muted-foreground ml-2">
                         <WavePhysicsLoader size="micro" />
-                        {localizedProcessingStep(transcript.step, "Summarizing…", t, formatNumber)}
+                        {t("Summarizing…")}
                       </span>
                     )}
                     {isSummaryStepStale && (
-                      <span className="text-xs text-amber-600 ml-2">{t("Summarization timed out")}</span>
+                      <span className="text-xs text-amber-600 ml-2">{t("Summarization interrupted")}</span>
                     )}
                     {isSummaryFailed && (
                       <span className="text-xs text-destructive ml-2">{t("Summarization failed")}</span>
@@ -1135,13 +1123,17 @@ export default function TranscriptDetail() {
                   ) : (
                     <p className="text-base text-muted-foreground italic">
                       {transcript.status === "completed"
-                        ? isSummaryInProgress
-                          ? t("Summary is currently being generated.")
-                          : isSummaryFailed
-                            ? t("{{message}} Use “Retry Summary” to try again.", { message: t(summaryFailureMessage) })
-                            : isSummaryStepStale
-                              ? t("Summary generation timed out. Select “Summarize” in the header to retry.")
-                              : t("No summary yet. Select “Summarize” in the header to generate one.")
+                        ? !canSummarize
+                          ? t("No transcript text captured.")
+                          : isSummaryInProgress
+                            ? t("Summary is currently being generated.")
+                            : isSummaryFailed
+                              ? t("{{message}} Use “Retry Summary” to try again.", {
+                                  message: t(summaryFailureMessage),
+                                })
+                              : isSummaryStepStale
+                                ? t("Summary interrupted. Select “Summarize” in the header to retry.")
+                                : t("No summary yet. Select “Summarize” in the header to generate one.")
                         : t("Summary will be available after transcription completes.")}
                     </p>
                   )}

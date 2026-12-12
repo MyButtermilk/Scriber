@@ -1,5 +1,6 @@
 import asyncio
 import io
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -572,6 +573,55 @@ async def test_azure_mai_live_buffer_uploads_mp3_not_wav(monkeypatch):
     assert captured["audio_source"] == b"mp3-bytes"
     assert captured["filename"] == "audio.mp3"
     assert captured["content_type"] == "audio/mpeg"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "rollover", "offset", "buffered"),
+    [(32_000, False, 0, True), (2_097_153, False, 0, False), (128, True, 0, False), (128, False, 3, False)],
+)
+async def test_live_mai_upload_only_inlines_small_rewound_memory_spools(size, rollover, offset, buffered):
+    import aiohttp
+
+    expected = b"abc" + bytes(size - 3)
+    responses = []
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def text(self):
+            return '{"combinedPhrases":[{"text":"done"}]}'
+
+    class Session:
+        timeout = aiohttp.ClientTimeout(total=None, connect=8.0, sock_connect=5.0)
+
+        def post(self, _url, *, data, timeout, **_kwargs):
+            audio = next(field[2] for field in data._fields if field[0].get("name") == "audio")
+            assert isinstance(audio, bytes) is buffered
+            if buffered:
+                assert data().size > len(audio)
+            responses.append((audio if buffered else audio.read(), timeout))
+            return Response()
+
+    service = AzureMaiTranscribeSTTService(speech_key="test", region="northeurope", session=Session())
+    service._audio_preparation_implementation = "capture_time_ffmpeg_mp3_v1"
+    with tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024) as source:
+        source.write(expected)
+        if rollover:
+            source.rollover()
+        source.seek(offset)
+        assert await service._transcribe_mp3(source) == "done"
+        assert not source.closed
+    assert len(responses) == 1
+    body, timeout = responses[0]
+    assert body == expected[offset:]
+    assert (timeout.total, timeout.connect, timeout.sock_connect) == (900.0, 8.0, 5.0)
 
 
 @pytest.mark.asyncio

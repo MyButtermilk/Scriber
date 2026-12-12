@@ -83,6 +83,16 @@ export interface RuntimeLatencySample {
   detail: string;
 }
 
+export const PASTE_TIMING_NOTE =
+  "From stop until the first paste request returns. The target app may show the text later.";
+
+export function firstValidDurationMs(...values: unknown[]): number | null {
+  for (const value of values) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  }
+  return null;
+}
+
 /** Never combine unlike stages or present HTTP admission as completed STT. */
 export function runtimeLatencySamples(logs: readonly RuntimeLogEntry[]): RuntimeLatencySample[] {
   const samples: RuntimeLatencySample[] = [
@@ -94,9 +104,9 @@ export function runtimeLatencySamples(logs: readonly RuntimeLogEntry[]): Runtime
     },
     {
       key: "insertion",
-      label: "Text insertion",
+      label: "Paste request returned",
       durationMs: null,
-      detail: "From stop request to the first paste command",
+      detail: PASTE_TIMING_NOTE,
     },
     {
       key: "clipboard",
@@ -105,24 +115,20 @@ export function runtimeLatencySamples(logs: readonly RuntimeLogEntry[]): Runtime
       detail: "From clipboard replacement to restoration",
     },
   ];
+  const [microphone, insertion, clipboard] = samples;
   // The HTTP log contract is chronological, with the most recent event last.
   for (let index = logs.length - 1; index >= 0; index -= 1) {
     const context = logs[index].context;
-    const values = [
-      context?.meta?.hotkey_received_to_mic_ready_ms,
-      context?.meta?.stop_requested_to_first_paste_ms,
-      context?.event === "injector.clipboard.restore" ? (context.durationMs ?? context.meta?.elapsed_ms) : undefined,
-    ];
-    values.forEach((value, sampleIndex) => {
-      if (
-        samples[sampleIndex].durationMs === null &&
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 0
-      ) {
-        samples[sampleIndex].durationMs = value;
-      }
-    });
+    const meta = context?.meta;
+    microphone.durationMs ??= firstValidDurationMs(
+      meta?.hotkey_received_to_mic_ready_ms,
+      meta?.activation_received_to_mic_ready_ms,
+    );
+    insertion.durationMs ??= firstValidDurationMs(meta?.stop_requested_to_first_paste_ms);
+    if (context?.event === "injector.clipboard.restore") {
+      clipboard.durationMs ??= firstValidDurationMs(context.durationMs, meta?.elapsed_ms);
+    }
+    if (samples.every((sample) => sample.durationMs !== null)) break;
   }
   return samples;
 }

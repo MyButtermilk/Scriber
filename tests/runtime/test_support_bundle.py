@@ -645,16 +645,52 @@ def test_support_jsonl_projects_decoded_loguru_records_and_preserves_native_cras
     assert key not in text
 
     crash = tmp_path / "backend-crash-metadata.1.jsonl"
-    crash.write_text(
-        json.dumps({"timestampMs": 42, "event": "managed_backend_exit", "launchKind": "sidecar", "status": 1}) + "\n",
-        encoding="utf-8",
-    )
-    assert json.loads(support_bundle._read_tail(crash)) == {
+    exit_fields = {
         "timestampMs": 42,
         "event": "managed_backend_exit",
         "launchKind": "sidecar",
+        "pidHash": "abc123",
         "status": 1,
     }
+    crash.write_text(json.dumps({**exit_fields, "transcript": "private"}) + "\n", encoding="utf-8")
+    assert json.loads(support_bundle._read_tail(crash)) == exit_fields
+
+
+@pytest.mark.parametrize("filename", ["latest.structured.jsonl", "latest.structured.1.JSONL"])
+def test_support_jsonl_projects_flat_and_malformed_records(tmp_path, filename):
+    path = tmp_path / filename
+    private = {"transcript": "PRIVATE_PROBE"}
+    records = [
+        {"message": "rotation", "meta": {"dropped_bytes": 17, **private}, "extra": private},
+        {"record": {"message": private, "extra": {"component": private}}},
+        {"record": [private], "text": "PRIVATE_PROBE"},
+        {"message": "line\u2028break"},
+    ]
+    path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records), encoding="utf-8")
+
+    text = support_bundle._read_tail(path)
+
+    assert "PRIVATE_PROBE" not in text
+    entries = [json.loads(line) for line in text.split("\n") if line]
+    assert entries[0]["context"]["meta"] == {"dropped_bytes": 17}
+    assert entries[-1]["message"] == "line\u2028break"
+
+
+def test_support_zip_keeps_following_record_after_invalid_number_and_unicode(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(support_bundle, "repo_root", lambda: tmp_path / "repo")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    path = logs / "latest.structured.jsonl"
+    path.write_text(
+        '{"value":' + "9" * 5000 + '}\n{"message":"bad \\ud800"}\n{"message":"next","transcript":"private"}\n',
+        encoding="utf-8",
+    )
+    bundle = create_support_bundle(runtime_info={"apiVersion": "1"}, app_state={})
+    with zipfile.ZipFile(bundle) as zf:
+        text = zf.read("logs/latest.structured.jsonl").decode("utf-8")
+    assert "private" not in text
+    assert json.loads(text.splitlines()[-1])["message"] == "next"
 
 
 def test_support_jsonl_tail_discards_partial_record_before_projection(tmp_path):

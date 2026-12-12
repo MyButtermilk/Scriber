@@ -18,6 +18,7 @@ from src.core.ws_contracts import meeting_detected_event, meeting_live_status_ev
 from src.data.transcript_artifact_store import SourceAssetState
 from src.device_monitor import get_device_guard_lock
 from src.meeting_audio_retention import compact_ready_meeting_audio
+from src.mic_prewarm import RustAudioPrewarmManager, idle_mic_always_on
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.web_api_meeting_helpers import (
     _MeetingCaptureCleanupIncomplete,
@@ -32,6 +33,9 @@ def _wa() -> Any:
 
 class _WebApiDevicePrewarmMixin:
     """Meeting maintenance, settings persistence debounce, mic prewarm/watchdog, and device-change reconnects."""
+
+    _mic_prewarm: RustAudioPrewarmManager
+    _live_mic_start_in_progress_generation: int | None
 
     async def _meeting_maintenance_loop(self) -> None:
         """Run low-frequency retention and connected calendar delta refreshes."""
@@ -385,7 +389,7 @@ class _WebApiDevicePrewarmMixin:
             self._mic_post_recording_prewarm_handle = None
 
     def _post_recording_mic_prewarm_seconds(self) -> float:
-        if _wa().Config.MIC_ALWAYS_ON:
+        if _wa().Config.MIC_ALWAYS_ON or getattr(self._mic_prewarm, "webcam_mic", False) is True:
             return 0.0
         try:
             return max(
@@ -444,7 +448,7 @@ class _WebApiDevicePrewarmMixin:
             return
         if not self._loop.is_running():
             return
-        if not _wa().Config.MIC_ALWAYS_ON and not temporary and not self._mic_prewarm.is_active:
+        if not idle_mic_always_on(self._mic_prewarm) and not temporary and not self._mic_prewarm.is_active:
             return
         if self._mic_prewarm_task is not None and not self._mic_prewarm_task.done():
             return
@@ -464,7 +468,7 @@ class _WebApiDevicePrewarmMixin:
     def _start_mic_watchdog(self) -> None:
         if self._mic_watchdog_interval_seconds <= 0:
             return
-        if not _wa().Config.MIC_ALWAYS_ON and not self._is_listening and not self._mic_prewarm.is_active:
+        if not idle_mic_always_on(self._mic_prewarm) and not self._is_listening and not self._mic_prewarm.is_active:
             return
         if self._loop.is_closed() or not self._loop.is_running():
             return
@@ -476,7 +480,12 @@ class _WebApiDevicePrewarmMixin:
         )
 
     def _stop_mic_watchdog_if_idle(self) -> None:
-        if _wa().Config.MIC_ALWAYS_ON or self._is_listening or self._is_stopping or self._mic_prewarm.is_active:
+        if (
+            idle_mic_always_on(self._mic_prewarm)
+            or self._is_listening
+            or self._is_stopping
+            or self._mic_prewarm.is_active
+        ):
             return
         if self._mic_watchdog_task is None:
             return
@@ -892,7 +901,7 @@ class _WebApiDevicePrewarmMixin:
                 )
             return
 
-        if not _wa().Config.MIC_ALWAYS_ON and not self._mic_prewarm.is_active:
+        if not idle_mic_always_on(self._mic_prewarm) and not self._mic_prewarm.is_active:
             return
 
         ensure_idle = getattr(self._mic_prewarm, "ensure_healthy", None)
@@ -906,13 +915,13 @@ class _WebApiDevicePrewarmMixin:
             )
             after_diagnostics = self._prewarm_diagnostics()
             after_restart_count = self._prewarm_health_restart_count(after_diagnostics)
-            if not healthy and _wa().Config.MIC_ALWAYS_ON:
+            if not healthy and idle_mic_always_on(self._mic_prewarm):
                 self._log_mic_watchdog_warning(
                     "Idle microphone watchdog could not verify prewarm stream",
                     diagnostics=after_diagnostics,
                 )
             elif (
-                _wa().Config.MIC_ALWAYS_ON
+                idle_mic_always_on(self._mic_prewarm)
                 and before_restart_count is not None
                 and after_restart_count is not None
                 and after_restart_count > before_restart_count
@@ -923,7 +932,7 @@ class _WebApiDevicePrewarmMixin:
                 )
             return
 
-        if _wa().Config.MIC_ALWAYS_ON:
+        if idle_mic_always_on(self._mic_prewarm):
             await asyncio.to_thread(self._mic_prewarm.resume_after_active_capture)
 
     async def _pause_idle_mic_prewarm_for_capture(self) -> None:
@@ -935,7 +944,7 @@ class _WebApiDevicePrewarmMixin:
             raise pending_cancel
 
     def _resume_idle_mic_prewarm_after_capture(self) -> None:
-        if _wa().Config.MIC_ALWAYS_ON:
+        if idle_mic_always_on(self._mic_prewarm):
             self._cancel_post_recording_mic_prewarm_timer()
             self._schedule_idle_mic_prewarm()
             self._stop_mic_watchdog_if_idle()
@@ -943,6 +952,8 @@ class _WebApiDevicePrewarmMixin:
 
         seconds = self._post_recording_mic_prewarm_seconds()
         if seconds <= 0:
+            if getattr(self._mic_prewarm, "webcam_mic", False) is True:
+                self._mic_prewarm.finish_capture_without_prewarm()
             self._cancel_post_recording_mic_prewarm_timer()
             self._stop_mic_watchdog_if_idle()
             return
@@ -959,7 +970,7 @@ class _WebApiDevicePrewarmMixin:
         so the controller remains the only owner capable of releasing it.
         """
 
-        if _wa().Config.MIC_ALWAYS_ON or self._post_recording_mic_prewarm_seconds() > 0:
+        if idle_mic_always_on(self._mic_prewarm) or self._post_recording_mic_prewarm_seconds() > 0:
             return False
         self._cancel_post_recording_mic_prewarm_timer()
         if not self._mic_prewarm.is_active:
@@ -978,7 +989,13 @@ class _WebApiDevicePrewarmMixin:
         *,
         force_route_restart: bool = False,
     ) -> bool:
-        if not _wa().Config.MIC_ALWAYS_ON:
+        if (
+            getattr(self._mic_prewarm, "webcam_mic", False) is True
+            and self._live_mic_start_in_progress_generation is not None
+        ):
+            # A user-requested cold-start buffer belongs to this recording.
+            return False
+        if not idle_mic_always_on(self._mic_prewarm):
             self._cancel_post_recording_mic_prewarm_timer()
             await asyncio.to_thread(self._mic_prewarm.stop, reason="settings_disabled")
             self._stop_mic_watchdog_if_idle()
@@ -1024,7 +1041,7 @@ class _WebApiDevicePrewarmMixin:
                 )
             except TimeoutError:
                 _wa().logger.warning("Initial microphone device refresh timed out; starting idle prewarm anyway")
-        if _wa().Config.MIC_ALWAYS_ON and self._mic_prewarm.is_active:
+        if idle_mic_always_on(self._mic_prewarm) and self._mic_prewarm.is_active:
             self._start_mic_watchdog()
             return True
         return await self._sync_idle_mic_prewarm_after_settings()

@@ -86,6 +86,11 @@
   outcome the route maps onto a status code. The Transcript route module owns
   the immutable `TranscriptView` and `SummaryOutcome` DTOs returned across that
   boundary; do not recreate looser writable-field Protocols for those values.
+  Reserve manual summary requests before the first asynchronous transcript
+  read. File and YouTube claim automatic summaries before publishing completion.
+  History, search and detail expose `summaryRunning` for pending summaries.
+  When a restart leaves a pending row without an owner, offer an explicit
+  retry. Notify history after each saved transition even for evicted rows.
   When an extracted handler needs
   controller internals, add a public method shaped by that need instead of
   widening a port with private names. Local Polishing owns the typed
@@ -212,7 +217,11 @@
   File's `stopped` status is terminal unsuccessful work; explicit episode retry
   allocates a fresh transcript identity. Summary registration ends in the
   summary function's identity-checked `finally`, even when its caller is a
-  persistent podcast worker.
+  persistent podcast worker. Observe a File or manual summary already in
+  progress. A failed or interrupted summary requires an explicit retry on
+  the same completed transcript. That permission is consumed once and does
+  not survive a restart. Missing linked text during a summary retry must
+  never implicitly start a new transcription.
   Cover artwork (RSS `itunes:image`/`image`, Apple `artworkUrl600`) is stored
   per subscription and served only through the authenticated
   `GET /api/podcasts/artwork/{id}` route, because the webview CSP allows local
@@ -235,7 +244,9 @@
   `src/api/podcast_routes.py` owns the strict controller-free HTTP boundary and
   local collaborator port; never add scheduler logic or private paths to the UI.
   Episode listening state (`seen_at`, `read_at`, `played_at`) lives in the same
-  store. Only post-subscription refreshes create unseen episodes; the schema
+  store. Set `played_at` on actual playback (`playing`), so a buffering or
+  failed stream alone does not count as heard. Only post-subscription
+  refreshes create unseen episodes; the schema
   migration marks existing rows seen/read so an upgrade never floods users.
   One refresh pass
   publishes one `podcast_episodes_discovered` event; each completion publishes

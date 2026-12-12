@@ -327,11 +327,72 @@ def test_partial_jsonl_tail_is_not_exposed_as_raw_log_text(monkeypatch, tmp_path
     monkeypatch.setattr(debug_logs, "load_clear_offsets", lambda: {})
     path = tmp_path / "latest.jsonl"
     path.write_text('{"message":"complete"}\n{"message":"unfinished private transcript', encoding="utf-8")
-    payload = debug_logs.collect_debug_logs(limit=20)
+    payload = debug_logs.collect_debug_logs(limit=1)
     assert [item["message"] for item in payload["items"]] == ["complete"]
     with path.open("a", encoding="utf-8") as handle:
         handle.write('","meta":{"transcript":"private content"}}\n')
     assert len(debug_logs.collect_debug_logs(limit=20)["items"]) == 2
+
+
+def test_invalid_structured_fields_are_isolated(monkeypatch, tmp_path):
+    path = tmp_path / "latest.structured.jsonl"
+    monkeypatch.setattr(debug_logs, "_candidate_log_files", lambda: [path])
+    monkeypatch.setattr(debug_logs, "load_clear_offsets", lambda: {})
+    private = {"transcript": "PRIVATE_PROBE"}
+    records = [
+        {"message": private, "event": "fallback", "timestamp": [private], "component": private},
+        {"event": [private]},
+        {"record": {"message": private, "extra": {"component": private}, "time": {"repr": private}}},
+        {"message": "next"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+
+    payload = debug_logs.collect_debug_logs(limit=20)
+
+    assert "PRIVATE_PROBE" not in json.dumps(payload)
+    assert [item["message"] for item in payload["items"]] == [
+        "fallback",
+        "Structured diagnostic event",
+        "Structured diagnostic event",
+        "next",
+    ]
+
+
+def test_private_metadata_cannot_publish_children_with_diagnostic_names():
+    meta = {
+        "transcript": {"status": "private text"},
+        "response_body": [{"model": "private model"}],
+        "private filename": {"count": 42},
+        "status": "ready",
+    }
+    assert debug_logs._public_log_context({"meta": meta}) == {"meta": {"status": "ready"}}
+
+
+@pytest.mark.parametrize("field", ["timestampMs", "duration_ms", "meta"])
+def test_invalid_structured_numbers_do_not_break_console(monkeypatch, tmp_path, field):
+    path = tmp_path / "latest.jsonl"
+    monkeypatch.setattr(debug_logs, "_candidate_log_files", lambda: [path])
+    monkeypatch.setattr(debug_logs, "load_clear_offsets", lambda: {})
+    huge = 10**400
+    record = {"message": "first", field: {"count": huge} if field == "meta" else huge}
+    path.write_text(json.dumps(record) + '\n{"message":"next"}\n', encoding="utf-8")
+
+    items = debug_logs.collect_debug_logs(limit=20)["items"]
+
+    assert [item["message"] for item in items] == ["first", "next"]
+    assert items[0]["timestampMs"] is None
+    assert "context" not in items[0]
+
+
+def test_jsonl_keeps_unicode_separators_inside_events_and_ignores_partial_tail(monkeypatch, tmp_path):
+    path = tmp_path / "latest.structured.JSONL"
+    monkeypatch.setattr(debug_logs, "_candidate_log_files", lambda: [path])
+    monkeypatch.setattr(debug_logs, "load_clear_offsets", lambda: {})
+    path.write_text('{"message":"one\u2028two"}\n{"transcript":"PRIVATE_PROBE', encoding="utf-8")
+
+    items = debug_logs.collect_debug_logs(limit=1)["items"]
+
+    assert [item["message"] for item in items] == ["one\u2028two"]
 
 
 def test_invalid_log_timestamp_does_not_fail_entire_console():

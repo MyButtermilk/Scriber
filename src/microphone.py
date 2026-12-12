@@ -54,6 +54,7 @@ from src.runtime.audio_frame_pipe import (
 from src.runtime.audio_frame_pipe import (
     AUDIO_FRAME_VERSION as AUDIO_FRAME_VERSION,
 )
+from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.shell_ipc import call_shell_ipc as call_shell_ipc
 
 try:
@@ -73,42 +74,6 @@ except ImportError as exc:  # pragma: no cover - defensive fallback
         "MicrophoneInput requires pipecat.transports.base_input.BaseInputTransport. "
         "Upgrade pipecat to a version that includes BaseInputTransport."
     ) from exc
-
-
-async def _run_bounded_blocking_transition(func, /, *args, **kwargs):
-    """Run a bounded blocking ownership transition without abandoning it.
-
-    Cancelling ``asyncio.to_thread`` only cancels the awaiter; the worker keeps
-    running and may acquire or release a native audio resource after the async
-    caller has already cleaned up.  Audio ownership transitions are bounded by
-    the native IPC/device timeouts, so defer cancellation until the worker has
-    reached a definite result.  Callers can then reconcile the resulting state
-    before propagating cancellation.
-    """
-
-    operation = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
-    cancellation = None
-    while True:
-        try:
-            result = await asyncio.shield(operation)
-            break
-        except asyncio.CancelledError as exc:
-            cancellation = cancellation or exc
-            if operation.done():
-                break
-
-    if cancellation is not None:
-        # Observe a worker exception so it cannot become an unhandled task
-        # warning.  Cancellation remains authoritative; the caller's cleanup
-        # path reconciles any resource state recorded by the worker closure.
-        try:
-            operation.result()
-        except BaseException as exc:
-            if not isinstance(exc, asyncio.CancelledError):
-                logger.debug(f"Bounded audio transition failed while cancellation was pending: {exc}")
-        raise cancellation
-
-    return result
 
 
 def _select_best_mono_channel(
@@ -731,6 +696,8 @@ class MicrophoneInput(BaseInputTransport):
                             return
 
                 with get_device_guard_lock():
+                    if cancel_requested.is_set():
+                        return
                     self._open_and_start_frame_source()
                     self._stream_started_at = time.monotonic()
                     self._claim_active_stream()
@@ -757,14 +724,9 @@ class MicrophoneInput(BaseInputTransport):
             # synchronous Pipecat pipeline setup), while honoring cancellation
             # between stages before rolling back.
             transition_future = asyncio.get_running_loop().run_in_executor(None, open_capture_sequence)
-            pending_cancel: asyncio.CancelledError | None = None
-            while True:
-                try:
-                    await asyncio.shield(transition_future)
-                    break
-                except asyncio.CancelledError as exc:
-                    cancel_requested.set()
-                    pending_cancel = exc
+            _, pending_cancel = await await_with_delayed_cancellation(
+                transition_future, cancel_requested=cancel_requested
+            )
             if pending_cancel is not None:
                 raise pending_cancel
             device_index = getattr(self._frame_source, "device_index", None)
@@ -774,10 +736,13 @@ class MicrophoneInput(BaseInputTransport):
                 else {}
             )
             logger.info(
-                "Rust microphone warm-start stages: route={}, selectionMs={}, captureStartMs={}, firstLiveWaitMs={}",
+                "Rust microphone warm-start stages: route={}, selectionMs={}, captureStartMs={}, "
+                "queueMs={}, transportMs={}, firstLiveWaitMs={}",
                 source_diagnostics.get("captureRouteSource", "unknown"),
                 source_diagnostics.get("deviceSelectionMs"),
                 source_diagnostics.get("captureStartResponseMs"),
+                source_diagnostics.get("captureStartQueueMs"),
+                source_diagnostics.get("captureStartTransportMs"),
                 source_diagnostics.get("firstLiveFrameWaitMs"),
             )
             logger.info(f"Microphone stream started (device={'default' if device_index is None else device_index})")
@@ -816,7 +781,7 @@ class MicrophoneInput(BaseInputTransport):
         if not callable(rollback_adoption):
             return
         try:
-            await _run_bounded_blocking_transition(
+            await to_thread_cancellation_barrier(
                 rollback_adoption,
                 self._rust_prewarm_id,
             )
@@ -1018,6 +983,9 @@ class MicrophoneInput(BaseInputTransport):
             "firstLiveFrameWaitMs",
             "deviceSelectionMs",
             "captureStartResponseMs",
+            "captureStartQueueMs",
+            "captureStartTransportMs",
+            "captureStartTimeoutMs",
             "framePipeFramesRead",
             "framePipePrebufferFramesRead",
             "framePipeLiveFramesRead",
@@ -1400,7 +1368,7 @@ class MicrophoneInput(BaseInputTransport):
             self._running = False
             self._accepting_audio = False
             try:
-                await _run_bounded_blocking_transition(
+                await to_thread_cancellation_barrier(
                     self._stop_capture_source_blocking,
                     close_stream=True,
                 )
@@ -1463,7 +1431,7 @@ class MicrophoneInput(BaseInputTransport):
         """Synchronously release native capture while holding the device guard.
 
         Callers from async code must run this through
-        ``_run_bounded_blocking_transition`` so a slow native stop or device
+        ``to_thread_cancellation_barrier`` so a slow native stop or device
         lock never stalls the backend event loop and cannot be abandoned by
         task cancellation.
         """
@@ -1527,7 +1495,7 @@ class MicrophoneInput(BaseInputTransport):
         should_close_stream = (not self.keep_alive) if close_stream is None else bool(close_stream)
         stop_completed_ns = 0
         try:
-            await _run_bounded_blocking_transition(
+            await to_thread_cancellation_barrier(
                 self._stop_capture_source_blocking,
                 close_stream=should_close_stream,
                 demote_to_prewarm=demote_to_prewarm,

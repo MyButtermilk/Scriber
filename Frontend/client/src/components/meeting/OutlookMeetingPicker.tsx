@@ -164,6 +164,38 @@ export function OutlookMeetingPicker({
   const lastSyncMoment = formatSyncMoment(events?.lastSyncAt || status?.lastSyncAt || "", formatDate, t);
   const showSavedCalendarWarning = Boolean(status?.connected && events && (status.lastError || eventsError));
 
+  if (
+    !statusLoading &&
+    !statusError &&
+    status?.configured &&
+    !status.connected &&
+    !status.authorizationPending &&
+    !status.reauthRequired &&
+    !selectionNeedsReview &&
+    !selectedEventId
+  ) {
+    return (
+      <div className="meetings-option-line">
+        <CalendarClock aria-hidden="true" />
+        <details className="min-w-0 flex-1 basis-40">
+          <summary className="cursor-pointer text-sm font-medium">{t("Today in Outlook")}</summary>
+          <p className="mt-1 text-xs leading-5 text-muted-foreground">
+            {t("Scriber requests read-only calendar access and never receives your Microsoft password.")}
+          </p>
+        </details>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="ml-auto text-xs text-muted-foreground"
+          onClick={onOpenSettings}
+        >
+          {t("Connect in Settings")}
+        </Button>
+      </div>
+    );
+  }
+
   return (
     <section
       className="overflow-hidden rounded-2xl border border-border/70 bg-background/55"

@@ -300,6 +300,45 @@ def test_shell_ipc_windows_transport_does_not_serialize_independent_requests(mon
     assert max_active == 2
 
 
+@pytest.mark.parametrize("failure", [None, "queue", "transport"])
+def test_capture_start_reports_queue_and_transport_separately_even_on_timeout(monkeypatch, failure):
+    monkeypatch.setattr(shell_ipc.sys, "platform", "win32")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_PIPE_ENV, "test-pipe")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_TOKEN_ENV, "test-token")
+    clock = 0.0
+    released = []
+    timeouts = []
+
+    class AudioLock:
+        def acquire(self, *, timeout):
+            nonlocal clock
+            clock += timeout if failure == "queue" else 0.25
+            return failure != "queue"
+
+        def release(self):
+            released.append(True)
+
+    def transport(_pipe, line, timeout):
+        nonlocal clock
+        timeouts.append(timeout)
+        clock += 0.5
+        if failure == "transport":
+            raise TimeoutError("test")
+        return json.dumps({"apiVersion": "1", "requestId": json.loads(line)["requestId"], "success": True})
+
+    monkeypatch.setitem(shell_ipc._command_domain_locks, "audio", AudioLock())
+    monkeypatch.setattr(shell_ipc.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(shell_ipc, "_call_shell_ipc_windows", transport)
+    response = shell_ipc.call_shell_ipc("audioCaptureStart", timeout_seconds=6.0)
+    assert response["success"] is (failure is None)
+    if failure == "queue":
+        assert not timeouts and not released
+        assert response["clientTimingsMs"] == {"queue": 6000.0}
+    else:
+        assert timeouts == [5.75] and released == [True]
+        assert response["clientTimingsMs"] == {"queue": 250.0, "transport": 500.0}
+
+
 def test_shell_ipc_serializes_commands_within_audio_ownership_domain(monkeypatch):
     monkeypatch.setattr(shell_ipc.sys, "platform", "win32")
     monkeypatch.setenv(shell_ipc.SHELL_IPC_PIPE_ENV, r"\\.\pipe\scriber-shell-test")

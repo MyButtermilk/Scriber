@@ -1,6 +1,30 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const meetingsTranslations = {
+  "3-second local test. No audio is saved or uploaded.": "3 Sekunden lokal testen. Der Ton wird weder gespeichert noch hochgeladen.",
+  "Speak now. Listen for the test sound.": "Sprich jetzt und achte auf den Testton.",
+  "Speak and play audio on the selected output.": "Sprich jetzt und spiele Ton über das gewählte Gerät ab.",
+  "Quiet": "Leise",
+  "No recent level": "Keine aktuellen Pegeldaten",
+  "Waiting for audio": "Warte auf Audio",
+  "Return to recording": "Zurück zur Aufnahme",
+  "Checking audio for three seconds…": "Audiotest läuft für drei Sekunden…",
+  "Checking recording settings…": "Aufnahmeeinstellungen werden geprüft…",
+  "Check the audio test results. You can still start recording.":
+    "Prüfe das Ergebnis des Audiotests. Du kannst die Aufnahme trotzdem starten.",
+  "Reconnect the selected device or choose another audio source.":
+    "Schließe das gewählte Gerät wieder an oder wähle eine andere Audioquelle.",
+  "Choose the output you use in Teams. Scriber saves both audio tracks locally without accessing video.":
+    "Wähle dasselbe Ausgabegerät wie in Teams. Scriber speichert beide Tonspuren lokal und greift nicht auf das Kamerabild zu.",
+  " (default for calls)": " (Standard für Anrufe)",
+  "Default · {{device}}": "Standard · {{device}}",
+  "Selected device unavailable": "Gewähltes Gerät nicht verfügbar",
+  "Speak near the selected microphone and test again.": "Sprich ins gewählte Mikrofon und teste erneut.",
+  "Play audio on the selected output and test again.": "Spiele Ton über das gewählte Gerät ab und teste erneut.",
+  "Refresh the device list and try again.": "Aktualisiere die Geräteliste und versuche es erneut.",
+  "Play test sound": "Testton abspielen",
+  "Speak and play audio on the selected output for three seconds. Nothing is saved or uploaded.":
+    "Sprich und spiele drei Sekunden lang Ton über das gewählte Gerät ab. Scriber speichert und überträgt dabei nichts.",
   "Segment {{label}}": "Segment {{label}}",
   "Segment {{label}} · from {{time}}": "Segment {{label}} · ab {{time}}",
   "Speaker {{letter}}": "Sprecher {{letter}}",

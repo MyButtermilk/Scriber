@@ -98,6 +98,30 @@ describe("file upload queue", () => {
     await settle();
   });
 
+  it.each([
+    ["null response", "null", 200],
+    ["non-text error", '{"message":{"detail":"internal"}}', 500],
+    ["blank id", '{"id":"   "}', 200],
+  ] as const)("releases the queue slot after a %s and preserves the server reference", async (_, body, status) => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const { startFileUploadBatch, isFileUploadActive } = await import("./file-upload-store");
+    const batch = startFileUploadBatch(files("bad.wav", "second.wav", "last.wav"), options);
+    const request = UploadRequest.requests[0];
+    request.correlationHeader = "0123456789abcdef0123456789abcdef";
+    request.responseText = body;
+    request.status = status;
+    request.onload?.();
+    await settle();
+    expect(UploadRequest.requests).toHaveLength(3);
+    UploadRequest.requests[1].finish("second");
+    UploadRequest.requests[2].finish("last");
+    expect(await batch).toMatchObject({
+      responses: [{ id: "second" }, { id: "last" }],
+      failures: [{ fileName: "bad.wav", error: "Upload failed", correlationId: request.correlationHeader }],
+    });
+    expect(isFileUploadActive()).toBe(false);
+  });
+
   it("prepares two files concurrently, accepts additions, and isolates failures and progress", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
     const { startFileUploadBatch, getFileUploadSnapshot } = await import("./file-upload-store");

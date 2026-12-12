@@ -365,6 +365,14 @@
   Off closes and drains diagnostic writers, including optional metric workers,
   while shell child pipes continue draining without writing files. Re-enabling
   appends to existing logs. Transcript and durable job writes are unaffected.
+- Register each Live Mic timing report once on the controller event loop, even
+  when the paste callback runs on an injection worker. Drain pending registrations
+  before taking the shutdown snapshot. With diagnostics off, skip the pairwise
+  calculation and discard queued writes. Log only selected segments for audio
+  preparation, upload, response, post-processing and insertion. Keep response
+  completion bound to the original recording during overlapping finalization.
+  The paste callback measures return from injection. A separate observer is
+  required to measure when text actually appears in the target application.
   Live Mic failures retain bounded exception types and code-only stack/cause
   locations plus content-free native startup counters and durations. Keep this
   metadata visible through the Debug Console projection; never include exception
@@ -377,3 +385,8 @@
   HTTP completion separate from background-job completion and distinct latency
   stages separate in the UI. Debug snapshots cache only bounded redacted entries;
   malformed or message-less JSON must never expose raw structured extras.
+  The console and support ZIP share the same field allowlist for flat and
+  Loguru JSONL events. Only named diagnostic groups may contain nested fields.
+  Keep the native backend exit fields separately in the ZIP. Count complete
+  events toward the console limit so a partial write cannot hide the latest
+  complete event.
