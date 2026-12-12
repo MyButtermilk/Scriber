@@ -353,6 +353,7 @@ export default function Youtube() {
     recent,
     queueRef,
     historyRef,
+    revealQueueOrHistory,
     showHistory,
   } = useMediaHistory("youtube", filters, refreshHistory);
   const submission = useYoutubeSubmission({ active });
@@ -532,7 +533,7 @@ export default function Youtube() {
           variant="ghost"
           size="sm"
           aria-controls="media-queue-list"
-          onClick={showHistory}
+          onClick={revealQueueOrHistory}
         >
           {t("Processing queue")} · {formatNumber(active.length)}
           <ArrowDown aria-hidden="true" />

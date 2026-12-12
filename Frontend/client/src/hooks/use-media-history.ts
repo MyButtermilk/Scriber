@@ -17,14 +17,17 @@ export function useMediaHistory(
 ) {
   const queueRef = useRef<HTMLElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
-  const showHistory = useCallback(() => {
-    setSearchValue("");
-    refresh();
+  const revealQueueOrHistory = useCallback(() => {
     // Land on a named region, never the first destructive action in a row.
     const target = queueRef.current || historyRef.current;
     target?.focus({ preventScroll: true });
     target?.scrollIntoView?.({ block: "start" });
-  }, [setSearchValue, refresh]);
+  }, []);
+  const showHistory = useCallback(() => {
+    setSearchValue("");
+    refresh();
+    revealQueueOrHistory();
+  }, [setSearchValue, refresh, revealQueueOrHistory]);
   const query = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type, q });
   const all = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type, q: "" }).items;
   const recent = useMemo(() => query.items.filter((item) => !processing(item)), [query.items]);
@@ -35,5 +38,5 @@ export function useMediaHistory(
     const known = new Set(all.map((item) => item.id));
     return items.concat(query.items.filter((item) => processing(item) && !known.has(item.id)));
   }, [all, query.items, q, query.isPlaceholderData]);
-  return { query, active, recent, queueRef, historyRef, showHistory };
+  return { query, active, recent, queueRef, historyRef, revealQueueOrHistory, showHistory };
 }

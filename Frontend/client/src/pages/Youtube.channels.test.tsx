@@ -514,7 +514,7 @@ it.each([
   },
 );
 
-it("shows the processing queue above channel videos and checks for duplicates only on explicit start", async () => {
+it("links to the processing queue before channel videos and checks for duplicates only on explicit start", async () => {
   history.push({ id: "running", title: "Running", type: "youtube", status: "processing", date: "", duration: "12:00" });
   request.mockResolvedValueOnce(Response.json(page(first, "Science", 7))).mockResolvedValueOnce(
     Response.json(
@@ -535,7 +535,15 @@ it("shows the processing queue above channel videos and checks for duplicates on
   submit("@Science");
   const result = await screen.findByText("Video 7");
   const queue = screen.getByRole("region", { name: /Processing queue/ });
-  expect(queue.compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const jump = screen.getByRole("button", { name: /Processing queue/ });
+  expect(jump.compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: "Subscribe in Scriber" }).compareDocumentPosition(queue) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(jump).toHaveAttribute("aria-controls", queue.querySelector("ul")?.id);
+  fireEvent.click(jump);
+  expect(queue).toHaveFocus();
   expect(screen.getByRole("region", { name: "Recent videos" })).toBeVisible();
   expect(request).toHaveBeenCalledTimes(1);
   click("Start transcription for Video 7");
