@@ -50,6 +50,7 @@ import {
 } from "@/lib/podcast-types";
 
 const podcastChanges = { mutationKey: ["podcasts", "change"] };
+const noSubscriptions: PodcastLibrary["subscriptions"] = [];
 
 type PodcastChange = {
   method: "POST" | "PATCH" | "DELETE";
@@ -152,9 +153,9 @@ export default function Podcasts() {
     refetchInterval: (query) => (query.state.data?.refreshing ? 2000 : query.state.data?.activeCount ? 5000 : 30_000),
     refetchIntervalInBackground: false,
   });
-  const subscriptions = library.data?.subscriptions ?? [];
-  const selected = subscriptions.find((item) => item.id === selectedId) ?? subscriptions[0];
-  const titles = useMemo(() => new Map(library.data?.subscriptions.map((sub) => [sub.id, sub.title])), [library.data]);
+  const subscriptions = library.data?.subscriptions ?? noSubscriptions;
+  const subscriptionsById = useMemo(() => new Map(subscriptions.map((sub) => [sub.id, sub])), [subscriptions]);
+  const selected = subscriptionsById.get(selectedId) ?? subscriptions[0];
   const { episodes, typing } = usePodcastEpisodes(
     selected?.id,
     offset,
@@ -163,12 +164,12 @@ export default function Podcasts() {
     Boolean(library.data?.activeCount),
   );
 
-  function changeSearch(value?: PodcastLibrarySearch) {
+  const changeSearch = useCallback((value?: PodcastLibrarySearch) => {
     selectionRevision.current++;
     setSearch(value);
     setOffset(0);
     setView("all");
-  }
+  }, []);
 
   function closeSearch() {
     changeSearch();
@@ -206,8 +207,8 @@ export default function Podcasts() {
   useRestoreEpisodeLink(returnTo, episodeSectionRef, episodes.isSuccess, selected?.id);
 
   useEffect(() => {
-    if (library.isSuccess && player && (!playingId || !titles.has(player.subscription))) setPlayer(null);
-  }, [library.isSuccess, player, playingId, setPlayer, titles]);
+    if (library.isSuccess && player && (!playingId || !subscriptionsById.has(player.subscription))) setPlayer(null);
+  }, [library.isSuccess, player, playingId, setPlayer, subscriptionsById]);
 
   useEffect(() => {
     setNewThisVisit(new Set());
@@ -329,23 +330,34 @@ export default function Podcasts() {
     );
   }
   const checking = Boolean(library.data?.refreshing || (mutation.isPending && mutation.variables.action === "refresh"));
-  const showOverviewEpisodes = (kind: "new" | "unread") => {
-    if (kind === "unread") {
-      setDirectoryOpen(false);
-      changeSearch({ query: "", filter: "unread" });
-    } else {
-      const target = subscriptions.find((item) => item.newCount > 0);
-      if (!target) return;
-      selectedChange(target.id);
-    }
-    focusEpisodes();
-  };
-  function focusEpisodes() {
+  const focusEpisodes = useCallback(() => {
     requestAnimationFrame(() => {
-      episodeSectionRef.current?.scrollIntoView?.({ block: "start" });
       episodeSectionRef.current?.focus({ preventScroll: true });
+      episodeSectionRef.current?.scrollIntoView?.({ block: "start" });
     });
-  }
+  }, []);
+  const showOverviewEpisodes = useCallback(
+    (kind: "new" | "unread") => {
+      if (kind === "unread") {
+        setDirectoryOpen(false);
+        changeSearch({ query: "", filter: "unread" });
+      } else {
+        const target = subscriptions.find((item) => item.newCount > 0);
+        if (!target) return;
+        selectedChange(target.id);
+      }
+      focusEpisodes();
+    },
+    [changeSearch, focusEpisodes, subscriptions, selectedChange],
+  );
+  const currentId = search ? "" : (selected?.id ?? "");
+  const selectSubscription = useCallback(
+    (id: string, focus: boolean) => {
+      if (id !== currentId || directoryOpen) selectedChange(id);
+      if (focus) focusEpisodes();
+    },
+    [currentId, directoryOpen, focusEpisodes, selectedChange],
+  );
 
   return (
     <div className="app-page-shell podcasts-page" data-page-accent="podcasts" data-page-shell="podcasts">
@@ -442,12 +454,9 @@ export default function Podcasts() {
         <div className="podcast-library">
           <SubscriptionShelf
             library={library.data}
-            currentId={search ? "" : selected.id}
+            currentId={currentId}
             onOverview={showOverviewEpisodes}
-            onSelect={(id, focus) => {
-              if (id !== selected.id || search || directoryOpen) selectedChange(id);
-              if (focus) focusEpisodes();
-            }}
+            onSelect={selectSubscription}
           />
 
           <section
@@ -526,7 +535,7 @@ export default function Podcasts() {
                   <Fragment key={episode.id}>
                     <PodcastEpisodeRow
                       episode={episode}
-                      showTitle={search ? titles.get(owner) : undefined}
+                      showTitle={search ? subscriptionsById.get(owner)?.title : undefined}
                       hasSavedTranscript={search?.filter === "transcript"}
                       isNew={episode.isNew || newThisVisit.has(episode.id)}
                       active={playingId === episode.id}

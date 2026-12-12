@@ -106,6 +106,8 @@ export const podcastTranslations: TranslationCatalog = {
   "When you subscribe, choose whether to transcribe new episodes automatically. Your provider may charge for transcription and summaries.":
     "Beim Abonnieren wählst du, ob Scriber neue Folgen automatisch transkribiert. Je nach Anbieter können für Transkripte und Zusammenfassungen Kosten anfallen.",
   "Your subscriptions": "Deine Abos",
+  "Use Up and Down to move, Home and End to jump, and Enter or Space to open a podcast.":
+    "Mit den Pfeiltasten nach oben oder unten wechseln, mit Pos1 und Ende zum ersten oder letzten Abo springen. Mit der Eingabe- oder Leertaste den Podcast öffnen.",
   "{{count}} episodes in progress": "{{count}} Folgen in Verarbeitung",
   "Up to date. Checking while Scriber is running.": "Aktuell. Neue Folgen werden geprüft, solange Scriber läuft.",
   "Subscription options": "Abo-Optionen",

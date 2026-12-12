@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY, initializeLocaleCatalog } from "@/i18n";
 import {
+  PODCAST_LIBRARY_KEY,
   podcastStatusLabels,
   type PodcastEpisode,
   type PodcastLibrary,
@@ -10,6 +12,7 @@ import {
 } from "@/lib/podcast-types";
 import { germanTranslations } from "@/i18n/translations/de";
 import { ApiRequestError } from "@/lib/request-errors";
+import { apiUrl } from "@/lib/backend";
 import { readPodcastBookmark, savePodcastBookmark, forgetPodcastSubscription } from "@/lib/podcast-bookmarks";
 import { podcastFailureKind, podcastFailureLabels } from "@/components/podcasts/episode-failure";
 import Podcasts from "./Podcasts";
@@ -34,7 +37,7 @@ vi.mock("@/lib/fetch-with-timeout", () => ({
   },
 }));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
-vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
+vi.mock("@/lib/backend", () => ({ apiUrl: vi.fn((path: string) => path) }));
 
 vi.mock("@/components/podcasts/episode-failure", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/podcasts/episode-failure")>();
@@ -58,6 +61,18 @@ function subscription(overrides: Partial<PodcastSubscription> = {}): PodcastSubs
     attentionCount: 0,
     ...overrides,
   };
+}
+
+function manySubscriptions() {
+  return Array.from({ length: 100 }, (_, index) =>
+    subscription({
+      id: index.toString(16).padStart(32, "0"),
+      title: `Sendung ${index} • Gespräche über Wirtschaft und Gesellschaft – ausführliche Ausgabe`,
+      completedCount: index + 1,
+      unreadCount: index % 4,
+      newCount: index % 3,
+    }),
+  );
 }
 
 function episode(overrides: Partial<PodcastEpisode> = {}): PodcastEpisode {
@@ -184,6 +199,137 @@ describe("Podcasts", () => {
       }
     },
   );
+
+  it("keeps unchanged subscription covers out of local search edits and filters", async () => {
+    const { container } = mount(manySubscriptions());
+    const input = await screen.findByRole("searchbox", { name: "Search all subscriptions" });
+    const shelf = container.querySelector(".podcast-shelf")!;
+    expect(shelf.querySelectorAll(".podcast-subscription img")).toHaveLength(100);
+    const first = shelf.querySelector("button[aria-current]")!;
+    const filters = container.querySelectorAll(".podcast-local-filters button");
+
+    // Count repeated artwork URL computations, not network requests or machine-dependent timings.
+    vi.mocked(apiUrl).mockClear();
+    for (let k = 1; k <= 20; k++) fireEvent.change(input, { target: { value: "W".repeat(k) } });
+    fireEvent.click(filters[0]);
+    fireEvent.click(filters[1]);
+    expect(vi.mocked(apiUrl).mock.calls.filter(([path]) => path.startsWith("/api/podcasts/artwork/"))).toHaveLength(0);
+    expect(shelf.querySelector("[aria-current]")).toBeNull();
+    fireEvent.click(first);
+    expect(first).toHaveAttribute("aria-current", "true");
+    expect(input).toHaveValue("");
+  });
+
+  it("offers one tab stop across 100 subscriptions and loads episodes only on activation", async () => {
+    const user = userEvent.setup();
+    const { client } = mount(manySubscriptions());
+    const toolbar = await screen.findByRole("toolbar", { name: "Your subscriptions" });
+    expect(toolbar).toHaveAttribute("aria-orientation", "vertical");
+    expect(toolbar).toHaveAccessibleDescription(/Home and End/);
+    const rows = toolbar.querySelectorAll("button");
+    expect(toolbar.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
+    expect(rows[0].tabIndex).toBe(0);
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    request.mockClear();
+    act(() => rows[0].focus());
+    await user.keyboard("{End}{ArrowUp}");
+    expect(rows[98]).toHaveFocus();
+    expect(toolbar.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
+    await user.tab();
+    expect(toolbar.contains(document.activeElement)).toBe(false);
+    await user.tab({ shift: true });
+    expect(rows[98]).toHaveFocus();
+    await user.keyboard("{Home}{ArrowUp}");
+    expect(rows[99]).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(rows[0]).toHaveFocus();
+    await user.keyboard("{End}");
+    expect(request).not.toHaveBeenCalled();
+    expect(rows[0]).toHaveAttribute("aria-current", "true");
+    await user.keyboard("{Enter}");
+    expect(rows[99]).toHaveAttribute("aria-current", "true");
+    expect(rows[99]).toHaveFocus();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores compact-list focus on Escape and transfers it to episodes on Space", async () => {
+    const user = userEvent.setup();
+    const other = subscription({ id: "c".repeat(32), title: "Another show" });
+    mount([subscription(), other]);
+    const toggle = await screen.findByRole("button", { name: "Show subscriptions" });
+    const rows = screen.getByRole("toolbar", { name: "Your subscriptions" }).querySelectorAll("button");
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(rows[0]).toHaveFocus();
+    await user.keyboard("{End}{Escape}");
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.keyboard("{Enter}");
+    expect(rows[1]).toHaveFocus();
+    await user.keyboard(" ");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await waitFor(() => expect(screen.getByRole("region", { name: other.title })).toHaveFocus());
+  });
+
+  it("keeps a focused row when the compact toggle appears and resets expansion when it disappears", async () => {
+    let resize!: (width: number) => void;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly callback: ResizeObserverCallback) {}
+        observe(target: Element) {
+          if (target.matches(".podcast-shelf-toggle")) {
+            resize = (width) => this.callback([{ contentRect: { width } } as ResizeObserverEntry], this);
+          }
+        }
+        disconnect() {}
+        unobserve() {}
+      },
+    );
+    try {
+      mount([subscription(), subscription({ id: "c".repeat(32), title: "Another show" })]);
+      const toggle = await screen.findByRole("button", { name: "Show subscriptions" });
+      const row = screen.getByRole("toolbar", { name: "Your subscriptions" }).querySelectorAll("button")[1];
+      act(() => row.focus());
+      act(() => resize(90));
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(row).toHaveFocus();
+      act(() => resize(0));
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(row).toHaveFocus();
+      const search = screen.getByRole("searchbox", { name: "Search all subscriptions" });
+      act(() => search.focus());
+      act(() => resize(90));
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(search).toHaveFocus();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("retains focus through list refreshes and never steals it from the search field", async () => {
+    const [first, second, third] = manySubscriptions();
+    const { client } = mount([first, second, third]);
+    const toolbar = await screen.findByRole("toolbar", { name: "Your subscriptions" });
+    const rows = toolbar.querySelectorAll("button");
+    const refresh = (subscriptions: PodcastSubscription[]) =>
+      act(() => {
+        client.setQueryData<PodcastLibrary>(PODCAST_LIBRARY_KEY, (data) => data && { ...data, subscriptions });
+      });
+    act(() => rows[1].focus());
+    refresh([first, third, { ...second, title: "Updated show", unreadCount: 7 }]);
+    await waitFor(() => expect(toolbar.lastElementChild).toHaveTextContent("Updated show"));
+    expect(rows[1]).toHaveTextContent("7 still open");
+    expect(rows[1]).toHaveFocus();
+    refresh([first, third]);
+    await waitFor(() => expect(rows[0]).toHaveFocus());
+    expect(toolbar.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
+    const search = screen.getByRole("searchbox", { name: "Search all subscriptions" });
+    act(() => search.focus());
+    refresh([third]);
+    await waitFor(() => expect(rows[2].tabIndex).toBe(0));
+    expect(search).toHaveFocus();
+  });
 
   it("searches only local subscriptions, combines a literal title with filters and never marks preview rows", async () => {
     const first = subscription();

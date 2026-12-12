@@ -325,6 +325,9 @@
 .podcast-subscription:hover {
   background: hsl(var(--foreground) / 0.04);
 }
+.podcast-subscription:focus-visible {
+  outline-offset: -3px;
+}
 .podcast-subscription[aria-current] {
   background: var(--podcast-tint);
   border-color: hsl(var(--primary) / 0.25);
@@ -662,12 +665,14 @@
     display: inline-flex;
     min-height: 2.5rem;
   }
-  #subscription-list[data-expanded="false"] {
+  /* Preserve keyboard focus while the toggle appears on a narrower viewport. */
+  #subscription-list[data-expanded="false"]:not(:focus-within) {
     display: none;
   }
   #subscription-list {
     max-height: 48vh;
     overflow-y: auto;
+    scroll-padding-block: 0.25rem;
   }
   .podcast-overview {
     display: flex;
