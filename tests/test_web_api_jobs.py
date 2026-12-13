@@ -5562,11 +5562,20 @@ async def test_youtube_attempt_lease_covers_download_and_long_local_diarization(
 
 
 @pytest.mark.asyncio
-async def test_youtube_failure_stops_lease_guard_before_attempt_cleanup(monkeypatch, tmp_path):
+@pytest.mark.parametrize("unexpected", [False, True])
+async def test_youtube_failure_stops_lease_guard_before_attempt_cleanup(
+    monkeypatch, tmp_path, isolated_youtube_database, unexpected
+):
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._downloads_dir = tmp_path / "downloads"
     rec = _completed_record(transcript_type="youtube", tmp_path=tmp_path)
     attempt = SimpleNamespace(id="youtube-failed-attempt", state_version=5)
+    error = (
+        RuntimeError("PRIVATE_TOKEN at https://private.test/audio")
+        if unexpected
+        else YouTubeDownloadError("download failed")
+    )
+    rec._youtube_prefer_captions = False
     guard_active = False
     order: list[str] = []
 
@@ -5603,10 +5612,8 @@ async def test_youtube_failure_stops_lease_guard_before_attempt_cleanup(monkeypa
             "_terminate_artifact_attempt_before_result_async",
             new=AsyncMock(side_effect=terminate),
         ),
-        patch(
-            "src.web_api.download_youtube_audio",
-            new=AsyncMock(side_effect=YouTubeDownloadError("download failed")),
-        ),
+        patch("src.web_api.download_youtube_audio", new=AsyncMock(side_effect=error)),
+        patch.object(ctl, "_emit_workflow_event") as events,
         patch.object(ctl, "_schedule_retry_if_allowed", new=AsyncMock(return_value=False)),
         patch.object(ctl, "_save_transcript_to_db_async", new=AsyncMock()),
         patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()),
@@ -5617,6 +5624,13 @@ async def test_youtube_failure_stops_lease_guard_before_attempt_cleanup(monkeypa
 
     assert order[:2] == ["stop", "terminate"]
     assert guard_active is False
+    event = "api.job.failed" if unexpected else "youtube.download.failed"
+    (failure,) = [call.kwargs for call in events.call_args_list if call.kwargs["event"] == event]
+    assert failure["meta"]["error_type"] == type(error).__name__
+    assert any(
+        frame.startswith("src.web_api_youtube:_run_youtube_transcription:") for frame in failure["meta"]["error_stack"]
+    )
+    assert "PRIVATE_TOKEN" not in repr(failure["meta"]) + failure["message"] + rec.content_text()
 
 
 @pytest.mark.asyncio

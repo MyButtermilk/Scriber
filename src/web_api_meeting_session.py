@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from contextlib import suppress
 from datetime import UTC
 from typing import Any
 
 from src.api.meeting_capture_routes import MeetingCaptureOutcome
+from src.core.error_diagnostics import exception_diagnostics
+from src.core.logging_setup import emit_event
 from src.core.rest_contracts import REST_API_VERSION
 from src.core.ws_contracts import (
     meeting_audio_level_event,
@@ -231,7 +234,17 @@ class _WebApiMeetingSessionMixin:
         except _MeetingCaptureSetupError as exc:
             failure = exc
         except Exception as exc:
-            _wa().logger.error("{} failed (error_type={})", stage, type(exc).__name__)
+            # A diagnostic sink must not block capture cleanup or release of the audio claim.
+            with suppress(Exception):
+                emit_event(
+                    _wa().logger,
+                    f"{stage} failed",
+                    level="ERROR",
+                    event="meeting.resume.failed",
+                    workflow="meeting",
+                    stage="resume" if paused else "recovery",
+                    meta=exception_diagnostics(exc),
+                )
             failure = _MeetingCaptureSetupError(
                 status=503,
                 code="meeting_resume_failed",

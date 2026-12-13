@@ -3626,13 +3626,25 @@ async def test_interrupted_resume_offset_failure_releases_audio_before_native_st
     monkeypatch.setattr(store, "next_audio_offset_ms", failed_read)
     shell_calls = []
     monkeypatch.setattr(web_api, "call_shell_ipc", lambda command, *_a, **_kw: shell_calls.append(command))
+    records = []
+    sink = web_api.logger.add(lambda message: records.append(message.record), level="ERROR")
     try:
         outcome = await controller.resume_meeting_capture(meeting_id)
         assert outcome.status == 503
         assert store.get(meeting_id)["state"] == "interrupted"
         assert web_api._meeting_audio_claim(controller, meeting_id) is None
         assert not shell_calls and not lives
+        (failure,) = [item for item in records if item["extra"].get("event") == "meeting.resume.failed"]
+        meta = failure["extra"]["meta"]
+        assert meta["error_type"] == "OSError"
+        assert any(
+            frame.startswith("src.web_api_meeting_session:_resume_owned_meeting_capture:")
+            for frame in meta["error_stack"]
+        )
+        assert failure["exception"] is None
+        assert "storage unavailable" not in failure["message"] + repr(failure["extra"])
     finally:
+        web_api.logger.remove(sink)
         await web_api._release_persistent_audio(controller)
         database._close_all_connections()
 

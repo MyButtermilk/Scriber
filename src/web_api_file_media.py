@@ -15,6 +15,7 @@ from uuid import uuid4
 from src.api.file_transcription_routes import FileProviderUnavailable, FileUploadPlan
 from src.api.upload_policy import file_upload_limits
 from src.audio_prepare import PreparedProviderAudio
+from src.core.error_diagnostics import exception_diagnostics
 from src.core.error_taxonomy import ErrorCategory, classify_error_message
 from src.core.media_progress import (
     MediaPhase,
@@ -1542,7 +1543,7 @@ class _WebApiFileMediaMixin:
         if await self._schedule_retry_if_allowed(rec, retry_error):
             return
 
-        meta = {"error_type": type(exc).__name__}
+        meta = exception_diagnostics(exc)
         category = classify_error_message(str(exc))
         message = f"{label} transcription failed"
         if storage:
@@ -1590,7 +1591,7 @@ class _WebApiFileMediaMixin:
             milestone=True,
             outcome="timeout" if isinstance(exc, TimeoutError) else "failure",
             error_category=category.value,
-            meta=None if storage else meta,
+            meta=meta,
         )
 
     async def _finish_media_job(

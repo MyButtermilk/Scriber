@@ -754,7 +754,7 @@ class _WebApiYoutubeMixin:
                     self._mark_source_assets_purge_pending(rec.id)
                     if out_dir.exists():
                         await _wa().remove_tree_if_exists(out_dir)
-                        _wa().logger.debug(f"Cleaned up YouTube download directory: {out_dir}")
+                        _wa().logger.debug("Cleaned up YouTube download directory")
                     self._mark_source_assets_purged(rec.id, reason=f"youtube_{rec.status}_task_released")
                 except Exception as cleanup_err:
-                    _wa().logger.warning(f"Failed to cleanup YouTube download: {cleanup_err}")
+                    _wa().logger.warning("YouTube download cleanup failed (error_type={})", type(cleanup_err).__name__)
