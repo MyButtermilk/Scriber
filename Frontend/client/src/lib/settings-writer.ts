@@ -4,12 +4,25 @@ import type { PostProcessingEngine, SettingsResponse, SettingsUpdatePayload } fr
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
+import { serviceToTranscriptionModel } from "@/lib/transcription-options";
 
+type Phase = "initial" | "ready" | "saving" | "checking" | "unconfirmed";
 type CleanupState = {
-  phase: "initial" | "ready" | "saving" | "checking" | "unconfirmed";
+  phase: Phase;
   engine: PostProcessingEngine | null;
   enabled: boolean;
 };
+type SpeechState = { phase: Phase; model: string };
+// The speech snapshot doubles as an ownership token. Unlike cleanup switches,
+// provider changes can be queued while the previous choice is still saving.
+type RouteChange = { cleanup: boolean; speech?: SpeechState };
+
+function speechModel(settings: SettingsResponse) {
+  const service = settings.defaultSttService;
+  return typeof service === "string" && service.trim()
+    ? serviceToTranscriptionModel(service.trim(), settings.sonioxMode ?? "realtime")
+    : "";
+}
 
 function readCleanup(settings: SettingsResponse): CleanupState | null {
   const { postProcessingEngine: engine, postProcessingEnabled: enabled } = settings;
@@ -27,12 +40,14 @@ function credentialsConfirmed(values: SettingsUpdatePayload, response: SettingsR
 }
 
 export class CleanupConfirmationMissing extends Error {}
+export class SpeechConfirmationMissing extends Error {}
 
 // A write may outlive its Settings page. Serialize across navigation, retaining
 // only the route and the pending promise here, never a credential or prompt.
 function createWriter(client: QueryClient) {
   let tail = Promise.resolve();
   let cleanup: CleanupState = { phase: "initial", engine: null, enabled: false };
+  let speech: SpeechState = { phase: "initial", model: "" };
   const listeners = new Set<() => void>();
 
   function publish(state: CleanupState) {
@@ -42,6 +57,12 @@ function createWriter(client: QueryClient) {
 
   function pending(phase: "saving" | "checking" | "unconfirmed") {
     if (cleanup.phase !== phase) publish({ phase, engine: null, enabled: cleanup.enabled });
+  }
+
+  function setSpeech(phase: Phase, model = "") {
+    speech = { phase, model };
+    for (const listener of listeners) listener();
+    return speech;
   }
 
   function enqueue<T>(perform: () => Promise<T>): Promise<T> {
@@ -60,33 +81,50 @@ function createWriter(client: QueryClient) {
     invalidateSettingsBootstrap();
   }
 
-  async function checkRoute(expect?: SettingsUpdatePayload) {
-    pending("checking");
+  function confirmRoutes(change: RouteChange, settings: SettingsResponse, lost?: SettingsUpdatePayload) {
+    const route = change.cleanup ? readCleanup(settings) : null;
+    const model = change.speech ? speechModel(settings) : "";
+    // A GET may have overtaken a PUT still in transit. An old local value
+    // cannot confirm that audio or text still stays on this device.
+    if (
+      change.cleanup &&
+      (!route ||
+        (lost?.postProcessingEngine === "cloud" && route.engine === "local") ||
+        (lost?.postProcessingEnabled === true && !route.enabled))
+    )
+      throw new CleanupConfirmationMissing();
+    if (
+      change.speech &&
+      (!model || (lost?.defaultSttService && speechModel(lost) !== "onnx_local" && model === "onnx_local"))
+    )
+      throw new SpeechConfirmationMissing();
+    if (route) publish(route);
+    if (change.speech === speech) setSpeech("ready", model);
+  }
+
+  function checking(change: RouteChange): RouteChange {
+    if (change.cleanup) pending("checking");
+    return { cleanup: change.cleanup, speech: change.speech === speech ? setSpeech("checking") : undefined };
+  }
+
+  async function checkRoute(change: RouteChange, expect?: SettingsUpdatePayload) {
     try {
       const current = await fetchJsonWithTimeout<SettingsResponse>(
         apiUrl("/api/settings"),
         { credentials: "include", cache: "no-store" },
         10_000,
       );
-      const route = readCleanup(current);
-      if (!route) throw new CleanupConfirmationMissing();
-      // A GET could have overtaken a PUT still in transit. In particular,
-      // never promise local handling when switching to cloud is unconfirmed.
-      if (
-        (expect?.postProcessingEngine === "cloud" && route.engine === "local") ||
-        (expect?.postProcessingEnabled === true && !route.enabled)
-      )
-        throw new CleanupConfirmationMissing();
+      confirmRoutes(change, current, expect);
       remember(current);
-      publish(route);
       return current;
     } catch {
-      pending("unconfirmed");
+      if (change.cleanup) pending("unconfirmed");
+      if (change.speech === speech) setSpeech("unconfirmed");
       return null;
     }
   }
 
-  async function send(patch: SettingsUpdatePayload, changesRoute: boolean) {
+  async function send(patch: SettingsUpdatePayload, changesRoute: RouteChange) {
     let saved: SettingsResponse;
     try {
       saved = await fetchJsonWithTimeout<SettingsResponse>(apiUrl("/api/settings"), {
@@ -97,57 +135,78 @@ function createWriter(client: QueryClient) {
       });
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid settings response");
       if (patch.apiKeys && !credentialsConfirmed(patch, saved)) throw new Error("Credential not confirmed");
-      if (changesRoute) {
-        const route = readCleanup(saved);
-        if (!route) throw new CleanupConfirmationMissing();
-        publish(route);
-      }
+      confirmRoutes(changesRoute, saved);
       remember(saved);
     } catch (error) {
       invalidateSettingsBootstrap();
-      if (!changesRoute) throw error;
+      if (!changesRoute.cleanup && !changesRoute.speech) throw error;
+      // The next queued provider change will confirm the final selection.
+      if (!changesRoute.cleanup && changesRoute.speech !== speech) throw new SpeechConfirmationMissing();
       // The service may already have applied this PUT. Never roll back the
       // privacy label or replay the change on the strength of a network error.
-      const current = await checkRoute(patch);
-      if (!current) throw new CleanupConfirmationMissing();
+      const current = await checkRoute(checking(changesRoute), patch);
+      if (!current) throw changesRoute.speech ? new SpeechConfirmationMissing() : new CleanupConfirmationMissing();
       saved = current;
     }
     if (
-      changesRoute &&
+      changesRoute.cleanup &&
       ((patch.postProcessingEngine !== undefined && saved.postProcessingEngine !== patch.postProcessingEngine) ||
         (patch.postProcessingEnabled !== undefined && saved.postProcessingEnabled !== patch.postProcessingEnabled) ||
         (patch.localPolishingVariant !== undefined && saved.localPolishingVariant !== patch.localPolishingVariant))
     )
       throw new Error("The requested cleanup setting was not applied.");
+    if (changesRoute.speech && speechModel(saved) !== speechModel(patch)) {
+      if (speech.phase === "saving") throw new SpeechConfirmationMissing();
+      throw new Error(
+        speechModel(patch) === "onnx_local"
+          ? "Local speech recognition was not confirmed."
+          : "The speech provider change was not confirmed.",
+      );
+    }
     return saved;
   }
 
   return {
     snapshot: () => cleanup,
+    speechSnapshot: () => speech,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
     },
-    bootstrap(previous: CleanupState, settings: SettingsResponse) {
+    bootstrap(previous: CleanupState, settings: SettingsResponse, previousSpeech = speech) {
+      if (previousSpeech === speech && (speech.phase === "initial" || speech.phase === "ready")) {
+        setSpeech("ready", speechModel(settings) || "soniox-realtime");
+      }
       if (previous !== cleanup || cleanup.phase === "saving" || cleanup.phase === "checking") return;
       const route = readCleanup(settings);
       if (route) publish(route);
       else pending("unconfirmed");
     },
     update(patch: SettingsUpdatePayload) {
-      const changesRoute = patch.postProcessingEngine !== undefined || patch.postProcessingEnabled !== undefined;
-      if (changesRoute) {
+      const changesRoute: RouteChange = {
+        cleanup: patch.postProcessingEngine !== undefined || patch.postProcessingEnabled !== undefined,
+      };
+      if (changesRoute.cleanup) {
         if (cleanup.phase !== "ready") return Promise.reject<SettingsResponse>(new CleanupConfirmationMissing());
         pending("saving");
+      }
+      const requested = speechModel(patch);
+      if (requested) {
+        // Keep the last cloud choice visible until local capture is acknowledged.
+        const previous = speech.phase === "ready" && speech.model !== "onnx_local" ? speech.model : "";
+        changesRoute.speech = setSpeech("saving", requested === "onnx_local" ? previous : requested);
       }
       return enqueue(() => send(patch, changesRoute));
     },
     verify() {
-      if (cleanup.phase !== "unconfirmed") return;
-      pending("checking");
-      return enqueue(checkRoute);
+      if (cleanup.phase !== "unconfirmed" && speech.phase !== "unconfirmed") return;
+      const change = checking({
+        cleanup: cleanup.phase === "unconfirmed",
+        speech: speech.phase === "unconfirmed" ? speech : undefined,
+      });
+      return enqueue(() => checkRoute(change));
     },
   };
 }
@@ -166,4 +225,9 @@ export function settingsWriterFor(client: QueryClient) {
 export function useCleanupState() {
   const writer = settingsWriterFor(useQueryClient());
   return useSyncExternalStore(writer.subscribe, writer.snapshot);
+}
+
+export function useSpeechState() {
+  const writer = settingsWriterFor(useQueryClient());
+  return useSyncExternalStore(writer.subscribe, writer.speechSnapshot);
 }

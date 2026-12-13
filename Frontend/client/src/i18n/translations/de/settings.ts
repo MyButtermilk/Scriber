@@ -532,6 +532,13 @@ export const settingsTranslations = {
     "Fasse die wichtigsten Punkte, Entscheidungen und Aufgaben knapp und strukturiert zusammen.",
   "ONNX model": "ONNX-Modell",
   "Local speech recognition is active.": "Die lokale Spracherkennung ist aktiv.",
+  "Provider unconfirmed": "Spracherkennung nicht bestätigt",
+  "Cloud speech recognition may be active. Check the provider before dictating.":
+    "Die Spracherkennung könnte in der Cloud laufen. Prüfe vor dem Diktieren den Anbieter.",
+  "Check speech provider": "Anbieter prüfen",
+  "Checking speech provider…": "Anbieter wird geprüft…",
+  "Speech provider confirmed.": "Anbieter für Spracherkennung bestätigt.",
+  "The speech provider change was not confirmed.": "Der Anbieterwechsel wurde nicht bestätigt.",
   "ONNX Runtime": "ONNX Runtime",
   "Download a model once for offline speech recognition.":
     "Lade einmalig ein Modell für die Offline-Spracherkennung herunter.",

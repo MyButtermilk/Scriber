@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type RefObject } from "react";
 import {
   apiUrl,
   refreshGlobalHotkey,
@@ -27,7 +27,7 @@ import {
 } from "@/lib/desktop-updates";
 import { normalizeOverlayVisualizerStyle } from "@/lib/visualizer-settings";
 import { canUseLocalPolishing, mergeLocalPolishingProgress } from "@/lib/local-polishing";
-import { CleanupConfirmationMissing } from "@/lib/settings-writer";
+import { CleanupConfirmationMissing, SpeechConfirmationMissing } from "@/lib/settings-writer";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import {
   API_CREDENTIAL_SPEC_BY_ID,
@@ -105,13 +105,10 @@ function useOptimisticSetting<T>(state: SettingsState, current: T, select: (valu
     async (value: T, patch: SettingsUpdatePayload, description?: string) => {
       if (!pending.current) confirmed.current = current;
       pending.current++;
-      // Never tell someone a microphone is local until the server confirms the switch.
-      const confirmFirst = patch.defaultSttService === "onnx_local";
-      if (!confirmFirst) select(value);
+      select(value);
       try {
         await updateSettings(patch);
         confirmed.current = value;
-        if (confirmFirst && pending.current === 1) select(value);
         if (pending.current === 1 && description) toast({ title: t("Saved"), description, duration: 2000 });
         return true;
       } catch (error) {
@@ -132,7 +129,7 @@ function useOptimisticSetting<T>(state: SettingsState, current: T, select: (valu
   );
 }
 
-type ModelSetting = "transcriptionModel" | "summarizationModel" | "postProcessingModel" | "postProcessingFallbackModel";
+type ModelSetting = "summarizationModel" | "postProcessingModel" | "postProcessingFallbackModel";
 
 function useModelSelection(
   state: SettingsState,
@@ -144,15 +141,12 @@ function useModelSelection(
   const save = useOptimisticSetting(state, state[setting], select);
   return useCallback(
     async (model: string) => {
-      const isTranscription = setting === "transcriptionModel";
-      const requirement = isTranscription
-        ? requiredCredentialForTranscriptionModel(model)
-        : requiredCredentialForLanguageModel(model);
+      const requirement = requiredCredentialForLanguageModel(model);
       if (!isCredentialReady(requirement)) {
         openCredentialDialog(requirement);
         return;
       }
-      await save(model, isTranscription ? transcriptionSettingsPatch(model) : { [setting]: model }, successMessage);
+      await save(model, { [setting]: model }, successMessage);
     },
     [isCredentialReady, openCredentialDialog, save, setting, successMessage],
   );
@@ -345,20 +339,25 @@ export function useSettingsController() {
     }
   };
 
-  const changeProvider = useModelSelection(state, "transcriptionModel", state.setTranscriptionModel);
-  const [activatingLocal, setActivatingLocal] = useState(false);
+  const { isCredentialReady, openCredentialDialog } = state;
+  const providerPending = state.speechPhase === "saving" || state.speechPhase === "checking";
   const handleTranscriptionModelChange = useCallback(
     async (provider: string) => {
-      if (provider !== "onnx_local") return changeProvider(provider);
-      if (activatingLocal) return;
-      setActivatingLocal(true);
+      const requirement = requiredCredentialForTranscriptionModel(provider);
+      if (!isCredentialReady(requirement)) return openCredentialDialog(requirement);
+      if (provider === "onnx_local" && providerPending) return;
       try {
-        await changeProvider(provider);
-      } finally {
-        setActivatingLocal(false);
+        await updateSettings(transcriptionSettingsPatch(provider));
+      } catch (error) {
+        if (error instanceof SpeechConfirmationMissing) return;
+        toast({
+          title: t("Save failed"),
+          description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
+          duration: 4000,
+        });
       }
     },
-    [activatingLocal, changeProvider],
+    [isCredentialReady, openCredentialDialog, providerPending, updateSettings, locale, t],
   );
 
   const saveLanguage = useOptimisticSetting(state, state.language, state.setLanguage);
@@ -1122,7 +1121,7 @@ export function useSettingsController() {
     handleSaveApiKey,
     handleMicDeviceSelectFromDropdown,
     handleSetFavoriteMic,
-    activatingLocal,
+    providerPending,
     handleTranscriptionModelChange,
     handleLanguageChange,
     handleOnnxModelChange,

@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
-import { settingsWriterFor, useCleanupState } from "@/lib/settings-writer";
+import { settingsWriterFor, useCleanupState, useSpeechState } from "@/lib/settings-writer";
 import { useTextDraftStore } from "@/lib/text-draft-store";
 import { fetchJsonWithTimeout, fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { ApiRequestError } from "@/lib/request-errors";
@@ -68,7 +68,6 @@ import {
   requiredCredentialForLanguageModel,
   requiredCredentialForTranscriptionModel,
   selectedCustomOpenRouterModelCode,
-  serviceToTranscriptionModel,
   sortProviderOptionsByErrorRate,
   uniqueCredentialRequirements,
   type CredentialRequirement,
@@ -166,7 +165,7 @@ export function useSettingsState() {
   const currentDevices = useRef<MicrophoneDevice[] | null>(null);
   const deviceRefresh = useRef<AbortController | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState("default");
-  const [transcriptionModel, setTranscriptionModel] = useState("soniox-realtime");
+  const { model: transcriptionModel, phase: speechPhase } = useSpeechState();
   const [summarizationModel, setSummarizationModel] = useState(DEFAULT_SUMMARIZATION_MODEL);
   const customSummarizationModelStore = useTextDraftStore();
   const [customSummarizationModelInvalid, setCustomSummarizationModelInvalid] = useState(false);
@@ -495,6 +494,7 @@ export function useSettingsState() {
     let cancelled = false;
 
     const cleanupAtStart = writer.snapshot();
+    const speechAtStart = writer.speechSnapshot();
     const resources = loadSettingsBootstrapResources();
     void resources.autostart.then((autostart) => {
       if (cancelled) return;
@@ -535,7 +535,7 @@ export function useSettingsState() {
         const settings = await resources.settings;
         if (cancelled) return;
 
-        writer.bootstrap(cleanupAtStart, settings);
+        writer.bootstrap(cleanupAtStart, settings, speechAtStart);
         const keys = settings.apiKeys || {};
         setHotkey(settings.hotkey || settings.hotkeyRaw || "Ctrl + Shift + D");
         setPostProcessingHotkey(
@@ -564,9 +564,6 @@ export function useSettingsState() {
             : current,
         );
         setLanguage(settings.language || "auto");
-        setTranscriptionModel(
-          serviceToTranscriptionModel(settings.defaultSttService || "", settings.sonioxMode || "realtime"),
-        );
         savedCustomVocabularyRef.current = settings.customVocab || "";
         customVocabularyStore.set(savedCustomVocabularyRef.current);
         summarizationPromptStore.set(settings.summarizationPrompt || "");
@@ -651,14 +648,6 @@ export function useSettingsState() {
   const updateSettings = useCallback(
     async (patch: SettingsUpdatePayload): Promise<SettingsResponse> => {
       const updatedSettings = await writer.update(patch);
-      // Only a confirmed local provider can replace the cloud selection.
-      if (
-        patch.defaultSttService === "onnx_local" &&
-        updatedSettings.defaultSttService !== "onnx_local" &&
-        updatedSettings.defaultSttService !== "nemo_local"
-      ) {
-        throw new Error("Local speech recognition was not confirmed.");
-      }
       if (updatedSettings.transcriptionProviderModels) {
         setTranscriptionProviderModels(updatedSettings.transcriptionProviderModels);
       }
@@ -1018,11 +1007,15 @@ export function useSettingsState() {
     });
   }, [summarizationModelOptions, selectedCustomSummarizationModel, customLanguageModelOption]);
   const compactTranscriptionModelLabel =
-    transcriptionModel === "onnx_local"
-      ? t("Local ONNX")
-      : selectedTranscriptionModelOption
-        ? t(selectedTranscriptionModelOption.label.replace(" - No API Key", ""))
-        : transcriptionModel || t("Select provider");
+    speechPhase === "unconfirmed"
+      ? t("Provider unconfirmed")
+      : speechPhase === "checking"
+        ? t("Checking…")
+        : transcriptionModel === "onnx_local"
+          ? t("Local ONNX")
+          : selectedTranscriptionModelOption
+            ? t(selectedTranscriptionModelOption.label.replace(" - No API Key", ""))
+            : transcriptionModel || t("Select provider");
 
   return {
     t,
@@ -1101,7 +1094,7 @@ export function useSettingsState() {
     selectedDeviceId,
     setSelectedDeviceId,
     transcriptionModel,
-    setTranscriptionModel,
+    speechPhase,
     summarizationModel,
     setSummarizationModel,
     customSummarizationModelStore,

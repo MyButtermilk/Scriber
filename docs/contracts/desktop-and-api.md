@@ -350,6 +350,12 @@ method, offer manual paste. Delivery never changes the clipboard or overlay.
   including `postProcessingEngine`, `localPolishingVariant` and unmasked
   `apiKeys`. Keep these values out of logs. Persistence is debounced, so the
   response confirms runtime state without guaranteeing a completed disk write.
+- The speech provider and live cleanup have independent confirmation states
+  shared across navigation. Only the newest provider selection owns its label.
+  Hide stale local claims in Settings and Live Mic while a change is pending.
+  Reconcile an unknown PUT outcome with a fresh GET without repeating the PUT.
+  If a cloud switch could still be in transit and the GET reports local, keep
+  the warning and offer a separate check before dictation.
 - `GET /api/onnx/models` separates installed files from the selected model
   and active speech provider. Use `POST /api/onnx/download` with
   `{"modelId":"cohere-transcribe-2","quantization":"q4"}` for the optional

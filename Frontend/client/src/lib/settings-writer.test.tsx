@@ -1,6 +1,8 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook } from "@testing-library/react";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { afterEach, expect, it, vi } from "vitest";
-import { settingsWriterFor, CleanupConfirmationMissing } from "./settings-writer";
+import { settingsWriterFor, CleanupConfirmationMissing, SpeechConfirmationMissing } from "./settings-writer";
 
 const local = { postProcessingEngine: "local", postProcessingEnabled: true } as const;
 const cloud = { ...local, postProcessingEngine: "cloud" } as const;
@@ -93,5 +95,62 @@ it("does not claim local processing when a GET may have overtaken a cloud switch
   await writer.verify();
   expect(writer.snapshot()).toMatchObject({ phase: "ready", engine: "cloud" });
   expect(transport.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["PUT", "GET", "GET"]);
+  client.clear();
+});
+
+it("withholds the recorder's cached local provider until an interrupted switch can be verified", async () => {
+  const client = new QueryClient();
+  const writer = settingsWriterFor(client);
+  const saved = { ...local, defaultSttService: "nemo_local", language: "de" };
+  writer.bootstrap(writer.snapshot(), saved);
+  const old = writer.speechSnapshot();
+  client.setQueryData(["/api/settings"], saved);
+  const { result, unmount } = renderHook(useRecordingSettings, {
+    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  });
+  expect(result.current?.defaultSttService).toBe("nemo_local");
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockRejectedValueOnce(new TypeError("disconnected"))
+    .mockRejectedValueOnce(new TypeError("offline"))
+    .mockResolvedValueOnce(Response.json({ ...saved, defaultSttService: "openai" }));
+  vi.stubGlobal("fetch", transport);
+  await act(async () => {
+    await expect(writer.update({ defaultSttService: "openai" })).rejects.toBeInstanceOf(SpeechConfirmationMissing);
+  });
+  expect(result.current?.defaultSttService).toBeUndefined();
+  expect(result.current?.language).toBe("de");
+  expect(writer.speechSnapshot().phase).toBe("unconfirmed");
+  expect(writer.snapshot().engine).toBe("local");
+  await act(async () => {
+    const check = writer.verify();
+    expect(writer.verify()).toBeUndefined();
+    await check;
+    writer.bootstrap(writer.snapshot(), saved, old);
+  });
+  expect(result.current?.defaultSttService).toBe("openai");
+  expect(writer.speechSnapshot()).toEqual({ phase: "ready", model: "openai" });
+  expect(transport.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["PUT", "GET", "GET"]);
+  unmount();
+  client.clear();
+});
+
+it("never restores a queued local acknowledgement after a later cloud write loses its response", async () => {
+  const client = new QueryClient();
+  const writer = settingsWriterFor(client);
+  writer.bootstrap(writer.snapshot(), { ...cloud, defaultSttService: "deepgram" });
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ defaultSttService: "onnx_local" }))
+    .mockRejectedValueOnce(new Error("timeout"))
+    .mockResolvedValueOnce(Response.json({ defaultSttService: "nemo_local" }));
+  vi.stubGlobal("fetch", transport);
+  const localSave = writer.update({ defaultSttService: "onnx_local" });
+  const cloudSave = writer.update({ defaultSttService: "openai" });
+  await localSave;
+  expect(writer.speechSnapshot()).toMatchObject({ phase: "saving", model: "openai" });
+  await expect(cloudSave).rejects.toBeInstanceOf(SpeechConfirmationMissing);
+  expect(writer.speechSnapshot()).toEqual({ phase: "unconfirmed", model: "" });
+  expect(transport.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["PUT", "PUT", "GET"]);
   client.clear();
 });

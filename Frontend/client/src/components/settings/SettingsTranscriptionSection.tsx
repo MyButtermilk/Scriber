@@ -305,16 +305,20 @@ function LocalModelSettings({ ctrl }: PanelProps) {
             </Badge>
           ) : null}
         </div>
-        <p id="onnx-provider-hint" className="text-ui-micro leading-4 text-muted-foreground">
-          {local
-            ? onnxReady
-              ? t("Local speech recognition is active.")
-              : t("Download a model once for offline speech recognition.")
-            : ctrl.onnxModel === COHERE_TRANSCRIBE_2.id && !onnxReady
-              ? t("{{provider}} is still selected. Once Cohere is installed and verified, choose Local ONNX.", {
-                  provider,
-                })
-              : t("{{provider}} is still selected. Choose Local ONNX to transcribe on this device.", { provider })}
+        <p id="onnx-provider-hint" aria-live="polite" className="text-ui-micro leading-4 text-muted-foreground">
+          {ctrl.speechPhase === "unconfirmed"
+            ? t("Provider unconfirmed")
+            : ctrl.providerPending
+              ? t("Checking speech provider…")
+              : local
+                ? onnxReady
+                  ? t("Local speech recognition is active.")
+                  : t("Download a model once for offline speech recognition.")
+                : ctrl.onnxModel === COHERE_TRANSCRIBE_2.id && !onnxReady
+                  ? t("{{provider}} is still selected. Once Cohere is installed and verified, choose Local ONNX.", {
+                      provider,
+                    })
+                  : t("{{provider}} is still selected. Choose Local ONNX to transcribe on this device.", { provider })}
         </p>
       </div>
 
@@ -334,7 +338,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
               <Select
                 value={ctrl.onnxModel}
                 onValueChange={ctrl.handleOnnxModelChange}
-                disabled={onnxSelectionPending || ctrl.activatingLocal}
+                disabled={onnxSelectionPending || ctrl.providerPending}
               >
                 <SelectTrigger id="onnx-model" className="h-9">
                   {selectedOnnxModel ? (
@@ -372,7 +376,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
                 <Select
                   value={ctrl.onnxQuantization}
                   onValueChange={ctrl.handleOnnxQuantizationChange}
-                  disabled={onnxSelectionPending || ctrl.activatingLocal}
+                  disabled={onnxSelectionPending || ctrl.providerPending}
                 >
                   <SelectTrigger id="onnx-quantization" className="h-9">
                     <SelectValue placeholder={t("Select quantization")} />
@@ -482,10 +486,10 @@ function LocalModelSettings({ ctrl }: PanelProps) {
             {!local && onnxReady && (
               <Button
                 size="sm"
-                disabled={ctrl.activatingLocal}
+                disabled={ctrl.providerPending}
                 onClick={() => void ctrl.handleTranscriptionModelChange("onnx_local")}
               >
-                {ctrl.activatingLocal ? t("Checking…") : t("Use Local ONNX")}
+                {ctrl.providerPending ? t("Checking…") : t("Use Local ONNX")}
               </Button>
             )}
             {local && cohere && (
@@ -517,7 +521,7 @@ function LocalModelSettings({ ctrl }: PanelProps) {
               size="sm"
               variant="outline"
               onClick={() => selectedOnnxModel && ctrl.handleOnnxDelete(selectedOnnxModel.id)}
-              disabled={!onnxReady || ctrl.activatingLocal}
+              disabled={!onnxReady || ctrl.providerPending}
             >
               <Trash2 className="mr-2 h-4 w-4" />
               {t("Delete")}
@@ -574,9 +578,9 @@ function ProviderSettings({ ctrl }: PanelProps) {
             <ProviderIcon icon={selectedProviderModelOption?.icon} label={ctrl.compactTranscriptionModelLabel} />
             <div className="min-w-0">
               <p className="break-words text-[14px] font-semibold text-foreground">
-                {ctrl.compactTranscriptionModelLabel}
+                {ctrl.providerPending ? t("Checking…") : ctrl.compactTranscriptionModelLabel}
               </p>
-              {selectedProviderModelOption?.model ? (
+              {!ctrl.providerPending && selectedProviderModelOption?.model ? (
                 <p className="break-words text-ui-micro text-muted-foreground">
                   {t("Model Name")}:{" "}
                   <strong className="font-mono font-semibold text-foreground">

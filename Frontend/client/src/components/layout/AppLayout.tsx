@@ -1,4 +1,4 @@
-import { CleanupConfirmation } from "@/components/CleanupConfirmation";
+import { SettingsConfirmation } from "@/components/SettingsConfirmation";
 import { Link, useLocation } from "wouter";
 import {
   CalendarClock,
@@ -293,7 +293,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
         {currentKey !== "/" && <ActiveDictationBar />}
         <ActiveMeetingPill inlineMeeting={inlineMeeting} />
         <HeldDictationBar />
-        <CleanupConfirmation />
+        <SettingsConfirmation />
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">

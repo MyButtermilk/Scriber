@@ -1,4 +1,4 @@
-import { CleanupConfirmation } from "@/components/CleanupConfirmation";
+import { SettingsConfirmation } from "@/components/SettingsConfirmation";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -116,7 +116,7 @@ function mount(initial: SettingsSectionKey | null = "transcription") {
   const tree = () => (
     <QueryClientProvider client={client}>
       <LocaleProvider>
-        <CleanupConfirmation />
+        <SettingsConfirmation />
         <Settings />
       </LocaleProvider>
     </QueryClientProvider>
@@ -925,7 +925,7 @@ it("finds Cohere, confirms the Q4 pair before enabling actions and requires expl
   const confirmActivation = deferNextResponse();
   fireEvent.click(activate);
   expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
-  expect(setup).toHaveAccessibleDescription(/Soniox STT Streaming is still selected/);
+  expect(setup).toHaveAccessibleDescription("Checking speech provider…");
   await act(async () => confirmActivation(Response.json({ ...cohereSelection, defaultSttService: "onnx_local" })));
   expect(screen.getByText("Local speech recognition is active.")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
@@ -952,6 +952,61 @@ it("keeps the cloud provider visible if the response does not confirm local acti
     expect.objectContaining({ description: "Local speech recognition was not confirmed." }),
   );
   expect(settingsPuts()).toEqual([{ defaultSttService: "onnx_local" }]);
+});
+
+it("reconciles a lost cloud switch acknowledgement without replaying the PUT", async () => {
+  await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local" }, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  await screen.findByText("Local speech recognition is active.");
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cohereSelection, defaultSttService: "openai" }));
+  fireEvent.click(screen.getByTitle(/^OpenAI Realtime:/));
+  await waitFor(() => expect(client.getQueryData(["/api/settings"])).toMatchObject({ defaultSttService: "openai" }));
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(screen.getByTitle(/^OpenAI Realtime:/)).toHaveAttribute("aria-checked", "true");
+  expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }]);
+  expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("keeps the provider change across navigation and ignores an older settings snapshot", async () => {
+  const view = await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local" }, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  await screen.findByText("Local speech recognition is active.");
+  const confirm = deferNextResponse();
+  fireEvent.click(screen.getByTitle(/^OpenAI Realtime:/));
+  await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+  view.unmount();
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  const returned = mount("providers");
+  await waitFor(() =>
+    expect(returned.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"),
+  );
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  await act(async () => confirm(Response.json({ ...cohereSelection, defaultSttService: "openai" })));
+  expect(screen.getByTitle(/^OpenAI Realtime:/)).toHaveAttribute("aria-checked", "true");
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("warns before dictation when a settings read may have overtaken the cloud switch", async () => {
+  const local = { ...cohereSelection, defaultSttService: "onnx_local" };
+  await mountLoaded(local, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  await screen.findByText("Local speech recognition is active.");
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  settingsFetch.mockResolvedValueOnce(Response.json(local));
+  fireEvent.click(screen.getByTitle(/^OpenAI Realtime:/));
+  const check = await screen.findByRole("button", { name: "Check speech provider" });
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(screen.getByText(/Cloud speech recognition may be active/)).toBeVisible();
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...local, defaultSttService: "openai" }));
+  fireEvent.click(check);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Check speech provider" })).toBeNull());
+  expect(screen.getByTitle(/^OpenAI Realtime:/)).toHaveAttribute("aria-checked", "true");
+  expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }]);
 });
 
 it("removes only the explicit Q4 installation and drops it from the ready filter without changing provider", async () => {
@@ -1402,6 +1457,7 @@ it.each([false, true])(
     });
     expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }, { defaultSttService: "openai_async" }]);
     expect(batch).toHaveAttribute("aria-checked", "true");
+    settingsFetch.mockResolvedValueOnce(Response.json({ defaultSttService: firstSucceeds ? "openai" : "deepgram" }));
     await act(async () => {
       finishSecond(new Response("failed", { status: 500 }));
     });
