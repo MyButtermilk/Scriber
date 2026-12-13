@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any
@@ -27,7 +28,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from src.config import Config
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.dictation_target import DictationInsertion
-from src.runtime.office_text_insert import try_insert_office_text
+from src.runtime.office_text_insert import prepare_office_insert, try_insert_office_text
 from src.runtime.shell_ipc import call_shell_ipc, record_command_diagnostic
 from src.runtime.windows_clipboard_lease import WindowsClipboardLease
 from src.runtime.windows_editor import DirectInsertOutcome, try_insert_chromium_text
@@ -1320,10 +1321,26 @@ class TextInjector(FrameProcessor):
         elif isinstance(frame, StartFrame):
             self._buffer = []
             self._last_injected = ""
+            self._prepare_dictation()
         elif isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
             await self.flush_async()
 
         await self.push_frame(frame, direction)
+
+    def _prepare_dictation(self) -> None:
+        # Deferred and polished sessions also use this ordered worker. Resolve
+        # the editor and its selection afresh only when the text is ready.
+        guard = self.target_guard
+        if (
+            sys.platform == "win32"
+            and HAS_GUI
+            and isinstance(guard, DictationInsertion)
+            and guard.target is not None
+            and not Config.DISABLE_TEXT_INJECTION
+            and (self.injection_method or Config.INJECT_METHOD) == "auto"
+        ):
+            with suppress(RuntimeError):  # The worker may already be shutting down.
+                _text_injection_executor().submit(prepare_office_insert, guard.target.window_handle)
 
     def _take_flush_text(self) -> str:
         """Return the buffered utterance exactly as it will be inserted, then clear it."""

@@ -216,6 +216,10 @@
   Standalone and explicit benchmark paths retain their existing strict methods.
   `office_text_insert.py` first binds the exact focused classic Office `_WwG`
   editor by HWND and inserts via NativeOM without touching the clipboard.
+  At recording start the ordered worker may prepare Python and DLL bindings
+  for the focused Office target. This preparation must never obtain a
+  document, selection or COM object. Reacquire those at delivery, including
+  for polished text. A preparation failure must leave lazy loading available.
   Preserve the UTF-16 BSTR length, repeated target checks, bounded COM
   cancellation, conservative unsupported-selection fallback, and terminal
   outcome after an uncertain write; never retry that write through paste.

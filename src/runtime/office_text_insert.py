@@ -16,6 +16,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
+from functools import cache
 
 from loguru import logger
 
@@ -89,7 +90,9 @@ def _unicode_variant(text: str):
     return value
 
 
-def _native_window(editor: _EditorIdentity):
+@cache
+def _native_bindings():
+    """Cache only DLL bindings and Python types, never an editor or COM interface."""
     from comtypes import GUID  # type: ignore[import-untyped]
     from comtypes.automation import IDispatch
     from comtypes.client.dynamic import Dispatch  # type: ignore[import-untyped]
@@ -101,6 +104,22 @@ def _native_window(editor: _EditorIdentity):
         ctypes.POINTER(GUID),
         ctypes.POINTER(ctypes.POINTER(IDispatch)),
     ]
+    return api, IDispatch, Dispatch
+
+
+def prepare_office_insert(root: int) -> None:
+    """Pay the cold import cost during a recording, without opening a document."""
+    try:
+        editor = _focused_editor(_user32())
+        if editor is not None and editor.root == root:
+            _native_bindings()
+    except Exception as exc:
+        # Optional preparation must never turn a valid recording into a failure.
+        logger.debug("Office insertion preparation unavailable ({})", type(exc).__name__)
+
+
+def _native_window(editor: _EditorIdentity):
+    api, IDispatch, Dispatch = _native_bindings()
     dispatch = ctypes.POINTER(IDispatch)()
     api.AccessibleObjectFromWindow(editor.focus, 0xFFFFFFF0, ctypes.byref(IDispatch._iid_), ctypes.byref(dispatch))
     return Dispatch(dispatch)

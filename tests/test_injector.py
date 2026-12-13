@@ -9,11 +9,49 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     InterimTranscriptionFrame,
+    StartFrame,
     TranscriptionFrame,
 )
 
 from src import injector as injector_module
 from src.injector import TextInjector
+from src.runtime.dictation_target import DictationInsertion, DictationTarget
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["ordinary", "deferred"])
+async def test_auto_dictation_prepares_worker_without_waiting_for_office(monkeypatch, enabled):
+    guard = DictationInsertion(DictationTarget(123, 456, 789))
+    injector = TextInjector(enabled=enabled, target_guard=guard, injection_method="auto")
+    worker = MagicMock()
+    monkeypatch.setattr(injector_module.sys, "platform", "win32")
+    monkeypatch.setattr(injector_module, "HAS_GUI", True)
+    monkeypatch.setattr(injector_module.Config, "DISABLE_TEXT_INJECTION", False)
+    monkeypatch.setattr(injector_module, "_text_injection_executor", lambda: worker)
+    with (
+        patch.object(injector_module.FrameProcessor, "process_frame", new=AsyncMock()),
+        patch.object(injector, "push_frame", new=AsyncMock()) as forward,
+    ):
+        await injector.process_frame(StartFrame(), MagicMock())
+    worker.submit.assert_called_once_with(injector_module.prepare_office_insert, 789)
+    worker.submit.return_value.result.assert_not_called()
+    forward.assert_awaited_once()
+    assert guard.reason is None and not guard.delivered
+
+
+@pytest.mark.parametrize("condition", ["no_target", "disabled", "paste", "benchmark", "shutdown"])
+def test_preparation_respects_explicit_methods_and_unavailable_targets(monkeypatch, condition):
+    target = None if condition == "no_target" else DictationTarget(123, 456, 789)
+    guard = None if condition == "benchmark" else DictationInsertion(target)
+    worker = MagicMock()
+    worker.submit.side_effect = RuntimeError("shutting down")
+    monkeypatch.setattr(injector_module.sys, "platform", "win32")
+    monkeypatch.setattr(injector_module, "HAS_GUI", True)
+    monkeypatch.setattr(injector_module.Config, "DISABLE_TEXT_INJECTION", condition == "disabled")
+    monkeypatch.setattr(injector_module, "_text_injection_executor", lambda: worker)
+    method = "paste" if condition == "paste" else "auto"
+    TextInjector(target_guard=guard, injection_method=method)._prepare_dictation()
+    assert worker.submit.call_count == int(condition == "shutdown")
 
 
 class TestInjector(unittest.TestCase):

@@ -10,6 +10,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,15 +99,20 @@ async def _probe_guarded_paste(cdp: CdpClient, target: DictationTarget) -> None:
 
 async def _check_editor(cdp: CdpClient, pid: int, field: str) -> None:
     text = "Grüße aus Köln – 42 😀"
+    if field == "chat":
+        text = "Köln, Öl und Grüße aus Bayern. " * 4 + text
     if field != "single":
         text += "\r\nZweite Zeile"
     expected = text.replace("\r\n", "\u2028")
     target = await _select(cdp, pid, field)
     guard = DictationInsertion(target)
     markers: list[str] = []
+    await cdp.evaluate("window.firstEdit = window.lastEdit = 0")
+    ready_ms = time.time_ns() / 1e6
     assert await injector.inject_text_once_async(
         text, target_guard=guard, injection_method="auto", on_injection_marker=markers.append
     ), guard.reason
+    dispatch_ms = time.time_ns() / 1e6 - ready_ms
     assert markers == ["injection_target_validated", "paste_requested", "paste"]
     assert guard.delivered and guard.reason is None
     for _ in range(60):
@@ -122,7 +128,15 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str) -> None:
     else:
         raise AssertionError(f"Native delivery did not replace the selection in {field}")
     assert await cdp.evaluate("window.submits === 0 && window.pastes === 0")
+    first, last = await cdp.evaluate("[window.firstEdit, window.lastEdit]")
+    assert 0 < first <= last
     print("Verified exact editor text without paste or submit:", field)
+    # Separate actual editor events from the Windows message acknowledgement.
+    # Report timings without a brittle wall-clock threshold on shared runners.
+    print(
+        f"Ready to editor input ({len(expected)} chars): first={first - ready_ms:.1f} ms, "
+        f"last={last - ready_ms:.1f} ms, dispatch={dispatch_ms:.1f} ms"
+    )
 
 
 async def main() -> None:
@@ -146,6 +160,10 @@ async def main() -> None:
             await _probe_guarded_paste(cdp, await _select(cdp, browser.pid, "probe"))
             await cdp.evaluate(
                 """window.pastes = 0; window.submits = 0;
+                   document.addEventListener('input', () => {
+                     window.lastEdit = performance.timeOrigin + performance.now();
+                     if (!window.firstEdit) window.firstEdit = window.lastEdit;
+                   }, true);
                    document.addEventListener('paste', () => window.pastes++);
                    document.addEventListener('keydown', e => { if(e.key === 'Enter') window.submits++; });"""
             )
