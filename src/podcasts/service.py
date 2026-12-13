@@ -12,7 +12,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import uuid4
 
 from aiohttp import ClientResponse
 from loguru import logger
@@ -62,7 +62,7 @@ class PodcastService:
         self._artwork = root / "artwork"
         self._artwork_locks: dict[str, asyncio.Lock] = {}
         self._artwork_failures: dict[str, float] = {}
-        self._store = PodcastStore(root / "subscriptions.db")
+        self._store = PodcastStore(root / "subscriptions.db", keep_writer_open=True)
         self._processor = processor
         self._http = transport or PodcastHttp()
         self._supervisor = AsyncTaskSupervisor(owner="podcasts")
@@ -108,7 +108,10 @@ class PodcastService:
         while pending:
             logger.warning("Podcast shutdown still waiting for durable work (pending={})", pending)
             pending = await self._supervisor.drain(timeout_seconds=15, cancel=True)
-        await self._http.close()
+        try:
+            await self._http.close()
+        finally:
+            await to_thread_cancellation_barrier(self._store.close)
 
     async def search(self, query: str) -> list[dict[str, str]]:
         await self._ensure_ready()
@@ -593,11 +596,8 @@ class PodcastService:
             episode["subscription_id"],
             episode["transcript_id"],
         )
-        transcript_id = episode["transcript_id"] or uuid5(NAMESPACE_URL, f"scriber:podcast:{identifier}").hex
+        transcript_id = episode["transcript_id"]
         started = time.monotonic()
-        await to_thread_cancellation_barrier(
-            self._store.update, identifier, status="downloading", transcript_id=transcript_id
-        )
         target = self._audio / f"{identifier}{episode['extension']}"
         current_stage = "downloading"
         stage_started = started
@@ -609,7 +609,7 @@ class PodcastService:
             meta={
                 "from_status": episode["status"],
                 "to_status": current_stage,
-                "resume": bool(episode["transcript_id"]),
+                "resume": episode["resuming"],
                 "download_only": bool(episode["download_only"]),
             },
         )

@@ -133,6 +133,10 @@ Already implemented and should not be regressed:
 - Metadata-only transcript saves compare the real indexed projection under the
   parent write transaction and skip unchanged FTS rewrites. Preserve missing/
   stale-row repair, summary-format semantics and rollback on projection errors.
+- Podcast workers share one serialized SQLite writer until the service drains.
+  Keep the episode claim and transcript ID reservation in one transaction.
+  Read the library on independent connections. Release the writer lock before
+  downloads, transcription, summaries, notifications and file cleanup.
 - Upload patches that change no field keep snapshot identity and do not notify
   subscribers. Preserve the server-processing transition after rounded 100%.
   File intake owns progress updates. The queue subscribes to the unfiltered

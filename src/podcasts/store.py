@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
+from uuid import NAMESPACE_URL, uuid5
 
 from src.podcasts.feeds import (
     MAX_EPISODE_TITLE,
@@ -46,19 +49,44 @@ class RefreshResult(NamedTuple):
 
 
 class PodcastStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, keep_writer_open: bool = False) -> None:
         self.path = path
+        self._write_lock = threading.Lock()
+        self._keep_writer_open = keep_writer_open
+        self._writer: sqlite3.Connection | None = None
 
-    @contextmanager
-    def _connect(self):
-        connection = sqlite3.connect(self.path, timeout=10)
+    def _open(self, *, shared: bool = False) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=10, check_same_thread=not shared)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        return connection
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._open()) as con, con:
+            yield con
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        # SQLite has one writer. Queue our workers before BEGIN instead of
+        # spending SQLite's busy timeout competing with our own commits.
+        with self._write_lock:
+            if not self._keep_writer_open:
+                with self._connect() as con:
+                    yield con
+                return
+            # Keep WAL open between stages. Readers use separate snapshots.
+            if self._writer is None:
+                self._writer = self._open(shared=True)
+            with self._writer as con:
+                yield con
+
+    def close(self) -> None:
+        with self._write_lock:
+            self._keep_writer_open = False
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
 
     @staticmethod
     def _ensure_subscription_columns(con: sqlite3.Connection) -> None:
@@ -71,7 +99,7 @@ class PodcastStore:
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as con:
+        with self._write() as con:
             ensure_wal(con)
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -197,7 +225,7 @@ class PodcastStore:
     def add(self, feed_url: str, feed: PodcastFeed, *, auto_process: bool) -> str:
         identifier = subscription_identifier(feed_url)
         stamp = now_iso()
-        with self._connect() as con:
+        with self._write() as con:
             con.execute("BEGIN IMMEDIATE")
             existing = con.execute("SELECT id FROM subscriptions WHERE feed_url=?", (feed_url,)).fetchone()
             if existing:
@@ -451,7 +479,7 @@ class PodcastStore:
 
     def refresh(self, identifier: str, feed: PodcastFeed, *, generation: str | None = None) -> RefreshResult:
         stamp = now_iso()
-        with self._connect() as con:
+        with self._write() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute("SELECT * FROM subscriptions WHERE id=?", (identifier,)).fetchone()
             if row is None or (generation is not None and row["generation"] != generation):
@@ -523,13 +551,13 @@ class PodcastStore:
         if not self.path.is_file():
             return False
         value = json.dumps(rules.payload(), ensure_ascii=False, separators=(",", ":"))
-        with self._connect() as con:
+        with self._write() as con:
             # A cold rules edit must not run episode recovery or audio cleanup.
             self._ensure_subscription_columns(con)
             return bool(con.execute("UPDATE subscriptions SET rules_json=? WHERE id=?", (value, identifier)).rowcount)
 
     def set_subscription(self, identifier: str, *, auto_process: bool) -> bool:
-        with self._connect() as con:
+        with self._write() as con:
             changed = con.execute(
                 "UPDATE subscriptions SET auto_process=? WHERE id=?", (int(auto_process), identifier)
             ).rowcount
@@ -541,14 +569,14 @@ class PodcastStore:
             return bool(changed)
 
     def refresh_failed(self, identifier: str, message: str, *, generation: str) -> None:
-        with self._connect() as con:
+        with self._write() as con:
             con.execute(
                 "UPDATE subscriptions SET last_checked_at=?,error=? WHERE id=? AND generation=?",
                 (now_iso(), message[:300], identifier, generation),
             )
 
     def remove(self, identifier: str) -> bool:
-        with self._connect() as con:
+        with self._write() as con:
             return bool(con.execute("DELETE FROM subscriptions WHERE id=?", (identifier,)).rowcount)
 
     def downloads(self, identifier: str) -> list[tuple[str, str]]:
@@ -666,7 +694,7 @@ class PodcastStore:
         if not identifiers:
             return 0
         placeholders = ",".join("?" * len(identifiers))
-        with self._connect() as con:
+        with self._write() as con:
             return con.execute(
                 f"UPDATE episodes SET seen_at=? WHERE seen_at='' AND id IN ({placeholders})",
                 (now_iso(), *identifiers),
@@ -683,7 +711,7 @@ class PodcastStore:
                 values.append(stamp)
             elif value is False:
                 assignments.append(f"{column}=''")
-        with self._connect() as con:
+        with self._write() as con:
             return bool(
                 con.execute(
                     f"UPDATE episodes SET {','.join(assignments)} WHERE id=?",
@@ -694,7 +722,7 @@ class PodcastStore:
     def mark_subscription_read(self, subscription_id: str) -> int:
         """Mark every new or unread episode of one podcast as seen and read."""
         stamp = now_iso()
-        with self._connect() as con:
+        with self._write() as con:
             return con.execute(
                 f"""UPDATE episodes SET seen_at=CASE WHEN seen_at='' THEN ? ELSE seen_at END,
                 read_at=CASE WHEN {_UNREAD} THEN ? ELSE read_at END
@@ -705,7 +733,7 @@ class PodcastStore:
     def mark_transcript_read(self, transcript_id: str) -> bool:
         """Mark the episode behind an opened transcript as read."""
         stamp = now_iso()
-        with self._connect() as con:
+        with self._write() as con:
             return bool(
                 con.execute(
                     """UPDATE episodes SET seen_at=CASE WHEN seen_at='' THEN ? ELSE seen_at END,
@@ -733,21 +761,27 @@ class PodcastStore:
             return dict(row) if row else None
 
     def claim(self) -> dict[str, Any] | None:
-        with self._connect() as con:
+        """Return the queued snapshot with its durably reserved transcript ID."""
+        with self._write() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute(
                 "SELECT * FROM episodes WHERE status='queued' ORDER BY discovered_at, published_at DESC LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
+            episode = dict(row)
+            episode["resuming"] = bool(row["transcript_id"])
+            if not episode["resuming"]:
+                episode["transcript_id"] = uuid5(NAMESPACE_URL, f"scriber:podcast:{row['id']}").hex
             con.execute(
-                "UPDATE episodes SET status='downloading',error='',updated_at=? WHERE id=?", (now_iso(), row["id"])
+                "UPDATE episodes SET status='downloading',transcript_id=?,error='',updated_at=? WHERE id=?",
+                (episode["transcript_id"], now_iso(), row["id"]),
             )
-            return dict(row)
+            return episode
 
     def queue(self, identifier: str) -> bool:
         stamp = now_iso()
-        with self._connect() as con:
+        with self._write() as con:
             return bool(
                 con.execute(
                     """UPDATE episodes SET
@@ -777,7 +811,7 @@ class PodcastStore:
             "failed",
         }:
             raise ValueError("Invalid episode status")
-        with self._connect() as con:
+        with self._write() as con:
             con.execute(
                 """UPDATE episodes SET status=?,transcript_id=COALESCE(?,transcript_id),
                 downloaded_bytes=COALESCE(?,downloaded_bytes),error=?,updated_at=? WHERE id=?""",
@@ -785,7 +819,7 @@ class PodcastStore:
             )
 
     def clear_completed_download(self, identifier: str) -> bool:
-        with self._connect() as con:
+        with self._write() as con:
             return bool(
                 con.execute(
                     "UPDATE episodes SET downloaded_bytes=0,updated_at=? WHERE id=? AND status='completed'",

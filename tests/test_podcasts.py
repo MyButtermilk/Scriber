@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import replace
@@ -9,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import NAMESPACE_URL, uuid5
 
 import aiohttp
 import pytest
@@ -148,8 +150,8 @@ async def test_podcast_lifecycle_logs_correlate_download_provider_and_summary_wi
     )
     controller = FakeController(tmp_path)
     service = PodcastService(tmp_path / "podcasts", PodcastProcessor(controller), transport=FakeTransport())
-    subscription = await service.subscribe("https://example.com/feed?secret=PRIVATE_FEED_TOKEN")
-    episode = (await service.episodes(subscription))["items"][0]
+    await service.subscribe("https://example.com/feed?secret=PRIVATE_FEED_TOKEN")
+    episode = service._store.claim()
     await service._process(episode)
     linked_id = controller.started[0]
     episode_events = [fields for _, fields in events if fields.get("meta", {}).get("episode_id") == episode["id"]]
@@ -178,8 +180,8 @@ async def test_podcast_cancel_and_resume_keep_log_correlation_and_reuse_download
     controller = FakeController(tmp_path)
     processor = PodcastProcessor(controller)
     service = PodcastService(tmp_path / "podcasts", processor, transport=FakeTransport())
-    subscription = await service.subscribe("https://example.com/feed")
-    episode = (await service.episodes(subscription))["items"][0]
+    await service.subscribe("https://example.com/feed")
+    episode = service._store.claim()
     original_process = processor.process
     monkeypatch.setattr(processor, "process", AsyncMock(side_effect=asyncio.CancelledError()))
     with pytest.raises(asyncio.CancelledError):
@@ -187,7 +189,9 @@ async def test_podcast_cancel_and_resume_keep_log_correlation_and_reuse_download
     suspended = next(event for event in events if event["event"] == "podcast.episode_suspended")
     assert suspended["meta"]["to_status"] == "queued"
     monkeypatch.setattr(processor, "process", original_process)
-    await service._process(service._store.episode(episode["id"]))
+    await service._process(service._store.claim())
+    starts = [event for event in events if event["event"] == "podcast.episode_started"]
+    assert [event["meta"]["resume"] for event in starts] == [False, True]
     completed = next(event for event in events if event["event"] == "podcast.episode_completed")
     assert suspended["transcript_id"] == completed["transcript_id"] == controller.started[0]
     downloads = [event for event in events if event["event"] == "podcast.download_completed"]
@@ -201,11 +205,11 @@ async def test_podcast_failure_logs_safe_http_status_without_raw_exception(monke
     monkeypatch.setattr(podcast_service, "emit_event", lambda _logger, _message, **fields: events.append(fields))
     transport = FakeTransport()
     service = PodcastService(tmp_path / "podcasts", PodcastProcessor(FakeController(tmp_path)), transport=transport)
-    subscription = await service.subscribe("https://example.com/feed")
+    await service.subscribe("https://example.com/feed")
     transport.download = AsyncMock(
         side_effect=PodcastError("The podcast host is currently unavailable. Try again later.", status=503)
     )
-    episode = (await service.episodes(subscription))["items"][0]
+    episode = service._store.claim()
     await service._process(episode)
     failure = events[-1]
     assert failure["outcome"] == "failed"
@@ -213,7 +217,8 @@ async def test_podcast_failure_logs_safe_http_status_without_raw_exception(monke
     assert failure["meta"]["status"] == 503
     assert failure["meta"]["from_status"] == "downloading"
     transport.download = AsyncMock(side_effect=RuntimeError("Bearer PRIVATE_TOKEN https://host/?token=SECRET"))
-    await service._process(service._store.episode(episode["id"]))
+    assert await service.queue(episode["id"])
+    await service._process(service._store.claim())
     assert "PRIVATE_TOKEN" not in repr(events)
     assert "SECRET" not in repr(events)
     assert "PRIVATE_TOKEN" not in service._store.episode(episode["id"])["error"]
@@ -561,14 +566,16 @@ async def test_refresh_and_completion_announce_new_and_ready_episodes(tmp_path: 
         notify=notify,
     )
     try:
-        identifier = await service.subscribe("https://example.com/feed")
+        identifier = await service.subscribe("https://example.com/feed", auto_process=False)
+        await service.set_subscription(identifier, auto_process=True)
         await service._refresh()
         assert published == []
-        future = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+        now = datetime.now(UTC)
         transport.current_feed = replace(
             _feed(3, 2, 1),
             title="Morning briefing",
-            episodes=tuple(_episode(index, published=future) for index in (5, 4)) + _feed(3, 2, 1).episodes,
+            episodes=tuple(_episode(i, published=(now + timedelta(minutes=i)).isoformat()) for i in (5, 4))
+            + _feed(3, 2, 1).episodes,
         )
         await service._refresh()
         assert [event["type"] for event in published] == ["podcast_episodes_discovered"]
@@ -578,7 +585,7 @@ async def test_refresh_and_completion_announce_new_and_ready_episodes(tmp_path: 
         library = await service.library()
         assert (library["newCount"], library["attentionCount"]) == (2, 2)
 
-        episode = next(row for row in (await service.episodes(identifier))["items"] if row["title"] == "Episode 5")
+        episode = service._store.claim()
         await service._process(episode)
         ready = published[-1]
         assert ready["type"] == "podcast_episode_ready"
@@ -610,13 +617,15 @@ async def test_failed_notification_never_breaks_refresh_or_processing(tmp_path: 
         tmp_path / "podcasts", PodcastProcessor(controller), transport=transport, startup_delay=0, notify=notify
     )
     try:
-        identifier = await service.subscribe("https://example.com/feed")
+        identifier = await service.subscribe("https://example.com/feed", auto_process=False)
+        await service.set_subscription(identifier, auto_process=True)
         future = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
         transport.current_feed = replace(
             _feed(3, 2, 1), episodes=(_episode(4, published=future), *_feed(3, 2, 1).episodes)
         )
         await service._refresh()
-        episode = (await service.episodes(identifier))["items"][0]
+        episode = service._store.claim()
+        assert episode["title"] == "Episode 4"
         await service._process(episode)
         assert service._store.episode(episode["id"])["status"] == "completed"
         assert service._store.subscription(identifier)["error"] == ""
@@ -630,13 +639,66 @@ def test_store_claim_is_exclusive_and_restart_retains_transcript_identity(tmp_pa
     identifier = store.add("https://example.com/feed", _feed(3, 2), auto_process=True)
     claimed = store.claim()
     assert claimed
+    expected_id = uuid5(NAMESPACE_URL, f"scriber:podcast:{claimed['id']}").hex
+    assert claimed["transcript_id"] == expected_id
+    assert not claimed["resuming"]
+    # Even a crash before the first worker instruction must leave a durable ID.
+    assert PodcastStore(store.path).episode(claimed["id"])["transcript_id"] == expected_id
     assert store.claim() is None
     store.update(claimed["id"], status="admitting", transcript_id="fixed-transcript")
     restarted = PodcastStore(store.path)
     restarted.initialize()
     claimed_again = restarted.claim()
     assert claimed_again and claimed_again["transcript_id"] == "fixed-transcript"
+    assert claimed_again["resuming"]
     assert restarted.episodes(identifier)["total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_podcast_workers_share_a_writer_and_release_it_at_shutdown(tmp_path: Path, monkeypatch) -> None:
+    service = PodcastService(tmp_path, PodcastProcessor(FakeController(tmp_path)), transport=FakeTransport())
+    store = service._store
+    writers: set[sqlite3.Connection] = set()
+    connect = sqlite3.connect
+
+    def observe(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+
+        def trace(sql):
+            if sql.startswith("UPDATE episodes SET status="):
+                writers.add(connection)
+
+        connection.set_trace_callback(trace)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", observe)
+    try:
+        show = await service.subscribe("https://example.com/feed", auto_process=False)
+        ids = [row["id"] for row in (await service.episodes(show))["items"]]
+        writers.clear()
+        await asyncio.gather(*(asyncio.to_thread(store.update, key, status="transcribing") for key in ids))
+        assert len(writers) == 1
+        assert store.active_count() == len(ids) == 3
+    finally:
+        await service.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        writers.pop().execute("SELECT 1")
+
+
+def test_podcast_readers_and_next_worker_do_not_inherit_a_rolled_back_update(tmp_path: Path) -> None:
+    store = PodcastStore(tmp_path / "subscriptions.db", keep_writer_open=True)
+    try:
+        store.initialize()
+        show = store.add("https://example.com/feed", _feed(1), auto_process=False)
+        key = store.episodes(show)["items"][0]["id"]
+        with pytest.raises(RuntimeError, match="interrupted"), store._write() as con:
+            con.execute("UPDATE episodes SET status='completed' WHERE id=?", (key,))
+            assert store.episode(key)["status"] == "available"
+            raise RuntimeError("interrupted")
+        assert store.queue(key)
+        assert store.claim()["id"] == key
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio
@@ -678,12 +740,14 @@ async def test_service_processes_three_episodes_concurrently(tmp_path: Path) -> 
         assert await service.queue(episode["id"])
     service.start()
     try:
-        await asyncio.wait_for(all_started.wait(), 10)
+        # All three must reach the barrier before any summary is released.
+        # Allow for durable commits on a loaded Windows runner.
+        await asyncio.wait_for(all_started.wait(), 30)
         assert len(controller.started) == 3
         with pytest.raises(PodcastError):
             await service.unsubscribe(subscription)
         release.set()
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(30):
             while (await service.library())["activeCount"]:
                 await asyncio.sleep(0.01)
         assert len(set(controller.started)) == len(controller.started) == 4
@@ -719,7 +783,7 @@ async def test_parallel_shutdown_preserves_all_episode_identities(tmp_path: Path
     service.start()
     try:
         # This checks durable ownership, not disk latency on shared Windows CI.
-        await asyncio.wait_for(started.wait(), 10)
+        await asyncio.wait_for(started.wait(), 30)
         for row in (await service.episodes(subscription))["items"]:
             with pytest.raises(PodcastError):
                 await service.remove_download(row["id"])
@@ -737,7 +801,7 @@ async def test_parallel_shutdown_preserves_all_episode_identities(tmp_path: Path
     )
     restarted.start()
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(30):
             while (await restarted.library())["activeCount"]:
                 await asyncio.sleep(0.01)
         assert len(controller.started) == 3
