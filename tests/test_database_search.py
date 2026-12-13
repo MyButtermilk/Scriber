@@ -360,19 +360,20 @@ def test_database_cleanup_reopens_connections_owned_by_worker_threads(monkeypatc
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
 
-    def _connection_identity() -> int:
+    def worker_connection() -> sqlite3.Connection:
         conn = database._get_connection()
-        conn.execute("SELECT 1").fetchone()
-        return id(conn)
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+        return conn
 
     try:
         database.init_database()
         with ThreadPoolExecutor(max_workers=1) as executor:
-            first = executor.submit(_connection_identity).result(timeout=2.0)
+            first = executor.submit(worker_connection).result(timeout=2.0)
             database._close_all_connections()
-            second = executor.submit(_connection_identity).result(timeout=2.0)
-
-        assert second != first
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                first.execute("SELECT 1")
+            second = executor.submit(worker_connection).result(timeout=2.0)
+            assert second is not first
     finally:
         database._close_all_connections()
 
