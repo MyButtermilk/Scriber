@@ -187,6 +187,43 @@ def test_heartbeat_preserves_version_and_extends_ownership(tmp_path):
         )
 
 
+def test_heartbeat_does_not_reread_the_lease_and_stale_transfer_rolls_back(tmp_path):
+    clock, first, second = stores(tmp_path)
+    pending = first.acquire(owner_kind="meeting", owner_id="pending", controller_id="worker-1")
+    conn = first._connect()
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10_000
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    statements = []
+    conn.set_trace_callback(statements.append)
+    clock.advance(1)
+    renewed = first.renew(pending)
+    conn.set_trace_callback(None)
+    assert renewed == second.active()
+    assert not any(sql.strip().upper().startswith("SELECT") for sql in statements)
+
+    bound = first.transfer(renewed, owner_id="meeting-1")
+    for stale_change in (lambda: first.renew(pending), lambda: first.transfer(pending, owner_id="other")):
+        with pytest.raises(AudioAdmissionConflict) as conflict:
+            stale_change()
+        assert conflict.value.active == bound
+        assert not conn.in_transaction
+    assert first.transfer(bound, owner_id="meeting-2").state_version == bound.state_version + 1
+
+
+def test_close_releases_worker_connection_and_allows_worker_to_reopen(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, store, _ = stores(tmp_path)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(store._connect).result()
+        store.close()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            pool.submit(first.execute, "SELECT 1").result()
+        assert pool.submit(store.active).result() is None
+        assert pool.submit(store._connect).result() is not first
+    store.close()
+
+
 def test_transfer_binds_pending_claim_to_durable_meeting_id(tmp_path):
     _clock, first, _second = stores(tmp_path)
     pending = first.acquire(

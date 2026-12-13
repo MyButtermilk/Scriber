@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/queryClient";
+import { apiJson } from "@/lib/api-json";
 import { PODCAST_EPISODES_KEY, PODCAST_LIBRARY_KEY, isPodcastIdentifier } from "@/lib/podcast-types";
 
 const pendingTranscriptReadMarks = new Set<string>();
@@ -17,8 +17,7 @@ export async function markPodcastTranscriptRead(queryClient: QueryClient, transc
   if (!isPodcastIdentifier(transcriptId) || pendingTranscriptReadMarks.has(transcriptId)) return;
   pendingTranscriptReadMarks.add(transcriptId);
   try {
-    const response = await apiRequest("POST", `/api/podcasts/transcripts/${transcriptId}/read`);
-    const result = (await response.json()) as { updated?: boolean };
+    const result = await apiJson<{ updated?: boolean }>("POST", `/api/podcasts/transcripts/${transcriptId}/read`);
     if (result.updated) invalidatePodcastLibrary(queryClient);
   } catch {
     // Reading never fails because the podcast library is unavailable.

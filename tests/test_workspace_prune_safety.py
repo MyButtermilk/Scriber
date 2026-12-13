@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -50,27 +49,6 @@ def _run_dry_run(script: Path, *additional_arguments: str) -> subprocess.Complet
     )
 
 
-def _create_directory_reparse_point(link: Path, target: Path) -> None:
-    try:
-        os.symlink(target, link, target_is_directory=True)
-        return
-    except NotImplementedError, OSError:
-        pass
-
-    cmd = shutil.which("cmd.exe")
-    if not cmd:
-        pytest.skip("directory symlinks and Windows junctions are unavailable")
-    result = subprocess.run(
-        [cmd, "/d", "/c", "mklink", "/J", str(link), str(target)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if result.returncode != 0 or not link.exists():
-        pytest.skip(f"directory symlinks and junctions are unavailable: {result.stderr}")
-
-
 def test_workspace_prune_is_dry_run_by_default(tmp_path: Path) -> None:
     workspace = tmp_path / "Scriber"
     script = _fake_scriber_workspace(workspace)
@@ -90,9 +68,7 @@ def test_workspace_prune_is_dry_run_by_default(tmp_path: Path) -> None:
     assert payload.read_bytes() == b"rebuildable"
 
 
-def test_workspace_prune_dry_run_never_follows_nested_reparse_points(
-    tmp_path: Path,
-) -> None:
+def test_workspace_prune_dry_run_never_follows_nested_reparse_points(tmp_path: Path, create_directory_link) -> None:
     workspace = tmp_path / "Scriber"
     script = _fake_scriber_workspace(workspace)
     local_payload = workspace / "tmp" / "local.bin"
@@ -103,7 +79,7 @@ def test_workspace_prune_dry_run_never_follows_nested_reparse_points(
     external_payload = external / "must-not-be-counted.bin"
     external_payload.write_bytes(b"outside-payload")
     link = workspace / "tmp" / "outside-link"
-    _create_directory_reparse_point(link, external)
+    create_directory_link(link, external)
 
     result = _run_dry_run(script)
 
@@ -114,14 +90,14 @@ def test_workspace_prune_dry_run_never_follows_nested_reparse_points(
     assert link.exists()
 
 
-def test_workspace_prune_refuses_a_reparse_point_build_root(tmp_path: Path) -> None:
+def test_workspace_prune_refuses_a_reparse_point_build_root(tmp_path: Path, create_directory_link) -> None:
     workspace = tmp_path / "Scriber"
     script = _fake_scriber_workspace(workspace)
     external_build = tmp_path / "outside-build"
     external_build.mkdir()
     external_payload = external_build / "must-not-be-targeted.bin"
     external_payload.write_bytes(b"outside")
-    _create_directory_reparse_point(workspace / "build", external_build)
+    create_directory_link(workspace / "build", external_build)
 
     result = _run_dry_run(script)
 

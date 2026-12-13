@@ -1,0 +1,186 @@
+import { act, render } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import MicrophoneBlueFlame from "./MicrophoneBlueFlame";
+
+import MicrophoneEnergyField from "./MicrophoneEnergyField";
+import NativeRecordingOverlay from "./NativeRecordingOverlay";
+import { DEFAULT_VISUALIZER_BAR_COUNT } from "@/lib/visualizer-settings";
+import { ENERGY_WAVE_STRAND_COUNT } from "@/lib/native-overlay-visualizer";
+
+vi.mock("@/i18n", () => ({ useI18n: () => ({ t: (label: string) => label }) }));
+
+function drawingHarness(reducedMotion = false) {
+  const frames: FrameRequestCallback[] = [];
+  const gradient = { addColorStop: vi.fn() } as unknown as CanvasGradient;
+  const context = {
+    arc: vi.fn(),
+    createRadialGradient: vi.fn(() => gradient),
+    fill: vi.fn(),
+    beginPath: vi.fn(),
+    clearRect: vi.fn(),
+    clip: vi.fn(),
+    createLinearGradient: vi.fn(() => gradient),
+    fillRect: vi.fn(),
+    lineTo: vi.fn(),
+    moveTo: vi.fn(),
+    quadraticCurveTo: vi.fn(),
+    restore: vi.fn(),
+    roundRect: vi.fn(),
+    save: vi.fn(),
+    setTransform: vi.fn(),
+    stroke: vi.fn(),
+  } as unknown as CanvasRenderingContext2D;
+  const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context);
+  vi.spyOn(performance, "now").mockReturnValue(0);
+  vi.stubGlobal("devicePixelRatio", 4);
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn(() => ({ matches: reducedMotion, addEventListener: vi.fn(), removeEventListener: vi.fn() })),
+  );
+  vi.stubGlobal(
+    "requestAnimationFrame",
+    vi.fn((callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    }),
+  );
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  const frame = (time: number) => act(() => frames.shift()?.(time));
+  return { context, getContext, frame };
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("MicrophoneBlueFlame", () => {
+  it("caps high-DPI rendering at 3 and high-refresh drawing at 60 fps, with rounded alpha composition", () => {
+    const { context, getContext, frame } = drawingHarness();
+    const { getByTestId, unmount } = render(
+      <MicrophoneBlueFlame active rmsRef={{ current: 0.01 }} width={203} height={41} />,
+    );
+    const canvas = getByTestId("native-recording-blue-flame");
+    expect(canvas).toHaveAttribute("width", "609");
+    expect(canvas).toHaveAttribute("height", "123");
+    expect(getContext).toHaveBeenCalledWith("2d", { alpha: true });
+    frame(0);
+    frame(8);
+    frame(16);
+    frame(24);
+    frame(32);
+    frame(40);
+    frame(48);
+    expect(context.clearRect).toHaveBeenCalledTimes(3);
+    expect(context.roundRect).toHaveBeenCalledWith(0, 0, 203, 41, 20.5);
+    expect(context.createLinearGradient).toHaveBeenCalledTimes(3);
+    expect(context.moveTo).toHaveBeenCalledWith(-4, expect.any(Number));
+    expect(canvas).toHaveStyle({ clipPath: "inset(0 round 20.5px)", pointerEvents: "none" });
+    unmount();
+    expect(cancelAnimationFrame).toHaveBeenCalled();
+  });
+
+  it("keeps a quiet frame until audio or the display scale changes", () => {
+    const { context, frame } = drawingHarness();
+    const rmsRef = { current: 0 };
+    render(<MicrophoneBlueFlame active rmsRef={rmsRef} width={203} height={41} />);
+    frame(0);
+    frame(17);
+    window.dispatchEvent(new Event("resize"));
+    frame(34);
+    expect(context.createLinearGradient).toHaveBeenCalledTimes(3);
+    expect(context.fillRect).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal("devicePixelRatio", 2);
+    window.dispatchEvent(new Event("resize"));
+    frame(51);
+    expect(context.createLinearGradient).toHaveBeenCalledTimes(6);
+    expect(context.fillRect).toHaveBeenCalledTimes(2);
+    rmsRef.current = 0.01;
+    frame(68);
+    expect(context.stroke).toHaveBeenCalled();
+  });
+
+  it("leaves a quiet pill at silence and reduces motion to a settled four-Hz refresh", () => {
+    const { context, frame } = drawingHarness(true);
+    render(<MicrophoneBlueFlame active rmsRef={{ current: 0 }} width={203} height={41} />);
+    frame(0);
+    frame(16);
+    frame(100);
+    frame(249);
+    frame(250);
+    expect(context.fillRect).toHaveBeenCalledTimes(2);
+    expect(context.stroke).not.toHaveBeenCalled();
+  });
+
+  it("does not acquire a canvas or schedule work while inactive", () => {
+    const { getContext } = drawingHarness();
+    render(<MicrophoneBlueFlame active={false} rmsRef={{ current: 1 }} width={203} height={41} />);
+    expect(getContext).not.toHaveBeenCalled();
+    expect(requestAnimationFrame).not.toHaveBeenCalled();
+  });
+});
+
+describe("MicrophoneEnergyField", () => {
+  it("renders from the pill's far-left edge and reuses HiDPI drawing resources", () => {
+    const { frame, context, getContext } = drawingHarness();
+    const { getByTestId } = render(
+      <MicrophoneEnergyField
+        active
+        rmsRef={{ current: 0.01 }}
+        width={203}
+        height={41}
+        background="linear-gradient(90deg, #07131f, #0d263b)"
+        plotX={0}
+        plotY={6}
+        plotWidth={203}
+        plotHeight={29}
+      />,
+    );
+
+    const canvas = getByTestId("native-recording-waveform") as HTMLCanvasElement;
+    expect(canvas.width).toBe(609);
+    expect(canvas.height).toBe(123);
+    expect(canvas).toHaveStyle({
+      inset: "0",
+      width: "203px",
+      height: "41px",
+      background: "linear-gradient(90deg, #07131f, #0d263b)",
+      borderRadius: "20.5px",
+      clipPath: "inset(0 round 20.5px)",
+      pointerEvents: "none",
+    });
+    expect(getContext).toHaveBeenCalledWith("2d", { alpha: true });
+    expect(context.createLinearGradient).toHaveBeenCalledTimes(1);
+    expect(context.createRadialGradient).toHaveBeenCalledTimes(1);
+    for (const time of [17, 34, 51]) frame(time);
+    window.dispatchEvent(new Event("resize"));
+    expect(context.stroke).toHaveBeenCalledTimes(3 * 2 * ENERGY_WAVE_STRAND_COUNT);
+    expect(context.moveTo).toHaveBeenCalledWith(-8, expect.any(Number));
+    expect(context.lineTo).toHaveBeenCalledWith(0, expect.any(Number));
+    expect(context.createLinearGradient).toHaveBeenCalledTimes(1);
+    expect(context.createRadialGradient).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("draws the configured bars once per frame without catching up missed frames", () => {
+  const { frame, context } = drawingHarness();
+  const url = window.location.href;
+  window.history.replaceState({}, "", "?overlayMode=recording&overlayStyle=bars&overlayRms=0.005");
+  try {
+    const { getByTestId, unmount } = render(<NativeRecordingOverlay />);
+    expect(getByTestId("native-recording-waveform")).toHaveAttribute(
+      "data-render-profile",
+      "typed-array-60hz-hidpi-bars",
+    );
+    frame(0);
+    frame(8);
+    frame(17);
+    frame(60_000);
+    expect(context.clearRect).toHaveBeenCalledTimes(3);
+    expect(context.roundRect).toHaveBeenCalledTimes(3 * DEFAULT_VISUALIZER_BAR_COUNT);
+    expect(context.fill).toHaveBeenCalledTimes(3 * DEFAULT_VISUALIZER_BAR_COUNT);
+    unmount();
+    expect(cancelAnimationFrame).toHaveBeenCalled();
+  } finally {
+    window.history.replaceState({}, "", url);
+  }
+});

@@ -1,18 +1,22 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { isTauriRuntime } from "@/lib/backend";
 import type { TranscriptPdfLabels } from "@/lib/transcript-export";
 
 const invoke = vi.fn();
 const fetchWithTimeout = vi.fn();
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
-vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => `http://backend${path}`, isTauriRuntime: () => true }));
+vi.mock("@/lib/backend", () => ({
+  apiUrl: (path: string) => `http://backend${path}`,
+  isTauriRuntime: vi.fn(() => true),
+}));
 vi.mock("@/lib/fetch-with-timeout", () => ({
   fetchWithTimeout: (...args: unknown[]) => fetchWithTimeout(...args),
 }));
 
 import { saveMeetingExport } from "./meeting-export";
-import { saveTranscriptPdfExport } from "./transcript-export";
+import { saveTranscriptExport, saveTranscriptPdfExport } from "./transcript-export";
 
 const labels: TranscriptPdfLabels = {
   locale: "de",
@@ -137,5 +141,64 @@ describe("meeting PDF export (backend renderer)", () => {
 
     await expect(saveMeetingExport("/api/meetings/m-1/export/pdf", "fallback.pdf")).rejects.toThrow(/503/);
     expect(invoke).not.toHaveBeenCalled();
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("export transport", () => {
+  const cases = [
+    { kind: "transcript", path: "/api/transcripts/t-1/export/docx", save: saveTranscriptExport },
+    { kind: "meeting", path: "/api/meetings/m-1/export/docx", save: saveMeetingExport },
+  ];
+
+  it.each(cases)("reads $kind bytes directly on desktop and honors cancellation", async ({ path, save }) => {
+    const response = backendPdfResponse("Report.docx");
+    const blob = vi.spyOn(response, "blob");
+    fetchWithTimeout.mockResolvedValueOnce(response);
+    invoke.mockResolvedValueOnce(null);
+    expect(await save(path, "Export.docx")).toEqual({ status: "cancelled" });
+    expect(fetchWithTimeout).toHaveBeenCalledWith("http://backend" + path, { credentials: "include" }, 60_000);
+    expect(blob).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ filename: "Report.docx", extension: "docx", bytes: PDF_BYTES }),
+    );
+  });
+
+  it.each(cases)("cancels oversized $kind downloads before reading their bodies", async ({ path, save }) => {
+    const response = new Response("unused", { headers: { "Content-Length": String(64 * 1024 * 1024 + 1) } });
+    const cancel = vi.spyOn(response.body!, "cancel");
+    fetchWithTimeout.mockResolvedValueOnce(response);
+    await expect(save(path, "Export.docx")).rejects.toThrow(/64 MiB/);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(cases)("cleans up $kind links when a browser download fails", async ({ path, save }) => {
+    vi.useFakeTimers();
+    vi.mocked(isTauriRuntime).mockReturnValueOnce(false);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL: () => "blob:local-export", revokeObjectURL });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    fetchWithTimeout.mockResolvedValueOnce(backendPdfResponse("Report.docx"));
+    await expect(save(path, "Export.docx")).rejects.toThrow(/downloaded/);
+    expect(click).toHaveBeenCalledOnce();
+    expect(document.querySelector('a[download="Report.docx"]')).toBeNull();
+    vi.advanceTimersByTime(1000);
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:local-export");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("keeps retained meeting audio out of the webview and returns its native token", async () => {
+    const result = await saveMeetingExport("/api/meetings/s-1/export/audio", "Recording.opus");
+    expect(invoke).toHaveBeenCalledWith("save_meeting_audio_export", { meetingId: "s-1", filename: "Recording.opus" });
+    expect(result).toMatchObject({ status: "saved", token: "token", filename: "Recording.opus" });
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
   });
 });

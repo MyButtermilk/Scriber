@@ -12,18 +12,11 @@ from loguru import logger
 from pipecat.transcriptions.language import Language
 
 from src.core.provider_errors import provider_transport_error
+from src.core.provider_text import format_utterances, transcript_text
 from src.runtime.http_response import read_response_text_limited
+from src.runtime.provider_progress import report_progress
 
 _GLADIA_BASE_URL = "https://api.gladia.io/v2"
-
-
-def _report_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
-    if not on_progress:
-        return
-    try:
-        on_progress(message)
-    except Exception as exc:
-        logger.debug("Gladia progress callback failed: {}", type(exc).__name__)
 
 
 def gladia_language_code(language: Language | str | None) -> str:
@@ -98,25 +91,7 @@ def _build_pre_recorded_payload(
 
 
 def format_gladia_utterances_to_scriber_text(utterances: list[dict[str, Any]]) -> str:
-    lines: list[str] = []
-    speaker_map: dict[str, int] = {}
-    next_index = 1
-    for utterance in utterances:
-        text = str(utterance.get("text") or "").strip()
-        if not text:
-            continue
-        speaker = utterance.get("speaker")
-        if speaker in (None, ""):
-            lines.append(text)
-        else:
-            speaker_key = str(speaker)
-            speaker_num = speaker_map.get(speaker_key)
-            if speaker_num is None:
-                speaker_num = next_index
-                speaker_map[speaker_key] = speaker_num
-                next_index += 1
-            lines.append(f"[Speaker {speaker_num}]: {text}")
-    return "\n\n".join(lines).strip()
+    return format_utterances(utterances, strip_speaker=False)
 
 
 def gladia_transcript_payload_to_text(
@@ -124,23 +99,16 @@ def gladia_transcript_payload_to_text(
     *,
     prefer_speaker_labels: bool,
 ) -> str:
-    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-    transcription = result.get("transcription") if isinstance(result.get("transcription"), dict) else {}
-    utterances = transcription.get("utterances")
-    utterance_list = [u for u in utterances if isinstance(u, dict)] if isinstance(utterances, list) else []
-
-    if prefer_speaker_labels and utterance_list:
-        formatted = format_gladia_utterances_to_scriber_text(utterance_list)
-        if formatted:
-            return formatted
-
-    text = str(transcription.get("full_transcript") or "").strip()
-    if text:
-        return text
-
-    if utterance_list:
-        return format_gladia_utterances_to_scriber_text(utterance_list)
-    return ""
+    result = payload.get("result")
+    transcription = result.get("transcription") if isinstance(result, dict) else None
+    if not isinstance(transcription, dict):
+        return ""
+    return transcript_text(
+        transcription,
+        prefer_speaker_labels=prefer_speaker_labels,
+        formatter=format_gladia_utterances_to_scriber_text,
+        text_fields=("full_transcript",),
+    )
 
 
 async def transcribe_with_gladia_pre_recorded(
@@ -159,7 +127,7 @@ async def transcribe_with_gladia_pre_recorded(
 ) -> dict[str, Any]:
     """Transcribe complete audio with Gladia's pre-recorded REST API."""
     headers = _gladia_headers(api_key)
-    _report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Uploading audio...")
 
     form = aiohttp.FormData()
     form.add_field(
@@ -188,7 +156,7 @@ async def transcribe_with_gladia_pre_recorded(
     if not audio_url:
         raise provider_transport_error("gladia", "upload response")
 
-    _report_progress(on_progress, "Processing transcription...")
+    report_progress(on_progress, "Processing transcription...")
     submit_payload = _build_pre_recorded_payload(
         audio_url=audio_url,
         language=language,
@@ -247,7 +215,7 @@ async def transcribe_with_gladia_pre_recorded(
                     code=str(error_code),
                 )
             if status in done_statuses or (status_payload.get("completed_at") and status_payload.get("result")):
-                _report_progress(on_progress, "Retrieving transcript...")
+                report_progress(on_progress, "Retrieving transcript...")
                 return status_payload
             if status and status not in pending_statuses:
                 raise provider_transport_error(

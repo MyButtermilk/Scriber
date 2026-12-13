@@ -81,12 +81,20 @@ async def test_list_models_reports_a_missing_onnx_runtime_as_unavailable(monkeyp
 
 @pytest.mark.asyncio
 async def test_model_status_distinguishes_unknown_ids(monkeypatch):
-    _install_onnx_stub(monkeypatch)
+    import src.onnx_stt as onnx
+
+    monkeypatch.setattr(
+        onnx,
+        "get_model_status",
+        lambda *_args, **_kwargs: {"downloaded": True, "status": "ready", "progress": 100.0, "message": "Ready"},
+    )
+    item = next(model for model in onnx.list_available_models("int8") if model["id"] == "parakeet-primeline")
+    assert item.pop("supportsTimestamps") is True
     client = await _client(_StubController())
     try:
-        known = await client.get("/api/onnx/models/parakeet")
+        known = await client.get("/api/onnx/models/parakeet-primeline?quantization=int8")
         assert known.status == 200
-        assert (await known.json())["id"] == "parakeet"
+        assert await known.json() == item
 
         unknown = await client.get("/api/onnx/models/nope")
         assert unknown.status == 404

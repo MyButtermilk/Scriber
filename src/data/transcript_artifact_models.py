@@ -108,7 +108,6 @@ class SourceAssetState(str, Enum):  # noqa: UP042
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DURATION_LABEL_RE = re.compile(r"^\d+(?::\d+){1,2}$")
-_FTS_TOKEN_RE = re.compile(r"\w+(?:-\w+)*", re.UNICODE)
 _SAFE_TOKEN_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,255}$")
 _WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
@@ -320,18 +319,6 @@ def _normalize_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).split())
 
 
-def _preview(value: str, max_words: int = 16) -> str:
-    words = value.split()
-    if not words:
-        return ""
-    return " ".join(words[:max_words]) + ("..." if len(words) > max_words else "")
-
-
-def _fts_query(value: str) -> str:
-    tokens = _FTS_TOKEN_RE.findall(str(value or "").lower())
-    return " AND ".join(f'"{token}"*' if len(token) >= 2 else f'"{token}"' for token in tokens[:12])
-
-
 def _speaker_key(value: str | int | None) -> str:
     if value is None or value == "":
         return ""
@@ -478,17 +465,8 @@ class TrackRecoveryBundle:
 
 
 @dataclass(frozen=True)
-class CanonicalSegmentDraft:
-    source_track: str
-    start_ms: int
-    end_ms: int
-    text: str
-    speaker_key: str | int | None = None
-    speaker_label: str = ""
-    timing_origin: str = "provider"
-    speaker_origin: str = "none"
-    alignment_quality: AlignmentQuality | str = AlignmentQuality.PROVIDER_SEGMENT
-    provider_native_id: str = ""
+class CanonicalSegmentDraft(StageUnit):
+    """A timed stage unit proposed for a canonical transcript."""
 
 
 @dataclass(frozen=True)

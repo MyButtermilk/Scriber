@@ -10,7 +10,7 @@ import {
   Save,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
+import { memo, useEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -27,7 +27,7 @@ import {
 import { SuccessCheckIcon, TransitionIcon, TransitionText } from "@/components/ui/transition-state";
 import { TransitionTooltip } from "@/components/ui/transition-tooltip";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
 import type { OverlayVisualizerStyle } from "@/lib/api-types";
@@ -73,7 +73,6 @@ export function ApiKeyLink({ helpKey, children }: { helpKey: ApiKeyHelpKey; chil
     </a>
   );
 }
-
 
 export function LanguageFlag({ value, className }: { value: string; className?: string }) {
   if (value === "auto") {
@@ -150,8 +149,15 @@ export function LanguageFlag({ value, className }: { value: string; className?: 
   );
 }
 
-
-export function ProviderIcon({ icon, label, className }: { icon?: ProviderIconKey; label: string; className?: string }) {
+export function ProviderIcon({
+  icon,
+  label,
+  className,
+}: {
+  icon?: ProviderIconKey;
+  label: string;
+  className?: string;
+}) {
   const { t } = useI18n();
   if (!icon) {
     return null;
@@ -287,25 +293,21 @@ export function SettingsSubsection({
   );
 }
 
-// The settings section nav lives inside the sticky page header, so sections
-// must clear the header's stuck (condensed) height, not its resting height.
-
-export function ProviderChoice({
+export const ModelChoice = memo(function ModelChoice({
   option,
   selected,
   onSelect,
-  disabled,
   disabledReason,
-  onCredentialAction,
 }: {
-  option: ProviderModelOption;
+  option: ProviderModelOption | SummarizationModelOption;
   selected: boolean;
-  onSelect: () => void;
-  disabled?: boolean;
+  onSelect: (value: string) => void;
   disabledReason?: string;
-  onCredentialAction?: () => void;
 }) {
   const { t } = useI18n();
+  const transcription = "model" in option;
+  const note = transcription ? option.routeNote : option.note;
+  const disabled = Boolean(disabledReason);
 
   return (
     <div
@@ -320,24 +322,27 @@ export function ProviderChoice({
         type="button"
         role="radio"
         aria-checked={selected}
-        aria-haspopup={disabled && onCredentialAction ? "dialog" : undefined}
+        aria-haspopup={disabled ? "dialog" : undefined}
         aria-label={
           disabled
             ? `${option.label}. ${t("Key missing")}. ${t("Add or update the credential for this provider.")}`
             : undefined
         }
-        onClick={disabled && onCredentialAction ? onCredentialAction : onSelect}
+        onClick={() => onSelect(option.value)}
         title={`${option.label}: ${option.detail}${disabledReason ? ` - ${disabledReason}` : ""}`}
-        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none transition-transform duration-200 active:translate-y-px focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[var(--live-card)]"
+        className={cn(
+          "flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left outline-none transition-transform duration-200 active:translate-y-px focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[var(--live-card)]",
+          transcription ? "px-2 py-1.5" : "px-2.5 py-2",
+        )}
       >
         {option.icon ? (
           <ProviderIcon icon={option.icon} label={option.label} />
-        ) : (
+        ) : transcription ? (
           <span className="h-7 w-7 shrink-0" aria-hidden="true" />
-        )}
+        ) : null}
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
-          {option.model ? (
+          {transcription && option.model ? (
             <span className="block truncate font-mono text-ui-micro leading-[14px] text-slate-600 dark:text-slate-300">
               {option.model}
             </span>
@@ -364,90 +369,16 @@ export function ProviderChoice({
           {selected ? <span className="h-1.5 w-1.5 rounded-full bg-white" /> : null}
         </span>
       </button>
-      {option.routeNote ? (
-        <InfoTooltip label={option.label} compact className="mr-1 self-center">
-          {option.routeNote}
-        </InfoTooltip>
-      ) : null}
-    </div>
-  );
-}
-
-export function SummaryModelChoice({
-  option,
-  selected,
-  onSelect,
-  disabled,
-  disabledReason,
-  onCredentialAction,
-}: {
-  option: SummarizationModelOption;
-  selected: boolean;
-  onSelect: () => void;
-  disabled?: boolean;
-  disabledReason?: string;
-  onCredentialAction?: () => void;
-}) {
-  const { t } = useI18n();
-
-  return (
-    <div
-      className={cn(
-        "group flex min-h-[52px] w-full items-stretch rounded-lg transition-[background-color,box-shadow] duration-200",
-        selected
-          ? "neu-nav-active text-foreground"
-          : "text-slate-800 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-[var(--live-card-hover)]",
-      )}
-    >
-      <button
-        type="button"
-        role="radio"
-        aria-checked={selected}
-        aria-haspopup={disabled && onCredentialAction ? "dialog" : undefined}
-        aria-label={
-          disabled
-            ? `${option.label}. ${t("Key missing")}. ${t("Add or update the credential for this provider.")}`
-            : undefined
-        }
-        onClick={disabled && onCredentialAction ? onCredentialAction : onSelect}
-        title={`${option.label}: ${option.detail}${disabledReason ? ` - ${disabledReason}` : ""}`}
-        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-none transition-transform duration-200 active:translate-y-px focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[var(--live-card)]"
-      >
-        <ProviderIcon icon={option.icon} label={option.label} />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[12px] font-semibold leading-4">{option.label}</span>
-          <span className="block truncate text-ui-micro leading-[14px] text-slate-500 dark:text-slate-400">
-            {option.detail}
-          </span>
-          {disabled ? (
-            <span className="mt-0.5 flex items-center gap-1 text-ui-micro font-medium leading-3 text-slate-500 dark:text-slate-400">
-              <Key className="h-3 w-3 shrink-0" aria-hidden="true" />
-              {t("Key missing")}
-            </span>
-          ) : null}
-        </span>
-        <span
-          className={cn(
-            "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
-            selected
-              ? "border-blue-600 bg-blue-600"
-              : "border-slate-300 bg-white dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)]",
-          )}
-          aria-hidden="true"
-        >
-          {selected ? <span className="h-1.5 w-1.5 rounded-full bg-white" /> : null}
-        </span>
-      </button>
-      {option.value === META_MUSE_SPARK_CONTRIBUTOR_MODEL ? (
+      {!transcription && option.value === META_MUSE_SPARK_CONTRIBUTOR_MODEL ? (
         <MetaContributorWarning active compact />
-      ) : option.note ? (
+      ) : note ? (
         <InfoTooltip label={option.label} compact className="mr-1 self-center">
-          {option.note}
+          {note}
         </InfoTooltip>
       ) : null}
     </div>
   );
-}
+});
 
 export function MetaContributorWarning({ active, compact = false }: { active: boolean; compact?: boolean }) {
   const { t } = useI18n();
@@ -569,7 +500,9 @@ export function FieldShell({ label, children, detail }: { label: string; childre
   );
 }
 
-export type DraftTextareaProps = Omit<ComponentProps<typeof Textarea>, "value" | "defaultValue"> & { store: TextDraftStore };
+export type DraftTextareaProps = Omit<ComponentProps<typeof Textarea>, "value" | "defaultValue"> & {
+  store: TextDraftStore;
+};
 
 // Typing re-renders only this field; the page reads `store.get()` when it saves.
 export function DraftTextarea({ store, onChange, ...props }: DraftTextareaProps) {
@@ -596,7 +529,6 @@ export function VisualizerBarCountSetting({
   onSave: (count: number) => Promise<unknown>;
 }) {
   const { t, locale, formatNumber } = useI18n();
-  const { toast } = useToast();
   const [visualizerBarCount, setVisualizerBarCount] = useState(initialCount);
   const savedCountRef = useRef(initialCount);
   const draftRevisionRef = useRef(0);
@@ -660,7 +592,6 @@ export function VisualizerBarCountSetting({
     </SettingLine>
   );
 }
-
 
 export function SonioxRegionPicker({
   value,
@@ -897,7 +828,6 @@ export function ApiCredentialRow({
     </Dialog>
   );
 }
-
 
 export function HotkeyCaptureDialog({
   open,

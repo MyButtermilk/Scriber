@@ -12,8 +12,6 @@ from dotenv import dotenv_values, load_dotenv
 from src.runtime.paths import env_path, migrate_legacy_runtime_data, repo_root, settings_path
 from src.soniox_region import (
     DEFAULT_SONIOX_REGION as SONIOX_DEFAULT_REGION,
-)
-from src.soniox_region import (
     normalize_soniox_region,
 )
 

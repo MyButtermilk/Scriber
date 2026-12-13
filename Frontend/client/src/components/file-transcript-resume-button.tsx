@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -10,7 +10,6 @@ import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
 
 export function FileTranscriptResumeButton({ transcriptId, onError }: { transcriptId: string; onError?: () => void }) {
   const { t } = useI18n();
-  const { toast } = useToast();
   const client = useQueryClient();
   const busy = useRef(false);
   const [state, setState] = useState<"idle" | "pending" | "queued">("idle");

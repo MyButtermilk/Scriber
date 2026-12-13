@@ -22,7 +22,7 @@ vi.mock("@/lib/live-mic-control", () => ({
   requestLiveMicStop: stop,
   presentLiveMicControlFailure: vi.fn(),
 }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: vi.fn() }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast: vi.fn() }));
 vi.mock("@/hooks/use-backend-status", () => ({
   useBackendActions: () => ({ checkNow: () => Promise.resolve(true) }),
 }));

@@ -7,12 +7,41 @@ DEFAULT_AUDIO_SAMPLE_RATE = 16000
 DEFAULT_AUDIO_CHANNELS = 1
 DEFAULT_OPUS_BITRATE = "64k"
 
+_QUIET = ("-hide_banner", "-loglevel", "error")
+_LOCAL_OUTPUT = (*_QUIET, "-nostdin", "-y")
+_FIRST_AUDIO = ("-vn", "-map", "0:a:0")
+
 
 def _path_arg(path: str | Path) -> str:
     raw = str(path)
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
         raise ValueError("FFmpeg command builders accept only local file paths; use yt-dlp for website URLs.")
     return str(Path(raw))
+
+
+def _audio_format(sample_rate: int, channels: int) -> list[str]:
+    return ["-ar", str(int(sample_rate)), "-ac", str(int(channels))]
+
+
+def _transcode_audio(
+    ffmpeg: str,
+    source_path: str | Path,
+    target_path: str | Path,
+    *,
+    codec: str,
+    sample_rate: int,
+    channels: int,
+    bitrate: str | None = None,
+    container: str | None = None,
+) -> list[str]:
+    args = [ffmpeg, *_LOCAL_OUTPUT, "-i", _path_arg(source_path), *_FIRST_AUDIO, "-c:a", codec]
+    if bitrate is not None:
+        args.extend(["-b:a", str(bitrate)])
+    args.extend(_audio_format(sample_rate, channels))
+    if container:
+        args.extend(["-f", container])
+    args.append(_path_arg(target_path))
+    return args
 
 
 def webm_opus_transcode_args(
@@ -24,28 +53,15 @@ def webm_opus_transcode_args(
     sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
     channels: int = DEFAULT_AUDIO_CHANNELS,
 ) -> list[str]:
-    return [
+    return _transcode_audio(
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-        "-i",
-        _path_arg(source_path),
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        "libopus",
-        "-b:a",
-        str(bitrate),
-        "-ar",
-        str(int(sample_rate)),
-        "-ac",
-        str(int(channels)),
-        _path_arg(target_path),
-    ]
+        source_path,
+        target_path,
+        codec="libopus",
+        sample_rate=sample_rate,
+        channels=channels,
+        bitrate=bitrate,
+    )
 
 
 def ogg_opus_transcode_args(
@@ -57,30 +73,16 @@ def ogg_opus_transcode_args(
     sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
     channels: int = DEFAULT_AUDIO_CHANNELS,
 ) -> list[str]:
-    return [
+    return _transcode_audio(
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-        "-i",
-        _path_arg(source_path),
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        "libopus",
-        "-b:a",
-        str(bitrate),
-        "-ar",
-        str(int(sample_rate)),
-        "-ac",
-        str(int(channels)),
-        "-f",
-        "ogg",
-        _path_arg(target_path),
-    ]
+        source_path,
+        target_path,
+        codec="libopus",
+        sample_rate=sample_rate,
+        channels=channels,
+        bitrate=bitrate,
+        container="ogg",
+    )
 
 
 def flac_transcode_args(
@@ -91,28 +93,55 @@ def flac_transcode_args(
     sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
     channels: int = DEFAULT_AUDIO_CHANNELS,
 ) -> list[str]:
-    return [
+    return _transcode_audio(
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-        "-i",
-        _path_arg(source_path),
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        "flac",
-        "-ar",
-        str(int(sample_rate)),
-        "-ac",
-        str(int(channels)),
-        "-f",
-        "flac",
-        _path_arg(target_path),
-    ]
+        source_path,
+        target_path,
+        codec="flac",
+        sample_rate=sample_rate,
+        channels=channels,
+        container="flac",
+    )
+
+
+def mp3_transcode_args(
+    ffmpeg: str,
+    source_path: str | Path,
+    target_path: str | Path,
+    *,
+    bitrate: str = "64k",
+    sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
+    channels: int = DEFAULT_AUDIO_CHANNELS,
+) -> list[str]:
+    return _transcode_audio(
+        ffmpeg,
+        source_path,
+        target_path,
+        codec="libmp3lame",
+        sample_rate=sample_rate,
+        channels=channels,
+        bitrate=bitrate,
+    )
+
+
+def wav_pcm_transcode_args(
+    ffmpeg: str,
+    source_path: str | Path,
+    target_path: str | Path,
+    *,
+    sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
+    channels: int = DEFAULT_AUDIO_CHANNELS,
+) -> list[str]:
+    """Normalize local media to a standard PCM WAV accepted by local ASR."""
+    return _transcode_audio(
+        ffmpeg,
+        source_path,
+        target_path,
+        codec="pcm_s16le",
+        sample_rate=sample_rate,
+        channels=channels,
+        container="wav",
+    )
 
 
 def meeting_multitrack_flac_args(
@@ -150,11 +179,7 @@ def meeting_lossless_archive_args(
         metadata.extend([f"-metadata:s:a:{index}", f"title={title}"])
     return [
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
+        *_LOCAL_OUTPUT,
         *inputs,
         *maps,
         "-c:a",
@@ -174,11 +199,7 @@ def lossless_flac_track_args(
     """Encode one canonical meeting PCM track as a lossless FLAC working file."""
     return [
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
+        *_LOCAL_OUTPUT,
         "-i",
         _path_arg(source_path),
         "-map",
@@ -186,10 +207,7 @@ def lossless_flac_track_args(
         "-vn",
         "-c:a",
         "flac",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
+        *_audio_format(DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_AUDIO_CHANNELS),
         "-f",
         "flac",
         _path_arg(target_path),
@@ -202,11 +220,7 @@ def meeting_opus_mix_args(
     system_path: str | Path,
     target_path: str | Path,
 ) -> list[str]:
-    return meeting_opus_playback_args(
-        ffmpeg,
-        [microphone_path, system_path],
-        target_path,
-    )
+    return meeting_opus_playback_args(ffmpeg, [microphone_path, system_path], target_path)
 
 
 def meeting_opus_playback_args(
@@ -233,20 +247,12 @@ def meeting_opus_playback_args(
         output_label = "[a0]"
     else:
         labels = "".join(f"[a{index}]" for index in range(len(source_paths)))
-        filter_graph = ";".join(
-            [
-                *delay_filters,
-                f"{labels}amix=inputs={len(source_paths)}:duration=longest:normalize=0[a]",
-            ]
-        )
+        delay_filters.append(f"{labels}amix=inputs={len(source_paths)}:duration=longest:normalize=0[a]")
+        filter_graph = ";".join(delay_filters)
         output_label = "[a]"
     return [
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
+        *_LOCAL_OUTPUT,
         *inputs,
         "-filter_complex",
         filter_graph,
@@ -255,44 +261,8 @@ def meeting_opus_playback_args(
         "-c:a",
         "libopus",
         "-b:a",
-        "64k",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        _path_arg(target_path),
-    ]
-
-
-def mp3_transcode_args(
-    ffmpeg: str,
-    source_path: str | Path,
-    target_path: str | Path,
-    *,
-    bitrate: str = "64k",
-    sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
-    channels: int = DEFAULT_AUDIO_CHANNELS,
-) -> list[str]:
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-        "-i",
-        _path_arg(source_path),
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        str(bitrate),
-        "-ar",
-        str(int(sample_rate)),
-        "-ac",
-        str(int(channels)),
+        DEFAULT_OPUS_BITRATE,
+        *_audio_format(DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_AUDIO_CHANNELS),
         _path_arg(target_path),
     ]
 
@@ -308,28 +278,18 @@ def mp3_encode_pcm_pipe_args(
 ) -> list[str]:
     return [
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
+        *_QUIET,
         "-f",
         "s16le",
-        "-ar",
-        str(int(input_sample_rate)),
-        "-ac",
-        str(int(input_channels)),
+        *_audio_format(input_sample_rate, input_channels),
         "-i",
         "pipe:0",
-        "-vn",
-        "-map",
-        "0:a:0",
+        *_FIRST_AUDIO,
         "-c:a",
         "libmp3lame",
         "-b:a",
         str(bitrate),
-        "-ar",
-        str(int(output_sample_rate)),
-        "-ac",
-        str(int(output_channels)),
+        *_audio_format(output_sample_rate, output_channels),
         "-f",
         "mp3",
         "pipe:1",
@@ -345,15 +305,11 @@ def pcm_pipe_decode_args(
 ) -> list[str]:
     return [
         ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
+        *_QUIET,
         "-nostdin",
         "-i",
         _path_arg(source_path),
-        "-vn",
-        "-map",
-        "0:a:0",
+        *_FIRST_AUDIO,
         "-ac",
         str(int(channels)),
         "-ar",
@@ -366,50 +322,23 @@ def pcm_pipe_decode_args(
     ]
 
 
-def wav_pcm_transcode_args(
-    ffmpeg: str,
-    source_path: str | Path,
-    target_path: str | Path,
+def _probe(
+    ffprobe: str,
+    file_path: str | Path,
+    entries: str,
     *,
-    sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
-    channels: int = DEFAULT_AUDIO_CHANNELS,
+    stream: str = "",
+    output: str = "default=noprint_wrappers=1:nokey=1",
 ) -> list[str]:
-    """Normalize local media to a standard PCM WAV accepted by local ASR."""
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-        "-i",
-        _path_arg(source_path),
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        "pcm_s16le",
-        "-ar",
-        str(int(sample_rate)),
-        "-ac",
-        str(int(channels)),
-        "-f",
-        "wav",
-        _path_arg(target_path),
-    ]
+    args = [ffprobe, "-v", "error"]
+    if stream:
+        args.extend(["-select_streams", stream])
+    args.extend(["-show_entries", entries, "-of", output, _path_arg(file_path)])
+    return args
 
 
 def ffprobe_duration_args(ffprobe: str, file_path: str | Path) -> list[str]:
-    return [
-        ffprobe,
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        _path_arg(file_path),
-    ]
+    return _probe(ffprobe, file_path, "format=duration")
 
 
 def ffprobe_audio_format_args(ffprobe: str, file_path: str | Path) -> list[str]:
@@ -418,22 +347,14 @@ def ffprobe_audio_format_args(ffprobe: str, file_path: str | Path) -> list[str]:
     Container names and codec names are both required: an ``ogg`` or ``webm``
     suffix alone is never evidence that the payload contains Opus.
     """
-
-    return [
+    return _probe(
         ffprobe,
-        "-v",
-        "error",
-        "-select_streams",
-        "a:0",
-        "-show_entries",
-        (
-            "stream=codec_name,codec_type,sample_fmt,bits_per_sample,"
-            "bits_per_raw_sample,sample_rate,channels:format=format_name,duration"
-        ),
-        "-of",
-        "json",
-        _path_arg(file_path),
-    ]
+        file_path,
+        "stream=codec_name,codec_type,sample_fmt,bits_per_sample,"
+        "bits_per_raw_sample,sample_rate,channels:format=format_name,duration",
+        stream="a:0",
+        output="json",
+    )
 
 
 def ffprobe_video_stream_args(
@@ -442,23 +363,7 @@ def ffprobe_video_stream_args(
     *,
     include_all_streams: bool = False,
 ) -> list[str]:
-    args = [
-        ffprobe,
-        "-v",
-        "error",
-    ]
-    if not include_all_streams:
-        args.extend(["-select_streams", "v:0"])
-    args.extend(
-        [
-            "-show_entries",
-            "stream=codec_type",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            _path_arg(file_path),
-        ]
-    )
-    return args
+    return _probe(ffprobe, file_path, "stream=codec_type", stream="" if include_all_streams else "v:0")
 
 
 def classify_ffmpeg_stderr(stderr: str) -> str:

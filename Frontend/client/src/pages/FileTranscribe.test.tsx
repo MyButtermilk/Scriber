@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY, formatFullDateTimeLabel, formatRelativeDateLabel } from "@/i18n";
@@ -20,14 +20,13 @@ const { history, request, navigate, toast, view, historyInputs } = vi.hoisted(()
   historyInputs: [] as TranscriptHistoryItem[][],
 }));
 
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: request }));
 vi.mock("wouter", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wouter")>()),
   useLocation: () => ["/file", navigate],
 }));
-vi.mock("@/hooks/use-transcript-auto-refresh", () => ({ useTranscriptAutoRefresh: () => ({ isWsConnected: true }) }));
 vi.mock("@/hooks/use-transcript-history-panel-state", () => ({
   useTranscriptHistoryPanelState: () => ({
     debouncedSearch: "",
@@ -38,7 +37,6 @@ vi.mock("@/hooks/use-transcript-history-panel-state", () => ({
   }),
 }));
 vi.mock("@/hooks/use-transcript-history-query", () => ({
-  transcriptHistoryQueryKey: () => ["/api/transcripts", { type: "file" }],
   useTranscriptHistoryQuery: () => ({
     items: view.replacement ?? history,
     total: (view.replacement ?? history).length,
@@ -84,7 +82,7 @@ function mount(item: Partial<TranscriptHistoryItem>, settings: Partial<SettingsR
     </QueryClientProvider>
   );
   const rendered = render(content());
-  return { ...rendered, refresh: () => rendered.rerender(content()) };
+  return { ...rendered, client, refresh: () => rendered.rerender(content()) };
 }
 
 describe("File transcription recovery", () => {
@@ -185,6 +183,45 @@ describe("File transcription recovery", () => {
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
     await waitFor(() => expect(json).toHaveBeenCalled());
     expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("keeps rejected deletes and evicts only confirmed history and search results", async () => {
+    toast.mockClear();
+    const { client } = mount({ id: "history:1", title: "Test.wav", status: "completed" });
+    const detail = ["/api/transcripts", "history:1"];
+    const files = ["/api/transcripts", { type: "file", q: "test", infinite: true }];
+    const other = ["/api/transcripts", { type: "youtube", q: "test" }];
+    const search = ["/api/transcripts", { q: "test", limit: 5 }];
+    for (const key of [detail, files, other, search]) client.setQueryData(key, "cached");
+    const button = screen.getByRole("button", { name: "Delete transcript Test.wav" });
+    request.mockResolvedValueOnce(Response.json({ success: false, message: "Still busy" }));
+    fireEvent.click(button);
+    expect(request).not.toHaveBeenCalled();
+    act(() => {
+      button.click();
+      button.click();
+    });
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Delete failed", description: "Still busy" }),
+      ),
+    );
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      "/api/transcripts/history%3A1",
+      { method: "DELETE", credentials: "include" },
+      15_000,
+    );
+    expect(client.getQueryData(detail)).toBe("cached");
+    expect(client.getQueryState(files)?.isInvalidated).toBe(false);
+
+    request.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(client.getQueryData(detail)).toBeUndefined());
+    expect(client.getQueryState(files)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(search)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(other)?.isInvalidated).toBe(false);
   });
 
   it("refreshes file history once for one admitted upload", async () => {

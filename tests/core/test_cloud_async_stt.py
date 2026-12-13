@@ -930,6 +930,38 @@ def test_openai_payload_uses_text_fallback():
     )
 
 
+def test_plain_openai_result_does_not_walk_word_or_segment_arrays():
+    class UnneededWords(list):
+        def __iter__(self):
+            raise AssertionError("plain transcripts must not scan word metadata")
+
+    payload = {"text": "fertig", "words": UnneededWords([{}]), "segments": UnneededWords([{}])}
+    assert openai_transcript_payload_to_text(payload, prefer_speaker_labels=False) == "fertig"
+
+
+def test_speaker_blocks_preserve_numeric_zero_and_unlabeled_text_between_turns():
+    words = [
+        {"word": "Eins", "speaker": 0},
+        {"word": "zwei", "speaker": "0"},
+        None,
+        {"text": "Ohne Label"},
+        {"text": "Drei", "speaker_id": 8},
+        {"text": "Vier", "speaker": 0},
+    ]
+    assert openai_transcript_payload_to_text({"words": words}, prefer_speaker_labels=True) == (
+        "[Speaker 1]: Eins zwei\n\nOhne Label\n\n[Speaker 2]: Drei\n\n[Speaker 1]: Vier"
+    )
+
+
+def test_speechmatics_ignores_invalid_first_alternative_without_picking_a_lower_ranked_word():
+    results = [
+        {"type": "word", "alternatives": [None, {"content": "wrong"}]},
+        {"type": "word", "alternatives": [{"content": "Ja"}]},
+        {"type": "punctuation", "alternatives": [{"content": "!"}]},
+    ]
+    assert speechmatics_transcript_payload_to_text({"results": results}, prefer_speaker_labels=False) == "Ja!"
+
+
 @pytest.mark.asyncio
 async def test_openai_batch_requests_word_timestamps_for_local_speaker_alignment():
     class Response:

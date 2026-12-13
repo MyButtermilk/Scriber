@@ -11,15 +11,19 @@ from uuid import uuid4
 from src.api.meeting_capture_routes import MeetingCaptureOutcome, MeetingStartCommand
 from src.api.meeting_readiness_routes import MeetingDeviceTestCommand, MeetingReadinessOutcome
 from src.core.rest_contracts import REST_API_VERSION
-from src.core.ws_contracts import meeting_live_status_event, meeting_state_event
+from src.core.ws_contracts import meeting_state_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict
 from src.data.meeting_store import MeetingConflict, MeetingNotFound
 from src.meeting_capture import MeetingDeviceLevelProbe
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.web_api_meeting_helpers import (
+    _commit_meeting_recording,
     _MeetingCaptureCleanupIncomplete,
     _MeetingCaptureOwnership,
     _MeetingCaptureSetupError,
+    _publish_meeting_recording,
+    _start_meeting_recorder,
+    _update_meeting_capture_metadata,
 )
 
 
@@ -668,33 +672,14 @@ class _WebApiMeetingCaptureMixin:
 
                 ipc_payload = command.native_payload(meeting_id=str(meeting["id"]))
                 async with ownership.setup_lock:
-                    if ownership.loss_requested:
-                        raise _MeetingCaptureSetupError(
-                            status=503,
-                            code="audio_admission_lost",
-                            message="Native audio ownership changed before Meeting capture started.",
-                        )
+                    ownership.check_admission("before Meeting capture started")
                     await self._pause_idle_mic_prewarm_for_capture()
-                    response, pending_cancel = await await_with_delayed_cancellation(
-                        asyncio.to_thread(
-                            _wa().call_shell_ipc,
-                            "audioMeetingStart",
-                            ipc_payload,
-                            timeout_seconds=4.0,
-                        )
+                    response, native_payload, pending_cancel = await ownership.request_native_capture(
+                        "audioMeetingStart", ipc_payload
                     )
-                    native_payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
-                    if response.get("success"):
-                        ownership.native_capture_started = True
-                        ownership.capture_id = str(native_payload.get("captureId") or "")
                 if pending_cancel is not None:
                     raise pending_cancel
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed during Meeting capture start.",
-                    )
+                ownership.check_admission("during Meeting capture start")
                 if not response.get("success"):
                     raise _MeetingCaptureSetupError(
                         status=503,
@@ -703,79 +688,24 @@ class _WebApiMeetingCaptureMixin:
                     )
 
                 ownership.capture_id, native_sources = _wa()._validated_meeting_native_capture_payload(native_payload)
-                live_preview_ref: dict[str, Any] = {"transcriber": None}
                 async with ownership.setup_lock:
-                    if ownership.loss_requested:
-                        raise _MeetingCaptureSetupError(
-                            status=503,
-                            code="audio_admission_lost",
-                            message="Native audio ownership changed before Meeting persistence started.",
-                        )
-                    recorder = _wa().MeetingAudioRecorder(
-                        meeting["id"],
-                        _wa().data_dir() / "meetings",
-                        self._meeting_store,
-                        sample_rate=int(native_payload.get("sampleRate") or 16_000),
-                        on_pcm=lambda source, pcm, _header: self.on_meeting_pcm(
-                            meeting["id"],
-                            live_preview_ref["transcriber"],
-                            source,
-                            pcm,
-                        ),
-                        on_checkpoint=lambda checkpoint: self.on_meeting_checkpoint(meeting["id"], checkpoint),
+                    ownership.check_admission("before Meeting persistence started")
+                    callbacks = _start_meeting_recorder(
+                        self, ownership, native_payload, native_sources, operation="start"
                     )
-                    ownership.recorder = recorder
-                    try:
-                        recorder.start(native_sources)
-                    except Exception as exc:
-                        raise _MeetingCaptureSetupError(
-                            status=503,
-                            code="frame_recorder_start_failed",
-                            message=f"Meeting audio persistence could not start ({type(exc).__name__}).",
-                        ) from exc
-                    self._meeting_recorders[meeting["id"]] = recorder
-                if ownership.loss_requested:
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed after Meeting persistence started.",
-                    )
-                timeline_started_at_utc = _wa().datetime.now(UTC).isoformat()
+                ownership.check_admission("after Meeting persistence started")
+                started_at = _wa().datetime.now(UTC).isoformat()
+                degraded = await callbacks.attach_preview(ownership, meeting, stage="Meeting")
 
-                # Durable local capture is authoritative. Live transcription is
-                # best-effort and never gates audio already being persisted.
-                live_preview, live_preview_degraded = await _wa()._start_meeting_live_preview_best_effort(
-                    self,
+                capture_metadata = {"sources": [str(item["source"]) for item in native_sources]}
+                _update_meeting_capture_metadata(
+                    capture_metadata,
                     meeting,
-                )
-                if not await _wa()._adopt_meeting_live_preview(self, ownership, live_preview):
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed during Meeting preview setup.",
-                    )
-                live_preview_ref["transcriber"] = live_preview
-
-                capture_metadata = {
-                    key: native_payload[key]
-                    for key in (
-                        "captureId",
-                        "sampleRate",
-                        "frameDurationMs",
-                        "aecActive",
-                        "aecRequested",
-                    )
-                    if key in native_payload
-                }
-                capture_metadata["sources"] = [
-                    str(item.get("source")) for item in native_sources if isinstance(item, dict) and item.get("source")
-                ]
-                capture_metadata["timelineOffsetMs"] = 0
-                capture_metadata["timelineStartedAtUtc"] = timeline_started_at_utc
-                capture_metadata["livePreview"] = _wa()._meeting_live_preview_metadata(
-                    meeting,
-                    degraded=live_preview_degraded,
-                    error_code="live_stt_start_failed",
+                    native_payload,
+                    offset_ms=0,
+                    started_at=started_at,
+                    degraded=degraded,
+                    initial=True,
                 )
                 capture_metadata["captureStartLatencyMs"] = round(
                     (_wa().time.perf_counter() - request_started) * 1000.0, 1
@@ -792,50 +722,15 @@ class _WebApiMeetingCaptureMixin:
                     else "unavailable"
                 )
                 capture_metadata["deviceSelection"] = command.device_selection()
-                async with ownership.setup_lock:
-                    if ownership.loss_requested:
-                        raise _MeetingCaptureSetupError(
-                            status=503,
-                            code="audio_admission_lost",
-                            message="Native audio ownership changed before Meeting capture committed.",
-                        )
-                    recording, pending_cancel = await await_with_delayed_cancellation(
-                        asyncio.to_thread(
-                            self._meeting_store.transition,
-                            meeting["id"],
-                            "recording",
-                            error_code=("live_stt_start_failed" if live_preview_degraded else ""),
-                            error_message=(
-                                "Live transcription is unavailable. Durable local audio recording continues."
-                                if live_preview_degraded
-                                else ""
-                            ),
-                            capture_metadata=capture_metadata,
-                        )
-                    )
-                    if ownership.loss_requested:
-                        raise _MeetingCaptureSetupError(
-                            status=503,
-                            code="audio_admission_lost",
-                            message="Native audio ownership changed while Meeting capture committed.",
-                        )
-                if not await _wa()._mark_meeting_capture_durable_if_owned(self, ownership, meeting_claim):
-                    raise _MeetingCaptureSetupError(
-                        status=503,
-                        code="audio_admission_lost",
-                        message="Native audio ownership changed before Meeting capture became durable.",
-                    )
+                recording, pending_cancel = await _commit_meeting_recording(
+                    self, ownership, meeting_claim, capture_metadata, stage="Meeting capture", degraded=degraded
+                )
                 ownership.failure_state = "interrupted"
                 if pending_cancel is not None:
                     raise pending_cancel
-                self.start_meeting_capture_watchdog(
-                    meeting["id"],
-                    str(capture_metadata.get("captureId") or ""),
+                await _publish_meeting_recording(
+                    self, ownership.meeting_id, ownership.capture_id, recording, degraded=degraded
                 )
-                await self.broadcast(meeting_state_event(recording))
-                if live_preview_degraded:
-                    for source in ("microphone", "system"):
-                        await self.broadcast(meeting_live_status_event(meeting["id"], source, "degraded", 0))
                 return MeetingCaptureOutcome(
                     status=201,
                     payload={**recording, "apiVersion": REST_API_VERSION},

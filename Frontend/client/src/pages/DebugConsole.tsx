@@ -42,7 +42,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { TransitionTooltip } from "@/components/ui/transition-tooltip";
 import { RuntimeLogMessage } from "@/components/debug/RuntimeLogMessage";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { cn } from "@/lib/utils";
@@ -249,7 +249,6 @@ function postProcessingStatusLabel(item: PostProcessingDiagnostic | null | undef
 }
 
 export default function DebugConsole() {
-  const { toast } = useToast();
   const { formatDate, formatNumber, localeTag, t } = useI18n();
   const defaultDateFilter = useMemo(() => dateInputValue(new Date()), []);
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);

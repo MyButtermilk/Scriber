@@ -108,38 +108,15 @@ async def model_status(request: web.Request) -> web.Response:
 
     try:
 
-        def load_status() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-            from src.onnx_stt import get_model_info, get_model_status
+        def load_status() -> dict[str, Any] | None:
+            from src.onnx_stt import model_details
 
-            info = get_model_info(model_id)
-            if not info:
-                return None, None
-            return info, get_model_status(model_id, quantization=quantization)
+            return model_details(model_id, quantization)
 
-        info, status = await asyncio.to_thread(load_status)
-        if not info:
+        status = await asyncio.to_thread(load_status)
+        if status is None:
             return web.json_response({"message": "Unknown model"}, status=404)
-        assert status is not None
-
-        return web.json_response(
-            {
-                "id": model_id,
-                "name": info["name"],
-                "description": info["description"],
-                "languages": info["languages"],
-                "runtime": info.get("runtime", "onnx_asr"),
-                "hfRepo": info.get("hf_repo", ""),
-                "hfRepoByQuantization": info.get("hf_repo_by_quantization", {}),
-                "localDirName": info.get("local_dir_name", ""),
-                "sizeMb": info["size_mb"],
-                "sizeMbByQuantization": info.get("size_mb_by_quantization", {}),
-                "supportedQuantizations": info.get("supported_quantizations", ["int8", "fp32"]),
-                "downloaded": status["downloaded"],
-                "status": status["status"],
-                "progress": status["progress"],
-                "message": status["message"],
-            }
-        )
+        return web.json_response(status)
     except Exception as e:
         return web.json_response({"message": str(e)}, status=500)
 

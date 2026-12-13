@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
-import { apiRequest } from "@/lib/queryClient";
+import { apiJson } from "@/lib/api-json";
 import { youtubeOnlyCookieFile } from "@/lib/youtube-session";
 import { isTauriRuntime } from "@/lib/backend";
 
@@ -60,8 +60,8 @@ export function YouTubeSessionSettings({
   const queryClient = useQueryClient();
   const input = useRef<HTMLInputElement>(null);
   const pending = useRef(false);
-  const ownAttempt = useRef<{ id: number; recoveryKey?: string } | null>(null);
-  const ownBrowserAttempt = useRef<{ id: number; recoveryKey?: string } | null>(null);
+  const ownAttempt = useRef<{ source: "browser" | "login"; id: number; recoveryKey?: string } | null>(null);
+  const currentVideo = useRef(recoveryKey);
   const mounted = useRef(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -87,162 +87,98 @@ export function YouTubeSessionSettings({
     return () => {
       mounted.current = false;
       ownAttempt.current = null;
-      ownBrowserAttempt.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if (login.data?.state !== "connected") return;
-    void queryClient.invalidateQueries({ queryKey: sessionKey });
-    if (ownAttempt.current?.id !== login.data.attempt || ownAttempt.current.recoveryKey !== recoveryKey) return;
+    currentVideo.current = recoveryKey;
+    ownAttempt.current = null;
+  }, [recoveryKey]);
+
+  const loginId = login.data?.state === "connected" ? login.data.attempt : null;
+  const browserId = browserConnect.data?.state === "connected" ? browserConnect.data.attempt : null;
+  useEffect(() => {
+    if (loginId != null || browserId != null) void queryClient.invalidateQueries({ queryKey: sessionKey });
+  }, [loginId, browserId, queryClient]);
+  useEffect(() => {
+    const attempt = ownAttempt.current;
+    if (!attempt || attempt.recoveryKey !== recoveryKey) return;
+    if (attempt.source === "login") {
+      if (loginId !== attempt.id) return;
+    } else if (browserId !== attempt.id) {
+      // A session refresh may confirm the add-on before the next attempt poll.
+      if (!status.data?.connected) return;
+      void queryClient.invalidateQueries({ queryKey: browserConnectKey });
+    }
     ownAttempt.current = null;
     void focusAppWindowBestEffort();
     void onConnected?.();
-  }, [login.data, onConnected, queryClient, recoveryKey]);
+  }, [loginId, browserId, status.data?.connected, recoveryKey, queryClient, onConnected]);
 
-  useEffect(() => {
-    if (browserConnect.data?.state !== "connected") return;
-    void queryClient.invalidateQueries({ queryKey: sessionKey });
-    if (
-      ownBrowserAttempt.current?.id !== browserConnect.data.attempt ||
-      ownBrowserAttempt.current.recoveryKey !== recoveryKey
-    ) {
-      return;
-    }
-    ownBrowserAttempt.current = null;
-    void focusAppWindowBestEffort();
-    void onConnected?.();
-  }, [browserConnect.data, onConnected, queryClient, recoveryKey]);
-
-  useEffect(() => {
-    if (!status.data?.connected || !ownBrowserAttempt.current) return;
-    if (ownBrowserAttempt.current.recoveryKey !== recoveryKey) return;
-    ownBrowserAttempt.current = null;
-    void queryClient.invalidateQueries({ queryKey: browserConnectKey });
-    void focusAppWindowBestEffort();
-    void onConnected?.();
-  }, [status.data?.connected, onConnected, queryClient, recoveryKey]);
-
-  async function startBrowserConnect() {
+  const isCurrentVideo = () => mounted.current && currentVideo.current === recoveryKey;
+  async function runAction(failure: string, action: () => Promise<void>) {
     if (pending.current) return;
     pending.current = true;
     setSaving(true);
     setError("");
     try {
-      const response = await apiRequest(
+      await action();
+    } catch {
+      if (isCurrentVideo()) {
+        ownAttempt.current = null;
+        setError(failure);
+      }
+    } finally {
+      pending.current = false;
+      if (mounted.current) setSaving(false);
+    }
+  }
+
+  function startBrowserConnect() {
+    return runAction(t("Your browser could not be opened. Please try again."), async () => {
+      const result = await apiJson<BrowserConnectStatus>(
         "POST",
         browserConnectKey[0],
         videoUrl ? { url: videoUrl } : {},
       );
-      const result: BrowserConnectStatus = await response.json();
-      if (!mounted.current) return;
-      ownBrowserAttempt.current = { id: result.attempt, recoveryKey };
+      if (!isCurrentVideo()) return;
+      ownAttempt.current = { source: "browser", id: result.attempt, recoveryKey };
       queryClient.setQueryData(browserConnectKey, result);
-      if (result.url) {
-        await openExternalUrl(result.url);
-      }
-    } catch {
-      ownBrowserAttempt.current = null;
-      setError(t("Your browser could not be opened. Please try again."));
-    } finally {
-      pending.current = false;
-      setSaving(false);
-    }
+      if (result.url) await openExternalUrl(result.url);
+    });
   }
 
-  async function cancelBrowserConnect() {
-    if (pending.current) return;
-    pending.current = true;
-    ownBrowserAttempt.current = null;
-    setSaving(true);
-    setError("");
-    try {
-      const response = await apiRequest("DELETE", browserConnectKey[0]);
-      queryClient.setQueryData(browserConnectKey, await response.json());
-    } catch {
-      setError(t("Browser connection could not be cancelled. Please try again."));
-    } finally {
-      pending.current = false;
-      setSaving(false);
-    }
-  }
-
-  async function startLogin() {
-    if (pending.current) return;
-    pending.current = true;
-    setSaving(true);
-    setError("");
-    try {
-      const response = await apiRequest("POST", loginKey[0]);
-      const result: LoginStatus = await response.json();
-      if (!mounted.current) return;
-      ownAttempt.current = { id: result.attempt, recoveryKey };
+  function startLogin() {
+    return runAction(t("The sign-in window could not be opened. Please try again."), async () => {
+      const result = await apiJson<LoginStatus>("POST", loginKey[0]);
+      if (!isCurrentVideo()) return;
+      ownAttempt.current = { source: "login", id: result.attempt, recoveryKey };
       queryClient.setQueryData(loginKey, result);
-    } catch {
-      setError(t("The sign-in window could not be opened. Please try again."));
-    } finally {
-      pending.current = false;
-      setSaving(false);
-    }
+    });
   }
 
-  async function cancelLogin() {
-    if (pending.current) return;
-    pending.current = true;
-    ownAttempt.current = null;
-    setSaving(true);
-    setError("");
-    try {
-      const response = await apiRequest("DELETE", loginKey[0]);
-      queryClient.setQueryData(loginKey, await response.json());
-    } catch {
-      setError(t("Sign-in could not be cancelled. Please try again."));
-    } finally {
-      pending.current = false;
-      setSaving(false);
-    }
+  function clearSession(key: string[], failure: string) {
+    return runAction(failure, async () => {
+      ownAttempt.current = null;
+      queryClient.setQueryData(key, await apiJson("DELETE", key[0]));
+      if (key === sessionKey)
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: loginKey }),
+          queryClient.invalidateQueries({ queryKey: browserConnectKey }),
+        ]);
+    });
   }
 
-  async function importSession(event: ChangeEvent<HTMLInputElement>) {
+  function importSession(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file || pending.current) return;
-    pending.current = true;
-    setSaving(true);
-    setError("");
-    try {
+    if (!file) return;
+    return runAction(t("The YouTube sign-in file is invalid or could not be imported."), async () => {
       if (file.size > 64 * 1024) throw new Error("oversized");
-      const response = await apiRequest("POST", "/api/youtube/session", {
-        cookies: youtubeOnlyCookieFile(await file.text()),
-      });
-      queryClient.setQueryData(sessionKey, await response.json());
-      if (mounted.current) void onConnected?.();
-    } catch {
-      setError(t("The YouTube sign-in file is invalid or could not be imported."));
-    } finally {
-      pending.current = false;
-      setSaving(false);
-    }
-  }
-
-  async function disconnect() {
-    if (pending.current) return;
-    pending.current = true;
-    ownAttempt.current = null;
-    ownBrowserAttempt.current = null;
-    setSaving(true);
-    setError("");
-    try {
-      const response = await apiRequest("DELETE", "/api/youtube/session");
-      queryClient.setQueryData(sessionKey, await response.json());
-      await queryClient.invalidateQueries({ queryKey: loginKey });
-      await queryClient.invalidateQueries({ queryKey: browserConnectKey });
-    } catch {
-      setError(t("YouTube sign-in could not be cleared. Please try again."));
-    } finally {
-      pending.current = false;
-      setSaving(false);
-    }
+      const cookies = youtubeOnlyCookieFile(await file.text());
+      queryClient.setQueryData(sessionKey, await apiJson("POST", sessionKey[0], { cookies }));
+      if (isCurrentVideo()) void onConnected?.();
+    });
   }
 
   async function openExtensionStore() {
@@ -275,9 +211,7 @@ export function YouTubeSessionSettings({
         accept=".txt,text/plain"
         aria-label={t("YouTube sign-in file")}
         className="sr-only"
-        onChange={(event) => {
-          void importSession(event);
-        }}
+        onChange={importSession}
       />
       <div className="flex flex-wrap gap-2">
         {connectingBrowser ? (
@@ -285,21 +219,14 @@ export function YouTubeSessionSettings({
             variant="outline"
             size="sm"
             disabled={saving}
-            onClick={() => {
-              void cancelBrowserConnect();
-            }}
+            onClick={() =>
+              void clearSession(browserConnectKey, t("Browser connection could not be cancelled. Please try again."))
+            }
           >
             {t("Cancel browser connection")}
           </Button>
         ) : (
-          <Button
-            variant="default"
-            size="sm"
-            disabled={saving || signingIn}
-            onClick={() => {
-              void startBrowserConnect();
-            }}
-          >
+          <Button variant="default" size="sm" disabled={saving || signingIn} onClick={startBrowserConnect}>
             {t("Connect from browser")}
           </Button>
         )}
@@ -308,9 +235,7 @@ export function YouTubeSessionSettings({
             variant="ghost"
             size="sm"
             disabled={saving}
-            onClick={() => {
-              void disconnect();
-            }}
+            onClick={() => void clearSession(sessionKey, t("YouTube sign-in could not be cleared. Please try again."))}
           >
             {t("Clear YouTube sign-in")}
           </Button>
@@ -329,7 +254,9 @@ export function YouTubeSessionSettings({
       )}
       {browserConnect.data?.state === "timed_out" && (
         <p className="text-[12px] text-destructive" role="alert">
-          {t("Browser connection timed out. Make sure the Scriber add-on is installed and YouTube sign-in is allowed, then try again.")}
+          {t(
+            "Browser connection timed out. Make sure the Scriber add-on is installed and YouTube sign-in is allowed, then try again.",
+          )}
         </p>
       )}
       <Button asChild variant="link" size="sm" className="h-auto px-0">
@@ -348,7 +275,9 @@ export function YouTubeSessionSettings({
         </a>
       </Button>
       <p className="text-[12px] text-muted-foreground">
-        {t("Confirm the installation in Chrome, then allow YouTube sign-in once in the add-on. Future videos from inside Scriber can then connect with one click.")}
+        {t(
+          "Confirm the installation in Chrome, then allow YouTube sign-in once in the add-on. Future videos from inside Scriber can then connect with one click.",
+        )}
       </p>
       <details className="settings-disclosure text-[12px] text-muted-foreground">
         <summary>
@@ -367,21 +296,12 @@ export function YouTubeSessionSettings({
                 variant="outline"
                 size="sm"
                 disabled={saving}
-                onClick={() => {
-                  void cancelLogin();
-                }}
+                onClick={() => void clearSession(loginKey, t("Sign-in could not be cancelled. Please try again."))}
               >
                 {t("Cancel sign-in")}
               </Button>
             ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={saving || connectingBrowser}
-                onClick={() => {
-                  void startLogin();
-                }}
-              >
+              <Button variant="outline" size="sm" disabled={saving || connectingBrowser} onClick={startLogin}>
                 {t("Sign in to YouTube")}
               </Button>
             )}

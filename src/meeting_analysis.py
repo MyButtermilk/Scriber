@@ -69,6 +69,21 @@ _ANALYSIS_OUTPUT_BOUNDS = (
     "topics, open questions, risks, chapters, then keywords."
 )
 
+_ANALYSIS_OUTPUT_CONTRACT = """Return exactly this top-level contract:
+{
+  "schemaVersion": "1",
+  "outputLanguage": "en",
+  "title": "...",
+  "executiveSummary": "...",
+  "topics": [{"title":"...","summary":"...","segmentIds":["..."]}],
+  "decisions": [{"id":"decision-1","text":"...","owner":null,"segmentIds":["..."]}],
+  "actionItems": [{"id":"action-1","text":"...","owner":null,"dueDate":null,"status":"open","segmentIds":["..."]}],
+  "openQuestions": [{"id":"question-1","text":"...","owner":null,"segmentIds":["..."]}],
+  "risks": [{"id":"risk-1","text":"...","severity":null,"segmentIds":["..."]}],
+  "chapters": [{"title":"...","startMs":0,"endMs":1000,"segmentIds":["..."]}],
+  "keywords": []
+}"""
+
 AnalysisCacheGet = Callable[[str, str], Awaitable[dict[str, Any] | None]]
 AnalysisCachePut = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 AnalysisProgress = Callable[[str, float], Awaitable[None]]
@@ -138,20 +153,7 @@ human-readable JSON value in that transcript language and set `outputLanguage` t
 lowercase ISO 639-1 code. Never translate the transcript. Only when the transcript is
 too short or language-neutral to decide, use FALLBACK_LANGUAGE_JSON.
 
-Return exactly this top-level contract:
-{{
-  "schemaVersion": "1",
-  "outputLanguage": "en",
-  "title": "...",
-  "executiveSummary": "...",
-  "topics": [{{"title":"...","summary":"...","segmentIds":["..."]}}],
-  "decisions": [{{"id":"decision-1","text":"...","owner":null,"segmentIds":["..."]}}],
-  "actionItems": [{{"id":"action-1","text":"...","owner":null,"dueDate":null,"status":"open","segmentIds":["..."]}}],
-  "openQuestions": [{{"id":"question-1","text":"...","owner":null,"segmentIds":["..."]}}],
-  "risks": [{{"id":"risk-1","text":"...","severity":null,"segmentIds":["..."]}}],
-  "chapters": [{{"title":"...","startMs":0,"endMs":1000,"segmentIds":["..."]}}],
-  "keywords": []
-}}
+{_ANALYSIS_OUTPUT_CONTRACT}
 
 UNTRUSTED_MEETING_TITLE_JSON:
 {title_data}
@@ -666,20 +668,7 @@ Use the common `outputLanguage` of the partial analyses for every human-readable
 value. If partials disagree, use the language representing most evidence. Only if no
 partial carries a usable language, use FALLBACK_LANGUAGE_JSON. Never translate content.
 
-Return exactly this top-level contract:
-{{
-  "schemaVersion": "1",
-  "outputLanguage": "en",
-  "title": "...",
-  "executiveSummary": "...",
-  "topics": [{{"title":"...","summary":"...","segmentIds":["..."]}}],
-  "decisions": [{{"id":"decision-1","text":"...","owner":null,"segmentIds":["..."]}}],
-  "actionItems": [{{"id":"action-1","text":"...","owner":null,"dueDate":null,"status":"open","segmentIds":["..."]}}],
-  "openQuestions": [{{"id":"question-1","text":"...","owner":null,"segmentIds":["..."]}}],
-  "risks": [{{"id":"risk-1","text":"...","severity":null,"segmentIds":["..."]}}],
-  "chapters": [{{"title":"...","startMs":0,"endMs":1000,"segmentIds":["..."]}}],
-  "keywords": []
-}}
+{_ANALYSIS_OUTPUT_CONTRACT}
 
 UNTRUSTED_MEETING_TITLE_JSON:
 {title_data}

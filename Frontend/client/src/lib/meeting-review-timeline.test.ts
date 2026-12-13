@@ -4,7 +4,8 @@ import test from "node:test";
 import {
   activeReviewSegmentId,
   createReviewPlaybackLookup,
-  matchingReviewSegmentIds,
+  createReviewFilter,
+  indexReviewSegments,
   nextReviewMatchId,
   reviewTimeRangeBounds,
   reviewTimelinePositionPercent,
@@ -51,6 +52,8 @@ test("playback chooses the best canonical segment and leaves real gaps inactive"
   assert.equal(activeReviewSegmentId(segments, -1), null);
 });
 
+const filterReview = createReviewFilter("de-DE");
+
 test("review search applies speaker and time filters before wrapping through matches", () => {
   const reviewSegments: ReviewTimelineSegment[] = [
     { ...segments[1], id: "opening", speakerId: "speaker-a", startMs: 0, endMs: 800, text: "Launch plan" },
@@ -58,16 +61,19 @@ test("review search applies speaker and time filters before wrapping through mat
     { ...segments[2], id: "follow-up", speakerId: "speaker-b", startMs: 2_000, endMs: 2_600, text: "Budget follow-up" },
   ];
 
-  const matches = matchingReviewSegmentIds(reviewSegments, {
+  const matches = filterReview(reviewSegments, {
     query: "launch",
     speakerId: "speaker-b",
     fromMs: 500,
     toMs: 1_800,
   });
-  assert.deepEqual(matches, ["decision"]);
-  assert.equal(nextReviewMatchId(["opening", "decision"], "decision", 1), "opening");
-  assert.equal(nextReviewMatchId(["opening", "decision"], "opening", -1), "decision");
-  assert.equal(nextReviewMatchId([], null, 1), null);
+  assert.deepEqual(matches, [reviewSegments[1]]);
+  const firstTwo = reviewSegments.slice(0, 2);
+  assert.equal(nextReviewMatchId(firstTwo, 1, 1), "opening");
+  assert.equal(nextReviewMatchId(firstTwo, 0, -1), "decision");
+  assert.equal(nextReviewMatchId(firstTwo, -1, -1), "decision");
+  assert.equal(nextReviewMatchId(firstTwo, -1, 1), "opening");
+  assert.equal(nextReviewMatchId([], -1, 1), null);
   assert.deepEqual(reviewTimeRangeBounds("15-30"), { fromMs: 900_000, toMs: 1_800_000 });
   assert.deepEqual(reviewTimeRangeBounds("all"), { fromMs: null, toMs: null });
   assert.equal(reviewTimelinePositionPercent(30_000, 120_000), 25);
@@ -76,7 +82,7 @@ test("review search applies speaker and time filters before wrapping through mat
 });
 
 test("review search keeps live-only meeting text searchable before a canonical transcript exists", () => {
-  assert.deepEqual(matchingReviewSegmentIds([segments[0]], { query: "preview" }), ["live-preview"]);
+  assert.deepEqual(filterReview([segments[0]], { query: "preview" }), [segments[0]]);
 });
 
 test("single-pass review filtering preserves reference order and every filter combination", () => {
@@ -101,13 +107,53 @@ test("single-pass review filtering preserves reference order and every filter co
                 !normalized ||
                 row.text.toLocaleLowerCase().includes(normalized) ||
                 row.label.toLocaleLowerCase().includes(normalized),
-            )
-            .map((row) => row.id);
-          assert.deepEqual(matchingReviewSegmentIds(rows, { query, speakerId, fromMs, toMs }), expected);
+            );
+          assert.deepEqual(filterReview(rows, { query, speakerId, fromMs, toMs }), expected);
         }
       }
     }
   }
+});
+
+test("review filtering skips empty queries, folds each immutable segment once and respects locale", () => {
+  let reads = 0;
+  const row = {
+    ...segments[0],
+    get text() {
+      reads++;
+      return "İstanbul";
+    },
+  };
+  const rows = [row];
+  const filter = createReviewFilter("tr-TR");
+  assert.equal(filter(rows, { query: " " }), rows);
+  assert.deepEqual(filter(rows, { query: "istan", speakerId: "absent" }), []);
+  assert.equal(reads, 0);
+  assert.equal(filter(rows, { query: "iSTAN" })[0], row);
+  assert.equal(filter(rows, { query: "istanbul" })[0], row);
+  assert.equal(reads, 1);
+  assert.deepEqual(filter([{ ...row, text: "edited" }], { query: "istanbul" }), []);
+});
+
+test("speaker samples respect final takes, longest duration and first ties without losing segment times", () => {
+  const base = { ...segments[0], startMs: 0, durationMs: 1600 };
+  const final = { ...base, id: "first final", revision: "canonical" as const, endMs: 700, durationMs: 700 };
+  const rows = [
+    base,
+    { ...final, id: "short", endMs: 200, durationMs: 200 },
+    final,
+    { ...final, id: "tie" },
+    { ...final, id: "bad", speakerId: "other", startMs: 700 },
+    { ...base, id: "no speaker", speakerId: null, endMs: 4200 },
+  ];
+  const result = indexReviewSegments(rows, true);
+  assert.equal(result.speakerSamples.get("speaker-b"), final);
+  assert.equal(result.speakerSamples.size, 1);
+  assert.equal(result.transcriptEndMs, 4200);
+  assert.equal(result.segmentStarts.get("first final"), 0);
+  assert.equal(result.hasCanonicalTranscript, true);
+  assert.equal(indexReviewSegments(rows, false).speakerSamples.size, 0);
+  assert.equal(indexReviewSegments([base], true).hasCanonicalTranscript, false);
 });
 
 test("indexed playback preserves priorities, stable ties, end boundaries and backward seeks", () => {

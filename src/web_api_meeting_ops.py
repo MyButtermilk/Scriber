@@ -6,9 +6,9 @@ import asyncio
 import hmac
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from src.api.meeting_catalog_routes import MeetingCatalogOutcome, MeetingDetailQuery, MeetingListQuery
@@ -22,36 +22,78 @@ from src.core.rest_contracts import REST_API_VERSION
 from src.core.ws_contracts import meeting_import_progress_event, meeting_progress_event, meeting_state_event
 from src.data.meeting_import_store import InvalidMeetingImportTransition, MeetingImportConflict, MeetingImportStatus
 from src.data.meeting_store import InvalidMeetingTransition, MeetingConflict, MeetingCreate, MeetingNotFound
-from src.meeting_audio_retention import compact_ready_meeting_audio
+from src.meeting_audio_retention import compact_ready_meeting_audio, full_reprocess_metadata
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr
 from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
 from src.runtime.support_bundle import redact_text
 from src.web_api_meeting_helpers import _MeetingProcessingReservation
 
+if TYPE_CHECKING:
+    from src.data.meeting_import_store import MeetingImportStore
+    from src.data.meeting_store import MeetingStore
+    from src.speaker_diarization import SherpaOnnxDiarizer
+    from src.speaker_intelligence import WeSpeakerModel
+
 
 def _wa() -> Any:
     return sys.modules["src.web_api"]
 
 
+def _schedule_meeting_task(
+    loop: asyncio.AbstractEventLoop,
+    tasks: dict[str, asyncio.Task],
+    key: str,
+    operation: str,
+    worker: Callable[[str], Awaitable[Any]],
+    start_gate: asyncio.Event | None = None,
+) -> bool:
+    """Reserve one worker per key. A late callback must not remove its successor."""
+    existing = tasks.get(key)
+    if existing is not None and not existing.done():
+        return False
+
+    async def run() -> Any:
+        if start_gate is not None:
+            await start_gate.wait()
+        return await worker(key)
+
+    def forget(done: asyncio.Task) -> None:
+        if tasks.get(key) is done:
+            del tasks[key]
+
+    task = loop.create_task(run(), name=f"meeting-{operation}-{key[:8]}")
+    tasks[key] = task
+    task.add_done_callback(forget)
+    return True
+
+
 class _WebApiMeetingOpsMixin:
     """Meeting imports, cataloging, discard, reprocessing, retry finalization, and meeting analysis."""
+
+    if TYPE_CHECKING:
+        _loop: asyncio.AbstractEventLoop
+        _is_listening: bool
+        _is_stopping: bool
+        _meeting_tasks: dict[str, asyncio.Task]
+        _meeting_import_tasks: dict[str, asyncio.Task]
+        _meeting_store: MeetingStore
+        _meeting_import_store: MeetingImportStore
+        _speaker_model: WeSpeakerModel
+        _speaker_diarizer: SherpaOnnxDiarizer
+
+        async def broadcast(self, payload: dict[str, Any]) -> None: ...
+        async def _run_meeting_finalization(self, meeting_id: str) -> None: ...
+        @staticmethod
+        def _meeting_discard_workspace_path(meeting_id: str) -> Path: ...
+        async def _settle_discarded_meeting_workspace(self, meeting_id: str, *, meeting_root: Path) -> None: ...
 
     def schedule_meeting_import(self, import_id: str) -> bool:
         if getattr(self, "_shutting_down", False):
             return False
-        existing = self._meeting_import_tasks.get(import_id)
-        if existing is not None and not existing.done():
-            return False
-        task = self._loop.create_task(self._run_meeting_import(import_id), name=f"meeting-import-{import_id[:8]}")
-        self._meeting_import_tasks[import_id] = task
-
-        def forget(done: asyncio.Task, key: str = import_id) -> None:
-            if self._meeting_import_tasks.get(key) is done:
-                self._meeting_import_tasks.pop(key, None)
-
-        task.add_done_callback(forget)
-        return True
+        return _schedule_meeting_task(
+            self._loop, self._meeting_import_tasks, import_id, "import", self._run_meeting_import
+        )
 
     async def _broadcast_meeting_import(self, record: Any, progress: float, status: str) -> None:
         await self.broadcast(
@@ -268,7 +310,7 @@ class _WebApiMeetingOpsMixin:
                 )
                 _, stderr = await communicate_or_kill_on_cancel(process)
                 if process.returncode != 0 or not normalized_part.is_file():
-                    reason = classify_ffmpeg_stderr(stderr.decode("utf-8", errors="replace"))
+                    reason = classify_ffmpeg_stderr((stderr or b"").decode("utf-8", errors="replace"))
                     raise ValueError(f"Meeting audio could not be prepared ({reason}).")
                 await to_thread_cancellation_barrier(_wa().os.replace, normalized_part, normalized_path)
                 normalized_hash = await to_thread_cancellation_barrier(
@@ -531,60 +573,21 @@ class _WebApiMeetingOpsMixin:
             await self._broadcast_meeting_import(record, 1.0, "Meeting import failed")
 
     def schedule_meeting_finalization(self, meeting_id: str, *, start_gate: asyncio.Event | None = None) -> bool:
-        existing = self._meeting_tasks.get(meeting_id)
-        if existing is not None and not existing.done():
-            return False
-
-        async def run() -> None:
-            if start_gate is not None:
-                await start_gate.wait()
-            await self._run_meeting_finalization(meeting_id)
-
-        task = self._loop.create_task(
-            run(),
-            name=f"meeting-finalize-{meeting_id[:8]}",
+        return _schedule_meeting_task(
+            self._loop, self._meeting_tasks, meeting_id, "finalize", self._run_meeting_finalization, start_gate
         )
-        self._meeting_tasks[meeting_id] = task
-
-        def forget(done: asyncio.Task, key: str = meeting_id) -> None:
-            if self._meeting_tasks.get(key) is done:
-                self._meeting_tasks.pop(key, None)
-
-        task.add_done_callback(forget)
-        return True
 
     def schedule_meeting_analysis(self, meeting_id: str, *, start_gate: asyncio.Event | None = None) -> bool:
-        existing = self._meeting_tasks.get(meeting_id)
-        if existing is not None and not existing.done():
-            return False
-
-        async def run() -> None:
-            if start_gate is not None:
-                await start_gate.wait()
-            await self._run_meeting_analysis(meeting_id)
-
-        task = self._loop.create_task(run(), name=f"meeting-analyze-{meeting_id[:8]}")
-        self._meeting_tasks[meeting_id] = task
-
-        def forget(done: asyncio.Task, key: str = meeting_id) -> None:
-            if self._meeting_tasks.get(key) is done:
-                self._meeting_tasks.pop(key, None)
-
-        task.add_done_callback(forget)
-        return True
+        return _schedule_meeting_task(
+            self._loop, self._meeting_tasks, meeting_id, "analyze", self._run_meeting_analysis, start_gate
+        )
 
     def schedule_meeting_speaker_reprocessing(
         self, meeting_id: str, *, start_gate: asyncio.Event | None = None
     ) -> bool:
         """Reserve the per-Meeting worker lane for a local Voice rematch."""
 
-        existing = self._meeting_tasks.get(meeting_id)
-        if existing is not None and not existing.done():
-            return False
-
-        async def run() -> dict[str, Any]:
-            if start_gate is not None:
-                await start_gate.wait()
+        async def run(meeting_id: str) -> dict[str, Any]:
             try:
                 return await self._run_meeting_speaker_reprocessing(meeting_id)
             except asyncio.CancelledError:
@@ -596,15 +599,7 @@ class _WebApiMeetingOpsMixin:
                     "errorCode": type(exc).__name__,
                 }
 
-        task = self._loop.create_task(run(), name=f"meeting-speaker-refresh-{meeting_id[:8]}")
-        self._meeting_tasks[meeting_id] = task
-
-        def forget(done: asyncio.Task, key: str = meeting_id) -> None:
-            if self._meeting_tasks.get(key) is done:
-                self._meeting_tasks.pop(key, None)
-
-        task.add_done_callback(forget)
-        return True
+        return _schedule_meeting_task(self._loop, self._meeting_tasks, meeting_id, "speaker-refresh", run, start_gate)
 
     async def _run_meeting_speaker_reprocessing(self, meeting_id: str) -> dict[str, Any]:
         from src.summarization import generate_text_with_model
@@ -1031,12 +1026,9 @@ class _WebApiMeetingOpsMixin:
                         payload={"message": readiness_error},
                     )
                 current_provider = str(current.get("finalProvider") or "").strip().lower()
-                capture_metadata = current.get("captureMetadata")
-                is_full_reprocess = bool(
-                    isinstance(capture_metadata, dict) and capture_metadata.get("reprocessKind") == "full_transcript"
-                )
-                if is_full_reprocess:
-                    previous_reprocess_final_model = str(capture_metadata.get("reprocessFinalModel") or "").strip()
+                reprocess = full_reprocess_metadata(current)
+                if reprocess:
+                    previous_reprocess_final_model = str(reprocess.get("reprocessFinalModel") or "").strip()
                 retry_final_model = (
                     previous_reprocess_final_model
                     if requested_final_provider == current_provider and previous_reprocess_final_model is not None
@@ -1048,7 +1040,7 @@ class _WebApiMeetingOpsMixin:
                 )
                 if provider_duration_limit is not None:
                     durable_timeline_ms = 0
-                    if is_full_reprocess:
+                    if reprocess:
                         retained_assets = await asyncio.to_thread(self._meeting_store.audio_assets, meeting_id)
                         _, durable_timeline_ms = await asyncio.to_thread(
                             _wa()._meeting_retranscription_audio,
@@ -1057,22 +1049,8 @@ class _WebApiMeetingOpsMixin:
                             {a["kind"]: a for a in retained_assets},
                         )
                     if not durable_timeline_ms:
-                        durable_timeline_ms = max(
-                            await asyncio.to_thread(
-                                self._meeting_store.next_audio_offset_ms,
-                                meeting_id,
-                                "microphone",
-                            ),
-                            await asyncio.to_thread(
-                                self._meeting_store.next_audio_offset_ms,
-                                meeting_id,
-                                "mic_clean",
-                            ),
-                            await asyncio.to_thread(
-                                self._meeting_store.next_audio_offset_ms,
-                                meeting_id,
-                                "system",
-                            ),
+                        durable_timeline_ms = await asyncio.to_thread(
+                            self._meeting_store.next_audio_offset_ms, meeting_id
                         )
                     if durable_timeline_ms > provider_duration_limit * 1_000:
                         return MeetingProcessingOutcome(
@@ -1259,7 +1237,7 @@ class _WebApiMeetingOpsMixin:
                         _wa().logger.exception("Meeting analysis reservation could not be rolled back")
 
     async def _run_meeting_analysis(self, meeting_id: str) -> None:
-        from src.meeting_analysis import MEETING_ANALYSIS_SCHEMA_VERSION, analyze_meeting
+        from src.meeting_finalizer import MeetingFinalizer
         from src.summarization import generate_meeting_analysis_text
 
         try:
@@ -1270,27 +1248,6 @@ class _WebApiMeetingOpsMixin:
             await self.broadcast(
                 meeting_progress_event(meeting_id, "analysis", 0.1, "Regenerating cited meeting analysis")
             )
-
-            async def cache_get(stage: str, digest: str) -> dict[str, Any] | None:
-                return await asyncio.to_thread(
-                    self._meeting_store.get_analysis_chunk,
-                    meeting_id,
-                    stage=stage,
-                    input_sha256=digest,
-                    model=detail["analysisModel"],
-                    schema_version=MEETING_ANALYSIS_SCHEMA_VERSION,
-                )
-
-            async def cache_put(stage: str, digest: str, payload: dict[str, Any]) -> None:
-                await asyncio.to_thread(
-                    self._meeting_store.put_analysis_chunk,
-                    meeting_id,
-                    stage=stage,
-                    input_sha256=digest,
-                    model=detail["analysisModel"],
-                    schema_version=MEETING_ANALYSIS_SCHEMA_VERSION,
-                    payload=payload,
-                )
 
             async def analysis_progress(status: str, fraction: float) -> None:
                 published_progress = 0.1 + 0.85 * fraction
@@ -1347,31 +1304,14 @@ class _WebApiMeetingOpsMixin:
                     on_fallback=fallback_notice,
                 )
 
-            payload = await analyze_meeting(
-                detail["title"],
+            ready = await MeetingFinalizer.analyze_and_publish(
+                self._meeting_store,
+                detail,
                 canonical,
                 detail["notes"],
-                model=detail["analysisModel"],
                 generate=generate_analysis_text,
-                cache_get=cache_get,
-                cache_put=cache_put,
                 on_progress=analysis_progress,
-                fallback_language=str(detail.get("language") or ""),
             )
-            await asyncio.to_thread(
-                self._meeting_store.save_output,
-                meeting_id,
-                kind="analysis",
-                schema_version="1",
-                payload=payload,
-                transcript_revision="canonical",
-                provider=detail["analysisModel"],
-            )
-            refreshed_detail = await asyncio.to_thread(self._meeting_store.detail, meeting_id)
-            from src.meeting_finalizer import MeetingFinalizer
-
-            await asyncio.to_thread(MeetingFinalizer._publish_global_transcript, detail, refreshed_detail, payload)
-            ready = await asyncio.to_thread(self._meeting_store.transition, meeting_id, "ready")
             await to_thread_cancellation_barrier(
                 compact_ready_meeting_audio, self._meeting_store, _wa().data_dir() / "meetings", meeting_id
             )

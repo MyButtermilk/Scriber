@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import struct
 import tempfile
 import wave
 from contextlib import suppress
-from typing import IO, BinaryIO
+from typing import IO
+
+from src.runtime.cancellation import to_thread_cancellation_barrier
 
 _COPY_CHUNK_BYTES = 1024 * 1024
 SPOOL_MEMORY_LIMIT_BYTES = 10 * 1024 * 1024
@@ -29,7 +30,7 @@ def create_pcm_spool(*, reserve_wav_header: bool = False) -> tempfile.SpooledTem
     return spool
 
 
-def close_pcm_spool(audio_stream: BinaryIO | None) -> None:
+def close_pcm_spool(audio_stream: IO[bytes] | None) -> None:
     """Best-effort deterministic cleanup for processor-owned PCM spools."""
     if audio_stream is None:
         return
@@ -38,26 +39,43 @@ def close_pcm_spool(audio_stream: BinaryIO | None) -> None:
 
 
 async def append_pcm_frame(
-    audio_stream: BinaryIO,
+    audio_stream: IO[bytes],
     current_size: int,
     audio: bytes,
+    *,
+    reserved_wav_header: bool = False,
 ) -> int:
     """Append a frame without copying the full memory spool on the event loop."""
-    if not audio:
-        return max(0, int(current_size))
-
     size = max(0, int(current_size))
+    if not audio:
+        return size
+
     next_size = size + len(audio)
-    if size <= SPOOL_MEMORY_LIMIT_BYTES < next_size:
+    limit = SPOOL_MEMORY_LIMIT_BYTES - (WAV_PCM16_HEADER_BYTES if reserved_wav_header else 0)
+    if size <= limit < next_size:
         rollover = getattr(audio_stream, "rollover", None)
         if callable(rollover):
-            await asyncio.to_thread(rollover)
+            await to_thread_cancellation_barrier(rollover)
     audio_stream.write(audio)
     return next_size
 
 
+async def finalize_reserved_wav(audio_stream: IO[bytes], sample_rate: int, channels: int, pcm_size: int) -> IO[bytes]:
+    """Patch the header in place. Keep disk access off the loop and finish before cleanup."""
+
+    def patch_header() -> None:
+        pcm_stream_to_wav(audio_stream, sample_rate, channels, reserved_wav_header=True, pcm_size=pcm_size)
+
+    # SpooledTemporaryFile has no backing file name until rollover (including via fileno()).
+    if isinstance(audio_stream, tempfile.SpooledTemporaryFile) and audio_stream.name is None:
+        patch_header()
+    else:
+        await to_thread_cancellation_barrier(patch_header)
+    return audio_stream
+
+
 def pcm_stream_to_wav(
-    audio_stream: BinaryIO,
+    audio_stream: IO[bytes],
     sample_rate: int,
     channels: int,
     *,

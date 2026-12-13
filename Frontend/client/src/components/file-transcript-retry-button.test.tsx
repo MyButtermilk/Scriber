@@ -10,7 +10,7 @@ const { navigate, toast } = vi.hoisted(() => ({ navigate: vi.fn(), toast: vi.fn(
 
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/file-upload-store", () => ({ startFileUploadBatch: vi.fn() }));
 vi.mock("wouter", () => ({ useLocation: () => ["/file", navigate] }));
 

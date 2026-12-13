@@ -37,10 +37,36 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _checkpoint_rows(conn: sqlite3.Connection, meeting_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT id,meeting_id,sequence,cutoff_ms,segment_count,sources_json,frontiers_json,
+                  commit_ordinal,
+                  snapshot_sha256,created_at,updated_at
+           FROM meeting_transcript_checkpoints WHERE meeting_id=?
+           ORDER BY sequence""",
+        (meeting_id,),
+    ).fetchall()
+
+
+def _audio_asset_rows(conn: sqlite3.Connection, meeting_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM meeting_audio_assets WHERE meeting_id=? ORDER BY created_at,kind", (meeting_id,)
+    ).fetchall()
+
+
+def _audio_gap_rows(conn: sqlite3.Connection, meeting_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT id,meeting_id AS meetingId,source,started_at_ms AS startedAtMs,
+                  ended_at_ms AS endedAtMs,reason,created_at AS createdAt
+           FROM meeting_audio_gaps WHERE meeting_id=? ORDER BY started_at_ms,id""",
+        (meeting_id,),
+    ).fetchall()
+
+
 class _MeetingStoreAudioMixin:
     if TYPE_CHECKING:
 
-        def _connect(self) -> sqlite3.Connection: ...
+        def _connect(self, meeting_id: str | None = None) -> sqlite3.Connection: ...
 
         def get(self, meeting_id: str) -> dict[str, Any]: ...
 
@@ -97,7 +123,7 @@ class _MeetingStoreAudioMixin:
         _allow_legacy_path: bool = False,
     ) -> dict[str, Any]:
         """Reserve an immutable chunk identity before publishing its final name."""
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         if source not in {"microphone", "system", "mic_clean"}:
             raise ValueError("Invalid meeting audio source.")
         sequence = int(sequence)
@@ -116,7 +142,7 @@ class _MeetingStoreAudioMixin:
             raise ValueError("Meeting audio chunk requires a SHA-256 digest.")
         now = _utc_now()
         chunk_id = uuid4().hex
-        with db._get_connection() as conn:
+        with conn:
             try:
                 conn.execute(
                     """INSERT INTO meeting_audio_chunks
@@ -410,9 +436,9 @@ class _MeetingStoreAudioMixin:
         expected_sha256: str = "",
     ) -> dict[str, Any]:
         """Atomically complete a prepared row and its transcript checkpoint."""
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         now = _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             row = conn.execute(
                 """SELECT * FROM meeting_audio_chunks
                    WHERE meeting_id=? AND source=? AND sequence=?""",
@@ -463,21 +489,9 @@ class _MeetingStoreAudioMixin:
             "createdAt": row["created_at"],
         }
 
-    def _transcript_checkpoints_conn(self, conn: sqlite3.Connection, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        rows = conn.execute(
-            """SELECT id,meeting_id,sequence,cutoff_ms,segment_count,sources_json,frontiers_json,
-                      commit_ordinal,
-                      snapshot_sha256,created_at,updated_at
-               FROM meeting_transcript_checkpoints WHERE meeting_id=?
-               ORDER BY sequence""",
-            (meeting_id,),
-        ).fetchall()
-        return [self._checkpoint_dict(row) for row in rows]
-
     def transcript_checkpoints(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
         """Return redacted checkpoint metadata; transcript snapshot text stays internal."""
-        self.get(meeting_id)
-        return self._transcript_checkpoints_conn(db._get_connection(), meeting_id)
+        return [self._checkpoint_dict(row) for row in _checkpoint_rows(self._connect(meeting_id), meeting_id)]
 
     @staticmethod
     def _checkpoint_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -687,7 +701,7 @@ class _MeetingStoreAudioMixin:
             source, raw_sequence = match.groups()
             sequence = int(raw_sequence)
             try:
-                self.get(meeting_id)
+                self._connect(meeting_id)
             except MeetingNotFound:
                 self._quarantine_audio_file(final_path)
                 result["quarantined"] += 1
@@ -740,7 +754,7 @@ class _MeetingStoreAudioMixin:
         track_manifest_version: int = AUDIO_ASSET_TRACK_MANIFEST_VERSION,
         equality_verified: bool = False,
     ) -> dict[str, Any]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         kind = str(kind or "").strip()
         relative_path = str(relative_path or "").strip().replace("\\", "/")
         codec = str(codec or "").strip().lower()
@@ -783,7 +797,7 @@ class _MeetingStoreAudioMixin:
         if equality_verified and not all(item["equalityVerified"] for item in manifest):
             raise ValueError("Meeting audio asset equality requires every track to be verified.")
         asset_id, now = uuid4().hex, _utc_now()
-        with db._get_connection() as conn:
+        with conn:
             conn.execute(
                 """INSERT INTO meeting_audio_assets
                    (id,meeting_id,kind,relative_path,codec,sample_rate,channels,duration_ms,
@@ -938,14 +952,10 @@ class _MeetingStoreAudioMixin:
         }
 
     def _audio_assets_conn(self, conn: sqlite3.Connection, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        rows = conn.execute(
-            "SELECT * FROM meeting_audio_assets WHERE meeting_id=? ORDER BY created_at,kind", (meeting_id,)
-        ).fetchall()
-        return [self._audio_asset_from_row(row) for row in rows]
+        return [self._audio_asset_from_row(row) for row in _audio_asset_rows(conn, meeting_id)]
 
     def audio_assets(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        return self._audio_assets_conn(db._get_connection(), meeting_id)
+        return self._audio_assets_conn(self._connect(meeting_id), meeting_id)
 
     def ready_meetings_with_audio_mix(self) -> builtins.list[str]:
         rows = db._get_connection().execute(
@@ -1090,22 +1100,25 @@ class _MeetingStoreAudioMixin:
         )
         return int(row[0])
 
-    def next_audio_offset_ms(self, meeting_id: str, source: str) -> int:
-        conn = db._get_connection()
-        chunk_end = int(
-            conn.execute(
-                """SELECT COALESCE(MAX(ended_at_ms), 0) FROM meeting_audio_chunks
-               WHERE meeting_id = ? AND source = ? AND state='complete'""",
+    def next_audio_offset_ms(self, meeting_id: str, source: str | None = None) -> int:
+        """Read the durable timeline end for one track or all capture tracks in one snapshot."""
+        row = (
+            db._get_connection()
+            .execute(
+                """
+            SELECT COALESCE(MAX(end_ms), 0) FROM (
+                SELECT MAX(ended_at_ms) AS end_ms FROM meeting_audio_chunks
+                WHERE meeting_id = ?1 AND state = 'complete' AND (?2 IS NULL OR source = ?2)
+                UNION ALL
+                SELECT MAX(ended_at_ms) FROM meeting_audio_gaps
+                WHERE meeting_id = ?1 AND (?2 IS NULL OR source IN (?2, 'all'))
+            )
+            """,
                 (meeting_id, source),
-            ).fetchone()[0]
+            )
+            .fetchone()
         )
-        gap_end = int(
-            conn.execute(
-                "SELECT COALESCE(MAX(ended_at_ms), 0) FROM meeting_audio_gaps WHERE meeting_id = ? AND source IN (?, 'all')",
-                (meeting_id, source),
-            ).fetchone()[0]
-        )
-        return max(chunk_end, gap_end)
+        return int(row[0])
 
     def add_audio_gap(
         self,
@@ -1116,14 +1129,14 @@ class _MeetingStoreAudioMixin:
         ended_at_ms: int,
         reason: str,
     ) -> dict[str, Any]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         if source not in {"microphone", "system", "mic_clean", "all"}:
             raise ValueError("Invalid meeting gap source.")
         gap_id = uuid4().hex
         now = _utc_now()
         start = max(0, int(started_at_ms))
         end = max(start, int(ended_at_ms))
-        with db._get_connection() as conn:
+        with conn:
             conn.execute(
                 "INSERT INTO meeting_audio_gaps(id,meeting_id,source,started_at_ms,ended_at_ms,reason,created_at) VALUES (?,?,?,?,?,?,?)",
                 (gap_id, meeting_id, source, start, end, reason[:80], now),
@@ -1139,39 +1152,19 @@ class _MeetingStoreAudioMixin:
             "createdAt": now,
         }
 
-    def _audio_gaps_conn(self, conn: sqlite3.Connection, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        rows = conn.execute(
-            "SELECT * FROM meeting_audio_gaps WHERE meeting_id = ? ORDER BY started_at_ms, id", (meeting_id,)
-        ).fetchall()
-        return [
-            {
-                "id": row["id"],
-                "meetingId": row["meeting_id"],
-                "source": row["source"],
-                "startedAtMs": row["started_at_ms"],
-                "endedAtMs": row["ended_at_ms"],
-                "reason": row["reason"],
-                "createdAt": row["created_at"],
-            }
-            for row in rows
-        ]
-
     def audio_gaps(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        return self._audio_gaps_conn(db._get_connection(), meeting_id)
+        return [dict(row) for row in _audio_gap_rows(self._connect(meeting_id), meeting_id)]
 
     def audio_chunks(self, meeting_id: str, source: str | None = None) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         params: tuple[Any, ...] = (meeting_id,)
         where = "meeting_id = ? AND state = 'complete'"
         if source:
             where += " AND source = ?"
             params = (meeting_id, source)
-        rows = (
-            db._get_connection()
-            .execute(f"SELECT * FROM meeting_audio_chunks WHERE {where} ORDER BY source, sequence", params)
-            .fetchall()
-        )
+        rows = conn.execute(
+            f"SELECT * FROM meeting_audio_chunks WHERE {where} ORDER BY source, sequence", params
+        ).fetchall()
         return [
             {
                 "id": row["id"],
@@ -1189,8 +1182,7 @@ class _MeetingStoreAudioMixin:
         ]
 
     def quarantine_audio_chunk(self, meeting_id: str, chunk_id: str, *, reason: str) -> None:
-        self.get(meeting_id)
-        with db._get_connection() as conn:
+        with self._connect(meeting_id) as conn:
             row = conn.execute(
                 "SELECT source,started_at_ms,ended_at_ms FROM meeting_audio_chunks WHERE meeting_id=? AND id=?",
                 (meeting_id, chunk_id),

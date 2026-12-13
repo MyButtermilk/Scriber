@@ -10,6 +10,56 @@ from src.core.provider_errors import (
 )
 
 
+@pytest.mark.parametrize("provider", ["gladia_async", "openai_async", "deepgram_async", "speechmatics", "meta_stt"])
+def test_explicit_provider_is_not_replaced_by_a_different_name_in_error_text(provider):
+    failure = provider_user_error(provider, "API key is missing, consider Soniox instead")
+    assert failure.provider == provider
+    assert failure.code == "missing_api_key"
+    assert "Soniox" not in failure.message
+
+
+def test_transport_parses_the_response_document_once_and_hides_private_fields(monkeypatch):
+    body = json.dumps({"error": {"code": "rate_limit_error", "message": "too many requests, private-dictation"}})
+    loads = json.loads
+    parsed = []
+
+    def record(raw, *args, **kwargs):
+        parsed.append(raw)
+        return loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", record)
+    failure = provider_transport_error("openrouter_stt", "upload", status=429, response_body=body.encode())
+    assert parsed.count(body) == 1
+    assert failure.code == "rate_limit_error"
+    assert failure.reason == "rate_limited"
+    assert "private-dictation" not in repr(failure.diagnostic_metadata())
+
+
+@pytest.mark.parametrize(
+    ("provider", "message", "expected_code", "category"),
+    [
+        ("soniox", {"status": 401, "details": [{"StatusCode": 429}]}, "429", ErrorCategory.PROVIDER_LIMIT),
+        ("assembly_ai", {"status": 401, "nested": {"status": 429}}, "401", ErrorCategory.AUTH_INVALID),
+        (
+            "Deepgram",
+            {"type": "unknown", "items": [{"Err_Code": "DATA-0000"}]},
+            "DATA-0000",
+            ErrorCategory.AUDIO_INVALID,
+        ),
+        (
+            "azure-mai",
+            {"details": {"code": "ServiceUnavailable", "status": "503"}},
+            "ServiceUnavailable",
+            ErrorCategory.TRANSIENT_PROVIDER,
+        ),
+    ],
+)
+def test_nested_provider_fields_keep_priority(provider, message, expected_code, category):
+    failure = provider_user_error(provider, json.dumps(message))
+    assert failure.code == expected_code
+    assert failure.category is category
+
+
 def test_soniox_realtime_model_error_points_to_v5():
     info = provider_user_error(
         "soniox",
@@ -143,12 +193,37 @@ def test_deepgram_data_close_code_is_audio_error():
     assert "could not decode" in info.message
 
 
-def test_openai_quota_or_rate_limit_is_provider_limit():
-    info = provider_user_error("openai", "RateLimitError: insufficient_quota 429")
+@pytest.mark.parametrize("provider", ["openai", "openai_async"])
+def test_openai_quota_or_rate_limit_is_provider_limit(provider):
+    info = provider_user_error(provider, "OpenAI RateLimitError: insufficient_quota 429")
 
+    assert info.provider == provider
     assert info.category is ErrorCategory.PROVIDER_LIMIT
     assert info.code == "429"
     assert "OpenAI rate limit or quota reached" in info.message
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Deepgram HTTP 402 ASR_PAYMENT_REQUIRED",
+        provider_transport_error("deepgram_async", "transcription", status=402),
+    ],
+)
+def test_deepgram_async_payment_required_preserves_service_and_disables_retry(error):
+    info = provider_user_error("deepgram_async", error)
+    assert info.provider == "deepgram_async"
+    assert info.category is ErrorCategory.PROVIDER_LIMIT
+    assert "Deepgram credits are exhausted" in info.message
+    assert not info.retryable
+
+
+@pytest.mark.parametrize(("override", "retryable"), [(None, True), (False, False)])
+def test_deepgram_async_rate_limit_respects_transport_override(override, retryable):
+    failure = provider_transport_error("deepgram_async", "transcription", status=429, retryable=override)
+    info = provider_user_error("deepgram_async", failure)
+    assert "Deepgram rate limit" in info.message
+    assert info.retryable is retryable
 
 
 def test_missing_api_key_is_provider_specific_configuration_error():

@@ -1,5 +1,11 @@
 import os
+import shutil
+import subprocess
 import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
 
 # Ensure project root is on sys.path so `import src` works when running tests
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -35,3 +41,28 @@ for provider_key in (
     "MODULATE_API_KEY",
 ):
     os.environ[provider_key] = "scriber-test-placeholder-never-send"
+
+
+@pytest.fixture
+def create_directory_link() -> Callable[[Path, Path], None]:
+    """Use a junction when Windows denies symlinks to an unprivileged user."""
+
+    def create(link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target, target_is_directory=True)
+            return
+        except NotImplementedError, OSError:
+            cmd = shutil.which("cmd.exe")
+            if not cmd:
+                pytest.skip("directory symlinks and Windows junctions are unavailable")
+
+        # Localized mklink output uses the console code page, not Python's locale.
+        result = subprocess.run(
+            [cmd, "/d", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            timeout=10,
+        )
+        if result.returncode or not link.exists():
+            pytest.skip(f"directory symlinks and junctions are unavailable: {result.stderr!r}")
+
+    return create

@@ -11,9 +11,8 @@ import os
 import sys
 import tempfile
 import time
-import wave
-from collections.abc import Callable
-from typing import Any, BinaryIO
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from typing import IO, Any
 
 import aiohttp
 import numpy as np
@@ -39,8 +38,11 @@ from pipecat.utils.time import time_now_iso8601
 
 from src.config import Config
 from src.core.provider_errors import provider_transport_error, provider_user_error
+from src.core.provider_text import speaker_blocks
 from src.pipeline_analyzers import LIVE_STT_STOP_END_FRAME_FINALIZES
 from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
+from src.runtime.cancellation import await_with_delayed_cancellation
+from src.runtime.provider_progress import report_progress
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 from src.soniox_region import soniox_rest_api_base_url
 
@@ -69,6 +71,37 @@ def _pl() -> Any:
 
 async def _raise_soniox_status(response: Any, operation: str) -> None:
     await _pl()._raise_soniox_status(response, operation)
+
+
+def _soniox_transcription_request(
+    file_id: str, model: str, custom_vocab: str, *, diarize: bool | None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"file_id": file_id, "model": model}
+    terms = [term for term in map(str.strip, (custom_vocab or "").split(",")) if term]
+    if terms:
+        payload["context"] = {"terms": terms}
+    if diarize is not None:
+        payload["enable_speaker_diarization"] = diarize
+    return payload
+
+
+async def _delete_soniox_resources(
+    session: Any, base_url: str, headers: dict[str, str], file_id: str | None, transcription_id: str | None
+) -> None:
+    """Delete the transcription before its file. Either cleanup can fail independently."""
+    for resource, remote_id in (("transcription", transcription_id), ("file", file_id)):
+        if not remote_id:
+            continue
+        try:
+            async with session.delete(
+                f"{base_url}/{resource}s/{remote_id}", headers=headers, timeout=aiohttp.ClientTimeout(total=10)
+            ) as response:
+                if response.status in (200, 204, 404):
+                    logger.debug("Deleted Soniox {}", resource)
+                else:
+                    logger.warning("Failed to delete Soniox {} (status={})", resource, response.status)
+        except Exception as exc:
+            logger.warning("Soniox {} cleanup failed (error_type={})", resource, type(exc).__name__)
 
 
 _SPEECHMATICS_FLUSH_MARKER = "ScriberSpeechmaticsFlushComplete"
@@ -260,10 +293,8 @@ SonioxSTTService = None
 SonioxContextObject = None
 
 
-def _format_speaker_transcript_tokens(tokens: list[dict[str, Any]]) -> str:
-    """Format provider tokens with contiguous speaker labels."""
-    if not tokens:
-        return ""
+def _format_speaker_transcript_tokens(tokens: list[dict[str, Any]], *, fallback: str | None = None) -> str:
+    """Group contiguous speakers. Use fallback for unlabelled tokens, or join their text."""
 
     segments: list[tuple[int, str]] = []
     speaker_numbers: dict[str, int] = {}
@@ -273,9 +304,11 @@ def _format_speaker_transcript_tokens(tokens: list[dict[str, Any]]) -> str:
     for token in tokens:
         if not isinstance(token, dict):
             continue
-        text = str(token.get("text") or "")
         speaker_value = token.get("speaker")
         speaker = "" if speaker_value in (None, "") else str(speaker_value).strip()
+        if not speaker and current_speaker is None and fallback is not None:
+            continue
+        text = str(token.get("text") or "")
 
         if speaker and speaker != current_speaker:
             if current_text and current_speaker:
@@ -290,7 +323,7 @@ def _format_speaker_transcript_tokens(tokens: list[dict[str, Any]]) -> str:
         segments.append((speaker_numbers[current_speaker], "".join(current_text).strip()))
 
     if not segments:
-        return "".join(str(t.get("text") or "") for t in tokens if isinstance(t, dict)).strip()
+        return fallback if fallback is not None else "".join(current_text).strip()
 
     return "\n\n".join(f"[Speaker {speaker}]: {text}" for speaker, text in segments if text)
 
@@ -335,38 +368,23 @@ def _word_value(word: Any, key: str) -> Any:
     return getattr(word, key, None)
 
 
-def _format_deepgram_words_with_speakers(words: list[Any]) -> str:
-    speaker_map: dict[str, int] = {}
-    next_speaker = 1
-    blocks: list[tuple[int, list[str]]] = []
-
+def _deepgram_segments(words: Iterable[Any]) -> Iterator[tuple[str, str]]:
     for word in words:
-        speaker_raw = _word_value(word, "speaker")
-        if speaker_raw is None or speaker_raw == "":
+        speaker = _word_value(word, "speaker")
+        if speaker in (None, ""):
             continue
         text = str(_word_value(word, "punctuated_word") or _word_value(word, "word") or "").strip()
-        if not text:
-            continue
-        speaker_key = str(speaker_raw).strip()
-        speaker_num = speaker_map.get(speaker_key)
-        if speaker_num is None:
-            speaker_num = next_speaker
-            speaker_map[speaker_key] = speaker_num
-            next_speaker += 1
-        if not blocks or blocks[-1][0] != speaker_num:
-            blocks.append((speaker_num, [text]))
-        else:
-            blocks[-1][1].append(text)
+        if text:
+            yield str(speaker).strip(), text
 
-    return "\n\n".join(f"[Speaker {speaker_num}]: {' '.join(parts)}" for speaker_num, parts in blocks if parts).strip()
+
+def _format_deepgram_words_with_speakers(words: Iterable[Any]) -> str:
+    return speaker_blocks(_deepgram_segments(words))
 
 
 def _diarized_text_from_frame_result(result: Any) -> str:
     if isinstance(result, list):
-        tokens = [token for token in result if isinstance(token, dict)]
-        if tokens and any(token.get("speaker") not in (None, "") for token in tokens):
-            return _format_speaker_transcript_tokens(tokens)
-        return ""
+        return _format_speaker_transcript_tokens(result, fallback="")
 
     channel = getattr(result, "channel", None)
     alternatives = getattr(channel, "alternatives", None)
@@ -374,7 +392,7 @@ def _diarized_text_from_frame_result(result: Any) -> str:
         alternative = alternatives[0]
         words = getattr(alternative, "words", None)
         if words:
-            formatted = _format_deepgram_words_with_speakers(list(words))
+            formatted = _format_deepgram_words_with_speakers(words)
             if formatted:
                 return formatted
 
@@ -400,7 +418,7 @@ class SonioxAsyncProcessor(FrameProcessor):
         api_key: str,
         custom_vocab: str = "",
         model: str = "stt-async-v6",
-        session: aiohttp.ClientSession = None,
+        session: aiohttp.ClientSession | None = None,
         on_progress: Callable[[str], None] | None = None,
         enable_speaker_diarization: bool = False,
         base_url: str | None = None,
@@ -413,19 +431,14 @@ class SonioxAsyncProcessor(FrameProcessor):
         self.on_progress = on_progress
         self.enable_speaker_diarization = enable_speaker_diarization
         self.base_url = base_url or soniox_rest_api_base_url(Config.SONIOX_REGION)
-        self._buffer = self._create_buffer()
-        self._buffer_size = 0
-        self._sample_rate = None
-        self._channels = None
-
-    def _create_buffer(self):
-        """Use spooled temp file to cap RAM usage for long recordings."""
-        return create_pcm_spool()
+        self._reset_buffer()
 
     def _reset_buffer(self) -> None:
         close_pcm_spool(getattr(self, "_buffer", None))
-        self._buffer = self._create_buffer()
+        self._buffer = create_pcm_spool()
         self._buffer_size = 0
+        self._sample_rate: int | None = None
+        self._channels: int | None = None
 
     def __del__(self) -> None:
         close_pcm_spool(getattr(self, "_buffer", None))
@@ -478,106 +491,57 @@ class SonioxAsyncProcessor(FrameProcessor):
         else:
             await self.push_frame(frame, direction)
 
-    def _report_progress(self, msg: str) -> None:
-        """Report progress to callback if set."""
-        if self.on_progress:
-            try:
-                self.on_progress(msg)
-            except Exception as exc:
-                logger.debug("Soniox progress callback failed: {}", type(exc).__name__)
-
     async def _transcribe_async(
         self,
         audio_bytes: bytes | None = None,
         *,
-        audio_stream: BinaryIO | None = None,
+        audio_stream: IO[bytes] | None = None,
         audio_size: int | None = None,
     ) -> str:
-        """
-        Upload audio to Soniox async API as WebM/Opus, with a local WAV encoding fallback.
-        """
+        """Upload Opus or fall back to WAV before the first provider request."""
         raw_audio_size = len(audio_bytes) if audio_bytes is not None else int(audio_size or 0)
         if raw_audio_size <= 0:
             return ""
+        if self.session is None:
+            raise RuntimeError("Soniox requires a provider session")
         headers = {"Authorization": f"Bearer {self.api_key}"}
         done_statuses = {"completed", "done", "succeeded", "success"}
         error_statuses = {"error", "failed", "canceled", "cancelled"}
-        poll_start = asyncio.get_running_loop().time()
-        # Heuristic: allow at least 60s, or up to ~3x audio duration (min 2m, max 10m)
+        loop = asyncio.get_running_loop()
+        poll_start = loop.time()
+        # Allow three times the audio duration, bounded between two and ten minutes.
         sr = self._sample_rate or 16000
         ch = self._channels or 1
         audio_secs = raw_audio_size / max(1, (sr * ch * 2))
-        poll_timeout = min(600.0, max(120.0, max(60.0, audio_secs * 3.0)))
+        poll_timeout = min(600.0, max(120.0, audio_secs * 3.0))
 
-        self._report_progress("Uploading audio...")
+        report_progress(self.on_progress, "Uploading audio...")
 
-        cleanup_paths: tuple[str, ...] = ()
-        encoded_stream: BinaryIO | None = None
-        if audio_stream is not None:
-            encoded_stream, content_type, filename, cleanup_paths = await self._encode_audio_stream(
-                audio_stream,
-                prefer_webm=True,
-            )
-            file_content: bytes | BinaryIO = encoded_stream
-            encoded_size = self._stream_size(encoded_stream)
-        else:
-            file_content, content_type, filename = await self._encode_audio(
-                audio_bytes or b"",
-                prefer_webm=True,
-            )
-            encoded_size = len(file_content)
-        if Config.DEBUG:
-            logger.info(f"Soniox async upload using {filename} ({encoded_size} bytes)")
-
-        async def upload_file(
-            content: bytes | BinaryIO,
-            *,
-            upload_content_type: str,
-            upload_filename: str,
-        ) -> str:
-            data = aiohttp.FormData()
-            data.add_field(
-                "file",
-                content,
-                filename=upload_filename,
-                content_type=upload_content_type,
-            )
-            async with self.session.post(
-                f"{self.base_url}/files",
-                data=data,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=120),
-            ) as response:
-                if response.status in (200, 201):
-                    payload = await _pl().read_response_json_limited(response, 64 * 1024 * 1024)
-                    uploaded_file_id = str(payload.get("id") or "").strip()
-                    if not uploaded_file_id:
-                        raise RuntimeError("Soniox file upload response did not include an id")
-                    return uploaded_file_id
-
-                await _raise_soniox_status(response, "upload")
-                raise provider_transport_error("soniox", "upload", status=response.status, code="unexpected_status")
-
+        source = audio_stream if audio_stream is not None else io.BytesIO(audio_bytes or b"")
         file_id: str | None = None
         transcription_id: str | None = None
         try:
-            file_id = await upload_file(
-                file_content,
-                upload_content_type=content_type,
-                upload_filename=filename,
-            )
-            if not file_id:
-                raise RuntimeError("Soniox file upload completed without a file id")
+            async with self._encode_audio_stream(source) as (content, content_type, filename):
+                if Config.DEBUG:
+                    logger.info("Soniox async upload using {} ({} bytes)", filename, self._stream_size(content))
+                data = aiohttp.FormData()
+                data.add_field("file", content, filename=filename, content_type=content_type)
+                async with self.session.post(
+                    f"{self.base_url}/files", data=data, headers=headers, timeout=aiohttp.ClientTimeout(total=120)
+                ) as response:
+                    if response.status not in (200, 201):
+                        await _raise_soniox_status(response, "upload")
+                        raise provider_transport_error(
+                            "soniox", "upload", status=response.status, code="unexpected_status"
+                        )
+                    uploaded = await _pl().read_response_json_limited(response, 64 * 1024 * 1024)
+                    file_id = str(uploaded.get("id") or "").strip()
+                    if not file_id:
+                        raise RuntimeError("Soniox file upload response did not include an id")
 
-            payload = {"file_id": file_id, "model": self.model}
-            # Build proper context object if custom_vocab is provided
-            if self.custom_vocab:
-                terms = [t.strip() for t in self.custom_vocab.split(",") if t.strip()]
-                if terms:
-                    payload["context"] = {"terms": terms}
-            # Enable speaker diarization for file/youtube transcription
-            if self.enable_speaker_diarization:
-                payload["enable_speaker_diarization"] = True
+            payload = _soniox_transcription_request(
+                file_id, self.model, self.custom_vocab, diarize=self.enable_speaker_diarization or None
+            )
 
             async with self.session.post(
                 f"{self.base_url}/transcriptions",
@@ -588,66 +552,49 @@ class SonioxAsyncProcessor(FrameProcessor):
                 await _raise_soniox_status(resp2, "transcription_create")
                 transcription_id = (await _pl().read_response_json_limited(resp2, 64 * 1024 * 1024))["id"]
 
-                # Poll status with exponential backoff
-                self._report_progress("Processing transcription...")
-                poll_count = 0
-                delay = 0.5  # Start with 500ms for quick jobs
-                poll_start_time = asyncio.get_running_loop().time()
+            # Release the create response before polling, even on a single-connection session.
+            report_progress(self.on_progress, "Processing transcription...")
+            poll_count = 0
 
-                while True:
-                    elapsed = asyncio.get_running_loop().time() - poll_start
-                    if elapsed > poll_timeout:
-                        raise TimeoutError("Soniox async transcription polling timed out")
+            while True:
+                elapsed = loop.time() - poll_start
+                if elapsed > poll_timeout:
+                    raise TimeoutError("Soniox async transcription polling timed out")
 
-                    async with self.session.get(
-                        f"{self.base_url}/transcriptions/{transcription_id}",
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=15),
-                    ) as r:
-                        await _raise_soniox_status(r, "transcription_poll")
-                        status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
-                        status = (status_payload.get("status") or "").lower()
-                        if status in done_statuses:
-                            break
-                        if status in error_statuses:
-                            raise provider_transport_error(
-                                "soniox",
-                                "transcription",
-                                code="provider_error",
-                                response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
-                            )
+                async with self.session.get(
+                    f"{self.base_url}/transcriptions/{transcription_id}",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as r:
+                    await _raise_soniox_status(r, "transcription_poll")
+                    status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
+                    status = (status_payload.get("status") or "").lower()
+                    if status in done_statuses:
+                        break
+                    if status in error_statuses:
+                        raise provider_transport_error(
+                            "soniox",
+                            "transcription",
+                            code="provider_error",
+                            response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
+                        )
 
-                    poll_count += 1
+                poll_count += 1
+                elapsed = loop.time() - poll_start
+                if elapsed < 10:
+                    delay = 0.5
+                elif elapsed < 30:
+                    delay = 1.0
+                elif elapsed < 120:
+                    delay = 2.0
+                else:
+                    delay = 5.0
+                if poll_count % 10 == 0:
+                    logger.debug("Soniox async polling: {}s elapsed, delay={}s", int(elapsed), delay)
 
-                    # OPTIMIZED: Exponential backoff polling with adaptive delays
-                    # Fast polling for short audio (0.5s), slower for long audio (up to 5s)
-                    # Reduces API calls by ~80% for long audio (600 polls → 120 polls)
-                    if poll_start_time is None:
-                        poll_start_time = asyncio.get_running_loop().time()
+                await asyncio.sleep(delay)
 
-                    elapsed = asyncio.get_running_loop().time() - poll_start
-
-                    if elapsed < 10:
-                        # Fast polling for quick jobs (0-10s)
-                        delay = 0.5
-                    elif elapsed < 30:
-                        # Medium polling for short-medium jobs (10-30s)
-                        delay = 1.0
-                    elif elapsed < 120:
-                        # Longer audio, moderate polling (30-120s)
-                        delay = 2.0
-                    else:
-                        # Very long audio, slow down polling (120s+)
-                        delay = 5.0
-
-                    # Log periodically for debugging
-                    if poll_count % 10 == 0:
-                        elapsed = int(asyncio.get_running_loop().time() - poll_start)
-                        logger.debug(f"Soniox async polling: {elapsed}s elapsed, delay={delay}s")
-
-                    await asyncio.sleep(delay)
-
-            self._report_progress("Retrieving transcript...")
+            report_progress(self.on_progress, "Retrieving transcript...")
             async with self.session.get(
                 f"{self.base_url}/transcriptions/{transcription_id}/transcript",
                 headers=headers,
@@ -656,15 +603,14 @@ class SonioxAsyncProcessor(FrameProcessor):
                 await _raise_soniox_status(r3, "transcript_fetch")
                 transcript_payload = await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
                 tokens = transcript_payload.get("tokens")
-                token_list = tokens if isinstance(tokens, list) else []
                 text = ""
-                if self.enable_speaker_diarization and token_list:
-                    text = _format_speaker_transcript_tokens([token for token in token_list if isinstance(token, dict)])
+                if self.enable_speaker_diarization and isinstance(tokens, list):
+                    text = _format_speaker_transcript_tokens(tokens)
                 if not text:
                     text = transcript_payload.get("text", "")
                 if text:
                     logger.info(f"Soniox async transcription completed ({len(text)} chars)")
-                self._report_progress("Completed")
+                report_progress(self.on_progress, "Completed")
 
                 return text
 
@@ -675,262 +621,102 @@ class SonioxAsyncProcessor(FrameProcessor):
             # Cancellation is a BaseException on current Python versions, so
             # remote cleanup must live in finally rather than except Exception.
             if file_id:
-                await self._cleanup_soniox_resources(
-                    file_id,
-                    transcription_id,
-                    headers,
-                )
-            if encoded_stream is not None:
-                try:
-                    encoded_stream.close()
-                except Exception as exc:
-                    logger.debug("Soniox encoded-stream cleanup failed: {}", type(exc).__name__)
-            for cleanup_path in cleanup_paths:
-                try:
-                    os.unlink(cleanup_path)
-                except FileNotFoundError:
-                    pass
-                except Exception as exc:
-                    logger.debug("Soniox temporary audio cleanup failed (error_type={})", type(exc).__name__)
+                await self._cleanup_soniox_resources(file_id, transcription_id, headers)
 
     @staticmethod
-    def _stream_size(stream: BinaryIO) -> int:
+    def _stream_size(stream: IO[bytes]) -> int:
         current = stream.tell()
         stream.seek(0, os.SEEK_END)
         size = stream.tell()
         stream.seek(current)
         return max(0, int(size))
 
+    @contextlib.asynccontextmanager
     async def _encode_audio_stream(
-        self,
-        audio_stream: BinaryIO,
-        *,
-        prefer_webm: bool = True,
-    ) -> tuple[BinaryIO, str, str, tuple[str, ...]]:
-        """Encode spooled PCM without materializing the recording as one bytes object."""
+        self, audio_stream: IO[bytes], *, prefer_webm: bool = True
+    ) -> AsyncIterator[tuple[IO[bytes], str, str]]:
+        """Only the output needs a seekable file for WebM duration metadata."""
         sr = self._sample_rate or 16000
         ch = self._channels or 1
         ffmpeg = _pl().find_media_tool("ffmpeg") if prefer_webm else None
         if ffmpeg:
-            with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as output:
-                output_path = output.name
-            proc = None
-            feed_task: asyncio.Task | None = None
-            try:
-                cmd = [
-                    ffmpeg,
-                    "-y",
-                    "-f",
-                    "s16le",
-                    "-ar",
-                    str(sr),
-                    "-ac",
-                    str(ch),
-                    "-i",
-                    "pipe:0",
-                    "-c:a",
-                    "libopus",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "1",
-                    "-b:a",
-                    "32k",
-                    "-application",
-                    "voip",
-                    output_path,
-                ]
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    **hidden_subprocess_kwargs(),
-                )
-
-                async def _feed_pcm() -> None:
-                    assert proc is not None and proc.stdin is not None
-                    audio_stream.seek(0)
-                    try:
-                        while chunk := audio_stream.read(1024 * 1024):
-                            proc.stdin.write(chunk)
-                            await proc.stdin.drain()
-                    finally:
-                        proc.stdin.close()
-
-                feed_task = asyncio.create_task(_feed_pcm(), name="soniox_ffmpeg_pcm_feed")
-                _stdout, stderr = await _pl().communicate_or_kill_on_cancel(
-                    proc,
-                    max_stdout_bytes=64 * 1024,
-                    max_stderr_bytes=1024 * 1024,
-                )
-                await feed_task
-                if proc.returncode != 0:
-                    raise RuntimeError(f"FFmpeg encoding failed: {stderr.decode('utf-8', errors='replace')}")
-                # The caller owns this stream and closes it after the provider request.
-                encoded = open(output_path, "rb")  # noqa: SIM115
-                return encoded, "audio/webm", "audio.webm", (output_path,)
-            except asyncio.CancelledError:
-                if feed_task is not None and not feed_task.done():
-                    feed_task.cancel()
-                    await asyncio.gather(feed_task, return_exceptions=True)
-                with contextlib.suppress(OSError):
-                    os.unlink(output_path)
-                raise
-            except Exception as exc:
-                if feed_task is not None and not feed_task.done():
-                    feed_task.cancel()
-                    await asyncio.gather(feed_task, return_exceptions=True)
-                with contextlib.suppress(OSError):
-                    os.unlink(output_path)
-                logger.warning(f"WebM stream encode failed ({exc}); falling back to WAV")
-
-        wav_stream = await asyncio.to_thread(pcm_stream_to_wav, audio_stream, sr, ch)
-        return wav_stream, "audio/wav", "audio.wav", ()
-
-    async def _encode_audio(self, audio_bytes: bytes, prefer_webm: bool = True):
-        """
-        Encode raw PCM to WebM/Opus (preferred) or WAV.
-
-        Uses temporary file for WebM encoding because WebM containers require
-        seekable output to write duration metadata in the header. Piping to
-        stdout produces files with missing/zero duration that Soniox rejects
-        with 400 Bad Request.
-        """
-
-        sr = self._sample_rate or 16000
-        ch = self._channels or 1
-
-        # Calculate audio duration from PCM data (16-bit = 2 bytes per sample)
-        bytes_per_sample = 2 * ch  # int16 * channels
-        num_samples = len(audio_bytes) // bytes_per_sample
-        duration_secs = num_samples / sr
-
-        ffmpeg = _pl().find_media_tool("ffmpeg") if prefer_webm else None
-        if ffmpeg:
-            # Use temporary files for WebM - required for proper duration metadata
-            # WebM/Matroska containers need seekable output to write duration to header
-            tmp_input_path = None
-            tmp_output_path = None
-            proc = None
-            try:
-                # Write PCM to temp input file
-                with tempfile.NamedTemporaryFile(suffix=".pcm", delete=False) as tmp_input:
-                    tmp_input.write(audio_bytes)
-                    tmp_input_path = tmp_input.name
-
-                # Create temp output file path
-                tmp_output_path = tmp_input_path.replace(".pcm", ".webm")
-
-                # Two-pass encoding: input file → output file (allows FFmpeg to write duration)
-                cmd = [
-                    ffmpeg,
-                    "-y",  # Overwrite output
-                    "-f",
-                    "s16le",  # Input format: signed 16-bit little-endian PCM
-                    "-ar",
-                    str(sr),  # Input sample rate
-                    "-ac",
-                    str(ch),  # Input channels
-                    "-i",
-                    tmp_input_path,  # Read from temp file
-                    "-c:a",
-                    "libopus",  # Encode to Opus
-                    "-ar",
-                    "48000",  # Output sample rate (Opus standard)
-                    "-ac",
-                    "1",  # Mono output
-                    "-b:a",
-                    "32k",  # Bitrate
-                    "-application",
-                    "voip",  # Optimize for voice
-                    tmp_output_path,  # Write to temp file (allows seeking for duration)
-                ]
-
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    **hidden_subprocess_kwargs(),
-                )
-
-                # FFmpeg's stderr and OS errors name temporary paths under the
-                # user's profile; only the exit status and error type are logged.
-                await _pl().communicate_or_kill_on_cancel(
-                    proc,
-                    max_stdout_bytes=64 * 1024,
-                    max_stderr_bytes=1024 * 1024,
-                )
-
-                if proc.returncode != 0:
-                    raise RuntimeError(f"FFmpeg encoding failed (exit code {proc.returncode})")
-
-                # Read the WebM file with proper duration metadata
-                with open(tmp_output_path, "rb") as f:
-                    webm_bytes = f.read()
-
-                if Config.DEBUG:
-                    logger.info(f"Encoded PCM to WebM via temp file ({len(webm_bytes)} bytes, {duration_secs:.2f}s)")
-
-                return webm_bytes, "audio/webm", "audio.webm"
-
-            except Exception as e:
-                logger.warning(
-                    "WebM encode failed ({}{}); falling back to WAV",
-                    type(e).__name__,
-                    f", exit code {proc.returncode}" if proc is not None and proc.returncode else "",
-                )
-            finally:
-                # Clean up temp files
+            with contextlib.ExitStack() as stack:
                 try:
-                    if tmp_input_path and os.path.exists(tmp_input_path):
-                        os.unlink(tmp_input_path)
-                    if tmp_output_path and os.path.exists(tmp_output_path):
-                        os.unlink(tmp_output_path)
-                except Exception:
-                    pass
-
-        # WAV fallback (already in-memory)
-        buf = io.BytesIO()
-        with contextlib.closing(wave.open(buf, "wb")) as wf:
-            wf.setnchannels(ch)
-            wf.setsampwidth(2)  # int16
-            wf.setframerate(sr)
-            wf.writeframes(audio_bytes)
-        return buf.getvalue(), "audio/wav", "audio.wav"
-
-    async def _cleanup_soniox_resources(self, file_id: str, transcription_id: str | None, headers: dict):
-        """Delete file and transcription from Soniox to avoid hitting file limits."""
-        # Delete transcription first (it references the file)
-        if transcription_id:
-            try:
-                async with self.session.delete(
-                    f"{self.base_url}/transcriptions/{transcription_id}",
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    if resp.status in (200, 204, 404):
-                        logger.debug("Deleted Soniox transcription")
+                    output = stack.enter_context(tempfile.NamedTemporaryFile(suffix=".webm", delete_on_close=False))
+                    output.close()  # Let FFmpeg reopen the path on Windows.
+                    exit_code = await self._encode_webm(ffmpeg, audio_stream, sr, ch, output.name)
+                    if exit_code:
+                        logger.warning("WebM encode failed (exit code {}); falling back to WAV", exit_code)
                     else:
-                        logger.warning("Failed to delete Soniox transcription (status={})", resp.status)
-            except Exception as e:
-                logger.warning("Soniox transcription cleanup failed (error_type={})", type(e).__name__)
+                        webm = stack.enter_context(open(output.name, "rb"))
+                except Exception as exc:
+                    # FFmpeg stderr and OS errors can contain private paths.
+                    logger.warning("WebM encode failed ({}); falling back to WAV", type(exc).__name__)
+                else:
+                    if not exit_code:
+                        # Keep upload errors outside the encoder's fallback handler.
+                        yield webm, "audio/webm", "audio.webm"
+                        return
 
-        # Delete the uploaded file
-        if file_id:
+        wav, cancelled = await await_with_delayed_cancellation(
+            asyncio.to_thread(pcm_stream_to_wav, audio_stream, sr, ch)
+        )
+        with contextlib.closing(wav):
+            if cancelled is not None:
+                raise cancelled
+            yield wav, "audio/wav", "audio.wav"
+
+    @staticmethod
+    async def _encode_webm(ffmpeg: str, audio_stream: IO[bytes], sr: int, ch: int, output_path: str) -> int:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-f",
+            "s16le",
+            "-ar",
+            str(sr),
+            "-ac",
+            str(ch),
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "libopus",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-b:a",
+            "32k",
+            "-application",
+            "voip",
+            output_path,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **hidden_subprocess_kwargs(),
+        )
+
+        async def _feed_pcm() -> None:
+            assert proc.stdin is not None
+            audio_stream.seek(0)
             try:
-                async with self.session.delete(
-                    f"{self.base_url}/files/{file_id}",
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    if resp.status in (200, 204, 404):
-                        logger.debug("Deleted Soniox file")
-                    else:
-                        logger.warning("Failed to delete Soniox file (status={})", resp.status)
-            except Exception as e:
-                logger.warning("Soniox file cleanup failed (error_type={})", type(e).__name__)
+                while chunk := audio_stream.read(1024 * 1024):
+                    proc.stdin.write(chunk)
+                    await proc.stdin.drain()
+            finally:
+                proc.stdin.close()
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(_feed_pcm(), name="soniox_ffmpeg_pcm_feed")
+            await _pl().communicate_or_kill_on_cancel(proc, max_stdout_bytes=64 * 1024, max_stderr_bytes=1024 * 1024)
+        assert proc.returncode is not None
+        return proc.returncode
+
+    async def _cleanup_soniox_resources(self, file_id: str, transcription_id: str | None, headers: dict) -> None:
+        await _delete_soniox_resources(self.session, self.base_url, headers, file_id, transcription_id)
 
 
 def _pipecat_language(language: str | None) -> Language | str | None:
@@ -1035,21 +821,21 @@ def _create_assemblyai_realtime_service(
 
     settings_cls = getattr(service_cls, "Settings", None)
     language_code = assemblyai_universal_35_language_code(language)
-    keyterms = build_keyterms_from_vocab(custom_vocab)
+    keyterms = build_keyterms_from_vocab(custom_vocab, limit=100)
 
     if settings_cls is None:
         raise RuntimeError("AssemblyAI realtime transcription requires Pipecat 1.14.0.")
 
-    settings_candidates = {"model": model}
+    settings_candidates: dict[str, Any] = {"model": model}
     if language_code:
         settings_candidates["language_code"] = language_code
     if keyterms:
-        settings_candidates["keyterms_prompt"] = keyterms[:100]
+        settings_candidates["keyterms_prompt"] = keyterms
     settings_candidates["speaker_labels"] = False
     settings_kwargs = _filter_supported_kwargs(settings_cls, settings_candidates)
     if settings_kwargs.get("model") != model:
         raise RuntimeError("AssemblyAI Pipecat settings cannot bind the frozen model.")
-    if keyterms and settings_kwargs.get("keyterms_prompt") != keyterms[:100]:
+    if keyterms and settings_kwargs.get("keyterms_prompt") != keyterms:
         raise RuntimeError("AssemblyAI Pipecat settings cannot bind the frozen vocabulary.")
     settings = settings_cls(**settings_kwargs)
     service_candidates = {

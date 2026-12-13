@@ -9,8 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from loguru import logger
 
-from src.runtime.shell_ipc import available as shell_ipc_available
-from src.runtime.shell_ipc import call_shell_ipc
+from src.runtime.shell_ipc import available as shell_ipc_available, call_shell_ipc
 
 _FALLBACK_NOTIFICATION_TIMEOUT_SECONDS = 0.75
 _FALLBACK_NOTIFICATION_SHELL_TIMEOUT_SECONDS = 0.6

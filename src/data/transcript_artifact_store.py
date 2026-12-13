@@ -5,9 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import unicodedata
-import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -15,153 +13,59 @@ from uuid import uuid4
 from src.data.transcript_artifact_attempts import _TranscriptArtifactAttemptsMixin
 from src.data.transcript_artifact_models import (
     ALLOWED_ATTEMPT_TRANSITIONS as ALLOWED_ATTEMPT_TRANSITIONS,
-)
-from src.data.transcript_artifact_models import (
     CANONICAL_SEGMENTS_FTS_SCHEMA_KEY as CANONICAL_SEGMENTS_FTS_SCHEMA_KEY,
-)
-from src.data.transcript_artifact_models import (
     CANONICAL_SEGMENTS_FTS_SCHEMA_VERSION as CANONICAL_SEGMENTS_FTS_SCHEMA_VERSION,
-)
-from src.data.transcript_artifact_models import (
     TERMINAL_ATTEMPT_STATES as TERMINAL_ATTEMPT_STATES,
-)
-from src.data.transcript_artifact_models import (
     AlignmentQuality as AlignmentQuality,
-)
-from src.data.transcript_artifact_models import (
     ArtifactConflict as ArtifactConflict,
-)
-from src.data.transcript_artifact_models import (
     ArtifactInputDraft as ArtifactInputDraft,
-)
-from src.data.transcript_artifact_models import (
     ArtifactNotFound as ArtifactNotFound,
-)
-from src.data.transcript_artifact_models import (
     AttemptRecord as AttemptRecord,
-)
-from src.data.transcript_artifact_models import (
     AttemptState as AttemptState,
-)
-from src.data.transcript_artifact_models import (
     CanonicalArtifact as CanonicalArtifact,
-)
-from src.data.transcript_artifact_models import (
     CanonicalCommitResult as CanonicalCommitResult,
-)
-from src.data.transcript_artifact_models import (
     CanonicalHead as CanonicalHead,
-)
-from src.data.transcript_artifact_models import (
     CanonicalSegment as CanonicalSegment,
-)
-from src.data.transcript_artifact_models import (
     CanonicalSegmentDraft as CanonicalSegmentDraft,
-)
-from src.data.transcript_artifact_models import (
     InvalidAttemptTransition as InvalidAttemptTransition,
-)
-from src.data.transcript_artifact_models import (
     NormalizedStageResult as NormalizedStageResult,
-)
-from src.data.transcript_artifact_models import (
     RecoveryBundle as RecoveryBundle,
-)
-from src.data.transcript_artifact_models import (
     RouteSnapshot as RouteSnapshot,
-)
-from src.data.transcript_artifact_models import (
     RouteSnapshotDraft as RouteSnapshotDraft,
-)
-from src.data.transcript_artifact_models import (
     SourceAsset as SourceAsset,
-)
-from src.data.transcript_artifact_models import (
     SourceAssetState as SourceAssetState,
-)
-from src.data.transcript_artifact_models import (
     StageUnit as StageUnit,
-)
-from src.data.transcript_artifact_models import (
     TrackDerivationResult as TrackDerivationResult,
-)
-from src.data.transcript_artifact_models import (
     TrackRecoveryBundle as TrackRecoveryBundle,
-)
-from src.data.transcript_artifact_models import (
     TrackStageResult as TrackStageResult,
-)
-from src.data.transcript_artifact_models import (
     TranscriptArtifactStoreError as TranscriptArtifactStoreError,
-)
-from src.data.transcript_artifact_models import (
     UnsafeSnapshotValue as UnsafeSnapshotValue,
-)
-from src.data.transcript_artifact_models import (
     _alignment_quality as _alignment_quality,
-)
-from src.data.transcript_artifact_models import (
     _attempt_state as _attempt_state,
-)
-from src.data.transcript_artifact_models import (
     _canonical_json as _canonical_json,
-)
-from src.data.transcript_artifact_models import (
-    _fts_query as _fts_query,
-)
-from src.data.transcript_artifact_models import (
     _json_array as _json_array,
-)
-from src.data.transcript_artifact_models import (
     _json_object as _json_object,
-)
-from src.data.transcript_artifact_models import (
     _key_is_sensitive as _key_is_sensitive,
-)
-from src.data.transcript_artifact_models import (
     _normalize_text as _normalize_text,
-)
-from src.data.transcript_artifact_models import (
     _now as _now,
-)
-from src.data.transcript_artifact_models import (
     _now_iso as _now_iso,
-)
-from src.data.transcript_artifact_models import (
     _parse_iso as _parse_iso,
-)
-from src.data.transcript_artifact_models import (
     _positive_duration_label as _positive_duration_label,
-)
-from src.data.transcript_artifact_models import (
-    _preview as _preview,
-)
-from src.data.transcript_artifact_models import (
     _relative_runtime_path as _relative_runtime_path,
-)
-from src.data.transcript_artifact_models import (
     _require_sha256 as _require_sha256,
-)
-from src.data.transcript_artifact_models import (
     _safe_scalar as _safe_scalar,
-)
-from src.data.transcript_artifact_models import (
     _sha256_text as _sha256_text,
-)
-from src.data.transcript_artifact_models import (
     _snake_key as _snake_key,
-)
-from src.data.transcript_artifact_models import (
     _speaker_key as _speaker_key,
-)
-from src.data.transcript_artifact_models import (
     _validate_safe_persisted_json as _validate_safe_persisted_json,
 )
+from src.data.transcript_index import sync_fts_row, transcript_fts_query, transcript_preview
 from src.runtime.paths import database_path
-from src.runtime.sqlite_guard import GuardedConnection
+from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
+from src.summary_html import summary_visible_text
 
 
-class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
+class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttemptsMixin):
     """SQLite boundary for frozen routes, attempts, and canonical artifacts."""
 
     def __init__(
@@ -170,62 +74,10 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
         *,
         fault_injector: Callable[[str, sqlite3.Connection], None] | None = None,
     ) -> None:
-        self._db_path = db_path or database_path()
+        super().__init__(db_path or database_path(), foreign_keys=True)
         self._fault_injector = fault_injector
-        self._thread_local = threading.local()
-        self._connections: list[sqlite3.Connection] = []
-        self._connections_lock = threading.Lock()
-        self._connection_generation = 0
         self._schema_lock = threading.Lock()
-        self._connection_finalizer = weakref.finalize(
-            self,
-            self._close_connection_list,
-            self._connections,
-            self._connections_lock,
-        )
         self.init_schema()
-
-    @staticmethod
-    def _close_connection_list(
-        connections: list[sqlite3.Connection],
-        lock: threading.Lock | None = None,
-    ) -> None:
-        if lock is None:
-            pending = list(connections)
-            connections.clear()
-        else:
-            with lock:
-                pending = list(connections)
-                connections.clear()
-        for conn in pending:
-            with suppress(Exception):
-                conn.close()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = getattr(self._thread_local, "conn", None)
-        if conn is None or getattr(self._thread_local, "connection_generation", -1) != self._connection_generation:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self._db_path, timeout=30.0, check_same_thread=False, factory=GuardedConnection)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA cache_size=-512")
-            self._thread_local.conn = conn
-            with self._connections_lock:
-                self._connections.append(conn)
-                self._thread_local.connection_generation = self._connection_generation
-        return conn
-
-    def close(self) -> None:
-        with self._connections_lock:
-            pending = list(self._connections)
-            self._connections.clear()
-            self._connection_generation += 1
-        self._close_connection_list(pending)
-        self._thread_local.conn = None
-        self._thread_local.connection_generation = self._connection_generation
 
     def _fault(self, name: str, conn: sqlite3.Connection) -> None:
         if self._fault_injector is not None:
@@ -529,26 +381,6 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                 conn.rollback()
                 raise
 
-    @staticmethod
-    @staticmethod
-    def _coerce_segment(value: CanonicalSegmentDraft | StageUnit | Mapping[str, Any]) -> CanonicalSegmentDraft:
-        if isinstance(value, CanonicalSegmentDraft):
-            return value
-        if isinstance(value, StageUnit):
-            return CanonicalSegmentDraft(**value.__dict__)
-        return CanonicalSegmentDraft(
-            source_track=value.get("source_track", value.get("sourceTrack", "")),
-            start_ms=value.get("start_ms", value.get("startMs", 0)),
-            end_ms=value.get("end_ms", value.get("endMs", 0)),
-            text=value.get("text", ""),
-            speaker_key=value.get("speaker_key", value.get("speakerKey")),
-            speaker_label=value.get("speaker_label", value.get("speakerLabel", "")),
-            timing_origin=value.get("timing_origin", value.get("timingOrigin", "provider")),
-            speaker_origin=value.get("speaker_origin", value.get("speakerOrigin", "none")),
-            alignment_quality=value.get("alignment_quality", value.get("alignmentQuality", "provider_segment")),
-            provider_native_id=value.get("provider_native_id", value.get("providerNativeId", "")),
-        )
-
     @classmethod
     def build_stable_segments(
         cls,
@@ -558,30 +390,24 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
         segments: Sequence[CanonicalSegmentDraft | StageUnit | Mapping[str, Any]],
     ) -> tuple[CanonicalSegment, ...]:
         transcript_id = _safe_scalar(transcript_id, field_name="transcript_id")
-        validated: list[CanonicalSegmentDraft] = []
-        for raw in segments:
-            value = cls._coerce_segment(raw)
-            unit = cls._validated_unit(StageUnit(**value.__dict__))
-            validated.append(CanonicalSegmentDraft(**unit.__dict__))
-        # Canonical global order. Original position is the final tie-breaker; fully
-        # identical rows are indistinguishable, so the resulting id set remains stable.
+        # Validation also normalizes text and timestamps. Python's stable
+        # sort preserves the source order when all identity fields tie.
         ordered = sorted(
-            enumerate(validated),
-            key=lambda pair: (
-                pair[1].start_ms,
-                pair[1].end_ms,
-                pair[1].source_track,
-                _speaker_key(pair[1].speaker_key),
-                _normalize_text(pair[1].text),
-                pair[1].provider_native_id,
-                pair[0],
+            (cls._validated_unit(raw) for raw in segments),
+            key=lambda unit: (
+                unit.start_ms,
+                unit.end_ms,
+                unit.source_track,
+                _speaker_key(unit.speaker_key),
+                unit.text,
+                unit.provider_native_id,
             ),
         )
         counts: dict[str, int] = {}
         result: list[CanonicalSegment] = []
-        for order_index, (_, segment) in enumerate(ordered):
+        for order_index, segment in enumerate(ordered):
             speaker = _speaker_key(segment.speaker_key)
-            normalized_text = _normalize_text(segment.text)
+            normalized_text = segment.text
             if segment.provider_native_id:
                 identity = _canonical_json(
                     {
@@ -673,17 +499,14 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
 
     @classmethod
     def _artifact_from_row(
-        cls, conn: sqlite3.Connection, row: sqlite3.Row, *, include_segments: bool = True
+        cls, conn: sqlite3.Connection, row: sqlite3.Row, *, segments: tuple[CanonicalSegment, ...] | None = None
     ) -> CanonicalArtifact:
-        segment_rows = (
-            conn.execute(
+        if segments is None:
+            rows = conn.execute(
                 "SELECT * FROM canonical_transcript_segments WHERE artifact_id = ? ORDER BY order_index",
                 (row["id"],),
-            ).fetchall()
-            if include_segments
-            else []
-        )
-        segments = tuple(cls._segment_from_row(item) for item in segment_rows)
+            )
+            segments = tuple(cls._segment_from_row(item) for item in rows)
         return CanonicalArtifact(
             id=str(row["id"]),
             transcript_id=str(row["transcript_id"]),
@@ -709,6 +532,23 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
         conn = self._connect()
         row = conn.execute("SELECT * FROM canonical_transcript_artifacts WHERE id = ?", (artifact_id,)).fetchone()
         return self._artifact_from_row(conn, row) if row else None
+
+    def get_completion_evidence(self, transcript_id: str) -> dict[str, Any]:
+        """Read the current head's evidence without decoding the transcript, segments or word units."""
+        row = (
+            self._connect()
+            .execute(
+                """
+            SELECT s.evidence_json FROM canonical_transcript_heads h
+            JOIN canonical_transcript_artifacts a ON a.id = h.artifact_id AND a.transcript_id = h.transcript_id
+            JOIN transcription_stage_results s ON s.id = a.stage_result_id AND s.attempt_id = a.attempt_id
+            WHERE h.transcript_id = ?
+            """,
+                (transcript_id,),
+            )
+            .fetchone()
+        )
+        return _json_object(row["evidence_json"]) if row else {}
 
     def _tray_content(self, conn: sqlite3.Connection, transcript_id: str, *, preview: bool) -> str:
         """Read the current head inside the caller's snapshot; never use a history cache."""
@@ -882,7 +722,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
     ) -> tuple[CanonicalSegment, ...]:
         """Search one transcript artifact while preserving stable segment ids."""
         transcript_id = _safe_scalar(transcript_id, field_name="transcript_id")
-        expression = _fts_query(query)
+        expression = transcript_fts_query(query, max_terms=12)
         if not expression or limit <= 0:
             return ()
         limit = min(int(limit), 200)
@@ -929,43 +769,35 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
     ) -> CanonicalCommitResult:
         artifact_id = _safe_scalar(artifact_id or uuid4().hex, field_name="artifact_id")
         compatibility_duration = _safe_scalar(duration, field_name="duration")
-        conn = self._connect()
-        try:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            attempt_row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            if attempt_row is None:
-                raise ArtifactNotFound(f"Attempt {attempt_id!r} does not exist.")
+            attempt_row = self._attempt_row(conn, attempt_id)
             attempt = self._attempt_from_row(attempt_row)
+            current_head = self._head_from_row(
+                conn.execute(
+                    "SELECT * FROM canonical_transcript_heads WHERE transcript_id = ?", (attempt.transcript_id,)
+                ).fetchone()
+            )
             existing_artifact_row = conn.execute(
                 "SELECT * FROM canonical_transcript_artifacts WHERE attempt_id = ?", (attempt_id,)
             ).fetchone()
             if existing_artifact_row is not None:
                 artifact = self._artifact_from_row(conn, existing_artifact_row)
-                head = self._head_from_row(
-                    conn.execute(
-                        "SELECT * FROM canonical_transcript_heads WHERE transcript_id = ?",
-                        (attempt.transcript_id,),
-                    ).fetchone()
-                )
-                if attempt.state != AttemptState.COMPLETED or head is None or head.artifact_id != artifact.id:
+                if (
+                    attempt.state != AttemptState.COMPLETED
+                    or current_head is None
+                    or current_head.artifact_id != artifact.id
+                ):
                     raise ArtifactConflict("Attempt artifact exists without a matching completed head.")
-                conn.commit()
                 return CanonicalCommitResult(
                     artifact=artifact,
-                    head=head,
+                    head=current_head,
                     attempt=attempt,
                     committed=True,
                     superseded=False,
                 )
             if attempt.state == AttemptState.SUPERSEDED:
-                head = self._head_from_row(
-                    conn.execute(
-                        "SELECT * FROM canonical_transcript_heads WHERE transcript_id = ?",
-                        (attempt.transcript_id,),
-                    ).fetchone()
-                )
-                conn.commit()
-                return CanonicalCommitResult(None, head, attempt, False, True)
+                return CanonicalCommitResult(None, current_head, attempt, False, True)
             if attempt.state != AttemptState.COMMITTING or attempt.state_version != expected_attempt_version:
                 raise ArtifactConflict("Attempt is not the expected committing generation.")
             self._require_lease(attempt_row, lease_owner, now=_now())
@@ -982,20 +814,15 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
             snapshot = self._snapshot_from_row(snapshot_row)
             stage = self._stage_from_row(stage_row)
             self._verify_stage_result(stage, snapshot)
-            head_row = conn.execute(
-                "SELECT * FROM canonical_transcript_heads WHERE transcript_id = ?",
-                (attempt.transcript_id,),
-            ).fetchone()
-            current_head = self._head_from_row(head_row)
             current_generation = current_head.generation if current_head else 0
             now = _now_iso()
             if current_generation != int(expected_head_generation):
-                cursor = conn.execute(
+                persisted = conn.execute(
                     """
                     UPDATE transcription_attempts
                     SET state = ?, state_version = state_version + 1, lease_owner = '',
                         lease_expires_at = '', updated_at = ?, finished_at = ?
-                    WHERE id = ? AND state = ? AND state_version = ?
+                    WHERE id = ? AND state = ? AND state_version = ? RETURNING *
                     """,
                     (
                         AttemptState.SUPERSEDED.value,
@@ -1005,11 +832,9 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                         AttemptState.COMMITTING.value,
                         expected_attempt_version,
                     ),
-                )
-                if cursor.rowcount != 1:
+                ).fetchone()
+                if persisted is None:
                     raise ArtifactConflict("Stale commit lost its attempt CAS.")
-                persisted = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-                conn.commit()
                 return CanonicalCommitResult(
                     artifact=None,
                     head=current_head,
@@ -1031,7 +856,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
             ]
             normalized_inputs: list[ArtifactInputDraft] = []
             seen_inputs: set[tuple[str, str]] = set()
-            for raw_input in [*automatic_inputs, *list(inputs)]:
+            for raw_input in [*automatic_inputs, *inputs]:
                 kind = _safe_scalar(raw_input.input_kind, field_name="input_kind")
                 input_id = _safe_scalar(raw_input.input_id, field_name="input_id")
                 _validate_safe_persisted_json({"inputId": input_id}, field_name=f"artifact_input.{kind}")
@@ -1085,12 +910,12 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
             )
             if conn.execute("SELECT 1 FROM transcripts WHERE id = ?", (attempt.transcript_id,)).fetchone() is None:
                 raise ArtifactNotFound("Compatibility transcript disappeared before commit.")
-            conn.execute(
+            artifact_row = conn.execute(
                 """
                 INSERT INTO canonical_transcript_artifacts
                     (id, transcript_id, attempt_id, generation, route_snapshot_id,
                      stage_result_id, schema_version, artifact_sha256, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) RETURNING *
                 """,
                 (
                     artifact_id,
@@ -1102,7 +927,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                     artifact_digest,
                     now,
                 ),
-            )
+            ).fetchone()
             conn.executemany(
                 """
                 INSERT INTO canonical_transcript_segments
@@ -1111,7 +936,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                      speaker_origin, alignment_quality, provider_native_id, occurrence_index)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [
+                (
                     (
                         item.artifact_id,
                         item.segment_id,
@@ -1130,7 +955,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                         item.occurrence_index,
                     )
                     for item in stable_segments
-                ],
+                ),
             )
             conn.execute(
                 """
@@ -1147,7 +972,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                     (artifact_id, input_kind, input_id, input_sha256, metadata_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                [
+                (
                     (
                         artifact_id,
                         item.input_kind,
@@ -1156,7 +981,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                         _canonical_json(dict(item.metadata)),
                     )
                     for item in normalized_inputs
-                ],
+                ),
             )
             self._fault("after_artifact_rows", conn)
             if current_head is None:
@@ -1195,7 +1020,7 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                 """,
                 (
                     legacy_content,
-                    _preview(legacy_content),
+                    transcript_preview(legacy_content),
                     compatibility_duration,
                     now,
                     attempt.transcript_id,
@@ -1207,22 +1032,15 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcripts_fts'"
             ).fetchone()
             if fts_exists is not None:
-                conn.execute("DELETE FROM transcripts_fts WHERE id = ?", (attempt.transcript_id,))
-                conn.execute(
-                    """
-                    INSERT INTO transcripts_fts(rowid, id, title, content, summary, channel)
-                    SELECT rowid, id, title, content, summary, channel
-                    FROM transcripts WHERE id = ?
-                    """,
-                    (attempt.transcript_id,),
-                )
-            complete_cursor = conn.execute(
+                conn.create_function("scriber_summary_text", 2, summary_visible_text, deterministic=True)
+                sync_fts_row(conn, attempt.transcript_id)
+            completed_row = conn.execute(
                 """
                 UPDATE transcription_attempts
                 SET state = ?, state_version = state_version + 1,
                     canonical_artifact_id = ?, lease_owner = '', lease_expires_at = '',
                     updated_at = ?, finished_at = ?
-                WHERE id = ? AND state = ? AND state_version = ?
+                WHERE id = ? AND state = ? AND state_version = ? RETURNING *
                 """,
                 (
                     AttemptState.COMPLETED.value,
@@ -1233,29 +1051,17 @@ class TranscriptArtifactStore(_TranscriptArtifactAttemptsMixin):
                     AttemptState.COMMITTING.value,
                     expected_attempt_version,
                 ),
-            )
-            if complete_cursor.rowcount != 1:
+            ).fetchone()
+            if completed_row is None:
                 raise ArtifactConflict("Attempt completion CAS lost.")
             self._fault("before_canonical_commit", conn)
-            artifact_row = conn.execute(
-                "SELECT * FROM canonical_transcript_artifacts WHERE id = ?", (artifact_id,)
-            ).fetchone()
-            head_row = conn.execute(
-                "SELECT * FROM canonical_transcript_heads WHERE transcript_id = ?",
-                (attempt.transcript_id,),
-            ).fetchone()
-            completed_row = conn.execute("SELECT * FROM transcription_attempts WHERE id = ?", (attempt_id,)).fetchone()
-            conn.commit()
             return CanonicalCommitResult(
-                artifact=self._artifact_from_row(conn, artifact_row),
-                head=self._head_from_row(head_row),
+                artifact=self._artifact_from_row(conn, artifact_row, segments=stable_segments),
+                head=CanonicalHead(attempt.transcript_id, artifact_id, generation, now),
                 attempt=self._attempt_from_row(completed_row),
                 committed=True,
                 superseded=False,
             )
-        except Exception:
-            conn.rollback()
-            raise
 
     def add_source_asset(
         self,

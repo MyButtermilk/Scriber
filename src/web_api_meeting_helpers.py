@@ -14,12 +14,12 @@ from typing import Any, Literal
 from src.api.voice_component_routes import VoiceEnrollmentCapturePort
 from src.core.error_taxonomy import ErrorCategory
 from src.core.provider_errors import ProviderUserError
-from src.core.ws_contracts import meeting_state_event
+from src.core.ws_contracts import meeting_live_status_event, meeting_state_event
 from src.data.audio_admission_store import AudioAdmissionClaim
 from src.data.meeting_store import MeetingStore
 from src.meeting_audio_retention import mix_covers_sources, retained_mix_path, retained_mix_source
 from src.runtime.audio_admission import AudioAdmissionLossHandler
-from src.runtime.cancellation import to_thread_cancellation_barrier
+from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.support_bundle import redact_text
 
 
@@ -65,6 +65,23 @@ class _MeetingCaptureOwnership:
     setup_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
+    def check_admission(self, stage: str) -> None:
+        if self.loss_requested:
+            raise _MeetingCaptureSetupError.admission_lost(stage)
+
+    async def request_native_capture(
+        self, command: Literal["audioMeetingStart", "audioMeetingResume"], payload: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any], asyncio.CancelledError | None]:
+        """Under setup_lock, remember a late native success before propagating cancellation."""
+        response, pending_cancel = await await_with_delayed_cancellation(
+            asyncio.to_thread(_wa().call_shell_ipc, command, payload, timeout_seconds=4.0)
+        )
+        native = response.get("payload") if isinstance(response.get("payload"), dict) else {}
+        if response.get("success"):
+            self.native_capture_started = True
+            self.capture_id = str(native.get("captureId") or "")
+        return response, native, pending_cancel
+
 
 class _MeetingCaptureSetupError(RuntimeError):
     def __init__(self, *, status: int, code: str, message: str):
@@ -72,6 +89,10 @@ class _MeetingCaptureSetupError(RuntimeError):
         self.status = int(status)
         self.code = str(code)
         self.message = str(message)
+
+    @classmethod
+    def admission_lost(cls, stage: str) -> _MeetingCaptureSetupError:
+        return cls(status=503, code="audio_admission_lost", message=f"Native audio ownership changed {stage}.")
 
 
 class _MeetingCaptureCleanupIncomplete(RuntimeError):
@@ -725,6 +746,157 @@ async def _adopt_meeting_live_preview(
             if meeting_id and getattr(controller, "_meeting_live_transcribers", {}).get(meeting_id) is live:
                 controller._meeting_live_transcribers.pop(meeting_id, None)
     return False
+
+
+def _meeting_resume_payload(
+    meeting_id: str, meeting: dict[str, Any], metadata: dict[str, Any], *, paused: bool = False
+) -> dict[str, Any]:
+    selection = metadata.get("deviceSelection")
+    if not isinstance(selection, dict):
+        selection = {}
+    payload = {
+        "meetingId": meeting_id,
+        "aecEnabled": bool(meeting.get("aecEnabled", True)),
+        "microphoneNativeEndpointIdHash": str(selection.get("microphoneNativeEndpointIdHash", "")),
+        "renderNativeEndpointIdHash": str(selection.get("renderNativeEndpointIdHash", "")),
+    }
+    if paused:
+        payload["captureId"] = metadata.get("captureId")
+    return payload
+
+
+@dataclass(slots=True)
+class _MeetingRecorderCallbacks:
+    """Bind the preview to one recorder start so a stale callback cannot feed the next preview."""
+
+    controller: Any
+    meeting_id: str
+    transcriber: Any | None = None
+
+    def on_pcm(self, source: str, pcm: bytes, _header: Any) -> None:
+        self.controller.on_meeting_pcm(self.meeting_id, self.transcriber, source, pcm)
+
+    def on_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        self.controller.on_meeting_checkpoint(self.meeting_id, checkpoint)
+
+    async def attach_preview(
+        self,
+        ownership: _MeetingCaptureOwnership,
+        meeting: dict[str, Any],
+        *,
+        stage: str,
+        offset_ms: int | None = None,
+    ) -> bool:
+        """Return whether the optional preview degraded after local recording started."""
+        offsets = None if offset_ms is None else {"microphone": offset_ms, "system": offset_ms}
+        live, degraded = await _wa()._start_meeting_live_preview_best_effort(
+            self.controller, meeting, timeline_offsets=offsets
+        )
+        if not await _wa()._adopt_meeting_live_preview(self.controller, ownership, live):
+            raise _MeetingCaptureSetupError.admission_lost(f"during {stage} preview setup")
+        self.transcriber = live
+        return degraded
+
+
+def _start_meeting_recorder(
+    controller: Any,
+    ownership: _MeetingCaptureOwnership,
+    native: dict[str, Any],
+    sources: list[dict[str, Any]],
+    *,
+    operation: Literal["start", "resume", "reconnect"],
+    recorder: Any | None = None,
+) -> _MeetingRecorderCallbacks:
+    """Install cleanup ownership before starting any pipe reader. Caller holds setup_lock."""
+    meeting_id = ownership.meeting_id
+    callbacks = _MeetingRecorderCallbacks(controller, meeting_id)
+    if recorder is None:
+        recorder = _wa().MeetingAudioRecorder(
+            meeting_id,
+            _wa().data_dir() / "meetings",
+            controller._meeting_store,
+            sample_rate=int(native["sampleRate"]),
+            on_pcm=callbacks.on_pcm,
+            on_checkpoint=callbacks.on_checkpoint,
+        )
+    else:
+        recorder.on_pcm = callbacks.on_pcm
+        recorder.on_checkpoint = callbacks.on_checkpoint
+    ownership.recorder = recorder
+    try:
+        recorder.start(sources)
+    except Exception as exc:
+        if operation == "reconnect":
+            raise
+        raise _MeetingCaptureSetupError(
+            status=503,
+            code=f"frame_recorder_{operation}_failed",
+            message=f"Meeting audio persistence could not {operation} ({type(exc).__name__}).",
+        ) from exc
+    controller._meeting_recorders[meeting_id] = recorder
+    return callbacks
+
+
+def _update_meeting_capture_metadata(
+    metadata: dict[str, Any],
+    meeting: dict[str, Any],
+    native: dict[str, Any],
+    *,
+    offset_ms: int,
+    started_at: str,
+    degraded: bool,
+    initial: bool = False,
+) -> None:
+    for key in ("captureId", "sampleRate", "frameDurationMs", "aecActive", "aecRequested"):
+        if key in native:
+            metadata[key] = native[key]
+    metadata.pop("pauseStartedAtMs", None)
+    metadata.pop("pauseStartedAtUtc", None)
+    metadata["timelineOffsetMs"] = offset_ms
+    metadata["timelineStartedAtUtc"] = started_at
+    metadata["livePreview"] = _wa()._meeting_live_preview_metadata(
+        meeting, degraded=degraded, error_code="live_stt_start_failed" if initial else "live_stt_resume_failed"
+    )
+
+
+async def _commit_meeting_recording(
+    controller: Any,
+    ownership: _MeetingCaptureOwnership,
+    claim: AudioAdmissionClaim | None,
+    metadata: dict[str, Any],
+    *,
+    stage: str,
+    degraded: bool,
+) -> tuple[dict[str, Any], asyncio.CancelledError | None]:
+    """Record the transition under the setup lock, then let loss cleanup run before checking durability."""
+    async with ownership.setup_lock:
+        ownership.check_admission(f"before {stage} committed")
+        recording, pending_cancel = await await_with_delayed_cancellation(
+            asyncio.to_thread(
+                controller._meeting_store.transition,
+                ownership.meeting_id,
+                "recording",
+                error_code=metadata["livePreview"]["errorCode"] if degraded else "",
+                error_message="Live transcription is unavailable. Durable local audio recording continues."
+                if degraded
+                else "",
+                capture_metadata=metadata,
+            )
+        )
+        ownership.check_admission(f"while {stage} committed")
+    if not await _wa()._mark_meeting_capture_durable_if_owned(controller, ownership, claim):
+        raise _MeetingCaptureSetupError.admission_lost(f"before {stage} became durable")
+    return recording, pending_cancel
+
+
+async def _publish_meeting_recording(
+    controller: Any, meeting_id: str, capture_id: str, recording: dict[str, Any], *, degraded: bool
+) -> None:
+    controller.start_meeting_capture_watchdog(meeting_id, capture_id)
+    await controller.broadcast(meeting_state_event(recording))
+    if degraded:
+        for source in ("microphone", "system"):
+            await controller.broadcast(meeting_live_status_event(meeting_id, source, "degraded", 0))
 
 
 async def _cleanup_meeting_capture_ownership(

@@ -43,178 +43,72 @@ from src.core.provider_capabilities import (
 from src.core.provider_errors import provider_transport_error
 from src.injector import (
     InjectionTargetGuard as InjectionTargetGuard,
-)
-from src.injector import (
     TextInjector as TextInjector,
 )
 from src.mic_silence_stop import MicSilenceStopObserver
 from src.microphone import MicrophoneInput as MicrophoneInput
 from src.pipeline_analyzers import (
     LIVE_STT_STOP_END_FRAME_FINALIZES as LIVE_STT_STOP_END_FRAME_FINALIZES,
-)
-from src.pipeline_analyzers import (
     LIVE_STT_STOP_PROVIDER_MANUAL as LIVE_STT_STOP_PROVIDER_MANUAL,
-)
-from src.pipeline_analyzers import (
     LIVE_STT_STOP_VAD_FLUSH_BEFORE_END as LIVE_STT_STOP_VAD_FLUSH_BEFORE_END,
-)
-from src.pipeline_analyzers import (
     _analyzer_warmup_enabled as _analyzer_warmup_enabled,
-)
-from src.pipeline_analyzers import (
     _AnalyzerCache as _AnalyzerCache,
-)
-from src.pipeline_analyzers import (
     _create_local_smart_turn_analyzer as _create_local_smart_turn_analyzer,
-)
-from src.pipeline_analyzers import (
     _create_soniox_smart_turn_processor as _create_soniox_smart_turn_processor,
-)
-from src.pipeline_analyzers import (
     _create_vad_analyzer as _create_vad_analyzer,
-)
-from src.pipeline_analyzers import (
     _get_cached_mic_resolution as _get_cached_mic_resolution,
-)
-from src.pipeline_analyzers import (
     _live_analyzer_diagnostics as _live_analyzer_diagnostics,
-)
-from src.pipeline_analyzers import (
     _live_analyzer_requirements as _live_analyzer_requirements,
-)
-from src.pipeline_analyzers import (
     _live_recording_gate_needed as _live_recording_gate_needed,
-)
-from src.pipeline_analyzers import (
     _live_service_needs_local_vad as _live_service_needs_local_vad,
-)
-from src.pipeline_analyzers import (
     _live_service_uses_async_finalization as _live_service_uses_async_finalization,
-)
-from src.pipeline_analyzers import (
     _live_service_uses_native_streaming as _live_service_uses_native_streaming,
-)
-from src.pipeline_analyzers import (
     _live_stt_stop_strategy as _live_stt_stop_strategy,
-)
-from src.pipeline_analyzers import (
     _mic_device_cache_key as _mic_device_cache_key,
-)
-from src.pipeline_analyzers import (
     _mic_device_resolution_cache_ttl as _mic_device_resolution_cache_ttl,
-)
-from src.pipeline_analyzers import (
     _ordered_live_pipeline_steps as _ordered_live_pipeline_steps,
-)
-from src.pipeline_analyzers import (
     _redact_provider_error_text as _redact_provider_error_text,
-)
-from src.pipeline_analyzers import (
     _resolve_live_mic_capture_device as _resolve_live_mic_capture_device,
-)
-from src.pipeline_analyzers import (
     _resolve_mic_device as _resolve_mic_device,
-)
-from src.pipeline_analyzers import (
     _set_cached_mic_resolution as _set_cached_mic_resolution,
-)
-from src.pipeline_analyzers import (
     invalidate_mic_device_resolution_cache as invalidate_mic_device_resolution_cache,
 )
 from src.pipeline_file_runner import _ScriberPipelineFileRunnerMixin
 from src.pipeline_live_audio import _ScriberPipelineLiveAudioMixin
 from src.pipeline_processors import (
     _GOOGLE_STREAM_ROTATION_SECONDS as _GOOGLE_STREAM_ROTATION_SECONDS,
-)
-from src.pipeline_processors import (
     LANGUAGE_MAP as LANGUAGE_MAP,
-)
-from src.pipeline_processors import (
     ConnectionErrorHandlerProcessor as ConnectionErrorHandlerProcessor,
-)
-from src.pipeline_processors import (
     PipecatVadSpeechObserver as PipecatVadSpeechObserver,
-)
-from src.pipeline_processors import (
     SegmentedSTTRecordingGate as SegmentedSTTRecordingGate,
-)
-from src.pipeline_processors import (
     SonioxAsyncProcessor as SonioxAsyncProcessor,
-)
-from src.pipeline_processors import (
     TranscriptionCallbackProcessor as TranscriptionCallbackProcessor,
-)
-from src.pipeline_processors import (
     _assemblyai_37_compatible_service_class as _assemblyai_37_compatible_service_class,
-)
-from src.pipeline_processors import (
     _create_assemblyai_realtime_service as _create_assemblyai_realtime_service,
-)
-from src.pipeline_processors import (
     _diarized_text_from_frame_result as _diarized_text_from_frame_result,
-)
-from src.pipeline_processors import (
     _FileCommitFlushFrame as _FileCommitFlushFrame,
-)
-from src.pipeline_processors import (
     _FileCommitSegmenter as _FileCommitSegmenter,
-)
-from src.pipeline_processors import (
     _FileProviderErrorProcessor as _FileProviderErrorProcessor,
-)
-from src.pipeline_processors import (
     _filter_supported_kwargs as _filter_supported_kwargs,
-)
-from src.pipeline_processors import (
     _format_deepgram_words_with_speakers as _format_deepgram_words_with_speakers,
-)
-from src.pipeline_processors import (
     _format_speaker_transcript_tokens as _format_speaker_transcript_tokens,
-)
-from src.pipeline_processors import (
     _google_finalizing_service_class as _google_finalizing_service_class,
-)
-from src.pipeline_processors import (
     _is_assemblyai_37_streaming_model as _is_assemblyai_37_streaming_model,
-)
-from src.pipeline_processors import (
     _load_soniox_realtime_classes as _load_soniox_realtime_classes,
-)
-from src.pipeline_processors import (
     _mistral_segmented_live_model as _mistral_segmented_live_model,
-)
-from src.pipeline_processors import (
     _pcm16_rms as _pcm16_rms,
-)
-from src.pipeline_processors import (
     _pipecat_language as _pipecat_language,
-)
-from src.pipeline_processors import (
     _provider_commit_results as _provider_commit_results,
-)
-from src.pipeline_processors import (
     _ProviderCommitResults as _ProviderCommitResults,
-)
-from src.pipeline_processors import (
     _ProviderIngressDrainFrame as _ProviderIngressDrainFrame,
-)
-from src.pipeline_processors import (
     _ProviderIngressDrainProcessor as _ProviderIngressDrainProcessor,
-)
-from src.pipeline_processors import (
     _speechmatics_stop_flushing_service_class as _speechmatics_stop_flushing_service_class,
-)
-from src.pipeline_processors import (
     _word_value as _word_value,
-)
-from src.pipeline_processors import (
     direct_file_workflow_timeout_seconds as direct_file_workflow_timeout_seconds,
 )
 from src.pipeline_stt_factory import _ScriberPipelineSttFactoryMixin
 from src.runtime.http_response import (
     read_response_json_limited as read_response_json_limited,
-)
-from src.runtime.http_response import (
     read_response_text_limited as read_response_text_limited,
 )
 from src.runtime.media_tools import find_media_tool as find_media_tool

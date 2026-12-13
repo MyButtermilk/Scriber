@@ -11,18 +11,18 @@ from __future__ import annotations
 import contextlib
 import re
 import sqlite3
-import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from src import database
-from src.runtime.sqlite_guard import GuardedConnection
+from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
 
 _SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
 _RESOURCE = "native_audio"
 _GENERATION_TABLE = "audio_admission_generations"
+_CLAIM_MATCH = "resource=? AND owner_kind=? AND owner_id=? AND controller_id=? AND state_version=?"
 
 
 class AudioAdmissionStoreError(RuntimeError):
@@ -43,6 +43,13 @@ class AudioAdmissionClaim:
     state_version: int
     lease_expires_at: str
     updated_at: str
+
+    def identity(self) -> tuple[str, str, str, str, int]:
+        return _RESOURCE, self.owner_kind, self.owner_id, self.controller_id, self.state_version
+
+    def expired(self, now: datetime) -> bool:
+        expiry = _parse_iso(self.lease_expires_at)
+        return expiry is None or expiry <= now
 
 
 def _utc_now() -> datetime:
@@ -70,59 +77,35 @@ def _safe(value: str, *, field: str) -> str:
     return clean
 
 
-class AudioAdmissionStore:
+def _lease_expiry(now: datetime, ttl_seconds: float) -> str:
+    ttl = float(ttl_seconds)
+    if not 5.0 <= ttl <= 86_400.0:
+        raise ValueError("ttl_seconds must be between 5 and 86400 seconds.")
+    return _iso(now + timedelta(seconds=ttl))
+
+
+class AudioAdmissionStore(ThreadLocalSQLiteStore):
     def __init__(
         self,
         db_path: Path | None = None,
         *,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
-        self.db_path = Path(db_path or database._DB_PATH)
+        super().__init__(Path(db_path or database._DB_PATH), foreign_keys=True, timeout=10.0)
         self._now = now
-        self._local = threading.local()
-        self._conns_lock = threading.Lock()
-        self._conns: list[GuardedConnection] = []
-        self._dir_ensured = False
 
-    def _connect(self) -> GuardedConnection:
-        cached = getattr(self._local, "conn", None)
-        cached_path = getattr(self._local, "db_path", None)
-        if cached is not None and cached_path == self.db_path:
-            try:
-                # Verify connection is still open without roundtripping disk.
-                _ = cached.in_transaction
-                return cached
-            except sqlite3.ProgrammingError:
-                self._local.conn = None
-        if not self._dir_ensured:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self._dir_ensured = True
-        conn = sqlite3.connect(self.db_path, timeout=10.0, factory=GuardedConnection)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA cache_size=-512")
-        self._local.conn = conn
-        self._local.db_path = self.db_path
-        with self._conns_lock:
-            self._conns.append(conn)
-        return conn
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
 
-    def close(self) -> None:
-        with self._conns_lock:
-            conns = list(self._conns)
-            self._conns.clear()
-        for conn in conns:
-            with contextlib.suppress(Exception):
-                conn.close()
-        self._local.conn = None
+    @contextlib.contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
 
     def initialize(self) -> None:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with contextlib.closing(self), self._write() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audio_admission_claims (
@@ -158,27 +141,17 @@ class AudioAdmissionStore:
                 """,
                 (_RESOURCE, current_generation),
             )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self.close()
 
     @staticmethod
     def _next_generation(conn: sqlite3.Connection, *, floor: int = 0) -> int:
         row = conn.execute(
-            f"SELECT last_generation FROM {_GENERATION_TABLE} WHERE resource=?",
-            (_RESOURCE,),
+            f"""UPDATE {_GENERATION_TABLE} SET last_generation=MAX(last_generation,?) + 1
+                WHERE resource=? RETURNING last_generation""",
+            (floor, _RESOURCE),
         ).fetchone()
         if row is None:
             raise AudioAdmissionStoreError("Native audio admission store is not initialized.")
-        generation = max(int(row["last_generation"]), int(floor)) + 1
-        conn.execute(
-            f"UPDATE {_GENERATION_TABLE} SET last_generation=? WHERE resource=?",
-            (generation, _RESOURCE),
-        )
-        return generation
+        return int(row["last_generation"])
 
     @staticmethod
     def _from_row(row: sqlite3.Row) -> AudioAdmissionClaim:
@@ -191,6 +164,19 @@ class AudioAdmissionStore:
             updated_at=str(row["updated_at"]),
         )
 
+    def _current(self, conn: sqlite3.Connection) -> AudioAdmissionClaim | None:
+        row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
+        return self._from_row(row) if row is not None else None
+
+    def _updated_claim(self, conn: sqlite3.Connection, cursor: sqlite3.Cursor) -> AudioAdmissionClaim:
+        row = cursor.fetchone()
+        if row is not None:
+            return self._from_row(row)
+        current = self._current(conn)
+        if current is not None:
+            raise AudioAdmissionConflict(current)
+        raise AudioAdmissionStoreError("Native audio lease no longer exists.")
+
     def acquire(
         self,
         *,
@@ -202,29 +188,19 @@ class AudioAdmissionStore:
         owner_kind = _safe(owner_kind, field="owner_kind")
         owner_id = _safe(owner_id, field="owner_id")
         controller_id = _safe(controller_id, field="controller_id")
-        ttl = float(ttl_seconds)
-        if not 5.0 <= ttl <= 86_400.0:
-            raise ValueError("ttl_seconds must be between 5 and 86400 seconds.")
         now = self._now().astimezone(UTC)
-        expires = now + timedelta(seconds=ttl)
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-            previous_version = 0
-            if row is not None:
-                current = self._from_row(row)
-                previous_version = current.state_version
-                current_expiry = _parse_iso(current.lease_expires_at)
-                same_owner = (
-                    current.owner_kind == owner_kind
-                    and current.owner_id == owner_id
-                    and current.controller_id == controller_id
-                )
-                if current_expiry is not None and current_expiry > now and not same_owner:
-                    raise AudioAdmissionConflict(current)
-            version = self._next_generation(conn, floor=previous_version)
-            conn.execute(
+        expires = _lease_expiry(now, ttl_seconds)
+        with self._write() as conn:
+            current = self._current(conn)
+            if (
+                current is not None
+                and not current.expired(now)
+                and (current.owner_kind, current.owner_id, current.controller_id)
+                != (owner_kind, owner_id, controller_id)
+            ):
+                raise AudioAdmissionConflict(current)
+            version = self._next_generation(conn, floor=current.state_version if current else 0)
+            cursor = conn.execute(
                 """
                 INSERT INTO audio_admission_claims
                     (resource,owner_kind,owner_id,controller_id,state_version,
@@ -237,23 +213,11 @@ class AudioAdmissionStore:
                     state_version=excluded.state_version,
                     lease_expires_at=excluded.lease_expires_at,
                     updated_at=excluded.updated_at
+                RETURNING *
                 """,
-                (
-                    _RESOURCE,
-                    owner_kind,
-                    owner_id,
-                    controller_id,
-                    version,
-                    _iso(expires),
-                    _iso(now),
-                ),
+                (_RESOURCE, owner_kind, owner_id, controller_id, version, expires, _iso(now)),
             )
-            persisted = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-            conn.commit()
-            return self._from_row(persisted)
-        except Exception:
-            conn.rollback()
-            raise
+            return self._updated_claim(conn, cursor)
 
     def renew(
         self,
@@ -261,42 +225,14 @@ class AudioAdmissionStore:
         *,
         ttl_seconds: float = 600.0,
     ) -> AudioAdmissionClaim:
-        ttl = float(ttl_seconds)
-        if not 5.0 <= ttl <= 86_400.0:
-            raise ValueError("ttl_seconds must be between 5 and 86400 seconds.")
         now = self._now().astimezone(UTC)
-        expires = now + timedelta(seconds=ttl)
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        expires = _lease_expiry(now, ttl_seconds)
+        with self._write() as conn:
             cursor = conn.execute(
-                """
-                UPDATE audio_admission_claims
-                SET lease_expires_at=?,updated_at=?
-                WHERE resource=? AND owner_kind=? AND owner_id=?
-                  AND controller_id=? AND state_version=?
-                """,
-                (
-                    _iso(expires),
-                    _iso(now),
-                    _RESOURCE,
-                    claim.owner_kind,
-                    claim.owner_id,
-                    claim.controller_id,
-                    claim.state_version,
-                ),
+                f"UPDATE audio_admission_claims SET lease_expires_at=?,updated_at=? WHERE {_CLAIM_MATCH} RETURNING *",
+                (expires, _iso(now), *claim.identity()),
             )
-            if cursor.rowcount != 1:
-                row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-                if row is not None:
-                    raise AudioAdmissionConflict(self._from_row(row))
-                raise AudioAdmissionStoreError("Native audio lease no longer exists.")
-            persisted = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-            conn.commit()
-            return self._from_row(persisted)
-        except Exception:
-            conn.rollback()
-            raise
+            return self._updated_claim(conn, cursor)
 
     def transfer(
         self,
@@ -306,94 +242,30 @@ class AudioAdmissionStore:
     ) -> AudioAdmissionClaim:
         owner_id = _safe(owner_id, field="owner_id")
         now = self._now().astimezone(UTC)
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._write() as conn:
             version = self._next_generation(conn, floor=claim.state_version)
             cursor = conn.execute(
-                """
-                UPDATE audio_admission_claims
-                SET owner_id=?,state_version=?,updated_at=?
-                WHERE resource=? AND owner_kind=? AND owner_id=?
-                  AND controller_id=? AND state_version=?
-                """,
-                (
-                    owner_id,
-                    version,
-                    _iso(now),
-                    _RESOURCE,
-                    claim.owner_kind,
-                    claim.owner_id,
-                    claim.controller_id,
-                    claim.state_version,
-                ),
+                f"""UPDATE audio_admission_claims SET owner_id=?,state_version=?,updated_at=?
+                    WHERE {_CLAIM_MATCH} RETURNING *""",
+                (owner_id, version, _iso(now), *claim.identity()),
             )
-            if cursor.rowcount != 1:
-                row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-                if row is not None:
-                    raise AudioAdmissionConflict(self._from_row(row))
-                raise AudioAdmissionStoreError("Native audio lease no longer exists.")
-            persisted = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-            conn.commit()
-            return self._from_row(persisted)
-        except Exception:
-            conn.rollback()
-            raise
+            return self._updated_claim(conn, cursor)
 
     def release(self, claim: AudioAdmissionClaim) -> bool:
-        conn = self._connect()
-        try:
-            cursor = conn.execute(
-                """
-                DELETE FROM audio_admission_claims
-                WHERE resource=? AND owner_kind=? AND owner_id=?
-                  AND controller_id=? AND state_version=?
-                """,
-                (
-                    _RESOURCE,
-                    claim.owner_kind,
-                    claim.owner_id,
-                    claim.controller_id,
-                    claim.state_version,
-                ),
-            )
-            conn.commit()
+        with contextlib.closing(self), self._connect() as conn:
+            cursor = conn.execute(f"DELETE FROM audio_admission_claims WHERE {_CLAIM_MATCH}", claim.identity())
             return cursor.rowcount == 1
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            self.close()
 
     def active(self) -> AudioAdmissionClaim | None:
         now = self._now().astimezone(UTC)
-        conn = self._connect()
-        # Fast read-only path: avoid taking a write lock when no expired claim
-        # needs deletion (99.9% of Live Mic starts).
-        row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-        if row is None:
-            return None
-        current = self._from_row(row)
-        expiry = _parse_iso(current.lease_expires_at)
-        if expiry is not None and expiry > now:
+        with self._connect() as conn:
+            current = self._current(conn)
+        if current is None or not current.expired(now):
             return current
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM audio_admission_claims WHERE resource=?", (_RESOURCE,)).fetchone()
-            if row is None:
-                conn.commit()
+        # A heartbeat or takeover can win the race before we acquire the lock.
+        with self._write() as conn:
+            current = self._current(conn)
+            if current is not None and current.expired(now):
+                conn.execute(f"DELETE FROM audio_admission_claims WHERE {_CLAIM_MATCH}", current.identity())
                 return None
-            current = self._from_row(row)
-            expiry = _parse_iso(current.lease_expires_at)
-            if expiry is None or expiry <= now:
-                conn.execute(
-                    "DELETE FROM audio_admission_claims WHERE resource=? AND state_version=?",
-                    (_RESOURCE, current.state_version),
-                )
-                conn.commit()
-                return None
-            conn.commit()
             return current
-        except Exception:
-            conn.rollback()
-            raise

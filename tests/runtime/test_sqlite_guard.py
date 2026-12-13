@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -119,13 +120,28 @@ def test_guarded_connection_keeps_sqlite_cursor_semantics(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "store_factory",
-    [JobStore, LatencyMetricsStore, MeetingImportStore, TranscriptArtifactStore],
+    ("store_factory", "foreign_keys", "isolation_level"),
+    [(JobStore, 0, ""), (LatencyMetricsStore, 0, ""), (MeetingImportStore, 1, None), (TranscriptArtifactStore, 1, "")],
 )
-def test_thread_local_stores_open_guarded_connections(tmp_path, store_factory):
+def test_thread_local_stores_open_guarded_connections(tmp_path, store_factory, foreign_keys, isolation_level):
     store = store_factory(tmp_path / "store.db")
     try:
-        assert isinstance(store._connect(), GuardedConnection)
+        main = store._connect()
+        assert isinstance(main, GuardedConnection)
+        assert main.isolation_level == isolation_level
+        assert main.execute("PRAGMA foreign_keys").fetchone()[0] == foreign_keys
+        assert main.execute("PRAGMA busy_timeout").fetchone()[0] == 30_000
+        assert main.execute("PRAGMA cache_size").fetchone()[0] == -512
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            original = worker.submit(store._connect).result()
+            assert original is not main
+            assert worker.submit(store._connect).result() is original
+            store.close()
+            with pytest.raises(sqlite3.ProgrammingError):
+                original.execute("SELECT 1")
+            reopened = worker.submit(store._connect).result()
+            assert reopened is not original
+            assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     finally:
         store.close()
 

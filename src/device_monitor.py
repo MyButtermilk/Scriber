@@ -8,80 +8,37 @@ import time
 import weakref
 from collections.abc import Callable
 from importlib import import_module
-from importlib.util import find_spec
 from typing import Any
 
 from loguru import logger
 
-from src.audio_devices import get_input_hostapi_priorities, normalize_device_name
+from src.audio_devices import InputDeviceInventory, normalize_device_name, sounddevice_available
 
-# Importing sounddevice initializes CFFI/PortAudio and used to add roughly half
-# a second to every backend process before DeviceMonitor had even started its
-# worker. Keep the historical public globals so tests and downstream embedders
-# can still monkeypatch ``sd`` and ``HAS_SOUNDDEVICE``; only the real module is
-# resolved lazily, once, when the monitor worker actually enumerates devices.
-try:
-    HAS_SOUNDDEVICE = find_spec("sounddevice") is not None
-except Exception:
-    # A frozen importer may not implement find_spec completely. Let the first
-    # real use attempt the guarded import and fail to the Default-only list.
-    HAS_SOUNDDEVICE = True
+# Keep public overrides for embedded runtimes. Only the monitor worker imports PortAudio.
+HAS_SOUNDDEVICE = sounddevice_available()
 sd: Any | None = None
 _SOUNDDEVICE_IMPORT_LOCK = threading.Lock()
 _SOUNDDEVICE_IMPORT_ATTEMPTED = False
 
 
 def _load_sounddevice_once() -> Any | None:
-    """Return sounddevice without loading it on the backend import path.
-
-    ``sd``/``HAS_SOUNDDEVICE`` remain intentional monkeypatch seams. A supplied
-    fake module wins without touching importlib, while setting availability to
-    false retains the previous fail-safe Default-only behavior.
-    """
-
     global HAS_SOUNDDEVICE, _SOUNDDEVICE_IMPORT_ATTEMPTED, sd
 
-    current = sd
-    if current is not None:
-        return current if HAS_SOUNDDEVICE else None
-    if not HAS_SOUNDDEVICE:
-        return None
-
-    with _SOUNDDEVICE_IMPORT_LOCK:
-        current = sd
-        if current is not None:
-            return current if HAS_SOUNDDEVICE else None
-        if not HAS_SOUNDDEVICE or _SOUNDDEVICE_IMPORT_ATTEMPTED:
-            return None
-        _SOUNDDEVICE_IMPORT_ATTEMPTED = True
-        try:
-            current = import_module("sounddevice")
-        except Exception:
-            HAS_SOUNDDEVICE = False
-            sd = None
-            return None
-        sd = current
-        HAS_SOUNDDEVICE = True
-        return current
+    if sd is None and HAS_SOUNDDEVICE:
+        with _SOUNDDEVICE_IMPORT_LOCK:
+            if sd is None and not _SOUNDDEVICE_IMPORT_ATTEMPTED:
+                _SOUNDDEVICE_IMPORT_ATTEMPTED = True
+                try:
+                    sd = import_module("sounddevice")
+                except Exception:
+                    HAS_SOUNDDEVICE = False
+    return sd if HAS_SOUNDDEVICE else None
 
 
 _DEVICE_GUARD_LOCK = threading.RLock()
 _ACTIVE_STREAMS = 0
 _STREAM_IDLE_WAKE_EVENTS: weakref.WeakSet[threading.Event] = weakref.WeakSet()
 
-_EXCLUDE_PATTERNS = (
-    "soundmapper",
-    "stereo mix",
-    "stereomix",
-    "what u hear",
-    "loopback",
-    "primary sound",
-    "sound capture driver",
-    "soundaufnahmetreiber",
-    "primarer soundaufnahmetreiber",
-)
-_OUTPUT_HINTS = ("output", "speaker", "lautsprecher", "headphone", "pc-lautsprecher")
-_GENERIC_INPUT_RE = re.compile(r"^\s*input\s*\(\s*\)\s*$", re.IGNORECASE)
 _WINDOWS_ENDPOINT_FLOW_RE = re.compile(r"\{0\.0\.(\d+)\.", re.IGNORECASE)
 _E_RENDER = 0
 _E_CAPTURE = 1
@@ -161,75 +118,6 @@ def _endpoint_id_flow_hint(device_id) -> int | None:
     return _to_int(match.group(1), -1)
 
 
-def _default_input_index(sounddevice_module: Any | None = None) -> int | None:
-    sounddevice = _load_sounddevice_once() if sounddevice_module is None else sounddevice_module
-    if sounddevice is None:
-        return None
-    try:
-        dev = sounddevice.default.device
-        idx = int(dev[0]) if isinstance(dev, (tuple, list)) and dev else int(dev)
-        if idx >= 0:
-            return idx
-    except Exception:
-        return None
-    return None
-
-
-def _looks_virtual_or_output(name: str) -> bool:
-    if not name:
-        return True
-    if _GENERIC_INPUT_RE.match(name):
-        return True
-    lowered = name.lower()
-    if any(pattern in lowered for pattern in _EXCLUDE_PATTERNS):
-        return True
-    return any(pattern in lowered for pattern in _OUTPUT_HINTS)
-
-
-def _pick_primary_hostapi(
-    all_devices: list[dict],
-    *,
-    default_idx: int | None,
-    host_priorities: list[int],
-) -> int | None:
-    def host_has_real_inputs(hostapi_idx: int) -> bool:
-        for device in all_devices:
-            if _to_int(device.get("hostapi", -1), -1) != hostapi_idx:
-                continue
-            if _to_int(device.get("max_input_channels", 0), 0) <= 0:
-                continue
-            name = str(device.get("name", "")).strip()
-            if not name or _looks_virtual_or_output(name):
-                continue
-            if not normalize_device_name(name):
-                continue
-            return True
-        return False
-
-    # Prefer the host API of the current Windows default input device (same idea as Handy/VoiceTypr: one host).
-    if default_idx is not None and 0 <= default_idx < len(all_devices):
-        default_hostapi = _to_int(all_devices[default_idx].get("hostapi", -1), -1)
-        if default_hostapi >= 0 and host_has_real_inputs(default_hostapi):
-            return default_hostapi
-
-    # Fallback: first prioritized host with real inputs.
-    for hostapi_idx in host_priorities:
-        if hostapi_idx >= 0 and host_has_real_inputs(hostapi_idx):
-            return hostapi_idx
-
-    # Final fallback: first host with real inputs.
-    seen: set[int] = set()
-    for device in all_devices:
-        hostapi_idx = _to_int(device.get("hostapi", -1), -1)
-        if hostapi_idx < 0 or hostapi_idx in seen:
-            continue
-        seen.add(hostapi_idx)
-        if host_has_real_inputs(hostapi_idx):
-            return hostapi_idx
-
-    return None
-
-
 def _enumerate_microphones(
     *,
     sample_rate: int = 16000,
@@ -241,62 +129,10 @@ def _enumerate_microphones(
         return result
 
     with get_device_guard_lock():
-        try:
-            all_devices = list(sounddevice.query_devices())
-        except Exception as exc:
-            logger.debug(f"[DeviceMonitor] query_devices failed: {exc}")
-            return result
-
-        try:
-            host_priorities = get_input_hostapi_priorities(
-                sounddevice,
-                all_devices,
-                sample_rate=sample_rate,
-                channels=channels,
-            )
-        except Exception:
-            host_priorities = []
-
-        default_idx = _default_input_index(sounddevice)
-        default_norm = ""
-        if default_idx is not None and 0 <= default_idx < len(all_devices):
-            default_norm = normalize_device_name(str(all_devices[default_idx].get("name", "")))
-
-        selected_hostapi = _pick_primary_hostapi(
-            all_devices,
-            default_idx=default_idx,
-            host_priorities=host_priorities,
-        )
-
-        best_by_norm: dict[str, tuple[tuple[int, int], str, bool]] = {}
-        for idx, device in enumerate(all_devices):
-            hostapi_idx = _to_int(device.get("hostapi", -1), -1)
-            if selected_hostapi is not None and hostapi_idx != selected_hostapi:
-                continue
-
-            if _to_int(device.get("max_input_channels", 0), 0) <= 0:
-                continue
-            name = str(device.get("name", "")).strip()
-            if not name:
-                continue
-            if _looks_virtual_or_output(name):
-                continue
-            norm = normalize_device_name(name)
-            if not norm:
-                continue
-
-            is_default = (default_idx is not None and idx == default_idx) or (default_norm and norm == default_norm)
-            score = (0 if is_default else 1, idx)
-
-            existing = best_by_norm.get(norm)
-            if existing is None or score < existing[0]:
-                best_by_norm[norm] = (score, name, bool(is_default))
-
-        unique_items = sorted(best_by_norm.values(), key=lambda item: item[1].lower())
-        for _, name, is_default in unique_items:
-            label = f"{name} (Default)" if is_default else name
-            result.append({"deviceId": name, "label": label})
-
+        inventory = InputDeviceInventory(sounddevice, sample_rate=sample_rate, channels=channels)
+        for entry in inventory.microphones(monitoring=True):
+            label = f"{entry.name} (Default)" if entry.is_default else entry.name
+            result.append({"deviceId": entry.name, "label": label})
     return result
 
 
@@ -372,8 +208,8 @@ class DeviceMonitor:
         self._last_native_hint_at = 0.0
         self._last_native_hint: dict[str, object] | None = None
 
-        self._enumerator = None
-        self._notification_client = None
+        self._enumerator: Any = None
+        self._notification_client: _NoopNotificationClient | None = None
         self._com_initialized = False
         self._supports_native_events = False
         self._native_notifications_active = False
@@ -811,7 +647,7 @@ class DeviceMonitor:
 
     def _setup_native_notifications(self) -> None:
         self._native_notifications_active = False
-        if not self._supports_native_events:
+        if not self._supports_native_events or self._pycaw_audio_utilities is None:
             return
         try:
             import comtypes  # type: ignore

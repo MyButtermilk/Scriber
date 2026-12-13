@@ -78,12 +78,6 @@
   min-height: 1.75rem;
 }
 
-.file-upload-limits .info-tooltip-trigger.is-compact {
-  min-width: 1.5rem;
-  min-height: 1.5rem;
-  padding: 0.25rem;
-}
-
 .file-upload-limits-details {
   display: grid;
   gap: 0.4rem;

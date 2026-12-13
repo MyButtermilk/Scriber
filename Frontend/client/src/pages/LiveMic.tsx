@@ -1,11 +1,14 @@
-import { useEffect, useState, useCallback, memo, useMemo, useRef, type CSSProperties } from "react";
+import { useEffect, useState, useCallback, memo, useMemo, useRef, type RefObject } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { Clock, Globe, Mic } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
-import { DeleteActionButton } from "@/components/ui/delete-action-button";
-import { CopyActionButton } from "@/components/ui/copy-action-button";
+import {
+  TranscriptHistoryActions,
+  TranscriptHistoryCard,
+  TranscriptHistoryDate,
+} from "@/components/transcript-history-card";
+import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { PageIntro } from "@/components/page-intro";
 import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
@@ -13,16 +16,13 @@ import { VirtualTranscriptHistory } from "@/components/virtual-transcript-histor
 import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
 import { EmptyState } from "@/components/ui/empty-state";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import { useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
-import type { BackendStateResponse } from "@/lib/api-types";
+import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { showRecordingErrorToast } from "@/lib/recording-error-toast";
-import { isFailureOnlyContent } from "@/lib/request-errors";
-import { useTranscriptAutoRefresh } from "@/hooks/use-transcript-auto-refresh";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { formatDurationLikeYoutube } from "@/lib/duration";
 import {
@@ -30,7 +30,7 @@ import {
   loadVisualizerBarCount,
   normalizeVisualizerBarCount,
 } from "@/lib/visualizer-settings";
-import { transcriptHistoryQueryKey, useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
+import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { transcriptHistoryPeriod } from "@/lib/transcript-history-period";
 import {
   captureBenchmarkButtonActivationMarker,
@@ -44,24 +44,7 @@ import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
 import { HotkeySentence } from "@/components/hotkey-keycaps";
 import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 
-const MIC_VISUAL_NOISE_FLOOR = 0.00003;
-const MIC_VISUAL_DISPLAY_SCALE = 90;
-
-type Transcript = {
-  id: string;
-  title: string;
-  date: string;
-  duration: string;
-  status: "completed" | "processing" | "failed" | "recording" | "stopped";
-  type: "mic" | "youtube" | "file";
-  content?: string;
-  language?: string;
-  channel?: string;
-  fileSize?: string;
-  step?: string;
-  preview?: string;
-  createdAt?: string;
-};
+import { overlayVisualizerLevelFromRms } from "@/lib/native-overlay-visualizer";
 
 type LiveRecordingState = "idle" | "initializing" | "recording" | "finalizing" | "completed" | "failed";
 type WebSocketStateMessage = Extract<ScriberWebSocketMessage, { type: "state" }>;
@@ -108,40 +91,10 @@ function localizedTranscriptLanguage(value: string | null | undefined, t: Return
   return t(labelByCode[baseCode] || source);
 }
 
-function micVisualGainFromAudioLevel(rawInput: number): number {
-  const rms = Math.min(1, Math.max(0, rawInput > 1 ? rawInput / 100 : rawInput));
-  if (rms <= MIC_VISUAL_NOISE_FLOOR) {
-    return 0;
-  }
-  return Math.min(1, Math.pow((rms - MIC_VISUAL_NOISE_FLOOR) * MIC_VISUAL_DISPLAY_SCALE, 0.72));
-}
-
 // Memoized TranscriptCard to prevent unnecessary re-renders
-interface TranscriptCardProps {
-  item: Transcript;
-  viewMode: "list" | "grid";
-  isDeleting: boolean;
-  isCopying: boolean;
-  onDelete: (e: React.MouseEvent, id: string) => void;
-  onCopy: (e: React.MouseEvent, id: string) => void;
-  onNavigate: (id: string) => void;
-  onHover?: (id: string) => void;
-}
-
-const TranscriptCard = memo(function TranscriptCard({
-  item,
-  viewMode,
-  isDeleting,
-  isCopying,
-  onDelete,
-  onCopy,
-  onNavigate,
-  onHover,
-}: TranscriptCardProps) {
-  const { formatFullDateTime, formatLegacyDate, formatRelativeDate, t } = useI18n();
-  const deletingClasses = isDeleting ? "pointer-events-none opacity-[0.55] scale-[0.985]" : "opacity-100 scale-100";
-  const dateLabel = (item.createdAt && formatRelativeDate(item.createdAt)) || formatLegacyDate(item.date);
-  const dateTitle = (item.createdAt && formatFullDateTime(item.createdAt)) || dateLabel;
+const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCardProps) {
+  const { item, viewMode } = props;
+  const { t } = useI18n();
   const languageLabel = localizedTranscriptLanguage(item.language, t);
   const failed = item.status === "failed";
   const failedBadge = failed ? (
@@ -158,146 +111,97 @@ const TranscriptCard = memo(function TranscriptCard({
         : item.title.trim() || t("No transcript preview available");
 
   return (
-    <div className="h-full w-full">
-      <Card
-        className={`live-recording-card perf-scroll-item ${viewMode === "grid" ? "perf-scroll-grid p-[18px]" : "p-3.5 sm:p-4"} group h-full cursor-pointer rounded-[18px] transform-gpu ${deletingClasses}`}
-        onClick={() => onNavigate(item.id)}
-        onMouseEnter={() => onHover?.(item.id)}
-      >
-        {viewMode === "list" ? (
-          // List View
-          <div className="flex min-h-[72px] flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-            <div className="flex min-w-0 flex-1 items-center gap-3.5">
-              <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
-                <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <h3>
-                  <button
-                    type="button"
-                    className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14.5px] font-medium leading-[1.45] tracking-[-0.006em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none sm:min-h-0"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onNavigate(item.id);
-                    }}
-                  >
-                    {visibleSnippet}
-                  </button>
-                </h3>
-                <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                  <time dateTime={item.createdAt} className="font-medium" title={dateTitle}>
-                    {dateLabel}
-                  </time>
-                  <span aria-hidden="true" className="text-foreground/20">
-                    •
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 tabular-nums">
-                    <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
-                    {formatDurationLikeYoutube(item.duration)}
-                  </span>
-                  <span aria-hidden="true" className="text-foreground/20">
-                    •
-                  </span>
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
-                    <span className="truncate">{languageLabel}</span>
-                  </span>
-                </p>
-              </div>
+    <TranscriptHistoryCard
+      {...props}
+      className={`live-recording-card ${viewMode === "grid" ? "perf-scroll-grid p-[18px]" : "p-3.5 sm:p-4"} h-full rounded-[18px]`}
+    >
+      {viewMode === "list" ? (
+        // List View
+        <div className="flex min-h-[72px] flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+          <div className="flex min-w-0 flex-1 items-center gap-3.5">
+            <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
+              <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
             </div>
-            <div className="flex items-center justify-end gap-1">
-              {failedBadge}
-              <CopyActionButton
-                onClick={(e) => onCopy(e, item.id)}
-                disabled={isCopying}
-                copied={isCopying}
-                title={t("Copy transcript")}
-                ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
-                className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
-              />
-              <DeleteActionButton
-                onClick={(e) => onDelete(e, item.id)}
-                disabled={isDeleting}
-                loading={isDeleting}
-                title={t("Delete transcript")}
-                ariaLabel={t("Delete transcript {{title}}", { title: item.title })}
-                className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
-              />
+            <div className="min-w-0 flex-1">
+              <h3>
+                <button
+                  type="button"
+                  className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14.5px] font-medium leading-[1.45] tracking-[-0.006em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none sm:min-h-0"
+                >
+                  {visibleSnippet}
+                </button>
+              </h3>
+              <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                <TranscriptHistoryDate item={item} className="font-medium" />
+                <span aria-hidden="true" className="text-foreground/20">
+                  •
+                </span>
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
+                  {formatDurationLikeYoutube(item.duration)}
+                </span>
+                <span aria-hidden="true" className="text-foreground/20">
+                  •
+                </span>
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
+                  <span className="truncate">{languageLabel}</span>
+                </span>
+              </p>
             </div>
           </div>
-        ) : (
-          // Grid View
-          <div className="flex min-h-[178px] h-full flex-col">
-            <div className="flex min-w-0 items-center gap-3">
-              <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
-                <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
-              </div>
-              <time
-                dateTime={item.createdAt}
-                title={dateTitle}
-                className="live-recording-date block min-w-0 truncate text-[12px] font-semibold leading-4 tracking-[-0.005em] tabular-nums text-foreground/75 transition-opacity duration-[var(--duration-quick)] motion-reduce:transition-none"
-              >
-                {dateLabel}
-              </time>
+          <div className="flex items-center justify-end gap-1">
+            {failedBadge}
+            <TranscriptHistoryActions {...props} />
+          </div>
+        </div>
+      ) : (
+        // Grid View
+        <div className="flex min-h-[178px] h-full flex-col">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
+              <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
             </div>
-            <h3 className="mt-[18px] flex-1">
-              <button
-                type="button"
-                className="line-clamp-3 w-full rounded-sm text-left font-heading text-[15px] font-medium leading-[1.52] tracking-[-0.009em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onNavigate(item.id);
-                }}
-              >
-                {visibleSnippet}
-              </button>
-            </h3>
-            <div className="mt-[18px] flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-foreground/[0.07] pt-3 text-ui-micro text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
-                <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
-                {formatDurationLikeYoutube(item.duration)}
-              </span>
-              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium" title={languageLabel}>
-                <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
-                <span className="truncate">{languageLabel}</span>
-              </span>
-              {failedBadge}
-              <div className="live-recording-actions live-recording-actions--grid ml-auto flex items-center gap-1">
-                <CopyActionButton
-                  onClick={(e) => onCopy(e, item.id)}
-                  disabled={isCopying}
-                  copied={isCopying}
-                  title={t("Copy transcript")}
-                  ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
-                />
-                <DeleteActionButton
-                  onClick={(e) => onDelete(e, item.id)}
-                  disabled={isDeleting}
-                  loading={isDeleting}
-                  title={t("Delete transcript")}
-                  ariaLabel={t("Delete transcript {{title}}", { title: item.title })}
-                />
-              </div>
+            <TranscriptHistoryDate
+              item={item}
+              className="live-recording-date block min-w-0 truncate text-[12px] font-semibold leading-4 tracking-[-0.005em] tabular-nums text-foreground/75 transition-opacity duration-[var(--duration-quick)] motion-reduce:transition-none"
+            />
+          </div>
+          <h3 className="mt-[18px] flex-1">
+            <button
+              type="button"
+              className="line-clamp-3 w-full rounded-sm text-left font-heading text-[15px] font-medium leading-[1.52] tracking-[-0.009em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none"
+            >
+              {visibleSnippet}
+            </button>
+          </h3>
+          <div className="mt-[18px] flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-foreground/[0.07] pt-3 text-ui-micro text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
+              <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
+              {formatDurationLikeYoutube(item.duration)}
+            </span>
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium" title={languageLabel}>
+              <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
+              <span className="truncate">{languageLabel}</span>
+            </span>
+            {failedBadge}
+            <div className="live-recording-actions live-recording-actions--grid ml-auto flex items-center gap-1">
+              <TranscriptHistoryActions {...props} />
             </div>
           </div>
-        )}
-      </Card>
-    </div>
+        </div>
+      )}
+    </TranscriptHistoryCard>
   );
 });
-
-interface AudioVisualizerProps {
-  isRecording: boolean;
-  audioLevelRef: React.MutableRefObject<number>;
-  barCount: number;
-}
 
 interface GlossyMicButtonProps {
   isActive: boolean;
   disabled?: boolean;
   busy?: boolean;
   label: string;
-  audioLevelRef: React.MutableRefObject<number>;
+  wrapperRef: RefObject<HTMLDivElement | null>;
+  rippleRef: RefObject<HTMLDivElement | null>;
   onToggle: () => void;
 }
 
@@ -342,205 +246,127 @@ function normalizeInputWarningActions(value: unknown): InputWarningAction[] {
   return normalized;
 }
 
-const AudioVisualizer = memo(function AudioVisualizer({ isRecording, audioLevelRef, barCount }: AudioVisualizerProps) {
-  const { t } = useI18n();
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+function createWaveform(canvas: HTMLCanvasElement, barCount: number) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const count = normalizeVisualizerBarCount(barCount);
+  const primary = getComputedStyle(document.documentElement).getPropertyValue("--primary").trim() || "220 60% 50%";
+  const center = (count - 1) / 2;
+  const shapes = Array.from({ length: count }, (_, index) => 1 - ((index - center) / center) ** 2 * 0.65);
+  let width = 0;
+  let height = 0;
+  let barWidth = 0;
+  let gap = 0;
+  let maxHeight = 0;
+  let smoothed = 0;
+
+  const resize = () => {
+    const rect = canvas.getBoundingClientRect();
+    width = Math.max(1, Math.floor(rect.width));
+    height = Math.max(1, Math.floor(rect.height));
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = `hsl(${primary})`;
+    gap = Math.max(1, Math.min(4, width / (count * 6)));
+    barWidth = Math.max(1, (width - gap * (count - 1)) / count);
+    maxHeight = Math.max(8, height - 8);
+  };
+  resize();
+  const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
+  observer?.observe(canvas);
+  window.addEventListener("resize", resize);
+
+  return {
+    draw(time: number, level: number) {
+      smoothed = smoothed * 0.72 + level * 0.28;
+      ctx.clearRect(0, 0, width, height);
+      ctx.beginPath();
+      for (let i = 0; i < count; i++) {
+        const motion = 0.78 + Math.sin(time * 0.008 + i * 0.7) * 0.22;
+        const size = Math.max(4, smoothed * maxHeight * shapes[i] * motion);
+        ctx.roundRect(i * (barWidth + gap), (height - size) / 2, barWidth, size, barWidth / 2);
+      }
+      ctx.fill();
+    },
+    dispose() {
+      observer?.disconnect();
+      window.removeEventListener("resize", resize);
+    },
+  };
+}
+
+function addRipple(container: HTMLDivElement, gain: number) {
+  if (container.childElementCount >= 5) container.firstElementChild?.remove();
+  const ripple = document.createElement("span");
+  ripple.className = "glossy-mic-ripple";
+  ripple.style.setProperty("--scale-target", (1.3 + gain * 0.8).toFixed(3));
+  ripple.style.setProperty("--ripple-alpha", (0.4 + gain * 0.5).toFixed(3));
+  ripple.addEventListener("animationend", () => ripple.remove(), { once: true });
+  container.append(ripple);
+}
+
+function useMicVisuals(active: boolean, recording: boolean, barCount: number) {
+  const audioLevelRef = useRef(0);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const rippleRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) {
-      return;
+    const button = wrapperRef.current;
+    const rings = rippleRef.current;
+    const wave = recording && canvasRef.current ? createWaveform(canvasRef.current, barCount) : undefined;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const animateButton = active && !reduced;
+    button?.style.setProperty("--audio-gain", active && reduced ? "0.350" : "0");
+    if (!animateButton && !wave) return;
+
+    let gain = 0;
+    let lastRipple = 0;
+    let lastFrame = 0;
+    let frameId: number;
+    function tick(now: number) {
+      frameId = requestAnimationFrame(tick);
+      if (now - lastFrame < 33) return;
+      lastFrame = now;
+      const raw = audioLevelRef.current;
+      const level = overlayVisualizerLevelFromRms(raw > 1 ? raw / 100 : raw);
+      wave?.draw(now, level);
+      if (!animateButton) return;
+      gain = gain * 0.75 + level * 0.25;
+      button?.style.setProperty("--audio-gain", gain.toFixed(3));
+      if (rings && gain > 0.25 && now - lastRipple > 350 - gain * 200) {
+        addRipple(rings, gain);
+        lastRipple = now;
+      }
     }
-
-    let rafId = 0;
-    const resolvedBarCount = normalizeVisualizerBarCount(barCount);
-    let smoothedLevel = 0;
-    let lastWidth = 0;
-    let lastHeight = 0;
-    let lastDrawAt = 0;
-
-    const style = getComputedStyle(document.documentElement);
-    const primary = `hsl(${style.getPropertyValue("--primary").trim() || "220 60% 50%"})`;
-    const border = `hsl(${style.getPropertyValue("--border").trim() || "220 15% 85%"})`;
-
-    const resizeCanvas = () => {
-      const rect = canvas.getBoundingClientRect();
-      const width = Math.max(1, Math.floor(rect.width));
-      const height = Math.max(1, Math.floor(rect.height));
-      if (width === lastWidth && height === lastHeight) {
-        return;
-      }
-      lastWidth = width;
-      lastHeight = height;
-      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    frameId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(frameId);
+      wave?.dispose();
+      rings?.replaceChildren();
     };
+  }, [active, recording, barCount]);
 
-    const drawIdle = () => {
-      resizeCanvas();
-      ctx.clearRect(0, 0, lastWidth, lastHeight);
-      ctx.fillStyle = border;
-      const y = Math.round(lastHeight / 2);
-      ctx.fillRect(0, y, lastWidth, 2);
-    };
-
-    if (!isRecording) {
-      drawIdle();
-      return;
-    }
-
-    const tick = (time: number) => {
-      if (time - lastDrawAt < 33) {
-        rafId = requestAnimationFrame(tick);
-        return;
-      }
-      lastDrawAt = time;
-      resizeCanvas();
-      const rawLevel = micVisualGainFromAudioLevel(audioLevelRef.current);
-      smoothedLevel = smoothedLevel * 0.72 + rawLevel * 0.28;
-
-      ctx.clearRect(0, 0, lastWidth, lastHeight);
-      const gap = Math.max(1, Math.min(4, lastWidth / Math.max(1, resolvedBarCount * 6)));
-      const barWidth = Math.max(1, (lastWidth - gap * (resolvedBarCount - 1)) / resolvedBarCount);
-      const totalWidth = resolvedBarCount * barWidth + (resolvedBarCount - 1) * gap;
-      const startX = Math.max(0, (lastWidth - totalWidth) / 2);
-      const maxBarHeight = Math.max(8, lastHeight - 8);
-      ctx.fillStyle = primary;
-
-      for (let i = 0; i < resolvedBarCount; i += 1) {
-        const centerDistance = Math.abs(i - (resolvedBarCount - 1) / 2) / ((resolvedBarCount - 1) / 2);
-        const shape = 1 - centerDistance * centerDistance * 0.65;
-        const phase = time * 0.008 + i * 0.7;
-        const motion = 0.78 + Math.sin(phase) * 0.22;
-        const height = Math.max(4, smoothedLevel * maxBarHeight * shape * motion);
-        const x = startX + i * (barWidth + gap);
-        const y = (lastHeight - height) / 2;
-        ctx.beginPath();
-        ctx.roundRect(x, y, barWidth, height, barWidth / 2);
-        ctx.fill();
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [audioLevelRef, barCount, isRecording]);
-
-  return (
-    <canvas
-      ref={canvasRef}
-      className="h-12 w-full md:h-16"
-      aria-label={isRecording ? t("Recording audio level") : t("Recording idle")}
-      role="img"
-    />
-  );
-});
+  return { audioLevelRef, canvasRef, wrapperRef, rippleRef };
+}
 
 const GlossyMicButton = memo(function GlossyMicButton({
   isActive,
   disabled = false,
   busy = false,
   label,
-  audioLevelRef,
+  wrapperRef,
+  rippleRef,
   onToggle,
 }: GlossyMicButtonProps) {
-  const [ripples, setRipples] = useState<Array<{ id: number; scale: number; alpha: number }>>([]);
-  const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const rippleCounterRef = useRef(0);
-  const smoothedGainRef = useRef(0);
-  const lastRippleTimeRef = useRef(0);
-  const rippleTimeoutsRef = useRef<number[]>([]);
-
-  const clearRippleTimeouts = useCallback(() => {
-    for (const id of rippleTimeoutsRef.current) {
-      window.clearTimeout(id);
-    }
-    rippleTimeoutsRef.current = [];
-  }, []);
-
-  const spawnRipple = useCallback((intensity: number) => {
-    const id = ++rippleCounterRef.current;
-    const ripple = {
-      id,
-      scale: 1.3 + intensity * 0.8,
-      alpha: 0.4 + intensity * 0.5,
-    };
-    setRipples((prev) => [...prev.slice(-4), ripple]);
-    const timeoutId = window.setTimeout(() => {
-      setRipples((prev) => prev.filter((item) => item.id !== id));
-    }, 1200);
-    rippleTimeoutsRef.current.push(timeoutId);
-  }, []);
-
-  useEffect(() => {
-    if (!isActive) {
-      smoothedGainRef.current = 0;
-      wrapperRef.current?.style.setProperty("--audio-gain", "0");
-      setRipples([]);
-      clearRippleTimeouts();
-      return;
-    }
-
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      smoothedGainRef.current = 0.35;
-      wrapperRef.current?.style.setProperty("--audio-gain", "0.350");
-      setRipples([]);
-      clearRippleTimeouts();
-      return;
-    }
-
-    let rafId = 0;
-    let lastVisualFrame = 0;
-    const update = (now: number) => {
-      if (now - lastVisualFrame < 33) {
-        rafId = requestAnimationFrame(update);
-        return;
-      }
-      lastVisualFrame = now;
-
-      const rawInput = Number.isFinite(audioLevelRef.current) ? audioLevelRef.current : 0;
-      const currentGain = micVisualGainFromAudioLevel(rawInput);
-      const nextGain = smoothedGainRef.current * 0.75 + currentGain * 0.25;
-      smoothedGainRef.current = nextGain;
-      wrapperRef.current?.style.setProperty("--audio-gain", nextGain.toFixed(3));
-
-      const minRippleDelay = 350 - nextGain * 200;
-      if (nextGain > 0.25 && now - lastRippleTimeRef.current > minRippleDelay) {
-        spawnRipple(nextGain);
-        lastRippleTimeRef.current = now;
-      }
-
-      rafId = requestAnimationFrame(update);
-    };
-
-    rafId = requestAnimationFrame(update);
-    return () => {
-      cancelAnimationFrame(rafId);
-      clearRippleTimeouts();
-    };
-  }, [audioLevelRef, clearRippleTimeouts, isActive, spawnRipple]);
-
   return (
     <div ref={wrapperRef} className={`glossy-mic-wrapper ${isActive ? "is-recording" : ""}`}>
       <div className="glossy-mic-outer-ring">
         <div className="glossy-mic-trench">
           <div className="glossy-mic-pulse-glow" />
-          <div className="glossy-mic-ripple-container" aria-hidden="true">
-            {ripples.map((ripple) => (
-              <span
-                key={ripple.id}
-                className="glossy-mic-ripple"
-                style={
-                  {
-                    "--scale-target": ripple.scale.toFixed(3),
-                    "--ripple-alpha": ripple.alpha.toFixed(3),
-                  } as CSSProperties
-                }
-              />
-            ))}
-          </div>
+          <div ref={rippleRef} className="glossy-mic-ripple-container" aria-hidden="true" />
           <button
             type="button"
             id="live-mic-toggle-button"
@@ -569,7 +395,6 @@ interface LiveMicStageProps {
 // Recording controls, live text, elapsed time and warnings update at stream
 // cadence; keep them inside this boundary so they never reconcile history.
 const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicStageProps) {
-  const { toast } = useToast();
   const { t } = useI18n();
   const { checkNow: checkBackendStatus } = useBackendActions();
   const queryClient = useQueryClient();
@@ -587,7 +412,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
   const [toggleAction, setToggleAction] = useState<"start" | "stop" | null>(null);
   const toggleRequestInFlightRef = useRef(false);
-  const audioLevelRef = useRef(0);
   const recordingStartedAtMsRef = useRef<number | null>(null);
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const hasActiveSession =
@@ -598,6 +422,11 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     recordingState === "finalizing";
   const isMicCaptureActive =
     nativeCleanupPending || recordingState === "initializing" || recordingState === "recording";
+  const { audioLevelRef, canvasRef, wrapperRef, rippleRef } = useMicVisuals(
+    isMicCaptureActive,
+    isRecording,
+    visualizerBarCount,
+  );
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
   const activeSessionIdRef = useRef<string | null>(null);
@@ -703,7 +532,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         if (!preserveInterimText) setInterimText("");
       }
     },
-    [applyInputWarning],
+    [applyInputWarning, audioLevelRef],
   );
 
   const handleInputWarningAction = useCallback(
@@ -724,7 +553,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         });
       }
     },
-    [t, toast],
+    [t],
   );
 
   // WebSocket with auto-reconnection
@@ -873,11 +702,18 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           break;
       }
     },
-    [applyBackendStateSnapshot, applyInputWarning, onSessionFinished, queryClient, refreshVisualizerBarCount, toast],
+    [
+      applyBackendStateSnapshot,
+      applyInputWarning,
+      audioLevelRef,
+      onSessionFinished,
+      queryClient,
+      refreshVisualizerBarCount,
+    ],
   );
 
   // PERFORMANCE: Uses singleton WebSocket connection (shared across all pages)
-  const { isConnected } = useSharedWebSocket(handleWsMessage);
+  const { isConnected } = useSharedWebSocket(handleWsMessage, "audio_level");
 
   useEffect(() => {
     // Route navigation does not reconnect the shared socket or replay its
@@ -992,7 +828,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       toggleRequestInFlightRef.current = false;
       setToggleAction(null);
     }
-  }, [checkBackendStatus, isMicCaptureActive, micStartPending, toast]);
+  }, [checkBackendStatus, isMicCaptureActive, micStartPending]);
 
   const stageStatusLabel =
     toggleAction === "start"
@@ -1096,7 +932,8 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                           ? t("Start next recording")
                           : t("Start recording")
               }
-              audioLevelRef={audioLevelRef}
+              wrapperRef={wrapperRef}
+              rippleRef={rippleRef}
               onToggle={handleToggle}
             />
 
@@ -1207,7 +1044,12 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 
           {isRecording ? (
             <div className="live-mic-signal-bed mt-3 overflow-hidden rounded-lg px-1">
-              <AudioVisualizer isRecording={isRecording} audioLevelRef={audioLevelRef} barCount={visualizerBarCount} />
+              <canvas
+                ref={canvasRef}
+                className="h-12 w-full md:h-16"
+                aria-label={t("Recording audio level")}
+                role="img"
+              />
             </div>
           ) : null}
         </div>
@@ -1217,15 +1059,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 });
 
 export default function LiveMic() {
-  const { toast } = useToast();
   const { t } = useI18n();
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [copyingId, setCopyingId] = useState<string | null>(null);
-  const deletingRef = useRef<string | null>(null);
-  const copyingRef = useRef<string | null>(null);
-  const copyResetTimerRef = useRef<number | null>(null);
-  const [, setLocation] = useLocation();
-  const queryClient = useQueryClient();
   const {
     debouncedSearch,
     searchValue: searchQuery,
@@ -1233,19 +1067,8 @@ export default function LiveMic() {
     setViewMode,
     viewMode,
   } = useTranscriptHistoryPanelState({ defaultViewMode: "grid" });
-  const transcriptsQueryKey = useMemo(() => transcriptHistoryQueryKey("mic", debouncedSearch), [debouncedSearch]);
-  const { refreshNow: refreshMicHistory } = useTranscriptAutoRefresh({ queryKey: transcriptsQueryKey });
-
-  useEffect(
-    () => () => {
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-      }
-    },
-    [],
-  );
-
-  const transcriptsQuery = useTranscriptHistoryQuery<Transcript>({ type: "mic", q: debouncedSearch });
+  const { cardProps, refreshHistory } = useTranscriptHistoryActions("mic", viewMode);
+  const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "mic", q: debouncedSearch });
   const transcripts = transcriptsQuery.items;
   const historyLocalDay = new Date().toDateString();
   const historyReferenceTime = useMemo(() => {
@@ -1253,131 +1076,13 @@ export default function LiveMic() {
     return new Date();
   }, [historyLocalDay]);
   const getTranscriptHistoryGroup = useCallback(
-    (item: Transcript) => transcriptHistoryPeriod(item.createdAt, historyReferenceTime),
+    (item: TranscriptHistoryItem) => transcriptHistoryPeriod(item.createdAt, historyReferenceTime),
     [historyReferenceTime],
   );
 
-  const deleteTranscript = useCallback(
-    async (e: React.MouseEvent, id: string) => {
-      e.stopPropagation();
-      if (deletingRef.current) return;
-
-      deletingRef.current = id;
-      setDeletingId(id);
-      try {
-        const res = await fetchWithTimeout(
-          apiUrl(`/api/transcripts/${id}`),
-          {
-            method: "DELETE",
-            credentials: "include",
-          },
-          15_000,
-        );
-        if (!res.ok) {
-          throw new Error(res.statusText);
-        }
-        queryClient.invalidateQueries({ queryKey: ["/api/transcripts"] });
-        toast({
-          title: t("Deleted"),
-          description: t("Transcript removed successfully."),
-          duration: 2000,
-        });
-      } catch (e: any) {
-        toast({
-          title: t("Delete failed"),
-          description: t(String(e?.message || e)),
-          duration: 4000,
-        });
-      } finally {
-        deletingRef.current = null;
-        setDeletingId(null);
-      }
-    },
-    [queryClient, t, toast],
-  );
-
-  const copyTranscript = useCallback(
-    async (e: React.MouseEvent, id: string) => {
-      e.stopPropagation();
-      if (copyingRef.current) return;
-
-      copyingRef.current = id;
-      setCopyingId(id);
-      try {
-        // Fetch the full transcript content
-        const res = await fetchWithTimeout(
-          apiUrl(`/api/transcripts/${id}`),
-          {
-            credentials: "include",
-          },
-          15_000,
-        );
-        if (!res.ok) {
-          throw new Error(res.statusText);
-        }
-        const data = await res.json();
-        // Legacy failed records stored only their failure text as content.
-        const content = isFailureOnlyContent(data?.status, data?.content) ? "" : String(data?.content || "");
-        if (!content.trim()) {
-          throw new Error(t("No transcript content available"));
-        }
-        await navigator.clipboard.writeText(content);
-        toast({
-          title: t("Copied"),
-          description: t("Transcript copied to clipboard."),
-          duration: 2000,
-        });
-        // Show check mark briefly
-        copyResetTimerRef.current = window.setTimeout(() => {
-          copyingRef.current = null;
-          copyResetTimerRef.current = null;
-          setCopyingId(null);
-        }, 1500);
-      } catch (e: any) {
-        toast({
-          title: t("Copy failed"),
-          description: t(String(e?.message || e)),
-          duration: 4000,
-        });
-        copyingRef.current = null;
-        setCopyingId(null);
-      }
-    },
-    [t, toast],
-  );
-
-  const navigateToTranscript = useCallback(
-    (id: string) => {
-      setLocation(`/transcript/${id}`);
-    },
-    [setLocation],
-  );
-
-  // Preload TranscriptDetail page and data on hover for instant navigation
-  const preloadTranscript = useCallback(
-    (id: string) => {
-      // Preload the lazy-loaded TranscriptDetail page chunk
-      import("@/pages/TranscriptDetail");
-      // Prefetch the transcript data
-      queryClient.prefetchQuery({ queryKey: ["/api/transcripts", id] });
-    },
-    [queryClient],
-  );
-
   const renderHistoryItem = useCallback(
-    (item: Transcript) => (
-      <TranscriptCard
-        item={item}
-        viewMode={viewMode}
-        isDeleting={deletingId === item.id}
-        isCopying={copyingId === item.id}
-        onDelete={deleteTranscript}
-        onCopy={copyTranscript}
-        onNavigate={navigateToTranscript}
-        onHover={preloadTranscript}
-      />
-    ),
-    [copyingId, deleteTranscript, deletingId, copyTranscript, navigateToTranscript, preloadTranscript, viewMode],
+    (item: TranscriptHistoryItem) => <TranscriptCard {...cardProps(item)} />,
+    [cardProps],
   );
 
   return (
@@ -1394,7 +1099,7 @@ export default function LiveMic() {
       />
 
       <div className="space-y-7">
-        <LiveMicStage onSessionFinished={refreshMicHistory} />
+        <LiveMicStage onSessionFinished={refreshHistory} />
 
         {/* History Section */}
         <section className="live-mic-history space-y-4 pb-2">

@@ -2,14 +2,10 @@ import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { preloadPrimaryTabData } from "./tab-data-preload";
 import { invalidateSettingsBootstrap } from "./settings-bootstrap";
-import { fetchTranscriptHistoryPage } from "@/hooks/use-transcript-history-query";
+import { transcriptHistoryQueryKey, transcriptHistoryOptions } from "@/hooks/use-transcript-history-query";
 import { fetchWithTimeout } from "./fetch-with-timeout";
 
 vi.mock("./fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
-vi.mock("@/hooks/use-transcript-history-query", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/hooks/use-transcript-history-query")>()),
-  fetchTranscriptHistoryPage: vi.fn(),
-}));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -29,6 +25,9 @@ beforeEach(() => {
   settings = deferred<Response>();
   microphones = deferred<Response>();
   vi.mocked(fetchWithTimeout).mockImplementation((url) => {
+    if (String(url).includes("/api/transcripts?")) {
+      return Promise.resolve(Response.json({ items: [], total: 0, offset: 0, limit: 100, hasMore: false }));
+    }
     if (String(url).endsWith("/api/settings")) return settings.promise;
     if (String(url).endsWith("/api/microphones")) return microphones.promise;
     if (String(url).endsWith("/api/autostart"))
@@ -44,13 +43,6 @@ beforeEach(() => {
   vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
     frames.push(callback);
     return frames.length;
-  });
-  vi.mocked(fetchTranscriptHistoryPage).mockResolvedValue({
-    items: [],
-    total: 0,
-    offset: 0,
-    limit: 100,
-    hasMore: false,
   });
 });
 afterEach(() => {
@@ -68,15 +60,26 @@ it("history warms before slow settings and Meeting reads finish, one page at a t
     .mock.calls.filter(([url]) => new URL(String(url), "http://localhost").pathname === "/api/meetings");
   expect(meetingRequests).toHaveLength(1);
   expect(new URL(String(meetingRequests[0][0]), "http://localhost").searchParams.get("limit")).toBe("1");
-  expect(vi.mocked(fetchTranscriptHistoryPage).mock.calls.map(([args]) => args.type)).toEqual(["mic"]);
+  const historyRequests = () =>
+    vi.mocked(fetchWithTimeout).mock.calls.filter(([url]) => String(url).includes("/api/transcripts?"));
+  const types = () =>
+    historyRequests().map(([url]) => new URL(String(url), "http://localhost").searchParams.get("type"));
+  expect(types()).toEqual(["mic"]);
   frames.shift()!(0);
   await vi.waitFor(() => expect(frames.length).toBe(1));
-  expect(vi.mocked(fetchTranscriptHistoryPage).mock.calls.map(([args]) => args.type)).toEqual(["mic", "youtube"]);
+  expect(types()).toEqual(["mic", "youtube"]);
   stop();
   frames.shift()!(0);
   await Promise.resolve();
-  expect(fetchTranscriptHistoryPage).toHaveBeenCalledTimes(2);
-  expect(fetchTranscriptHistoryPage).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  expect(types()).toEqual(["mic", "youtube"]);
+  for (const [url, init, timeout] of historyRequests()) {
+    expect(String(url)).toContain("offset=0&limit=100");
+    expect(init).toMatchObject({ credentials: "include", signal: expect.any(AbortSignal) });
+    expect(timeout).toBe(10_000);
+  }
+  expect(client.getQueryData(transcriptHistoryQueryKey("mic", ""))).toBeDefined();
+  await client.fetchInfiniteQuery(transcriptHistoryOptions({ type: "mic", q: "" }));
+  expect(types()).toEqual(["mic", "youtube"]);
 });
 
 it("canceling idle preload prevents work and suppresses late settings publication", async () => {

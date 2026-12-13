@@ -3,14 +3,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, Square } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
-import { isTauriRuntime, loadBackendBaseUrlFromTauri, setTrayRecordingState, wsUrl } from "@/lib/backend";
+import { isTauriRuntime, loadBackendBaseUrlFromTauri, setTrayRecordingState } from "@/lib/backend";
 import { requestLiveMicStop } from "@/lib/live-mic-control";
 import { createLiveMicSessionMessageGate } from "@/lib/runtime-message-state";
 import { createNativeOverlayStateGate } from "@/lib/native-overlay-state";
 import MicrophoneEnergyField from "@/components/MicrophoneEnergyField";
 import MicrophoneBlueFlame, { BLUE_FLAME_PILL_BACKGROUND } from "@/components/MicrophoneBlueFlame";
 import type { OverlayVisualizerStyle } from "@/lib/api-types";
-import { overlayVisualizerLevelFromRms } from "@/lib/native-overlay-visualizer";
+import OverlayCanvas, { type CreateRenderer, type VisualizerProps } from "./OverlayCanvas";
 import {
   DEFAULT_OVERLAY_VISUALIZER_STYLE,
   DEFAULT_VISUALIZER_BAR_COUNT,
@@ -18,7 +18,7 @@ import {
   normalizeOverlayVisualizerStyle,
   normalizeVisualizerBarCount,
 } from "@/lib/visualizer-settings";
-import { isScriberWebSocketMessage, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import { useBackendSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useI18n } from "@/i18n";
 import { TranscriptionShimmerText } from "@/components/ui/transcription-shimmer-text";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
@@ -55,9 +55,6 @@ const ENERGY_PILL_BACKGROUND = [
   "linear-gradient(90deg, #07131f 0%, #0a1c2d 28%, #0d263b 62%, #071522 100%)",
 ].join(", ");
 const MIDNIGHT_COLORS = ["#93C5FD", "#3B82F6", "#1E3A8A"];
-const BAR_FRAME_INTERVAL_MS = 1000 / 60;
-const BAR_FRAME_DEADLINE_TOLERANCE_MS = 1.5;
-const BAR_MAX_DEVICE_PIXEL_RATIO = 3;
 const BAR_COLOR_STEPS = 128;
 const BAR_IDLE_LEVEL = 0.06;
 const NATIVE_RMS_FALLBACK_AFTER_MS = 250;
@@ -157,136 +154,59 @@ const MIDNIGHT_PALETTE = Array.from({ length: BAR_COLOR_STEPS }, (_, index) =>
   interpolateColor(MIDNIGHT_COLORS, index / (BAR_COLOR_STEPS - 1)),
 );
 
-function OverlayBarWaveform({
-  active,
-  rmsRef,
-  barCount,
-  width,
-  height,
-}: {
-  active: boolean;
-  rmsRef: { current: number };
-  barCount: number;
-  width: number;
-  height: number;
-}) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const resolvedBarCount = normalizeVisualizerBarCount(barCount);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !active) return;
-    const ctx = canvas.getContext("2d", { alpha: true });
-    if (!ctx) return;
-
-    const levels = new Float32Array(resolvedBarCount);
-    const display = new Float32Array(resolvedBarCount);
-    const fall = new Float32Array(resolvedBarCount);
-    display.fill(BAR_IDLE_LEVEL);
-    let rafId = 0;
-    let lastFrameAt = performance.now();
-    let nextFrameAt = lastFrameAt;
-    let devicePixelRatio = 1;
-    const gravity = 0.8;
-    const riseSpeed = 0.6;
-
-    const syncCanvasSize = () => {
-      devicePixelRatio = Math.min(window.devicePixelRatio || 1, BAR_MAX_DEVICE_PIXEL_RATIO);
-      const pixelWidth = Math.max(1, Math.round(width * devicePixelRatio));
-      const pixelHeight = Math.max(1, Math.round(height * devicePixelRatio));
-      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-        canvas.width = pixelWidth;
-        canvas.height = pixelHeight;
-      }
-      ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-    };
-
-    syncCanvasSize();
-    window.addEventListener("resize", syncCanvasSize);
-
-    const draw = (now: number) => {
-      rafId = requestAnimationFrame(draw);
-      if (now + BAR_FRAME_DEADLINE_TOLERANCE_MS < nextFrameAt) {
-        return;
-      }
-
-      const inputLevel = overlayVisualizerLevelFromRms(rmsRef.current);
-      for (let i = 0; i < resolvedBarCount; i++) {
-        const center = resolvedBarCount / 2;
-        const dist = Math.abs(i - center) / center;
-        const freqFactor = 1.0 - dist * dist * 0.6;
-        const phase = i * 0.52 + now * 0.01;
-        const wave = inputLevel > 0 ? 0.84 + 0.16 * Math.sin(phase) : 0;
-        levels[i] = inputLevel * freqFactor * wave;
-      }
-
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000));
-      lastFrameAt = now;
-      const padLeft = 0;
-      const padRight = 0;
-      const usableWidth = Math.max(1, width - padLeft - padRight);
-      const gap = Math.max(0.5, Math.min(1.8, usableWidth / Math.max(1, resolvedBarCount * 7)));
-      const barWidth = Math.max(0.7, (usableWidth - gap * (resolvedBarCount - 1)) / resolvedBarCount);
+function OverlayBarWaveform({ barCount, ...props }: VisualizerProps & { barCount: number }) {
+  const count = normalizeVisualizerBarCount(barCount);
+  const createBars = useCallback<CreateRenderer>(
+    ({ ctx, width, height, pixelRatio }) => {
+      const display = new Float32Array(count).fill(BAR_IDLE_LEVEL);
+      const fall = new Float32Array(count);
+      const gravity = 0.8;
+      const riseSpeed = 0.6;
+      const usableWidth = Math.max(1, width);
+      const gap = Math.max(0.5, Math.min(1.8, usableWidth / Math.max(1, count * 7)));
+      const barWidth = Math.max(0.7, (usableWidth - gap * (count - 1)) / count);
       const centerY = height / 2;
       const maxHeight = Math.min(24, height - PILL_PADDING * 2);
+      const radius = Math.min(barWidth / 2, 2);
+      const center = count / 2;
+      const bars = Array.from({ length: count }, (_, index) => {
+        const distance = Math.abs(index - center) / center;
+        return {
+          x: index * (barWidth + gap),
+          frequency: 1 - distance * distance * 0.6,
+          scale: 0.5 + 0.5 * (1 - distance),
+        };
+      });
 
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-      for (let i = 0; i < resolvedBarCount; i++) {
-        const target = levels[i] || 0;
-        const current = display[i] || BAR_IDLE_LEVEL;
-        if (target > current) {
-          display[i] = current + (target - current) * riseSpeed;
-          fall[i] = 0;
-        } else if (current > BAR_IDLE_LEVEL) {
-          fall[i] = (fall[i] || 0) + gravity * dt;
-          display[i] = Math.max(BAR_IDLE_LEVEL, current - fall[i]);
+      return (level, now, deltaMs) => {
+        const dt = Math.min(0.05, Math.max(0.001, deltaMs / 1000));
+        for (let i = 0; i < count; i++) {
+          const bar = bars[i];
+          const wave = level > 0 ? 0.84 + 0.16 * Math.sin(i * 0.52 + now * 0.01) : 0;
+          const target = Math.fround(level * bar.frequency * wave);
+          const current = display[i];
+          if (target > current) {
+            display[i] = current + (target - current) * riseSpeed;
+            fall[i] = 0;
+          } else if (current > BAR_IDLE_LEVEL) {
+            fall[i] += gravity * dt;
+            display[i] = Math.max(BAR_IDLE_LEVEL, current - fall[i]);
+          }
+          const adjustedLevel = display[i] * bar.scale;
+          const barHeight = Math.max(1 / pixelRatio, adjustedLevel * maxHeight);
+          const y = centerY - barHeight / 2;
+          const paletteIndex = Math.round((1 - Math.min(1, adjustedLevel)) * (BAR_COLOR_STEPS - 1));
+          ctx.fillStyle = MIDNIGHT_PALETTE[paletteIndex];
+          ctx.beginPath();
+          ctx.roundRect(bar.x, y, barWidth, barHeight, radius);
+          ctx.fill();
         }
-        const centerFactor = 1.0 - Math.abs(i - resolvedBarCount / 2) / (resolvedBarCount / 2);
-        const adjustedLevel = display[i] * (0.5 + 0.5 * centerFactor);
-        const barHeight = Math.max(1 / devicePixelRatio, adjustedLevel * maxHeight);
-        const x = padLeft + i * (barWidth + gap);
-        const y = centerY - barHeight / 2;
-        const radius = Math.min(barWidth / 2, 2);
-        const paletteIndex = Math.round((1 - Math.min(1, adjustedLevel)) * (BAR_COLOR_STEPS - 1));
-        ctx.fillStyle = MIDNIGHT_PALETTE[paletteIndex];
-        ctx.beginPath();
-        ctx.roundRect(x, y, barWidth, barHeight, radius);
-        ctx.fill();
-      }
-
-      do {
-        nextFrameAt += BAR_FRAME_INTERVAL_MS;
-      } while (nextFrameAt <= now + BAR_FRAME_DEADLINE_TOLERANCE_MS);
-    };
-
-    rafId = requestAnimationFrame(draw);
-    return () => {
-      cancelAnimationFrame(rafId);
-      window.removeEventListener("resize", syncCanvasSize);
-    };
-  }, [active, height, resolvedBarCount, rmsRef, width]);
-
-  return (
-    <canvas
-      data-testid="native-recording-waveform"
-      ref={canvasRef}
-      data-render-profile="typed-array-60hz-hidpi-bars"
-      width={width}
-      height={height}
-      aria-hidden="true"
-      style={{
-        position: "absolute",
-        inset: 0,
-        width,
-        height,
-        display: "block",
-        borderRadius: height / 2,
-        pointerEvents: "none",
-      }}
-    />
+      };
+    },
+    [count],
   );
+
+  return <OverlayCanvas {...props} variant="bars" createRenderer={createBars} />;
 }
 
 function StatusContent({
@@ -337,6 +257,7 @@ export default function NativeRecordingOverlay() {
   const [acceptSessionMessage] = useState(createLiveMicSessionMessageGate);
   const lastWsRmsAtRef = useRef(Number.NEGATIVE_INFINITY);
   const visualizerSettingsRequestRef = useRef<AbortController | null>(null);
+  const settingsLoaded = useRef(false);
   const isDevOverlayPreview = !isTauriRuntime() && devOverlayModeFromLocation() !== "hidden";
   const visible = mode !== "hidden";
   const energyWaveSelected = overlayVisualizerStyle === "energy_wave";
@@ -351,6 +272,7 @@ export default function NativeRecordingOverlay() {
     try {
       const settings = await loadVisualizerSettings(controller.signal);
       if (controller.signal.aborted) return;
+      settingsLoaded.current = true;
       setVisualizerBarCount(settings.barCount);
       const devOverride = isTauriRuntime() ? null : devOverlayStyleOverrideFromLocation();
       setOverlayVisualizerStyle(devOverride ?? normalizeOverlayVisualizerStyle(settings.overlayStyle));
@@ -491,46 +413,17 @@ export default function NativeRecordingOverlay() {
     });
   }, [mode, visible]);
 
-  useEffect(() => {
-    if (!backendReady || isDevOverlayPreview) return;
-    let disposed = false;
-    let socket: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-
-    const connect = () => {
-      if (disposed) return;
-      socket = new WebSocket(wsUrl("/ws"));
-      socket.onopen = () => {
+  useBackendSocket({
+    enabled: backendReady && !isDevOverlayPreview,
+    reconnectDelay: 750,
+    maxReconnectDelay: 750,
+    onMessage: applyWsMessage,
+    onOpen(reconnected) {
+      if (reconnected || (!settingsLoaded.current && !visualizerSettingsRequestRef.current)) {
         void refreshVisualizerSettings();
-      };
-      socket.onmessage = (event) => {
-        try {
-          const data = JSON.parse(String(event.data));
-          if (isScriberWebSocketMessage(data)) {
-            applyWsMessage(data);
-          }
-        } catch {
-          // Ignore malformed diagnostic traffic.
-        }
-      };
-      socket.onerror = () => {
-        socket?.close();
-      };
-      socket.onclose = () => {
-        if (disposed) return;
-        reconnectTimer = window.setTimeout(connect, 750);
-      };
-    };
-
-    connect();
-    return () => {
-      disposed = true;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
       }
-      socket?.close();
-    };
-  }, [applyWsMessage, backendReady, isDevOverlayPreview, refreshVisualizerSettings]);
+    },
+  });
 
   const handleStop = useCallback(async () => {
     try {

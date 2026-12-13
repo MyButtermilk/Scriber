@@ -212,6 +212,34 @@ _PROVIDER_REASON_SIGNALS = (
     ("upstream_unavailable", ("service unavailable", "no healthy upstream", "bad gateway")),
 )
 
+_REASON_STATUSES = {
+    "request_too_large": {400, 413},
+    "audio_too_long": {400, 413, 422},
+    "unsupported_audio": {400, 415, 422},
+    "model_unavailable": {400, 404, 503},
+    "insufficient_credits": {402, 429},
+    "rate_limited": {429},
+    "authentication_failed": {401, 403},
+    "upstream_timeout": {408, 502, 503, 504},
+    "upstream_unavailable": {500, 502, 503, 504},
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ErrorContext:
+    """Only public identity and code are shared by the provider classifiers."""
+
+    provider: str
+    label: str
+    code: str
+
+    def error(
+        self, category: ErrorCategory, message: str, *, fallback_code: str = "", retryable: bool | None = None
+    ) -> ProviderUserError:
+        return _make_error(
+            self.provider, self.label, category, message, code=self.code or fallback_code, retryable=retryable
+        )
+
 
 def provider_user_error(provider: str | None, error: Exception | str) -> ProviderUserError:
     dependency_error = error if isinstance(error, ProviderRuntimeDependencyError) else None
@@ -221,19 +249,14 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
         microphone_error = _native_microphone_start_error(raw)
         if microphone_error is not None:
             return microphone_error
-    payload = _parse_payload(raw)
     normalized_provider = _normalize_provider(
         provider or getattr(dependency_error, "provider", None) or getattr(transport_error, "provider", None),
         raw,
     )
     label = _provider_label(normalized_provider)
-    combined = _combined_text(raw, payload)
-    status = transport_error.status if transport_error is not None else _status_code(raw, payload)
-    code = (
-        transport_error.code
-        if transport_error is not None and transport_error.code
-        else _public_error_code(raw, payload, status=status)
-    )
+    fields, combined = _payload_signals(raw)
+    status = transport_error.status if transport_error is not None else _status_code(raw, fields)
+    code = (transport_error.code if transport_error else "") or _public_error_code(raw, fields, status=status)
 
     if dependency_error:
         return _make_error(
@@ -295,27 +318,8 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
             retryable=not credit_failure,
         )
 
-    family = _provider_family(normalized_provider)
-    if family == "soniox":
-        specific = _classify_soniox(normalized_provider, label, combined, status, code)
-    elif family == "azure":
-        specific = _classify_azure(normalized_provider, label, combined, status, code)
-    elif family == "assemblyai":
-        specific = _classify_assemblyai(normalized_provider, label, combined, status, code)
-    elif family == "mistral":
-        specific = _classify_mistral(normalized_provider, label, combined, status, code)
-    elif family == "smallest":
-        specific = _classify_smallest(normalized_provider, label, combined, status, code)
-    elif family == "deepgram":
-        specific = _classify_deepgram(normalized_provider, label, combined, status, code)
-    elif family == "openai":
-        specific = _classify_openai(normalized_provider, label, combined, status, code)
-    elif family == "modulate":
-        specific = _classify_modulate(normalized_provider, label, combined, status, code)
-    elif family == "gemini":
-        specific = _classify_gemini(normalized_provider, label, combined, status, code)
-    else:
-        specific = None
+    classify = _PROVIDER_CLASSIFIERS.get(_provider_family(normalized_provider))
+    specific = classify(_ErrorContext(normalized_provider, label, code), combined, status) if classify else None
 
     if specific:
         if transport_error is not None and transport_error.status is not None and transport_error.status >= 400:
@@ -323,6 +327,9 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
                 transport_error,
                 fallback=specific.category,
             )
+            retryable = transport_error.retryable
+            if retryable is None and specific.category is authoritative_category:
+                retryable = specific.retryable
             return _make_error(
                 normalized_provider,
                 label,
@@ -333,7 +340,7 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
                     else _generic_provider_message(label, authoritative_category)
                 ),
                 code=transport_error.code or str(transport_error.status or ""),
-                retryable=transport_error.retryable,
+                retryable=retryable,
             )
         return specific
 
@@ -345,18 +352,7 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
         if status is not None:
             message += f" HTTP {status}."
         # A body hint must not contradict the authoritative HTTP status.
-        allowed_statuses = {
-            "request_too_large": {400, 413},
-            "audio_too_long": {400, 413, 422},
-            "unsupported_audio": {400, 415, 422},
-            "model_unavailable": {400, 404, 503},
-            "insufficient_credits": {402, 429},
-            "rate_limited": {429},
-            "authentication_failed": {401, 403},
-            "upstream_timeout": {408, 502, 503, 504},
-            "upstream_unavailable": {500, 502, 503, 504},
-        }
-        if status in allowed_statuses.get(transport_error.reason, set()):
+        if status in _REASON_STATUSES.get(transport_error.reason, ()):
             message += " " + _PROVIDER_REASON_MESSAGES[transport_error.reason]
     return _make_error(
         normalized_provider,
@@ -371,25 +367,15 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
 def _native_microphone_start_error(raw: str) -> ProviderUserError | None:
     code = microphone_start_error_code(raw)
     if code == "rustFirstLiveFrameTimeout":
-        return _make_error(
-            "microphone",
-            "Microphone",
-            ErrorCategory.DEVICE_UNAVAILABLE,
+        message = (
             "Microphone did not become ready in time. Please try again. "
-            "If this repeats, reconnect it or choose another input device.",
-            code=code,
-            retryable=True,
+            "If this repeats, reconnect it or choose another input device."
         )
-    if code == "rustAudioCaptureStartFailed":
-        return _make_error(
-            "microphone",
-            "Microphone",
-            ErrorCategory.DEVICE_UNAVAILABLE,
-            "Microphone could not start. Please reconnect it or choose another input device and try again.",
-            code=code,
-            retryable=True,
-        )
-    return None
+    elif code == "rustAudioCaptureStartFailed":
+        message = "Microphone could not start. Please reconnect it or choose another input device and try again."
+    else:
+        return None
+    return _make_error("microphone", "Microphone", ErrorCategory.DEVICE_UNAVAILABLE, message, code=code, retryable=True)
 
 
 def provider_transport_error(
@@ -404,8 +390,7 @@ def provider_transport_error(
 ) -> ProviderTransportError:
     """Build a sanitized provider error without retaining response content."""
 
-    extracted_code = code if _is_safe_code(code) else _provider_code_from_body(response_body)
-    reason, upstream_code = _provider_response_details(response_body)
+    extracted_code, reason, upstream_code = _provider_response_details(response_body, code)
     if isinstance(response_body, bytes):
         response_bytes = len(response_body)
     elif isinstance(response_body, str):
@@ -425,13 +410,25 @@ def provider_transport_error(
     )
 
 
-def _provider_response_details(response_body: str | bytes | None) -> tuple[str, str]:
-    """Read known JSON/HTML error shapes, including OpenRouter metadata.raw."""
-    if response_body is None or len(response_body) > 64 * 1024:
-        return "", ""
+def _provider_response_details(response_body: str | bytes | None, code: str) -> tuple[str, str, str]:
+    """Parse the outer response once. Never expose text from the provider."""
+    safe_code = provider_public_code(code)
+    if response_body is None or (safe_code and len(response_body) > 64 * 1024):
+        return safe_code, "", ""
     raw = response_body.decode("utf-8", errors="replace") if isinstance(response_body, bytes) else response_body
+    if len(raw) > 1_000_000:
+        return safe_code, "", ""
     messages: list[str] = []
     upstream_code = ""
+    try:
+        payload = json.loads(raw)
+    except ValueError, TypeError, RecursionError:
+        payload = None
+        messages.append(raw.casefold())
+    if not safe_code and isinstance(payload, dict):
+        safe_code = _provider_code_from_payload(payload, raw)
+    if len(response_body) > 64 * 1024:
+        return safe_code, "", ""
 
     def visit(value: Any, depth: int, *, upstream: bool = False) -> None:
         nonlocal upstream_code
@@ -440,7 +437,7 @@ def _provider_response_details(response_body: str | bytes | None) -> tuple[str, 
         if isinstance(value, str):
             try:
                 nested = json.loads(value)
-            except ValueError, TypeError:
+            except ValueError, TypeError, RecursionError:
                 messages.append(value.casefold())
             else:
                 if isinstance(nested, dict):
@@ -457,12 +454,13 @@ def _provider_response_details(response_body: str | bytes | None) -> tuple[str, 
         if isinstance(metadata, dict) and "raw" in metadata:
             visit(metadata["raw"], depth + 1, upstream=True)
 
-    visit(raw, 0)
+    if isinstance(payload, dict):
+        visit(payload, 1)
     combined = " ".join(messages)
     for reason, signals in _PROVIDER_REASON_SIGNALS:
         if any(signal in combined for signal in signals):
-            return reason, upstream_code
-    return "", upstream_code
+            return safe_code, reason, upstream_code
+    return safe_code, "", upstream_code
 
 
 def parse_provider_json_response(
@@ -506,41 +504,12 @@ def provider_public_code(value: Any) -> str:
     return candidate if _is_safe_code(candidate) else ""
 
 
-def _provider_code_from_body(response_body: str | bytes | None) -> str:
-    if response_body is None:
-        return ""
-    raw = response_body.decode("utf-8", errors="replace") if isinstance(response_body, bytes) else response_body
-    if len(raw) > 1_000_000:
-        return ""
-    try:
-        payload = json.loads(raw)
-    except TypeError, ValueError, json.JSONDecodeError:
-        return ""
-    if not isinstance(payload, dict):
-        return ""
-
-    candidates: list[Any] = [
-        payload.get("code"),
-        payload.get("error_code"),
-        payload.get("errorCode"),
-        payload.get("type"),
-        payload.get("status"),
-    ]
-    nested = payload.get("error")
-    if isinstance(nested, dict):
-        candidates.extend(
-            (
-                nested.get("code"),
-                nested.get("error_code"),
-                nested.get("errorCode"),
-                nested.get("type"),
-                nested.get("status"),
-            )
-        )
-    for candidate in candidates:
-        value = str(candidate or "").strip()
-        if _is_safe_code(value):
-            return value
+def _provider_code_from_payload(payload: dict[str, Any], raw: str) -> str:
+    for source in (payload, payload.get("error")):
+        if isinstance(source, dict):
+            for key in ("code", "error_code", "errorCode", "type", "status"):
+                if value := provider_public_code(source.get(key)):
+                    return value
     lowered = raw.casefold()
     derived_signals = (
         (
@@ -681,34 +650,30 @@ def _error_text(error: Exception | str) -> str:
     return str(error or "").strip()
 
 
+_PROVIDER_ALIASES = {
+    "smallest_ai": "smallest",
+    "assembly_ai": "assemblyai",
+    "assembly_ai_realtime": "assemblyai_realtime",
+    "azure_mai_transcribe": "azure_mai",
+}
+_PROVIDER_FAMILIES = {
+    "soniox_async": "soniox",
+    "deepgram_async": "deepgram",
+    "openai_async": "openai",
+    "mistral_async": "mistral",
+    "smallest_async": "smallest",
+    "azure_mai": "azure",
+    "modulate_async": "modulate",
+    "gemini_stt": "gemini",
+    "gemini_realtime": "gemini",
+}
+
+
 def _normalize_provider(provider: str | None, raw: str) -> str:
     normalized = str(provider or "").strip().lower().replace(" ", "_").replace("-", "_")
-    aliases = {
-        "soniox": "soniox",
-        "soniox_async": "soniox_async",
-        "mistral": "mistral",
-        "mistral_async": "mistral_async",
-        "smallest": "smallest",
-        "smallest_async": "smallest_async",
-        "smallest_ai": "smallest",
-        "assembly_ai": "assemblyai",
-        "assemblyai": "assemblyai",
-        "assemblyai_realtime": "assemblyai_realtime",
-        "assembly_ai_realtime": "assemblyai_realtime",
-        "azure_mai": "azure_mai",
-        "azure_mai_transcribe": "azure_mai",
-        "deepgram": "deepgram",
-        "openai": "openai",
-        "openrouter_stt": "openrouter_stt",
-        "modulate": "modulate",
-        "modulate_async": "modulate_async",
-        "gemini": "gemini",
-        "gemini_stt": "gemini_stt",
-        "gemini_realtime": "gemini_realtime",
-        "onnx_local": "onnx_local",
-    }
-    if normalized in aliases:
-        return aliases[normalized]
+    normalized = _PROVIDER_ALIASES.get(normalized, normalized)
+    if normalized == "gemini" or normalized in Config.SERVICE_LABELS:
+        return normalized
 
     text = raw.lower()
     if "soniox" in text:
@@ -735,19 +700,7 @@ def _normalize_provider(provider: str | None, raw: str) -> str:
 
 
 def _provider_family(provider: str) -> str:
-    if provider in {"soniox", "soniox_async"}:
-        return "soniox"
-    if provider == "azure_mai":
-        return "azure"
-    if provider in {"mistral", "mistral_async"}:
-        return "mistral"
-    if provider in {"smallest", "smallest_async"}:
-        return "smallest"
-    if provider in {"modulate", "modulate_async"}:
-        return "modulate"
-    if provider in {"gemini", "gemini_stt", "gemini_realtime"}:
-        return "gemini"
-    return provider
+    return _PROVIDER_FAMILIES.get(provider, provider)
 
 
 def _provider_label(provider: str) -> str:
@@ -779,56 +732,49 @@ def _parse_payload(raw: str) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _combined_text(raw: str, payload: dict[str, Any]) -> str:
+_STATUS_KEYS = ("status_code", "statuscode", "status", "error_code")
+_CODE_KEYS = ("error_type", "err_code", "code", "type")
+_ERROR_FIELDS = frozenset(_STATUS_KEYS + _CODE_KEYS)
+
+
+def _payload_signals(raw: str) -> tuple[dict[str, Any], str]:
+    """Preserve outer-field priority and left-to-right values in one traversal."""
+    payload = _parse_payload(raw)
+    if not payload:
+        return {}, raw.lower()
     values = [raw.lower()]
-    values.extend(str(value).lower() for value in _walk_values(payload))
-    return " ".join(values)
 
-
-def _walk_values(value: Any) -> list[Any]:
-    if isinstance(value, dict):
-        out: list[Any] = []
-        for nested in value.values():
-            out.extend(_walk_values(nested))
-        return out
-    if isinstance(value, list):
-        out = []
-        for nested in value:
-            out.extend(_walk_values(nested))
-        return out
-    if value is None:
-        return []
-    return [value]
-
-
-def _find_payload_value(payload: dict[str, Any], *keys: str) -> Any:
-    wanted = {key.lower() for key in keys}
-
-    def walk(node: Any) -> Any:
+    def visit(node: Any) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
         if isinstance(node, dict):
             for key, value in node.items():
-                if str(key).lower() in wanted:
-                    return value
-            for value in node.values():
-                found = walk(value)
-                if found is not None:
-                    return found
-        elif isinstance(node, list):
-            for value in node:
-                found = walk(value)
-                if found is not None:
-                    return found
-        return None
+                name = str(key).lower()
+                if name in _ERROR_FIELDS:
+                    fields.setdefault(name, value)
+            children = node.values()
+        else:
+            children = node
+        for child in children:
+            if isinstance(child, (dict, list)):
+                for name, value in visit(child).items():
+                    if value is not None:
+                        fields.setdefault(name, value)
+            elif child is not None:
+                values.append(str(child).lower())
+        return fields
 
-    return walk(payload)
+    fields = visit(payload)
+    return fields, " ".join(values)
 
 
 def _status_code(raw: str, payload: dict[str, Any]) -> int | None:
-    for key in ("status_code", "statusCode", "status", "error_code"):
-        value = _find_payload_value(payload, key)
+    for key in _STATUS_KEYS:
+        value = payload.get(key)
+        if value is None:
+            continue
         try:
             status = int(value)
-        except TypeError, ValueError:
+        except TypeError, ValueError, OverflowError:
             continue
         if 100 <= status <= 599:
             return status
@@ -840,11 +786,9 @@ def _status_code(raw: str, payload: dict[str, Any]) -> int | None:
 
 
 def _public_error_code(raw: str, payload: dict[str, Any], *, status: int | None) -> str:
-    for key in ("error_type", "err_code", "code", "type"):
-        value = _find_payload_value(payload, key)
-        text = str(value or "").strip()
-        if _is_safe_code(text):
-            return text
+    for key in _CODE_KEYS:
+        if code := provider_public_code(payload.get(key)):
+            return code
 
     lowered = raw.lower()
     for code in _KNOWN_CODES:
@@ -883,13 +827,7 @@ def _transport_error_category(
         return ErrorCategory.AUDIO_INVALID
     if error.status is not None and 400 <= error.status <= 499:
         return ErrorCategory.CONFIG_INVALID
-    if code in {
-        "unsupported_audio",
-        "audio_limit_exceeded",
-        "audio_error",
-        "data-0000",
-        "asr_unprocessable_entity",
-    }:
+    if code in _AUDIO_ERROR_CODES:
         return ErrorCategory.AUDIO_INVALID
     if code in {"quota_exceeded", "rate_limit_error", "too_many_requests"}:
         return ErrorCategory.PROVIDER_LIMIT
@@ -908,17 +846,32 @@ def _is_5xx(status: int | None) -> bool:
     return status is not None and 500 <= status <= 599
 
 
+def _is_connection_error(text: str) -> bool:
+    return _has(
+        text,
+        "websocket",
+        "connection",
+        "cannot connect",
+        "could not connect",
+        "clientconnectorerror",
+        "timeout",
+        "timed out",
+    )
+
+
+_AUDIO_ERROR_CODES = {
+    "data-0000",
+    "asr_unprocessable_entity",
+    "unsupported_audio",
+    "audio_limit_exceeded",
+    "audio_error",
+}
+
+
 def _is_audio_error(text: str, status: int | None, code: str) -> bool:
     return (
         status == 422
-        or code.lower()
-        in {
-            "data-0000",
-            "asr_unprocessable_entity",
-            "unsupported_audio",
-            "audio_limit_exceeded",
-            "audio_error",
-        }
+        or code.lower() in _AUDIO_ERROR_CODES
         or _has(
             text,
             "unsupported audio",
@@ -934,225 +887,151 @@ def _is_audio_error(text: str, status: int | None, code: str) -> bool:
     )
 
 
-def _classify_soniox(provider: str, label: str, text: str, status: int | None, code: str) -> ProviderUserError | None:
+def _classify_soniox(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
     if _has(text, "model_not_available", "invalid model", "model not available"):
-        model_hint = "stt-async-v6" if provider == "soniox_async" else "stt-rt-v6"
-        return _make_error(
-            provider,
-            label,
+        model_hint = "stt-async-v6" if context.provider == "soniox_async" else "stt-rt-v6"
+        return context.error(
             ErrorCategory.CONFIG_INVALID,
             f"Soniox rejected the configured model. Use {model_hint} or clear the Soniox model override in Settings.",
-            code=code or "model_not_available",
+            fallback_code="model_not_available",
         )
     if status in {401, 403} or _has(text, "unauthorized", "invalid api key", "authentication"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "Soniox rejected the API key. Check the Soniox key in Settings.",
-            code=code or str(status or ""),
         )
     if status == 429 or _has(text, "quota", "rate limit", "too many requests"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "Soniox rate limit or quota reached. Wait briefly or check the Soniox plan.",
-            code=code or "429",
+            fallback_code="429",
         )
     if _has(text, "cannot continue request") or status == 503:
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "Soniox realtime ended the stream early. Start recording again; if it repeats, check Soniox status.",
-            code=code or "503",
+            fallback_code="503",
         )
-    if _is_audio_error(text, status, code):
-        return _make_error(
-            provider,
-            label,
+    if _is_audio_error(text, status, context.code):
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
             "Soniox could not process the audio. Retry with a clearer or longer recording.",
-            code=code,
         )
-    if _has(
-        text,
-        "websocket",
-        "connection",
-        "cannot connect",
-        "could not connect",
-        "clientconnectorerror",
-        "timeout",
-        "timed out",
-    ):
-        return _make_error(
-            provider,
-            label,
+    if _is_connection_error(text):
+        return context.error(
             ErrorCategory.TRANSIENT_NETWORK,
             "Could not keep the Soniox connection open. Check your network and retry.",
-            code=code,
         )
     return None
 
 
-def _classify_azure(provider: str, label: str, text: str, status: int | None, code: str) -> ProviderUserError | None:
-    if status == 503 and code == "diarization_unavailable":
-        return _make_error(
-            provider,
-            label,
+def _classify_azure(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
+    if status == 503 and context.code == "diarization_unavailable":
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
-            f"{label} could not complete speaker diarization (HTTP 503). "
+            f"{context.label} could not complete speaker diarization (HTTP 503). "
             "Azure's speaker diarization service is unavailable for this request. "
             "Retry later or select another transcription provider.",
-            code=code,
         )
     if status == 408:
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_NETWORK,
-            f"{label} timed out while processing the audio (HTTP 408). "
+            f"{context.label} timed out while processing the audio (HTTP 408). "
             "Retry later or select another transcription provider.",
-            code=code or "408",
+            fallback_code="408",
         )
     if status in {401, 403} or _has(text, "unauthorized", "forbidden", "invalid subscription", "authentication"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
-            f"{label} rejected the key or region. Check the key and region in Settings.",
-            code=code or str(status or ""),
+            f"{context.label} rejected the key or region. Check the key and region in Settings.",
         )
     if status == 429 or _has(text, "too many requests", "rate limit", "quota"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
-            f"{label} rate limit or quota reached. Wait briefly or check your Azure limits.",
-            code=code or "429",
+            f"{context.label} rate limit or quota reached. Wait briefly or check your Azure limits.",
+            fallback_code="429",
         )
     if _is_5xx(status) or _has(
         text, "serviceunavailable", "internalservererror", "pipelineerror", "no healthy upstream"
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
-            f"{label} is temporarily unavailable. Retry shortly; if it repeats, check the Azure region and service status.",
-            code=code or str(status or ""),
+            f"{context.label} is temporarily unavailable. Retry shortly; if it repeats, check the Azure region and service status.",
         )
     if status in {400, 404, 409} or _has(text, "invalidrequest", "invalidargument", "notfound", "conflict"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.CONFIG_INVALID,
-            f"{label} rejected the request. Check the Azure MAI region, model, and Settings.",
-            code=code or str(status or ""),
+            f"{context.label} rejected the request. Check the Azure MAI region, model, and Settings.",
         )
-    if _is_audio_error(text, status, code):
-        return _make_error(
-            provider,
-            label,
+    if _is_audio_error(text, status, context.code):
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
-            f"{label} could not process this audio. Retry with a clearer or longer recording.",
-            code=code,
+            f"{context.label} could not process this audio. Retry with a clearer or longer recording.",
         )
     return None
 
 
-def _classify_assemblyai(
-    provider: str, label: str, text: str, status: int | None, code: str
-) -> ProviderUserError | None:
+def _classify_assemblyai(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
     if status in {401, 403} or _has(text, "unauthorized", "forbidden", "invalid api key"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "AssemblyAI rejected the API key. Check it in Settings.",
-            code=code or str(status or ""),
         )
     if status == 402 or _has(text, "payment required", "credit", "insufficient funds"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "AssemblyAI credits are exhausted. Check billing or switch provider.",
-            code=code or "402",
+            fallback_code="402",
             retryable=False,
         )
     if status == 429 or _has(text, "too many requests", "rate limit"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "AssemblyAI rate limit reached. Wait briefly or lower request volume.",
-            code=code or "429",
+            fallback_code="429",
         )
-    if _is_audio_error(text, status, code):
-        return _make_error(
-            provider,
-            label,
+    if _is_audio_error(text, status, context.code):
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
             "AssemblyAI could not process the recorded audio. Try a clearer or longer recording.",
-            code=code or str(status or ""),
         )
     if _is_5xx(status):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "AssemblyAI is temporarily unavailable. Please retry shortly.",
-            code=code or str(status or ""),
         )
     return None
 
 
-def _classify_gemini(
-    provider: str,
-    label: str,
-    text: str,
-    status: int | None,
-    code: str,
-) -> ProviderUserError | None:
+def _classify_gemini(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
     del status
-    if code == "model_not_available" or _has(text, "model_not_available", "model not available"):
-        return _make_error(
-            provider,
-            label,
+    if context.code == "model_not_available" or _has(text, "model_not_available", "model not available"):
+        return context.error(
             ErrorCategory.CONFIG_INVALID,
             "Gemini 3.5 Transcribe requires the dedicated gemini-3.5-transcribe model. "
             "Clear SCRIBER_GEMINI_STT_MODEL or set it to that exact value.",
-            code=code or "model_not_available",
+            fallback_code="model_not_available",
             retryable=False,
         )
     return None
 
 
-def _classify_mistral(provider: str, label: str, text: str, status: int | None, code: str) -> ProviderUserError | None:
+def _classify_mistral(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
     if status in {401, 403} or _has(text, "authentication_error", "unauthorized", "forbidden", "invalid api key"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "Mistral rejected the API key. Check the Mistral key in Settings.",
-            code=code or str(status or ""),
         )
     if status == 429 or _has(text, "rate_limit_error", "too many requests", "rate limit"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "Mistral rate limit reached. Wait briefly or lower request volume.",
-            code=code or "429",
+            fallback_code="429",
         )
     if _is_5xx(status) or _has(text, "server_error", "bad gateway", "service unavailable", "gateway timeout"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "Mistral is temporarily unavailable. Please retry shortly.",
-            code=code or str(status or ""),
         )
     if _has(
         text,
@@ -1162,219 +1041,152 @@ def _classify_mistral(provider: str, label: str, text: str, status: int | None, 
         "model not found",
         "unknown model",
     ) or ("model" in text and "not found" in text):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.CONFIG_INVALID,
             "Mistral does not accept the configured model. Check the Mistral model setting.",
-            code=code or str(status or ""),
         )
-    if _is_audio_error(text, status, code) or _has(
+    if _is_audio_error(text, status, context.code) or _has(
         text, "unsupported file", "unsupported format", "duration", "file size"
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
             "Mistral could not process this audio. Use a supported format and keep recordings under the model limits.",
-            code=code or str(status or ""),
         )
     if status in {400, 422} or _has(text, "invalid_request_error", "validation error", "bad request"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.CONFIG_INVALID,
             "Mistral rejected the transcription request. Check the model, language, and settings.",
-            code=code or str(status or ""),
         )
     return None
 
 
-def _classify_smallest(provider: str, label: str, text: str, status: int | None, code: str) -> ProviderUserError | None:
+def _classify_smallest(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
     if status == 401 or _has(text, "unauthorized", "missing or invalid authorization", "invalid api key"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "Smallest AI rejected the API key. Check the Smallest AI key in Settings.",
-            code=code or "401",
+            fallback_code="401",
         )
     if status == 403 or _has(text, "forbidden", "lacks permission"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "Smallest AI key is valid but not allowed for this workspace, product, or trial limit. Check the key in Settings.",
-            code=code or "403",
+            fallback_code="403",
         )
     if status == 429 or _has(text, "too many requests", "rate limit"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "Smallest AI rate limit reached. Wait briefly before retrying.",
-            code=code or "429",
+            fallback_code="429",
         )
     if _has(text, "nosuchkey"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "Smallest AI could not find the uploaded audio object. Retry the transcription.",
-            code=code or "NoSuchKey",
+            fallback_code="NoSuchKey",
         )
-    if _is_audio_error(text, status, code):
-        return _make_error(
-            provider,
-            label,
+    if _is_audio_error(text, status, context.code):
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
             "Smallest AI could not process this audio. Use a supported format and retry.",
-            code=code or str(status or ""),
         )
     if _is_5xx(status):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "Smallest AI is temporarily unavailable. Please retry shortly.",
-            code=code or str(status or ""),
         )
     return None
 
 
-def _classify_deepgram(provider: str, label: str, text: str, status: int | None, code: str) -> ProviderUserError | None:
-    code_l = code.lower()
+def _classify_deepgram(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
+    code_l = context.code.lower()
     if status in {401, 403} or _has(text, "invalid_auth", "insufficient_permissions", "invalid credentials"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "Deepgram rejected the API key or model access. Check the Deepgram key and project permissions in Settings.",
-            code=code or str(status or ""),
         )
     if status == 402 or _has(text, "asr_payment_required", "not have enough credits", "insufficient credits"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "Deepgram credits are exhausted. Check billing or switch provider.",
-            code=code or "402",
+            fallback_code="402",
             retryable=False,
         )
     if status == 429 or _has(text, "too_many_requests", "too many requests", "rate limit"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "Deepgram rate limit reached. Wait briefly before retrying.",
-            code=code or "429",
+            fallback_code="429",
         )
     if code_l == "data-0000" or _has(text, "payload cannot be decoded as audio"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
             "Deepgram could not decode the streamed audio. Check the audio format and retry.",
-            code=code or "DATA-0000",
+            fallback_code="DATA-0000",
         )
     if code_l == "net-0001":
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_NETWORK,
             "Deepgram stopped because no audio frames arrived for too long. Check mic input and retry.",
-            code=code,
         )
     if code_l == "net-0000":
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "Deepgram did not return transcript data in time. Please retry shortly.",
-            code=code,
         )
-    if _is_audio_error(text, status, code):
-        return _make_error(
-            provider,
-            label,
+    if _is_audio_error(text, status, context.code):
+        return context.error(
             ErrorCategory.TRANSIENT_NETWORK,
             "Deepgram could not read the full audio request. Retry; if it repeats, check the connection and audio input.",
-            code=code or str(status or ""),
         )
     if _is_5xx(status):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "Deepgram is temporarily unavailable. Please retry shortly.",
-            code=code or str(status or ""),
         )
     return None
 
 
-def _classify_openai(provider: str, label: str, text: str, status: int | None, code: str) -> ProviderUserError | None:
+def _classify_openai(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
     if status in {401, 403} or _has(
         text, "authentication_error", "invalid_api_key", "incorrect api key", "permissiondeniederror"
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "OpenAI rejected the API key or project access. Check the OpenAI key in Settings.",
-            code=code or str(status or ""),
         )
     if status == 429 or _has(
         text, "ratelimiterror", "rate_limit_error", "too many requests", "rate limit", "insufficient_quota", "quota"
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "OpenAI rate limit or quota reached. Wait briefly or check billing and limits.",
-            code=code or "429",
+            fallback_code="429",
         )
     if _is_5xx(status) or _has(text, "internalservererror", "server_error", "service unavailable"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "OpenAI is temporarily unavailable. Please retry shortly.",
-            code=code or str(status or ""),
         )
     if _has(text, "apiconnectionerror", "apitimerouterror", "timeout", "connection"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_NETWORK,
             "Could not connect to OpenAI. Check your network and retry.",
-            code=code,
         )
-    if _is_audio_error(text, status, code) or _has(text, "unsupported file", "audio", "file format"):
-        return _make_error(
-            provider,
-            label,
+    if _is_audio_error(text, status, context.code) or _has(text, "unsupported file", "audio", "file format"):
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
             "OpenAI could not process this audio. Use a supported audio format and retry.",
-            code=code or str(status or ""),
         )
     if status in {400, 422} or _has(text, "badrequesterror", "invalid_request_error"):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.CONFIG_INVALID,
             "OpenAI rejected the transcription request. Check the model and settings.",
-            code=code or str(status or ""),
         )
     return None
 
 
-def _classify_modulate(
-    provider: str,
-    label: str,
-    text: str,
-    status: int | None,
-    code: str,
-) -> ProviderUserError | None:
+def _classify_modulate(context: _ErrorContext, text: str, status: int | None) -> ProviderUserError | None:
     if status in {401, 403} or _has(
         text,
         "4001",
@@ -1384,12 +1196,10 @@ def _classify_modulate(
         "missing model access",
         "not permitted",
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUTH_INVALID,
             "Modulate rejected the API key or model access. Check the Modulate key in Settings.",
-            code=code or str(status or "4001"),
+            fallback_code="4001",
         )
     if status in {402, 429} or _has(
         text,
@@ -1400,32 +1210,23 @@ def _classify_modulate(
         "rate limit",
         "too many requests",
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.PROVIDER_LIMIT,
             "Modulate credits or connection limits were reached. Wait briefly or check the Modulate plan.",
-            code=code or str(status or "4029"),
+            fallback_code="4029",
         )
-    if (
-        _is_audio_error(text, status, code)
-        or status == 422
-        or _has(
-            text,
-            "1003",
-            "unsupported audio_format",
-            "unsupported format",
-            "invalid sample_rate",
-            "invalid num_channels",
-            "100mb batch upload limit",
-        )
+    if _is_audio_error(text, status, context.code) or _has(
+        text,
+        "1003",
+        "unsupported audio_format",
+        "unsupported format",
+        "invalid sample_rate",
+        "invalid num_channels",
+        "100mb batch upload limit",
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.AUDIO_INVALID,
             "Modulate could not process this audio. Use a supported format and keep batch files at or below 100 MB.",
-            code=code or str(status or ""),
         )
     if _is_5xx(status) or _has(
         text,
@@ -1434,28 +1235,26 @@ def _classify_modulate(
         "bad gateway",
         "gateway timeout",
     ):
-        return _make_error(
-            provider,
-            label,
+        return context.error(
             ErrorCategory.TRANSIENT_PROVIDER,
             "Modulate is temporarily unavailable. Please retry shortly.",
-            code=code or str(status or ""),
         )
-    if _has(
-        text,
-        "websocket",
-        "connection",
-        "cannot connect",
-        "could not connect",
-        "clientconnectorerror",
-        "timeout",
-        "timed out",
-    ):
-        return _make_error(
-            provider,
-            label,
+    if _is_connection_error(text):
+        return context.error(
             ErrorCategory.TRANSIENT_NETWORK,
             "Could not keep the Modulate connection open. Check your network and retry.",
-            code=code,
         )
     return None
+
+
+_PROVIDER_CLASSIFIERS = {
+    "soniox": _classify_soniox,
+    "azure": _classify_azure,
+    "assemblyai": _classify_assemblyai,
+    "gemini": _classify_gemini,
+    "mistral": _classify_mistral,
+    "smallest": _classify_smallest,
+    "deepgram": _classify_deepgram,
+    "openai": _classify_openai,
+    "modulate": _classify_modulate,
+}

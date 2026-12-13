@@ -575,6 +575,20 @@ def test_attempt_lease_heartbeat_preserves_state_version(artifact_store):
         )
 
 
+def test_new_stage_reuses_validated_units_without_decoding_sqlite_copy(artifact_store, monkeypatch):
+    attempt = _advance_to_transcribing(artifact_store)
+    with monkeypatch.context() as patch:
+
+        def unexpected_read(*_args):
+            pytest.fail("A freshly validated result should not be decoded a second time")
+
+        patch.setattr(artifact_store, "_stage_from_row", unexpected_read)
+        stage, updated = _persist_stage(artifact_store, attempt)
+
+    assert stage == artifact_store.get_stage_result(attempt.id)
+    assert updated == artifact_store.get_attempt(attempt.id)
+
+
 def test_stage_result_and_speaker_zero_survive_restart_without_provider_rerun(tmp_path):
     db_path = tmp_path / "recovery.db"
     _create_legacy_database(db_path, "transcript-1")
@@ -763,6 +777,47 @@ def test_recovery_refuses_a_corrupted_normalized_stage_result(artifact_store):
         artifact_store.get_recovery_bundle(attempt.id)
 
 
+def test_canonical_commit_indexes_only_visible_summary_and_reuses_prepared_segments(artifact_store):
+    conn = artifact_store._connect()
+    with conn:
+        conn.execute("ALTER TABLE transcripts ADD COLUMN summary TEXT DEFAULT ''")
+        conn.execute("ALTER TABLE transcripts ADD COLUMN summary_format TEXT DEFAULT 'html'")
+        conn.execute("ALTER TABLE transcripts ADD COLUMN channel TEXT DEFAULT ''")
+        conn.execute("CREATE VIRTUAL TABLE transcripts_fts USING fts5(id UNINDEXED, title, content, summary, channel)")
+        conn.execute(
+            "UPDATE transcripts SET summary = ? WHERE id = 'transcript-1'",
+            ('<p title="HiddenMarker">VisibleMarker</p>',),
+        )
+        conn.execute("INSERT INTO transcripts_fts(rowid, id, content) SELECT rowid, id, content FROM transcripts")
+    attempt = _ready_commit(artifact_store)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        result = artifact_store.commit_canonical_artifact(
+            attempt.id,
+            expected_attempt_version=attempt.state_version,
+            expected_head_generation=0,
+            segments=_segments(),
+            duration="00:03",
+        )
+    finally:
+        conn.set_trace_callback(None)
+    assert (
+        conn.execute("SELECT summary FROM transcripts_fts WHERE id = 'transcript-1'").fetchone()[0] == "VisibleMarker"
+    )
+    assert (
+        conn.execute("SELECT COUNT(*) FROM transcripts_fts WHERE transcripts_fts MATCH 'HiddenMarker'").fetchone()[0]
+        == 0
+    )
+    assert (
+        conn.execute("SELECT content FROM transcripts_fts WHERE id = 'transcript-2'").fetchone()[0] == "old projection"
+    )
+    assert not any("DELETE FROM transcripts_fts WHERE id" in sql for sql in statements)
+    assert not any("SELECT * FROM canonical_transcript_segments WHERE artifact_id" in sql for sql in statements)
+    assert result.artifact == artifact_store.get_artifact(result.artifact.id)
+    assert result.head == artifact_store.get_head("transcript-1")
+
+
 def test_canonical_commit_updates_head_attempt_and_legacy_projection_atomically(artifact_store):
     attempt = _ready_commit(artifact_store)
     result = artifact_store.commit_canonical_artifact(
@@ -793,6 +848,36 @@ def test_canonical_commit_updates_head_attempt_and_legacy_projection_atomically(
     assert len(matches) == 1
     assert matches[0].segment_id == result.artifact.segments[1].segment_id
     assert matches[0].start_ms == 1500
+
+
+def test_completion_evidence_reads_only_current_head_metadata(artifact_store):
+    attempt = _ready_commit(artifact_store)
+    artifact_store.commit_canonical_artifact(
+        attempt.id,
+        expected_attempt_version=attempt.state_version,
+        expected_head_generation=0,
+        segments=_segments(),
+        duration="00:03",
+    )
+    expected = artifact_store.get_stage_result(attempt.id).evidence
+    reads = []
+
+    def observe(action, table, column, _db, _trigger):
+        if action == sqlite3.SQLITE_READ:
+            reads.append((table, column))
+        return sqlite3.SQLITE_OK
+
+    conn = artifact_store._connect()
+    conn.set_authorizer(observe)
+    try:
+        assert artifact_store.get_completion_evidence("transcript-1") == expected
+        assert artifact_store.get_completion_evidence("transcript-2") == {}
+    finally:
+        conn.set_authorizer(None)
+    assert ("transcription_stage_results", "evidence_json") in reads
+    assert not any(
+        table == "canonical_transcript_segments" or key in {"units_json", "transcript_text"} for table, key in reads
+    )
 
 
 def test_completed_projection_duration_promotion_is_exact_and_monotonic(artifact_store):

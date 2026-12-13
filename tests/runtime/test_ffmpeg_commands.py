@@ -6,10 +6,12 @@ import pytest
 
 from src.runtime.ffmpeg_commands import (
     classify_ffmpeg_stderr,
+    flac_transcode_args,
     lossless_flac_track_args,
     meeting_lossless_archive_args,
     mp3_encode_pcm_pipe_args,
     mp3_transcode_args,
+    ogg_opus_transcode_args,
     pcm_pipe_decode_args,
     wav_pcm_transcode_args,
     webm_opus_transcode_args,
@@ -74,6 +76,22 @@ def test_webm_opus_transcode_args_are_local_audio_only_and_encoded(tmp_path: Pat
 def test_ffmpeg_command_builders_reject_remote_urls(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="yt-dlp"):
         webm_opus_transcode_args("ffmpeg", "https://www.youtube.com/watch?v=abc", tmp_path / "out.webm")
+
+
+@pytest.mark.parametrize(
+    "build,codec,container",
+    [
+        (flac_transcode_args, "flac", "flac"),
+        (ogg_opus_transcode_args, "libopus", "ogg"),
+        (wav_pcm_transcode_args, "pcm_s16le", "wav"),
+    ],
+)
+def test_transcoders_preserve_explicit_format_and_local_path_checks(build, codec, container):
+    args = build("ffmpeg", "in file.wav", "target.tmp", sample_rate=48_000, channels=2)
+    assert args[args.index("-c:a") + 1] == codec
+    assert args[-7:] == ["-ar", "48000", "-ac", "2", "-f", container, "target.tmp"]
+    with pytest.raises(ValueError, match="yt-dlp"):
+        build("ffmpeg", "in file.wav", "https://example.invalid/output")
 
 
 def test_mp3_transcode_args_are_encoded_not_wav_pcm(tmp_path: Path) -> None:

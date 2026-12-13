@@ -4,7 +4,7 @@ import { RotateCcw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
@@ -28,7 +28,6 @@ export function TranscriptSummaryRetryButton({
 }: TranscriptSummaryRetryButtonProps) {
   const { t } = useI18n();
   const [isRetrying, setIsRetrying] = useState(false);
-  const { toast } = useToast();
 
   const retrySummary = async (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();

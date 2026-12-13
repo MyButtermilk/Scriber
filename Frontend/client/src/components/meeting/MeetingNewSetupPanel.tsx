@@ -14,29 +14,16 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
     formatNumber,
     title,
     setTitle,
-    selectedCalendarEventId,
-    setSelectedCalendarEventId,
-    calendarSelectionNeedsReview,
-    setCalendarSelectionNeedsReview,
-    selectedCalendarSubjectRef,
     capabilitiesQuery,
     detectionQuery,
     outlookQuery,
     outlookEventsQuery,
-    outlookSyncMutation,
-    startMutation,
-    detectionDismissMutation,
-    selectedProfile,
-    selectedProfileCostPerHour,
     activeMeeting,
-    setLocation,
+    startMutation,
+    selectedProfile,
     longSession,
     finalProviderCapability,
     longSessionReady,
-    finalProviderDurationLabel,
-    startBlocked,
-    meetingStartStatus,
-    openMeetingSettings,
   } = ctrl;
 
   return (
@@ -51,23 +38,23 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
           >
             {ctrl.checkingSetup || startMutation.isPending ? (
               <WavePhysicsLoader size="inline" />
-            ) : startBlocked || ctrl.testWarning ? (
+            ) : ctrl.startBlocked || ctrl.testWarning ? (
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
             ) : (
               <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300" aria-hidden="true" />
             )}
-            <span className="break-words">{meetingStartStatus}</span>
+            <span className="break-words">{ctrl.meetingStartStatus}</span>
           </p>
         </div>
         {activeMeeting ? (
-          <Button type="button" onClick={() => setLocation(`/meetings/${encodeURIComponent(activeMeeting.id)}`)}>
+          <Button type="button" onClick={() => ctrl.setLocation(`/meetings/${encodeURIComponent(activeMeeting.id)}`)}>
             <CirclePlay />
             {t("Return to recording")}
           </Button>
         ) : (
           <Button
             type="button"
-            disabled={startBlocked || startMutation.isPending}
+            disabled={ctrl.startBlocked || startMutation.isPending}
             aria-describedby="meeting-start-status"
             onClick={() => startMutation.mutate()}
             className="w-full min-w-[168px] sm:w-auto"
@@ -109,9 +96,9 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
                     const calendarEvent = detectionQuery.data?.detection?.calendarEvent;
                     setTitle(calendarEvent?.subject || detectionQuery.data?.detection?.label || t("Meeting"));
                     if (calendarEvent?.id) {
-                      setSelectedCalendarEventId(calendarEvent.id);
-                      setCalendarSelectionNeedsReview(false);
-                      selectedCalendarSubjectRef.current = calendarEvent.subject;
+                      ctrl.setSelectedCalendarEventId(calendarEvent.id);
+                      ctrl.setCalendarSelectionNeedsReview(false);
+                      ctrl.selectedCalendarSubjectRef.current = calendarEvent.subject;
                     }
                   }}
                 >
@@ -121,8 +108,8 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
                   type="button"
                   size="sm"
                   variant="ghost"
-                  disabled={detectionDismissMutation.isPending}
-                  onClick={() => detectionDismissMutation.mutate(detectionQuery.data!.detection!.detectionId)}
+                  disabled={ctrl.detectionDismissMutation.isPending}
+                  onClick={() => ctrl.detectionDismissMutation.mutate(detectionQuery.data!.detection!.detectionId)}
                 >
                   {t("Dismiss")}
                 </Button>
@@ -143,20 +130,20 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
             outlookEventsQuery.isError ||
             Boolean(outlookQuery.data?.connected && !outlookQuery.data.lastSyncAt && outlookQuery.data.lastError)
           }
-          refreshing={outlookSyncMutation.isPending || outlookQuery.isFetching || outlookEventsQuery.isFetching}
-          selectedEventId={selectedCalendarEventId}
-          selectionNeedsReview={calendarSelectionNeedsReview}
+          refreshing={ctrl.outlookSyncMutation.isPending || outlookQuery.isFetching || outlookEventsQuery.isFetching}
+          selectedEventId={ctrl.selectedCalendarEventId}
+          selectionNeedsReview={ctrl.calendarSelectionNeedsReview}
           onSelect={(event: OutlookCalendarEvent | null) => {
-            setSelectedCalendarEventId(event?.id ?? "");
-            setCalendarSelectionNeedsReview(false);
-            selectedCalendarSubjectRef.current = event?.subject ?? "";
+            ctrl.setSelectedCalendarEventId(event?.id ?? "");
+            ctrl.setCalendarSelectionNeedsReview(false);
+            ctrl.selectedCalendarSubjectRef.current = event?.subject ?? "";
             if (event) setTitle(event.subject || t("Meeting"));
           }}
           onRefresh={() => {
-            if (outlookQuery.data?.connected) outlookSyncMutation.mutate();
+            if (outlookQuery.data?.connected) ctrl.outlookSyncMutation.mutate();
             else void outlookQuery.refetch();
           }}
-          onOpenSettings={openMeetingSettings}
+          onOpenSettings={ctrl.openMeetingSettings}
         />
         <div className="meetings-option-line">
           <FileText aria-hidden="true" />
@@ -187,8 +174,8 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
                           selectedProfile.stages.find((stage) => stage.id === "final")?.provider ??
                           selectedProfile.finalProvider,
                       })}
-                {selectedProfileCostPerHour != null
-                  ? ` · ${t("about ${{cost}} per meeting hour", { cost: formatNumber(selectedProfileCostPerHour, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) })}`
+                {ctrl.selectedProfileCostPerHour != null
+                  ? ` · ${t("about ${{cost}} per meeting hour", { cost: formatNumber(ctrl.selectedProfileCostPerHour, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) })}`
                   : ` · ${t("provider price varies")}`}
               </p>
             )}
@@ -198,7 +185,7 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
             size="sm"
             variant="ghost"
             className="ml-auto text-xs text-muted-foreground"
-            onClick={openMeetingSettings}
+            onClick={ctrl.openMeetingSettings}
           >
             {t("Change in Settings")}
           </Button>
@@ -214,7 +201,9 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
             <span className="text-sm font-medium">
               {longSessionReady ? t("Ready for a long meeting") : t("Check before a long meeting")}
             </span>
-            <span className="ml-auto text-xs tabular-nums text-muted-foreground">{finalProviderDurationLabel}</span>
+            <span className="ml-auto text-xs tabular-nums text-muted-foreground">
+              {ctrl.finalProviderDurationLabel}
+            </span>
             <ChevronDown className="size-4 shrink-0 text-muted-foreground group-open:rotate-180" />
           </summary>
           <div className="pb-4">

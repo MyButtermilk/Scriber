@@ -12,15 +12,17 @@ import {
   GEMINI_MEETING_FINAL_STT_OPTION,
   GEMINI_REALTIME_TRANSCRIPTION_OPTION,
   geminiFrontendModelForService,
+  geminiSettingsPatchForModel,
 } from "@/lib/gemini-transcription-settings";
 import {
   META_CREDENTIAL_REQUIREMENT,
   META_MEETING_FINAL_STT_OPTION,
   META_TRANSCRIPTION_OPTIONS,
   metaFrontendModelForService,
+  metaSettingsPatchForModel,
 } from "@/lib/meta-transcription-settings";
 import { getCurrentLocale, translateNow, useI18n } from "@/i18n";
-import type { SettingsResponse } from "@/lib/api-types";
+import type { SettingsResponse, SettingsUpdatePayload } from "@/lib/api-types";
 
 export type Translate = ReturnType<typeof useI18n>["t"];
 export type FormatRelativeDate = ReturnType<typeof useI18n>["formatRelativeDate"];
@@ -487,7 +489,10 @@ export function isCanonicalCustomOpenRouterModelCode(value: string): boolean {
   return !value.startsWith("cerebras/") && CANONICAL_OPENROUTER_MODEL_RE.test(value);
 }
 
-export function selectedCustomOpenRouterModelCode(value: string, builtInOptions: readonly SummarizationModelOption[]): string {
+export function selectedCustomOpenRouterModelCode(
+  value: string,
+  builtInOptions: readonly SummarizationModelOption[],
+): string {
   const canonical = canonicalCustomOpenRouterModelCode(value);
   if (!isCanonicalCustomOpenRouterModelCode(canonical)) return "";
   const isBuiltIn = builtInOptions.some((option) => option.value.toLowerCase() === value.trim().toLowerCase());
@@ -561,7 +566,9 @@ export function hasValue(value: string | undefined): boolean {
   return Boolean((value || "").trim());
 }
 
-export function uniqueCredentialRequirements(requirements: Array<CredentialRequirement | null>): CredentialRequirement[] {
+export function uniqueCredentialRequirements(
+  requirements: Array<CredentialRequirement | null>,
+): CredentialRequirement[] {
   const seen = new Set<string>();
   const unique: CredentialRequirement[] = [];
   for (const requirement of requirements) {
@@ -936,7 +943,10 @@ export function compareMetricAscending(a: number, b: number): number {
   return a < b ? -1 : 1;
 }
 
-export function sortProviderOptionsByErrorRate(options: ProviderModelOption[], localeTag: string): ProviderModelOption[] {
+export function sortProviderOptionsByErrorRate(
+  options: ProviderModelOption[],
+  localeTag: string,
+): ProviderModelOption[] {
   return [...options].sort((a, b) => {
     const errorDelta = compareMetricAscending(providerErrorRate(a), providerErrorRate(b));
     if (errorDelta !== 0) return errorDelta;
@@ -947,7 +957,6 @@ export function sortProviderOptionsByErrorRate(options: ProviderModelOption[], l
     return a.label.localeCompare(b.label, localeTag);
   });
 }
-
 
 export function settingsStickyOffset(): number {
   const intro = document.querySelector<HTMLElement>(".settings-page [data-page-intro]");
@@ -996,11 +1005,9 @@ export function revealRequestedSettingsSection(section: string) {
   });
 }
 
-
 export function maskedSecret(value: string): string {
   return hasValue(value) ? "************" : "";
 }
-
 
 export type ApiKeyFieldName = keyof NonNullable<SettingsResponse["apiKeys"]>;
 
@@ -1189,32 +1196,45 @@ export const API_CREDENTIAL_SPEC_BY_ID: Readonly<Record<string, ApiCredentialSpe
   API_CREDENTIAL_SPECS.map((spec) => [spec.credentialId, spec]),
 );
 
+// The UI distinguishes transport modes. Backend IDs that differ from those
+// values must round-trip in both directions, including after a restart.
+const SERVICE_BY_MODEL = new Map([
+  ["modulate-realtime", "modulate"],
+  ["modulate-async", "modulate_async"],
+  ["mistral-realtime", "mistral"],
+  ["mistral-async", "mistral_async"],
+  ["smallest-realtime", "smallest"],
+  ["smallest-async", "smallest_async"],
+  ["assemblyai-realtime", "assemblyai_realtime"],
+  ["deepgram-async", "deepgram_async"],
+  ["gladia-async", "gladia_async"],
+  ["openai-async", "openai_async"],
+  ["speechmatics-async", "speechmatics_async"],
+]);
+const MODEL_BY_SERVICE = new Map(Array.from(SERVICE_BY_MODEL, ([model, service]) => [service, model]));
+
 export function serviceToTranscriptionModel(service: string, sonioxMode: string): string {
+  if (!service) return "soniox-realtime";
+  if (service === "nemo_local") return "onnx_local";
   if (service === "soniox" || service === "soniox_async") {
     return sonioxMode === "async" || service === "soniox_async" ? "soniox-async" : "soniox-realtime";
   }
-  if (service === "modulate" || service === "modulate_async") {
-    return service === "modulate_async" ? "modulate-async" : "modulate-realtime";
+  return (
+    metaFrontendModelForService(service) ??
+    geminiFrontendModelForService(service) ??
+    MODEL_BY_SERVICE.get(service) ??
+    service
+  );
+}
+
+export function transcriptionSettingsPatch(model: string): SettingsUpdatePayload {
+  if (model === "soniox-async" || model === "soniox-realtime") {
+    return { defaultSttService: "soniox", sonioxMode: model === "soniox-async" ? "async" : "realtime" };
   }
-  const metaModel = metaFrontendModelForService(service);
-  if (metaModel) return metaModel;
-  if (service === "mistral" || service === "mistral_async") {
-    return service === "mistral_async" ? "mistral-async" : "mistral-realtime";
-  }
-  if (service === "smallest" || service === "smallest_async") {
-    return service === "smallest_async" ? "smallest-async" : "smallest-realtime";
-  }
-  if (service === "assemblyai_realtime") return "assemblyai-realtime";
-  const geminiModel = geminiFrontendModelForService(service);
-  if (geminiModel) return geminiModel;
-  const directAsyncMap: Record<string, string> = {
-    deepgram_async: "deepgram-async",
-    gladia_async: "gladia-async",
-    openai_async: "openai-async",
-    speechmatics_async: "speechmatics-async",
-    nemo_local: "onnx_local",
-  };
-  return directAsyncMap[service] || service || "soniox-realtime";
+  return (
+    metaSettingsPatchForModel(model) ??
+    geminiSettingsPatchForModel(model) ?? { defaultSttService: SERVICE_BY_MODEL.get(model) ?? model }
+  );
 }
 
 const TRANSCRIPTION_CREDENTIAL_MAP: Readonly<Record<string, CredentialRequirement>> = {

@@ -1,3 +1,5 @@
+import { useMemo } from "react";
+import { formatMeetingOffset } from "@/lib/meeting-playback";
 import { BookmarkPlus, ChevronDown, ChevronUp, ScanLine, Search } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -15,16 +17,6 @@ export interface MeetingReviewTimelineMarker {
   atMs: number;
   kind: "match" | "bookmark" | "citation";
   label: string;
-}
-
-function formatTimelineOffset(atMs: number): string {
-  const totalSeconds = Math.max(0, Math.floor(atMs / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  return hours > 0
-    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
-    : `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
 interface MeetingReviewToolbarProps {
@@ -82,6 +74,23 @@ export function MeetingReviewToolbar({
         total: formatNumber(matchCount),
       })
     : t("No matches");
+  const markerButtons = useMemo(
+    () =>
+      timelineMarkers.map((marker) => {
+        const time = formatMeetingOffset(marker.atMs).padStart(5, "0");
+        return (
+          <button
+            key={marker.id}
+            type="button"
+            className={`absolute top-0 h-3 w-1.5 -translate-x-1/2 rounded-full outline-none transition-transform duration-[var(--duration-quick)] hover:scale-y-125 focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none ${marker.kind === "bookmark" ? "bg-amber-500" : marker.kind === "citation" ? "bg-emerald-500" : "bg-primary"}`}
+            style={{ left: `${reviewTimelinePositionPercent(marker.atMs, timelineDurationMs)}%` }}
+            onClick={() => onSeek(marker.atMs)}
+            aria-label={t("Jump to {{label}} at {{time}}", { label: marker.label, time })}
+          />
+        );
+      }),
+    [timelineMarkers, timelineDurationMs, onSeek, t],
+  );
 
   return (
     <section
@@ -236,19 +245,7 @@ export function MeetingReviewToolbar({
                 }}
               />
             </div>
-            {timelineMarkers.map((marker) => {
-              const time = formatTimelineOffset(marker.atMs);
-              return (
-                <button
-                  key={marker.id}
-                  type="button"
-                  className={`absolute top-0 h-3 w-1.5 -translate-x-1/2 rounded-full outline-none transition-transform duration-[var(--duration-quick)] hover:scale-y-125 focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none ${marker.kind === "bookmark" ? "bg-amber-500" : marker.kind === "citation" ? "bg-emerald-500" : "bg-primary"}`}
-                  style={{ left: `${reviewTimelinePositionPercent(marker.atMs, timelineDurationMs)}%` }}
-                  onClick={() => onSeek(marker.atMs)}
-                  aria-label={t("Jump to {{label}} at {{time}}", { label: marker.label, time })}
-                />
-              );
-            })}
+            {markerButtons}
           </div>
         </div>
       )}

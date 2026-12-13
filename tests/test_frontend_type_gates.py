@@ -125,7 +125,8 @@ def test_history_and_command_requests_are_abortable_and_deadlined() -> None:
     )
 
     assert "fetchWithTimeout(" in history_source
-    assert "queryFn: async ({ pageParam, signal })" in history_source
+    assert "queryFn: ({ pageParam, signal })" in history_source
+    assert "offset: pageParam, pageSize, signal" in history_source
     assert "signal?: AbortSignal" in history_source
     assert command_source.count("fetchWithTimeout(") >= 2
     assert "fetchWithTimeout(" in live_mic_control_source
@@ -287,16 +288,17 @@ def test_settings_microphones_use_shared_api_types() -> None:
     assert 'aria-label={t("Select input device")}' in source
     assert 'aria-label={t("Select microphone {{microphone}}", { microphone: deviceLabel })}' in source
     assert 't("Loading devices...")' in source
-    assert "const previousDeviceId = selectedDeviceId;" in source
-    assert "setSelectedDeviceId(previousDeviceId);" in source
-    assert "const saved = await handleMicDeviceChange(deviceId);" in source
-    assert "if (!saved)" in source
+    assert "useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId)" in source
+    assert "if (await saveMicrophone(deviceId, { micDevice: deviceId }))" in source
+    assert "if (!pending.current) confirmed.current = current;" in source
+    assert "select(confirmed.current);" in source
     assert 'favoriteMicRestored && typeof msg.restoredDeviceId === "string"' in source
     assert "import type { MicrophoneDevice }" in websocket_source
     assert "devices: MicrophoneDevice[]" in websocket_source
-    assert "const closeCurrentSocket = useCallback" in websocket_source
+    assert "function closeCurrentSocket()" in websocket_source
     assert "if (wsRef.current !== ws)" in websocket_source
-    assert_source_contains_tokens(websocket_source, "clearReconnectTimeout(); if (!enabled)")
+    assert_source_contains_tokens(websocket_source, "closeCurrentSocket(); setIsConnected(false); if (!enabled ||")
+    assert "window.clearTimeout(timer)" in websocket_source
     assert "import type { MicrophonesRefreshResponse }" in device_refresh_source
     assert "Promise<MicrophonesRefreshResponse | null>" in device_refresh_source
     assert "as { deviceId: string" not in source
@@ -345,17 +347,22 @@ def test_settings_provider_help_links_are_safe_external_links() -> None:
 
 
 def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
-    api_types = (REPO_ROOT / "Frontend" / "client" / "src" / "lib" / "api-types.ts").read_text(encoding="utf-8")
+    frontend = REPO_ROOT / "Frontend" / "client" / "src"
+    source = (frontend / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
+    api_types = (frontend / "lib" / "api-types.ts").read_text(encoding="utf-8")
+    processing = (frontend / "lib" / "transcript-processing.ts").read_text(encoding="utf-8")
+    actions = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
 
     assert "export interface YouTubeSearchItem" in api_types
     assert "export interface YouTubeSearchResponse" in api_types
-    assert "TranscriptDetailResponse," in source
-    assert "YouTubeSearchItem," in source
-    assert "YouTubeSearchResponse," in source
+    assert "TranscriptDetailResponse," in actions
+    assert_source_contains_tokens(
+        source,
+        'import type { TranscriptHistoryItem, YouTubeSearchItem, YouTubeSearchResponse } from "@/lib/api-types";',
+    )
     assert "(await res.json()) as YouTubeSearchItem" in source
     assert "(await res.json()) as YouTubeSearchResponse" in source
-    assert "(await res.json()) as TranscriptDetailResponse" in source
+    assert "(await res.json()) as TranscriptDetailResponse" in actions
     assert "type YouTubeSearchItem = {" not in source
     assert "/api/youtube/thumbnail?url=" in source
     assert "/api/youtube/video?url=${encodeURIComponent(q)}" in source
@@ -363,12 +370,15 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert 'decoding="async"' in source
     assert 'referrerPolicy="no-referrer"' in source
     assert "URL.createObjectURL(blob)" not in source
-    assert "function isCompletedStep" in source
-    assert "function isVisiblyProcessing" in source
-    assert 'item.summaryStatus === "pending"' in source
-    assert 'type YoutubeHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";' in source
-    assert "function youtubeHistoryStatus(item: TranscriptHistoryItem): YoutubeHistoryStatus" in source
-    assert 'if (item.summaryStatus === "failed") return "summary_failed";' in source
+    assert "historyStatus = transcriptHistoryStatus(item)" in source
+    assert "function isCompletedStep" in processing
+    assert 'item.type !== "youtube" || !isCompletedStep(item.step)' in processing
+    assert 'item.summaryStatus === "pending"' in processing
+    assert (
+        'type TranscriptHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";' in processing
+    )
+    assert "function transcriptHistoryStatus(item: TranscriptHistoryItem): TranscriptHistoryStatus" in processing
+    assert 'item.summaryStatus === "failed" ? "summary_failed"' in processing
     assert 'historyStatus === "summary_failed"' in source
     assert "TranscriptSummaryRetryButton" in source
     assert "onComplete={onTranscriptChange}" in source
@@ -386,7 +396,7 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert '? t("Summarizing…")' in source
     assert source.count("{statusControls}") == 2
     assert "border-red-200 bg-red-50/95" in source
-    assert "const isProcessing = isVisiblyProcessing(item);" not in source
+    assert "isVisiblyProcessing" not in source
     assert "youtubePreferCaptions" in api_types
     settings_source = _settings_sources()
     assert 'label={t("YouTube captions first")}' in settings_source
@@ -401,29 +411,31 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
 
 
 def test_history_card_actions_reject_same_render_double_clicks() -> None:
+    frontend = REPO_ROOT / "Frontend" / "client" / "src"
     page_sources = {
-        page: (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / page).read_text(encoding="utf-8")
+        page: (frontend / "pages" / page).read_text(encoding="utf-8")
         for page in ("LiveMic.tsx", "Youtube.tsx", "FileTranscribe.tsx")
     }
+    for page, kind in (("LiveMic.tsx", "mic"), ("Youtube.tsx", "youtube"), ("FileTranscribe.tsx", "file")):
+        assert f'useTranscriptHistoryActions("{kind}", viewMode)' in page_sources[page]
+        assert "{...cardProps(item)}" in page_sources[page]
+        assert "<TranscriptHistoryActions {...props}" in page_sources[page]
 
-    for page in ("Youtube.tsx", "FileTranscribe.tsx"):
-        source = page_sources[page]
-        assert "const copyRequestRef = useRef<AbortController | null>(null);" in source
-        assert "if (copyRequestRef.current) return;" in source
-        assert "copyRequestRef.current = request;" in source
-        assert "copyRequestRef.current?.abort()" in source
-        assert "copyRequestRef.current = null;" in source
-        assert source.index("await navigator.clipboard.writeText(") < source.index("setCopiedId(id)")
-        assert "window.clearTimeout(timer)" in source
+    source = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
+    assert "const copyRequestRef = useRef<AbortController | null>(null);" in source
+    assert "if (copyRequestRef.current) return;" in source
+    assert "copyRequestRef.current = request;" in source
+    assert "copyRequestRef.current?.abort()" in source
+    assert "copyRequestRef.current = null;" in source
+    assert source.index("if (request.signal.aborted) return;") < source.index("await navigator.clipboard.writeText(")
+    assert source.index("await navigator.clipboard.writeText(") < source.index("setCopiedId(id)")
+    assert "window.clearTimeout(timer)" in source
+    assert "const deletingRef = useRef<string | null>(null);" in source
+    assert "if (deletingRef.current) return;" in source
+    assert "deletingRef.current = id;" in source
+    assert "deleted?.success === false" in source
 
     live_source = page_sources["LiveMic.tsx"]
-    assert "const copyingRef = useRef<string | null>(null);" in live_source
-    assert "if (copyingRef.current) return;" in live_source
-    assert "copyingRef.current = id;" in live_source
-    assert "const copyResetTimerRef = useRef<number | null>(null);" in live_source
-    assert "window.clearTimeout(copyResetTimerRef.current);" in live_source
-    assert "const deletingRef = useRef<string | null>(null);" in live_source
-    assert "if (deletingRef.current) return;" in live_source
     assert "const toggleRequestInFlightRef = useRef(false);" in live_source
     assert "if (toggleRequestInFlightRef.current) return;" in live_source
 
@@ -440,7 +452,7 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
 def test_youtube_async_start_only_navigates_while_the_user_is_still_on_youtube() -> None:
     source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
     start_section = source[
-        source.index("const startTranscription = useCallback(") : source.index("const deleteTranscript")
+        source.index("const startTranscription = useCallback(") : source.index("const retryYoutubeTranscription")
     ]
 
     assert "const [location, setLocation] = useLocation();" in source
@@ -468,11 +480,14 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert 'parsed.searchParams.set("scriberToken", backendSessionToken);' in backend_source
     assert 'parsed.pathname === "/ws" || parsed.pathname.startsWith("/api/")' in backend_source
 
-    assert "await updateSettings({ favoriteMic: newFavorite });" in settings_source
+    assert "await updateSettings(patch);" in settings_source
+    assert "useOptimisticSetting(state, state.favoriteMic, state.setFavoriteMic)" in settings_source
+    assert "await saveFavorite(favoriteMic, { favoriteMic })" in settings_source
     assert "await updateSettings({ [field]: value });" in settings_source
     assert 'saveHotkeySetting("hotkey", hotkey,' in settings_source
-    assert 'await updateSettings({ mode: mode === "press_hold" ? "push_to_talk" : "toggle" });' in settings_source
-    assert "onSave={(count) => updateSettings({ visualizerBarCount: count })}" in settings_source
+    assert 'mode: mode === "press_hold" ? "push_to_talk" : "toggle"' in settings_source
+    assert "await saveRecordingMode(mode, patch)" in settings_source
+    assert "onSave={(count) => ctrl.updateSettings({ visualizerBarCount: count })}" in settings_source
     assert "await onSave(count);" in settings_source
     assert "fetchWithTimeout(" in visualizer_helper_source
     assert '{ credentials: "include", signal }' in visualizer_helper_source
@@ -532,7 +547,7 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
     assert "meetingId: selectedId" in meetings
     assert "saveNote: saveWorkspaceMeetingNote" in meetings
     assert "applyMeetingNoteEvent(queryClient, meetingId, savedNote);" in meetings
-    assert meetings.count("<MeetingNotesEditor autosave={noteAutosave}") == 2
+    assert meetings.count("<MeetingNotesEditor autosave={ctrl.noteAutosave}") == 2
     assert "const queues = useRef(new Map<string, MeetingNotesSaveQueue>());" in note_autosave
     assert "const existing = queues.current.get(meetingId);" in note_autosave
     assert "queues.current.set(meetingId, created);" in note_autosave
@@ -560,7 +575,7 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
     # not fetch the biometric-library metadata.
     assert "const speakerProfilesQuery" in meetings
     assert "enabled: Boolean(detail?.speakers.some((speaker) => speaker.profileId))" in meetings
-    assert "onClick={() => setVoiceLibraryDeleteOpen(true)}" in settings
+    assert "onClick={() => ctrl.setVoiceLibraryDeleteOpen(true)}" in settings
     assert "Delete all saved voice data?" in settings
     assert "Delete this saved speaker?" in settings
     assert "voiceLibraryDeletePending" in settings

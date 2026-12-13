@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { apiRequest } from "@/lib/queryClient";
+import { apiJson } from "@/lib/api-json";
 import {
   initialMeetingParticipantId,
   meetingContactId,
@@ -287,10 +287,8 @@ export function SpeakerAttendeeAssignments({
   }, [assignmentsQuery.data?.items, focusRequest]);
 
   const suggestMutation = useMutation({
-    mutationFn: async () => {
-      const response = await apiRequest("POST", `/api/meetings/${meetingId}/speaker-assignments/suggest`);
-      return response.json() as Promise<MeetingSpeakerAssignmentsResponse>;
-    },
+    mutationFn: () =>
+      apiJson<MeetingSpeakerAssignmentsResponse>("POST", `/api/meetings/${meetingId}/speaker-assignments/suggest`),
     onSuccess: (payload) => {
       queryClient.setQueryData(["/api/meetings", meetingId, "speaker-assignments"], payload);
     },
@@ -306,12 +304,11 @@ export function SpeakerAttendeeAssignments({
               confirmed: true,
               suggestionSource: variables.suggestionSource,
             };
-      const response = await apiRequest(
+      return apiJson<MeetingSpeakerAssignmentConfirmationResponse>(
         "PATCH",
         `/api/meetings/${meetingId}/speakers/${variables.speakerId}/attendee`,
         body,
       );
-      return response.json() as Promise<MeetingSpeakerAssignmentConfirmationResponse>;
     },
     onSuccess: (response, variables) => {
       queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
@@ -341,11 +338,14 @@ export function SpeakerAttendeeAssignments({
   const mergeMutation = useMutation({
     mutationFn: async () => {
       if (!mergeTarget || !mergeSource) throw new Error(t("Choose two speaker identities to merge."));
-      const response = await apiRequest("POST", "/api/meetings/speaker-profiles/merge", {
-        targetProfileId: mergeTarget.profileId,
-        sourceProfileId: mergeSource.profileId,
-      });
-      return response.json() as Promise<{ targetProfileId: string; mergedProfileId: string }>;
+      return apiJson<{ targetProfileId: string; mergedProfileId: string }>(
+        "POST",
+        "/api/meetings/speaker-profiles/merge",
+        {
+          targetProfileId: mergeTarget.profileId,
+          sourceProfileId: mergeSource.profileId,
+        },
+      );
     },
     onSuccess: async (payload) => {
       setMergeConfirmationOpen(false);

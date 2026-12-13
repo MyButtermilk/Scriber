@@ -19,6 +19,7 @@ from src.data.meeting_store import (
     InvalidMeetingTransition,
     MeetingConflict,
     MeetingCreate,
+    MeetingNotFound,
     MeetingStore,
     VoiceLibraryDisabled,
 )
@@ -1227,6 +1228,89 @@ def test_final_provider_retry_change_rejects_nonrecoverable_meeting_state(
     assert store.get(meeting_id)["finalProvider"] == "soniox_async"
 
 
+def test_chat_history_reads_empty_and_populated_threads_together(store: MeetingStore):
+    meeting_id = store.create(create_request())["id"]
+    threads = [store.create_chat_thread(meeting_id, str(i)) for i in range(10)]
+    first = store.add_chat_message(threads[0]["id"], role="user", content="Question")
+    second = store.add_chat_message(threads[0]["id"], role="assistant", content="Answer", citations=["one", "two"])
+    queries = []
+    conn = database._get_connection()
+    conn.set_trace_callback(queries.append)
+    try:
+        result = store.chat_threads(meeting_id)
+    finally:
+        conn.set_trace_callback(None)
+    by_id = {row["id"]: row["messages"] for row in result}
+    assert len(result) == len(threads)
+    assert by_id[threads[0]["id"]] == sorted([first, second], key=lambda m: (m["createdAt"], m["id"]))
+    assert all(not by_id[row["id"]] for row in threads[1:])
+    assert len([sql for sql in queries if "meeting_chat" in sql]) == 1
+
+
+def test_segment_upsert_returns_the_id_retained_by_sqlite(store: MeetingStore):
+    meeting_id = store.create(create_request())["id"]
+    turn = {"source": "system", "revision": "canonical", "sequence": 2, "text": "first"}
+    original = store.add_segments(meeting_id, [turn])[0]
+    corrected = store.add_segments(meeting_id, [{**turn, "text": "corrected"}])[0]
+    stored = store.detail(meeting_id)["segments"]
+    assert len(stored) == 1
+    assert corrected["id"] == original["id"] == stored[0]["id"]
+    assert stored[0]["text"] == "corrected"
+
+
+def test_repeated_speaker_turns_only_insert_distinct_speakers(store: MeetingStore):
+    meeting_id = store.create(create_request())["id"]
+    conn = database._get_connection()
+    inserts = []
+
+    def trace(sql):
+        if sql.lstrip().startswith("INSERT INTO meeting_speakers"):
+            inserts.append(sql)
+
+    conn.set_trace_callback(trace)
+    try:
+        turns = store.replace_segments(
+            meeting_id,
+            "canonical",
+            [
+                {
+                    "sequence": i,
+                    "revision": "canonical",
+                    "source": "system",
+                    "speakerLabel": f"Speaker {i % 2}",
+                    "text": str(i),
+                }
+                for i in range(500)
+            ],
+        )
+    finally:
+        conn.set_trace_callback(None)
+    assert len(inserts) == 2
+    assert len(turns) == 500
+    assert len({turn["speakerId"] for turn in turns}) == 2
+    assert len(store.detail(meeting_id)["speakers"]) == 2
+
+
+def test_child_reads_check_existence_without_decoding_parent_metadata(store: MeetingStore, monkeypatch):
+    meeting_id = store.create(create_request())["id"]
+
+    def unexpected_decode(*args):
+        pytest.fail("child-only reads should not deserialize the meeting")
+
+    monkeypatch.setattr(store, "_meeting", unexpected_decode)
+    for read in (
+        store.notes,
+        store.deliveries,
+        store.audio_assets,
+        store.audio_gaps,
+        store.transcript_checkpoints,
+        store.action_items,
+    ):
+        assert read(meeting_id) == []
+        with pytest.raises(MeetingNotFound):
+            read("absent")
+
+
 def test_keeps_live_and_canonical_revisions_separate(store: MeetingStore):
     meeting_id = store.create(create_request())["id"]
     store.add_segments(
@@ -1716,6 +1800,32 @@ def test_audio_gap_advances_resume_offset(store: MeetingStore):
     store.add_audio_gap(meeting["id"], source="all", started_at_ms=1_000, ended_at_ms=1_750, reason="pause")
     assert store.next_audio_offset_ms(meeting["id"], "microphone") == 1_750
     assert store.detail(meeting["id"])["audioGaps"][0]["reason"] == "pause"
+
+
+def test_resume_offset_across_tracks_ignores_prepared_chunks_and_other_meetings(store: MeetingStore):
+    meeting_id = store.create(create_request())["id"]
+    assert store.next_audio_offset_ms(meeting_id) == 0
+    for source, end_ms, state in (
+        ("microphone", 500, "complete"),
+        ("system", 1200, "complete"),
+        ("mic_clean", 2000, "prepared"),
+    ):
+        store.add_audio_chunk(
+            meeting_id,
+            source=source,
+            sequence=0,
+            relative_path=f"{source}.wav",
+            started_at_ms=0,
+            ended_at_ms=end_ms,
+            state=state,
+        )
+    assert store.next_audio_offset_ms(meeting_id) == 1200
+    store.add_audio_gap(meeting_id, source="microphone", started_at_ms=500, ended_at_ms=1500, reason="pause")
+    assert store.next_audio_offset_ms(meeting_id, "system") == 1200
+    assert store.next_audio_offset_ms(meeting_id) == 1500
+    store.add_audio_gap(meeting_id, source="all", started_at_ms=1500, ended_at_ms=1750, reason="pause")
+    assert store.next_audio_offset_ms(meeting_id) == store.next_audio_offset_ms(meeting_id, "system") == 1750
+    assert store.next_audio_offset_ms("other") == 0
 
 
 def test_audio_checkpoint_atomically_snapshots_final_live_transcript(store: MeetingStore):

@@ -3,10 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
-import sqlite3
 import threading
-import weakref
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from math import ceil
@@ -14,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from src.runtime.paths import database_path
-from src.runtime.sqlite_guard import GuardedConnection
+from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
 
 
 def _now_iso() -> str:
@@ -29,22 +26,12 @@ class HotPathMetric:
     created_at: str
 
 
-class LatencyMetricsStore:
+class LatencyMetricsStore(ThreadLocalSQLiteStore):
     """Persisted hot-path latency reports for local RALPH loops."""
 
     def __init__(self, db_path: Path | None = None):
-        self._db_path = db_path or database_path()
+        super().__init__(db_path or database_path())
         self._lock = threading.Lock()
-        self._thread_local = threading.local()
-        self._connections: list[sqlite3.Connection] = []
-        self._connections_lock = threading.Lock()
-        self._connection_generation = 0
-        self._connection_finalizer = weakref.finalize(
-            self,
-            self._close_connection_list,
-            self._connections,
-            self._connections_lock,
-        )
         try:
             self._retention_rows = max(
                 1,
@@ -56,46 +43,6 @@ class LatencyMetricsStore:
         except TypeError, ValueError:
             self._retention_rows = 5000
         self.init_schema()
-
-    @staticmethod
-    def _close_connection_list(
-        connections: list[sqlite3.Connection],
-        connections_lock: threading.Lock | None = None,
-    ) -> None:
-        if connections_lock is None:
-            pending = list(connections)
-            connections.clear()
-        else:
-            with connections_lock:
-                pending = list(connections)
-                connections.clear()
-        for conn in pending:
-            with suppress(Exception):
-                conn.close()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = getattr(self._thread_local, "conn", None)
-        if conn is None or getattr(self._thread_local, "connection_generation", -1) != self._connection_generation:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self._db_path, timeout=30.0, check_same_thread=False, factory=GuardedConnection)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA cache_size=-512")
-            self._thread_local.conn = conn
-            with self._connections_lock:
-                self._connections.append(conn)
-                self._thread_local.connection_generation = self._connection_generation
-        return conn
-
-    def close(self) -> None:
-        with self._connections_lock:
-            connections = list(self._connections)
-            self._connections.clear()
-            self._connection_generation += 1
-        self._close_connection_list(connections)
-        self._thread_local.conn = None
-        self._thread_local.connection_generation = self._connection_generation
 
     def init_schema(self) -> None:
         with self._lock, self._connect() as conn:

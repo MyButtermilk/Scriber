@@ -13,7 +13,7 @@ const { history, request, navigate, view } = vi.hoisted(() => ({
   view: { mode: "list" as "grid" | "list" },
 }));
 
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: vi.fn() }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast: vi.fn() }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: request }));
 vi.mock("wouter", async (importOriginal) => ({
@@ -21,7 +21,6 @@ vi.mock("wouter", async (importOriginal) => ({
   useLocation: () => ["/youtube", navigate],
 }));
 vi.mock("@/lib/queryClient", () => ({ apiRequest: vi.fn(async () => new Response("{}")) }));
-vi.mock("@/hooks/use-transcript-auto-refresh", () => ({ useTranscriptAutoRefresh: () => ({ isWsConnected: true }) }));
 vi.mock("@/hooks/use-transcript-history-panel-state", () => ({
   useTranscriptHistoryPanelState: () => ({
     debouncedSearch: "",

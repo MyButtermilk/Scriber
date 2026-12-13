@@ -56,9 +56,9 @@ def main():
         parser.error("rows must be 100..20000; iterations must be 1..20")
     original_path = database._DB_PATH
     database._close_all_connections()
-    try:
-        with tempfile.TemporaryDirectory(prefix="scriber-history-reads-") as root:
-            database._DB_PATH = Path(root) / "history.db"
+    with tempfile.TemporaryDirectory(prefix="scriber-history-reads-") as root:
+        database._DB_PATH = Path(root) / "history.db"
+        try:
             database.init_database()
             conn = database._get_connection()
             summary = (
@@ -130,9 +130,9 @@ def main():
                     indent=2,
                 )
             )
-    finally:
-        database._close_all_connections()
-        database._DB_PATH = original_path
+        finally:
+            database._close_all_connections()
+            database._DB_PATH = original_path
 
 
 if __name__ == "__main__":

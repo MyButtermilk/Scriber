@@ -6,7 +6,7 @@ import { TranscriptSummaryRetryButton } from "./transcript-summary-retry-button"
 const { request, toast } = vi.hoisted(() => ({ request: vi.fn(), toast: vi.fn() }));
 vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: request }));
-vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("@/hooks/use-toast", () => ({ toast }));
 
 describe("Summary retry actions", () => {
   beforeEach(() => window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en"));

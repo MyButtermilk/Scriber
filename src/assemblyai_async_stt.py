@@ -3,33 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-import io
-import re
 from collections.abc import Callable
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO
 
 import aiohttp
 from loguru import logger
-from pipecat.frames.frames import (
-    AudioRawFrame,
-    CancelFrame,
-    EndFrame,
-    ErrorFrame,
-    Frame,
-    StopFrame,
-    TranscriptionFrame,
-)
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.utils.time import time_now_iso8601
 
 from src.audio_prepare import prepare_provider_wav_stream
+from src.buffered_stt import BufferedWavProcessor
 from src.core.provider_errors import (
     parse_provider_json_response,
     provider_transport_error,
-    provider_user_error,
 )
-from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
+from src.core.provider_text import format_utterances, transcript_text, vocabulary_terms
 from src.runtime.http_response import read_response_text_limited
+from src.runtime.provider_progress import report_progress
 
 _ASSEMBLYAI_BASE_URL = "https://api.assemblyai.com/v2"
 DEFAULT_ASSEMBLYAI_MODEL = "assemblyai-stt-3-7"
@@ -70,42 +58,13 @@ _ASSEMBLYAI_SUPPORTED_LANGUAGES = {
     "zu",
 }
 _ASSEMBLYAI_U35_SUPPORTED_LANGUAGES = _ASSEMBLYAI_SUPPORTED_LANGUAGES
-_VOCAB_SPLIT_RE = re.compile(r"[,\n;]+")
-_MULTISPACE_RE = re.compile(r"\s+")
 _MAX_KEYTERMS = 1000
 _MAX_KEYTERM_WORDS = 6
 
 
-def _report_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
-    if not on_progress:
-        return
-    try:
-        on_progress(message)
-    except Exception as exc:
-        logger.debug("AssemblyAI progress callback failed: {}", type(exc).__name__)
-
-
-def build_keyterms_from_vocab(custom_vocab: str) -> list[str]:
+def build_keyterms_from_vocab(custom_vocab: str, *, limit: int = _MAX_KEYTERMS) -> list[str]:
     """Convert comma/newline separated custom vocab into AssemblyAI keyterms."""
-    if not custom_vocab:
-        return []
-
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in _VOCAB_SPLIT_RE.split(str(custom_vocab)):
-        term = _MULTISPACE_RE.sub(" ", raw.strip())
-        if not term:
-            continue
-        if len(term.split(" ")) > _MAX_KEYTERM_WORDS:
-            continue
-        key = term.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(term)
-        if len(out) >= _MAX_KEYTERMS:
-            break
-    return out
+    return vocabulary_terms(custom_vocab, limit=min(limit, _MAX_KEYTERMS), max_words=_MAX_KEYTERM_WORDS)
 
 
 def assemblyai_universal_35_language_code(config_lang: str | None) -> str | None:
@@ -139,29 +98,7 @@ def build_u3pro_language_fields(config_lang: str | None) -> dict[str, Any]:
 
 
 def format_assemblyai_utterances_to_scriber_text(utterances: list[dict[str, Any]]) -> str:
-    """Format AssemblyAI utterances to Scriber speaker transcript format."""
-    if not utterances:
-        return ""
-
-    speaker_map: dict[str, int] = {}
-    lines: list[str] = []
-    next_index = 1
-
-    for utterance in utterances:
-        if not isinstance(utterance, dict):
-            continue
-        text = str(utterance.get("text", "") or "").strip()
-        if not text:
-            continue
-        speaker_value = utterance.get("speaker")
-        speaker_key = "_unknown" if speaker_value in (None, "") else str(speaker_value).strip() or "_unknown"
-        speaker_num = speaker_map.get(speaker_key)
-        if speaker_num is None:
-            speaker_num = next_index
-            speaker_map[speaker_key] = speaker_num
-            next_index += 1
-        lines.append(f"[Speaker {speaker_num}]: {text}")
-    return "\n\n".join(lines)
+    return format_utterances(utterances, unknown_speaker="_unknown")
 
 
 def assemblyai_transcript_payload_to_text(
@@ -169,20 +106,11 @@ def assemblyai_transcript_payload_to_text(
     *,
     prefer_speaker_labels: bool,
 ) -> str:
-    utterances = payload.get("utterances")
-    utterance_list = utterances if isinstance(utterances, list) else []
-    if prefer_speaker_labels and utterance_list:
-        formatted = format_assemblyai_utterances_to_scriber_text([u for u in utterance_list if isinstance(u, dict)])
-        if formatted:
-            return formatted
-
-    text = str(payload.get("text", "") or "").strip()
-    if text:
-        return text
-
-    if utterance_list:
-        return format_assemblyai_utterances_to_scriber_text([u for u in utterance_list if isinstance(u, dict)])
-    return ""
+    return transcript_text(
+        payload,
+        prefer_speaker_labels=prefer_speaker_labels,
+        formatter=format_assemblyai_utterances_to_scriber_text,
+    )
 
 
 async def transcribe_with_assemblyai_pre_recorded(
@@ -201,7 +129,7 @@ async def transcribe_with_assemblyai_pre_recorded(
     """Upload + transcribe with AssemblyAI Universal-3.5-Pro pre-recorded API."""
     headers = {"authorization": api_key}
 
-    _report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Uploading audio...")
     # Short/default jobs retain the historical five-minute upload budget. Long
     # file and Meeting routes pass their separately calculated upload budget so
     # a valid multi-hundred-megabyte track is not cut off before processing.
@@ -251,7 +179,7 @@ async def transcribe_with_assemblyai_pre_recorded(
     elif str(custom_vocab or "").strip():
         logger.warning("AssemblyAI keyterms_prompt omitted because no valid keyterms remained after sanitization")
 
-    _report_progress(on_progress, "Processing transcription...")
+    report_progress(on_progress, "Processing transcription...")
     async with session.post(
         f"{_ASSEMBLYAI_BASE_URL}/transcript",
         json=submit_payload,
@@ -314,7 +242,7 @@ async def transcribe_with_assemblyai_pre_recorded(
 
             status = str(poll_payload.get("status") or "").lower()
             if status in done_statuses:
-                _report_progress(on_progress, "Retrieving transcript...")
+                report_progress(on_progress, "Retrieving transcript...")
                 return poll_payload if isinstance(poll_payload, dict) else {}
             if status in error_statuses:
                 raise provider_transport_error(
@@ -358,8 +286,10 @@ async def _delete_assemblyai_transcript(
         logger.warning("AssemblyAI transcript cleanup failed: {}", type(exc).__name__)
 
 
-class AssemblyAIUniversal35ProAsyncProcessor(FrameProcessor):
+class AssemblyAIUniversal35ProAsyncProcessor(BufferedWavProcessor):
     """Buffered async STT via AssemblyAI Universal-3.5-Pro pre-recorded API."""
+
+    provider_name = "assemblyai"
 
     def __init__(
         self,
@@ -372,137 +302,37 @@ class AssemblyAIUniversal35ProAsyncProcessor(FrameProcessor):
         speaker_labels: bool = False,
         model: str = DEFAULT_ASSEMBLYAI_UNIVERSAL_35_PRO_MODEL,
     ) -> None:
-        super().__init__()
+        super().__init__(session=session, on_progress=on_progress)
+        self._speaker_labels = bool(speaker_labels)
         self._api_key = api_key
         self._language = language or "auto"
         self._custom_vocab = custom_vocab or ""
-        self._session = session
-        self._on_progress = on_progress
-        self._speaker_labels = bool(speaker_labels)
         self._model = model or DEFAULT_ASSEMBLYAI_UNIVERSAL_35_PRO_MODEL
-        self._buffer = self._create_buffer()
-        self._buffer_size = 0
-        self._sample_rate = 16000
-        self._channels = 1
 
-    def _create_buffer(self):
-        return create_pcm_spool(reserve_wav_header=True)
-
-    def _reset_buffer(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
-        self._buffer = self._create_buffer()
-        self._buffer_size = 0
-
-    def __del__(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
-
-    async def _transcribe_wav(self, wav_source: BinaryIO) -> str:
-        async with prepare_provider_wav_stream(wav_source, provider="assemblyai", model=self._model) as (
-            audio_source,
-            _prepared,
+    async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
+        async with (
+            prepare_provider_wav_stream(wav_source, provider="assemblyai", model=self._model) as (
+                audio_source,
+                _prepared,
+            ),
+            self._client() as session,
         ):
-
-            async def _call(session: aiohttp.ClientSession) -> dict[str, Any]:
-                return await transcribe_with_assemblyai_pre_recorded(
-                    session=session,
-                    api_key=self._api_key,
-                    audio_source=audio_source,
-                    language=self._language,
-                    custom_vocab=self._custom_vocab,
-                    speaker_labels=self._speaker_labels,
-                    model=self._model,
-                    on_progress=self._on_progress,
-                    timeout_secs=900.0,
-                )
-
-            if self._session:
-                payload = await _call(self._session)
-            else:
-                async with aiohttp.ClientSession() as session:
-                    payload = await _call(session)
-
-            return assemblyai_transcript_payload_to_text(
-                payload,
-                prefer_speaker_labels=self._speaker_labels,
+            payload = await transcribe_with_assemblyai_pre_recorded(
+                session=session,
+                api_key=self._api_key,
+                audio_source=audio_source,
+                language=self._language,
+                custom_vocab=self._custom_vocab,
+                speaker_labels=self._speaker_labels,
+                model=self._model,
+                on_progress=self._on_progress,
+                timeout_secs=900.0,
             )
 
-    async def _transcribe_bytes(self, audio_bytes: bytes) -> str:
-        wav_source = await asyncio.to_thread(
-            pcm_stream_to_wav,
-            io.BytesIO(audio_bytes),
-            self._sample_rate,
-            self._channels,
+        return assemblyai_transcript_payload_to_text(
+            payload,
+            prefer_speaker_labels=self._speaker_labels,
         )
-        try:
-            return await self._transcribe_wav(wav_source)
-        finally:
-            wav_source.close()
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection):
-        await super().process_frame(frame, direction)
-
-        if isinstance(frame, AudioRawFrame):
-            if frame.audio:
-                if getattr(frame, "sample_rate", None):
-                    self._sample_rate = int(frame.sample_rate or self._sample_rate)
-                if getattr(frame, "num_channels", None):
-                    self._channels = max(1, int(frame.num_channels or self._channels))
-                self._buffer_size = await append_pcm_frame(
-                    self._buffer,
-                    self._buffer_size,
-                    frame.audio,
-                )
-            await self.push_frame(frame, direction)
-            return
-
-        if isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
-            try:
-                if getattr(self, "_skip_terminal_transcription", False):
-                    logger.info("AssemblyAI async: skipping terminal transcription for silent recording")
-                    self._reset_buffer()
-                    await self.push_frame(frame, direction)
-                    return
-                if self._buffer_size and not isinstance(frame, CancelFrame):
-                    _report_progress(self._on_progress, "Transcribing...")
-                    wav_source = await asyncio.to_thread(
-                        pcm_stream_to_wav,
-                        self._buffer,
-                        self._sample_rate,
-                        self._channels,
-                        reserved_wav_header=True,
-                        pcm_size=self._buffer_size,
-                    )
-                    try:
-                        text = (await self._transcribe_wav(wav_source)).strip()
-                    finally:
-                        wav_source.close()
-                    if text:
-                        await self.push_frame(
-                            TranscriptionFrame(
-                                text=text,
-                                user_id="user",
-                                timestamp=time_now_iso8601(),
-                                result=None,
-                            ),
-                            direction,
-                        )
-            except Exception as exc:
-                info = provider_user_error("assemblyai", exc)
-                logger.error(
-                    "AssemblyAI async transcription failed (error_type={}, code={})",
-                    type(exc).__name__,
-                    info.code or "unknown",
-                )
-                await self.push_frame(
-                    ErrorFrame(error=f"assemblyai async error: {info.message}"),
-                    direction,
-                )
-            finally:
-                self._reset_buffer()
-            await self.push_frame(frame, direction)
-            return
-
-        await self.push_frame(frame, direction)
 
 
 AssemblyAIUniversal3ProAsyncProcessor = AssemblyAIUniversal35ProAsyncProcessor

@@ -16,8 +16,7 @@ from uuid import UUID
 
 from loguru import logger
 
-from src.runtime.shell_ipc import available as shell_ipc_available
-from src.runtime.shell_ipc import call_shell_ipc
+from src.runtime.shell_ipc import available as shell_ipc_available, call_shell_ipc
 
 _DISABLE_TAURI_OVERLAY_ENV = "SCRIBER_DISABLE_TAURI_OVERLAY"
 _OVERLAY_AUDIO_INTERVAL_SECONDS = 1.0 / 30.0

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useSearch } from "wouter";
 import {
@@ -45,8 +45,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useI18n } from "@/i18n";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
+import { apiJson } from "@/lib/api-json";
+import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
 import { ApiRequestError } from "@/lib/request-errors";
 import { apiUrl } from "@/lib/backend";
 import { cn } from "@/lib/utils";
@@ -67,7 +69,6 @@ import {
   type PodcastSearchResult,
 } from "@/lib/podcast-types";
 
-const LIBRARY_KEY = PODCAST_LIBRARY_KEY;
 const EPISODES_PER_PAGE = 50;
 
 /** Only a page the user can see may mark episodes as seen. */
@@ -121,15 +122,160 @@ function PodcastInfo() {
   );
 }
 
-export default function Podcasts() {
-  const { t, formatNumber, formatRelativeDate, formatFullDateTime } = useI18n();
-  const { toast } = useToast();
-  const queryClient = useQueryClient();
-  const [selectedId, setSelectedId] = useState("");
+function PodcastDirectory({
+  subscriptions,
+  pending,
+  onSubscribe,
+  requestErrorMessage,
+}: {
+  subscriptions: PodcastLibrary["subscriptions"];
+  pending: boolean;
+  onSubscribe: (feedUrl: string, reset: () => void) => void;
+  requestErrorMessage: (error: Error) => string;
+}) {
+  const { t, formatNumber } = useI18n();
   const [searchText, setSearchText] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
   const [feedUrl, setFeedUrl] = useState("");
   const [showFeed, setShowFeed] = useState(false);
+  const term = searchText.trim();
+  const search = useQuery<{ items: PodcastSearchResult[] }>({
+    queryKey: ["/api/podcasts/search", submittedSearch],
+    queryFn: ({ signal }) =>
+      apiJson("GET", `/api/podcasts/search?q=${encodeURIComponent(submittedSearch)}`, undefined, { signal }),
+    enabled: submittedSearch.length >= 2,
+    staleTime: 15 * 60_000,
+  });
+  const searchSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (term.length < 2 || search.isFetching) return;
+    if (term === submittedSearch && search.error) void search.refetch();
+    else setSubmittedSearch(term);
+  };
+  const subscribe = (url: string) =>
+    onSubscribe(url, () => {
+      setShowFeed(false);
+      setFeedUrl("");
+    });
+  const feeds = search.data?.items.length ? new Set(subscriptions.map((item) => item.feedUrl)) : undefined;
+  return (
+    <section className="podcast-card border border-border/70 bg-card p-4 sm:p-5" aria-label={t("Find a podcast")}>
+      <form onSubmit={searchSubmit} className="flex flex-wrap gap-2">
+        <div className="relative min-w-52 flex-1">
+          <Search
+            className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <Input
+            value={searchText}
+            onChange={({ target }) => {
+              setSearchText(target.value);
+              if (submittedSearch && target.value.trim() !== submittedSearch) setSubmittedSearch("");
+            }}
+            minLength={2}
+            maxLength={160}
+            placeholder={t("Find a podcast by title or creator…")}
+            aria-label={t("Find a podcast")}
+            className="h-10 rounded-xl pl-9"
+          />
+        </div>
+        <Button type="submit" disabled={term.length < 2 || search.isFetching} className="ui-cta--sheen h-10 gap-2 px-5">
+          {search.isFetching && <Loader2 className="h-4 w-4 motion-safe:animate-spin" />}
+          {t("Search")}
+        </Button>
+        <Button type="button" variant="ghost" className="h-10 gap-2 rounded-xl" onClick={() => setShowFeed(!showFeed)}>
+          <Link2 className="h-4 w-4" />
+          {t("Add RSS feed")}
+        </Button>
+      </form>
+      {showFeed && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            subscribe(feedUrl);
+          }}
+          className="mt-3 flex gap-2 border-t border-border/60 pt-3"
+        >
+          <Input
+            type="url"
+            required
+            maxLength={4096}
+            value={feedUrl}
+            onChange={(event) => setFeedUrl(event.target.value)}
+            placeholder="https://example.com/podcast/feed.xml"
+            aria-label={t("Podcast RSS feed URL")}
+            className="rounded-xl"
+          />
+          <Button type="submit" variant="outline" disabled={pending || !feedUrl} className="gap-2 rounded-xl">
+            <Plus className="h-4 w-4" />
+            {t("Subscribe")}
+          </Button>
+        </form>
+      )}
+      {search.error && (
+        <p role="alert" className="mt-4 text-sm text-muted-foreground">
+          {requestErrorMessage(search.error)}
+        </p>
+      )}
+      {submittedSearch && search.data && (
+        <div className="mt-4 border-t border-border/60 pt-4">
+          <div className="mb-3 flex items-center justify-between">
+            <p className="text-xs text-muted-foreground">
+              {t("Podcast directory · {{count}} results", { count: formatNumber(search.data.items.length) })}
+            </p>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              aria-label={t("Close search results")}
+              onClick={() => setSubmittedSearch("")}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          </div>
+          {search.data.items.length === 0 ? (
+            <p className="py-3 text-sm text-muted-foreground">
+              {t("No podcasts found. Try another title or add a public RSS feed.")}
+            </p>
+          ) : (
+            <div className="grid gap-2 md:grid-cols-2">
+              {search.data.items.map((result) => {
+                const subscribed = feeds?.has(result.feedUrl);
+                return (
+                  <div
+                    key={result.id}
+                    className="podcast-search-result flex min-w-0 items-center gap-3 rounded-2xl p-2.5"
+                  >
+                    <PodcastCover id={result.id} size="result" />
+                    <div className="min-w-0 flex-1">
+                      <h2 className="truncate text-sm font-medium">{result.title}</h2>
+                      <p className="mt-0.5 truncate text-xs text-muted-foreground">{result.author}</p>
+                    </div>
+                    <Button
+                      variant={subscribed ? "ghost" : "outline"}
+                      size="sm"
+                      className="h-8 gap-1.5 text-xs"
+                      disabled={subscribed || pending}
+                      onClick={() => subscribe(result.feedUrl)}
+                    >
+                      {subscribed ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                      {t(subscribed ? "Subscribed" : "Subscribe")}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export default function Podcasts() {
+  const { t, formatNumber, formatRelativeDate, formatFullDateTime } = useI18n();
+  const queryClient = useQueryClient();
+  const [selectedId, setSelectedId] = useState("");
   const [offset, setOffset] = useState(0);
   const [view, setView] = useState<PodcastEpisodeView>("all");
   // The episode being listened to stays listed while its player is open, even
@@ -146,7 +292,7 @@ export default function Podcasts() {
   const requestedSubscription = new URLSearchParams(useSearch()).get("subscription") ?? "";
   const [, navigate] = useLocation();
   const library = useQuery<PodcastLibrary>({
-    queryKey: LIBRARY_KEY,
+    queryKey: PODCAST_LIBRARY_KEY,
     staleTime: 10_000,
     refetchInterval: (query) => (query.state.data?.refreshing ? 2000 : query.state.data?.activeCount ? 5000 : 30_000),
     refetchIntervalInBackground: false,
@@ -156,31 +302,33 @@ export default function Podcasts() {
   const episodeQueryKey = [PODCAST_EPISODES_KEY, selected?.id, offset, view] as const;
   const episodes = useQuery<PodcastEpisodePage>({
     queryKey: episodeQueryKey,
-    queryFn: async () =>
-      (
-        await apiRequest(
-          "GET",
-          `/api/podcasts/subscriptions/${selected?.id}/episodes?offset=${offset}${view === "unread" ? "&view=unread" : ""}`,
-        )
-      ).json(),
+    queryFn: ({ signal }) =>
+      apiJson(
+        "GET",
+        `/api/podcasts/subscriptions/${selected?.id}/episodes?offset=${offset}${view === "unread" ? "&view=unread" : ""}`,
+        undefined,
+        { signal },
+      ),
     enabled: Boolean(selected),
     staleTime: 10_000,
     refetchInterval: library.data?.activeCount ? 5000 : 30_000,
     refetchIntervalInBackground: false,
   });
 
+  const selectedChange = useCallback((id: string, next: PodcastEpisodeView = "all") => {
+    setSelectedId(id);
+    setOffset(0);
+    setView(next);
+    setPlayer(null);
+  }, []);
+
   useEffect(() => {
     // A notification links to its podcast with ?subscription=<id>. The request
     // is consumed so that the same notification link can select it again.
     if (!requestedSubscription) return;
-    if (isPodcastIdentifier(requestedSubscription)) {
-      setSelectedId(requestedSubscription);
-      setOffset(0);
-      setView("all");
-      setPlayer(null);
-    }
+    if (isPodcastIdentifier(requestedSubscription)) selectedChange(requestedSubscription);
     navigate("/podcasts", { replace: true });
-  }, [navigate, requestedSubscription]);
+  }, [navigate, requestedSubscription, selectedChange]);
 
   useEffect(() => {
     setNewThisVisit(new Set());
@@ -198,11 +346,15 @@ export default function Podcasts() {
 
   useEffect(() => {
     if (!pageVisible) return;
-    const unseen = (episodes.data?.items ?? [])
-      .filter((episode) => episode.isNew && !seenRequestedRef.current.has(episode.id))
-      .map((episode) => episode.id);
+    const requested = seenRequestedRef.current;
+    const unseen: string[] = [];
+    for (const { id, isNew } of episodes.data?.items ?? []) {
+      if (isNew && !requested.has(id)) {
+        unseen.push(id);
+        requested.add(id);
+      }
+    }
     if (!unseen.length) return;
-    for (const id of unseen) seenRequestedRef.current.add(id);
     setNewThisVisit((previous) => new Set([...previous, ...unseen]));
     void apiRequest("POST", "/api/podcasts/episodes/seen", { ids: unseen })
       .then(() => {
@@ -214,25 +366,14 @@ export default function Podcasts() {
             ? { ...page, items: page.items.map((item) => (marked.has(item.id) ? { ...item, isNew: false } : item)) }
             : undefined,
         );
-        return queryClient.invalidateQueries({ queryKey: LIBRARY_KEY });
+        return queryClient.invalidateQueries({ queryKey: PODCAST_LIBRARY_KEY });
       })
       .catch(() => {
         // The episodes stay new on the server and are marked again next time.
-        for (const id of unseen) seenRequestedRef.current.delete(id);
+        for (const id of unseen) requested.delete(id);
       });
   }, [episodes.data, pageVisible, queryClient, selected?.id]);
-  const search = useQuery<{ items: PodcastSearchResult[] }>({
-    queryKey: ["/api/podcasts/search", submittedSearch],
-    queryFn: async () =>
-      (await apiRequest("GET", `/api/podcasts/search?q=${encodeURIComponent(submittedSearch)}`)).json(),
-    enabled: submittedSearch.length >= 2,
-    staleTime: 15 * 60_000,
-  });
 
-  const refreshData = () => {
-    void queryClient.invalidateQueries({ queryKey: LIBRARY_KEY });
-    void queryClient.invalidateQueries({ queryKey: [PODCAST_EPISODES_KEY] });
-  };
   const requestErrorMessage = (error: Error, message = t(error.message)) => {
     const reference = error instanceof ApiRequestError ? error.reference : undefined;
     return reference ? `${message} ${t("Reference: {{id}}", { id: reference })}` : message;
@@ -245,13 +386,13 @@ export default function Podcasts() {
     });
   };
   const progress = useMutation({
-    mutationFn: async ({ id, body }: { id: string; body: EpisodeProgress }) =>
-      (await apiRequest("PATCH", `/api/podcasts/episodes/${id}`, body)).json(),
+    mutationFn: ({ id, body }: { id: string; body: EpisodeProgress }) =>
+      apiJson("PATCH", `/api/podcasts/episodes/${id}`, body),
     onSuccess: (_result, { id, body }) => {
       setPlayer((current) =>
         current?.episode.id === id ? { ...current, episode: withProgress(current.episode, body) } : current,
       );
-      refreshData();
+      invalidatePodcastLibrary(queryClient);
     },
     onSettled: (_result, _error, { id, body }) => {
       if (body.played) pendingPlayed.current.delete(id);
@@ -268,46 +409,29 @@ export default function Podcasts() {
     pendingPlayed.current.add(episode.id);
     progress.mutate({ id: episode.id, body: { played: true } });
   };
-  const selectedChange = (id: string) => {
-    setSelectedId(id);
-    setOffset(0);
-    setView("all");
-    setPlayer(null);
-  };
   const mutation = useMutation({
-    mutationFn: async ({ method, path, body }: { method: string; path: string; body?: unknown }) => {
-      return (await apiRequest(method, path, body, { timeoutMs: 60_000 })).json() as Promise<{ id?: string }>;
-    },
+    mutationFn: ({ method, path, body }: { method: string; path: string; body?: unknown }) =>
+      apiJson<{ id?: string }>(method, path, body, { timeoutMs: 60_000 }),
     onSuccess: (result, variables) => {
-      if (result.id) {
-        selectedChange(result.id);
-        setShowFeed(false);
-        setFeedUrl("");
-      }
+      if (result.id) selectedChange(result.id);
+      if (variables.path === `/api/podcasts/subscriptions/${selected?.id}/read`) setNewThisVisit(new Set());
       if (variables.method === "DELETE" && variables.path.includes("/subscriptions/")) {
         selectedChange("");
       }
-      refreshData();
+      invalidatePodcastLibrary(queryClient);
     },
     onError: showActionError,
   });
 
-  const subscribe = (url: string) =>
-    mutation.mutate({ method: "POST", path: "/api/podcasts/subscriptions", body: { feedUrl: url, autoProcess: true } });
-  const searchSubmit = (event: FormEvent) => {
-    event.preventDefault();
-    setSubmittedSearch(searchText.trim());
-  };
-  const viewChange = (next: PodcastEpisodeView) => {
-    setView(next);
-    setOffset(0);
-    setPlayer(null);
-  };
+  const subscribe = (feedUrl: string, onSuccess: () => void) =>
+    mutation.mutate(
+      { method: "POST", path: "/api/podcasts/subscriptions", body: { feedUrl, autoProcess: true } },
+      { onSuccess },
+    );
   const showOverviewEpisodes = (kind: "new" | "unread") => {
     const target = subscriptions.find((item) => (kind === "new" ? item.newCount : item.unreadCount) > 0);
     if (!target) return;
-    selectedChange(target.id);
-    setView(kind === "unread" ? "unread" : "all");
+    selectedChange(target.id, kind === "unread" ? "unread" : "all");
     episodeSectionRef.current?.scrollIntoView?.({ block: "start" });
     episodeSectionRef.current?.focus({ preventScroll: true });
   };
@@ -325,6 +449,7 @@ export default function Podcasts() {
     const isNew = episode.isNew || newThisVisit.has(episode.id);
     const canMarkRead = episode.status === "completed" || Boolean(episode.readAt || episode.playedAt);
     const failure = podcastFailureKind(episode);
+    const published = episode.publishedAt && formatRelativeDate(episode.publishedAt, { time: false });
     // The attempt ID is reserved before download, before there is a transcript
     // to open. Keep it as a support reference even on pre-admission failures.
     const canOpenTranscript =
@@ -360,9 +485,9 @@ export default function Podcasts() {
                   {t("New")}
                 </span>
               )}
-              {episode.publishedAt && formatRelativeDate(episode.publishedAt, { time: false }) && (
+              {published && (
                 <time dateTime={episode.publishedAt} title={formatFullDateTime(episode.publishedAt)}>
-                  {formatRelativeDate(episode.publishedAt, { time: false })}
+                  {published}
                 </time>
               )}
               {episode.durationSeconds != null && (
@@ -378,12 +503,12 @@ export default function Podcasts() {
                   {t(podcastStatusLabels[episode.status])}
                 </span>
               )}
-              {episode.isUnread ? (
+              {episode.isUnread && (
                 <span className="flex items-center gap-1.5 font-medium text-primary">
                   <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
                   {t("Not read or listened")}
                 </span>
-              ) : null}
+              )}
               {episode.readAt && (
                 <span className="flex items-center gap-1">
                   <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
@@ -604,127 +729,12 @@ export default function Podcasts() {
         </section>
       )}
 
-      <section className="podcast-card border border-border/70 bg-card p-4 sm:p-5" aria-label={t("Find a podcast")}>
-        <form onSubmit={searchSubmit} className="flex flex-wrap gap-2">
-          <div className="relative min-w-52 flex-1">
-            <Search
-              className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <Input
-              value={searchText}
-              onChange={(event) => setSearchText(event.target.value)}
-              minLength={2}
-              maxLength={160}
-              placeholder={t("Find a podcast by title or creator…")}
-              aria-label={t("Find a podcast")}
-              className="h-10 rounded-xl pl-9"
-            />
-          </div>
-          <Button
-            type="submit"
-            disabled={searchText.trim().length < 2 || search.isFetching}
-            className="ui-cta--sheen h-10 gap-2 px-5"
-          >
-            {search.isFetching && <Loader2 className="h-4 w-4 motion-safe:animate-spin" />}
-            {t("Search")}
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            className="h-10 gap-2 rounded-xl"
-            onClick={() => setShowFeed(!showFeed)}
-          >
-            <Link2 className="h-4 w-4" />
-            {t("Add RSS feed")}
-          </Button>
-        </form>
-        {showFeed && (
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              subscribe(feedUrl);
-            }}
-            className="mt-3 flex gap-2 border-t border-border/60 pt-3"
-          >
-            <Input
-              type="url"
-              required
-              maxLength={4096}
-              value={feedUrl}
-              onChange={(event) => setFeedUrl(event.target.value)}
-              placeholder="https://example.com/podcast/feed.xml"
-              aria-label={t("Podcast RSS feed URL")}
-              className="rounded-xl"
-            />
-            <Button
-              type="submit"
-              variant="outline"
-              disabled={mutation.isPending || !feedUrl}
-              className="gap-2 rounded-xl"
-            >
-              <Plus className="h-4 w-4" />
-              {t("Subscribe")}
-            </Button>
-          </form>
-        )}
-        {search.error && (
-          <p role="alert" className="mt-4 text-sm text-muted-foreground">
-            {requestErrorMessage(search.error)}
-          </p>
-        )}
-        {submittedSearch && search.data && (
-          <div className="mt-4 border-t border-border/60 pt-4">
-            <div className="mb-3 flex items-center justify-between">
-              <p className="text-xs text-muted-foreground">
-                {t("Podcast directory · {{count}} results", { count: formatNumber(search.data.items.length) })}
-              </p>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7"
-                aria-label={t("Close search results")}
-                onClick={() => setSubmittedSearch("")}
-              >
-                <X className="h-4 w-4" />
-              </Button>
-            </div>
-            {search.data.items.length === 0 ? (
-              <p className="py-3 text-sm text-muted-foreground">
-                {t("No podcasts found. Try another title or add a public RSS feed.")}
-              </p>
-            ) : (
-              <div className="grid gap-2 md:grid-cols-2">
-                {search.data.items.map((result) => {
-                  const subscribed = subscriptions.some((item) => item.feedUrl === result.feedUrl);
-                  return (
-                    <div
-                      key={result.id}
-                      className="podcast-search-result flex min-w-0 items-center gap-3 rounded-2xl p-2.5"
-                    >
-                      <PodcastCover id={result.id} size="result" />
-                      <div className="min-w-0 flex-1">
-                        <h2 className="truncate text-sm font-medium">{result.title}</h2>
-                        <p className="mt-0.5 truncate text-xs text-muted-foreground">{result.author}</p>
-                      </div>
-                      <Button
-                        variant={subscribed ? "ghost" : "outline"}
-                        size="sm"
-                        className="h-8 gap-1.5 text-xs"
-                        disabled={subscribed || mutation.isPending}
-                        onClick={() => subscribe(result.feedUrl)}
-                      >
-                        {subscribed ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-                        {t(subscribed ? "Subscribed" : "Subscribe")}
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+      <PodcastDirectory
+        subscriptions={subscriptions}
+        pending={mutation.isPending}
+        onSubscribe={subscribe}
+        requestErrorMessage={requestErrorMessage}
+      />
 
       {library.error ? (
         <div role="alert" className="rounded-2xl border border-border p-6 text-sm text-muted-foreground">
@@ -896,7 +906,7 @@ export default function Podcasts() {
                       key={option}
                       type="button"
                       aria-pressed={view === option}
-                      onClick={() => viewChange(option)}
+                      onClick={() => selectedChange(selected.id, option)}
                       className={cn(
                         "rounded-md px-3 py-1 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         view === option ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -916,10 +926,9 @@ export default function Podcasts() {
                     size="sm"
                     className="h-8 gap-1.5 text-xs"
                     disabled={mutation.isPending}
-                    onClick={() => {
-                      setNewThisVisit(new Set());
-                      mutation.mutate({ method: "POST", path: `/api/podcasts/subscriptions/${selected.id}/read` });
-                    }}
+                    onClick={() =>
+                      mutation.mutate({ method: "POST", path: `/api/podcasts/subscriptions/${selected.id}/read` })
+                    }
                   >
                     <CheckCheck className="h-3.5 w-3.5" />
                     {t("Mark all as read")}
@@ -958,32 +967,25 @@ export default function Podcasts() {
                   {t("{{count}} episodes", { count: formatNumber(episodes.data?.total ?? 0) })}
                 </span>
                 <div className="flex gap-2">
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    className="h-8 w-8"
-                    disabled={offset === 0}
-                    onClick={() => {
-                      setOffset(Math.max(0, offset - EPISODES_PER_PAGE));
-                      setPlayer(null);
-                    }}
-                    aria-label={t("Previous page")}
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    className="h-8 w-8"
-                    disabled={offset + EPISODES_PER_PAGE >= (episodes.data?.total ?? 0)}
-                    onClick={() => {
-                      setOffset(offset + EPISODES_PER_PAGE);
-                      setPlayer(null);
-                    }}
-                    aria-label={t("Next page")}
-                  >
-                    <ChevronRight className="h-4 w-4" />
-                  </Button>
+                  {[
+                    { label: t("Previous page"), Icon: ChevronLeft, next: offset - EPISODES_PER_PAGE },
+                    { label: t("Next page"), Icon: ChevronRight, next: offset + EPISODES_PER_PAGE },
+                  ].map(({ label, Icon, next }) => (
+                    <Button
+                      key={label}
+                      size="icon"
+                      variant="outline"
+                      className="h-8 w-8"
+                      disabled={next < 0 || (next > offset && next >= (episodes.data?.total ?? 0))}
+                      onClick={() => {
+                        setOffset(next);
+                        setPlayer(null);
+                      }}
+                      aria-label={label}
+                    >
+                      <Icon className="h-4 w-4" />
+                    </Button>
+                  ))}
                 </div>
               </div>
             )}

@@ -50,6 +50,7 @@ from src.runtime.capture_time_encoder import (
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, mp3_encode_pcm_pipe_args, mp3_transcode_args
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.media_tools import require_media_tool
+from src.runtime.provider_progress import report_progress
 from src.runtime.subprocess_utils import (
     communicate_or_kill_on_cancel,
     hidden_subprocess_kwargs,
@@ -239,7 +240,7 @@ async def transcribe_azure_mai_file(
                 raise
             fallback = True
             logger.warning("Azure MAI native diarization unavailable; attempting one clean text-only transcription")
-            _report_progress(on_progress, "Speaker diarization unavailable; transcribing without speaker labels...")
+            report_progress(on_progress, "Speaker diarization unavailable; transcribing without speaker labels...")
     raise AssertionError("unreachable MAI transcription attempt")
 
 
@@ -269,7 +270,7 @@ async def transcribe_azure_mai_file_parts(
 
     async def transcribe(part: OpenRouterAudioPart) -> dict[str, Any]:
         def progress(message: str) -> None:
-            _report_progress(
+            report_progress(
                 on_progress,
                 f"Transcribing part {part.index} of {part.count}..." if part.count > 1 else message,
             )
@@ -588,15 +589,6 @@ async def prepared_azure_mai_audio_file(source_path: Path):
         tmp_path.unlink(missing_ok=True)
 
 
-def _report_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
-    if not on_progress:
-        return
-    try:
-        on_progress(message)
-    except Exception as exc:
-        logger.debug("Azure MAI progress callback failed: {}", type(exc).__name__)
-
-
 async def _azure_mai_http_raw_transport(
     *,
     session: aiohttp.ClientSession,
@@ -680,8 +672,8 @@ async def transcribe_with_azure_mai(
         diarize=diarize,
     )
 
-    _report_progress(on_progress, "Uploading audio...")
-    _report_progress(on_progress, "Processing transcription...")
+    report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Processing transcription...")
     transport = raw_transport or _azure_mai_http_raw_transport
     received_payload: dict[str, Any] | None = None
 
@@ -1020,7 +1012,7 @@ class AzureMaiTranscribeSTTService(STTService):
         if not self._buffer_size:
             return
 
-        _report_progress(self._on_progress, "Transcribing...")
+        report_progress(self._on_progress, "Transcribing...")
         self._emit_encoder_marker("encoder_tail_started")
         try:
             mp3_source = await self._finish_capture_encoder()

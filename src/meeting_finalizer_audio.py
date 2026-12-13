@@ -10,21 +10,23 @@ import re
 import shutil
 import sys
 import wave
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from loguru import logger
 
 from src.meeting_audio_retention import (
+    full_reprocess_metadata,
     mix_covers_sources,
     retained_mix_path,
 )
+from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.runtime.ffmpeg_commands import (
     lossless_flac_track_args,
     meeting_opus_playback_args,
@@ -33,36 +35,13 @@ from src.runtime.ffmpeg_commands import (
     webm_opus_transcode_args,
 )
 
+if TYPE_CHECKING:
+    from src.data.meeting_store import MeetingStore
+    from src.data.transcript_artifact_store import StageUnit, TranscriptArtifactStore
+
 
 def _mf() -> Any:
     return sys.modules["src.meeting_finalizer"]
-
-
-async def _await_thread_result(
-    function: Callable[..., Any], *args: Any, **kwargs: Any
-) -> tuple[Any, asyncio.CancelledError | None]:
-    """Observe a started SQLite/canonicalization worker before unwinding."""
-    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    pending_cancel: asyncio.CancelledError | None = None
-    while not worker.done():
-        try:
-            await asyncio.shield(worker)
-        except asyncio.CancelledError as exc:
-            pending_cancel = exc
-    try:
-        result = worker.result()
-    except BaseException:
-        if pending_cancel is not None:
-            raise pending_cancel from None
-        raise
-    return result, pending_cancel
-
-
-async def _durable_thread_call(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    result, pending_cancel = await _await_thread_result(function, *args, **kwargs)
-    if pending_cancel is not None:
-        raise pending_cancel
-    return result
 
 
 @dataclass(frozen=True)
@@ -78,6 +57,18 @@ class PreparedMeetingTrack:
 
 class _MeetingFinalizerAudioMixin:
     """Audio track validation, FFmpeg transcoding, consolidation, and echo removal."""
+
+    audio_root: Path
+    store: MeetingStore
+    artifact_store: TranscriptArtifactStore
+
+    if TYPE_CHECKING:
+
+        def _frozen_meeting_route(self, meeting: dict[str, Any]) -> Any: ...
+        @staticmethod
+        def _route_snapshot_matches(actual: Any, expected: Any) -> bool: ...
+        @staticmethod
+        def _attempt_belongs_to_current_reprocess(meeting: dict[str, Any], attempt: Any) -> bool: ...
 
     def _validated_chunks(self, meeting_id: str, source: str) -> list[dict[str, Any]]:
         valid: list[dict[str, Any]] = []
@@ -313,10 +304,14 @@ class _MeetingFinalizerAudioMixin:
         prefer_mix: bool = True,
     ) -> dict[str, PreparedMeetingTrack]:
         """Decode the retained mix, falling back to verified legacy FLAC streams."""
-        assets = {item["kind"]: item for item in self.store.audio_assets(meeting_id)}
+        assets = {item["kind"]: item for item in await asyncio.to_thread(self.store.audio_assets, meeting_id)}
         archive = assets.get("multitrack_flac")
         mix = assets.get("playback_mix")
-        required_mics = self.store.required_microphone_sources(meeting_id) if archive or mix else frozenset()
+        required_mics = (
+            await asyncio.to_thread(self.store.required_microphone_sources, meeting_id)
+            if archive or mix
+            else frozenset()
+        )
         if prefer_mix and archive and archive.get("equalityVerified"):
             prefer_mix = not await asyncio.to_thread(self._resumes_legacy_track_results, meeting_id)
         mix_path = None
@@ -380,11 +375,11 @@ class _MeetingFinalizerAudioMixin:
         for source in selected_sources:
             item = entries[source]
             try:
-                stream_index = int(item.get("streamIndex"))
-                duration_ms = max(0, int(item.get("durationMs")))
-                timeline_origin_ms = max(0, int(item.get("timelineOriginMs")))
-                sample_count = max(0, int(item.get("sampleCount")))
-            except (TypeError, ValueError) as exc:
+                stream_index = int(item["streamIndex"])
+                duration_ms = max(0, int(item["durationMs"]))
+                timeline_origin_ms = max(0, int(item["timelineOriginMs"]))
+                sample_count = max(0, int(item["sampleCount"]))
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise ValueError("The retained Meeting track manifest is invalid.") from exc
             pcm_sha256 = str(item.get("pcmSha256") or "").strip().lower()
             if (
@@ -448,15 +443,14 @@ class _MeetingFinalizerAudioMixin:
         if mix_path is None:
             mix = await self._consolidate_audio_assets(meeting_id, prepared)
             if prefer_mix:
-                mix_path = await asyncio.to_thread(retained_mix_path, self.audio_root, meeting_id, mix)
-                return await self._prepare_retained_mix_track(mix, mix_path)
+                path = await asyncio.to_thread(retained_mix_path, self.audio_root, meeting_id, mix)
+                return await self._prepare_retained_mix_track(mix, path)
         return prepared
 
     def _resumes_legacy_track_results(self, meeting_id: str) -> bool:
         """Keep already-paid isolated evidence when an older release stopped mid-reprocess."""
         meeting = self.store.get(meeting_id)
-        metadata = meeting.get("captureMetadata") or {}
-        if not isinstance(metadata, dict) or metadata.get("reprocessKind") != "full_transcript":
+        if not full_reprocess_metadata(meeting):
             return False
         recovered = self.artifact_store.latest_recoverable_for_transcript(meeting_id)
         partial = self.artifact_store.latest_resumable_track_attempt(meeting_id)
@@ -587,7 +581,7 @@ class _MeetingFinalizerAudioMixin:
             end_sample = max(track.timeline_origin_ms * 16 + track.sample_count for track in selected.values())
             if int(probe["durationMs"]) + 40 < end_ms or int(fingerprint["sampleCount"]) < end_sample:
                 raise RuntimeError("Meeting playback does not cover the durable meeting timeline.")
-            digest = await _durable_thread_call(self._sha256_file, temporary, sync=True)
+            digest = await to_thread_cancellation_barrier(self._sha256_file, temporary, sync=True)
             stream = probe["streams"][0]
             manifest = {
                 **stream,
@@ -602,7 +596,8 @@ class _MeetingFinalizerAudioMixin:
                 "equalityVerified": False,
             }
             temporary.replace(destination)
-            return self.store.add_audio_asset(
+            return await to_thread_cancellation_barrier(
+                self.store.add_audio_asset,
                 meeting_id,
                 kind="playback_mix",
                 relative_path=destination.relative_to(root).as_posix(),
@@ -767,10 +762,10 @@ class _MeetingFinalizerAudioMixin:
         normalized_streams: list[dict[str, Any]] = []
         for expected_index, stream in enumerate(audio_streams):
             try:
-                stream_index = int(stream.get("index"))
-                sample_rate = int(stream.get("sample_rate"))
-                channels = int(stream.get("channels"))
-            except (TypeError, ValueError, OverflowError) as exc:
+                stream_index = int(stream["index"])
+                sample_rate = int(stream["sample_rate"])
+                channels = int(stream["channels"])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise RuntimeError("Meeting audio verification found invalid stream metadata.") from exc
             codec = str(stream.get("codec_name") or "").strip().lower()
             if stream_index != expected_index:
@@ -872,87 +867,51 @@ class _MeetingFinalizerAudioMixin:
         return destination, round(total_frames * 1000 / params[2]), timeline_origin_ms
 
     @staticmethod
-    def _cross_track_segments_are_echoes(
-        item: dict[str, Any],
-        candidate: dict[str, Any],
-        *,
-        normalized_item_text: str | None = None,
-    ) -> bool:
-        """Apply the original overlap and text-similarity echo thresholds."""
-        normalized = normalized_item_text
-        if normalized is None:
-            normalized = re.sub(r"[^\w]+", " ", str(item.get("text", "")).lower()).strip()
-        item_start = int(item.get("startMs", 0))
-        item_end = int(item.get("endMs", 0))
-        candidate_start = int(candidate.get("startMs", 0))
-        candidate_end = int(candidate.get("endMs", 0))
-        overlap = max(
-            0,
-            min(item_end, candidate_end) - max(item_start, candidate_start),
-        )
-        item_duration = max(1, item_end - item_start)
-        candidate_duration = max(1, candidate_end - candidate_start)
-        if overlap / min(item_duration, candidate_duration) < 0.65:
+    def _cross_track_segments_are_echoes(microphone: StageUnit, system: StageUnit) -> bool:
+        """Compare only overlapping, positive-duration intervals from the sweep."""
+        overlap = min(microphone.end_ms, system.end_ms) - max(microphone.start_ms, system.start_ms)
+        shorter = min(microphone.end_ms - microphone.start_ms, system.end_ms - system.start_ms)
+        if overlap / shorter < 0.65:
             return False
-        other = re.sub(r"[^\w]+", " ", str(candidate.get("text", "")).lower()).strip()
-        return SequenceMatcher(None, normalized, other).ratio() >= 0.92
+        normalized = re.sub(r"[^\w]+", " ", microphone.text.lower()).strip()
+        if len(normalized) < 8:
+            return False
+        other = re.sub(r"[^\w]+", " ", system.text.lower()).strip()
+        return normalized == other or SequenceMatcher(None, normalized, other).ratio() >= 0.92
 
-    @staticmethod
-    def _remove_cross_track_echoes(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Drop overlapping mic echoes with a timeline sweep; preserve input order."""
-        # Event kind 0 (end) sorts before kind 1 (start), so touching but
-        # non-overlapping intervals never enter the candidate comparison path.
-        events: list[tuple[int, int, int, str, dict[str, Any], str]] = []
-        for index, item in enumerate(segments):
-            source = str(item.get("source") or "")
-            if source not in {"microphone", "system"}:
-                continue
-            start_ms = int(item.get("startMs", 0))
-            end_ms = int(item.get("endMs", 0))
-            if end_ms <= start_ms:
-                continue
-            normalized = ""
-            if source == "microphone":
-                normalized = re.sub(r"[^\w]+", " ", str(item.get("text", "")).lower()).strip()
-                if len(normalized) < 8:
-                    continue
-            events.append((start_ms, 1, index, source, item, normalized))
-            events.append((end_ms, 0, index, source, item, normalized))
-        events.sort(key=lambda event: (event[0], event[1], event[2]))
+    @classmethod
+    def _remove_cross_track_echoes(cls, segments: list[StageUnit]) -> list[StageUnit]:
+        """Keep original evidence and order, dropping only microphone echoes."""
+        sources = {unit.source_track for unit in segments}
+        if not {"microphone", "system"} <= sources:
+            return segments
 
-        active_system: dict[int, dict[str, Any]] = {}
-        active_microphones: dict[int, tuple[dict[str, Any], str]] = {}
-        echo_indices: set[int] = set()
-        for _timestamp, event_kind, item_index, source, item, normalized in events:
-            if event_kind == 0:
-                if source == "system":
-                    active_system.pop(item_index, None)
+        # Ends (False) precede starts (True) so touching intervals never match.
+        events: list[tuple[int, bool, int]] = []
+        for index, unit in enumerate(segments):
+            if unit.source_track in {"microphone", "system"} and unit.start_ms < unit.end_ms:
+                events.append((unit.start_ms, True, index))
+                events.append((unit.end_ms, False, index))
+
+        microphones: dict[int, StageUnit] = {}
+        systems: dict[int, StageUnit] = {}
+        echoes: set[int] = set()
+        events.sort()
+        for _, starting, index in events:
+            unit = segments[index]
+            is_mic = unit.source_track == "microphone"
+            active = microphones if is_mic else systems
+            if not starting:
+                active.pop(index, None)
+            elif is_mic:
+                if any(cls._cross_track_segments_are_echoes(unit, system) for system in systems.values()):
+                    echoes.add(index)
                 else:
-                    active_microphones.pop(item_index, None)
-                continue
+                    microphones[index] = unit
+            else:
+                for mic_index, microphone in microphones.items():
+                    if mic_index not in echoes and cls._cross_track_segments_are_echoes(microphone, unit):
+                        echoes.add(mic_index)
+                systems[index] = unit
 
-            if source == "system":
-                for microphone_index, (microphone, microphone_text) in active_microphones.items():
-                    if (
-                        microphone_index not in echo_indices
-                        and _MeetingFinalizerAudioMixin._cross_track_segments_are_echoes(
-                            microphone,
-                            item,
-                            normalized_item_text=microphone_text,
-                        )
-                    ):
-                        echo_indices.add(microphone_index)
-                active_system[item_index] = item
-                continue
-
-            for candidate in active_system.values():
-                if _MeetingFinalizerAudioMixin._cross_track_segments_are_echoes(
-                    item,
-                    candidate,
-                    normalized_item_text=normalized,
-                ):
-                    echo_indices.add(item_index)
-                    break
-            active_microphones[item_index] = (item, normalized)
-
-        return [item for index, item in enumerate(segments) if index not in echo_indices]
+        return [unit for index, unit in enumerate(segments) if index not in echoes]

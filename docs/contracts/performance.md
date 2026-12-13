@@ -34,8 +34,13 @@ Already implemented and should not be regressed:
   origins, externally observed visible-text completion, primary/secondary KPI
   helpers, and p50/p90/p95/max/variance/failure-rate aggregation for controlled
   provider replay evidence.
-- Canvas/RAF waveform drawing instead of per-frame React state.
-- Buffered transcript appends for long live sessions.
+- Use `OverlayCanvas` for frame scheduling and canvas sizing. Measure on
+  mount and resize. Keep per-frame coordinates out of React state. Preserve
+  reduced-motion rates and wake the idle visualizer on renewed activity.
+- Buffer transcript appends. Metadata reads must keep the preview bounded
+  without joining the entire transcript. Build the transcript search index
+  only for a nonempty search and reuse it while the blocks stay unchanged.
+  An omitted offset map must still produce exact UTF-16 highlights.
 - Timed file stitching retires only the sorted prefix ending strictly before
   the next part. Preserve conservative overlap evidence, speakers and warnings;
   compare changes with the frozen reference in the merge diagnostic benchmark.
@@ -108,7 +113,9 @@ Already implemented and should not be regressed:
 - Transcript history indexes include the ID tie-breaker and status for ordered,
   covering reads. Migrate only their app-owned definitions once. Punctuation
   search reuses FTS visible-summary text with a fallback for missing/mismatched
-  index rows; preserve literal substring semantics and hidden-HTML exclusion.
+  index rows. Preserve literal substring semantics and hidden-HTML exclusion.
+  Infer the total from an incomplete final page only when the offset is zero
+  or a row was returned. Empty pages past the end still need an exact count.
 - Metadata-only transcript saves compare the real indexed projection under the
   parent write transaction and skip unchanged FTS rewrites. Preserve missing/
   stale-row repair, summary-format semantics and rollback on projection errors.

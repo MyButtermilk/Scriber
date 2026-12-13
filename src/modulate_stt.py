@@ -20,7 +20,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO
 from urllib.parse import urlencode
 
 import aiohttp
@@ -41,15 +41,12 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 
 from src.audio_prepare import prepare_provider_wav_stream
-from src.core.provider_errors import ProviderTransportError, provider_transport_error, provider_user_error
-from src.runtime.audio_spool import (
-    append_pcm_frame,
-    close_pcm_spool,
-    create_pcm_spool,
-    pcm_stream_to_wav,
-)
+from src.buffered_stt import BufferedWavProcessor
+from src.core.provider_errors import ProviderTransportError, provider_transport_error
+from src.runtime.audio_spool import WAV_PCM16_HEADER_BYTES, close_pcm_spool
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
+from src.runtime.provider_progress import report_progress
 
 MODULATE_BATCH_MODEL = "velma-2-stt-batch"
 MODULATE_STREAMING_MODEL = "velma-2-stt-streaming"
@@ -85,15 +82,6 @@ def redact_modulate_error(value: object, api_key: str) -> str:
         text = text.replace(api_key, "[REDACTED]")
     text = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
     return text[:_MAX_PUBLIC_ERROR_CHARS]
-
-
-def _report_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
-    if not on_progress:
-        return
-    try:
-        on_progress(message)
-    except Exception as exc:
-        logger.debug("Modulate progress callback failed: {}", type(exc).__name__)
 
 
 def _final_transcript_payload(payload: Any) -> dict[str, Any]:
@@ -164,8 +152,8 @@ async def transcribe_with_modulate_multilingual(
     if language_code:
         data.add_field("language", language_code)
 
-    _report_progress(on_progress, "Uploading audio...")
-    _report_progress(on_progress, "Processing transcription...")
+    report_progress(on_progress, "Uploading audio...")
+    report_progress(on_progress, "Processing transcription...")
     try:
         async with session.post(
             endpoint,
@@ -207,8 +195,11 @@ async def transcribe_with_modulate_multilingual(
     return _final_transcript_payload(parsed)
 
 
-class ModulateAsyncProcessor(FrameProcessor):
+class ModulateAsyncProcessor(BufferedWavProcessor):
     """Buffer one live recording and submit one final Modulate batch request."""
+
+    provider_name = "modulate"
+    marks_final = True
 
     def __init__(
         self,
@@ -218,121 +209,49 @@ class ModulateAsyncProcessor(FrameProcessor):
         session: aiohttp.ClientSession | None = None,
         on_progress: Callable[[str], None] | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(session=session, on_progress=on_progress)
         self._api_key = str(api_key or "").strip()
         self._language = language
-        self._session = session
-        self._on_progress = on_progress
-        self._buffer = create_pcm_spool(reserve_wav_header=True)
-        self._buffer_size = 0
-        self._sample_rate = 16_000
-        self._channels = 1
         self._oversized = False
 
     def _reset_buffer(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
-        self._buffer = create_pcm_spool(reserve_wav_header=True)
-        self._buffer_size = 0
+        super()._reset_buffer()
         self._oversized = False
 
-    def __del__(self) -> None:
-        close_pcm_spool(getattr(self, "_buffer", None))
+    async def _append_audio(self, frame: AudioRawFrame, direction: FrameDirection) -> None:
+        if self._oversized:
+            return
+        if self._buffer_size + len(frame.audio) + WAV_PCM16_HEADER_BYTES > MODULATE_BATCH_MAX_BYTES:
+            # Drop the entire recording. Never submit the prefix as a complete transcript.
+            self._oversized = True
+            close_pcm_spool(self._buffer)
+            self._buffer_size = 0
+            await self.push_frame(
+                ErrorFrame(error="modulate async error: recording exceeds the 100MB batch upload limit"),
+                direction,
+            )
+            return
+        await super()._append_audio(frame, direction)
 
-    async def _transcribe_wav(self, wav_source: BinaryIO) -> str:
-        async with prepare_provider_wav_stream(wav_source, provider="modulate_async", model="multilingual") as (
-            audio_source,
-            prepared,
+    async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
+        async with (
+            prepare_provider_wav_stream(wav_source, provider="modulate_async", model="multilingual") as (
+                audio_source,
+                prepared,
+            ),
+            self._client() as session,
         ):
+            payload = await transcribe_with_modulate_multilingual(
+                session=session,
+                api_key=self._api_key,
+                audio_source=audio_source,
+                filename=f"audio{prepared.path.suffix}",
+                content_type=prepared.content_type,
+                language=self._language,
+                on_progress=self._on_progress,
+            )
 
-            async def _call(session: aiohttp.ClientSession) -> dict[str, Any]:
-                return await transcribe_with_modulate_multilingual(
-                    session=session,
-                    api_key=self._api_key,
-                    audio_source=audio_source,
-                    filename=f"audio{prepared.path.suffix}",
-                    content_type=prepared.content_type,
-                    language=self._language,
-                    on_progress=self._on_progress,
-                )
-
-            if self._session:
-                payload = await _call(self._session)
-            else:
-                async with aiohttp.ClientSession() as session:
-                    payload = await _call(session)
-            return modulate_transcript_payload_to_text(payload)
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection):
-        await super().process_frame(frame, direction)
-
-        if isinstance(frame, AudioRawFrame):
-            if frame.audio and not self._oversized:
-                if getattr(frame, "sample_rate", None):
-                    self._sample_rate = int(frame.sample_rate or self._sample_rate)
-                if getattr(frame, "num_channels", None):
-                    self._channels = max(1, int(frame.num_channels or self._channels))
-                # Leave room for the WAV header.  The provider's documented
-                # upload maximum is 100 MB.
-                if self._buffer_size + len(frame.audio) + 44 > MODULATE_BATCH_MAX_BYTES:
-                    self._oversized = True
-                    await self.push_frame(
-                        ErrorFrame(error="modulate async error: recording exceeds the 100MB batch upload limit"),
-                        direction,
-                    )
-                else:
-                    self._buffer_size = await append_pcm_frame(
-                        self._buffer,
-                        self._buffer_size,
-                        frame.audio,
-                    )
-            await self.push_frame(frame, direction)
-            return
-
-        if isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
-            try:
-                if getattr(self, "_skip_terminal_transcription", False):
-                    logger.info("Modulate async: skipping terminal transcription for silent recording")
-                elif self._oversized:
-                    logger.warning("Modulate async recording exceeded the provider upload limit")
-                elif self._buffer_size and not isinstance(frame, CancelFrame):
-                    _report_progress(self._on_progress, "Transcribing...")
-                    wav_source = await asyncio.to_thread(
-                        pcm_stream_to_wav,
-                        self._buffer,
-                        self._sample_rate,
-                        self._channels,
-                        reserved_wav_header=True,
-                        pcm_size=self._buffer_size,
-                    )
-                    try:
-                        text = (await self._transcribe_wav(wav_source)).strip()
-                    finally:
-                        wav_source.close()
-                    if text:
-                        await self.push_frame(
-                            TranscriptionFrame(
-                                text=text,
-                                user_id="user",
-                                timestamp=time_now_iso8601(),
-                                result=None,
-                                finalized=True,
-                            ),
-                            direction,
-                        )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                info = provider_user_error("modulate", exc)
-                logger.error(
-                    "Modulate async transcription failed (error_type={}, code={})", type(exc).__name__, info.code
-                )
-                await self.push_frame(ErrorFrame(error=f"modulate async error: {info.message}"), direction)
-            finally:
-                self._reset_buffer()
-            await self.push_frame(frame, direction)
-            return
-
-        await self.push_frame(frame, direction)
+        return modulate_transcript_payload_to_text(payload)
 
 
 class ModulateRealtimeSTTService(FrameProcessor):
@@ -562,7 +481,7 @@ class ModulateRealtimeSTTService(FrameProcessor):
                     # and aiohttp then turns the pending request into 1006.
                     # The explicit final-response timeout below bounds shutdown.
                     heartbeat=None,
-                    timeout=30,
+                    timeout=aiohttp.ClientWSTimeout(ws_close=30),
                     max_msg_size=_MAX_RESPONSE_BYTES,
                 )
                 if self._close_requested or self._local_close_requested:
@@ -739,7 +658,7 @@ class ModulateRealtimeSTTService(FrameProcessor):
                     and ws is not None
                     and not ws.closed
                 )
-                if should_finalize and not self._eos_sent:
+                if ws is not None and should_finalize and not self._eos_sent:
                     try:
                         await ws.send_str("")
                         self._eos_sent = True

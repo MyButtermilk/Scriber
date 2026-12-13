@@ -33,7 +33,9 @@ _CHUNK_SPLIT_WINDOW_SECONDS = 0.1
 _CHUNK_SPLIT_SEARCH_MAX_SECONDS = 10.0
 
 
-def _quietest_split_offset(buffer: bytes | bytearray, *, sample_rate: int, channels: int, search_seconds: float) -> int:
+def _quietest_split_offset(
+    buffer: bytes | bytearray | memoryview, *, sample_rate: int, channels: int, search_seconds: float
+) -> int:
     """Return a frame-aligned byte offset inside the quietest window of the buffer tail."""
     frame_bytes = 2 * max(1, channels)
     window_frames = max(1, int(sample_rate * _CHUNK_SPLIT_WINDOW_SECONDS))
@@ -44,13 +46,13 @@ def _quietest_split_offset(buffer: bytes | bytearray, *, sample_rate: int, chann
         return usable
     start = usable - windows * window_bytes
     samples = np.frombuffer(buffer, dtype=np.int16, count=windows * window_bytes // 2, offset=start)
-    energy = np.square(samples.astype(np.float32)).reshape(windows, -1).mean(axis=1)
+    energy = np.square(samples, dtype=np.float32).reshape(windows, -1).mean(axis=1)
     # Of equally quiet windows take the latest, so the chunk stays as long as allowed.
     quietest = windows - 1 - int(np.argmin(energy[::-1]))
     return start + quietest * window_bytes + (window_frames // 2) * frame_bytes
 
 
-def _language_to_code(language: Language | None | str | None) -> str:
+def _language_to_code(language: Language | str | None) -> str:
     if not language:
         return "auto"
     if isinstance(language, Language):
@@ -58,8 +60,10 @@ def _language_to_code(language: Language | None | str | None) -> str:
     return str(language).strip() or "auto"
 
 
-class OnnxLocalSTTService(SegmentedSTTService):
-    """Local ONNX STT service using onnx-asr models."""
+class _OnnxRecognition(STTService):
+    """Recognition shared by Pipecat's segmented and manual-buffered services."""
+
+    _channels = 1
 
     def __init__(
         self,
@@ -83,17 +87,14 @@ class OnnxLocalSTTService(SegmentedSTTService):
         self._model_name = model_name
         self._language = resolved_language
         self._quantization = quantization
-        self._local_settings = {
-            "model": self._model_name,
-            "language": self._language,
-            "quantization": self._quantization,
-        }
+        logger.info("{} initialized (model={}, quantization={})", type(self).__name__, model_name, quantization)
 
-        logger.info(f"OnnxLocalSTTService initialized (model={self._model_name}, quantization={self._quantization})")
+    @property
+    def _local_settings(self) -> dict[str, str]:
+        return {"model": self._model_name, "language": self._language, "quantization": self._quantization}
 
-    async def set_language(self, language: Language):
+    async def set_language(self, language: Language | str | None):
         self._language = _language_to_code(language)
-        self._local_settings["language"] = self._language
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame]:
         try:
@@ -103,7 +104,8 @@ class OnnxLocalSTTService(SegmentedSTTService):
                 model_name=self._model_name,
                 language=self._language,
                 quantization=self._quantization,
-                use_vad=False,  # Segmentation already handled by Pipecat VAD
+                channels=self._channels,
+                use_vad=False,
             )
             text = (text or "").strip()
             if text:
@@ -114,11 +116,15 @@ class OnnxLocalSTTService(SegmentedSTTService):
                     result=None,
                 )
         except Exception as exc:
-            logger.error(f"OnnxLocalSTTService error: {exc}")
+            logger.error("{} error: {}", type(self).__name__, exc)
             yield ErrorFrame(error=f"onnx_local error: {exc}")
 
 
-class OnnxLocalBufferedSTTService(STTService):
+class OnnxLocalSTTService(_OnnxRecognition, SegmentedSTTService):
+    """Let Pipecat segment speech before local recognition."""
+
+
+class OnnxLocalBufferedSTTService(_OnnxRecognition):
     """Buffer audio and transcribe on stop for manual start/stop recordings.
 
     Recordings longer than ``max_buffer_secs`` are transcribed in completed
@@ -136,26 +142,9 @@ class OnnxLocalBufferedSTTService(STTService):
         max_buffer_secs: int = 300,
         **kwargs,
     ):
-        if not is_onnx_available():
-            raise ImportError("onnx-asr library not installed. Install with: pip install onnx-asr[cpu,hub]")
-
-        resolved_language = _language_to_code(language)
         super().__init__(
-            sample_rate=sample_rate,
-            settings=STTSettings(
-                model=model_name,
-                language=None if resolved_language == "auto" else resolved_language,
-            ),
-            **kwargs,
+            model_name=model_name, language=language, quantization=quantization, sample_rate=sample_rate, **kwargs
         )
-        self._model_name = model_name
-        self._language = resolved_language
-        self._quantization = quantization
-        self._local_settings = {
-            "model": self._model_name,
-            "language": self._language,
-            "quantization": self._quantization,
-        }
         self._buffer = bytearray()
         self._channels = max(1, int(channels or 1))
         self._max_buffer_secs = max(5, int(max_buffer_secs))
@@ -163,10 +152,6 @@ class OnnxLocalBufferedSTTService(STTService):
         self._min_flush_secs = 0.2
         self._skip_terminal_transcription = False
         self._model_preload = None
-
-        logger.info(
-            f"OnnxLocalBufferedSTTService initialized (model={self._model_name}, quantization={self._quantization})"
-        )
 
     async def start(self, frame):
         await super().start(frame)
@@ -182,40 +167,47 @@ class OnnxLocalBufferedSTTService(STTService):
     def _reset_buffer(self) -> None:
         self._buffer.clear()
 
-    async def set_language(self, language: Language):
-        self._language = _language_to_code(language)
-        self._local_settings["language"] = self._language
-
     async def process_audio_frame(self, frame: AudioRawFrame, direction: FrameDirection):
         if self._muted:
             return
 
-        if hasattr(frame, "user_id"):
-            self._user_id = frame.user_id
-        else:
-            self._user_id = ""
-
+        self._user_id = getattr(frame, "user_id", "")
         if not frame.audio:
             return
 
-        if getattr(frame, "num_channels", None):
-            self._channels = max(1, int(frame.num_channels or self._channels))
+        channels = max(1, int(frame.num_channels or self._channels))
+        if channels != self._channels:
+            await self._flush_buffer()
+            self._channels = channels
+            self._max_buffer_bytes = self.sample_rate * channels * 2 * self._max_buffer_secs
 
-        self._buffer.extend(frame.audio)
-        if self._max_buffer_bytes and len(self._buffer) > self._max_buffer_bytes:
-            # File transports feed hours of decoded PCM faster than real time,
-            # and long dictations exceed one chunk too. Transcribe a completed
-            # chunk and keep the rest; dropping the oldest PCM lost speech.
-            await self._flush_completed_chunk()
+        # A file transport can deliver many chunks in one frame. Keep at most
+        # one model window plus enough PCM for a valid final utterance.
+        remaining = memoryview(frame.audio)
+        while remaining:
+            limit = self._max_buffer_bytes
+            take = limit + self._min_flush_bytes - len(self._buffer) if limit else len(remaining)
+            self._buffer.extend(remaining[:take])
+            remaining = remaining[take:]
+            if limit and len(self._buffer) > limit:
+                await self._flush_completed_chunk()
+
+    @property
+    def _min_flush_bytes(self) -> int:
+        return max(1, int(self.sample_rate * self._min_flush_secs)) * self._channels * 2
 
     async def _flush_completed_chunk(self) -> None:
-        cut = _quietest_split_offset(
-            self._buffer,
-            sample_rate=self.sample_rate,
-            channels=self._channels,
-            search_seconds=min(_CHUNK_SPLIT_SEARCH_MAX_SECONDS, self._max_buffer_secs / 3),
-        )
-        audio_bytes = bytes(self._buffer[:cut])
+        # A split too near the end would leave a tail shorter than the
+        # standalone minimum, which the terminal flush would discard.
+        boundary = min(self._max_buffer_bytes, len(self._buffer) - self._min_flush_bytes)
+        with memoryview(self._buffer) as samples:
+            cut = _quietest_split_offset(
+                samples[:boundary],
+                sample_rate=self.sample_rate,
+                channels=self._channels,
+                search_seconds=min(_CHUNK_SPLIT_SEARCH_MAX_SECONDS, self._max_buffer_secs / 3),
+            )
+            audio_bytes = bytes(samples[:cut])
         del self._buffer[:cut]
         await self._transcribe_chunk(audio_bytes)
 
@@ -227,8 +219,7 @@ class OnnxLocalBufferedSTTService(STTService):
     async def _transcribe_chunk(self, audio_bytes: bytes) -> None:
         if self._muted or not audio_bytes:
             return
-        min_bytes = int(self.sample_rate * self._channels * 2 * self._min_flush_secs)
-        if len(audio_bytes) < min_bytes:
+        if len(audio_bytes) < self._min_flush_bytes:
             logger.debug("OnnxLocal buffered audio too short to transcribe")
             return
         await self.process_generator(self.run_stt(audio_bytes))
@@ -252,11 +243,9 @@ class OnnxLocalBufferedSTTService(STTService):
             if frame.delta is not None:
                 await self._update_settings(frame.delta)
                 if is_given(frame.delta.language):
-                    self._language = _language_to_code(frame.delta.language)
-                    self._local_settings["language"] = self._language
+                    await self.set_language(frame.delta.language)
                 if is_given(frame.delta.model) and frame.delta.model:
                     self._model_name = str(frame.delta.model)
-                    self._local_settings["model"] = self._model_name
             return
         if isinstance(frame, STTMuteFrame):
             self._muted = frame.mute
@@ -272,25 +261,3 @@ class OnnxLocalBufferedSTTService(STTService):
             await self._flush_buffer()
 
         await self.push_frame(frame, direction)
-
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame]:
-        try:
-            text = await transcribe_audio_bytes(
-                audio,
-                sample_rate=self.sample_rate,
-                model_name=self._model_name,
-                language=self._language,
-                quantization=self._quantization,
-                use_vad=False,
-            )
-            text = (text or "").strip()
-            if text:
-                yield TranscriptionFrame(
-                    text=text,
-                    user_id=self._user_id,
-                    timestamp=time_now_iso8601(),
-                    result=None,
-                )
-        except Exception as exc:
-            logger.error(f"OnnxLocalBufferedSTTService error: {exc}")
-            yield ErrorFrame(error=f"onnx_local error: {exc}")

@@ -14,9 +14,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
-from datetime import date as date_type
-from datetime import time as time_type
+from datetime import UTC, date as date_type, datetime, time as time_type, timedelta
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 from uuid import UUID

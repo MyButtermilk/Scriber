@@ -229,6 +229,26 @@ def test_enumerate_microphones_queries_portaudio_under_guard(monkeypatch):
     ]
 
 
+def test_passive_inventory_skips_format_probes_when_default_host_has_real_inputs(monkeypatch):
+    probes = []
+    sounddevice = types.SimpleNamespace(
+        default=types.SimpleNamespace(device=(1, None), hostapi=0),
+        query_hostapis=lambda: [{"name": "MME"}, {"name": "Windows WASAPI"}],
+        query_devices=lambda: [
+            {"name": "Insta360 Link, MME", "max_input_channels": 1, "hostapi": 0},
+            {"name": "Insta360 Link, WASAPI", "max_input_channels": 1, "hostapi": 1},
+            {"name": "Stereo Mix", "max_input_channels": 1, "hostapi": 1},
+        ],
+        check_input_settings=lambda **kwargs: probes.append(kwargs),
+    )
+    monkeypatch.setattr(device_monitor, "sd", sounddevice)
+    monkeypatch.setattr(device_monitor, "HAS_SOUNDDEVICE", True)
+    assert device_monitor._enumerate_microphones()[1:] == [
+        {"deviceId": "Insta360 Link, WASAPI", "label": "Insta360 Link, WASAPI (Default)"}
+    ]
+    assert not probes
+
+
 def test_schedule_refresh_logs_only_new_pending_refresh(monkeypatch):
     monitor = device_monitor.DeviceMonitor(debounce_seconds=1.0)
     logs: list[str] = []

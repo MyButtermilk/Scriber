@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -45,37 +46,39 @@ _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="onnx_stt")
 # Supported Models Configuration
 # =============================================================================
 
-ONNX_MODELS = {
+_NEMO_LANGUAGES = [
+    "bg",
+    "hr",
+    "cs",
+    "da",
+    "nl",
+    "en",
+    "et",
+    "fi",
+    "fr",
+    "de",
+    "el",
+    "hu",
+    "it",
+    "lv",
+    "lt",
+    "mt",
+    "pl",
+    "pt",
+    "ro",
+    "sk",
+    "sl",
+    "es",
+    "sv",
+    "ru",
+    "uk",
+]
+
+ONNX_MODELS: dict[str, dict[str, Any]] = {
     "nemo-canary-1b-v2": {
         "name": "Canary 1B v2",
         "description": "NVIDIA Canary - Best accuracy, multilingual (25 European languages)",
-        "languages": [
-            "bg",
-            "hr",
-            "cs",
-            "da",
-            "nl",
-            "en",
-            "et",
-            "fi",
-            "fr",
-            "de",
-            "el",
-            "hu",
-            "it",
-            "lv",
-            "lt",
-            "mt",
-            "pl",
-            "pt",
-            "ro",
-            "sk",
-            "sl",
-            "es",
-            "sv",
-            "ru",
-            "uk",
-        ],
+        "languages": _NEMO_LANGUAGES.copy(),
         # Approx sizes from HF repo file list (int8 vs full precision)
         "size_mb": 1030,
         "size_mb_by_quantization": {
@@ -90,33 +93,7 @@ ONNX_MODELS = {
     "nemo-parakeet-tdt-0.6b-v3": {
         "name": "Parakeet TDT v3",
         "description": "NVIDIA Parakeet - Fast, 25 European languages incl. German",
-        "languages": [
-            "bg",
-            "hr",
-            "cs",
-            "da",
-            "nl",
-            "en",
-            "et",
-            "fi",
-            "fr",
-            "de",
-            "el",
-            "hu",
-            "it",
-            "lv",
-            "lt",
-            "mt",
-            "pl",
-            "pt",
-            "ro",
-            "sk",
-            "sl",
-            "es",
-            "sv",
-            "ru",
-            "uk",
-        ],
+        "languages": _NEMO_LANGUAGES.copy(),
         # Approx sizes from HF repo file list (int8 vs full precision)
         "size_mb": 670,
         "size_mb_by_quantization": {
@@ -219,41 +196,36 @@ def is_onnx_available() -> bool:
         return False
 
 
+def _nonempty_file(path: Path) -> bool:
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+
 def _directory_has_files(path: Path, filenames: list[str]) -> bool:
-    return (
-        bool(path)
-        and path.exists()
-        and all((path / filename).is_file() and (path / filename).stat().st_size > 0 for filename in filenames)
-    )
+    return all(_nonempty_file(path / name) for name in filenames) if filenames else path.is_dir()
 
 
 def _uses_archive(model_name: str, quantization_label: str) -> bool:
     info = ONNX_MODELS.get(model_name, {})
     if not info.get("load_from_archive"):
         return False
-    quantizations = list(info.get("archive_quantizations") or [])
+    quantizations = info.get("archive_quantizations")
     return not quantizations or quantization_label in quantizations
 
 
 def _uses_snapshot_path(model_name: str, quantization_label: str) -> bool:
     info = ONNX_MODELS.get(model_name, {})
-    return bool(info.get("load_from_snapshot")) or quantization_label in list(
-        info.get("load_from_snapshot_quantizations") or []
+    return bool(info.get("load_from_snapshot")) or quantization_label in (
+        info.get("load_from_snapshot_quantizations") or ()
     )
 
 
-def _archive_model_files(model_name: str, quantization_label: str) -> list[str]:
-    info = ONNX_MODELS.get(model_name, {})
-    return list(info.get("archive_model_files") or [])
-
-
-def _archive_common_files(model_name: str) -> list[str]:
-    info = ONNX_MODELS.get(model_name, {})
-    return list(info.get("archive_common_files") or [])
-
-
 def _archive_required_files(model_name: str, quantization_label: str) -> list[str]:
-    return _archive_model_files(model_name, quantization_label) + _archive_common_files(model_name)
+    info = ONNX_MODELS.get(model_name, {})
+    return [*info.get("archive_model_files", ()), *info.get("archive_common_files", ())]
 
 
 def _archive_extract_dir(model_name: str, quantization_label: str) -> Path:
@@ -368,19 +340,8 @@ def _candidate_cache_dirs() -> list[Path | None]:
         candidates.append(Path(env_home).expanduser() / "hub")
     candidates.append(Path.home() / ".cache" / "huggingface" / "hub")
 
-    # Deduplicate while preserving order
-    seen: set[str] = set()
-    uniq: list[Path] = []
-    for path in candidates:
-        key = str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(path)
-
-    # Filter to existing dirs; add None to allow default cache resolution
-    existing = [p for p in uniq if p.exists()]
-    return [*existing, None]
+    # Keep preference order and let the Hub resolve its own default last.
+    return [path for path in dict.fromkeys(candidates) if path.exists()] + [None]
 
 
 def _resolve_repo_id(model_name: str, quantization_label: str) -> str | None:
@@ -393,45 +354,42 @@ def _build_allow_patterns(model_name: str, quantization_label: str) -> list[str]
     """Build allow_patterns for snapshot_download based on model + quantization."""
     info = ONNX_MODELS.get(model_name, {})
     if _uses_archive(model_name, quantization_label):
-        return [
-            value
-            for value in (
-                info.get("archive"),
-                info.get("manifest"),
-                info.get("sha256_file"),
-            )
-            if value
-        ]
+        return [info[key] for key in ("archive", "manifest", "sha256_file") if info.get(key)]
 
     if quantization_label in (info.get("download_full_snapshot_quantizations") or []):
         return []
 
-    patterns: list[str] = ["config.json", "vocab.txt"]
-
-    if quantization_label == "fp32":
-        if model_name == "nemo-canary-1b-v2":
-            patterns += ["encoder-model.onnx", "decoder-model.onnx", "encoder-model.onnx.data"]
-        elif model_name == "nemo-parakeet-tdt-0.6b-v3":
-            patterns += ["encoder-model.onnx", "decoder_joint-model.onnx", "encoder-model.onnx.data"]
-        elif model_name == "parakeet-primeline":
-            patterns += ["encoder-model.onnx", "decoder_joint-model.onnx"]
-        return patterns
-
+    patterns = ["config.json", "vocab.txt"]
     if model_name == "nemo-canary-1b-v2":
-        patterns += [
-            f"encoder-model*{quantization_label}*.onnx",
-            f"decoder-model*{quantization_label}*.onnx",
-        ]
-    elif model_name == "nemo-parakeet-tdt-0.6b-v3" or model_name == "parakeet-primeline":
-        patterns += [
-            f"encoder-model*{quantization_label}*.onnx",
-            f"decoder_joint-model*{quantization_label}*.onnx",
-        ]
+        decoder = "decoder-model"
+    elif model_name in {"nemo-parakeet-tdt-0.6b-v3", "parakeet-primeline"}:
+        decoder = "decoder_joint-model"
     else:
-        # Fallback: allow full repo if model is unknown
-        patterns = []
+        return patterns if quantization_label == "fp32" else []
 
+    suffix = "" if quantization_label == "fp32" else f"*{quantization_label}*"
+    patterns.extend(f"{name}{suffix}.onnx" for name in ("encoder-model", decoder))
+    if quantization_label == "fp32" and model_name != "parakeet-primeline":
+        patterns.append("encoder-model.onnx.data")
     return patterns
+
+
+def _cached_snapshot(repo_id: str, allow_patterns: list[str]) -> Path | None:
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.utils import LocalEntryNotFoundError
+
+    for cache_dir in _candidate_cache_dirs():
+        try:
+            path = Path(
+                snapshot_download(
+                    repo_id=repo_id, cache_dir=cache_dir, local_files_only=True, allow_patterns=allow_patterns or None
+                )
+            )
+        except LocalEntryNotFoundError:
+            continue
+        if _snapshot_has_required_files(path, allow_patterns):
+            return path
+    return None
 
 
 def _snapshot_model_path(model_name: str, quantization_label: str) -> Path:
@@ -442,6 +400,9 @@ def _snapshot_model_path(model_name: str, quantization_label: str) -> Path:
     if not repo_id:
         raise ValueError(f"Missing repo for model: {model_name}")
     allow_patterns = _build_allow_patterns(model_name, quantization_label)
+    cached = _cached_snapshot(repo_id, allow_patterns)
+    if cached is not None:
+        return cached
     snapshot_path = Path(
         snapshot_download(
             repo_id=repo_id,
@@ -455,14 +416,24 @@ def _snapshot_model_path(model_name: str, quantization_label: str) -> Path:
 
 
 def _snapshot_has_required_files(snapshot_path: Path, allow_patterns: list[str]) -> bool:
-    if not snapshot_path.is_dir():
-        return False
-    relative_files = [
-        path.relative_to(snapshot_path).as_posix()
-        for path in snapshot_path.rglob("*")
-        if path.is_file() and path.stat().st_size > 0
-    ]
-    return all(any(fnmatch(relative_path, pattern) for relative_path in relative_files) for pattern in allow_patterns)
+    # Exact paths need one stat each. Walk only for wildcard names, and
+    # stop once the last required file has been found.
+    missing = set()
+    for pattern in allow_patterns:
+        if any(c in pattern for c in "*?["):
+            missing.add(pattern)
+        elif not _nonempty_file(snapshot_path / pattern):
+            return False
+    if not missing:
+        return bool(allow_patterns) or snapshot_path.is_dir()
+    for path in snapshot_path.rglob("*"):
+        relative = path.relative_to(snapshot_path).as_posix()
+        matches = {pattern for pattern in missing if fnmatch(relative, pattern)}
+        if matches and _nonempty_file(path):
+            missing.difference_update(matches)
+            if not missing:
+                return True
+    return False
 
 
 def _archive_model_path(
@@ -488,35 +459,21 @@ def _archive_model_path(
     if not repo_id:
         raise ValueError(f"Missing repo for model: {model_name}")
 
-    archive_path = Path(
-        hf_hub_download(
-            repo_id=repo_id,
-            filename=archive_name,
-            cache_dir=get_model_cache_dir(),
-            local_files_only=local_files_only,
-        )
-    )
-
     manifest_name = str(info.get("manifest") or "")
     sha256_name = str(info.get("sha256_file") or "")
     if not manifest_name or not sha256_name:
         raise ValueError(f"Archive metadata is incomplete for model: {model_name}")
-    manifest_path = Path(
-        hf_hub_download(
-            repo_id=repo_id,
-            filename=manifest_name,
-            cache_dir=get_model_cache_dir(),
-            local_files_only=local_files_only,
+
+    cache_dir = get_model_cache_dir()
+
+    def fetch(filename: str) -> Path:
+        return Path(
+            hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir, local_files_only=local_files_only)
         )
-    )
-    sha256_path = Path(
-        hf_hub_download(
-            repo_id=repo_id,
-            filename=sha256_name,
-            cache_dir=get_model_cache_dir(),
-            local_files_only=local_files_only,
-        )
-    )
+
+    archive_path = fetch(archive_name)
+    manifest_path = fetch(manifest_name)
+    sha256_path = fetch(sha256_name)
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -640,13 +597,7 @@ def get_download_state(
 
 
 def is_model_downloading(model_name: str, quantization: str | None = None) -> bool:
-    if quantization is not None:
-        return get_download_state(model_name, quantization).get("status") == "downloading"
-    with _download_state_lock:
-        return any(
-            candidate == model_name and state.get("status") == "downloading"
-            for (candidate, _label), state in _download_state.items()
-        )
+    return get_download_state(model_name, quantization).get("status") == "downloading"
 
 
 def get_model_status(model_name: str, quantization: str | None = None) -> dict[str, Any]:
@@ -656,36 +607,21 @@ def get_model_status(model_name: str, quantization: str | None = None) -> dict[s
     progress = state.get("progress")
     message = state.get("message", "")
 
-    if status == "downloading":
+    if status in ("downloading", "error"):
+        default = 0.0 if status == "downloading" else -1.0
         return {
             "downloaded": False,
-            "status": "downloading",
-            "progress": progress if progress is not None else 0.0,
-            "message": message,
-        }
-
-    if status == "error":
-        return {
-            "downloaded": False,
-            "status": "error",
-            "progress": progress if progress is not None else -1.0,
+            "status": status,
+            "progress": default if progress is None else progress,
             "message": message,
         }
 
     downloaded = is_model_downloaded(model_name, quantization=quantization)
-    if downloaded:
-        return {
-            "downloaded": True,
-            "status": "ready",
-            "progress": 100.0,
-            "message": "Ready",
-        }
-
     return {
-        "downloaded": False,
-        "status": "not_downloaded",
-        "progress": 0.0,
-        "message": "Not downloaded",
+        "downloaded": downloaded,
+        "status": "ready" if downloaded else "not_downloaded",
+        "progress": 100.0 if downloaded else 0.0,
+        "message": "Ready" if downloaded else "Not downloaded",
     }
 
 
@@ -705,29 +641,8 @@ def is_model_downloaded(model_name: str, quantization: str | None = None) -> boo
         if _uses_archive(model_name, q_label):
             return _archive_is_extracted(model_name, q_label)
 
-        from huggingface_hub import snapshot_download
-        from huggingface_hub.utils import LocalEntryNotFoundError
-
         repo_id = _resolve_repo_id(model_name, q_label)
-        if not repo_id:
-            return False
-        allow_patterns = _build_allow_patterns(model_name, q_label)
-
-        for cache_dir in _candidate_cache_dirs():
-            try:
-                snapshot_path = Path(
-                    snapshot_download(
-                        repo_id=repo_id,
-                        cache_dir=cache_dir,
-                        local_files_only=True,
-                        allow_patterns=allow_patterns or None,
-                    )
-                )
-                if not allow_patterns or _snapshot_has_required_files(snapshot_path, allow_patterns):
-                    return True
-            except LocalEntryNotFoundError:
-                continue
-        return False
+        return bool(repo_id and _cached_snapshot(repo_id, _build_allow_patterns(model_name, q_label)))
     except Exception as e:
         logger.debug(f"Could not check model cache status: {e}")
         return False
@@ -738,32 +653,120 @@ def get_model_info(model_name: str) -> dict | None:
     return ONNX_MODELS.get(model_name)
 
 
+def model_details(model_id: str, quantization: str | None = None) -> dict[str, Any] | None:
+    """Common public fields for the catalog and single-model status endpoints."""
+    info = get_model_info(model_id)
+    if not info:
+        return None
+    return {
+        "id": model_id,
+        "name": info["name"],
+        "description": info["description"],
+        "languages": info["languages"],
+        "runtime": info.get("runtime", "onnx_asr"),
+        "hfRepo": info.get("hf_repo", ""),
+        "hfRepoByQuantization": info.get("hf_repo_by_quantization", {}),
+        "localDirName": info.get("local_dir_name", ""),
+        "sizeMb": info["size_mb"],
+        "sizeMbByQuantization": info.get("size_mb_by_quantization", {}),
+        "supportedQuantizations": info.get("supported_quantizations", ["int8", "fp32"]),
+        **get_model_status(model_id, quantization=quantization),
+    }
+
+
 def list_available_models(quantization: str | None = None) -> list[dict]:
-    """List all available models with their download status."""
-    models = []
-    for model_id, info in ONNX_MODELS.items():
-        status = get_model_status(model_id, quantization=quantization)
-        models.append(
-            {
-                "id": model_id,
-                "name": info["name"],
-                "description": info["description"],
-                "languages": info["languages"],
-                "runtime": info.get("runtime", "onnx_asr"),
-                "hfRepo": info.get("hf_repo", ""),
-                "hfRepoByQuantization": info.get("hf_repo_by_quantization", {}),
-                "localDirName": info.get("local_dir_name", ""),
-                "sizeMb": info["size_mb"],
-                "sizeMbByQuantization": info.get("size_mb_by_quantization", {}),
-                "supportedQuantizations": info.get("supported_quantizations", ["int8", "fp32"]),
-                "supportsTimestamps": info["supports_timestamps"],
-                "downloaded": status["downloaded"],
-                "status": status["status"],
-                "progress": status["progress"],
-                "message": status["message"],
-            }
+    return [
+        {**details, "supportsTimestamps": info["supports_timestamps"]}
+        for model_id, info in ONNX_MODELS.items()
+        if (details := model_details(model_id, quantization)) is not None
+    ]
+
+
+def _download_model_files(
+    repo_id: str,
+    cache_dir: Path,
+    allow_patterns: list[str],
+    progress: Callable[[float, str], None],
+) -> None:
+    """Report one transfer's progress without replacing the Hub's global progress classes."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub.utils import LocalEntryNotFoundError
+    from huggingface_hub.utils.tqdm import tqdm
+
+    files = _list_repo_files(repo_id, allow_patterns)
+    if not files:
+        # Metadata can be unavailable even when the Hub can resolve a snapshot.
+        class FileCountProgress(tqdm):
+            def __init__(self, *args, **kwargs):
+                self.count_files = kwargs.get("unit") != "B"
+                kwargs["disable"] = True
+                super().__init__(*args, **kwargs)
+
+            def update(self, n=1):
+                if self.count_files and self.total:
+                    with self.get_lock():
+                        self.n += n or 0
+                        progress(min(99.9, 100 * self.n / self.total), f"Downloading files {self.n}/{self.total}...")
+
+            def __iter__(self):
+                # Older thread maps wrap an iterable, newer ones call update on completion.
+                for item in super().__iter__():
+                    self.update()
+                    yield item
+
+        local = Path(
+            snapshot_download(
+                repo_id=repo_id,
+                cache_dir=cache_dir,
+                allow_patterns=allow_patterns or None,
+                tqdm_class=FileCountProgress,
+            )
         )
-    return models
+        if not _snapshot_has_required_files(local, allow_patterns):
+            raise FileNotFoundError("Downloaded snapshot is incomplete")
+        return
+
+    total = sum(item["size"] for item in files)
+    completed = 0
+    last_emit = 0.0
+
+    def report_bytes(current: int, *, force: bool = False) -> None:
+        nonlocal last_emit
+        now = time.monotonic()
+        if not total or (not force and now - last_emit < 0.25):
+            return
+        last_emit = now
+        progress(
+            min(99.9, 100 * current / total),
+            f"Downloading {filename} ({_format_bytes(current)}/{_format_bytes(total)})",
+        )
+
+    class ByteProgress(tqdm):
+        def __init__(self, *args, **kwargs):
+            kwargs["disable"] = True
+            super().__init__(*args, **kwargs)
+
+        def update(self, n=1):
+            self.n += n or 0
+            report_bytes(completed + int(self.n))
+
+    for count, item in enumerate(files, start=1):
+        filename = item["filename"]
+        try:
+            local = Path(
+                hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir, local_files_only=True)
+            )
+        except LocalEntryNotFoundError:
+            local = Path(
+                hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir, tqdm_class=ByteProgress)
+            )
+        if not _nonempty_file(local):
+            raise FileNotFoundError(f"Missing file in downloaded model: {filename}")
+        completed += item["size"]
+        if total:
+            report_bytes(completed, force=True)
+        else:
+            progress(min(99.9, 100 * count / len(files)), f"Downloading files {count}/{len(files)}...")
 
 
 async def download_model(
@@ -797,14 +800,15 @@ async def download_model(
         )
         raise ValueError(f"Quantization not supported: {q_label}")
 
-    loop = asyncio.get_running_loop()
-    downloaded = await loop.run_in_executor(
-        _executor,
-        lambda: is_model_downloaded(model_name, quantization=q_label),
-    )
-    if downloaded:
+    def already_downloaded() -> bool:
+        if not is_model_downloaded(model_name, quantization=q_label):
+            return False
         _set_download_state(model_name, "ready", 100.0, "Already downloaded", quantization=q_label)
         _notify_download_progress(on_progress, 100.0, "Already downloaded")
+        return True
+
+    loop = asyncio.get_running_loop()
+    if await loop.run_in_executor(_executor, already_downloaded):
         return True
 
     repo_id = _resolve_repo_id(model_name, q_label)
@@ -828,188 +832,22 @@ async def download_model(
         }
     _notify_download_progress(on_progress, 0.0, start_msg)
 
+    def progress(percent: float, message: str) -> None:
+        _set_download_state(model_name, "downloading", percent, message, quantization=q_label)
+        _notify_download_progress(on_progress, percent, message)
+
     def _download():
         with _download_lock:
             try:
                 # A second request may have passed the optimistic checks while
                 # another worker owned the lock. Re-check after serialization.
-                if is_model_downloaded(model_name, quantization=q_label):
-                    _set_download_state(model_name, "ready", 100.0, "Already downloaded", quantization=q_label)
-                    _notify_download_progress(on_progress, 100.0, "Already downloaded")
+                if already_downloaded():
                     return True
-
-                import importlib
-
-                from huggingface_hub import hf_hub_download, snapshot_download
-                from huggingface_hub.utils import LocalEntryNotFoundError
-                from tqdm import tqdm
-
                 cache_dir = get_model_cache_dir()
-                _set_download_state(model_name, "downloading", 0.0, start_msg, quantization=q_label)
-
-                logger.info(f"Downloading ONNX model: {model_name} from {repo_id}")
-
-                files = _list_repo_files(repo_id, allow_patterns)
-                if not files:
-                    # Fallback to snapshot_download with file-count progress
-                    def _make_tqdm(on_progress_cb):
-                        class ProgressTqdm(tqdm):
-                            def __init__(self, *args, **kwargs):
-                                kwargs.setdefault("disable", True)
-                                super().__init__(*args, **kwargs)
-
-                            def update(self, n=1):
-                                result = super().update(n)
-                                if on_progress_cb and self.total:
-                                    percent = min(100.0, (self.n / self.total) * 100.0)
-                                    message = f"Downloading files {self.n}/{self.total}..."
-                                    _set_download_state(
-                                        model_name,
-                                        "downloading",
-                                        percent,
-                                        message,
-                                        quantization=q_label,
-                                    )
-                                    on_progress_cb(percent, message)
-                                return result
-
-                            def close(self):
-                                super().close()
-
-                        return ProgressTqdm
-
-                    local_dir = snapshot_download(
-                        repo_id=repo_id,
-                        cache_dir=cache_dir,
-                        resume_download=True,
-                        allow_patterns=allow_patterns or None,
-                        tqdm_class=_make_tqdm(on_progress),
-                    )
-
-                    if _uses_archive(model_name, q_label):
-                        prepare_msg = "Preparing local model package..."
-                        _set_download_state(
-                            model_name,
-                            "downloading",
-                            99.9,
-                            prepare_msg,
-                            quantization=q_label,
-                        )
-                        _notify_download_progress(on_progress, 99.9, prepare_msg)
-                        _archive_model_path(model_name, q_label, local_files_only=True)
-
-                    _set_download_state(model_name, "ready", 100.0, "Download complete", quantization=q_label)
-                    _notify_download_progress(on_progress, 100.0, "Download complete!")
-
-                    logger.info(f"Model downloaded to: {local_dir}")
-                    return True
-
-                total_bytes = sum(entry.get("size", 0) or 0 for entry in files)
-                downloaded_bytes = 0
-                downloaded_files = 0
-                last_emit = 0.0
-                current_file = ""
-
-                def _emit(force: bool = False) -> None:
-                    nonlocal last_emit
-                    now = time.monotonic()
-                    if not force and (now - last_emit) < 0.25:
-                        return
-                    last_emit = now
-                    if total_bytes > 0:
-                        percent = min(99.9, (downloaded_bytes / total_bytes) * 100.0)
-                        message = f"Downloading {current_file} ({_format_bytes(downloaded_bytes)}/{_format_bytes(total_bytes)})"
-                    else:
-                        total_files = max(len(files), 1)
-                        percent = min(99.9, (downloaded_files / total_files) * 100.0)
-                        message = f"Downloading files {downloaded_files}/{total_files}..."
-                    _set_download_state(
-                        model_name,
-                        "downloading",
-                        percent,
-                        message,
-                        quantization=q_label,
-                    )
-                    _notify_download_progress(on_progress, percent, message)
-
-                def _add_bytes(delta: int) -> None:
-                    nonlocal downloaded_bytes
-                    if delta <= 0:
-                        return
-                    downloaded_bytes += delta
-                    _emit()
-
-                hf_utils = importlib.import_module("huggingface_hub.utils")
-                hf_utils_tqdm = importlib.import_module("huggingface_hub.utils.tqdm")
-                hf_file_download = importlib.import_module("huggingface_hub.file_download")
-                prev_tqdm = hf_utils_tqdm.tqdm
-
-                class ProgressTqdm(prev_tqdm):
-                    def __init__(self, *args, **kwargs):
-                        initial = int(kwargs.get("initial") or 0)
-                        super().__init__(*args, **kwargs)
-                        if initial:
-                            _add_bytes(initial)
-
-                    def update(self, n=1):
-                        if n:
-                            _add_bytes(int(n))
-                        return super().update(n)
-
-                hf_utils.tqdm = ProgressTqdm
-                hf_utils_tqdm.tqdm = ProgressTqdm
-                hf_file_download.tqdm = ProgressTqdm
-
-                try:
-                    for entry in files:
-                        filename = entry.get("filename", "")
-                        current_file = filename
-                        size = int(entry.get("size", 0) or 0)
-
-                        cached = False
-                        try:
-                            local = hf_hub_download(
-                                repo_id=repo_id,
-                                filename=filename,
-                                cache_dir=cache_dir,
-                                local_files_only=True,
-                            )
-                            if local and Path(local).exists():
-                                cached = True
-                        except LocalEntryNotFoundError:
-                            cached = False
-
-                        if cached:
-                            downloaded_files += 1
-                            if size:
-                                downloaded_bytes += size
-                            _emit(force=True)
-                            continue
-
-                        hf_hub_download(
-                            repo_id=repo_id,
-                            filename=filename,
-                            cache_dir=cache_dir,
-                            local_files_only=False,
-                        )
-                        downloaded_files += 1
-                        _emit(force=True)
-
-                finally:
-                    hf_utils.tqdm = prev_tqdm
-                    hf_utils_tqdm.tqdm = prev_tqdm
-                    hf_file_download.tqdm = prev_tqdm
-
+                logger.info("Downloading ONNX model: {} from {}", model_name, repo_id)
+                _download_model_files(repo_id, cache_dir, allow_patterns, progress)
                 if _uses_archive(model_name, q_label):
-                    prepare_msg = "Preparing local model package..."
-                    _set_download_state(
-                        model_name,
-                        "downloading",
-                        99.9,
-                        prepare_msg,
-                        quantization=q_label,
-                    )
-                    _notify_download_progress(on_progress, 99.9, prepare_msg)
+                    progress(99.9, "Preparing local model package...")
                     _archive_model_path(model_name, q_label, local_files_only=True)
 
                 _set_download_state(model_name, "ready", 100.0, "Download complete", quantization=q_label)
@@ -1043,7 +881,15 @@ def load_model(
         return _load_model_impl(model_name, quantization, use_vad)
 
 
+def _session_key(model_name: str, quantization_label: str, use_vad: bool) -> str:
+    return f"{model_name}_{quantization_label}_{use_vad}"
+
+
 def _preload_downloaded_model(model_name: str, quantization: str, use_vad: bool) -> bool:
+    _, label = _normalize_quantization(quantization)
+    with _model_load_lock:
+        if _session_key(model_name, label, use_vad) in _model_cache:
+            return True
     # A preload must never start a multi-GB download behind the user's back.
     if not is_model_downloaded(model_name, quantization):
         return False
@@ -1096,7 +942,7 @@ def _load_model_impl(
     if model_name not in ONNX_MODELS:
         raise ValueError(f"Unknown ONNX model: {model_name}")
     quantization_onnx, q_label = _normalize_quantization(quantization)
-    cache_key = f"{model_name}_{q_label}_{use_vad}"
+    cache_key = _session_key(model_name, q_label, use_vad)
     if cache_key in _model_cache:
         logger.debug(f"Returning cached model: {cache_key}")
         return _model_cache[cache_key]
@@ -1186,40 +1032,37 @@ def _recognition_result_to_text(result: Any) -> str:
         iterator = iter(result)
     except TypeError:
         return direct
-    segments = [_result_to_text(segment).strip() for segment in iterator]
-    return " ".join(segment for segment in segments if segment)
+    segments = (_result_to_text(segment).strip() for segment in iterator)
+    return " ".join(filter(None, segments))
 
 
-def _audio_bytes_to_float32(audio_bytes: bytes, sample_rate: int) -> tuple[Any, int]:
+def _audio_bytes_to_float32(audio_bytes: bytes, sample_rate: int, channels: int = 1) -> tuple[Any, int]:
+    """Decode raw PCM16 or integer WAV into normalized mono model input."""
     import numpy as np
 
-    sr = sample_rate
-    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
-        try:
-            with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
-                sr = wav.getframerate()
-                channels = wav.getnchannels()
-                sampwidth = wav.getsampwidth()
-                frames = wav.readframes(wav.getnframes())
-            if sampwidth == 1:
-                audio = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-            elif sampwidth == 2:
-                audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-            elif sampwidth == 4:
-                audio = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
-            else:
-                audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    width = 2
+    if audio_bytes.startswith(b"RIFF") and audio_bytes[8:12] == b"WAVE":
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
+            sample_rate, channels, width = wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
+            audio_bytes = wav.readframes(wav.getnframes())
 
-            if channels > 1:
-                audio = audio.reshape(-1, channels).mean(axis=1)
-            return audio, sr
-        except Exception as exc:
-            logger.warning(f"Failed to decode WAV bytes ({exc}); falling back to raw PCM parsing")
-
-    try:
-        return np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0, sr
-    except Exception:
-        return np.frombuffer(audio_bytes, dtype=np.float32), sr
+    if width == 3:
+        # Place the 24 signed bits in the high bytes of a little-endian int32.
+        packed = np.frombuffer(audio_bytes, dtype=np.uint8).reshape(-1, 3)
+        padded = np.empty((len(packed), 4), dtype=np.uint8)
+        padded[:, 0] = 0
+        padded[:, 1:] = packed
+        pcm = padded.view("<i4").ravel()
+        width = 4
+    else:
+        pcm = np.frombuffer(audio_bytes, dtype={1: "u1", 2: "<i2", 4: "<i4"}[width])
+    audio = pcm.astype(np.float32)
+    if width == 1:
+        audio -= 128
+    audio /= 1 << (8 * width - 1)
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    return audio, sample_rate
 
 
 def _is_riff_wave_file(path: Path) -> bool:
@@ -1267,6 +1110,15 @@ async def _prepare_onnx_audio_path(audio_path: str | Path) -> tuple[Path, Path |
         raise
 
 
+async def _recognition_model(
+    model_name: str, quantization: str, use_vad: bool, language: str
+) -> tuple[Any, str | None]:
+    loop = asyncio.get_running_loop()
+    model = await asyncio.shield(loop.run_in_executor(_executor, load_model, model_name, quantization, use_vad))
+    accepts_language = ONNX_MODELS.get(model_name, {}).get("supports_language_param")
+    return model, language if accepts_language and language != "auto" else None
+
+
 async def transcribe_audio(
     audio_path: str,
     model_name: str = DEFAULT_MODEL,
@@ -1298,24 +1150,12 @@ async def transcribe_audio(
 
     loop = asyncio.get_running_loop()
     try:
-        model = await asyncio.shield(
-            loop.run_in_executor(
-                _executor,
-                load_model,
-                model_name,
-                quantization,
-                use_vad,
-            )
-        )
-        model_info = ONNX_MODELS.get(model_name, {})
+        model, lang_param = await _recognition_model(model_name, quantization, use_vad, language)
 
         _notify_transcription_progress(on_progress, "Transcribing...")
 
         def _transcribe():
             try:
-                lang_param = None
-                if model_info.get("supports_language_param") and language != "auto":
-                    lang_param = language
                 result = model.recognize(str(prepared_path), language=lang_param)
                 return _recognition_result_to_text(result)
             finally:
@@ -1344,39 +1184,14 @@ async def transcribe_audio_bytes(
     language: str = "auto",
     quantization: str = "int8",
     use_vad: bool = False,
+    channels: int = 1,
 ) -> str:
-    """
-    Transcribe audio from bytes (PCM float32 or int16).
-
-    Args:
-        audio_bytes: Raw audio data
-        sample_rate: Sample rate of the audio
-        model_name: ONNX model to use
-        language: Language code or "auto"
-        quantization: Model quantization level
-
-    Returns:
-        Transcribed text
-    """
+    """Recognize raw interleaved PCM16 or a self-describing integer WAV."""
     loop = asyncio.get_running_loop()
-    model = await asyncio.shield(
-        loop.run_in_executor(
-            _executor,
-            load_model,
-            model_name,
-            quantization,
-            use_vad,
-        )
-    )
-    model_info = ONNX_MODELS.get(model_name, {})
+    model, lang_param = await _recognition_model(model_name, quantization, use_vad, language)
 
     def _transcribe():
-        audio, sr = _audio_bytes_to_float32(audio_bytes, sample_rate)
-
-        # Determine language parameter
-        lang_param = None
-        if model_info.get("supports_language_param") and language != "auto":
-            lang_param = language
+        audio, sr = _audio_bytes_to_float32(audio_bytes, sample_rate, channels)
 
         result = model.recognize(audio, sample_rate=sr, language=lang_param)
         return _recognition_result_to_text(result)

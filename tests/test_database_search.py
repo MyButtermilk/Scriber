@@ -597,6 +597,56 @@ def test_metadata_page_order_is_stable_when_timestamps_match(monkeypatch, tmp_pa
         database._close_all_connections()
 
 
+def test_transcript_views_share_fields_without_loading_bodies_in_history(monkeypatch, tmp_path):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    try:
+        database.init_database()
+        record = _summary_record("history", "<p>Unique body</p>", "html")
+        record.update(
+            sourceUrl="https://example.org",
+            channel="Scriber",
+            thumbnailUrl="cover",
+            step="Completed",
+            preview="Short preview",
+            summaryStatus="failed",
+            summaryError="timeout",
+            summaryUpdatedAt="yesterday",
+        )
+        database.save_transcript(record)
+        assert database.load_all_transcripts() == [record]
+        assert database.get_transcript(record["id"]) == record
+        meta = {**record, "content": "", "summary": "", "_previewText": record["preview"]}
+        assert database.load_transcript_metadata_page()["items"] == [meta]
+        del meta["preview"]
+        assert database.load_transcript_metadata() == [meta]
+        assert database.search_transcript_metadata("Unique")["items"] == [meta]
+    finally:
+        database._close_all_connections()
+
+
+@pytest.mark.parametrize("query", ["needle", "%"])
+def test_search_skips_second_pass_only_when_page_proves_total(monkeypatch, tmp_path, query):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    try:
+        database.init_database()
+        for i in range(3):
+            database.save_transcript(_summary_record(str(i), "needle 50%", "markdown"))
+        statements = []
+        database._get_connection().set_trace_callback(statements.append)
+        last = database.search_transcript_metadata(query, limit=2, offset=2)
+        assert last["total"] == 3 and not last["hasMore"] and len(last["items"]) == 1
+        assert not any("SELECT COUNT(*)" in sql.upper() for sql in statements)
+        assert database.search_transcript_metadata(query, limit=2, offset=0)["hasMore"]
+        for offset, limit in [(0, 0), (3, 5), (10, 5)]:
+            page = database.search_transcript_metadata(query, offset=offset, limit=limit)
+            assert page["total"] == 3 and page["items"] == []
+            assert page["hasMore"] == (offset < 3)
+    finally:
+        database._close_all_connections()
+
+
 def test_existing_transcript_ids_chunks_large_input(monkeypatch, tmp_path):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")

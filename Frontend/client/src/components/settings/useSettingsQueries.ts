@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useToast } from "@/hooks/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { apiRequest, OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } from "@/lib/queryClient";
+import { apiJson } from "@/lib/api-json";
+import { OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } from "@/lib/queryClient";
 import { refreshAllMeetingSpeakerIdentityCaches } from "@/lib/meeting-cache";
 import { useI18n } from "@/i18n";
 import type {
@@ -26,46 +28,28 @@ async function fetchSettingsJson<T>(path: string, errorLabel: string, signal?: A
   return response.json() as Promise<T>;
 }
 
-export interface SettingsQueriesParams {
-  voiceEnrollmentOpen: boolean;
-  voiceEnrollmentName: string;
-  voiceEnrollmentDevice: string;
-  mergeTargetProfileId: string;
-  mergeSourceProfileId: string;
-  setSpeakerProfilePendingDelete: (value: { id: string; name: string } | null) => void;
-  setEditingSpeakerProfileId: (value: string) => void;
-  setSpeakerProfileName: (value: string) => void;
-  setVoiceEnrollmentResult: (value: SpeakerEnrollmentResponse | null) => void;
-  setVoiceEnrollmentProgress: (value: number) => void;
-  setVoiceEnrollmentStage: (value: "idle" | "preparing" | "recording" | "processing" | "success" | "error") => void;
-  setVoiceEnrollmentStartedAt: (value: number | null) => void;
-  setMergeTargetProfileId: (value: string) => void;
-  setMergeSourceProfileId: (value: string) => void;
-  setOutlookDisconnectOpen: (value: boolean) => void;
-}
-
-export function useSettingsQueries(params: SettingsQueriesParams) {
+export function useSettingsQueries() {
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
-  const { toast } = useToast();
-  const {
-    voiceEnrollmentOpen,
-    voiceEnrollmentName,
-    voiceEnrollmentDevice,
-    mergeTargetProfileId,
-    mergeSourceProfileId,
-    setSpeakerProfilePendingDelete,
-    setEditingSpeakerProfileId,
-    setSpeakerProfileName,
-    setVoiceEnrollmentResult,
-    setVoiceEnrollmentProgress,
-    setVoiceEnrollmentStage,
-    setVoiceEnrollmentStartedAt,
-    setMergeTargetProfileId,
-    setMergeSourceProfileId,
-    setOutlookDisconnectOpen,
-  } = params;
+  const [mergeTargetProfileId, setMergeTargetProfileId] = useState("");
+  const [mergeSourceProfileId, setMergeSourceProfileId] = useState("");
+  const [editingSpeakerProfileId, setEditingSpeakerProfileId] = useState("");
+  const [speakerProfileName, setSpeakerProfileName] = useState("");
+  const [speakerProfilePendingDelete, setSpeakerProfilePendingDelete] = useState<{ id: string; name: string } | null>(
+    null,
+  );
+  const [outlookDisconnectOpen, setOutlookDisconnectOpen] = useState(false);
+  const [voiceEnrollmentOpen, setVoiceEnrollmentOpen] = useState(false);
+  const [voiceEnrollmentName, setVoiceEnrollmentName] = useState("");
+  const [voiceEnrollmentDevice, setVoiceEnrollmentDevice] = useState(DEFAULT_VOICE_ENROLLMENT_DEVICE);
 
+  function showError(title: string, error: Error) {
+    toast({
+      title,
+      description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
+      variant: "destructive",
+    });
+  }
   const speakerProfilesQuery = useQuery<SpeakerProfilesResponse>({
     queryKey: ["/api/meetings/speaker-profiles"],
     queryFn: ({ signal }) => fetchSettingsJson("/api/meetings/speaker-profiles", "Saved speakers unavailable", signal),
@@ -92,21 +76,10 @@ export function useSettingsQueries(params: SettingsQueriesParams) {
   });
 
   const speakerProfileMutation = useMutation({
-    mutationFn: async ({
-      action,
-      id,
-      displayName,
-    }: {
-      action: "rename" | "delete";
-      id: string;
-      displayName?: string;
-    }) => {
-      const response =
-        action === "delete"
-          ? await apiRequest("DELETE", `/api/meetings/speaker-profiles/${id}`)
-          : await apiRequest("PATCH", `/api/meetings/speaker-profiles/${id}`, { displayName });
-      return response.json();
-    },
+    mutationFn: ({ action, id, displayName }: { action: "rename" | "delete"; id: string; displayName?: string }) =>
+      action === "delete"
+        ? apiJson("DELETE", `/api/meetings/speaker-profiles/${id}`)
+        : apiJson("PATCH", `/api/meetings/speaker-profiles/${id}`, { displayName }),
     onSuccess: (_result, variables) => {
       setSpeakerProfilePendingDelete(null);
       setEditingSpeakerProfileId("");
@@ -114,19 +87,11 @@ export function useSettingsQueries(params: SettingsQueriesParams) {
       void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
       toast({ title: variables.action === "delete" ? t("Saved speaker deleted") : t("Speaker name saved") });
     },
-    onError: (error) =>
-      toast({
-        title: t("Saved speaker could not be updated"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        variant: "destructive",
-      }),
+    onError: (error) => showError(t("Saved speaker could not be updated"), error),
   });
 
   const speakerModelMutation = useMutation({
-    mutationFn: async () => {
-      const response = await apiRequest("POST", "/api/meetings/speaker-model");
-      return response.json() as Promise<SpeakerModelStatus>;
-    },
+    mutationFn: () => apiJson<SpeakerModelStatus>("POST", "/api/meetings/speaker-model"),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-model"] });
       void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
@@ -135,83 +100,63 @@ export function useSettingsQueries(params: SettingsQueriesParams) {
         description: t("Scriber can now recognize familiar speakers in new meetings."),
       });
     },
-    onError: (error) =>
-      toast({
-        title: t("Voice recognition download failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        variant: "destructive",
-      }),
+    onError: (error) => showError(t("Voice recognition download failed"), error),
   });
 
   const voiceEnrollmentMutation = useMutation({
-    mutationFn: async () => {
-      const response = await apiRequest("POST", "/api/meetings/speaker-profiles/enroll", {
+    mutationFn: () =>
+      apiJson<SpeakerEnrollmentResponse>("POST", "/api/meetings/speaker-profiles/enroll", {
         displayName: voiceEnrollmentName.trim(),
         durationMs: VOICE_ENROLLMENT_DURATION_MS,
         microphoneNativeEndpointIdHash:
           voiceEnrollmentDevice === DEFAULT_VOICE_ENROLLMENT_DEVICE ? "" : voiceEnrollmentDevice,
-      });
-      return response.json() as Promise<SpeakerEnrollmentResponse>;
-    },
-    onMutate: () => {
-      setVoiceEnrollmentResult(null);
-      setVoiceEnrollmentProgress(3);
-      setVoiceEnrollmentStage("preparing");
-      setVoiceEnrollmentStartedAt(Date.now());
-    },
+      }),
     onSuccess: (result) => {
-      setVoiceEnrollmentStartedAt(null);
-      setVoiceEnrollmentProgress(100);
-      setVoiceEnrollmentStage("success");
-      setVoiceEnrollmentResult(result);
       void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
       toast({
         title: t("{{name}} is ready", { name: result.profile.displayName }),
         description: t("Scriber can match this voice in future meetings."),
       });
     },
-    onError: () => {
-      setVoiceEnrollmentStartedAt(null);
-      setVoiceEnrollmentProgress(0);
-      setVoiceEnrollmentStage("error");
-    },
   });
 
+  function handleVoiceEnrollmentOpenChange(open: boolean) {
+    if (voiceEnrollmentMutation.isPending) return;
+    setVoiceEnrollmentOpen(open);
+    if (open) {
+      setVoiceEnrollmentName("");
+      setVoiceEnrollmentDevice(DEFAULT_VOICE_ENROLLMENT_DEVICE);
+      voiceEnrollmentMutation.reset();
+    }
+  }
+
   const mergeProfilesMutation = useMutation({
-    mutationFn: async () => {
-      const response = await apiRequest("POST", "/api/meetings/speaker-profiles/merge", {
+    mutationFn: () =>
+      apiJson<{ targetProfileId: string; mergedProfileId: string }>("POST", "/api/meetings/speaker-profiles/merge", {
         targetProfileId: mergeTargetProfileId,
         sourceProfileId: mergeSourceProfileId,
-      });
-      return response.json() as Promise<{ targetProfileId: string; mergedProfileId: string }>;
-    },
+      }),
     onSuccess: async (payload) => {
       setMergeTargetProfileId(payload.targetProfileId);
       setMergeSourceProfileId("");
       await refreshAllMeetingSpeakerIdentityCaches(queryClient);
       toast({ title: t("Duplicate speakers merged") });
     },
-    onError: (error) =>
-      toast({
-        title: t("Speakers could not be merged"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        variant: "destructive",
-      }),
+    onError: (error) => showError(t("Speakers could not be merged"), error),
   });
 
   const outlookMutation = useMutation({
-    mutationFn: async (action: "connect" | "sync" | "disconnect") => {
-      const response =
-        action === "disconnect"
-          ? await apiRequest("DELETE", "/api/calendar/outlook")
-          : await apiRequest(
-              "POST",
-              `/api/calendar/outlook/${action}`,
-              action === "connect" ? { openBrowser: true } : undefined,
-              action === "sync" ? { timeoutMs: OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } : undefined,
-            );
-      return response.json() as Promise<OutlookCalendarSyncResponse | Record<string, unknown>>;
-    },
+    mutationFn: (
+      action: "connect" | "sync" | "disconnect",
+    ): Promise<OutlookCalendarSyncResponse | Record<string, unknown>> =>
+      action === "disconnect"
+        ? apiJson("DELETE", "/api/calendar/outlook")
+        : apiJson(
+            "POST",
+            `/api/calendar/outlook/${action}`,
+            action === "connect" ? { openBrowser: true } : undefined,
+            action === "sync" ? { timeoutMs: OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } : undefined,
+          ),
     onSuccess: (_result, action) => {
       if (action === "sync") {
         void queryClient.refetchQueries({
@@ -236,33 +181,40 @@ export function useSettingsQueries(params: SettingsQueriesParams) {
     },
     onError: (error) => {
       void queryClient.invalidateQueries({ queryKey: ["/api/calendar/outlook/status"], exact: true });
-      toast({
-        title: t("Outlook action failed"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        variant: "destructive",
-      });
+      showError(t("Outlook action failed"), error);
     },
   });
 
   const outlookCalendarMutation = useMutation({
-    mutationFn: async (calendarId: string) => {
-      const response = await apiRequest("POST", "/api/calendar/outlook/calendar", { calendarId });
-      return response.json() as Promise<OutlookCalendarStatus>;
-    },
+    mutationFn: (calendarId: string) =>
+      apiJson<OutlookCalendarStatus>("POST", "/api/calendar/outlook/calendar", { calendarId }),
     onSuccess: (status) => {
       queryClient.setQueryData(["/api/calendar/outlook/status"], status);
       void queryClient.invalidateQueries({ queryKey: ["/api/calendar/outlook/events"] });
       toast({ title: t("Outlook calendar selection saved") });
     },
-    onError: (error) =>
-      toast({
-        title: t("Outlook calendar could not be selected"),
-        description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
-        variant: "destructive",
-      }),
+    onError: (error) => showError(t("Outlook calendar could not be selected"), error),
   });
 
   return {
+    mergeTargetProfileId,
+    setMergeTargetProfileId,
+    mergeSourceProfileId,
+    setMergeSourceProfileId,
+    editingSpeakerProfileId,
+    setEditingSpeakerProfileId,
+    speakerProfileName,
+    setSpeakerProfileName,
+    speakerProfilePendingDelete,
+    setSpeakerProfilePendingDelete,
+    outlookDisconnectOpen,
+    setOutlookDisconnectOpen,
+    voiceEnrollmentOpen,
+    handleVoiceEnrollmentOpenChange,
+    voiceEnrollmentName,
+    setVoiceEnrollmentName,
+    voiceEnrollmentDevice,
+    setVoiceEnrollmentDevice,
     speakerProfilesQuery,
     voiceEnrollmentDevicesQuery,
     meetingProfilesQuery,

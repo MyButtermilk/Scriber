@@ -739,35 +739,22 @@ class _WebApiRuntimeDiagnosticsMixin:
         return transcript_id in self._deleted_transcript_ids
 
     async def transcript_view(self, transcript_id: str) -> TranscriptView | None:
-        """Read a transcript through the live record or its durable row.
-
-        ``get_transcript`` also warms lazily loaded content, so it runs first
-        and the in-memory record is preferred afterwards when both exist.
-        """
-
-        stored = await self.get_transcript(transcript_id)
-        record = self._get_history_record(transcript_id)
-        if record is None and not isinstance(stored, dict):
+        """Read content for exports, summaries and podcasts without loading UI-only job details."""
+        source = await self._read_transcript_source(transcript_id)
+        if source is None:
             return None
-
-        def field(attribute: str, key: str, default: str = "") -> str:
-            if record is not None:
-                return str(getattr(record, attribute, default) or default)
-            assert isinstance(stored, dict)
-            return str(stored.get(key, default) or default)
-
-        content = record.content_text() if record is not None else str((stored or {}).get("content", "") or "")
+        record = self._record_from_persisted_data(source) if isinstance(source, dict) else source
         return TranscriptView(
             id=transcript_id,
-            title=field("title", "title"),
-            content=content,
-            summary=field("summary", "summary"),
-            summary_format=field("summary_format", "summaryFormat", "markdown") or "markdown",
-            summary_status=field("summary_status", "summaryStatus", "idle"),
+            title=record.title,
+            content=record.content_text(),
+            summary=record.summary,
+            summary_format=record.summary_format or "markdown",
+            summary_status=record.summary_status or "idle",
             summary_running=self._summary_running(transcript_id),
-            status=field("status", "status"),
-            date=field("date", "date"),
-            duration=field("duration", "duration"),
+            status=record.status,
+            date=record.date,
+            duration=record.duration,
         )
 
     def get_state(self) -> dict[str, Any]:

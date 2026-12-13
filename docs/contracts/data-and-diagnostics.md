@@ -2,6 +2,9 @@
 
 - Runtime data belongs under `SCRIBER_DATA_DIR`, not the install directory.
 - Legacy runtime data migration must not overwrite existing app-data files.
+- Worker-local SQLite stores use `ThreadLocalSQLiteStore`. Protect the
+  full transaction against concurrent shutdown. Closing a store retires
+  cached connections on all worker threads, including idle ones.
 - Explicit Voice Library enrollment must use the existing private
   `audioCaptureStart`/`audioCaptureStop` Rust/WASAPI path under the shared
   native-audio admission lease. Capture mono 16 kHz PCM into a short bounded
@@ -161,7 +164,10 @@
   source-media duration into StageResult evidence for source-free recovery.
   Older completed attempts may promote only a placeholder duration through the
   artifact store after revalidating the exact attempt and canonical head; never
-  rewrite content or a non-placeholder duration there.
+  rewrite content or a non-placeholder duration there. A newly inserted
+  provider result can reuse the validated units and detached evidence
+  already written. Reloaded results still require validation, including
+  checksums and binding to the frozen route on recovery.
   Each canonical segment has stable identity, integer-millisecond start/end,
   timing and speaker origin, and alignment quality. New citations bind both
   artifact id and stable segment id.
@@ -373,8 +379,10 @@
   completion bound to the original recording during overlapping finalization.
   The paste callback measures return from injection. A separate observer is
   required to measure when text actually appears in the target application.
-  Live Mic failures retain bounded exception types and code-only stack/cause
-  locations plus content-free native startup counters and durations. Keep this
+  Live Mic failures, terminal File and YouTube errors and unexpected Meeting
+  resume or recovery failures retain bounded exception types and code-only
+  stack/cause locations in the original failure event. Live Mic also records
+  content-free native startup counters and durations. Keep this
   metadata visible through the Debug Console projection; never include exception
   messages, frame locals, source lines, device identities, or absolute paths.
   Diagnostic collection is best effort and must not prevent failure delivery or

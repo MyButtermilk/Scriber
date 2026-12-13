@@ -7,8 +7,9 @@ import contextlib
 import os
 import sys
 import tempfile
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import AsyncIterator, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import aiohttp
 from loguru import logger
@@ -34,15 +35,34 @@ from src.core.provider_audio_formats import (
 from src.core.provider_errors import provider_transport_error
 from src.pipeline_processors import (
     TranscriptionCallbackProcessor,
+    _delete_soniox_resources,
     _FileCommitFlushFrame,
     _FileCommitSegmenter,
     _FileProviderErrorProcessor,
     _format_speaker_transcript_tokens,
     _provider_commit_results,
     _ProviderIngressDrainProcessor,
+    _raise_soniox_status,
+    _soniox_transcription_request,
 )
 from src.soniox_region import soniox_rest_api_base_url
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from src.data.transcription_part_store import DurableTranscriptionCheckpoint
+
+_DIRECT_CONTENT_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+}
 _FILE_COMMIT_PERIODIC_SERVICES = frozenset({"openai", "elevenlabs"})
 _FILE_COMMIT_FINALIZED_SERVICES = frozenset({"deepgram"})
 
@@ -51,12 +71,50 @@ def _pl() -> Any:
     return sys.modules["src.pipeline"]
 
 
-async def _raise_soniox_status(response: Any, operation: str) -> None:
-    await _pl()._raise_soniox_status(response, operation)
+def _direct_provider_key(provider: str, credential: str) -> str:
+    api_key = Config.get_api_key(provider)
+    if not api_key:
+        raise ValueError(f"{credential} key is missing")
+    return api_key
 
 
 class _ScriberPipelineFileRunnerMixin:
     """Runs Pipecat file pipelines and direct batch provider uploads."""
+
+    if TYPE_CHECKING:
+        service_name: str
+        execution_route: dict[str, Any] | None
+        transcription_checkpoint: DurableTranscriptionCheckpoint | None
+        direct_file_expected_duration_seconds: float
+        direct_file_speaker_diarization: bool
+        enable_speaker_diarization: bool
+        is_active: bool
+        pipeline: Any
+        task: Any
+        runner: Any
+        on_progress: Callable[[str], None] | None
+        on_status_change: Callable[[str], Any] | None
+        on_transcription: Callable[[str, bool], None] | None
+        _last_error_diagnostics: dict[str, Any]
+        _start_done: asyncio.Event
+
+        def _record_terminal_error(self, message: str) -> None: ...
+        def last_error_diagnostics(self) -> dict[str, Any]: ...
+        def _provider_session(self) -> contextlib.AbstractAsyncContextManager[aiohttp.ClientSession]: ...
+        def _create_stt_service(self, session: aiohttp.ClientSession, *, for_file: bool = False) -> Any: ...
+        def _log_stt_runtime_configuration(self, *, workload: str) -> None: ...
+        def _requires_provider_ingress_audio_drain(self) -> bool: ...
+        def mark_provider_request_may_be_committed(self) -> None: ...
+        async def _await_provider_ingress_audio_drain(self, audio_input: Any) -> bool: ...
+        def _direct_file_batch_timeout_seconds(self) -> float: ...
+        def _direct_file_upload_timeout_seconds(self) -> float: ...
+        def _direct_file_poll_timeout_seconds(self) -> float: ...
+        def _execution_language(self) -> str: ...
+        def _execution_selected_language(self) -> str | None: ...
+        def _execution_custom_vocab(self) -> str: ...
+        def _execution_model(self, fallback: str) -> str: ...
+        def _execution_provider_region(self, fallback: str) -> str: ...
+        def _bind_execution_provider_endpoint(self, endpoint_identity: str) -> str: ...
 
     async def _cleanup_aborted_file_pipeline(
         self,
@@ -309,40 +367,33 @@ class _ScriberPipelineFileRunnerMixin:
             self.is_active = False
             self._start_done.set()
 
-    def _format_speaker_transcript(self, tokens: list) -> str:
-        """Format tokens with speaker diarization labels.
+    @contextlib.asynccontextmanager
+    async def _direct_audio_upload(self, path: Path) -> AsyncIterator[tuple[Any, BinaryIO]]:
+        async with self._provider_session() as session:
+            with path.open("rb") as audio:
+                yield session, audio
 
-        Groups consecutive tokens by speaker and formats as:
-        [Speaker 1]: Hello, how are you?
-        [Speaker 2]: I'm doing great, thanks!
+    def _publish_direct_file(self, text: str, *, provider: str | None = None) -> None:
+        if text and self.on_transcription:
+            if provider:
+                logger.info("{} direct transcription completed ({} chars)", provider, len(text))
+            self.on_transcription(text, True)
+        if self.on_progress:
+            self.on_progress("Completed")
 
-        Args:
-            tokens: List of token dicts with 'text' and optionally 'speaker' fields
-
-        Returns:
-            Formatted transcript string with speaker labels
-        """
-        return _format_speaker_transcript_tokens([token for token in tokens if isinstance(token, dict)])
+    def _publish_soniox_file(self, payload: dict[str, Any]) -> None:
+        self.last_structured_transcript_payload = payload
+        text = _format_speaker_transcript_tokens(payload.get("tokens", []), fallback=payload.get("text") or None)
+        self._publish_direct_file(text, provider="Soniox")
 
     @staticmethod
-    def _direct_file_content_type(path: Any) -> str:
+    def _direct_file_content_type(path: Path) -> str:
+        known = _DIRECT_CONTENT_TYPES.get(path.suffix.lower())
+        if known:
+            return known
         import mimetypes
 
-        content_type_map = {
-            ".mp3": "audio/mpeg",
-            ".wav": "audio/wav",
-            ".m4a": "audio/mp4",
-            ".mp4": "video/mp4",
-            ".mov": "video/quicktime",
-            ".webm": "audio/webm",
-            ".ogg": "audio/ogg",
-            ".flac": "audio/flac",
-            ".aac": "audio/aac",
-        }
-        return content_type_map.get(
-            path.suffix.lower(),
-            mimetypes.guess_type(str(path))[0] or "application/octet-stream",
-        )
+        return mimetypes.guess_type(str(path))[0] or "application/octet-stream"
 
     @staticmethod
     def _execution_audio_value(
@@ -432,11 +483,11 @@ class _ScriberPipelineFileRunnerMixin:
 
     @staticmethod
     def _validate_prepared_provider_audio(
-        prepared: PreparedProviderAudio,
+        prepared: object,
         *,
         capability: ProviderAudioInputCapabilities,
         frozen_format: AudioInputFormat | None,
-    ) -> None:
+    ) -> PreparedProviderAudio:
         if not isinstance(prepared, PreparedProviderAudio):
             raise ProviderAudioPreparationError("Prepared provider audio has an invalid boundary object.")
         if not prepared.path.is_file() or prepared.byte_length <= 0:
@@ -457,6 +508,7 @@ class _ScriberPipelineFileRunnerMixin:
             ) from exc
         if frozen_format is not None and prepared.selected_format != frozen_format:
             raise ProviderAudioPreparationError("Prepared audio does not match the frozen exact audio format.")
+        return prepared
 
     async def transcribe_file_direct(
         self,
@@ -465,8 +517,6 @@ class _ScriberPipelineFileRunnerMixin:
         prepared_audio: PreparedProviderAudio | None = None,
     ) -> None:
         """Prepare and upload one file through its frozen provider route."""
-
-        from pathlib import Path
 
         self._provider_request_started = False
         self._provider_request_state = "not_started"
@@ -483,60 +533,44 @@ class _ScriberPipelineFileRunnerMixin:
 
         try:
             frozen_audio = self._frozen_provider_audio_capability()
-            if prepared_audio is not None:
+            async with contextlib.AsyncExitStack() as stack:
                 if frozen_audio is None:
-                    raise ProviderAudioPreparationError("Prepared provider audio requires frozen capability metadata.")
-                capability, frozen_format = frozen_audio
-                if frozen_format is None:
-                    raise ProviderAudioPreparationError(
-                        "Prepared provider audio requires a frozen verified exact format."
+                    if prepared_audio is not None:
+                        raise ProviderAudioPreparationError(
+                            "Prepared provider audio requires frozen capability metadata."
+                        )
+                    content_type = self._direct_file_content_type(path)
+                else:
+                    capability, frozen_format = frozen_audio
+                    if prepared_audio is None:
+                        work_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="scriber-provider-audio-"))
+                        prepared_audio = await stack.enter_async_context(
+                            _pl().prepare_provider_audio_file(
+                                path,
+                                provider=str(self.service_name or "").strip().lower(),
+                                model=self._execution_model(""),
+                                work_dir=work_dir,
+                            )
+                        )
+                    elif frozen_format is None:
+                        # Borrow caller-owned files only when their exact format was frozen.
+                        raise ProviderAudioPreparationError(
+                            "Prepared provider audio requires a frozen verified exact format."
+                        )
+                    prepared_audio = self._validate_prepared_provider_audio(
+                        prepared_audio, capability=capability, frozen_format=frozen_format
                     )
-                self._validate_prepared_provider_audio(
-                    prepared_audio,
-                    capability=capability,
-                    frozen_format=frozen_format,
-                )
-                # Ownership and cleanup remain with the caller's preparation
-                # context; this method only borrows the verified path.
+                    path = prepared_audio.path
+                    content_type = prepared_audio.content_type
+
+                # No provider session before the frozen identity and format checks.
                 await self._transcribe_file_direct_prepared(
-                    prepared_audio.path,
-                    content_type=prepared_audio.content_type,
-                    capability_prepared=True,
+                    path,
+                    content_type=content_type,
+                    capability_prepared=prepared_audio is not None,
                     prepared_audio=prepared_audio,
                 )
                 self._provider_request_state = "result_received"
-                return
-            if frozen_audio is None:
-                await self._transcribe_file_direct_prepared(
-                    path,
-                    content_type=self._direct_file_content_type(path),
-                    capability_prepared=False,
-                )
-                self._provider_request_state = "result_received"
-                return
-
-            capability, frozen_format = frozen_audio
-            with tempfile.TemporaryDirectory(prefix="scriber-provider-audio-") as work_dir:
-                async with _pl().prepare_provider_audio_file(
-                    path,
-                    provider=str(self.service_name or "").strip().lower(),
-                    model=str(self.execution_route.get("model") or "").strip(),
-                    work_dir=work_dir,
-                ) as prepared:
-                    self._validate_prepared_provider_audio(
-                        prepared,
-                        capability=capability,
-                        frozen_format=frozen_format,
-                    )
-                    # The provider session is opened only after every frozen
-                    # identity and exact-format check above has succeeded.
-                    await self._transcribe_file_direct_prepared(
-                        prepared.path,
-                        content_type=prepared.content_type,
-                        capability_prepared=True,
-                        prepared_audio=prepared,
-                    )
-                    self._provider_request_state = "result_received"
         except Exception as e:
             logger.error("Direct file transcription failed (error_type={})", type(e).__name__)
             if self.on_status_change:
@@ -547,7 +581,7 @@ class _ScriberPipelineFileRunnerMixin:
 
     async def _transcribe_file_direct_prepared(
         self,
-        path: Any,
+        path: Path,
         *,
         content_type: str,
         capability_prepared: bool,
@@ -555,736 +589,537 @@ class _ScriberPipelineFileRunnerMixin:
     ) -> None:
         """Run the existing provider request against already selected bytes."""
 
-        try:
-            batch_timeout_seconds = self._direct_file_batch_timeout_seconds()
-            upload_timeout_seconds = self._direct_file_upload_timeout_seconds()
-            poll_timeout_seconds = self._direct_file_poll_timeout_seconds()
-            if self.direct_file_expected_duration_seconds:
-                logger.info(
-                    "Direct-file timeout budget: "
-                    f"duration={self.direct_file_expected_duration_seconds:.1f}s, "
-                    f"upload={upload_timeout_seconds:.1f}s, "
-                    f"batch={batch_timeout_seconds:.1f}s, "
-                    f"poll={poll_timeout_seconds:.1f}s"
+        batch_timeout_seconds = self._direct_file_batch_timeout_seconds()
+        upload_timeout_seconds = self._direct_file_upload_timeout_seconds()
+        poll_timeout_seconds = self._direct_file_poll_timeout_seconds()
+        if self.direct_file_expected_duration_seconds:
+            logger.info(
+                "Direct-file timeout budget: "
+                f"duration={self.direct_file_expected_duration_seconds:.1f}s, "
+                f"upload={upload_timeout_seconds:.1f}s, "
+                f"batch={batch_timeout_seconds:.1f}s, "
+                f"poll={poll_timeout_seconds:.1f}s"
+            )
+
+        if self.service_name == "assemblyai":
+            from src.assemblyai_async_stt import (
+                assemblyai_transcript_payload_to_text,
+                transcribe_with_assemblyai_pre_recorded,
+            )
+
+            api_key = _direct_provider_key("assemblyai", "AssemblyAI API")
+
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_assemblyai_pre_recorded(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    language=self._execution_language(),
+                    custom_vocab=self._execution_custom_vocab(),
+                    speaker_labels=self.direct_file_speaker_diarization,
+                    model=self._execution_model(Config.ASSEMBLYAI_ASYNC_MODEL),
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                    upload_timeout_secs=upload_timeout_seconds,
                 )
 
-            if self.service_name == "assemblyai":
-                from src.assemblyai_async_stt import (
-                    assemblyai_transcript_payload_to_text,
-                    transcribe_with_assemblyai_pre_recorded,
-                )
-
-                api_key = Config.get_api_key("assemblyai")
-                if not api_key:
-                    raise ValueError("AssemblyAI API key is missing")
-
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_assemblyai_pre_recorded(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            language=self._execution_language(),
-                            custom_vocab=self._execution_custom_vocab(),
-                            speaker_labels=self.direct_file_speaker_diarization,
-                            model=self._execution_model(Config.ASSEMBLYAI_ASYNC_MODEL),
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                            upload_timeout_secs=upload_timeout_seconds,
-                        )
-
-                self.last_structured_transcript_payload = payload
-                text = assemblyai_transcript_payload_to_text(
-                    payload,
-                    prefer_speaker_labels=True,
-                )
-                if text and self.on_transcription:
-                    logger.info(f"AssemblyAI direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name in ("mistral", "mistral_async"):
-                from src.mistral_stt import (
-                    format_mistral_segments_with_speakers,
-                    transcribe_with_mistral,
-                )
-
-                api_key = Config.get_api_key("mistral")
-                if not api_key:
-                    raise ValueError("Mistral API key is missing")
-                file_size = path.stat().st_size
-
-                language = self._execution_selected_language()
-
-                if self.on_progress:
-                    self.on_progress("Uploading audio...")
-
-                async with self._provider_session() as session:
-                    if self.on_progress:
-                        self.on_progress("Processing transcription...")
-                    logger.info("Mistral direct upload (bytes={})", file_size)
-
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_mistral(
-                            session=session,
-                            api_key=api_key,
-                            model=self._execution_model(
-                                Config.MISTRAL_ASYNC_MODEL or Config.DEFAULT_MISTRAL_ASYNC_MODEL
-                            ),
-                            file_content=f,
-                            filename=path.name,
-                            content_type=content_type,
-                            language=language,
-                            context_bias=self._execution_custom_vocab(),
-                            diarize=self.direct_file_speaker_diarization,
-                            timestamp_granularities=["segment"],
-                            timeout_secs=batch_timeout_seconds,
-                        )
-
-                text = str(payload.get("text") or "").strip()
-                self.last_structured_transcript_payload = payload
-                segments = payload.get("segments") if isinstance(payload.get("segments"), list) else []
-                if segments:
-                    diarized = format_mistral_segments_with_speakers([s for s in segments if isinstance(s, dict)])
-                    if diarized:
-                        text = diarized
-
-                if text and self.on_transcription:
-                    logger.info(f"Mistral direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name in ("smallest", "smallest_async"):
-                from src.smallest_stt import (
-                    smallest_transcript_payload_to_text,
-                    transcribe_with_smallest_pre_recorded,
-                )
-
-                api_key = Config.get_api_key("smallest")
-                if not api_key:
-                    raise ValueError("Smallest AI API key is missing")
-
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_smallest_pre_recorded(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            language=self._execution_language(),
-                            word_timestamps=True,
-                            diarize=self.direct_file_speaker_diarization,
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                        )
-
-                self.last_structured_transcript_payload = payload
-                text = smallest_transcript_payload_to_text(
-                    payload,
-                    prefer_speaker_labels=True,
-                )
-                if text and self.on_transcription:
-                    logger.info(f"Smallest AI direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name == "deepgram_async":
-                from src.cloud_async_stt import (
-                    deepgram_transcript_payload_to_text,
-                    transcribe_with_deepgram_pre_recorded,
-                )
-
-                api_key = Config.get_api_key("deepgram")
-                if not api_key:
-                    raise ValueError("Deepgram API key is missing")
-
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_deepgram_pre_recorded(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            filename=path.name,
-                            content_type=content_type,
-                            model=self._execution_model(Config.DEEPGRAM_MODEL),
-                            language=self._execution_language(),
-                            custom_vocab=self._execution_custom_vocab(),
-                            diarize=self.direct_file_speaker_diarization,
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                        )
-
-                self.last_structured_transcript_payload = payload
-                text = deepgram_transcript_payload_to_text(
-                    payload,
-                    prefer_speaker_labels=True,
-                )
-                if text and self.on_transcription:
-                    logger.info(f"Deepgram direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name == "openai_async":
-                from src.cloud_async_stt import (
-                    openai_transcript_payload_to_text,
-                    transcribe_with_openai_audio_transcription,
-                )
-
-                api_key = Config.get_api_key("openai")
-                if not api_key:
-                    raise ValueError("OpenAI API key is missing")
-
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_openai_audio_transcription(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            filename=path.name,
-                            content_type=content_type,
-                            model=self._execution_model(Config.OPENAI_STT_MODEL),
-                            language=self._execution_language(),
-                            custom_vocab=self._execution_custom_vocab(),
-                            diarize=self.direct_file_speaker_diarization,
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                        )
-
-                text = openai_transcript_payload_to_text(
-                    payload,
-                    prefer_speaker_labels=True,
-                )
-                self.last_structured_transcript_payload = payload
-                if text and self.on_transcription:
-                    logger.info(f"OpenAI direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name == "openrouter_stt":
-                from src.cloud_async_stt import (
-                    OPENROUTER_STT_URL,
-                    openai_transcript_payload_to_text,
-                    transcribe_openrouter_file,
-                )
-
-                api_key = Config.get_api_key("openrouter_stt")
-                if not api_key:
-                    raise ValueError("OpenRouter API key is missing")
-                self._bind_execution_provider_endpoint(OPENROUTER_STT_URL)
-
-                async with self._provider_session() as session:
-                    payload = await transcribe_openrouter_file(
-                        session=session,
-                        api_key=api_key,
-                        path=path,
-                        content_type=content_type,
-                        model=self._execution_model(Config.DEFAULT_OPENROUTER_STT_MODEL),
-                        language=self._execution_language(),
-                        on_progress=self.on_progress,
-                        timeout_secs=batch_timeout_seconds,
-                        checkpoint=self.transcription_checkpoint,
-                        request_word_timestamps=(
-                            self.execution_route.get("timestamp_mode") in {"word", "word_or_segment"}
-                            if self.execution_route is not None
-                            else None
-                        ),
-                    )
-
-                text = openai_transcript_payload_to_text(
-                    payload,
-                    prefer_speaker_labels=False,
-                )
-                self.last_structured_transcript_payload = payload
-                if text and self.on_transcription:
-                    logger.info(f"OpenRouter MAI direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name == "gemini_stt":
-                from src.cloud_async_stt import (
-                    gemini_transcript_payload_to_text,
-                    transcribe_with_gemini_audio,
-                )
-
-                api_key = Config.get_api_key("gemini_stt")
-                if not api_key:
-                    raise ValueError("Gemini API key is missing")
-
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_gemini_audio(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            filename=path.name,
-                            content_type=content_type,
-                            model=self._execution_model(Config.GEMINI_STT_MODEL),
-                            language=self._execution_language(),
-                            custom_vocab=self._execution_custom_vocab(),
-                            diarize=self.direct_file_speaker_diarization,
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                        )
-
-                text = gemini_transcript_payload_to_text(payload)
-                self.last_structured_transcript_payload = payload
-                if text and self.on_transcription:
-                    logger.info(f"Gemini direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name == "azure_mai":
-                from src.azure_mai_stt import (
-                    azure_mai_content_type,
-                    azure_mai_transcript_payload_to_text,
-                    prepared_azure_mai_audio_file,
-                    transcribe_azure_mai_file_parts,
-                    validate_azure_mai_region,
-                )
-
-                api_key = Config.get_api_key("azure_mai")
-                if not api_key:
-                    raise ValueError("Azure MAI Speech key is missing")
-
-                bound_model = self._execution_model(Config.AZURE_MAI_MODEL)
-                region = validate_azure_mai_region(
-                    self._execution_provider_region(getattr(Config, "AZURE_MAI_REGION", None)), model=bound_model
-                )
-                self._bind_execution_provider_endpoint(f"azure-mai-region:{region}")
-                if self.on_progress:
-                    self.on_progress("Preparing audio...")
-
-                async with self._provider_session() as session:
-                    upload_context = (
-                        contextlib.nullcontext(path) if capability_prepared else prepared_azure_mai_audio_file(path)
-                    )
-                    async with upload_context as upload_path:
-                        payload = await transcribe_azure_mai_file_parts(
-                            audio_path=upload_path,
-                            session=session,
-                            speech_key=api_key,
-                            region=region,
-                            content_type=content_type if capability_prepared else azure_mai_content_type(upload_path),
-                            language=self._execution_language(),
-                            model=bound_model,
-                            custom_vocab=self._execution_custom_vocab(),
-                            diarize=self.direct_file_speaker_diarization,
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                            checkpoint=self.transcription_checkpoint,
-                            prepared_audio=prepared_audio,
-                        )
-
-                text = azure_mai_transcript_payload_to_text(payload)
-                self.last_structured_transcript_payload = payload
-                if text and self.on_transcription:
-                    logger.info(f"Azure MAI direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name in ("gladia", "gladia_async"):
-                from src.gladia_stt import (
-                    gladia_transcript_payload_to_text,
-                    transcribe_with_gladia_pre_recorded,
-                )
-
-                api_key = Config.get_api_key("gladia")
-                if not api_key:
-                    raise ValueError("Gladia API key is missing")
-
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_gladia_pre_recorded(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            filename=path.name,
-                            content_type=content_type,
-                            language=self._execution_language(),
-                            custom_vocab=self._execution_custom_vocab(),
-                            diarize=self.direct_file_speaker_diarization,
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                        )
-
-                text = gladia_transcript_payload_to_text(
-                    payload,
-                    prefer_speaker_labels=True,
-                )
-                self.last_structured_transcript_payload = payload
-                if text and self.on_transcription:
-                    logger.info(f"Gladia direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name in {"meta_stt", "meta_stt_async"}:
-                from src.meta_stt import META_STT_BATCH_URL, transcribe_with_meta
-
-                endpoint = self._bind_execution_provider_endpoint(META_STT_BATCH_URL)
-                if self.on_progress:
-                    self.on_progress("Transcribing...")
-                async with self._provider_session() as session:
-                    with open(path, "rb") as audio:
-                        payload = await transcribe_with_meta(
-                            session=session,
-                            api_key=Config.get_api_key("meta_stt"),
-                            audio_source=audio,
-                            model=self._execution_model(Config.META_STT_MODEL),
-                            language=self._execution_language(),
-                            custom_vocab=self._execution_custom_vocab(),
-                            mode="DIARIZATION" if self.direct_file_speaker_diarization else "ENDPOINTING",
-                            timeout_secs=batch_timeout_seconds,
-                            endpoint=endpoint,
-                        )
-                self.last_structured_transcript_payload = payload
-                text = payload["transcript"].strip()
-                if text and self.on_transcription:
-                    self.on_transcription(text, True)
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name in {"modulate", "modulate_async"}:
-                from src.modulate_stt import (
-                    modulate_transcript_payload_to_text,
-                    transcribe_with_modulate_multilingual,
-                )
-
-                api_key = Config.get_api_key("modulate")
-                if not api_key:
-                    raise ValueError("Modulate API key is missing")
-
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_modulate_multilingual(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            filename=path.name,
-                            content_type=content_type,
-                            language=self._execution_language(),
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                        )
-
-                # The adapter has already removed Modulate's utterance array and
-                # every enrichment field.  Only final text and duration cross
-                # this boundary.
-                self.last_structured_transcript_payload = payload
-                text = modulate_transcript_payload_to_text(payload)
-                if text and self.on_transcription:
-                    logger.info(f"Modulate direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            if self.service_name == "speechmatics_async":
-                from src.cloud_async_stt import (
-                    speechmatics_transcript_payload_to_text,
-                    transcribe_with_speechmatics_batch,
-                )
-
-                api_key = Config.get_api_key("speechmatics")
-                if not api_key:
-                    raise ValueError("Speechmatics API key is missing")
-
-                speechmatics_base_url = self._bind_execution_provider_endpoint(
-                    os.getenv(
-                        "SCRIBER_SPEECHMATICS_BATCH_BASE_URL",
-                        SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
-                    )
-                )
-                async with self._provider_session() as session:
-                    with open(path, "rb") as f:
-                        payload = await transcribe_with_speechmatics_batch(
-                            session=session,
-                            api_key=api_key,
-                            audio_source=f,
-                            filename=path.name,
-                            content_type=content_type,
-                            language=self._execution_language(),
-                            custom_vocab=self._execution_custom_vocab(),
-                            diarize=self.direct_file_speaker_diarization,
-                            on_progress=self.on_progress,
-                            timeout_secs=batch_timeout_seconds,
-                            base_url=speechmatics_base_url,
-                        )
-
-                text = speechmatics_transcript_payload_to_text(
-                    payload,
-                    prefer_speaker_labels=True,
-                )
-                self.last_structured_transcript_payload = payload
-                if text and self.on_transcription:
-                    logger.info(f"Speechmatics direct transcription completed ({len(text)} chars)")
-                    self.on_transcription(text, True)
-
-                if self.on_progress:
-                    self.on_progress("Completed")
-                return
-
-            api_key = Config.get_api_key("soniox")
-            if not api_key:
-                raise ValueError("Soniox API key is missing")
-
-            if self.direct_file_expected_duration_seconds > 18_000:
-                raise ValueError("Soniox file transcription accepts audio up to 300 minutes.")
-
-            headers = {"Authorization": f"Bearer {api_key}"}
-            soniox_region = self._execution_provider_region(Config.SONIOX_REGION)
-            base_url = self._bind_execution_provider_endpoint(soniox_rest_api_base_url(soniox_region))
-            model = self._execution_model(Config.SONIOX_ASYNC_MODEL or Config.DEFAULT_SONIOX_ASYNC_MODEL)
-            file_id = None
-            transcription_id = None
-            checkpoint = self.transcription_checkpoint
-            result_durable = False
-            if checkpoint is not None:
-                await checkpoint.bind(
-                    manifest={
-                        "schemaVersion": 1,
-                        "kind": "soniox_remote_job",
-                        "sourceByteLength": path.stat().st_size,
-                        "parts": [
-                            {"index": 0, "operation": "upload"},
-                            {"index": 1, "operation": "transcription"},
-                        ],
-                    },
-                    request_shape={
-                        "model": model,
-                        "language": self._execution_language(),
-                        "customVocabulary": self._execution_custom_vocab(),
-                        "speakerDiarization": self.direct_file_speaker_diarization,
-                        "contentType": content_type,
-                        "region": soniox_region,
-                    },
-                )
-                file_id = await checkpoint.remote_id(0)
-                transcription_id = await checkpoint.remote_id(1)
+            self.last_structured_transcript_payload = payload
+            text = assemblyai_transcript_payload_to_text(payload, prefer_speaker_labels=True)
+            return self._publish_direct_file(text, provider="AssemblyAI")
+
+        if self.service_name in ("mistral", "mistral_async"):
+            from src.mistral_stt import (
+                format_mistral_segments_with_speakers,
+                transcribe_with_mistral,
+            )
+
+            api_key = _direct_provider_key("mistral", "Mistral API")
+            file_size = path.stat().st_size
+
+            language = self._execution_selected_language()
 
             if self.on_progress:
                 self.on_progress("Uploading audio...")
 
             async with self._provider_session() as session:
+                if self.on_progress:
+                    self.on_progress("Processing transcription...")
+                logger.info("Mistral direct upload (bytes={})", file_size)
 
-                async def _cleanup_resources() -> None:
-                    if not file_id and not transcription_id:
-                        return
-                    if transcription_id:
-                        try:
-                            async with session.delete(
-                                f"{base_url}/transcriptions/{transcription_id}",
-                                headers=headers,
-                                timeout=aiohttp.ClientTimeout(total=10),
-                            ) as resp:
-                                if resp.status in (200, 204, 404):
-                                    logger.debug("Deleted Soniox transcription")
-                                else:
-                                    logger.warning("Failed to delete Soniox transcription (status={})", resp.status)
-                        except Exception as exc:
-                            logger.warning("Soniox transcription cleanup failed (error_type={})", type(exc).__name__)
+                with open(path, "rb") as f:
+                    payload = await transcribe_with_mistral(
+                        session=session,
+                        api_key=api_key,
+                        model=self._execution_model(Config.MISTRAL_ASYNC_MODEL or Config.DEFAULT_MISTRAL_ASYNC_MODEL),
+                        file_content=f,
+                        filename=path.name,
+                        content_type=content_type,
+                        language=language,
+                        context_bias=self._execution_custom_vocab(),
+                        diarize=self.direct_file_speaker_diarization,
+                        timestamp_granularities=["segment"],
+                        timeout_secs=batch_timeout_seconds,
+                    )
 
-                    if file_id:
-                        try:
-                            async with session.delete(
-                                f"{base_url}/files/{file_id}",
-                                headers=headers,
-                                timeout=aiohttp.ClientTimeout(total=10),
-                            ) as resp:
-                                if resp.status in (200, 204, 404):
-                                    logger.debug("Deleted Soniox file")
-                                else:
-                                    logger.warning("Failed to delete Soniox file (status={})", resp.status)
-                        except Exception as exc:
-                            logger.warning("Soniox file cleanup failed (error_type={})", type(exc).__name__)
+            self.last_structured_transcript_payload = payload
+            segments = payload.get("segments")
+            text = ""
+            if isinstance(segments, list) and segments:
+                text = format_mistral_segments_with_speakers([s for s in segments if isinstance(s, dict)])
+            if not text:
+                text = str(payload.get("text") or "").strip()
+            return self._publish_direct_file(text, provider="Mistral")
 
-                try:
-                    cached_payload = await checkpoint.lookup(1, allow_remote=True) if checkpoint is not None else None
-                    if cached_payload is not None:
-                        result_durable = True
-                        self.last_structured_transcript_payload = cached_payload
-                        tokens = cached_payload.get("tokens", [])
-                        text = (
-                            self._format_speaker_transcript(tokens)
-                            if tokens and any(t.get("speaker") not in (None, "") for t in tokens)
-                            else cached_payload.get("text", "") or self._format_speaker_transcript(tokens)
-                        )
-                        if text and self.on_transcription:
-                            self.on_transcription(text, True)
-                        if self.on_progress:
-                            self.on_progress("Completed")
-                        return
-                    # Upload file directly
-                    file_size = path.stat().st_size
-                    logger.info("Soniox direct upload (bytes={})", file_size)
+        if self.service_name in ("smallest", "smallest_async"):
+            from src.smallest_stt import (
+                smallest_transcript_payload_to_text,
+                transcribe_with_smallest_pre_recorded,
+            )
 
-                    if file_id is None:
-                        data = aiohttp.FormData()
-                        with open(path, "rb") as f:
-                            data.add_field("file", f, filename=path.name, content_type=content_type)
-                            if checkpoint is not None:
-                                await checkpoint.mark_started(0)
-                            async with session.post(
-                                f"{base_url}/files",
-                                data=data,
-                                headers=headers,
-                                timeout=aiohttp.ClientTimeout(total=upload_timeout_seconds),
-                            ) as resp:
-                                if checkpoint is not None and resp.status >= 400:
-                                    await checkpoint.mark_rejected(0, resp.status)
-                                await _raise_soniox_status(resp, "upload")
-                                file_id = (await _pl().read_response_json_limited(resp, 64 * 1024 * 1024))["id"]
-                                if checkpoint is not None:
-                                    await checkpoint.save_remote_id(0, file_id)
+            api_key = _direct_provider_key("smallest", "Smallest AI API")
 
-                    # Start transcription with speaker diarization enabled for file/youtube
-                    payload = {"file_id": file_id, "model": model}
-                    # Build proper context object if custom_vocab is provided
-                    custom_vocab = self._execution_custom_vocab()
-                    if custom_vocab:
-                        terms = [t.strip() for t in custom_vocab.split(",") if t.strip()]
-                        if terms:
-                            payload["context"] = {"terms": terms}
-                    # Enable speaker diarization for file/youtube transcription
-                    payload["enable_speaker_diarization"] = self.direct_file_speaker_diarization
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_smallest_pre_recorded(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    language=self._execution_language(),
+                    word_timestamps=True,
+                    diarize=self.direct_file_speaker_diarization,
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                )
 
-                    if transcription_id is None:
+            self.last_structured_transcript_payload = payload
+            text = smallest_transcript_payload_to_text(payload, prefer_speaker_labels=True)
+            return self._publish_direct_file(text, provider="Smallest AI")
+
+        if self.service_name == "deepgram_async":
+            from src.cloud_async_stt import (
+                deepgram_transcript_payload_to_text,
+                transcribe_with_deepgram_pre_recorded,
+            )
+
+            api_key = _direct_provider_key("deepgram", "Deepgram API")
+
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_deepgram_pre_recorded(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    filename=path.name,
+                    content_type=content_type,
+                    model=self._execution_model(Config.DEEPGRAM_MODEL),
+                    language=self._execution_language(),
+                    custom_vocab=self._execution_custom_vocab(),
+                    diarize=self.direct_file_speaker_diarization,
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                )
+
+            self.last_structured_transcript_payload = payload
+            text = deepgram_transcript_payload_to_text(payload, prefer_speaker_labels=True)
+            return self._publish_direct_file(text, provider="Deepgram")
+
+        if self.service_name == "openai_async":
+            from src.cloud_async_stt import (
+                openai_transcript_payload_to_text,
+                transcribe_with_openai_audio_transcription,
+            )
+
+            api_key = _direct_provider_key("openai", "OpenAI API")
+
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_openai_audio_transcription(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    filename=path.name,
+                    content_type=content_type,
+                    model=self._execution_model(Config.OPENAI_STT_MODEL),
+                    language=self._execution_language(),
+                    custom_vocab=self._execution_custom_vocab(),
+                    diarize=self.direct_file_speaker_diarization,
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                )
+
+            text = openai_transcript_payload_to_text(payload, prefer_speaker_labels=True)
+            self.last_structured_transcript_payload = payload
+            return self._publish_direct_file(text, provider="OpenAI")
+
+        if self.service_name == "openrouter_stt":
+            from src.cloud_async_stt import (
+                OPENROUTER_STT_URL,
+                openai_transcript_payload_to_text,
+                transcribe_openrouter_file,
+            )
+
+            api_key = _direct_provider_key("openrouter_stt", "OpenRouter API")
+            self._bind_execution_provider_endpoint(OPENROUTER_STT_URL)
+
+            async with self._provider_session() as session:
+                payload = await transcribe_openrouter_file(
+                    session=session,
+                    api_key=api_key,
+                    path=path,
+                    content_type=content_type,
+                    model=self._execution_model(Config.DEFAULT_OPENROUTER_STT_MODEL),
+                    language=self._execution_language(),
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                    checkpoint=self.transcription_checkpoint,
+                    request_word_timestamps=(
+                        self.execution_route.get("timestamp_mode") in {"word", "word_or_segment"}
+                        if self.execution_route is not None
+                        else None
+                    ),
+                )
+
+            text = openai_transcript_payload_to_text(payload, prefer_speaker_labels=False)
+            self.last_structured_transcript_payload = payload
+            return self._publish_direct_file(text, provider="OpenRouter MAI")
+
+        if self.service_name == "gemini_stt":
+            from src.cloud_async_stt import (
+                gemini_transcript_payload_to_text,
+                transcribe_with_gemini_audio,
+            )
+
+            api_key = _direct_provider_key("gemini_stt", "Gemini API")
+
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_gemini_audio(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    filename=path.name,
+                    content_type=content_type,
+                    model=self._execution_model(Config.GEMINI_STT_MODEL),
+                    language=self._execution_language(),
+                    custom_vocab=self._execution_custom_vocab(),
+                    diarize=self.direct_file_speaker_diarization,
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                )
+
+            text = gemini_transcript_payload_to_text(payload)
+            self.last_structured_transcript_payload = payload
+            return self._publish_direct_file(text, provider="Gemini")
+
+        if self.service_name == "azure_mai":
+            from src.azure_mai_stt import (
+                azure_mai_content_type,
+                azure_mai_transcript_payload_to_text,
+                prepared_azure_mai_audio_file,
+                transcribe_azure_mai_file_parts,
+                validate_azure_mai_region,
+            )
+
+            api_key = _direct_provider_key("azure_mai", "Azure MAI Speech")
+
+            bound_model = self._execution_model(Config.AZURE_MAI_MODEL)
+            region = validate_azure_mai_region(
+                self._execution_provider_region(Config.AZURE_MAI_REGION), model=bound_model
+            )
+            self._bind_execution_provider_endpoint(f"azure-mai-region:{region}")
+            if self.on_progress:
+                self.on_progress("Preparing audio...")
+
+            async with self._provider_session() as session:
+                upload_context = (
+                    contextlib.nullcontext(path) if capability_prepared else prepared_azure_mai_audio_file(path)
+                )
+                async with upload_context as upload_path:
+                    payload = await transcribe_azure_mai_file_parts(
+                        audio_path=upload_path,
+                        session=session,
+                        speech_key=api_key,
+                        region=region,
+                        content_type=content_type if capability_prepared else azure_mai_content_type(upload_path),
+                        language=self._execution_language(),
+                        model=bound_model,
+                        custom_vocab=self._execution_custom_vocab(),
+                        diarize=self.direct_file_speaker_diarization,
+                        on_progress=self.on_progress,
+                        timeout_secs=batch_timeout_seconds,
+                        checkpoint=self.transcription_checkpoint,
+                        prepared_audio=prepared_audio,
+                    )
+
+            text = azure_mai_transcript_payload_to_text(payload)
+            self.last_structured_transcript_payload = payload
+            return self._publish_direct_file(text, provider="Azure MAI")
+
+        if self.service_name in ("gladia", "gladia_async"):
+            from src.gladia_stt import (
+                gladia_transcript_payload_to_text,
+                transcribe_with_gladia_pre_recorded,
+            )
+
+            api_key = _direct_provider_key("gladia", "Gladia API")
+
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_gladia_pre_recorded(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    filename=path.name,
+                    content_type=content_type,
+                    language=self._execution_language(),
+                    custom_vocab=self._execution_custom_vocab(),
+                    diarize=self.direct_file_speaker_diarization,
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                )
+
+            text = gladia_transcript_payload_to_text(payload, prefer_speaker_labels=True)
+            self.last_structured_transcript_payload = payload
+            return self._publish_direct_file(text, provider="Gladia")
+
+        if self.service_name in {"meta_stt", "meta_stt_async"}:
+            from src.meta_stt import META_STT_BATCH_URL, transcribe_with_meta
+
+            endpoint = self._bind_execution_provider_endpoint(META_STT_BATCH_URL)
+            if self.on_progress:
+                self.on_progress("Transcribing...")
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_meta(
+                    session=session,
+                    api_key=Config.get_api_key("meta_stt"),
+                    audio_source=audio,
+                    model=self._execution_model(Config.META_STT_MODEL),
+                    language=self._execution_language(),
+                    custom_vocab=self._execution_custom_vocab(),
+                    mode="DIARIZATION" if self.direct_file_speaker_diarization else "ENDPOINTING",
+                    timeout_secs=batch_timeout_seconds,
+                    endpoint=endpoint,
+                )
+            self.last_structured_transcript_payload = payload
+            text = payload["transcript"].strip()
+            return self._publish_direct_file(text)
+
+        if self.service_name in {"modulate", "modulate_async"}:
+            from src.modulate_stt import (
+                modulate_transcript_payload_to_text,
+                transcribe_with_modulate_multilingual,
+            )
+
+            api_key = _direct_provider_key("modulate", "Modulate API")
+
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_modulate_multilingual(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    filename=path.name,
+                    content_type=content_type,
+                    language=self._execution_language(),
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                )
+
+            # The adapter has already removed Modulate's utterance array and
+            # every enrichment field.  Only final text and duration cross
+            # this boundary.
+            self.last_structured_transcript_payload = payload
+            text = modulate_transcript_payload_to_text(payload)
+            return self._publish_direct_file(text, provider="Modulate")
+
+        if self.service_name == "speechmatics_async":
+            from src.cloud_async_stt import (
+                speechmatics_transcript_payload_to_text,
+                transcribe_with_speechmatics_batch,
+            )
+
+            api_key = _direct_provider_key("speechmatics", "Speechmatics API")
+
+            speechmatics_base_url = self._bind_execution_provider_endpoint(
+                os.getenv(
+                    "SCRIBER_SPEECHMATICS_BATCH_BASE_URL",
+                    SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
+                )
+            )
+            async with self._direct_audio_upload(path) as (session, audio):
+                payload = await transcribe_with_speechmatics_batch(
+                    session=session,
+                    api_key=api_key,
+                    audio_source=audio,
+                    filename=path.name,
+                    content_type=content_type,
+                    language=self._execution_language(),
+                    custom_vocab=self._execution_custom_vocab(),
+                    diarize=self.direct_file_speaker_diarization,
+                    on_progress=self.on_progress,
+                    timeout_secs=batch_timeout_seconds,
+                    base_url=speechmatics_base_url,
+                )
+
+            text = speechmatics_transcript_payload_to_text(payload, prefer_speaker_labels=True)
+            self.last_structured_transcript_payload = payload
+            return self._publish_direct_file(text, provider="Speechmatics")
+
+        await self._transcribe_soniox_file(path, content_type, upload_timeout_seconds, poll_timeout_seconds)
+
+    async def _transcribe_soniox_file(
+        self, path: Path, content_type: str, upload_timeout_seconds: float, poll_timeout_seconds: float
+    ) -> None:
+        """Reuse durable remote IDs without repeating a paid submission."""
+        api_key = _direct_provider_key("soniox", "Soniox API")
+
+        if self.direct_file_expected_duration_seconds > 18_000:
+            raise ValueError("Soniox file transcription accepts audio up to 300 minutes.")
+
+        headers = {"Authorization": f"Bearer {api_key}"}
+        soniox_region = self._execution_provider_region(Config.SONIOX_REGION)
+        base_url = self._bind_execution_provider_endpoint(soniox_rest_api_base_url(soniox_region))
+        model = self._execution_model(Config.SONIOX_ASYNC_MODEL or Config.DEFAULT_SONIOX_ASYNC_MODEL)
+        file_id = None
+        transcription_id = None
+        checkpoint = self.transcription_checkpoint
+        result_durable = False
+        if checkpoint is not None:
+            await checkpoint.bind(
+                manifest={
+                    "schemaVersion": 1,
+                    "kind": "soniox_remote_job",
+                    "sourceByteLength": path.stat().st_size,
+                    "parts": [
+                        {"index": 0, "operation": "upload"},
+                        {"index": 1, "operation": "transcription"},
+                    ],
+                },
+                request_shape={
+                    "model": model,
+                    "language": self._execution_language(),
+                    "customVocabulary": self._execution_custom_vocab(),
+                    "speakerDiarization": self.direct_file_speaker_diarization,
+                    "contentType": content_type,
+                    "region": soniox_region,
+                },
+            )
+            file_id = await checkpoint.remote_id(0)
+            transcription_id = await checkpoint.remote_id(1)
+
+        if self.on_progress:
+            self.on_progress("Uploading audio...")
+
+        async with self._provider_session() as session:
+            try:
+                cached_payload = await checkpoint.lookup(1, allow_remote=True) if checkpoint is not None else None
+                if cached_payload is not None:
+                    result_durable = True
+                    return self._publish_soniox_file(cached_payload)
+                if file_id is None:
+                    logger.info("Soniox direct upload (bytes={})", path.stat().st_size)
+                    data = aiohttp.FormData()
+                    with open(path, "rb") as f:
+                        data.add_field("file", f, filename=path.name, content_type=content_type)
                         if checkpoint is not None:
-                            await checkpoint.mark_started(1)
+                            await checkpoint.mark_started(0)
                         async with session.post(
-                            f"{base_url}/transcriptions",
-                            json=payload,
+                            f"{base_url}/files",
+                            data=data,
                             headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=60),
-                        ) as resp2:
-                            if checkpoint is not None and resp2.status >= 400:
-                                await checkpoint.mark_rejected(1, resp2.status)
-                            await _raise_soniox_status(resp2, "transcription_create")
-                            transcription_id = (await _pl().read_response_json_limited(resp2, 64 * 1024 * 1024))["id"]
+                            timeout=aiohttp.ClientTimeout(total=upload_timeout_seconds),
+                        ) as resp:
+                            if checkpoint is not None and resp.status >= 400:
+                                await checkpoint.mark_rejected(0, resp.status)
+                            await _raise_soniox_status(resp, "upload")
+                            file_id = (await _pl().read_response_json_limited(resp, 64 * 1024 * 1024))["id"]
                             if checkpoint is not None:
-                                await checkpoint.save_remote_id(1, transcription_id)
+                                await checkpoint.save_remote_id(0, file_id)
 
-                    # Poll for completion
-                    if self.on_progress:
-                        self.on_progress("Processing transcription...")
-
-                    done_statuses = {"completed", "done", "succeeded", "success"}
-                    error_statuses = {"error", "failed", "canceled", "cancelled"}
-                    poll_start = asyncio.get_running_loop().time()
-                    poll_timeout = poll_timeout_seconds
-                    poll_count = 0
-
-                    while True:
-                        elapsed = asyncio.get_running_loop().time() - poll_start
-                        if elapsed > poll_timeout:
-                            raise TimeoutError("Soniox transcription timed out")
-
-                        async with session.get(
-                            f"{base_url}/transcriptions/{transcription_id}",
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=15),
-                        ) as r:
-                            await _raise_soniox_status(r, "transcription_poll")
-                            status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
-                            status = (status_payload.get("status") or "").lower()
-
-                            if status in done_statuses:
-                                break
-                            if status in error_statuses:
-                                raise provider_transport_error(
-                                    "soniox",
-                                    "transcription",
-                                    code="provider_error",
-                                    response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
-                                )
-
-                        poll_count += 1
-                        # Log every 10 seconds for debugging
-                        if poll_count % 10 == 0:
-                            logger.debug(f"Soniox direct polling: {int(elapsed)}s elapsed")
-
-                        await asyncio.sleep(1)
-
-                    # Get transcript
-                    if self.on_progress:
-                        self.on_progress("Retrieving transcript...")
-
-                    async with session.get(
-                        f"{base_url}/transcriptions/{transcription_id}/transcript",
+                if transcription_id is None:
+                    payload = _soniox_transcription_request(
+                        file_id, model, self._execution_custom_vocab(), diarize=self.direct_file_speaker_diarization
+                    )
+                    if checkpoint is not None:
+                        await checkpoint.mark_started(1)
+                    async with session.post(
+                        f"{base_url}/transcriptions",
+                        json=payload,
                         headers=headers,
                         timeout=aiohttp.ClientTimeout(total=60),
-                    ) as r3:
-                        await _raise_soniox_status(r3, "transcript_fetch")
-                        transcript_payload = await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
-                        if not isinstance(transcript_payload, dict) or not (
-                            isinstance(transcript_payload.get("text"), str)
-                            or (
-                                isinstance(transcript_payload.get("tokens"), list)
-                                and all(
-                                    isinstance(token, dict) and isinstance(token.get("text"), str)
-                                    for token in transcript_payload["tokens"]
-                                )
-                            )
-                        ):
-                            raise RuntimeError("Soniox response did not include a valid transcript")
-                        if "tokens" in transcript_payload and (
-                            not isinstance(transcript_payload["tokens"], list)
-                            or not all(
-                                isinstance(token, dict) and isinstance(token.get("text"), str)
-                                for token in transcript_payload["tokens"]
-                            )
-                        ):
-                            raise RuntimeError("Soniox response included invalid transcript tokens")
+                    ) as resp2:
+                        if checkpoint is not None and resp2.status >= 400:
+                            await checkpoint.mark_rejected(1, resp2.status)
+                        await _raise_soniox_status(resp2, "transcription_create")
+                        transcription_id = (await _pl().read_response_json_limited(resp2, 64 * 1024 * 1024))["id"]
                         if checkpoint is not None:
-                            await checkpoint.save_success(1, transcript_payload)
-                            result_durable = True
-                        self.last_structured_transcript_payload = transcript_payload
+                            await checkpoint.save_remote_id(1, transcription_id)
 
-                        # Parse speaker diarization if available
-                        tokens = transcript_payload.get("tokens", [])
-                        if tokens and any(t.get("speaker") not in (None, "") for t in tokens):
-                            # Format with speaker labels
-                            text = self._format_speaker_transcript(tokens)
-                        else:
-                            # Fallback to plain text
-                            text = transcript_payload.get("text", "") or self._format_speaker_transcript(tokens)
+                # Poll for completion
+                if self.on_progress:
+                    self.on_progress("Processing transcription...")
 
-                    if text and self.on_transcription:
-                        logger.info(f"Soniox direct transcription completed ({len(text)} chars)")
-                        self.on_transcription(text, True)
+                done_statuses = {"completed", "done", "succeeded", "success"}
+                error_statuses = {"error", "failed", "canceled", "cancelled"}
+                poll_start = asyncio.get_running_loop().time()
+                poll_timeout = poll_timeout_seconds
+                poll_count = 0
 
-                    if self.on_progress:
-                        self.on_progress("Completed")
-                finally:
-                    if checkpoint is None or result_durable:
-                        await _cleanup_resources()
+                while True:
+                    elapsed = asyncio.get_running_loop().time() - poll_start
+                    if elapsed > poll_timeout:
+                        raise TimeoutError("Soniox transcription timed out")
 
-        except Exception:
-            raise
+                    async with session.get(
+                        f"{base_url}/transcriptions/{transcription_id}",
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=15),
+                    ) as r:
+                        await _raise_soniox_status(r, "transcription_poll")
+                        status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
+                        status = (status_payload.get("status") or "").lower()
+
+                        if status in done_statuses:
+                            break
+                        if status in error_statuses:
+                            raise provider_transport_error(
+                                "soniox",
+                                "transcription",
+                                code="provider_error",
+                                response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
+                            )
+
+                    poll_count += 1
+                    # Log every 10 seconds for debugging
+                    if poll_count % 10 == 0:
+                        logger.debug(f"Soniox direct polling: {int(elapsed)}s elapsed")
+
+                    await asyncio.sleep(1)
+
+                # Get transcript
+                if self.on_progress:
+                    self.on_progress("Retrieving transcript...")
+
+                async with session.get(
+                    f"{base_url}/transcriptions/{transcription_id}/transcript",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                ) as r3:
+                    await _raise_soniox_status(r3, "transcript_fetch")
+                    transcript_payload = await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
+                    if not isinstance(transcript_payload, dict) or not (
+                        isinstance(transcript_payload.get("text"), str)
+                        or isinstance(transcript_payload.get("tokens"), list)
+                    ):
+                        raise RuntimeError("Soniox response did not include a valid transcript")
+                    if "tokens" in transcript_payload and (
+                        not isinstance(transcript_payload["tokens"], list)
+                        or not all(
+                            isinstance(token, dict) and isinstance(token.get("text"), str)
+                            for token in transcript_payload["tokens"]
+                        )
+                    ):
+                        raise RuntimeError("Soniox response included invalid transcript tokens")
+                    if checkpoint is not None:
+                        await checkpoint.save_success(1, transcript_payload)
+                        result_durable = True
+                    # A cancelled response exit must not lose an already received paid result.
+                    self.last_structured_transcript_payload = transcript_payload
+                self._publish_soniox_file(transcript_payload)
+            finally:
+                if checkpoint is None or result_durable:
+                    await _delete_soniox_resources(session, base_url, headers, file_id, transcription_id)

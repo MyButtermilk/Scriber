@@ -293,7 +293,13 @@
 
 ## REST and WebSocket Contracts
 
-- WebSocket events are versioned with `apiVersion`.
+- WebSocket events are versioned with `apiVersion`. The app and recording
+  overlay each own their connection. Ignore stale callbacks after a token
+  change. Only the app reports frontend readiness.
+- `useSharedWebSocket` delivers lifecycle events by default. Meter consumers
+  opt into `audio_level` or `meeting_audio_level`. The low-level `subscribe`
+  API still receives both by default. Refresh cached histories and details
+  after reconnect so missed changes do not leave a stale transcript.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
 - `/api/health`, `/api/runtime`, and frontend-ready payloads are versioned and
   validated through `src/core/rest_contracts.py`.

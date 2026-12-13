@@ -44,8 +44,7 @@ def test_yt_dlp_ssl_context_uses_windows_native_truststore():
     import sys
 
     import truststore
-    from yt_dlp.networking import _helper as net_helper
-    from yt_dlp.networking import common as net_common
+    from yt_dlp.networking import _helper as net_helper, common as net_common
 
     apply_compatibility_fixes()
     assert net_helper.make_ssl_context is net_common.make_ssl_context

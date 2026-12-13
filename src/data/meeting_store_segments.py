@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import builtins
-import hashlib
 import hmac
 import math
 import re
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from src import database as db
+from src.data.meeting_store_audio import _audio_asset_rows, _audio_gap_rows, _checkpoint_rows
 from src.data.meeting_store_models import (
     ALIGNMENT_QUALITIES,
     MEETING_AUDIO_SPEAKER_LABEL,
@@ -35,12 +35,108 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _insert_delivery(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+    *,
+    kind: str,
+    target: str,
+    status: str,
+    request_payload: dict[str, Any],
+    now: str,
+    token: str | None = None,
+) -> sqlite3.Row:
+    delivery_id = uuid4().hex
+    return conn.execute(
+        """INSERT INTO meeting_deliveries
+           (id,meeting_id,kind,target,status,request_json,idempotency_key,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?) RETURNING *""",
+        (delivery_id, meeting_id, kind, target, status, _json(request_payload), token or delivery_id, now, now),
+    ).fetchone()
+
+
+def _ensure_speaker(
+    conn: sqlite3.Connection, meeting_id: str, speaker_id: str, label: str, source: str, now: str
+) -> None:
+    conn.execute(
+        """INSERT INTO meeting_speakers(id,meeting_id,label,display_name,source_hint,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+        (speaker_id, meeting_id, label, label, source, now, now),
+    )
+
+
+def _canonical_snapshot(conn: sqlite3.Connection, meeting_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT source,start_ms,end_ms,speaker_label,text,alignment_quality,sequence
+           FROM meeting_segments WHERE meeting_id=? AND revision='canonical'
+           ORDER BY start_ms,source,sequence,id""",
+        (meeting_id,),
+    ).fetchall()
+
+
+def _note_rows(conn: sqlite3.Connection, meeting_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT id,meeting_id AS meetingId,body,at_ms AS atMs,created_at AS createdAt,updated_at AS updatedAt
+           FROM meeting_notes WHERE meeting_id=? ORDER BY created_at,id""",
+        (meeting_id,),
+    ).fetchall()
+
+
+def _action_item_rows(conn: sqlite3.Connection, meeting_id: str, item_id: str | None = None) -> list[sqlite3.Row]:
+    where = "a.meeting_id = ?" + (" AND a.id = ?" if item_id else "")
+    params = (meeting_id, item_id) if item_id else (meeting_id,)
+    return conn.execute(
+        f"""SELECT a.*,s.display_name AS linked_owner_name
+            FROM meeting_action_items a
+            LEFT JOIN meeting_speakers s
+              ON s.meeting_id=a.meeting_id AND s.id=a.owner_speaker_id
+            WHERE {where} ORDER BY a.created_at, a.id""",
+        params,
+    ).fetchall()
+
+
+def _action_item(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "meetingId": row["meeting_id"],
+        "text": row["text"],
+        "owner": row["linked_owner_name"] or row["owner"],
+        "ownerSpeakerId": row["owner_speaker_id"],
+        "dueDate": row["due_date"],
+        "status": row["status"],
+        "segmentIds": _loads(row["segment_ids_json"], []),
+        "userModified": bool(row["user_modified"]),
+        "provenance": str(row["provenance"] or "automatic"),
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def _output(row: sqlite3.Row, *, historical: bool = False) -> dict[str, Any]:
+    result = {
+        "id": row["id"],
+        "kind": row["kind"],
+        "schemaVersion": row["schema_version"],
+        "version": row["version"],
+        "supersedesId": row["supersedes_id"],
+        "transcriptRevision": row["transcript_revision"],
+        "provider": row["provider"],
+        "transcriptEditVersion": row["transcript_edit_version"],
+        "status": row["status"],
+        "payload": _loads(row["payload_json"], {}),
+        "errorMessage": row["error_message"],
+    }
+    if historical:
+        result["createdAt"] = row["created_at"]
+    else:
+        result["updatedAt"] = row["updated_at"]
+    return result
+
+
 class _MeetingStoreSegmentsMixin:
     if TYPE_CHECKING:
 
-        def _connect(self) -> sqlite3.Connection: ...
-
-        def get(self, meeting_id: str) -> dict[str, Any]: ...
+        def _connect(self, meeting_id: str | None = None) -> sqlite3.Connection: ...
 
         def _recompute_speaker_profile_conn(self, conn: sqlite3.Connection, profile_id: str, now: str) -> bool: ...
 
@@ -50,18 +146,6 @@ class _MeetingStoreSegmentsMixin:
         @staticmethod
         def _checkpoint_dict(row: sqlite3.Row) -> dict[str, Any]: ...
 
-        def _audio_assets_conn(self, conn: sqlite3.Connection, meeting_id: str) -> list[dict[str, Any]]: ...
-
-        def _audio_gaps_conn(self, conn: sqlite3.Connection, meeting_id: str) -> list[dict[str, Any]]: ...
-
-        def _transcript_checkpoints_conn(self, conn: sqlite3.Connection, meeting_id: str) -> list[dict[str, Any]]: ...
-
-        def _action_items_conn(self, conn: sqlite3.Connection, meeting_id: str) -> list[dict[str, Any]]: ...
-
-        def _speaker_library_enabled_conn(self, conn: sqlite3.Connection) -> bool: ...
-
-        def chat_threads(self, meeting_id: str) -> list[dict[str, Any]]: ...
-
     def create_delivery_confirmation(
         self,
         meeting_id: str,
@@ -70,12 +154,12 @@ class _MeetingStoreSegmentsMixin:
     ) -> str:
         """Persist a one-time webhook confirmation token."""
 
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         normalized_fingerprint = str(fingerprint or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{64}", normalized_fingerprint):
             raise ValueError("Invalid delivery confirmation fingerprint.")
         confirmation_token = uuid4().hex
-        with db._get_connection() as conn:
+        with conn:
             conn.execute(
                 """INSERT INTO meeting_delivery_confirmations
                    (confirmation_token,meeting_id,fingerprint,delivery_id,created_at,consumed_at)
@@ -112,9 +196,7 @@ class _MeetingStoreSegmentsMixin:
 
         token = str(confirmation_token or "").strip()
         normalized_fingerprint = str(fingerprint or "").strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{32}", token):
-            raise MeetingConflict("Delivery confirmation is invalid or expired.")
-        if not re.fullmatch(r"[0-9a-f]{64}", normalized_fingerprint):
+        if not re.fullmatch(r"[0-9a-f]{32}", token) or not re.fullmatch(r"[0-9a-f]{64}", normalized_fingerprint):
             raise MeetingConflict("Delivery confirmation is invalid or expired.")
 
         now = _utc_now()
@@ -143,43 +225,26 @@ class _MeetingStoreSegmentsMixin:
                 conn.commit()
                 return self._delivery(row), False
 
-            delivery_id = uuid4().hex
-            conn.execute(
-                """INSERT INTO meeting_deliveries
-                   (id,meeting_id,kind,target,status,request_json,payload_version,
-                    attempt_count,idempotency_key,next_attempt_at,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    delivery_id,
-                    meeting_id,
-                    kind,
-                    target,
-                    status,
-                    _json(request_payload),
-                    1,
-                    0,
-                    token,
-                    "",
-                    now,
-                    now,
-                ),
+            row = _insert_delivery(
+                conn,
+                meeting_id,
+                kind=kind,
+                target=target,
+                status=status,
+                request_payload=request_payload,
+                now=now,
+                token=token,
             )
             conn.execute(
                 """UPDATE meeting_delivery_confirmations
                    SET delivery_id=?,consumed_at=?
                    WHERE confirmation_token=? AND meeting_id=? AND delivery_id IS NULL""",
-                (delivery_id, now, token, meeting_id),
+                (row["id"], now, token, meeting_id),
             )
-            row = conn.execute(
-                "SELECT * FROM meeting_deliveries WHERE id=?",
-                (delivery_id,),
-            ).fetchone()
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-        if row is None:
-            raise MeetingNotFound("Meeting delivery not found")
         return self._delivery(row), True
 
     def create_delivery(
@@ -191,47 +256,17 @@ class _MeetingStoreSegmentsMixin:
         request_payload: dict[str, Any],
         status: str = "pending",
     ) -> dict[str, Any]:
-        self.get(meeting_id)
-        now = _utc_now()
-        delivery_id = uuid4().hex
-        with db._get_connection() as conn:
-            conn.execute(
-                """INSERT INTO meeting_deliveries
-                   (id,meeting_id,kind,target,status,request_json,payload_version,
-                    attempt_count,idempotency_key,next_attempt_at,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    delivery_id,
-                    meeting_id,
-                    kind,
-                    target,
-                    status,
-                    _json(request_payload),
-                    1,
-                    0,
-                    delivery_id,
-                    "",
-                    now,
-                    now,
-                ),
+        with self._connect(meeting_id) as conn:
+            row = _insert_delivery(
+                conn,
+                meeting_id,
+                kind=kind,
+                target=target,
+                status=status,
+                request_payload=request_payload,
+                now=_utc_now(),
             )
-            conn.commit()
-        return {
-            "id": delivery_id,
-            "meetingId": meeting_id,
-            "kind": kind,
-            "target": target,
-            "status": status,
-            "request": request_payload,
-            "response": {},
-            "errorMessage": "",
-            "payloadVersion": 1,
-            "attemptCount": 0,
-            "idempotencyKey": delivery_id,
-            "nextAttemptAt": "",
-            "createdAt": now,
-            "updatedAt": now,
-        }
+        return self._delivery(row)
 
     def update_delivery(
         self,
@@ -244,24 +279,19 @@ class _MeetingStoreSegmentsMixin:
     ) -> dict[str, Any]:
         now = _utc_now()
         with db._get_connection() as conn:
-            conn.execute(
+            row = conn.execute(
                 """UPDATE meeting_deliveries SET status = ?, response_json = ?, error_message = ?,
                    attempt_count=COALESCE(?,attempt_count),next_attempt_at='',updated_at = ?
-                   WHERE id = ?""",
+                   WHERE id = ? RETURNING *""",
                 (status, _json(response_payload or {}), error_message, attempt_count, now, delivery_id),
-            )
-            row = conn.execute("SELECT * FROM meeting_deliveries WHERE id = ?", (delivery_id,)).fetchone()
-            conn.commit()
+            ).fetchone()
         if row is None:
             raise MeetingNotFound("Meeting delivery not found")
         return self._delivery(row)
 
     def deliveries(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        rows = (
-            db._get_connection()
-            .execute("SELECT * FROM meeting_deliveries WHERE meeting_id = ? ORDER BY created_at DESC", (meeting_id,))
-            .fetchall()
+        rows = self._connect(meeting_id).execute(
+            "SELECT * FROM meeting_deliveries WHERE meeting_id=? ORDER BY created_at DESC", (meeting_id,)
         )
         return [self._delivery(row) for row in rows]
 
@@ -284,25 +314,21 @@ class _MeetingStoreSegmentsMixin:
             "nextAttemptAt": row["next_attempt_at"],
         }
 
-    def _notes_conn(self, conn: sqlite3.Connection, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        rows = conn.execute(
-            "SELECT * FROM meeting_notes WHERE meeting_id = ? ORDER BY created_at, id", (meeting_id,)
-        ).fetchall()
-        return [
-            {
-                "id": row["id"],
-                "meetingId": row["meeting_id"],
-                "body": row["body"],
-                "atMs": row["at_ms"],
-                "createdAt": row["created_at"],
-                "updatedAt": row["updated_at"],
-            }
-            for row in rows
-        ]
-
     def notes(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        return self._notes_conn(db._get_connection(), meeting_id)
+        return [dict(row) for row in _note_rows(self._connect(meeting_id), meeting_id)]
+
+    def _action_items_conn(
+        self,
+        conn: sqlite3.Connection,
+        meeting_id: str,
+        *,
+        item_id: str | None = None,
+    ) -> builtins.list[dict[str, Any]]:
+        rows = _action_item_rows(conn, meeting_id, item_id)
+        return [_action_item(row) for row in rows]
+
+    def action_items(self, meeting_id: str, *, item_id: str | None = None) -> builtins.list[dict[str, Any]]:
+        return self._action_items_conn(self._connect(meeting_id), meeting_id, item_id=item_id)
 
     def _write_segments(
         self,
@@ -313,7 +339,7 @@ class _MeetingStoreSegmentsMixin:
         advance_transcript_version_on_change: bool = False,
         reset_speaker_identity_on_change: bool = False,
     ) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         items = [dict(item) for item in segments]
         if replace_revision not in {None, "live", "canonical"}:
             raise ValueError("Invalid meeting segment revision.")
@@ -330,39 +356,26 @@ class _MeetingStoreSegmentsMixin:
             # projection cannot disagree when callers supplied numeric strings.
             item["startMs"] = start_ms
             item["endMs"] = end_ms
-        created: builtins.list[dict[str, Any]] = []
         now = _utc_now()
-        with db._get_connection() as conn:
-            # Canonical finalization is a complete snapshot, not a sparse
-            # upsert. Delete and insert stay in this one SQLite transaction so
-            # retries with fewer turns cannot leave a stale canonical tail.
-            prior_snapshot: builtins.list[tuple[Any, ...]] = []
+        speakers: set[str] = set()
+        with conn:
+            # Compare and replace one canonical snapshot in the same write transaction.
+            if advance_transcript_version_on_change and replace_revision != "canonical":
+                raise ValueError("Only a canonical transcript replacement can advance its version.")
             if replace_revision is not None:
+                conn.execute("BEGIN IMMEDIATE")
                 if advance_transcript_version_on_change:
-                    if replace_revision != "canonical":
-                        raise ValueError("Only a canonical transcript replacement can advance its version.")
-                    prior_snapshot = [
-                        tuple(row)
-                        for row in conn.execute(
-                            """SELECT source,start_ms,end_ms,speaker_label,text,
-                                      alignment_quality,sequence
-                               FROM meeting_segments
-                               WHERE meeting_id=? AND revision='canonical'
-                               ORDER BY start_ms,source,sequence,id""",
-                            (meeting_id,),
-                        ).fetchall()
-                    ]
+                    prior_snapshot = _canonical_snapshot(conn, meeting_id)
                 conn.execute(
-                    "DELETE FROM meeting_segments WHERE meeting_id=? AND revision=?",
-                    (meeting_id, replace_revision),
+                    "DELETE FROM meeting_segments WHERE meeting_id=? AND revision=?", (meeting_id, replace_revision)
                 )
-            for item in items:
+            for index, item in enumerate(items):
                 revision = str(item.get("revision", replace_revision or "live"))
                 source = str(item.get("source", "mixed"))
                 if revision not in {"live", "canonical"} or source not in {"microphone", "system", "mixed"}:
                     raise ValueError("Invalid meeting segment revision or source.")
                 segment_id = str(item.get("id") or uuid4().hex)
-                sequence = int(item.get("sequence", len(created)))
+                sequence = int(item.get("sequence", index))
                 alignment_quality = str(item.get("alignmentQuality") or "estimated")
                 if alignment_quality not in ALIGNMENT_QUALITIES:
                     raise ValueError("Invalid meeting segment alignment quality.")
@@ -371,19 +384,10 @@ class _MeetingStoreSegmentsMixin:
                 if revision == "canonical" and source == "system" and not speaker_label:
                     speaker_label = MEETING_AUDIO_SPEAKER_LABEL
                 if not speaker_id and speaker_label:
-                    speaker_id = _stable_meeting_speaker_id(
-                        meeting_id,
-                        revision,
-                        source,
-                        speaker_label,
-                    )
-                if speaker_id:
-                    conn.execute(
-                        """INSERT INTO meeting_speakers
-                           (id,meeting_id,label,display_name,source_hint,profile_id,confidence,created_at,updated_at)
-                           VALUES (?,?,?,?,?,NULL,NULL,?,?) ON CONFLICT(id) DO NOTHING""",
-                        (speaker_id, meeting_id, speaker_label, speaker_label, source, now, now),
-                    )
+                    speaker_id = _stable_meeting_speaker_id(meeting_id, revision, source, speaker_label)
+                if speaker_id and speaker_id not in speakers:
+                    _ensure_speaker(conn, meeting_id, speaker_id, speaker_label, source, now)
+                    speakers.add(speaker_id)
                 values = (
                     segment_id,
                     meeting_id,
@@ -401,7 +405,7 @@ class _MeetingStoreSegmentsMixin:
                     sequence,
                     now,
                 )
-                conn.execute(
+                stored = conn.execute(
                     """INSERT INTO meeting_segments (
                        id,meeting_id,revision,source,provider_segment_id,speaker_id,speaker_label,
                        start_ms,end_ms,text,confidence,alignment_quality,is_final,sequence,created_at
@@ -410,73 +414,57 @@ class _MeetingStoreSegmentsMixin:
                        provider_segment_id=excluded.provider_segment_id,speaker_id=excluded.speaker_id,
                        speaker_label=excluded.speaker_label,start_ms=excluded.start_ms,end_ms=excluded.end_ms,
                        text=excluded.text,confidence=excluded.confidence,
-                       alignment_quality=excluded.alignment_quality,is_final=excluded.is_final""",
+                       alignment_quality=excluded.alignment_quality,is_final=excluded.is_final RETURNING id""",
                     values,
+                ).fetchone()
+                item.update(
+                    id=stored["id"],
+                    meetingId=meeting_id,
+                    revision=revision,
+                    source=source,
+                    speakerId=speaker_id,
+                    speakerLabel=speaker_label,
+                    alignmentQuality=alignment_quality,
+                    sequence=sequence,
                 )
-                created.append(
-                    {
-                        **item,
-                        "id": segment_id,
-                        "meetingId": meeting_id,
-                        "revision": revision,
-                        "source": source,
-                        "speakerId": speaker_id,
-                        "speakerLabel": speaker_label,
-                        "alignmentQuality": alignment_quality,
-                        "sequence": sequence,
-                    }
-                )
-            if advance_transcript_version_on_change:
-                current_snapshot = [
-                    tuple(row)
-                    for row in conn.execute(
-                        """SELECT source,start_ms,end_ms,speaker_label,text,
-                                  alignment_quality,sequence
-                           FROM meeting_segments
-                           WHERE meeting_id=? AND revision='canonical'
-                           ORDER BY start_ms,source,sequence,id""",
-                        (meeting_id,),
-                    ).fetchall()
-                ]
-                if current_snapshot != prior_snapshot:
-                    if reset_speaker_identity_on_change:
-                        affected_profile_ids = {
-                            str(row[0])
-                            for row in conn.execute(
-                                """SELECT DISTINCT profile_id
-                                   FROM meeting_speakers
-                                   WHERE meeting_id=? AND profile_id IS NOT NULL""",
-                                (meeting_id,),
-                            ).fetchall()
-                        }
-                        conn.execute(
-                            "DELETE FROM speaker_profile_observations WHERE meeting_id=?",
+            if advance_transcript_version_on_change and _canonical_snapshot(conn, meeting_id) != prior_snapshot:
+                if reset_speaker_identity_on_change:
+                    affected_profile_ids = {
+                        str(row[0])
+                        for row in conn.execute(
+                            """SELECT DISTINCT profile_id
+                               FROM meeting_speakers
+                               WHERE meeting_id=? AND profile_id IS NOT NULL""",
                             (meeting_id,),
-                        )
-                        conn.execute(
-                            """UPDATE meeting_speakers
-                               SET display_name=label,
-                                   display_name_source='anonymous',
-                                   profile_id=NULL,
-                                   confidence=NULL,
-                                   participant_name='',
-                                   participant_address='',
-                                   participant_link_source='',
-                                   updated_at=?
-                               WHERE meeting_id=?""",
-                            (now, meeting_id),
-                        )
-                        for profile_id in affected_profile_ids:
-                            self._recompute_speaker_profile_conn(conn, profile_id, now)
+                        ).fetchall()
+                    }
                     conn.execute(
-                        """UPDATE meetings
-                           SET transcript_edit_version=transcript_edit_version+1,
+                        "DELETE FROM speaker_profile_observations WHERE meeting_id=?",
+                        (meeting_id,),
+                    )
+                    conn.execute(
+                        """UPDATE meeting_speakers
+                           SET display_name=label,
+                               display_name_source='anonymous',
+                               profile_id=NULL,
+                               confidence=NULL,
+                               participant_name='',
+                               participant_address='',
+                               participant_link_source='',
                                updated_at=?
-                           WHERE id=?""",
+                           WHERE meeting_id=?""",
                         (now, meeting_id),
                     )
-            conn.commit()
-        return created
+                    for profile_id in affected_profile_ids:
+                        self._recompute_speaker_profile_conn(conn, profile_id, now)
+                conn.execute(
+                    """UPDATE meetings
+                       SET transcript_edit_version=transcript_edit_version+1,
+                           updated_at=?
+                       WHERE id=?""",
+                    (now, meeting_id),
+                )
+        return items
 
     def add_segments(self, meeting_id: str, segments: Iterable[dict[str, Any]]) -> builtins.list[dict[str, Any]]:
         """Upsert incremental live/provider segments without removing peers."""
@@ -528,21 +516,14 @@ class _MeetingStoreSegmentsMixin:
                     ).fetchone()[0]
                 )
                 if not speaker_id and speaker_label:
-                    speaker_id = hashlib.sha256(
-                        f"{meeting_id}\0live\0{source}\0{speaker_label.casefold()}".encode()
-                    ).hexdigest()[:32]
+                    speaker_id = _stable_meeting_speaker_id(meeting_id, "live", source, speaker_label)
                 if speaker_id:
-                    conn.execute(
-                        """INSERT INTO meeting_speakers
-                           (id,meeting_id,label,display_name,source_hint,profile_id,confidence,created_at,updated_at)
-                           VALUES (?,?,?,?,?,NULL,NULL,?,?) ON CONFLICT(id) DO NOTHING""",
-                        (speaker_id, meeting_id, speaker_label, speaker_label, source, now, now),
-                    )
-                conn.execute(
+                    _ensure_speaker(conn, meeting_id, speaker_id, speaker_label, source, now)
+                row = conn.execute(
                     """INSERT INTO meeting_segments (
                        id,meeting_id,revision,source,provider_segment_id,speaker_id,speaker_label,
                        start_ms,end_ms,text,confidence,alignment_quality,is_final,sequence,created_at
-                       ) VALUES (?,?, 'live',?,?,?,?,?,?,?,?,?,1,?,?)""",
+                       ) VALUES (?,?, 'live',?,?,?,?,?,?,?,?,?,1,?,?) RETURNING *""",
                     (
                         segment_id,
                         meeting_id,
@@ -558,8 +539,7 @@ class _MeetingStoreSegmentsMixin:
                         sequence,
                         now,
                     ),
-                )
-                row = conn.execute("SELECT * FROM meeting_segments WHERE id=?", (segment_id,)).fetchone()
+                ).fetchone()
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -652,17 +632,16 @@ class _MeetingStoreSegmentsMixin:
                         now,
                     ),
                 )
-                conn.execute(
+                updated = conn.execute(
                     """UPDATE meeting_segments
-                       SET text=?,edit_version=?,edited_at=? WHERE id=?""",
+                       SET text=?,edit_version=?,edited_at=? WHERE id=? RETURNING *""",
                     (normalized, next_version, now, segment_id),
-                )
+                ).fetchone()
                 conn.execute(
                     """UPDATE meetings SET transcript_edit_version=?,updated_at=?
                        WHERE id=?""",
                     (next_version, now, meeting_id),
                 )
-                updated = conn.execute("SELECT * FROM meeting_segments WHERE id=?", (segment_id,)).fetchone()
                 outputs_stale = self._outputs_stale_conn(conn, meeting_id, next_version)
                 conn.commit()
             except Exception:
@@ -713,17 +692,13 @@ class _MeetingStoreSegmentsMixin:
         )
 
     def segment_edit_history(self, meeting_id: str, segment_id: str) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
-        rows = (
-            db._get_connection()
-            .execute(
-                """SELECT * FROM meeting_segment_edits
+        conn = self._connect(meeting_id)
+        rows = conn.execute(
+            """SELECT * FROM meeting_segment_edits
                WHERE meeting_id=? AND segment_id=?
                ORDER BY edit_version DESC""",
-                (meeting_id, segment_id),
-            )
-            .fetchall()
-        )
+            (meeting_id, segment_id),
+        ).fetchall()
         return [
             {
                 "id": row["id"],
@@ -751,11 +726,10 @@ class _MeetingStoreSegmentsMixin:
         )
 
     def search_segments(self, meeting_id: str, query: str, *, limit: int = 40) -> builtins.list[dict[str, Any]]:
-        self.get(meeting_id)
+        conn = self._connect(meeting_id)
         terms = [term for term in re.findall(r"[\w-]+", query, flags=re.UNICODE) if len(term) > 1]
         if not terms:
             return []
-        conn = db._get_connection()
         revision = (
             "canonical"
             if conn.execute(
@@ -778,12 +752,11 @@ class _MeetingStoreSegmentsMixin:
         if not hits:
             return []
         clauses: builtins.list[str] = []
-        params: builtins.list[Any] = [meeting_id]
+        params: builtins.list[Any] = [meeting_id, revision]
         for hit in hits:
             clauses.append("(start_ms <= ? AND end_ms >= ?)")
             params.extend([int(hit["end_ms"]) + 30_000, max(0, int(hit["start_ms"]) - 30_000)])
         params.append(max(1, min(100, limit)))
-        params.insert(1, revision)
         rows = conn.execute(
             f"""SELECT * FROM meeting_segments WHERE meeting_id=? AND revision=?
                 AND ({" OR ".join(clauses)}) ORDER BY start_ms,sequence LIMIT ?""",
@@ -845,32 +818,11 @@ class _MeetingStoreSegmentsMixin:
                    ORDER BY s.created_at,s.id""",
                 (VOICE_PROFILE_MATCH_THRESHOLD, meeting_id, effective_revision),
             ).fetchall()
-            note_rows = conn.execute(
-                "SELECT * FROM meeting_notes WHERE meeting_id=? ORDER BY created_at,id",
-                (meeting_id,),
-            ).fetchall()
-            action_item_rows = conn.execute(
-                """SELECT a.*,s.display_name AS linked_owner_name
-                   FROM meeting_action_items a
-                   LEFT JOIN meeting_speakers s
-                     ON s.meeting_id=a.meeting_id AND s.id=a.owner_speaker_id
-                   WHERE a.meeting_id=? ORDER BY a.created_at,a.id""",
-                (meeting_id,),
-            ).fetchall()
-            audio_gap_rows = conn.execute(
-                "SELECT * FROM meeting_audio_gaps WHERE meeting_id=? ORDER BY started_at_ms,id",
-                (meeting_id,),
-            ).fetchall()
-            audio_asset_rows = conn.execute(
-                "SELECT * FROM meeting_audio_assets WHERE meeting_id=? ORDER BY created_at,kind",
-                (meeting_id,),
-            ).fetchall()
-            checkpoint_rows = conn.execute(
-                """SELECT id,meeting_id,sequence,cutoff_ms,segment_count,sources_json,
-                          frontiers_json,commit_ordinal,snapshot_sha256,created_at,updated_at
-                   FROM meeting_transcript_checkpoints WHERE meeting_id=? ORDER BY sequence""",
-                (meeting_id,),
-            ).fetchall()
+            note_rows = _note_rows(conn, meeting_id)
+            action_item_rows = _action_item_rows(conn, meeting_id)
+            audio_gap_rows = _audio_gap_rows(conn, meeting_id)
+            audio_asset_rows = _audio_asset_rows(conn, meeting_id)
+            checkpoint_rows = _checkpoint_rows(conn, meeting_id)
             conn.commit()
         except Exception:
             if conn.in_transaction:
@@ -927,82 +879,13 @@ class _MeetingStoreSegmentsMixin:
                     "updatedAt": row["updated_at"],
                 }
             )
-        meeting["notes"] = [
-            {
-                "id": row["id"],
-                "meetingId": row["meeting_id"],
-                "body": row["body"],
-                "atMs": row["at_ms"],
-                "createdAt": row["created_at"],
-                "updatedAt": row["updated_at"],
-            }
-            for row in note_rows
-        ]
-        meeting["actionItems"] = [
-            {
-                "id": row["id"],
-                "meetingId": row["meeting_id"],
-                "text": row["text"],
-                "owner": row["linked_owner_name"] or row["owner"],
-                "ownerSpeakerId": row["owner_speaker_id"],
-                "dueDate": row["due_date"],
-                "status": row["status"],
-                "segmentIds": _loads(row["segment_ids_json"], []),
-                "userModified": bool(row["user_modified"]),
-                "provenance": str(row["provenance"] or "automatic"),
-                "createdAt": row["created_at"],
-                "updatedAt": row["updated_at"],
-            }
-            for row in action_item_rows
-        ]
-        meeting["audioGaps"] = [
-            {
-                "id": row["id"],
-                "meetingId": row["meeting_id"],
-                "source": row["source"],
-                "startedAtMs": row["started_at_ms"],
-                "endedAtMs": row["ended_at_ms"],
-                "reason": row["reason"],
-                "createdAt": row["created_at"],
-            }
-            for row in audio_gap_rows
-        ]
+        meeting["notes"] = [dict(row) for row in note_rows]
+        meeting["actionItems"] = [_action_item(row) for row in action_item_rows]
+        meeting["audioGaps"] = [dict(row) for row in audio_gap_rows]
         meeting["audioAssets"] = [self._audio_asset_from_row(row) for row in audio_asset_rows]
         meeting["transcriptCheckpoints"] = [self._checkpoint_dict(row) for row in checkpoint_rows]
-        meeting["outputs"] = [
-            {
-                "id": row["id"],
-                "kind": row["kind"],
-                "schemaVersion": row["schema_version"],
-                "version": row["version"],
-                "supersedesId": row["supersedes_id"],
-                "transcriptRevision": row["transcript_revision"],
-                "provider": row["provider"],
-                "transcriptEditVersion": row["transcript_edit_version"],
-                "status": row["status"],
-                "payload": _loads(row["payload_json"], {}),
-                "errorMessage": row["error_message"],
-                "updatedAt": row["updated_at"],
-            }
-            for row in outputs
-        ]
-        meeting["outputVersions"] = [
-            {
-                "id": row["id"],
-                "kind": row["kind"],
-                "schemaVersion": row["schema_version"],
-                "version": row["version"],
-                "supersedesId": row["supersedes_id"],
-                "transcriptRevision": row["transcript_revision"],
-                "provider": row["provider"],
-                "transcriptEditVersion": row["transcript_edit_version"],
-                "status": row["status"],
-                "payload": _loads(row["payload_json"], {}),
-                "errorMessage": row["error_message"],
-                "createdAt": row["created_at"],
-            }
-            for row in output_versions
-        ]
+        meeting["outputs"] = [_output(row) for row in outputs]
+        meeting["outputVersions"] = [_output(row, historical=True) for row in output_versions]
         return meeting
 
     @staticmethod

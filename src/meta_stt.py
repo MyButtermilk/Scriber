@@ -14,7 +14,7 @@ import json
 import time
 import wave
 from collections.abc import Callable
-from typing import Any, BinaryIO
+from typing import IO, Any
 
 import aiohttp
 from pipecat.frames.frames import (
@@ -32,7 +32,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.utils.time import time_now_iso8601
 
 from src.core.provider_errors import provider_transport_error
-from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
+from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, finalize_reserved_wav
 from src.runtime.http_response import read_response_json_limited
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
@@ -91,7 +91,7 @@ def meta_request_options(*, model: str, language: Any = None, custom_vocab: str 
     return options
 
 
-def validate_meta_wav(source: BinaryIO) -> None:
+def validate_meta_wav(source: IO[bytes]) -> None:
     """Validate without consuming or closing the caller-owned upload stream."""
     position = source.tell()
     try:
@@ -141,7 +141,7 @@ async def transcribe_with_meta(
     *,
     session: aiohttp.ClientSession,
     api_key: str,
-    audio_source: bytes | BinaryIO,
+    audio_source: bytes | IO[bytes],
     model: str = META_STT_MODEL,
     language: Any = None,
     custom_vocab: str = "",
@@ -218,7 +218,7 @@ class MetaAsyncProcessor(FrameProcessor):
                 self._rate = frame.sample_rate
                 if self._size + len(frame.audio) > self._rate * 2 * META_STT_MAX_SECONDS:
                     raise ValueError("Meta STT recordings must not exceed 10 minutes.")
-                self._size = await append_pcm_frame(self._buffer, self._size, frame.audio)
+                self._size = await append_pcm_frame(self._buffer, self._size, frame.audio, reserved_wav_header=True)
             elif isinstance(frame, (EndFrame, StopFrame, CancelFrame)) and not self._finished:
                 self._finished = True
                 try:
@@ -231,14 +231,7 @@ class MetaAsyncProcessor(FrameProcessor):
                     ):
                         if self._on_progress:
                             self._on_progress("Transcribing...")
-                        wav = await asyncio.to_thread(
-                            pcm_stream_to_wav,
-                            self._buffer,
-                            self._rate,
-                            1,
-                            reserved_wav_header=True,
-                            pcm_size=self._size,
-                        )
+                        wav = await finalize_reserved_wav(self._buffer, self._rate, 1, self._size)
                         try:
                             result = await transcribe_with_meta(
                                 session=self._session,
@@ -424,13 +417,13 @@ class MetaRealtimeSTTService(FrameProcessor):
                 and not self._failed
                 and (self._ws.close_code != 1000 or not self._ending or self._turn_order)
             ):
-                status = {1008: 400, 1011: 500, 1013: 429}.get(self._ws.close_code)
-                message = (
+                status = {1008: 400, 1011: 500, 1013: 429}.get(self._ws.close_code or 0)
+                reason = (
                     str(provider_transport_error("meta_stt", "realtime", status=status))
                     if status
                     else "stream closed before all turns completed."
                 )
-                await self._error(message, direction)
+                await self._error(reason, direction)
         except asyncio.CancelledError:
             raise
         except Exception:

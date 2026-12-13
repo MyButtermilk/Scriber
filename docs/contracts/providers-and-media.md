@@ -153,7 +153,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   and must consume `STTUpdateSettingsFrame.delta`; do not restore legacy
   `frame.settings` dictionaries or constructors that leave Pipecat settings as
   `NOT_GIVEN`.
-- Buffered STT cancellation discards PCM and releases adopted WAV artifacts
+- `BufferedWavProcessor` owns its PCM spool and closes only sessions that
+  it creates. Reserve header space before rollover. Finish disk-backed header
+  writes before releasing the spool. A normal stop publishes at most one
+  final result. Cancellation discards PCM and releases adopted WAV artifacts
   without encoding, uploading, or emitting final text. Recording gates discard
   active boundaries on `CancelFrame`, including later cleanup flushes;
   `EndFrame` and `StopFrame` retain their normal finalization behavior.
@@ -190,7 +193,9 @@ Validate accepted authentication with a real download before reporting sign-in r
   for temporary compatibility, but do not restore `stt-async-v4` or
   `stt-async-v5` as the code default. Direct Soniox async upload
   prefers WebM/Opus, which the provider accepts; WAV is only a local encoding
-  fallback when bundled ffmpeg cannot produce WebM, not an API-rejection retry.
+  fallback when bundled ffmpeg cannot produce WebM. Stream spooled PCM into
+  the encoder and drain its output concurrently. Once upload starts, never
+  change formats and retry in response to a provider rejection.
 - Soniox realtime authenticates every WebSocket upgrade (including reconnects)
   with `Authorization: Bearer`; start messages must not contain `api_key`.
   `src/soniox_realtime.py` adapts pinned Pipecat 1.14 connection setup and
