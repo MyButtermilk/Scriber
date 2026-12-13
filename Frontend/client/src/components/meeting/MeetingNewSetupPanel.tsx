@@ -1,4 +1,8 @@
+import { useLayoutEffect, useRef } from "react";
 import { AlertTriangle, ArrowRight, Circle, MonitorSpeaker, ShieldCheck } from "lucide-react";
+import { useSharedWebSocket } from "@/contexts/WebSocketContext";
+import { LEVEL_HOLD_MS, levelPercent, paintMeetingSignal } from "./meeting-audio";
+import { useMeetingVisibility } from "./useMeetingVisibility";
 import { MeetingAudioSetup } from "./MeetingAudioSetup";
 import { MeetingSignal } from "./MeetingSignal";
 import { Button } from "@/components/ui/button";
@@ -9,6 +13,38 @@ import { OutlookMeetingPicker } from "./OutlookMeetingPicker";
 import { meetingDisplayTitle, stateLabel } from "./meeting-helpers";
 import { MeetingSetupOptions } from "./MeetingSetupOptions";
 import type { MeetingsController } from "./useMeetingsController";
+
+// On the library page reuse the status pill's 1 Hz samples, without enabling full meters.
+function OverviewSignal({ meetingId }: { meetingId: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const visible = useMeetingVisibility(true);
+  const expiry = useRef({ microphone: 0, system: 0 });
+  useSharedWebSocket(
+    (event) => {
+      if (!visible || event.type !== "meeting_audio_level" || event.meetingId !== meetingId) return;
+      const { source, rms } = event;
+      if (source !== "microphone" && source !== "system") return;
+      const percent = levelPercent(rms);
+      paintMeetingSignal(ref.current, source, percent);
+      window.clearTimeout(expiry.current[source]);
+      if (percent) {
+        expiry.current[source] = window.setTimeout(() => paintMeetingSignal(ref.current, source, 0), LEVEL_HOLD_MS);
+      }
+    },
+    visible ? "meeting_audio_presence" : "events",
+  );
+  useLayoutEffect(() => {
+    const signal = ref.current;
+    const timers = expiry.current;
+    return () => {
+      for (const source of ["microphone", "system"] as const) {
+        window.clearTimeout(timers[source]);
+        paintMeetingSignal(signal, source, 0);
+      }
+    };
+  }, [visible, meetingId]);
+  return <MeetingSignal ref={ref} />;
+}
 
 export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
   const { t, title, setTitle, detectionQuery, outlookQuery, outlookEventsQuery, activeMeeting, startMutation } = ctrl;
@@ -23,7 +59,7 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
           <h2>{meetingDisplayTitle(activeMeeting.title, t)}</h2>
           <p>{stateLabel(activeMeeting.state, t)}</p>
         </div>
-        <MeetingSignal />
+        {activeMeeting.state === "recording" ? <OverviewSignal meetingId={activeMeeting.id} /> : <MeetingSignal />}
         <Button type="button" onClick={() => ctrl.setLocation(`/meetings/${encodeURIComponent(activeMeeting.id)}`)}>
           {t(["recording", "paused"].includes(activeMeeting.state) ? "Return to recording" : "Open meeting")}
           <ArrowRight aria-hidden="true" />

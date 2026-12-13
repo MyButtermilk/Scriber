@@ -660,6 +660,10 @@ describe("Live Mic render isolation", () => {
 
     const { container, unmount } = mount();
     const ribbon = container.querySelector(".recorder-ribbon")!;
+    const artwork = container.querySelector<SVGSVGElement>(".voice-contours")!;
+    const lift = () => artwork.style.getPropertyValue("--voice-lift");
+    expect(artwork).toHaveAttribute("aria-hidden", "true");
+    expect(artwork).toHaveAttribute("focusable", "false");
     const curves = () => Array.from(ribbon.querySelectorAll("path"), (path) => path.getAttribute("d"));
     const rest = curves();
     const ring = container.querySelector(".recorder-halo") as HTMLElement;
@@ -668,28 +672,35 @@ describe("Live Mic render isolation", () => {
     send({ type: "audio_level", rms: 0.02 });
     step(0);
     expect(curves()).toEqual(rest);
+    expect(lift()).toBe("");
     expect(pending.size).toBe(0);
 
     send({ type: "session_started", sessionId: "live", session: {} });
     send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
     expect(screen.getByRole("img", { name: "Recording audio level" })).toBe(ribbon);
     const measure = vi.spyOn(ribbon, "getBoundingClientRect");
+    const writes = vi.spyOn(artwork.style, "setProperty");
     const sample = () => send({ type: "audio_level", sessionId: "live", rms: 0.02 });
     sample();
     sample();
     expect(pending.size).toBe(1);
     step(34);
     const onset = curves();
+    const initialLift = lift();
     for (let frame = 2; frame <= 60; frame++) {
       sample();
       step(frame * 34);
     }
     expect(measure).not.toHaveBeenCalled();
     if (reduced) {
+      expect(writes).not.toHaveBeenCalled();
       expect(curves()).toEqual(rest);
       expect(ring.style.transform).toBe("");
       expect(Number(ring.style.opacity)).toBeGreaterThan(0.9);
     } else {
+      expect(Number(initialLift)).toBeGreaterThan(0);
+      expect(Number(lift())).toBeGreaterThan(Number(initialLift));
+      expect(writes.mock.calls.length).toBeLessThan(60);
       expect(onset).not.toEqual(rest);
       expect(curves()).not.toEqual(onset);
       const scale = Number(ring.style.transform.slice(6, -1));
@@ -698,6 +709,7 @@ describe("Live Mic render isolation", () => {
     }
     for (let frame = 61; frame <= 110; frame++) step(frame * 40);
     expect(curves()).toEqual(rest);
+    expect(lift()).toBe("");
     expect(pending.size).toBe(0);
     send({ type: "audio_level", sessionId: "other", rms: 0.04 });
     send({ type: "audio_level", sessionId: "live", rms: 0.00001 });
@@ -707,6 +719,7 @@ describe("Live Mic render isolation", () => {
     expect(pending.size).toBe(1);
     send({ type: "transcribing", sessionId: "live" });
     expect(curves()).toEqual(rest);
+    expect(lift()).toBe("");
     expect(ring.style.transform).toBe("");
     expect(ribbon).toHaveAttribute("aria-hidden", "true");
     expect(pending.size).toBe(0);

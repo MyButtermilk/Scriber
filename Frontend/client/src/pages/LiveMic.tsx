@@ -14,6 +14,7 @@ import { RecordingHeader } from "@/components/live-mic/RecordingHeader";
 import { RecordingPreferences } from "@/components/live-mic/RecordingPreferences";
 import { LiveTranscript } from "@/components/live-mic/LiveTranscript";
 import { SoundRibbon } from "@/components/live-mic/SoundRibbon";
+import { VoiceContours } from "@/components/live-mic/VoiceContours";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
 import { useQueryClient } from "@tanstack/react-query";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
@@ -197,7 +198,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     recordingState === "finalizing";
   const isMicCaptureActive =
     nativeCleanupPending || recordingState === "initializing" || recordingState === "recording";
-  const { updateLevel, ribbonRef, haloRef } = useMicMeter(isRecording);
+  const { updateLevel, ribbonRef, haloRef, contoursRef } = useMicMeter(isRecording);
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
   // Finishing, deleting or reconnecting must not let an older provider own the preview.
@@ -674,6 +675,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
             )}
           </div>
           <div className="recorder-switch">
+            <VoiceContours ref={contoursRef} />
             <SoundRibbon ref={ribbonRef} label={isRecording ? t("Recording audio level") : undefined} />
             {meetingInUse ? (
               <Link href={meetingInUse.path} className="recorder-trigger">

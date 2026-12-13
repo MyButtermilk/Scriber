@@ -4400,6 +4400,16 @@ async def exercise_meeting_end_to_end(
     )
     await cdp.evaluate("document.querySelector('[data-app-scroll-container]').scrollTop = 0", timeout=5)
 
+    await click_button("All meetings")
+    await wait_button("Return to recording")
+    await exercise_meeting_signal(cdp, backend, timeout_sec)
+    if screenshot_dir is not None:
+        screenshots.append(
+            await capture_page_screenshot(cdp, output_dir=screenshot_dir, label="meeting-recording-overview")
+        )
+    await click_button("Return to recording")
+    await wait_button("Pause")
+
     assert backend.meeting is not None
     backend.meeting["state"] = "interrupted"
     backend.meeting["errorCode"] = "process_interrupted"
@@ -6118,9 +6128,10 @@ new Promise(resolve=>requestAnimationFrame(()=>{
     const centerError=Math.max(Math.abs(ring.width-ring.height), Math.abs(inner.width-inner.height),
       Math.abs(inner.x+inner.width/2-ring.x-ring.width/2), Math.abs(inner.y+inner.height/2-ring.y-ring.height/2));
     const wave=document.querySelector('.recorder-ribbon[role="img"] g:last-child path');
+    const crest=document.querySelector('.voice-contours .voice-crest');
     const box=wave?.ownerSVGElement.getBBox();
     resolve({centerError,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom,
-      curve:wave?.getAttribute('d'),margin:box && Math.min(box.y,160-box.y-box.height)});
+      lift:crest?.getCTM()?.b ?? 0,curve:wave?.getAttribute('d'),margin:box && Math.min(box.y,160-box.y-box.height)});
 }))
 """)
             )
@@ -6129,6 +6140,8 @@ new Promise(resolve=>requestAnimationFrame(()=>{
             raise RuntimeError("The Live Mic ribbon did not respond to the recording level")
         if min(row["margin"] for row in readings) < 2:
             raise RuntimeError("The recording ribbon extends beyond its viewBox")
+        if not any(row["lift"] > 0 for row in readings):
+            raise RuntimeError("The Live Mic illustration did not respond to speech")
         peak = max(readings, key=lambda row: row["ringRadius"])
         peak["distinctCurves"] = len(curves)
         results[f"halo{width}"] = peak
@@ -11965,13 +11978,14 @@ async def exercise_cohere(
 
 
 async def exercise_meeting_signal(cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float) -> None:
-    """Prove that the two traces in the meeting header follow their own input."""
+    """Prove that the two traces and colored folds follow their own inputs."""
+    assert backend.meeting is not None
     for source, rms in (("microphone", 0.32), ("system", 0.08)):
         await backend.broadcast_event(
             {
                 "apiVersion": "1",
                 "type": "meeting_audio_level",
-                "meetingId": "example-live",
+                "meetingId": backend.meeting["id"],
                 "source": source,
                 "rms": rms,
             }
@@ -11981,9 +11995,11 @@ async def exercise_meeting_signal(cdp: CdpClient, backend: FrontendSmokeBackend,
         label="recording-signal",
         timeout_sec=timeout_sec,
         expression="""(() => {
-          const traces = document.querySelectorAll('.meeting-metadata .meeting-trace svg');
+          const traces = document.querySelectorAll('.meetings-page .meeting-trace svg');
           const [mic, system] = Array.from(traces, el=>el.getBoundingClientRect().height);
-          return {ok: mic > system && system > 10, mic, system};
+          const tilt = source => document.querySelector('.meetings-page .meeting-fold--'+source)?.getCTM()?.b;
+          const blue = tilt('microphone'), teal = tilt('system');
+          return {ok: mic > system && system > 10 && -blue > teal && teal > 0, mic, system, blue, teal};
         })()""",
     )
 
@@ -12205,6 +12221,7 @@ async def inspect_layouts(
   const startPanelTheme = panelColors && !matchMedia('(forced-colors: active)').matches && {
     background: panelColors.backgroundColor,
     text: panelColors.color,
+    artwork: startPanel.querySelector('.voice-contours, .meeting-weave')?.getBoundingClientRect().height > 0,
     flat: !startPanel.matches('.meeting-start-bar') || (
       startPanel.querySelectorAll('.meeting-trace svg').length === 2 &&
       [...startPanel.querySelectorAll('.meeting-trace svg')].every(el => el.getBoundingClientRect().height < 0.1)
@@ -12319,7 +12336,9 @@ async def inspect_layouts(
             state["ok"] = (
                 state["width"] == width
                 and state["theme"] == theme
-                and (not (panel := state["startPanelTheme"]) or (panel["matched"] and panel["flat"]))
+                and (
+                    not (panel := state["startPanelTheme"]) or (panel["matched"] and panel["flat"] and panel["artwork"])
+                )
                 and state["locale"] == locale
                 and state["overflow"] <= 2
                 and not state["clipped"]
@@ -12997,7 +13016,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     windows.add_argument(
         "--overlay-samples",
         action="store_true",
-        help="Inspect fixed Blue Wave levels and phases at 100% through 300% desktop scale. Requires --layout.",
+        help="Inspect fixed Blue Wave levels and phases at 100%% through 300%% desktop scale. Requires --layout.",
     )
     windows.add_argument(
         "--auxiliary-windows",

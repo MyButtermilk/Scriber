@@ -85,8 +85,10 @@ Already implemented and should not be regressed:
   memoized `LiveMicStage`; history query, search and cards stay in the page.
   The stage receives only the history refresh callback for a finished session.
   The command palette and recorder share the settings cache. Live Mic uses
-  the existing session's level events to animate the idle SVG curves and
-  halo without opening a device, measuring layout or re-rendering the page.
+  the existing session's level events to animate the waveform, decorative
+  contours and halo without opening a device, reading layout or re-rendering
+  the page. Build SVG contour paths once. The idle waveform stays flat and
+  the contours move by transform on the same frame as the waveform.
   Stop scheduling frames after decay, on hide and on stop. Reduced motion
   uses halo opacity only. The bar count belongs to the classic overlay.
   Manual transcript scrolling pauses following until the user returns to
@@ -159,9 +161,12 @@ Already implemented and should not be regressed:
   and body together. Short reads, terminal packets and partial writes must
   preserve all samples or surface a capture error.
 - Subscribe visible Meeting meters to bounded samples and the compact
-  recording indicator to activity only. The two Meeting traces share the
-  existing microphone and system meter samples. Start flat and settle to
-  rest on pause, missing samples or silence. Hidden pages can suspend meter
+  recording indicator to activity only. The two Meeting traces and colored
+  folds use the same microphone and system samples as the meters. The traces
+  start flat. The artwork stays still with reduced motion and returns to
+  rest on pause, missing samples or silence. When returning to the Meetings
+  library during a recording, reuse the status pill's 1 Hz presence samples
+  without requesting a full meter stream. Hidden pages can suspend meter
   events, playback indexing and UI updates. Reconcile transcript and state
   changes on return. Never apply the UI sample rate to recorded or live PCM.
 - Long Meeting analysis is chunk-budgeted, concurrency-limited, hierarchically
