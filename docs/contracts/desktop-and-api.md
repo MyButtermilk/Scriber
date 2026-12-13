@@ -643,9 +643,10 @@ method, offer manual paste. Delivery never changes the clipboard or overlay.
   text—as untrusted input, and require explicit human confirmation before
   persisting any proposed speaker-to-participant link.
 - LLM speaker suggestions are ephemeral and may be paid provider results.
-  Confirming one speaker must patch only that assignment in the client cache;
-  it must not discard the remaining unconfirmed suggestions and force another
-  provider request.
+  Honor the suggestion response's availability and model even when speakers
+  remain unresolved. Discard older in-flight list reads and keep manual
+  confirmations made during generation. Confirming one speaker must preserve
+  the remaining speakers' unconfirmed suggestions in the client cache.
 - Post-Meeting speaker naming must also accept a meeting-local free-text label
   for people, teams, rooms, or shared microphones. That label may update this
   Meeting's segments, but must not rename a Voice Library profile, create an

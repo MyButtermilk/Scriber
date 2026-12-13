@@ -92,8 +92,9 @@ export function SpeakerAttendeeAssignments({
   }, []);
   const [panelOpen, setPanelOpen] = useState(false);
   const [highlightedSpeakerId, setHighlightedSpeakerId] = useState("");
+  const assignmentsKey = ["/api/meetings", meetingId, "speaker-assignments"];
   const assignmentsQuery = useQuery<MeetingSpeakerAssignmentsResponse>({
-    queryKey: ["/api/meetings", meetingId, "speaker-assignments"],
+    queryKey: assignmentsKey,
     queryFn: ({ signal }) => fetchAssignments(meetingId, signal),
     enabled: Boolean(meetingId),
     staleTime: 10_000,
@@ -155,28 +156,26 @@ export function SpeakerAttendeeAssignments({
     mutationFn: () =>
       apiJson<MeetingSpeakerAssignmentsResponse>("POST", `/api/meetings/${meetingId}/speaker-assignments/suggest`),
     onSuccess: (payload) => {
-      queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
-        ["/api/meetings", meetingId, "speaker-assignments"],
-        (current) => {
-          if (!current) return payload;
-          // The user can confirm names while suggestions are still in flight.
-          // Only augment unresolved speakers that are still linked to the same voice.
-          const proposed = new Map(payload.items.map((item) => [item.speakerId, item]));
-          return {
-            ...current,
-            llmRequested: payload.llmRequested,
-            items: current.items.map((item) => {
-              const suggestion = proposed.get(item.speakerId);
-              return !item.confirmedAttendee &&
-                !item.confirmedCustomName &&
-                suggestion &&
-                suggestion.profileId === item.profileId
-                ? { ...item, suggestions: suggestion.suggestions }
-                : item;
-            }),
-          };
-        },
-      );
+      // Capture manual edits before cancelling a late GET that would restore
+      // its earlier snapshot and offer another paid request.
+      const current = queryClient.getQueryData<MeetingSpeakerAssignmentsResponse>(assignmentsKey) ?? payload;
+      void queryClient.cancelQueries({ queryKey: assignmentsKey, exact: true });
+      const proposed = new Map(payload.items.map((item) => [item.speakerId, item]));
+      queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(assignmentsKey, {
+        ...current,
+        llmRequested: payload.llmRequested,
+        llmSuggestionAvailable: payload.llmSuggestionAvailable,
+        llmModel: payload.llmModel,
+        items: current.items.map((item) => {
+          const suggestion = proposed.get(item.speakerId);
+          return !item.confirmedAttendee &&
+            !item.confirmedCustomName &&
+            suggestion &&
+            suggestion.profileId === item.profileId
+            ? { ...item, suggestions: suggestion.suggestions }
+            : item;
+        }),
+      });
     },
   });
 

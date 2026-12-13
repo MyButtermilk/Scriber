@@ -212,13 +212,37 @@ it("keeps the latest confirmation when an earlier suggestion request comes back 
     ),
   );
   data.llmRequested = true;
+  data.llmSuggestionAvailable = false;
+  data.llmModel = "meeting-analysis";
   data.items[0].suggestions = [{ source: "llm", attendee: guest, confidence: 0.82, reason: "First name" }];
   await act(async () => deliver(Response.json(data)));
   await waitFor(() => expect(client.getQueryData<MeetingSpeakerAssignmentsResponse>(query)?.llmRequested).toBe(true));
-  const items = client.getQueryData<MeetingSpeakerAssignmentsResponse>(query)!.items;
+  const { items, llmModel } = client.getQueryData<MeetingSpeakerAssignmentsResponse>(query)!;
+  expect(llmModel).toBe("meeting-analysis");
   expect(items[1].confirmedCustomName).toBe("Local team");
   expect(items[0].suggestions).toHaveLength(1);
+  expect(items[0].confirmedAttendee).toBeNull();
+  expect(screen.queryByRole("button", { name: "Suggest with AI" })).toBeNull();
   expect(apiRequest).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a late list refresh from offering a second paid request", async () => {
+  const data = assignments(true);
+  await open(data);
+  let release!: (response: Response) => void;
+  loadAssignments.mockImplementationOnce(() => new Promise<Response>((resolve) => (release = resolve)));
+  const refresh = client.refetchQueries({ queryKey: query });
+  apiRequest.mockResolvedValueOnce(Response.json({ ...data, llmRequested: true, llmSuggestionAvailable: false }));
+  fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" }));
+  fireEvent.click(screen.getByRole("button", { name: "Request suggestions" }));
+  await waitFor(() => expect(client.getQueryData<MeetingSpeakerAssignmentsResponse>(query)?.llmRequested).toBe(true));
+  await act(async () => {
+    release(Response.json(data));
+    await refresh;
+  });
+  expect(client.getQueryData<MeetingSpeakerAssignmentsResponse>(query)?.llmSuggestionAvailable).toBe(false);
+  expect(screen.queryByRole("button", { name: "Suggest with AI" })).toBeNull();
+  expect(apiRequest).toHaveBeenCalledTimes(1);
 });
 
 it("keeps the canonical name if the list is collapsed during a save", async () => {
