@@ -281,7 +281,7 @@ struct TrayStatusInner {
     recording_mode: String,
     meeting_state: Option<TrayMeetingState>,
     update_available: bool,
-    update_installing: bool,
+    update_owner: Option<desktop_update::Owner>,
     update_version: Option<String>,
     update_message: String,
 }
@@ -293,7 +293,7 @@ impl Default for TrayStatusInner {
             recording_mode: "idle".to_string(),
             meeting_state: None,
             update_available: false,
-            update_installing: false,
+            update_owner: None,
             update_version: None,
             update_message: String::new(),
         }
@@ -319,7 +319,7 @@ impl From<&TrayStatusInner> for TrayStatus {
             recording_mode: value.recording_mode.clone(),
             meeting_state: value.meeting_state,
             update_available: value.update_available,
-            update_installing: value.update_installing,
+            update_installing: value.update_owner.is_some(),
             update_version: value.update_version.clone(),
             update_message: value.update_message.clone(),
         }

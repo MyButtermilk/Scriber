@@ -25,6 +25,8 @@ export const diagnosticsTranslations = {
     "Warte, bis Aufnahme und Transkription abgeschlossen sind. Dann kannst du das Update installieren.",
   "Wait for Scriber to reconnect and confirm that recording has stopped.":
     "Warte, bis Scriber wieder verbunden ist und bestätigt, dass keine Aufnahme läuft.",
+  "Scriber activity changed during the download. When idle, select Install and restart again.":
+    "Während des Downloads hat sich der Aufnahmestatus oder die Verbindung geändert. Sobald Scriber bereit ist, wähle erneut „Installieren und neu starten“.",
   "Waiting for Scriber to reconnect.": "Warte auf die Verbindung mit Scriber.",
   "When Scriber reconnects or starts": "Bei der nächsten Verbindung oder beim Start",
   "Updates are unavailable for this build. Contact Scriber support.":

@@ -1,9 +1,8 @@
 import type { Update } from "@tauri-apps/plugin-updater";
-import type { BackendStateResponse, MeetingsResponse } from "@/lib/api-types";
+import { REST_API_VERSION } from "@/lib/api-types";
 import { apiUrl, isTauriRuntime, setTrayUpdateStatus } from "@/lib/backend";
 import { captureUpdateGuard, DesktopUpdateBlocked } from "@/lib/desktop-update-activity";
 import { fetchJsonWithTimeout, withPromiseTimeout } from "@/lib/fetch-with-timeout";
-import { ACTIVE_MEETING_QUERY_PATH } from "@/lib/meeting-cache";
 
 declare const __SCRIBER_APP_VERSION__: string | undefined;
 
@@ -295,38 +294,25 @@ async function checkUpdatePackage() {
   }
 }
 
-// A tray snapshot can be old, and a recording can start during the download.
-// Both local reads must positively confirm idle. Do not retain transcript data.
-async function confirmDesktopIdle() {
-  const options = { credentials: "include", cache: "no-store" } as const;
-  const [state, meetings] = await Promise.all([
-    fetchJsonWithTimeout<BackendStateResponse>(apiUrl("/api/state"), options, 5_000),
-    fetchJsonWithTimeout<MeetingsResponse>(apiUrl(ACTIVE_MEETING_QUERY_PATH), options, 5_000),
-  ]).catch(() => {
+// The tray and Settings use the same content-free backend snapshot. Even a
+// capture that starts and finishes during the download changes its revision.
+async function confirmDesktopIdle(expected?: string): Promise<string> {
+  const state = await fetchJsonWithTimeout<{ apiVersion: string; idle: boolean; revision: string | null }>(
+    apiUrl("/api/runtime/update-readiness"),
+    { credentials: "include", cache: "no-store" },
+    5_000,
+  ).catch(() => {
     throw new DesktopUpdateBlocked("unconfirmed");
   });
-  const flags = [
-    state?.listening,
-    state?.micStartPending,
-    state?.nativeCleanupPending,
-    state?.voiceEnrollmentActive,
-    state?.transcribing,
-    state?.backgroundProcessing,
-  ];
-  if (
-    typeof state?.recordingState !== "string" ||
-    flags.some((flag) => typeof flag !== "boolean") ||
-    meetings?.activeMeeting === undefined
-  ) {
+  if (state?.apiVersion !== REST_API_VERSION || typeof state.idle !== "boolean") {
     throw new DesktopUpdateBlocked("unconfirmed");
   }
-  if (
-    flags.some(Boolean) ||
-    !["idle", "completed", "failed"].includes(state.recordingState) ||
-    meetings.activeMeeting !== null
-  ) {
-    throw new DesktopUpdateBlocked("busy");
+  if (!state.idle) throw new DesktopUpdateBlocked("busy");
+  if (typeof state.revision !== "string" || !/^[a-f0-9]{64}$/.test(state.revision)) {
+    throw new DesktopUpdateBlocked("unconfirmed");
   }
+  if (expected && expected !== state.revision) throw new DesktopUpdateBlocked("changed");
+  return state.revision;
 }
 
 async function performDesktopUpdateInstall(
@@ -367,11 +353,13 @@ async function performDesktopUpdateInstall(
   let admitted = false;
   try {
     assertIdle();
-    await confirmDesktopIdle();
+    const revision = await confirmDesktopIdle();
     assertIdle();
     admitted = await invoke<boolean>("begin_desktop_update_install");
     if (admitted !== true) {
-      return { ...getCachedDesktopUpdateStatus(), available: false, phase: "installing", message: "Installing update" };
+      // The shell's live status owns the other install. A local installing
+      // phase would outlive it and disable retry if the other download fails.
+      return getCachedDesktopUpdateStatus();
     }
     assertIdle();
     emitStatus(cacheAndBuildStatus({ ...release, phase: "installing", message: "Installing update" }));
@@ -405,7 +393,7 @@ async function performDesktopUpdateInstall(
     // download() to resolve before reporting completion or starting install().
     onProgress?.({ downloadedBytes, totalBytes, percent: 100, message: "Download finished." });
     assertIdle();
-    await confirmDesktopIdle();
+    await confirmDesktopIdle(revision);
     assertIdle();
     await update.install();
     // Windows exits when the quiet installer launches. Other platforms return.

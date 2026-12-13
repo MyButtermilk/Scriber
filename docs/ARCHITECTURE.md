@@ -1627,16 +1627,20 @@ work. Installed builds check the configured Tauri updater endpoint in the
 background after startup and then about once per week, cache the result in
 local storage, and suppress update prompts while recording or transcription is
 active. Users can install, defer for a day, skip the current version, or open
-release notes from Settings. The Windows tray opens the Updates section via
-`/settings#settings-updates`. The user chooses installation in the main window.
-The WebView fallback offers installation directly. It keeps an available update
-below the recording controls and disables it until dictation has finished.
+release notes from Settings. The Windows tray runs its own explicit check and
+one-click installation through the configured Tauri plugin. Its progress and
+retry state survive dismissal of the panel and closure of the main WebView.
+The WebView fallback also offers installation directly.
 Both tray surfaces show the installed version, link to Meetings and display the
 registered shortcuts, including the effective Windows fallback. A selection
 in an already mounted Settings page uses the same section navigation as the
 sidebar and saves the focused field before changing sections.
-WebView installation paths share the updater guest API and the native
-cross-window installation gate. Cancellation and failure release ownership.
+The WebView paths use the updater guest API. The shell serializes those
+installations and the native tray operation under the same tray-state lock.
+An authenticated read of `/api/runtime/update-readiness` before and after the
+verified transfer binds the handoff to an idle controller and audio generation.
+Re-reading the same URL and session token leaves the activity socket open.
+Cancellation and failure release ownership.
 A successful installation holds the gate through restart. Both checked-in
 and generated updater configurations select quiet NSIS installation.
 Unsigned/dev builds keep the updater plugin wired but are expected to report

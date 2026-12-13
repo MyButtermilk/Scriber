@@ -104,6 +104,8 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
         ".node-version",
         "Frontend/src-tauri/Cargo.toml",
         "Frontend/src-tauri/crates/scriber-shell-core/Cargo.toml",
+        "Frontend/src-tauri/crates/scriber-shell-core/build.rs",
+        "Frontend/src-tauri/crates/scriber-shell-core/windows-test-manifest.xml",
         "Frontend/src-tauri/Cargo.lock",
         "Frontend/src-tauri/build.rs",
         "Frontend/src-tauri/tauri.conf.json",

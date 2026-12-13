@@ -75,6 +75,8 @@ def isolated_release_source(tmp_path: Path) -> Path:
     selected.extend(
         [
             "Frontend/src-tauri/crates/scriber-shell-core/Cargo.toml",
+            "Frontend/src-tauri/crates/scriber-shell-core/build.rs",
+            "Frontend/src-tauri/crates/scriber-shell-core/windows-test-manifest.xml",
             "native/scriber-audio-sidecar/Cargo.toml",
             "native/scriber-audio-sidecar/Cargo.lock",
             "native/scriber-audio-sidecar/build.rs",
@@ -191,6 +193,9 @@ def test_version_bump_only_invalidates_application_products_and_keeps_all_depend
     # static heavy dependency/runtime keys above remain reusable.
     assert b"file\tsrc/version.py\t" in after["backend-sidecar.txt"]
     assert b"release-runtime\tsource-commit\t" + b"2" * 40 in after["tauri-app-binary.txt"]
+    for key in ("rust-release.txt", "tauri-app-binary.txt"):
+        for leaf in ("build.rs", "windows-test-manifest.xml"):
+            assert f"file\tFrontend/src-tauri/crates/scriber-shell-core/{leaf}\t".encode() in after[key]
 
 
 @pytest.mark.parametrize(

@@ -342,9 +342,11 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             if window.label() == native_overlay::OVERLAY_WINDOW_LABEL {
                 native_overlay::record_window_event(event);
             }
-            if should_hide_window_instead_of_closing(window.label()) {
-                match event {
-                    tauri::WindowEvent::CloseRequested { .. } => {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                desktop_update::release_window(window.app_handle(), window.label());
+            }
+            if should_hide_window_instead_of_closing(window.label())
+                && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                         // Destroy the main WebView2 when closed to the tray so tray-idle
                         // holds zero Chromium renderer/GPU processes. `RunEvent::ExitRequested`
                         // keeps the shell process alive until explicit Quit, and `show_main_window`
@@ -352,14 +354,6 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
                         write_shell_log(
                             "main window close requested; destroying WebView2 to tray (lazy recreate on show)",
                         );
-                    }
-                    tauri::WindowEvent::Destroyed => {
-                        // Release any stranded update-install gate owned by the closed WebView
-                        // so a later install attempt is never permanently blocked.
-                        desktop_update::release_on_window_destroyed(window.app_handle());
-                    }
-                    _ => {}
-                }
             }
         })
         .manage(single_instance_guard)
@@ -367,7 +361,6 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         .manage(DesktopHotkeyState::new())
         .manage(PendingNavigationState::default())
         .manage(TrayState::default())
-        .manage(desktop_update::DesktopUpdateInstallGate::default())
         .manage(UiLocaleState::default())
         .manage(NativeDeviceEventsState::new())
         .manage(ShellIpcState::new(shell_ipc_config, shell_ipc_handle))
@@ -579,6 +572,11 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
         let recent_app = app.handle().clone();
         if let Err(err) = win32_tray_panel::set_callbacks(
             move |action| {
+                // A native click is not an install capability for tray_action IPC.
+                if action == "install_update" {
+                    desktop_update::install_from_tray(&action_app);
+                    return Ok(());
+                }
                 let res = handle_tray_action(&action_app, &action);
                 if let Err(err) = &res {
                     let action_kind = action.split(':').next().unwrap_or("unknown");
@@ -598,8 +596,6 @@ fn install_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     refresh_tray_menu_for_app(app.handle(), "startup");
     Ok(())
 }
-
-const UPDATES_SETTINGS_PATH: &str = "/settings#settings-updates";
 
 fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
     if !is_shell_menu_item(item_id) {
@@ -645,15 +641,7 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
                 }
             });
         }
-        MENU_ITEM_INSTALL_UPDATE => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = show_main_window_path(&app, UPDATES_SETTINGS_PATH);
-                if let Err(err) = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(&app)) {
-                    write_shell_log(&format!("tray update status emit failed: {err}"));
-                }
-            });
-        }
+        MENU_ITEM_INSTALL_UPDATE => desktop_update::install_from_tray(app),
         MENU_ITEM_RESTART_BACKEND => {
             // Backend termination can take up to the graceful+kill deadlines.
             let app = app.clone();
@@ -758,13 +746,8 @@ fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<()
     }
     match action {
         "check_updates" => {
-            check_for_updates_from_tray(app);
+            desktop_update::check_from_tray(app);
             Ok(())
-        }
-        "install_update" => {
-            show_main_window_path(app, UPDATES_SETTINGS_PATH)?;
-            let _ = app.emit(TRAY_STATUS_EVENT, tray_status_for_app(app));
-            hide_tray_panel_for_app(app)
         }
         "open_recent" | "show_window" => {
             show_main_window(app);

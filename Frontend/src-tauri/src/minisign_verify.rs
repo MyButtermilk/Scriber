@@ -117,21 +117,13 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "tests/minisign_fixture.rs"]
+mod minisign_fixture;
 
-    const PUBLIC_KEY_TEXT: &str = concat!(
-        "untrusted comment: minisign public key 73620F1852B49F1F\n",
-        "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n",
-    );
-    const SIGNATURE: &str = concat!(
-        "untrusted comment: signature from minisign secret key\n",
-        "RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/",
-        "z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n",
-        "trusted comment: timestamp:1633700835\tfile:test\tprehashed\n",
-        "wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJ",
-        "pIidRJnp94ABQkJAgAooBQ==",
-    );
+#[cfg(test)]
+mod tests {
+    use super::minisign_fixture::{PUBLIC_KEY_TEXT, SIGNATURE, VERSION};
+    use super::*;
 
     #[test]
     fn verifies_known_minisign_fixture() {
@@ -151,9 +143,24 @@ mod tests {
 
     #[test]
     fn rejects_tampered_signature() {
-        let tampered = STANDARD.encode(SIGNATURE.replacen("RUQf", "RUQg", 1));
+        let (body, encoded_seal) = SIGNATURE.rsplit_once('\n').unwrap();
+        let mut seal = STANDARD.decode(encoded_seal).unwrap();
+        seal[0] ^= 1;
+        let tampered = STANDARD.encode(format!("{body}\n{}", STANDARD.encode(seal)));
         let public_key = STANDARD.encode(PUBLIC_KEY_TEXT);
         assert!(verify_bytes(b"test", &tampered, &public_key).is_err());
+    }
+
+    #[test]
+    fn rejects_tampered_signed_version() {
+        let changed = SIGNATURE.replace(&format!("version:{VERSION}"), "version:3.0.0");
+        assert_ne!(changed, SIGNATURE);
+        assert!(verify_bytes(
+            b"test",
+            &STANDARD.encode(changed),
+            &STANDARD.encode(PUBLIC_KEY_TEXT)
+        )
+        .is_err());
     }
 
     #[test]

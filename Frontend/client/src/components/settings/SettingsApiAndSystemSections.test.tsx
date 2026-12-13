@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   download: vi.fn(),
   install: vi.fn(),
   toast: vi.fn(),
+  tray: vi.fn(),
+  listener: vi.fn(),
 }));
 vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: () => ({ isConnected: true }) }));
 vi.mock("@/hooks/use-toast", () => ({ toast: mocks.toast }));
@@ -19,7 +21,14 @@ vi.mock("@/lib/backend", async (importOriginal) => ({
   apiUrl: (path: string) => path,
   isTauriRuntime: () => true,
   getAutostartStatus: async () => ({ available: false, enabled: false }),
+  getTrayStatus: mocks.tray,
   setTrayUpdateStatus: async () => null,
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, handler: unknown) => {
+    if (name === "scriber-tray-status") mocks.listener(handler);
+    return () => undefined;
+  },
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.5.0" }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => true }));
@@ -36,23 +45,15 @@ beforeEach(() => {
   history.replaceState(null, "", "/settings#settings-updates");
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
   localStorage.setItem(cacheKey, JSON.stringify(available));
+  mocks.tray.mockResolvedValue({ updateInstalling: false });
   vi.stubGlobal("scrollTo", vi.fn());
   vi.stubGlobal(
     "fetch",
     vi.fn(async (path: string) => {
       if (path === "/api/settings") return Response.json({ apiKeys: {} });
       if (path === "/api/microphones") return Response.json({ devices: [] });
-      if (path === "/api/meetings?limit=1") return Response.json({ activeMeeting: null });
-      if (path === "/api/state")
-        return Response.json({
-          recordingState: "idle",
-          listening: false,
-          micStartPending: false,
-          nativeCleanupPending: false,
-          backgroundProcessing: false,
-          voiceEnrollmentActive: false,
-          transcribing: false,
-        });
+      if (path === "/api/runtime/update-readiness")
+        return Response.json({ apiVersion: "1", idle: true, revision: "a".repeat(64) });
       throw new Error("Unexpected request");
     }),
   );
@@ -138,4 +139,21 @@ it("clears download progress and exposes a safe retry after a disconnect", async
   expect(screen.getByText(/Check your internet connection/)).toBeInTheDocument();
   expect(screen.queryByText(/private error detail/)).not.toBeInTheDocument();
   expect(mocks.install).not.toHaveBeenCalled();
+});
+
+it("observes an install started in the native tray and unlocks after a failed handoff", async () => {
+  setDesktopUpdateActivity("idle");
+  mocks.tray.mockResolvedValue({ updateInstalling: true, updateVersion: "99.0.0" });
+  const install = await openUpdates();
+  await waitFor(() => expect(install).toBeDisabled());
+  expect(screen.getByText("Installing update")).toBeInTheDocument();
+  const check = screen.getByRole("button", { name: "Check for updates" });
+  expect(check).toBeDisabled();
+  fireEvent.click(install);
+  expect(mocks.check).not.toHaveBeenCalled();
+  const handler = mocks.listener.mock.lastCall![0];
+  act(() => handler({ payload: { updateInstalling: false } }));
+  expect(install).toBeEnabled();
+  expect(check).toBeEnabled();
+  expect(screen.queryByText("Installing update")).not.toBeInTheDocument();
 });

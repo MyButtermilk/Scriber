@@ -22,14 +22,16 @@ export function subscribeDesktopUpdateActivity(listener: () => void) {
   return () => listeners.delete(listener);
 }
 
-export function desktopUpdateBlockReason(state: DesktopUpdateActivity) {
+export function desktopUpdateBlockReason(state: DesktopUpdateActivity | "changed") {
+  if (state === "changed")
+    return "Scriber activity changed during the download. When idle, select Install and restart again.";
   if (state === "busy") return "Wait for recording and transcription to finish before installing the update.";
   if (state === "unconfirmed") return "Wait for Scriber to reconnect and confirm that recording has stopped.";
   return null;
 }
 
 export class DesktopUpdateBlocked extends Error {
-  constructor(state: Exclude<DesktopUpdateActivity, "idle">) {
+  constructor(state: Exclude<DesktopUpdateActivity, "idle"> | "changed") {
     super(desktopUpdateBlockReason(state) ?? "");
   }
 }
@@ -38,6 +40,6 @@ export function captureUpdateGuard() {
   const start = revision;
   return () => {
     if (activity !== "idle") throw new DesktopUpdateBlocked(activity);
-    if (revision !== start) throw new DesktopUpdateBlocked("unconfirmed");
+    if (revision !== start) throw new DesktopUpdateBlocked("changed");
   };
 }

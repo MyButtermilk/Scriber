@@ -299,6 +299,8 @@ Add-ContentEntry -Entries $rustEntries -Path "native/scriber-audio-sidecar/Cargo
 Add-RawFileEntry -Entries $rustEntries -Path "native/scriber-audio-sidecar/build.rs"
 Add-RawFileEntry -Entries $rustEntries -Path "native/scriber-audio-sidecar/windows-app-manifest.xml"
 Add-RawFileEntry -Entries $rustEntries -Path "Frontend/src-tauri/build.rs"
+Add-RawFileEntry -Entries $rustEntries -Path "Frontend/src-tauri/crates/scriber-shell-core/build.rs"
+Add-RawFileEntry -Entries $rustEntries -Path "Frontend/src-tauri/crates/scriber-shell-core/windows-test-manifest.xml"
 Add-RawFileEntry -Entries $rustEntries -Path "Frontend/src-tauri/tauri.conf.json"
 Add-RawFileEntry -Entries $rustEntries -Path "THIRD_PARTY_NOTICES.md"
 Add-FileGlobEntries -Entries $rustEntries -Root "Frontend/src-tauri/capabilities" -Filter "*.json"
@@ -318,6 +320,8 @@ foreach ($path in @(
     "Frontend/vite.config.ts",
     "Frontend/src-tauri/Cargo.toml",
     "Frontend/src-tauri/crates/scriber-shell-core/Cargo.toml",
+    "Frontend/src-tauri/crates/scriber-shell-core/build.rs",
+    "Frontend/src-tauri/crates/scriber-shell-core/windows-test-manifest.xml",
     "Frontend/src-tauri/Cargo.lock",
     "Frontend/src-tauri/build.rs",
     "Frontend/src-tauri/tauri.conf.json",

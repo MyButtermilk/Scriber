@@ -796,6 +796,69 @@ def test_non_loopback_server_bind_accepts_a_32_byte_session_token():
 
 
 @pytest.mark.asyncio
+async def test_update_readiness_blocks_work_and_detects_a_completed_capture(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    waiting = asyncio.get_running_loop().create_future()
+    blocked = {"idle": False, "revision": None}
+    try:
+        # A readiness read must never serialize the current transcript.
+        monkeypatch.setattr(ctl, "get_state", MagicMock(side_effect=AssertionError))
+        initial = await ctl.get_update_readiness()
+        assert initial["idle"] and await ctl.get_update_readiness() == initial
+        for field in (
+            "_is_listening",
+            "_is_stopping",
+            "_pending_live_mic_start",
+            "_pending_live_mic_native_cleanup",
+            "_live_mic_start_in_progress_generation",
+            "_voice_enrollment_active",
+            "_live_transcribing_visible",
+            "_meeting_device_test_active",
+            "_shutting_down",
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(ctl, field, True)
+                assert await ctl.get_update_readiness() == blocked, field
+        for tasks in (
+            ctl._running_tasks,
+            ctl._summary_tasks,
+            ctl._meeting_tasks,
+            ctl._meeting_import_tasks,
+            ctl._meeting_import_upload_tasks,
+        ):
+            tasks["pending"] = waiting
+            assert await ctl.get_update_readiness() == blocked
+            tasks.pop("pending")
+        ctl._live_mic_finalizer_tasks.add(waiting)
+        assert await ctl.get_update_readiness() == blocked
+        waiting.set_result(None)
+        with monkeypatch.context() as patch:
+            patch.setattr(ctl._meeting_store, "active", lambda: {"state": "paused"})
+            assert await ctl.get_update_readiness() == blocked
+        for state in (
+            web_api.RecordingState.INITIALIZING,
+            web_api.RecordingState.RECORDING,
+            web_api.RecordingState.FINALIZING,
+        ):
+            ctl._recording_state_machine.transition(state)
+            assert await ctl.get_update_readiness() == blocked
+        ctl._recording_state_machine.transition(web_api.RecordingState.COMPLETED)
+        assert await ctl.get_update_readiness() == initial
+        store = ctl._audio_admission_store
+        claim = store.acquire(owner_kind="live_mic", owner_id="fixture", controller_id="other")
+        assert await ctl.get_update_readiness() == blocked
+        assert store.release(claim)
+        after = await ctl.get_update_readiness()
+        assert after["idle"] and after["revision"] != initial["revision"]
+        monkeypatch.setattr(ctl, "_audio_controller_id", "new-controller")
+        assert (await ctl.get_update_readiness())["revision"] != after["revision"]
+    finally:
+        waiting.cancel()
+        ctl.close_persistence_stores()
+
+
+@pytest.mark.asyncio
 async def test_session_token_middleware_and_shutdown_endpoint(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "secret")
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
@@ -818,6 +881,15 @@ async def test_session_token_middleware_and_shutdown_endpoint(monkeypatch, tmp_p
         assert authorized.status == 200
         payload = await authorized.json()
         assert payload["featureFlags"]["sessionTokenRequired"] is True
+
+        path = "/api/runtime/update-readiness"
+        assert (await client.get(path)).status == 401
+        snapshot = await client.get(path, headers={"X-Scriber-Token": "secret"})
+        data = await snapshot.json()
+        assert snapshot.status == 200 and snapshot.headers["Cache-Control"] == "no-store"
+        assert set(data) == {"apiVersion", "idle", "revision"}
+        assert data["apiVersion"] == "1" and data["idle"] is True and len(data["revision"]) == 64
+        assert ctl._audio_controller_id not in data["revision"]
 
         frontend_ready_unauthorized = await client.get("/api/runtime/frontend-ready")
         assert frontend_ready_unauthorized.status == 401

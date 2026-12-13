@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC
@@ -772,13 +773,56 @@ class _WebApiRuntimeDiagnosticsMixin:
             duration=record.duration,
         )
 
-    def get_state(self) -> dict[str, Any]:
-        with self._current_lock:
-            current = self._current
-        has_background_processing = any(
+    def _has_background_processing(self) -> bool:
+        return any(
             task is not None and not task.done()
             for task in (*self._running_tasks.values(), *self._live_mic_finalizer_tasks)
         )
+
+    async def get_update_readiness(self) -> dict[str, Any]:
+        """Return no transcript, audio owner, meeting details or process identifiers."""
+
+        def idle_generation() -> int | None:
+            if self._meeting_store.active() is not None:
+                return None
+            return self._audio_admission_store.idle_generation()
+
+        generation = await asyncio.to_thread(idle_generation)
+        busy = (
+            generation is None
+            or self._shutting_down
+            or self._is_listening
+            or self._is_stopping
+            or self._pending_live_mic_start is not None
+            or self._live_mic_start_in_progress_generation is not None
+            or self._pending_live_mic_native_cleanup is not None
+            or self._voice_enrollment_active
+            or self._meeting_device_test_active
+            or self._live_transcribing_visible
+            or self._recording_state_machine.state
+            not in {RecordingState.IDLE, RecordingState.COMPLETED, RecordingState.FAILED}
+            or self._has_background_processing()
+            or any(
+                not task.done()
+                for tasks in (
+                    self._summary_tasks,
+                    self._meeting_tasks,
+                    self._meeting_import_tasks,
+                    self._meeting_import_upload_tasks,
+                )
+                for task in tasks.values()
+            )
+        )
+        if busy:
+            return {"idle": False, "revision": None}
+        # A restarted controller or even a short recording invalidates the
+        # previous snapshot. Neither can be inferred from a tray badge.
+        revision = hashlib.sha256(f"{self._audio_controller_id}:{generation}".encode()).hexdigest()
+        return {"idle": True, "revision": revision}
+
+    def get_state(self) -> dict[str, Any]:
+        with self._current_lock:
+            current = self._current
         recording_state = self._recording_state_machine.state
         pending_fallback_event: dict[str, Any] | None = None
         pending_fallback = self._pending_post_processing_fallback_event
@@ -799,7 +843,7 @@ class _WebApiRuntimeDiagnosticsMixin:
             "inputWarningActions": [dict(item) for item in self._mic_input_warning_actions],
             "current": current.to_public(include_content=True) if current else None,
             "sessionId": self._session_id,
-            "backgroundProcessing": has_background_processing,
+            "backgroundProcessing": self._has_background_processing(),
             "recordingState": recording_state.value,
             "transcribing": bool(self._live_transcribing_visible),
             "pendingPostProcessingFallback": pending_fallback_event,

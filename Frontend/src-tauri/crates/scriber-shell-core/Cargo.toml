@@ -40,6 +40,10 @@ reqwest = { version = "0.13.4", default-features = false, features = ["blocking"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 url = "2.5.8"
 
+[dev-dependencies]
+base64 = "0.22.1"
+tauri = { version = "2.12.5", features = ["test"] }
+
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "=0.8.1"
 windows = { version = "0.62.2", features = [

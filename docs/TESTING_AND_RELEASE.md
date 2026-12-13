@@ -2166,7 +2166,7 @@ binary must be rejected rather than silently reused.
 ## Signing And Updater Status
 
 Tauri updater plugin wiring exists in the shell, frontend settings UI, and the
-startup path for installed builds. The frontend owns update checks: it waits
+startup path for installed builds. The frontend owns automatic checks. It waits
 briefly after startup, checks the configured updater endpoint in the background
 about once per week, caches the latest result locally, and suppresses update
 notifications while recording or transcription is active. Settings exposes
@@ -2175,6 +2175,27 @@ skip, and an automatic-check toggle. The tray panel also surfaces actionable
 updates with a prominent install-and-restart button, while the Windows tray icon
 switches to a blue download badge for available updates and a recording badge
 while capture is active.
+
+Exercise both installation entry points on Windows. The Settings test
+`DesktopUpdateConnection.test.tsx` includes the live socket and health timer.
+Unchanged credentials after focus and two polls must allow the handoff.
+Changing the endpoint or token must prevent it. The native tray tests run
+the actual updater plugin against a version-signed four-byte loopback fixture,
+a modified copy and an incorrect advertised version. The test restores
+metadata locally, which requires a version inside the signed comment.
+An assertion stands in for the installer. The tests also cover
+concurrent owners, an active meeting, a short capture between idle reads and
+retry after a failure. The MSVC shell-core test executable links Tauri's
+native menu code and needs its own Common Controls v6 manifest. Its build
+script embeds that dependency because the desktop package's resource step
+does not run for the separate test executable. Without it Windows can return
+`STATUS_ENTRYPOINT_NOT_FOUND` before the first test.
+
+A real Windows upgrade is a separate acceptance check.
+Start from an older installed build, use **Install and restart** from Settings
+or the native tray with the main window closed, and verify the restarted
+executable, registration, backend and preserved profile. A check on an
+already-current installation only verifies discovery.
 
 The Python backend must not run an updater cron or ping. Update publication is
 validated at release time through signed Tauri metadata.
