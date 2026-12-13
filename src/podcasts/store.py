@@ -19,7 +19,6 @@ from src.podcasts.feeds import (
     unsigned_enclosure,
 )
 from src.podcasts.rules import PodcastRules, title_key
-from src.runtime.paths import database_path
 from src.runtime.sqlite_guard import ensure_wal
 
 # A ready episode is unread until its transcript is opened or its audio played.
@@ -626,8 +625,10 @@ class PodcastStore:
                 ) OR podcast_title_matches(e.title))""")
             if transcript_only:
                 # An attempt ID is reserved before admission. Confirm a durable,
-                # still-present text even if its subsequent summary failed.
-                history = database_path()
+                # still-present text in the same history the controller writes.
+                from src import database
+
+                history = database._DB_PATH
                 if not history.is_file():
                     return {"items": [], "total": 0}
                 con.execute("ATTACH DATABASE ? AS history", (history.absolute().as_uri() + "?mode=ro",))

@@ -145,8 +145,12 @@ async def test_search_does_not_activate_dormant_workers_or_prevent_normal_startu
 async def test_transcript_filter_checks_saved_status_without_loading_text_or_starting_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from src import database
+
     history = tmp_path / "Verlauf #1 %Ü.db"
-    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(history))
+    # A controller can be bound to a different history than a fresh path lookup.
+    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(tmp_path / "other.db"))
+    monkeypatch.setattr(database, "_DB_PATH", history)
     async with _library(tmp_path) as (client, store):
         store.initialize()
         names = ("Ready", "Summary", "No summary", "Reserved", "Failed", "Removed", "Deleting", "Wrong type")
