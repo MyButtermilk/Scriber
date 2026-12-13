@@ -686,6 +686,38 @@ it("keeps live clocks and meters asleep while hidden and grants both sources fre
   expect(readMeetingLevel).not.toHaveBeenCalled();
 });
 
+it("animates the library illustration from presence samples only while the matching meeting records", () => {
+  vi.useFakeTimers();
+  const show = documentVisibility();
+  const live = liveMeeting();
+  const key = ["/api/meetings/capabilities"];
+  client.setQueryData(key, { activeMeeting: live });
+  const { container, rerender } = render(workspace(""));
+  const signal = container.querySelector<HTMLElement>(".meeting-start-bar .meeting-signal")!;
+  expect(observed.stream).toBe("meeting_audio_presence");
+  level("system", 0.1, "another-meeting");
+  expect(signal).not.toHaveAttribute("data-system");
+  level("microphone", 0.1);
+  expect(signal.style.getPropertyValue("--microphone")).toBe("0.67");
+  act(() => vi.advanceTimersByTime(1_000));
+  level("system", 1);
+  act(() => vi.advanceTimersByTime(600));
+  expect(signal).not.toHaveAttribute("data-microphone");
+  expect(signal).toHaveAttribute("data-system");
+  show(false);
+  expect(observed.stream).toBe("events");
+  expect(signal).not.toHaveAttribute("data-system");
+  level("microphone", 0.1);
+  expect(signal).not.toHaveAttribute("data-microphone");
+  show(true);
+  level("system", 1);
+  expect(signal).toHaveAttribute("data-system");
+  client.setQueryData(key, { activeMeeting: { ...live, state: "paused" } });
+  rerender(workspace(""));
+  expect(observed.stream).toBe("events");
+  expect(container.querySelector(".meeting-signal")).not.toHaveAttribute("data-system");
+});
+
 it("keeps the active bar quiet while hidden and starts its warning window when visible again", () => {
   vi.useFakeTimers();
   const show = documentVisibility();

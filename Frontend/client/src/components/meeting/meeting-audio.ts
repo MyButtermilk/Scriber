@@ -11,7 +11,7 @@ export function meetingDefault(endpoints: MeetingAudioEndpoint[]) {
 // Match the bottom of the -60 to 0 dBFS meter. Silent PCM alone is not a signal.
 const signalFloor = 0.001;
 export const LEVEL_STALE_MS = 3000;
-const holdMs = 1500;
+export const LEVEL_HOLD_MS = 1500;
 
 function validRms(value: number) {
   return Number.isFinite(value) && value >= 0;
@@ -38,7 +38,15 @@ export function createMeetingLevels() {
 }
 
 type Level = ReturnType<typeof emptyLevel>;
-export type MeetingLevelSink = (source: "microphone" | "system", rms: number) => void;
+type Source = keyof ReturnType<typeof createMeetingLevels>;
+export type MeetingLevelSink = (source: Source, rms: number) => void;
+
+export function paintMeetingSignal(signal: HTMLSpanElement | null, source: Source, percent: number) {
+  if (!signal) return;
+  signal.toggleAttribute(`data-${source}`, percent > 0);
+  if (percent) signal.style.setProperty(`--${source}`, String(percent / 100));
+  else signal.style.removeProperty(`--${source}`);
+}
 
 export function updateMeetingLevel(level: Level, rms: number, now: number) {
   if (!validRms(rms)) return;
@@ -51,7 +59,7 @@ export function readMeetingLevel(level: Level, now: number) {
   if (level.sampledAt === -Infinity) return { status: "waiting", percent: 0 } as const;
   if (now - level.sampledAt >= LEVEL_STALE_MS) return { status: "stale", percent: 0 } as const;
   return {
-    status: now - level.audibleAt < holdMs ? "signal" : "quiet",
-    percent: now - level.sampledAt < holdMs ? levelPercent(level.rms) : 0,
+    status: now - level.audibleAt < LEVEL_HOLD_MS ? "signal" : "quiet",
+    percent: now - level.sampledAt < LEVEL_HOLD_MS ? levelPercent(level.rms) : 0,
   } as const;
 }

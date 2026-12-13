@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   createMeetingLevels,
   LEVEL_STALE_MS,
+  paintMeetingSignal,
   readMeetingLevel,
   updateMeetingLevel,
   type MeetingLevelSink,
@@ -352,9 +353,7 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
         const next = status === "waiting" && now - started >= LEVEL_STALE_MS ? "stale" : status;
         if (width !== percent) {
           bar.style.transform = `scaleX(${percent / 100})`;
-          if (!width || !percent) signal?.toggleAttribute(`data-${source}`, percent > 0);
-          if (percent) signal?.style.setProperty(`--${source}`, String(percent / 100));
-          else signal?.style.removeProperty(`--${source}`);
+          paintMeetingSignal(signal, source, percent);
         }
         if (previous !== next) show(next);
         width = percent;
@@ -382,10 +381,8 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
     return () => {
       window.clearInterval(timer);
       sink.current = null;
-      signal?.style.removeProperty("--microphone");
-      signal?.style.removeProperty("--system");
-      signal?.removeAttribute("data-microphone");
-      signal?.removeAttribute("data-system");
+      paintMeetingSignal(signal, "microphone", 0);
+      paintMeetingSignal(signal, "system", 0);
     };
   }, [paused, signalRef, sink, visible]);
   return (

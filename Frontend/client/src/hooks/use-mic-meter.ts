@@ -4,6 +4,7 @@ import { overlayVisualizerLevelFromRms } from "@/lib/native-overlay-visualizer";
 
 /** Coalesce microphone samples without re-rendering the transcript or reading layout. */
 export function useMicMeter(recording: boolean) {
+  const contoursRef = useRef<SVGSVGElement>(null);
   const ribbonRef = useRef<SVGSVGElement>(null);
   const haloRef = useRef<HTMLSpanElement>(null);
   const receive = useRef<((level: number) => void) | null>(null);
@@ -13,6 +14,7 @@ export function useMicMeter(recording: boolean) {
 
   useEffect(() => {
     const ribbon = ribbonRef.current;
+    const contours = contoursRef.current;
     const halo = haloRef.current;
     if (!recording || !ribbon) return;
 
@@ -24,6 +26,14 @@ export function useMicMeter(recording: boolean) {
     let fresh = false;
     let target = 0;
     let strength = 0;
+    let lift = 0;
+
+    function setLift(percent: number) {
+      if (lift === percent || !contours) return;
+      lift = percent;
+      if (lift) contours.style.setProperty("--voice-lift", String(lift / 100));
+      else contours.style.removeProperty("--voice-lift");
+    }
 
     function paint(shape: typeof restingRibbon) {
       let i = 0;
@@ -38,6 +48,7 @@ export function useMicMeter(recording: boolean) {
       strength = target = 0;
       lastDraw = lastInput = -Infinity;
       paint(restingRibbon);
+      setLift(0);
       halo?.style.removeProperty("transform");
       halo?.style.removeProperty("opacity");
     }
@@ -63,6 +74,7 @@ export function useMicMeter(recording: boolean) {
         if (halo) halo.style.opacity = String(0.45 + 0.55 * strength);
       } else {
         paint(strength ? ribbonPaths(strength, now * 0.008) : restingRibbon);
+        setLift(Math.round(strength * 100));
         // Keep the 59 px outer ring clear of the label even at full volume.
         if (halo) halo.style.transform = `scale(${1 + strength * 0.08})`;
       }
@@ -85,5 +97,5 @@ export function useMicMeter(recording: boolean) {
     };
   }, [recording]);
 
-  return { ribbonRef, haloRef, updateLevel };
+  return { ribbonRef, haloRef, contoursRef, updateLevel };
 }
