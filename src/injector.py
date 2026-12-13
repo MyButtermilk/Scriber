@@ -27,9 +27,10 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from src.config import Config
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.dictation_target import DictationInsertion
-from src.runtime.office_text_insert import OfficeInsertOutcome, try_insert_office_text
+from src.runtime.office_text_insert import try_insert_office_text
 from src.runtime.shell_ipc import call_shell_ipc, record_command_diagnostic
 from src.runtime.windows_clipboard_lease import WindowsClipboardLease
+from src.runtime.windows_editor import DirectInsertOutcome, try_insert_chromium_text
 
 HAS_GUI = not (sys.platform.startswith("linux") and "DISPLAY" not in os.environ)
 pyautogui = None
@@ -1409,11 +1410,13 @@ class TextInjector(FrameProcessor):
             return
         if method == "auto":
             result = try_insert_office_text(text, validate_target=guard.allows, on_marker=self._notify_injection_marker)
-            if result is OfficeInsertOutcome.INSERTED:
+            if result is DirectInsertOutcome.UNAVAILABLE:
+                result = try_insert_chromium_text(text, guard, on_marker=self._notify_injection_marker)
+            if result is DirectInsertOutcome.INSERTED:
                 guard.delivered = True
                 self._notify_injected(text)
                 return
-            if result is not OfficeInsertOutcome.UNAVAILABLE:
+            if result is not DirectInsertOutcome.UNAVAILABLE:
                 guard.skip("insertion_unconfirmed")
                 return
         if not _paste_text(text, on_marker=self._notify_injection_marker, target_guard=guard):
@@ -1519,10 +1522,10 @@ class TextInjector(FrameProcessor):
                     ),
                     on_marker=self._notify_injection_marker,
                 )
-                if office_result is OfficeInsertOutcome.INSERTED:
+                if office_result is DirectInsertOutcome.INSERTED:
                     self._notify_injected(text)
                     return
-                if office_result in {OfficeInsertOutcome.UNCERTAIN, OfficeInsertOutcome.CANCELLED}:
+                if office_result in {DirectInsertOutcome.UNCERTAIN, DirectInsertOutcome.CANCELLED}:
                     logger.warning("Office insertion interrupted; transcript retained and unsafe retries disabled")
                     return
             if _paste_text(text, **paste_kwargs):

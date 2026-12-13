@@ -118,6 +118,7 @@ def desktop(monkeypatch):
     monkeypatch.setattr(injector.sys, "platform", "win32")
     active.user32 = SimpleNamespace(
         SendInput=Mock(),
+        GetClassNameW=Mock(return_value=0),
         GetAsyncKeyState=Mock(return_value=0),
         GetClipboardOwner=Mock(return_value=1000),
         GetOpenClipboardWindow=Mock(return_value=123),
@@ -150,6 +151,7 @@ def desktop(monkeypatch):
 
     monkeypatch.setattr(WindowsClipboardLease, "publish", publish)
     monkeypatch.setattr("src.runtime.windows_clipboard_lease._get_win32_clipboard_apis", lambda: (active.user32,))
+    monkeypatch.setattr("src.runtime.windows_editor.editor_api", lambda: active.user32)
     active.success = Mock()
     active.guard = DictationInsertion(TARGET)
 

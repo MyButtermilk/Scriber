@@ -1,0 +1,180 @@
+"""Targeted Windows text delivery and shared, title-free editor focus checks."""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import time
+from collections.abc import Callable
+from ctypes import wintypes
+from enum import Enum
+from functools import cache
+
+from loguru import logger
+
+from src.core.logging_setup import emit_event
+from src.runtime.dictation_target import DictationInsertion
+
+_WM_CHAR = 0x0102
+_SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT = 0x0001 | 0x0002 | 0x0020
+_MESSAGE_TIMEOUT_MS = 200
+_CHROMIUM_HOST = "Chrome_WidgetWin_1"
+
+
+class DirectInsertOutcome(Enum):
+    UNAVAILABLE = "unavailable"
+    CANCELLED = "cancelled"
+    INSERTED = "inserted"
+    UNCERTAIN = "uncertain"
+
+
+class _GUIThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+@cache
+def editor_api():
+    api = ctypes.WinDLL("user32", use_last_error=True)
+    for name, args, result in (
+        ("GetForegroundWindow", [], wintypes.HWND),
+        ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+        ("GetGUIThreadInfo", [wintypes.DWORD, ctypes.POINTER(_GUIThreadInfo)], wintypes.BOOL),
+        ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+        ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+        (
+            "SendMessageTimeoutW",
+            [
+                wintypes.HWND,
+                wintypes.UINT,
+                ctypes.c_size_t,
+                ctypes.c_ssize_t,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_size_t),
+            ],
+            ctypes.c_ssize_t,
+        ),
+    ):
+        function = getattr(api, name)
+        function.argtypes, function.restype = args, result
+    return api
+
+
+def window_class(api, hwnd: int) -> str:
+    name = ctypes.create_unicode_buffer(128)
+    api.GetClassNameW(hwnd, name, len(name))
+    return name.value
+
+
+def focused_control(api, root: int) -> tuple[int, int] | None:
+    """Return focus and host PID only while this root owns an ordinary input surface."""
+    pid = wintypes.DWORD()
+    tid = api.GetWindowThreadProcessId(root, ctypes.byref(pid))
+    info = _GUIThreadInfo(cbSize=ctypes.sizeof(_GUIThreadInfo))
+    if not tid or not api.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        return None
+    # Moving, sizing and menu loops must not type through to a background editor.
+    if info.flags & 0x1E or not info.hwndFocus or api.GetAncestor(info.hwndFocus, 2) != root:
+        return None
+    return int(info.hwndFocus), int(pid.value)
+
+
+def _browser_focus(api, root: int, process_id: int) -> int | None:
+    control = focused_control(api, root)
+    if not control or control[1] != process_id:
+        return None
+    focus = control[0]
+    if focus != root:
+        pid = wintypes.DWORD()
+        if not api.GetWindowThreadProcessId(focus, ctypes.byref(pid)) or pid.value != process_id:
+            return None
+        if window_class(api, focus) != "Chrome_RenderWidgetHostHWND":
+            return None
+    return focus
+
+
+def _browser_units(text: str) -> memoryview:
+    # Never inject Return, Tab or other commands into a chat. Chromium ignores
+    # LF in WM_CHAR but preserves a Unicode line separator as printable text.
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\u2028").replace("\t", "    ")
+    printable = "".join(c for c in text if ord(c) >= 32 and not 127 <= ord(c) < 160)
+    return memoryview(printable.encode("utf-16-le")).cast("H")
+
+
+def try_insert_chromium_text(
+    text: str,
+    guard: DictationInsertion,
+    *,
+    on_marker: Callable[[str], None],
+) -> DirectInsertOutcome:
+    """Chromium may read with OpenClipboard(NULL) on a worker thread.
+
+    Do not give an anonymous reader the transcript. Address printable WM_CHAR
+    messages to the verified Chromium host instead. Never retry a partial write.
+    """
+    target = guard.target
+    if sys.platform != "win32" or target is None:
+        return DirectInsertOutcome.UNAVAILABLE
+    api = editor_api()
+    root = target.window_handle
+    if window_class(api, root) != _CHROMIUM_HOST:
+        return DirectInsertOutcome.UNAVAILABLE
+
+    started = time.monotonic()
+    outcome = DirectInsertOutcome.UNCERTAIN
+    try:
+        focus = _browser_focus(api, root, target.process_id)
+        if focus is None:
+            guard.skip("target_unavailable")
+            outcome = DirectInsertOutcome.CANCELLED
+            return outcome
+        units = _browser_units(text)
+        if not units:
+            return outcome
+        on_marker("injection_target_validated")
+        on_marker("paste_requested")
+        result = ctypes.c_size_t()
+        for unit in units:
+            if _browser_focus(api, root, target.process_id) != focus or not guard.allows():
+                guard.skip("target_changed")
+                outcome = DirectInsertOutcome.CANCELLED
+                return outcome
+            if not api.SendMessageTimeoutW(
+                root,
+                _WM_CHAR,
+                unit,
+                1,
+                _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT,
+                _MESSAGE_TIMEOUT_MS,
+                ctypes.byref(result),
+            ):
+                return outcome
+            # A later focus loss is now a partial write, never a clean skip.
+            guard.delivered = True
+        on_marker("paste")
+        outcome = DirectInsertOutcome.INSERTED
+        return outcome
+    except OSError:
+        return outcome
+    finally:
+        emit_event(
+            logger,
+            "Direct window text delivery finished",
+            level="DEBUG",
+            event="injector.window.complete",
+            workflow="live_mic",
+            stage="text_injection",
+            duration_ms=round((time.monotonic() - started) * 1000, 3),
+            outcome=outcome.value,
+            meta={"restore_mode": "clipboardUntouched"},
+        )

@@ -1,0 +1,161 @@
+"""Verify Live Mic against an isolated, headed Chromium on a disposable Windows runner.
+
+Only the hosted CI runner may publish the synthetic delayed clipboard format.
+Local tests use in-process doubles and never replace the user's clipboard.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.measure_history_scroll_baseline import (  # noqa: E402
+    CdpClient,
+    connect_to_browser,
+    find_free_port,
+    resolve_browser_path,
+    start_browser,
+)
+from scripts.process_utils import terminate_process  # noqa: E402
+from src import injector  # noqa: E402
+from src.runtime.dictation_target import DictationInsertion, DictationTarget, capture_dictation_target  # noqa: E402
+from src.runtime.windows_clipboard_lease import WindowsClipboardLease  # noqa: E402
+from src.runtime.windows_editor import editor_api, focused_control, window_class  # noqa: E402
+
+
+async def _select(cdp: CdpClient, pid: int, field: str) -> DictationTarget:
+    await cdp.call("Page.bringToFront")
+    for _ in range(50):
+        focused = await cdp.evaluate(
+            f"""(() => {{
+              const el = document.getElementById('{field}');
+              el.focus();
+              if (el.isContentEditable) getSelection().selectAllChildren(el);
+              else el.select();
+              return document.hasFocus() && document.activeElement === el;
+            }})()"""
+        )
+        target = capture_dictation_target()
+        if focused and target is not None and target.process_id == pid:
+            api = editor_api()
+            assert window_class(api, target.window_handle) == "Chrome_WidgetWin_1"
+            control = focused_control(api, target.window_handle)
+            if control is not None:
+                print("Verified fixture focus", field, "root" if control[0] == target.window_handle else "child")
+                return target
+        await asyncio.sleep(0.1)
+    raise AssertionError("The test browser did not acquire the foreground editor")
+
+
+class _TestLease(WindowsClipboardLease):
+    """Observe the kind of reader, never its HWND, PID or clipboard contents."""
+
+    anonymous = False
+    identified = False
+
+    def _may_render(self, user32, reader, reader_pid):
+        allowed = super()._may_render(user32, reader, reader_pid)
+        if not reader:
+            self.anonymous = True
+            assert not allowed
+        elif allowed:
+            self.identified = True
+        return allowed
+
+
+async def _probe_guarded_paste(cdp: CdpClient, target: DictationTarget) -> None:
+    snapshot = injector._windows_clipboard_snapshot()
+    assert isinstance(snapshot, injector._ClipboardSnapshot)
+    lease = _TestLease(
+        "Clipboard probe",
+        [(item.format_id, item.data) for item in snapshot.formats],
+        target_process_id=target.process_id,
+        expected_sequence=snapshot.sequence_number,
+        restore_delay_ms=750,
+        dictation=DictationInsertion(target),
+    )
+    assert lease.publish()
+    try:
+        assert lease.arm_dictation_paste()
+        key = {"modifiers": 2, "windowsVirtualKeyCode": 86, "key": "v", "code": "KeyV"}
+        for action in ("rawKeyDown", "keyUp"):
+            await cdp.call("Input.dispatchKeyEvent", {"type": action, **key})
+    finally:
+        lease.finish(dispatched=True)
+        assert await asyncio.to_thread(lease.wait, 3)
+    print("Delayed read: anonymous=", lease.anonymous, "identified=", lease.identified, "restore=", lease.status)
+    assert lease.status in {"consumerAcknowledged", "fallbackDelay"}
+    if lease.anonymous and not lease.identified:
+        assert not lease.wait_for_handoff()
+
+
+async def _check_editor(cdp: CdpClient, pid: int, field: str) -> None:
+    text = "Grüße aus Köln – 42 😀"
+    if field != "single":
+        text += "\r\nZweite Zeile"
+    expected = text.replace("\r\n", "\u2028")
+    target = await _select(cdp, pid, field)
+    guard = DictationInsertion(target)
+    markers: list[str] = []
+    assert await injector.inject_text_once_async(
+        text, target_guard=guard, injection_method="auto", on_injection_marker=markers.append
+    ), guard.reason
+    assert markers == ["injection_target_validated", "paste_requested", "paste"]
+    assert guard.delivered and guard.reason is None
+    for _ in range(60):
+        value = await cdp.evaluate(
+            f"""(() => {{
+              const el = document.getElementById('{field}');
+              return el.isContentEditable ? el.textContent : el.value;
+            }})()"""
+        )
+        if value.replace("\xa0", " ") == expected:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError(f"Native delivery did not replace the selection in {field}")
+    assert await cdp.evaluate("window.submits === 0 && window.pastes === 0")
+    print("Verified exact editor text without paste or submit:", field)
+
+
+async def main() -> None:
+    if (
+        sys.platform != "win32"
+        or os.getenv("GITHUB_ACTIONS") != "true"
+        or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
+    ):
+        raise RuntimeError("Requires a disposable GitHub-hosted Windows runner")
+    with tempfile.TemporaryDirectory(prefix="scriber-dictation-", ignore_cleanup_errors=True) as temp:
+        port = find_free_port()
+        browser = start_browser(resolve_browser_path(), port, Path(temp), headed=True)
+        cdp = None
+        try:
+            cdp = await connect_to_browser(port)
+            print("Fixture browser:", (await cdp.call("Browser.getVersion"))["product"])
+            await cdp.evaluate(
+                """document.body.innerHTML = '<input id="probe"><input id="single" value="replace">'
+                    + '<textarea id="multi">replace</textarea><div id="chat" contenteditable>replace</div>';"""
+            )
+            await _probe_guarded_paste(cdp, await _select(cdp, browser.pid, "probe"))
+            await cdp.evaluate(
+                """window.pastes = 0; window.submits = 0;
+                   document.addEventListener('paste', () => window.pastes++);
+                   document.addEventListener('keydown', e => { if(e.key === 'Enter') window.submits++; });"""
+            )
+            for field in ("single", "multi", "chat"):
+                await _check_editor(cdp, browser.pid, field)
+        finally:
+            if cdp:
+                await cdp.close()
+            terminate_process(browser, timeout_sec=10.0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

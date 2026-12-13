@@ -1302,8 +1302,12 @@ startup retains the authoritative legacy rowid repair.
 Python's automatic text-insertion owner first offers an exact focused classic
 Office editor to `office_text_insert.py`. NativeOM comes from its `_WwG` HWND,
 with matching process/target checks, UTF-16-correct BSTR allocation, and bounded
-COM cancellation. A successful write leaves the clipboard untouched; an
-uncertain write never falls through to a duplicate paste. For verified standard
+COM cancellation. For a verified Chromium or Electron window, automatic Live
+Mic uses bounded character messages to the captured host. This avoids
+disclosing speech to a Chromium worker with no identifiable clipboard HWND.
+The [desktop contract](contracts/desktop-and-api.md) specifies how focus,
+line breaks and partial writes are handled. Neither direct route retries
+an uncertain write through the clipboard. For verified standard
 Edit consumers, `windows_clipboard_lease.py` owns delayed rendering and confirmed
 read completion before restoring the bounded original formats. Unknown readers
 retain the conservative fallback, and newer user copies always win.

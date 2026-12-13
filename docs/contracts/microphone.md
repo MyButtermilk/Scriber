@@ -19,6 +19,11 @@
   empty sessions stay quiet.
   See [desktop insertion](desktop-and-api.md) and
   [the simulated handoff tests](../../tests/test_dictation_target.py).
+- In automatic mode, a [Chromium editor](../../src/runtime/windows_editor.py)
+  receives text directly through its verified host. An interrupted write
+  must stop even if the same window later regains focus. Keep the
+  [browser cases](../../tests/test_chromium_text_insert.py) separate from the
+  [real editor smoke](../../scripts/smoke_chromium_dictation.py).
 - A delete in progress or a committed deletion revokes outstanding handoffs,
   including delayed clipboard reads and queued Office insertion. For deferred
   text, allow the pipeline runner up to one second after provider stop to

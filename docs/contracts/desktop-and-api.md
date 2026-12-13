@@ -219,6 +219,17 @@
   Preserve the UTF-16 BSTR length, repeated target checks, bounded COM
   cancellation, conservative unsupported-selection fallback, and terminal
   outcome after an uncertain write; never retry that write through paste.
+  In a Chromium browser or Electron host, `auto` uses
+  `runtime/windows_editor.py` to send printable UTF-16 units directly to the
+  original `Chrome_WidgetWin_1`. Chromium can open the clipboard without a
+  reader HWND on a worker thread. Keep anonymous reads blocked. Revalidate
+  the target, revocation and focused native control before each bounded
+  `WM_CHAR` call. Send no Enter or Tab commands. Represent line breaks with
+  U+2028 and tabs with spaces in the editor only. A timeout or partial write
+  ends automatic delivery for this dictation. Never also send Ctrl+V. A
+  message acknowledgement alone does not establish what a web page displayed.
+  This identifies a native window and focus control, not a particular DOM
+  field or tab. An explicit `paste` choice keeps its guarded clipboard path.
   `windows_clipboard_lease.py` restores verified standard Edit consumers after
   their confirmed read completes. Other controls, including RichEdit, may
   reread formats and keep the conservative delay. For bound dictation, always

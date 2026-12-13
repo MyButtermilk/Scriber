@@ -99,6 +99,10 @@ jobs:
         working-directory: Frontend
         run: npm ci --no-audit --no-fund
 
+      - name: Verify native dictation in Windows Chromium editors
+        shell: pwsh
+        run: .\venv\Scripts\python.exe scripts\smoke_chromium_dictation.py
+
       - name: Restore locked FFmpeg test runtime
         shell: pwsh
         env:

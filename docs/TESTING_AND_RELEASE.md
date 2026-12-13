@@ -95,6 +95,13 @@ probe owns a hidden Edit target and preserves the prior clipboard; the Office
 probe creates/discards its own document and restores focus if still owned.
 Source tests do not establish an installed-app target matrix by themselves.
 
+The Windows real-browser job runs `scripts/smoke_chromium_dictation.py` in
+its own disposable profile. It checks delayed clipboard access with synthetic
+text, then verifies the resulting text inside a real input, textarea and
+editable chat surface. The command refuses to run on a personal workstation.
+Use `tests/test_chromium_text_insert.py` locally for window, process,
+revocation, partial-write and timeout behavior without desktop interaction.
+
 Frozen validation must exercise the new RSS parser/DTD policy and Office's lazy
 `comtypes.client.dynamic` path plus UTF-16 BSTR behavior, not merely import
 `src.pipeline`. A fresh staged application must include every new first-party

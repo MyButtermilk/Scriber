@@ -89,7 +89,10 @@ Use the normal hotkey for fast, faithful speech-to-text. Use the separate post-p
   you choose the OpenRouter fallback model. Whenever that fallback actually
   completes a dictation, Scriber shows a native Windows toast even while the
   main window is hidden; browser and shell-failure paths retain an in-app toast
-- Clipboard-aware insertion with bounded clipboard restoration
+- Start with a shortcut while the destination window is active. Automatic
+  insertion sends text directly to supported Chrome and Electron editors
+  without replacing your clipboard or pressing Enter. Keep the same field
+  selected. If you switch windows, the text stays in Live Mic for copying.
 - Searchable recent recordings with useful transcript excerpts
 
 ### ▶️ YouTube captions when possible. Audio when needed.
