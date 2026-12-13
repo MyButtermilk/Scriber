@@ -2180,8 +2180,10 @@ Exercise both installation entry points on Windows. The Settings test
 `DesktopUpdateConnection.test.tsx` includes the live socket and health timer.
 Unchanged credentials after focus and two polls must allow the handoff.
 Changing the endpoint or token must prevent it. The native tray tests run
-the actual updater plugin against a signed four-byte loopback fixture and a
-modified copy, with the installer replaced by an assertion. They also cover
+the actual updater plugin against a version-signed four-byte loopback fixture,
+a modified copy and an incorrect advertised version. The test restores
+metadata locally, which requires a version inside the signed comment.
+An assertion stands in for the installer. The tests also cover
 concurrent owners, an active meeting, a short capture between idle reads and
 retry after a failure. The MSVC shell-core test executable links Tauri's
 native menu code and needs its own Common Controls v6 manifest. Its build

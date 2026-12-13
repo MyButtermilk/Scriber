@@ -122,9 +122,8 @@ mod minisign_fixture;
 
 #[cfg(test)]
 mod tests {
+    use super::minisign_fixture::{PUBLIC_KEY_TEXT, SIGNATURE, VERSION};
     use super::*;
-
-    use super::minisign_fixture::{PUBLIC_KEY_TEXT, SIGNATURE};
 
     #[test]
     fn verifies_known_minisign_fixture() {
@@ -144,9 +143,24 @@ mod tests {
 
     #[test]
     fn rejects_tampered_signature() {
-        let tampered = STANDARD.encode(SIGNATURE.replacen("RUQf", "RUQg", 1));
+        let (body, encoded_seal) = SIGNATURE.rsplit_once('\n').unwrap();
+        let mut seal = STANDARD.decode(encoded_seal).unwrap();
+        seal[0] ^= 1;
+        let tampered = STANDARD.encode(format!("{body}\n{}", STANDARD.encode(seal)));
         let public_key = STANDARD.encode(PUBLIC_KEY_TEXT);
         assert!(verify_bytes(b"test", &tampered, &public_key).is_err());
+    }
+
+    #[test]
+    fn rejects_tampered_signed_version() {
+        let changed = SIGNATURE.replace(&format!("version:{VERSION}"), "version:3.0.0");
+        assert_ne!(changed, SIGNATURE);
+        assert!(verify_bytes(
+            b"test",
+            &STANDARD.encode(changed),
+            &STANDARD.encode(PUBLIC_KEY_TEXT)
+        )
+        .is_err());
     }
 
     #[test]

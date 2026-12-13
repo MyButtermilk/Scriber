@@ -1,13 +1,13 @@
-//! Public Minisign verification vector for the four bytes b"test".
+//! Public test vector from tauri-plugin-updater 2.14.0, offline_tests.
+//! The four bytes b"test" were signed with a disposable key and --app-version 2.0.0.
+pub const VERSION: &str = "2.0.0";
 pub const PUBLIC_KEY_TEXT: &str = concat!(
-    "untrusted comment: minisign public key 73620F1852B49F1F\n",
-    "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n",
+    "untrusted comment: minisign public key: A49EF4746FA6E6D7\n",
+    "RWTX5qZvdPSepDGWg2bz8n6ArQnBMwgQK1geVosorcbLzcunD+KJ+cYe",
 );
 pub const SIGNATURE: &str = concat!(
-    "untrusted comment: signature from minisign secret key\n",
-    "RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/",
-    "z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n",
-    "trusted comment: timestamp:1633700835\tfile:test\tprehashed\n",
-    "wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJ",
-    "pIidRJnp94ABQkJAgAooBQ==",
+    "untrusted comment: signature from tauri secret key\n",
+    "RUTX5qZvdPSepPF2zsjvP/L/TQtBLRnWRvaq+4omK1UEugtQp/USrGiI1v762sDy3id3aor7bRC9ETyeot6lMHHrWoZ5hjUM1Qc=\n",
+    "trusted comment: timestamp:1791649051\tfile:payload\tversion:2.0.0\n",
+    "DDq2CLOEl5cQmC2eJRHlnZPVViOZsu1CjpPKQoei4A/XBfkDqGO0B+QMrcrHgEQ5qV3mne75tdFWhJpqUXh9AA==",
 );

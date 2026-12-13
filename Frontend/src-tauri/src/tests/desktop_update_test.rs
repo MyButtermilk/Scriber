@@ -45,11 +45,28 @@ fn tray_download_uses_real_plugin_signature_verification_before_handoff() {
         .restore_update(manifest(&current))
         .unwrap()
         .is_none());
-    for (sample, expected) in [("test", Ok(())), ("tEst", Err(Problem::Verification))] {
+    // restore_update requires the signed version even if the updater's online
+    // check also supports legacy signatures. Verify the untouched fixture
+    // and prove that re-labelling it fails independently of byte corruption.
+    let restored = |version: &str| updater.restore_update(manifest(version)).unwrap().unwrap();
+    restored(minisign_fixture::VERSION).verify(b"test").unwrap();
+    assert!(matches!(
+        restored("3.0.0").verify(b"test"),
+        Err(UpdateError::SignedVersionMismatch { .. })
+    ));
+    for (sample, version, expected) in [
+        ("test", minisign_fixture::VERSION, Ok(())),
+        (
+            "tEst",
+            minisign_fixture::VERSION,
+            Err(Problem::Verification),
+        ),
+        ("test", "3.0.0", Err(Problem::Verification)),
+    ] {
         // Only the fixture transport runs over loopback. The configured
         // release endpoint is never contacted and no installer is executed.
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut update = updater.restore_update(manifest("99.0.0")).unwrap().unwrap();
+        let mut update = restored(version);
         update.download_url = format!("http://{}/fixture", listener.local_addr().unwrap())
             .parse()
             .unwrap();
