@@ -260,6 +260,9 @@ checkout of `39f4cdaa`. The script creates disposable SQLite databases under
 six active episodes, and two possible retained audio files. One has a byte
 counter and no file, the other has a file and a zero counter. The processor
 and HTTP transport are mocks. No subscription refresh or provider work runs.
+Each fixture binds the controller's history database to its own directory.
+The benchmark closes the service writer before measuring the database file
+so committed pages still in the WAL count toward the reported size.
 
 Windows, Python 3.14.9, SQLite 3.53.1. Values are elapsed milliseconds in the
 Python service, excluding HTTP and rendering. Each process discarded one

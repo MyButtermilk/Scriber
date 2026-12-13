@@ -136,14 +136,15 @@ async def _measure(root: Path, per_show: int, iterations: int) -> dict:
         assert results["title"][0] == 100 * len(range(0, per_show, 21))
         assert results["transcript"][0] == sum(row[2] for row in results["library"][1:])
         assert results["unread"][0] == sum(row[4] for row in results["library"][1:])
-        return {
-            "episodes": per_show * 100,
-            "medianMs": {name: round(median(values), 2) for name, values in timings.items()},
-            "resultDigest": hashlib.sha256(json.dumps(results).encode()).hexdigest()[:16],
-            "storeBytes": service._store.path.stat().st_size,
-        }
     finally:
         await service.close()
+    # Closing the writer checkpoints any outstanding WAL pages before sizing.
+    return {
+        "episodes": per_show * 100,
+        "medianMs": {name: round(median(values), 2) for name, values in timings.items()},
+        "resultDigest": hashlib.sha256(json.dumps(results).encode()).hexdigest()[:16],
+        "storeBytes": service._store.path.stat().st_size,
+    }
 
 
 def main() -> None:
@@ -155,7 +156,13 @@ def main() -> None:
     for per_show in (24, 200):
         with tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="podcast-benchmark-") as directory:
             root = Path(directory)
-            with patch.dict(os.environ, SCRIBER_DATA_DIR=directory, SCRIBER_DATABASE_PATH=str(root / "history.db")):
+            history = root / "history.db"
+            # The controller resolves its database once at import. Rebind it
+            # for each fixture so the second size never reads the first one.
+            with (
+                patch.dict(os.environ, SCRIBER_DATA_DIR=directory, SCRIBER_DATABASE_PATH=str(history)),
+                patch("src.database._DB_PATH", history),
+            ):
                 measurements.append(asyncio.run(_measure(root, per_show, args.iterations)))
     print(
         json.dumps(
