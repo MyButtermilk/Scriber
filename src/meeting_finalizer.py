@@ -7,7 +7,6 @@ import hashlib
 import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +39,7 @@ from src.data.transcript_artifact_store import (
     RecoveryBundle,
     StageUnit,
     TrackRecoveryBundle,
+    TrackStageResult,
     TranscriptArtifactStore,
 )
 from src.meeting_analysis import MEETING_ANALYSIS_SCHEMA_VERSION, analyze_meeting
@@ -575,6 +575,106 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             logger.debug("Cancellation arrived after Meeting canonical commit; completing finalization")
         return result
 
+    async def _transcribe_track(
+        self,
+        source: str,
+        track: PreparedMeetingTrack,
+        provider: str,
+        execution_route: dict[str, Any],
+        attempt: AttemptRecord,
+        owner: str,
+    ) -> tuple[TrackStageResult | None, Any]:
+        """Persist each provider result before another track can begin."""
+        path = track.path
+        duration_ms = track.duration_ms
+        provider_duration_limit = meeting_max_duration_seconds(
+            provider,
+            str(execution_route.get("model") or ""),
+        )
+        if provider_duration_limit is not None and duration_ms > provider_duration_limit * 1_000:
+            raise ValueError(
+                f"{provider} accepts Meeting tracks up to "
+                f"{provider_duration_limit // 60} minutes; choose a compatible "
+                "final transcription model for this recording."
+            )
+        parts: list[str] = []
+
+        def on_transcription(text: str, is_final: bool) -> None:
+            if is_final and text.strip():
+                parts.append(text.strip())
+
+        pipeline = self.pipeline_factory(
+            service_name=provider,
+            on_status_change=None,
+            on_audio_level=None,
+            on_transcription=on_transcription,
+            on_progress=None,
+            enable_speaker_diarization=True,
+            direct_file_speaker_diarization=True,
+            execution_route=execution_route,
+            direct_file_expected_duration_seconds=duration_ms / 1_000.0,
+            provider_http_transport=self.provider_http_transport,
+        )
+        direct_upload = supports_direct_file_upload(provider)
+        provider_input = path
+        provider_derivative: Path | None = None
+        try:
+            if direct_upload and execution_route.get("transport") in {
+                "webm_opus_task_derivative",
+                "mp3_task_derivative",
+            }:
+                provider_derivative = await self._create_provider_derivative(
+                    path,
+                    source=source,
+                    transport=str(execution_route["transport"]),
+                )
+                provider_input = provider_derivative
+            if direct_upload:
+                await pipeline.transcribe_file_direct(str(provider_input))
+            else:
+                await pipeline.transcribe_file(str(provider_input))
+        finally:
+            if provider_derivative is not None:
+                provider_derivative.unlink(missing_ok=True)
+        text = "\n".join(parts).strip()
+        payload = getattr(pipeline, "last_structured_transcript_payload", None)
+        provider_units, evidence = stage_units_from_provider(
+            provider=provider,
+            payload=payload,
+            text=text,
+            duration_ms=duration_ms,
+            source_track=source,
+            origin_ms=track.timeline_origin_ms,
+        )
+        if not provider_units:
+            if not text:
+                # A canonical Meeting track may legitimately be
+                # silent (for example, no remote participant audio
+                # on the system loopback). Do not fabricate a
+                # segment or fail the other track's valid speech.
+                return None, None
+            raise ValueError(
+                f"The final transcription provider returned text but no usable {source} transcript segments."
+            )
+        if not text:
+            text = "\n".join(unit.text.strip() for unit in provider_units if unit.text.strip()).strip()
+        if not text:
+            raise ValueError(f"The final transcription provider returned unusable empty {source} transcript segments.")
+        track_result = await to_thread_cancellation_barrier(
+            self.artifact_store.persist_track_stage_result,
+            attempt.id,
+            source_track=source,
+            expected_version=attempt.state_version,
+            transcript_text=text,
+            units=provider_units,
+            evidence={
+                **evidence,
+                "sourceAudio": self._track_audio_evidence(track),
+            },
+            lease_owner=owner,
+        )
+        return track_result, payload
+
     @staticmethod
     def _release_meeting_cohere() -> None:
         from src.onnx_stt import keep_model_warm, release_idle_model
@@ -587,8 +687,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
     async def run(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
         self._active_attempt_lease = None
         try:
-            with ExitStack() as model_scope:
-                return await self._run_impl(meeting_id, progress, model_scope)
+            return await self._run_impl(meeting_id, progress)
         finally:
             lease = self._active_attempt_lease
             await self._stop_attempt_lease_heartbeat()
@@ -614,7 +713,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     # result with best-effort lease cleanup.
                     pass
 
-    async def _run_impl(self, meeting_id: str, progress: ProgressCallback, model_scope: ExitStack) -> dict[str, Any]:
+    async def _run_impl(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
         meeting = await asyncio.to_thread(self.store.get, meeting_id)
         await progress("Preparing durable audio", 0.05)
         tracks: dict[str, PreparedMeetingTrack] = {}
@@ -705,133 +804,51 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if recovered_stage is not None:
             canonical_units = list(recovered_stage.units)
         else:
-            pending_tracks = transcription_tracks.keys() - by_source.keys()
-            if (
-                pending_tracks
-                and meeting["finalProvider"] == "onnx_local"
-                and execution_route.get("model") == cohere.MODEL_ID
-            ):
+            # Persist Cohere's results first so neither speaker pass overlaps the
+            # meeting-only model. Other providers still finish one track at a time.
+            provider = meeting["finalProvider"]
+            staged: dict[str, tuple[TrackStageResult | None, Any]] = {}
+            pending = transcription_tracks.keys() - by_source.keys()
+            if pending and provider == "onnx_local" and execution_route.get("model") == cohere.MODEL_ID:
                 from src.onnx_stt import model_session
 
-                # A settings change between the two tracks must not evict the
-                # shared session. Release it before speaker analysis, even on failure.
-                model_scope.enter_context(model_session(cohere.MODEL_ID))
-                model_scope.callback(self._release_meeting_cohere)
+                with model_session(cohere.MODEL_ID) as session:
+                    try:
+                        for source, track in transcription_tracks.items():
+                            if source in pending:
+                                staged[source] = await self._transcribe_track(
+                                    source, track, provider, execution_route, attempt, owner
+                                )
+                                if len(staged) < len(pending) and staged[source][0] is not None:
+                                    await progress(f"Transcribed {source} audio", 0.4)
+                    finally:
+                        self._release_meeting_cohere()
+                await session.wait_for_eviction()
 
             derivation_by_source = {
                 item.source_track: item
                 for item in track_derivations
                 if item.derivation_kind == "local_speaker_diarization"
             }
+            speaker_start = 0.45 if staged else 0.25
             for index, (source, track) in enumerate(transcription_tracks.items()):
-                path = track.path
-                duration_ms = track.duration_ms
-                timeline_origin_ms = track.timeline_origin_ms
-                track_result = by_source.get(source)
-                pipeline = None
-                payload = None
+                if source in by_source:
+                    track_result, payload = by_source[source], None
+                elif source in staged:
+                    track_result, payload = staged.pop(source)
+                else:
+                    track_result, payload = await self._transcribe_track(
+                        source, track, provider, execution_route, attempt, owner
+                    )
                 if track_result is None:
-                    provider_duration_limit = meeting_max_duration_seconds(
-                        meeting["finalProvider"],
-                        str(execution_route.get("model") or ""),
+                    empty_sources.append(source)
+                    await progress(
+                        f"No {source} speech detected; continuing with other tracks",
+                        0.25 + (index + 1) * 0.25,
                     )
-                    if provider_duration_limit is not None and duration_ms > provider_duration_limit * 1_000:
-                        raise ValueError(
-                            f"{meeting['finalProvider']} accepts Meeting tracks up to "
-                            f"{provider_duration_limit // 60} minutes; choose a compatible "
-                            "final transcription model for this recording."
-                        )
-                    parts: list[str] = []
-
-                    def on_transcription(
-                        text: str,
-                        is_final: bool,
-                        transcript_parts: list[str] = parts,
-                    ) -> None:
-                        if is_final and text.strip():
-                            transcript_parts.append(text.strip())
-
-                    pipeline = self.pipeline_factory(
-                        service_name=meeting["finalProvider"],
-                        on_status_change=None,
-                        on_audio_level=None,
-                        on_transcription=on_transcription,
-                        on_progress=None,
-                        enable_speaker_diarization=True,
-                        direct_file_speaker_diarization=True,
-                        execution_route=execution_route,
-                        direct_file_expected_duration_seconds=duration_ms / 1_000.0,
-                        provider_http_transport=self.provider_http_transport,
-                    )
-                    provider_input = path
-                    provider_derivative: Path | None = None
-                    try:
-                        if supports_direct_file_upload(meeting["finalProvider"]) and execution_route.get(
-                            "transport"
-                        ) in {"webm_opus_task_derivative", "mp3_task_derivative"}:
-                            provider_derivative = await self._create_provider_derivative(
-                                path,
-                                source=source,
-                                transport=str(execution_route["transport"]),
-                            )
-                            provider_input = provider_derivative
-                        if supports_direct_file_upload(meeting["finalProvider"]):
-                            await pipeline.transcribe_file_direct(str(provider_input))
-                        else:
-                            await pipeline.transcribe_file(str(provider_input))
-                    finally:
-                        if provider_derivative is not None:
-                            provider_derivative.unlink(missing_ok=True)
-                    pending_tracks.remove(source)
-                    if not pending_tracks:
-                        model_scope.close()
-                    text = "\n".join(parts).strip()
-                    payload = getattr(pipeline, "last_structured_transcript_payload", None)
-                    provider_units, evidence = stage_units_from_provider(
-                        provider=meeting["finalProvider"],
-                        payload=payload,
-                        text=text,
-                        duration_ms=duration_ms,
-                        source_track=source,
-                        origin_ms=timeline_origin_ms,
-                    )
-                    if not provider_units:
-                        if not text:
-                            # A canonical Meeting track may legitimately be
-                            # silent (for example, no remote participant audio
-                            # on the system loopback). Do not fabricate a
-                            # segment or fail the other track's valid speech.
-                            empty_sources.append(source)
-                            await progress(
-                                f"No {source} speech detected; continuing with other tracks",
-                                0.25 + (index + 1) * 0.25,
-                            )
-                            continue
-                        raise ValueError(
-                            "The final transcription provider returned text but no usable "
-                            f"{source} transcript segments."
-                        )
-                    if not text:
-                        text = "\n".join(unit.text.strip() for unit in provider_units if unit.text.strip()).strip()
-                    if not text:
-                        raise ValueError(
-                            f"The final transcription provider returned unusable empty {source} transcript segments."
-                        )
-                    track_result = await to_thread_cancellation_barrier(
-                        self.artifact_store.persist_track_stage_result,
-                        attempt.id,
-                        source_track=source,
-                        expected_version=attempt.state_version,
-                        transcript_text=text,
-                        units=provider_units,
-                        evidence={
-                            **evidence,
-                            "sourceAudio": self._track_audio_evidence(track),
-                        },
-                        lease_owner=owner,
-                    )
+                    continue
+                if source not in by_source:
                     track_results.append(track_result)
-                    by_source[source] = track_result
 
                 selected_units = list(track_result.units)
                 native_speaker_evidence = bool(track_result.evidence.get("nativeSpeakerEvidence"))
@@ -844,9 +861,10 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     and self.speaker_diarizer is not None
                     and await diarization_component_installed(self.speaker_diarizer)
                 ):
-                    await progress("Separating speakers locally...", 0.25 + index * 0.25)
+                    speaker_progress = max(speaker_start, 0.25 + index * 0.25)
+                    await progress("Separating speakers locally...", speaker_progress)
                     normalized_words = None
-                    if pipeline is None:
+                    if source in by_source:
                         normalized_words = [
                             {
                                 "text": unit.text,
@@ -863,19 +881,19 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                         ]
                     try:
                         fallback_segments, _turns = await self.speaker_diarizer.transcribe_with_fallback_speakers(
-                            audio_path=path,
+                            audio_path=track.path,
                             provider=meeting["finalProvider"],
                             payload=payload,
                             text=track_result.transcript_text,
                             source=source,
-                            timeline_origin_ms=timeline_origin_ms,
+                            timeline_origin_ms=track.timeline_origin_ms,
                             normalized_words=normalized_words,
                         )
                     except DiarizationIneligibleError:
                         fallback_segments = []
                         await progress(
                             "Local speaker separation skipped above 60 minutes; use native diarization",
-                            0.25 + index * 0.25,
+                            speaker_progress,
                         )
                     if fallback_segments:
                         selected_units = list(stage_units_from_local_segments(fallback_segments, source_track=source))

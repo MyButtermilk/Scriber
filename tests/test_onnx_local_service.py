@@ -144,6 +144,20 @@ async def test_buffered_onnx_file_service_flushes_instead_of_dropping_full_chunk
 
 
 @pytest.mark.asyncio
+async def test_busy_preload_does_not_prevent_buffered_dictation(monkeypatch, recognized):
+    from src.onnx_catalog import ModelBusyError
+
+    def busy(*_args):
+        raise ModelBusyError("model busy")
+
+    monkeypatch.setattr(onnx_local_service, "start_model_preload", busy)
+    audio = _speech(1)
+    down, _up = await run_test(_live_service(), frames_to_send=_audio_frames(audio))
+    assert recognized[0] == [audio]
+    assert [frame.text for frame in down if isinstance(frame, TranscriptionFrame)] == ["chunk 1"]
+
+
+@pytest.mark.asyncio
 async def test_long_live_dictation_keeps_every_word_in_completed_chunks(recognized):
     chunks, preloads = recognized
     # Live chunks are five minutes long; this dictation lasts 12 minutes.

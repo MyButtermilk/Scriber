@@ -570,9 +570,12 @@ Validate accepted authentication with a real download before reporting sign-in r
   The two CPU sessions are shared across live and file paths under one
   inference lock. The alignment output and a second Silero model are unused.
   The local provider session reserves its model for the entire buffered
-  pipeline, including the final flush. Cancellation signals the CPU worker
-  between decoder calls. Discard partial text and leave temporary WAV cleanup
-  with the worker until it has stopped. For YouTube, defer checking the
+  pipeline, including the final flush. Reserve each preload, load and inference
+  before submitting it to the executor. Release it when the worker finishes,
+  even if its asyncio waiter was cancelled while the worker was still queued.
+  Cancellation signals the CPU worker between decoder calls. Discard partial
+  text and leave temporary WAV cleanup with the worker until it has stopped.
+  For YouTube, defer checking the
   frozen audio model until captions and durable results have been ruled out.
 - New local Meeting captures and imports pin `initialOnnxModel` before
   calendar lookup or upload. Both tracks and retries use the original choice.
@@ -580,9 +583,14 @@ Validate accepted authentication with a real download before reporting sign-in r
   the new field retain the previous resolution. Keep model files available
   throughout active capture, pause, import and finalization. An idle Cohere
   session may release RAM during capture and reload after stop. Keep one
-  session across both tracks, including settings changes between them.
-  When the last track finishes or finalization aborts, release a meeting-only
-  model after its last user exits. Keep the selected dictation model warm.
+  session across both tracks, including settings changes and concurrent use
+  of another model. A switch may temporarily retain other leased models.
+  Retire them on last release and keep a single idle dictation model warm.
+  Persist each Cohere result before starting the next track. Release a
+  meeting-only session before either speaker pass, waiting only for an
+  eviction this finalizer initiated. On abort, a remaining worker or other
+  active user owns the last release. Other providers retain their per-track
+  speaker processing and paid-call recovery order.
 - Preserve the existing Parakeet download formats.
   Primeline Parakeet support uses ready Hugging Face artifacts only; Scriber
   must not quantize this model on end-user machines. Preserve `fp32` through

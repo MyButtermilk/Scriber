@@ -23,7 +23,8 @@ import wave
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
@@ -784,13 +785,24 @@ async def download_model(
     return await asyncio.shield(worker)
 
 
+@dataclass(slots=True)
+class ModelSession:
+    _eviction: Future[bool] | None = None
+
+    async def wait_for_eviction(self) -> None:
+        """Only wait for work scheduled by this session's own last release."""
+        if self._eviction is not None:
+            await asyncio.shield(asyncio.wrap_future(self._eviction))
+
+
 @contextlib.contextmanager
-def model_session(model_name: str, *, removing: bool = False) -> Iterator[None]:
+def model_session(model_name: str, *, removing: bool = False) -> Iterator[ModelSession]:
     """Protect buffered speech until the last pipeline finishes its final flush.
 
     Change ownership under a short lock. Never block capture on disk I/O or
     prevent two local jobs from sharing the same model.
     """
+    session = ModelSession()
     with _model_use_lock:
         if model_name in _removing_models or (removing and _model_users[model_name]):
             raise ModelBusyError("The local speech model is in use or being removed.")
@@ -799,7 +811,7 @@ def model_session(model_name: str, *, removing: bool = False) -> Iterator[None]:
         else:
             _model_users[model_name] += 1
     try:
-        yield
+        yield session
     finally:
         release = False
         with _model_use_lock:
@@ -809,19 +821,25 @@ def model_session(model_name: str, *, removing: bool = False) -> Iterator[None]:
                 _model_users[model_name] -= 1
                 if not _model_users[model_name]:
                     del _model_users[model_name]
-                    if model_name in _release_on_idle:
-                        _release_on_idle.remove(model_name)
-                        release = True
+                    release = model_name in _release_on_idle
         if release:
-            release_idle_model(model_name)
+            session._eviction = _schedule_eviction(model_name)
+
+
+def _schedule_eviction(model_name: str) -> Future[bool] | None:
+    try:
+        return _executor.submit(_evict_if_idle, model_name)
+    except RuntimeError:  # executor shutdown
+        return None
 
 
 def _evict_if_idle(model_name: str) -> bool:
     # Construct and destroy native sessions on a worker. A new job can have
     # arrived while this eviction was waiting behind a preload.
     with _model_load_lock, _model_use_lock:
-        if _model_users[model_name]:
+        if _model_users[model_name] or model_name not in _release_on_idle:
             return False
+        _release_on_idle.remove(model_name)
         keys = [key for key in _model_cache if key.startswith(f"{model_name}_")]
         removed = [_model_cache.pop(key) for key in keys]
     # Drop references after releasing both locks.
@@ -829,22 +847,25 @@ def _evict_if_idle(model_name: str) -> bool:
 
 
 def keep_model_warm(model_name: str) -> None:
-    """Withdraw a deferred eviction when a leased model was reselected."""
+    """Keep the reselected model as the single warm session after jobs finish."""
     with _model_use_lock:
         _release_on_idle.discard(model_name)
+        cached = {key.rsplit("_", 2)[0] for key in tuple(_model_cache)}
+    if model_name in cached:
+        for other in cached - {model_name}:
+            release_idle_model(other)
 
 
 def release_idle_model(model_name: str) -> None:
     """Free an unused model without delaying an active file job or audio capture."""
     with _model_use_lock:
-        if _model_users[model_name]:
-            _release_on_idle.add(model_name)
+        # Browsing the catalog alone must not create an executor thread.
+        if not _model_users[model_name] and not _model_cache and not _model_load_lock.locked():
             return
-    # Browsing the catalog alone must not create an executor thread.
-    if not _model_cache and not _model_load_lock.locked():
-        return
-    with contextlib.suppress(RuntimeError):  # executor shutdown
-        _executor.submit(_evict_if_idle, model_name)
+        _release_on_idle.add(model_name)
+        if _model_users[model_name]:
+            return
+    _schedule_eviction(model_name)
 
 
 def load_model(
@@ -884,6 +905,18 @@ def _log_model_preload_result(future: asyncio.Future) -> None:
         logger.warning("ONNX model preload failed (error_type={})", type(exc).__name__)
 
 
+def _submit_model_work(model_name: str, operation: Callable[..., Any], *args: Any) -> asyncio.Future:
+    # Reserve before queueing. Only the executor knows when a cancelled
+    # waiter's worker has actually stopped using the model and its files.
+    loop = asyncio.get_running_loop()
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(model_session(model_name))
+        worker = _executor.submit(operation, *args)
+        lease = stack.pop_all()
+    worker.add_done_callback(lambda _: lease.close())
+    return asyncio.wrap_future(worker, loop=loop)
+
+
 def start_model_preload(
     model_name: str,
     quantization: str | None = None,
@@ -894,15 +927,7 @@ def start_model_preload(
     Otherwise the first transcription loads the model only after stop. A later
     ``load_model`` call waits on the same lock and reuses the cached session.
     """
-    loop = asyncio.get_running_loop()
-    # The worker may outlive its cancelled asyncio waiter. Reserve the cache
-    # before queueing work and return the lease only when that worker is done.
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(model_session(model_name))
-        worker = _executor.submit(_preload_downloaded_model, model_name, quantization, use_vad)
-        lease = stack.pop_all()
-    worker.add_done_callback(lambda _: lease.close())
-    future = asyncio.wrap_future(worker, loop=loop)
+    future = _submit_model_work(model_name, _preload_downloaded_model, model_name, quantization, use_vad)
     future.add_done_callback(_log_model_preload_result)
     return future
 
@@ -951,8 +976,6 @@ def _load_model_impl(
     use_vad: bool = True,
 ):
     """Open one local recognizer. Cohere requires a previously verified download."""
-    global _model_cache
-
     if model_name not in ONNX_MODELS:
         raise ValueError(f"Unknown ONNX model: {model_name}")
     quantization_onnx, q_label = _normalize_quantization(quantization, model_name)
@@ -968,15 +991,18 @@ def _load_model_impl(
     logger.info("Loading ONNX model: {} (quantization={})", model_name, q_label)
     try:
         model = _open_recognizer(model_name, q_label, quantization_onnx, use_vad)
-        evicted_cache_keys = [key for key in _model_cache if key != cache_key]
-        _model_cache.clear()
-        _model_cache[cache_key] = model
-        if evicted_cache_keys:
-            logger.info(
-                "Released {} previous ONNX model cache entr{}",
-                len(evicted_cache_keys),
-                "y" if len(evicted_cache_keys) == 1 else "ies",
-            )
+        # A concurrent dictation must not force a second multi-GB load for
+        # the next meeting track. Only leased models may outlive a switch.
+        evicted = []
+        with _model_use_lock:
+            for key in tuple(_model_cache):
+                previous = key.rsplit("_", 2)[0]
+                if previous != model_name and _model_users[previous]:
+                    _release_on_idle.add(previous)
+                else:
+                    evicted.append(_model_cache.pop(key))
+            _model_cache[cache_key] = model
+        evicted.clear()  # Native destructors must not block lease acquisition.
         logger.info(f"Model loaded successfully: {model_name}")
         return model
 
@@ -1117,8 +1143,8 @@ async def _recognize(
     on_progress: Callable[[str], None] | None = None,
 ) -> str:
     """Share recognition, cancellation and ownership of any temporary WAV."""
-    loop = asyncio.get_running_loop()
     cancelled = threading.Event() if model_name == cohere.MODEL_ID else None
+    future: asyncio.Future | None = None
     worker_owns_file = False
 
     def cleanup():
@@ -1139,14 +1165,15 @@ async def _recognize(
 
     try:
         _notify_transcription_progress(on_progress, "Loading model...")
-        model = await asyncio.shield(loop.run_in_executor(_executor, load_model, model_name, quantization, use_vad))
+        future = _submit_model_work(model_name, load_model, model_name, quantization, use_vad)
+        model = await asyncio.shield(future)
         accepts_language = ONNX_MODELS.get(model_name, {}).get("supports_language_param")
         options: dict[str, Any] = {"language": language if accepts_language and language != "auto" else None}
         if cancelled is not None:
             options["cancelled"] = cancelled
 
         _notify_transcription_progress(on_progress, "Transcribing...")
-        future = loop.run_in_executor(_executor, recognize)
+        future = _submit_model_work(model_name, recognize)
         worker_owns_file = True
         text = await asyncio.shield(future)
         _notify_transcription_progress(on_progress, "Complete")
@@ -1154,6 +1181,9 @@ async def _recognize(
     except asyncio.CancelledError:
         if cancelled is not None:
             cancelled.set()
+        if future is not None:
+            # A late worker exception has no remaining asyncio waiter.
+            future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         raise
     finally:
         if not worker_owns_file:

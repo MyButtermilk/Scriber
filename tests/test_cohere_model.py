@@ -5,6 +5,7 @@ import hashlib
 import os
 import threading
 import wave
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -81,8 +82,48 @@ def test_reselecting_cohere_before_the_last_track_finishes_keeps_the_session(mon
         assert MODEL not in onnx_stt._release_on_idle
 
 
+def test_second_model_does_not_displace_an_active_meeting_session(monkeypatch):
+    cache = {}
+    open_model = Mock(side_effect=lambda *_: object())
+    executor = Mock()
+    executor.submit.side_effect = lambda operation, *args: operation(*args)
+    monkeypatch.setattr(onnx_stt, "_model_cache", cache)
+    monkeypatch.setattr(onnx_stt, "_executor", executor)
+    monkeypatch.setattr(onnx_stt, "_open_recognizer", open_model)
+    with onnx_stt.model_session(MODEL):
+        microphone = onnx_stt.load_model(MODEL, "q4", False)
+        with onnx_stt.model_session(onnx_stt.DEFAULT_MODEL):
+            dictation = onnx_stt.load_model(onnx_stt.DEFAULT_MODEL, "fp32", False)
+        assert onnx_stt.load_model(MODEL, "q4", False) is microphone
+        assert open_model.call_count == 2
+    assert list(cache.values()) == [dictation]
+    assert MODEL not in onnx_stt._release_on_idle
+
+
 @pytest.mark.asyncio
-async def test_cancelled_preload_releases_late_cache_entry_when_worker_finishes(monkeypatch):
+async def test_last_session_waits_for_its_worker_but_not_for_another_user(monkeypatch):
+    eviction = Future()
+    executor = Mock()
+    executor.submit.return_value = eviction
+    monkeypatch.setattr(onnx_stt, "_executor", executor)
+    with onnx_stt.model_session(MODEL) as last:
+        with onnx_stt.model_session(MODEL) as shared:
+            onnx_stt.release_idle_model(MODEL)
+        await shared.wait_for_eviction()
+        executor.submit.assert_not_called()
+    waiter = asyncio.create_task(last.wait_for_eviction())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    executor.submit.assert_called_once_with(onnx_stt._evict_if_idle, MODEL)
+    onnx_stt.keep_model_warm(MODEL)
+    eviction.set_result(onnx_stt._evict_if_idle(MODEL))
+    await waiter
+    assert not eviction.result()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["preload", "load", "recognize"])
+async def test_cancelled_waiter_reserves_model_until_worker_finishes(monkeypatch, operation):
     started = threading.Event()
     proceed = threading.Event()
     evicted = threading.Event()
@@ -91,28 +132,92 @@ async def test_cancelled_preload_releases_late_cache_entry_when_worker_finishes(
     monkeypatch.setattr(onnx_stt, "_model_cache", cache)
     evict = onnx_stt._evict_if_idle
 
-    def load(*_args):
+    def block_worker(*_args, **_kwargs):
         started.set()
         assert proceed.wait(5)
-        cache[key] = object()
-        return True
+        return "done"
+
+    def load(*_args):
+        if operation != "recognize":
+            block_worker()
+        cache[key] = Mock(recognize=block_worker)
+        return cache[key]
 
     def observe(name):
         if evict(name):
             evicted.set()
 
     monkeypatch.setattr(onnx_stt, "_preload_downloaded_model", load)
+    monkeypatch.setattr(onnx_stt, "load_model", load)
     monkeypatch.setattr(onnx_stt, "_evict_if_idle", observe)
-    future = onnx_stt.start_model_preload(MODEL)
+    if operation == "preload":
+        future = onnx_stt.start_model_preload(MODEL)
+    else:
+        future = asyncio.create_task(onnx_stt.transcribe_audio_bytes(bytes(1024), model_name=MODEL))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         future.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await future
         onnx_stt.release_idle_model(MODEL)
         assert onnx_stt._model_users[MODEL]
+        with pytest.raises(onnx_stt.ModelBusyError), onnx_stt.model_session(MODEL, removing=True):
+            pytest.fail("A worker is still using the model")
     finally:
         proceed.set()
     assert await asyncio.to_thread(evicted.wait, 5)
     assert not cache and not onnx_stt._model_users[MODEL]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_load_queued_behind_a_preload_retires_the_shared_model(monkeypatch):
+    busy = threading.Event()
+    proceed = threading.Event()
+    retired = threading.Event()
+    evict = onnx_stt._evict_if_idle
+    open_model = Mock(return_value=object())
+
+    def installed(*_args):
+        busy.set()
+        assert proceed.wait(5)
+        return True
+
+    def observe(name):
+        if evict(name):
+            retired.set()
+
+    monkeypatch.setattr(onnx_stt, "_model_cache", {})
+    monkeypatch.setattr(onnx_stt, "_open_recognizer", open_model)
+    monkeypatch.setattr(onnx_stt, "_evict_if_idle", observe)
+    monkeypatch.setattr(onnx_stt, "is_model_downloaded", installed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(onnx_stt, "_executor", pool)
+        preload = onnx_stt.start_model_preload(MODEL)
+        try:
+            assert await asyncio.to_thread(busy.wait, 5)
+            task = asyncio.create_task(onnx_stt.transcribe_audio_bytes(bytes(1024), model_name=MODEL))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            onnx_stt.release_idle_model(MODEL)
+            assert onnx_stt._model_users[MODEL] == 2
+        finally:
+            proceed.set()
+        assert await preload
+        assert await asyncio.to_thread(retired.wait, 5)
+    open_model.assert_called_once()
+    assert not onnx_stt._model_cache and not onnx_stt._model_users[MODEL]
+
+
+@pytest.mark.asyncio
+async def test_rejected_load_releases_reservation(monkeypatch):
+    executor = Mock()
+    executor.submit.side_effect = RuntimeError("executor shut down")
+    monkeypatch.setattr(onnx_stt, "_executor", executor)
+    with pytest.raises(RuntimeError, match="shut down"):
+        await onnx_stt.transcribe_audio_bytes(bytes(1024), model_name=MODEL)
+    assert not onnx_stt._model_users[MODEL]
 
 
 def test_catalog_is_pinned_data_only_and_reports_the_size_of_the_required_files():

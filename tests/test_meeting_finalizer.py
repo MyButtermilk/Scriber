@@ -401,34 +401,81 @@ async def test_local_meeting_uses_the_admitted_model_for_both_tracks_and_the_dur
     store.transition(meeting_id, "finalizing")
     routes = []
     releases = []
-    monkeypatch.setattr(onnx_stt, "release_idle_model", releases.append)
+    cache = {}
+    opened = []
+    evicted = threading.Event()
+    retrying = False
+    release = onnx_stt._evict_if_idle
+
+    def open_session(name, *_args):
+        opened.append(name)
+        return object()
+
+    def evict(name):
+        releases.append(name)
+        removed = release(name)
+        evicted.set()
+        return removed
+
+    monkeypatch.setattr(onnx_stt, "_model_cache", cache)
+    monkeypatch.setattr(onnx_stt, "_open_recognizer", open_session)
+    monkeypatch.setattr(onnx_stt, "_evict_if_idle", evict)
 
     class LocalPipeline(ScriberPipeline):
         async def transcribe_file(self, path):
             assert self.service_name == "onnx_local"
             assert onnx_stt._model_users[cohere.MODEL_ID] == 1
             assert not releases
-            if scenario == "cancelled" and routes:
+            if scenario == "cancelled" and routes and not retrying:
                 raise asyncio.CancelledError
+            if retrying:
+                assert "system" in Path(path).name, "The microphone result was already persisted"
             async with self._provider_session() as session:
                 assert session is None
                 service = self._create_stt_service(session, for_file=True)
                 routes.append((self.execution_route["model"], service.model_name, service.quantization))
+                onnx_stt.load_model(service.model_name, service.quantization, False)
                 text = "The agenda is ready." if "system" in Path(path).name else "Thank you for joining."
                 self.on_transcription(text, True)
             # Also change the selection between the two separate pipelines.
             Config.ONNX_MODEL = cohere.MODEL_ID if scenario == "active_dictation" else "nemo-canary-1b-v2"
 
-    finalizer = MeetingFinalizer(store, tmp_path / "audio", LocalPipeline, AsyncMock())
+    separated = []
+
+    class Diarizer:
+        def status(self):
+            return {"installed": True}
+
+        async def transcribe_with_fallback_speakers(self, *, source, normalized_words, **_kwargs):
+            assert len(routes) == 2
+            assert not onnx_stt._model_users[cohere.MODEL_ID]
+            assert bool(cache) == (scenario == "active_dictation")
+            if retrying and source == "microphone":
+                assert normalized_words
+            else:
+                assert normalized_words is None
+            separated.append(source)
+            return [], []
+
+    finalizer = MeetingFinalizer(store, tmp_path / "audio", LocalPipeline, AsyncMock(), speaker_diarizer=Diarizer())
     _stub_two_track_preparation(finalizer, tmp_path)
     try:
         if scenario == "cancelled":
             with pytest.raises(asyncio.CancelledError):
                 await finalizer.run(meeting_id, AsyncMock())
+            assert await asyncio.to_thread(evicted.wait, 5)
             assert releases == [cohere.MODEL_ID]
+            assert not cache
             assert not onnx_stt._model_users[cohere.MODEL_ID]
-            return
-        assert (await finalizer.run(meeting_id, AsyncMock()))["state"] == "ready"
+            assert not separated
+            releases.clear()
+            retrying = True
+        progress = AsyncMock()
+        assert (await finalizer.run(meeting_id, progress))["state"] == "ready"
+        fractions = [args[1] for args, _ in progress.await_args_list]
+        assert fractions == sorted(fractions)
+        assert opened == [cohere.MODEL_ID] * (2 if retrying else 1)
+        assert separated == ["microphone", "system"]
         assert routes == [(cohere.MODEL_ID, cohere.MODEL_ID, "q4")] * 2
         assert releases == ([] if scenario == "active_dictation" else [cohere.MODEL_ID])
         assert not onnx_stt._model_users[cohere.MODEL_ID]
