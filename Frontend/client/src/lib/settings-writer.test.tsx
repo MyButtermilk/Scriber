@@ -122,12 +122,18 @@ it("withholds the recorder's cached local provider until an interrupted switch c
   expect(result.current?.language).toBe("de");
   expect(writer.speechSnapshot().phase).toBe("unconfirmed");
   expect(writer.snapshot().engine).toBe("local");
+  const confirmed = vi.fn();
+  const unsubscribe = writer.subscribe(() => {
+    if (writer.speechSnapshot().phase === "ready") confirmed(client.getQueryData(["/api/settings"]));
+  });
   await act(async () => {
     const check = writer.verify();
     expect(writer.verify()).toBeUndefined();
     await check;
-    writer.bootstrap(writer.snapshot(), saved, old);
   });
+  unsubscribe();
+  expect(confirmed).toHaveBeenCalledExactlyOnceWith({ ...saved, defaultSttService: "openai" });
+  act(() => writer.bootstrap(writer.snapshot(), saved, old));
   expect(result.current?.defaultSttService).toBe("openai");
   expect(writer.speechSnapshot()).toEqual({ phase: "ready", model: "openai" });
   expect(transport.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["PUT", "GET", "GET"]);

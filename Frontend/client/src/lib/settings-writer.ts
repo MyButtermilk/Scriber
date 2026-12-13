@@ -81,7 +81,7 @@ function createWriter(client: QueryClient) {
     invalidateSettingsBootstrap();
   }
 
-  function confirmRoutes(change: RouteChange, settings: SettingsResponse, lost?: SettingsUpdatePayload) {
+  function acceptSettings(change: RouteChange, settings: SettingsResponse, lost?: SettingsUpdatePayload) {
     const route = change.cleanup ? readCleanup(settings) : null;
     const model = change.speech ? speechModel(settings) : "";
     // A GET may have overtaken a PUT still in transit. An old local value
@@ -98,6 +98,8 @@ function createWriter(client: QueryClient) {
       (!model || (lost?.defaultSttService && speechModel(lost) !== "onnx_local" && model === "onnx_local"))
     )
       throw new SpeechConfirmationMissing();
+    // Subscribers read the recording cache synchronously when the route becomes ready.
+    remember(settings);
     if (route) publish(route);
     if (change.speech === speech) setSpeech("ready", model);
   }
@@ -114,8 +116,7 @@ function createWriter(client: QueryClient) {
         { credentials: "include", cache: "no-store" },
         10_000,
       );
-      confirmRoutes(change, current, expect);
-      remember(current);
+      acceptSettings(change, current, expect);
       return current;
     } catch {
       if (change.cleanup) pending("unconfirmed");
@@ -135,8 +136,7 @@ function createWriter(client: QueryClient) {
       });
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid settings response");
       if (patch.apiKeys && !credentialsConfirmed(patch, saved)) throw new Error("Credential not confirmed");
-      confirmRoutes(changesRoute, saved);
-      remember(saved);
+      acceptSettings(changesRoute, saved);
     } catch (error) {
       invalidateSettingsBootstrap();
       if (!changesRoute.cleanup && !changesRoute.speech) throw error;
