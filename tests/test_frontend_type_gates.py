@@ -99,11 +99,18 @@ def test_settings_put_commits_the_server_response_to_the_global_query_cache() ->
     assert "tail = next.then(" in writer
     assert "enqueue(() => send(patch, changesRoute))" in writer
 
+    # A confirmed PUT and a reconciliation GET must both update the recorder
+    # cache before subscribers see the new provider or cleanup state.
     send = writer[writer.index("async function send(") :]
-    assert (
-        send.index("saved = await fetchJsonWithTimeout") < send.index("remember(saved)") < send.index("return saved;")
-    )
-    remember = writer[writer.index("function remember(") : writer.index("async function checkRoute(")]
+    commit = source_token_sequence_position(send, "acceptSettings(changesRoute, saved)")
+    assert send.index("saved = await fetchJsonWithTimeout") < commit < send.index("return saved;")
+    check = writer[writer.index("async function checkRoute(") : writer.index("async function send(")]
+    assert_source_contains_tokens(check, "acceptSettings(change, current, expect)")
+    accept = writer[writer.index("function acceptSettings(") : writer.index("function checking(")]
+    cache = source_token_sequence_position(accept, "remember(settings)")
+    assert cache < source_token_sequence_position(accept, "publish(route)")
+    assert cache < source_token_sequence_position(accept, 'setSpeech("ready", model)')
+    remember = writer[writer.index("function remember(") : writer.index("function acceptSettings(")]
     write = remember.index('client.setQueryData(["/api/settings"], settings)')
     assert remember.index("client.cancelQueries(") < write < remember.index("invalidateSettingsBootstrap();")
 
