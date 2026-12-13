@@ -69,23 +69,27 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export function setBackendBaseUrl(baseUrl: string): void {
-  const normalized = (baseUrl || "").trim().replace(/\/+$/, "");
-  if (normalized) {
-    backendBaseUrl = normalized;
-    if (typeof window !== "undefined") {
-      window.__SCRIBER_BACKEND_URL__ = normalized;
-    }
+// Focus and health checks read the same access pair repeatedly. A socket
+// restart invalidates in-flight installs, so publish real changes atomically.
+function setBackendAccess(baseUrl: string, sessionToken: string): void {
+  const url = (baseUrl || "").trim().replace(/\/+$/, "") || backendBaseUrl;
+  const token = (sessionToken || "").trim();
+  if (url === backendBaseUrl && token === backendSessionToken) return;
+  backendBaseUrl = url;
+  backendSessionToken = token;
+  if (typeof window !== "undefined") {
+    window.__SCRIBER_BACKEND_URL__ = url;
+    window.__SCRIBER_SESSION_TOKEN__ = token;
+    window.dispatchEvent(new CustomEvent(BACKEND_SESSION_TOKEN_REQUIRED_EVENT));
   }
 }
 
+export function setBackendBaseUrl(baseUrl: string): void {
+  setBackendAccess(baseUrl, backendSessionToken);
+}
+
 export function setBackendSessionToken(sessionToken: string): void {
-  const normalized = (sessionToken || "").trim();
-  backendSessionToken = normalized;
-  if (typeof window !== "undefined") {
-    window.__SCRIBER_SESSION_TOKEN__ = normalized;
-    window.dispatchEvent(new CustomEvent(BACKEND_SESSION_TOKEN_REQUIRED_EVENT));
-  }
+  setBackendAccess(backendBaseUrl, sessionToken);
 }
 
 export function setBackendSessionTokenRequired(required: boolean): void {
@@ -152,8 +156,7 @@ async function loadBackendAccessFromTauri(): Promise<string> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const access = await withPromiseTimeout(invoke<BackendAccess>("get_backend_access"), 2_000, "Tauri backend access");
-    setBackendBaseUrl(access.baseUrl);
-    setBackendSessionToken(access.sessionToken);
+    setBackendAccess(access.baseUrl, access.sessionToken);
     benchmarkActivationEnabled = access.benchmarkActivationEnabled === true;
     loaded = true;
   } catch (error) {

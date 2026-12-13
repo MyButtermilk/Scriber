@@ -227,14 +227,17 @@ fn tray_status(app: AppHandle) -> TrayStatus {
 #[tauri::command]
 fn set_tray_update_status(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     status: TrayUpdateStatusInput,
 ) -> Result<TrayStatus, String> {
+    let owner = desktop_update::Owner::for_window(window.label())
+        .ok_or("Unknown update window")?;
     let next = update_tray_status_for_app(&app, |state| {
+        // A late cache or progress event must never acquire or release a gate.
+        if !state.accepts_update_status(owner, status.installing) {
+            return;
+        }
         state.update_available = status.available;
-        state.update_installing = status.installing
-            || app
-                .state::<desktop_update::DesktopUpdateInstallGate>()
-                .is_active();
         state.update_version = status
             .version
             .map(|value| sanitize_update_field(&value, 32))

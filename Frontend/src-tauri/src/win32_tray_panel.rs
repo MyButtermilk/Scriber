@@ -687,22 +687,21 @@ mod imp {
                     std::thread::spawn(move || cb());
                 }
             }
-            "check_updates" => {
+            "check_updates" | "install_update" => {
                 let (model, view, callback) = {
                     let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-                    if shared.model.checking_updates || shared.model.update_installing {
+                    let Some(callback) = shared.on_action.clone() else {
+                        return;
+                    };
+                    if !shared.model.start_update_action(&action) {
                         return;
                     }
-                    shared.model.checking_updates = true;
-                    shared.model.update_check_message.clear();
-                    (shared.model.clone(), shared.view, shared.on_action.clone())
+                    (shared.model.clone(), shared.view, callback)
                 };
                 sync_geometry_and_show(hwnd, &model, view, false);
-                if let Some(cb) = callback {
-                    std::thread::spawn(move || {
-                        let _ = cb(action);
-                    });
-                }
+                std::thread::spawn(move || {
+                    let _ = callback(action);
+                });
             }
             _ => {
                 let copy_id = action.strip_prefix("copy_transcript:").map(str::to_owned);
@@ -780,9 +779,6 @@ mod imp {
             rt.show_gen.fetch_add(1, Ordering::AcqRel);
             shared.view = TrayPanelView::Main;
             shared.model.copy = None;
-            if !shared.model.checking_updates {
-                shared.model.update_check_message.clear();
-            }
             (shared.model.clone(), shared.on_refresh_recent.clone())
         };
         sync_geometry_and_show(hwnd, &model, TrayPanelView::Main, true);
@@ -1195,11 +1191,10 @@ mod imp {
         }
     }
 
-    pub fn set_update_check_result(checking: bool, message: String) {
+    pub fn set_update_feedback(status: crate::desktop_update::Feedback) {
         if let Some(Ok(rt)) = PANEL_RUNTIME.get() {
             let mut shared = rt.shared.lock().unwrap_or_else(|p| p.into_inner());
-            shared.model.checking_updates = checking;
-            shared.model.update_check_message = message;
+            shared.model.update_feedback = status;
             drop(shared);
             refresh_panel(rt);
         }
@@ -1240,6 +1235,6 @@ mod imp {
 
 #[cfg(all(not(test), windows))]
 pub use imp::{
-    begin_recent_refresh, finish_recent_refresh, hide, set_callbacks, set_update_check_result,
-    toggle, update_model, window_hwnd,
+    begin_recent_refresh, finish_recent_refresh, hide, set_callbacks, set_update_feedback, toggle,
+    update_model, window_hwnd,
 };

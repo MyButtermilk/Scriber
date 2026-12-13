@@ -2156,7 +2156,6 @@ fn tray_previews_stay_plain_and_only_current_available_text_can_be_copied() {
     assert_eq!(items[3].label.chars().count(), 72);
     assert!(items[3].label.ends_with('…'));
     assert!(super::recent_menu_entries(&serde_json::json!({}), false).is_none());
-    assert_eq!(super::UPDATES_SETTINGS_PATH, "/settings#settings-updates");
 }
 
 #[test]
@@ -2450,7 +2449,7 @@ fn tray_icon_state_prioritizes_recording_then_update_then_normal() {
     assert_eq!(tray_icon_kind(&update), TrayIconKind::Update);
 
     let installing = TrayStatus::from(&TrayStatusInner {
-        update_installing: true,
+        update_owner: Some(super::desktop_update::Owner::NativeTray),
         ..TrayStatusInner::default()
     });
     assert_eq!(tray_icon_kind(&installing), TrayIconKind::Update);
@@ -2458,7 +2457,7 @@ fn tray_icon_state_prioritizes_recording_then_update_then_normal() {
     let recording_during_update = TrayStatus::from(&TrayStatusInner {
         recording_active: true,
         update_available: true,
-        update_installing: true,
+        update_owner: Some(super::desktop_update::Owner::Main),
         ..TrayStatusInner::default()
     });
     assert_eq!(
@@ -2483,7 +2482,11 @@ fn tray_status_skips_unchanged_updates_but_preserves_each_public_transition() {
             .1
     );
     assert!(state.update(|inner| inner.update_available = true).1);
-    assert!(state.update(|inner| inner.update_installing = true).1);
+    assert!(
+        state
+            .update(|inner| inner.update_owner = Some(super::desktop_update::Owner::Main))
+            .1
+    );
     assert!(
         state
             .update(|inner| inner.update_version = Some("1.2.3".into()))

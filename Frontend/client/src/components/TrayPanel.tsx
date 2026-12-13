@@ -27,7 +27,6 @@ import {
 import {
   apiUrl,
   getGlobalHotkeyStatus,
-  getTrayStatus,
   hideTrayPanel,
   isTauriRuntime,
   refreshGlobalHotkey,
@@ -42,6 +41,7 @@ import {
   type DesktopUpdateProgress,
 } from "@/lib/desktop-updates";
 import { setDesktopUpdateActivity } from "@/lib/desktop-update-activity";
+import { useTrayStatus } from "@/hooks/use-tray-status";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { cn } from "@/lib/utils";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -49,13 +49,6 @@ import { useI18n, type TranslationValues } from "@/i18n";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useTheme } from "@/components/theme-provider";
 
-const DEFAULT_TRAY_STATUS: TrayStatus = {
-  recordingActive: false,
-  recordingMode: "idle",
-  updateAvailable: false,
-  updateInstalling: false,
-  updateMessage: "",
-};
 const RECENT_TRANSCRIPT_LIMIT = 8;
 const TRANSCRIPT_PREVIEW_CONTROLS = new RegExp("[\\p{Cc}\\p{Cf}]", "gu");
 
@@ -260,7 +253,7 @@ export default function TrayPanel() {
   const isDark = resolvedTheme === "dark";
   const [backendReady, setBackendReady] = useState(isInitialBackendAccessReady);
   const [view, setView] = useState<TrayView>("main");
-  const [status, setStatus] = useState<TrayStatus>(DEFAULT_TRAY_STATUS);
+  const status = useTrayStatus();
   const [appVersion, setAppVersion] = useState("");
   const [recordingShortcut, setRecordingShortcut] = useState("");
   const [meetingShortcut, setMeetingShortcut] = useState("");
@@ -341,63 +334,6 @@ export default function TrayPanel() {
     });
     return () => {
       cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    let revision = 0;
-    const publish = (value: TrayStatus) => {
-      const next = { ...DEFAULT_TRAY_STATUS, ...value };
-      setStatus((previous) =>
-        previous.recordingActive === next.recordingActive &&
-        previous.recordingMode === next.recordingMode &&
-        previous.meetingState === next.meetingState &&
-        previous.updateAvailable === next.updateAvailable &&
-        previous.updateInstalling === next.updateInstalling &&
-        previous.updateVersion === next.updateVersion &&
-        previous.updateMessage === next.updateMessage
-          ? previous
-          : next,
-      );
-    };
-    const readStatus = () => {
-      clearTimeout(fallbackTimer);
-      if (disposed) return;
-      const readRevision = ++revision;
-      void getTrayStatus()
-        .then((value) => {
-          if (!disposed && revision === readRevision && value) publish(value);
-        })
-        .catch((error) => console.debug("Tray status lookup failed.", error));
-    };
-    // A failed or stalled listener must not prevent the initial status read.
-    const fallbackTimer = setTimeout(readStatus, 2_000);
-    // Subscribe before reading. A newer event must win over a slow initial
-    // snapshot, and access readiness must not reinstall this subscription.
-    void listen<TrayStatus>("scriber-tray-status", (event) => {
-      if (disposed) return;
-      revision += 1;
-      publish(event.payload);
-    })
-      .then((cleanup) => {
-        if (disposed) {
-          cleanup();
-          return;
-        }
-        unlisten = cleanup;
-        readStatus();
-      })
-      .catch((error) => {
-        console.debug("Tray status listener failed.", error);
-        readStatus();
-      });
-    return () => {
-      disposed = true;
-      clearTimeout(fallbackTimer);
-      unlisten?.();
     };
   }, []);
 

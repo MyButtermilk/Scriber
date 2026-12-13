@@ -72,6 +72,19 @@ def test_active_lease_blocks_a_second_controller(tmp_path):
     assert second.active() == claim
 
 
+def test_idle_generation_detects_short_captures_without_retiring_an_owner(tmp_path):
+    clock, first, second = stores(tmp_path)
+    assert first.idle_generation() == 0
+    claim = second.acquire(owner_kind="live_mic", owner_id="session-1", controller_id="other")
+    assert first.idle_generation() is None
+    assert second.release(claim)
+    assert first.idle_generation() == claim.state_version
+    next_claim = second.acquire(owner_kind="device_test", owner_id="probe-1", controller_id="other", ttl_seconds=5)
+    clock.advance(6)
+    assert first.idle_generation() == next_claim.state_version
+    assert second.release(next_claim)
+
+
 def test_expired_lease_can_be_taken_over_atomically(tmp_path):
     clock, first, second = stores(tmp_path)
     old = first.acquire(

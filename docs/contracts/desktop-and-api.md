@@ -92,11 +92,10 @@
   `Frontend/src-tauri/icons/windows-app-icon.svg`; both are emitted by the
   Windows icon generator so the boot shell, app header, taskbar, and tray share
   one vector-backed identity.
-- Closing the main window routes Scriber to the tray: intercept only the main
-  window's close request, prevent destruction, and hide it. Tray and
-  single-instance show actions must reveal that same WebView again; do not leave
-  a headless tray process whose main window no longer exists. Explicit tray
-  Quit and app exit still use the bounded graceful backend/audio cleanup path.
+- Closing the main window destroys its WebView2 renderer while the native
+  tray and shell stay alive. Tray and single-instance show actions recreate
+  the main window on demand. Explicit tray Quit and app exit still use the
+  bounded graceful backend/audio cleanup path.
 - The installed Windows app draws its tray panel in `win32_tray_panel.rs`
   and `win32_tray_panel_render.rs`. Its 344 logical pixel card and the Win32
   layered recording overlay work while the main WebView is closed. Fit the
@@ -106,7 +105,8 @@
   on press and release. A copy completion and its dismissal timer belong to
   the particular opening and selection. Empty and unavailable transcripts are
   disabled, and a failed recent-history request offers a retry. The native
-  update action opens the Updates section without installing anything.
+  update action installs directly from the tray. Keep the panel open to
+  show progress and errors. A check alone never requests installation.
   The classic menu and both panels expose Meetings, File, YouTube, Podcasts
   and Settings. Keep the menu IDs, action IDs and destination paths together
   in `TRAY_PAGES`. Opening a workspace does not start recording or submit a
@@ -167,14 +167,23 @@
   the wait. A newer release cancels delayed or queued PTT starts; an old release
   must not stop a successor or a UI-owned recording. Preserve admitted gesture
   metadata through continuation and benchmark activation.
-- Rust initializes the Tauri updater plugin, but frontend code owns update
-  checks and user-facing update UX. Keep update checks non-blocking, cached,
-  about weekly by default, and suppress automatic prompts while recording or
-  transcription is active. Do not add a Python backend updater cron or ping.
-  The WebView tray disables installation during dictation and transcription.
-  WebView tray and main-window installs share `desktop-updates.ts` and the native
-  cross-window installation gate. Both checked-in and generated updater configs
-  use quiet installation; cancellation/failure releases the gate for retry.
+- The frontend owns automatic checks, cached about weekly by default, and
+  suppresses prompts during recording and transcription. The native tray
+  checks on demand using the same Tauri plugin. Keep the native install
+  action outside generic WebView tray IPC. The main and fallback tray WebViews
+  share `desktop-updates.ts`. All three entry points use a single owner in
+  `TrayState`. Only the owner can release it. Destroying a WebView releases
+  that window's admission and leaves native progress intact. Both checked-in
+  and generated updater configs use quiet installation.
+  The authenticated, uncached `GET /api/runtime/update-readiness` returns
+  `apiVersion`, `idle` and an opaque `revision` (null when busy). Compare
+  two confirmed idle snapshots around the verified download. A backend
+  restart, even a short audio claim, missing confirmation or ongoing work
+  prevents handoff. No transcript or meeting content belongs in this route.
+  Do not add a Python update poll. Re-reading unchanged backend access on
+  focus or a health check must leave the socket and its activity guard alone.
+  A real access change still requires a new live snapshot. Report download
+  completion only after signature verification. Failures release the gate.
   Keep the installing phase process-local: Windows exits before the installer
   finishes, so localStorage must retain only the stable available/current
   result. Migrate old persisted installing entries against the running build

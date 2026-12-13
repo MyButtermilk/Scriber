@@ -494,8 +494,11 @@ The installed app is more than a packaged website:
 - **Python backend sidecar** for provider routing, job state, summaries, local storage, and support tooling
 - **Bundled media stack** with ffmpeg, ffprobe, yt-dlp extraction support, and a bounded QuickJS-ng runtime
 - **Signed updater artifacts** with published checksums and release diagnostics
-- **Quiet update installation** from both the main window and tray, with one
-  shared installation owner to prevent duplicate installers
+- **Quiet updates** from Settings → App & updates or directly from the Windows
+  tray. Choose **Install and restart** for an available version, even when the
+  main window is closed. Scriber checks for active work before and after the
+  download. If recording resumes, wait until it finishes and choose Install
+  again. Only one installation can run at a time.
 
 ## Download and start
 

@@ -44,6 +44,8 @@ class RuntimeControllerPort(Protocol):
 
     def get_state(self) -> dict[str, Any]: ...
 
+    async def get_update_readiness(self) -> dict[str, Any]: ...
+
     def get_runtime_info(self) -> dict[str, Any]: ...
 
     def get_frontend_ready(self) -> dict[str, Any]: ...
@@ -114,6 +116,11 @@ async def health(request: web.Request) -> web.Response:
 
 async def get_state(request: web.Request) -> web.Response:
     return web.json_response(_controller(request).get_state())
+
+
+async def get_update_readiness(request: web.Request) -> web.Response:
+    snapshot = await _controller(request).get_update_readiness()
+    return web.json_response({"apiVersion": REST_API_VERSION, **snapshot}, headers={"Cache-Control": "no-store"})
 
 
 async def get_runtime(request: web.Request) -> web.Response:
@@ -311,6 +318,7 @@ def register_runtime_routes(app: web.Application, *, controller: RuntimeControll
     app.router.add_get("/api/health", health)
     app.router.add_get("/api/state", get_state)
     app.router.add_get("/api/runtime", get_runtime)
+    app.router.add_get("/api/runtime/update-readiness", get_update_readiness)
     app.router.add_get("/api/runtime/frontend-ready", get_frontend_ready)
     app.router.add_post("/api/runtime/frontend-ready", post_frontend_ready)
     app.router.add_get("/api/runtime/frontend-performance", get_frontend_performance)

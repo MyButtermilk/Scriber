@@ -32,6 +32,9 @@ class _StubController:
     def get_state(self) -> dict:
         return {"state": "idle"}
 
+    async def get_update_readiness(self) -> dict:
+        return {"idle": False, "revision": None}
+
     def get_runtime_info(self) -> dict:
         return {"runtimeMode": "python-web"}
 
@@ -62,6 +65,7 @@ def test_controller_adapter_matches_the_runtime_port(assert_protocol_contract):
             "broadcast",
             "get_health",
             "get_state",
+            "get_update_readiness",
             "get_runtime_info",
             "get_frontend_ready",
             "record_frontend_ready",
@@ -98,6 +102,9 @@ async def test_health_and_state_read_through_to_the_controller():
         state = await client.get("/api/state")
         assert await health.json() == {"ok": True}
         assert await state.json() == {"state": "idle"}
+        readiness = await client.get("/api/runtime/update-readiness")
+        assert readiness.headers["Cache-Control"] == "no-store"
+        assert await readiness.json() == {"apiVersion": REST_API_VERSION, "idle": False, "revision": None}
     finally:
         await client.close()
 

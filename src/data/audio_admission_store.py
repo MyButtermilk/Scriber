@@ -256,6 +256,22 @@ class AudioAdmissionStore(ThreadLocalSQLiteStore):
             cursor = conn.execute(f"DELETE FROM audio_admission_claims WHERE {_CLAIM_MATCH}", claim.identity())
             return cursor.rowcount == 1
 
+    def idle_generation(self) -> int | None:
+        """Check ownership and detect a complete capture between two reads, without changing a lease."""
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT last_generation, lease_expires_at FROM {_GENERATION_TABLE}
+                    LEFT JOIN audio_admission_claims USING (resource) WHERE resource=?""",
+                (_RESOURCE,),
+            ).fetchone()
+        if row is None:
+            raise AudioAdmissionStoreError("Native audio admission store is not initialized.")
+        if row["lease_expires_at"] is not None:
+            expiry = _parse_iso(row["lease_expires_at"])
+            if expiry is None or expiry > self._now():
+                return None
+        return int(row["last_generation"])
+
     def active(self) -> AudioAdmissionClaim | None:
         now = self._now().astimezone(UTC)
         with self._connect() as conn:

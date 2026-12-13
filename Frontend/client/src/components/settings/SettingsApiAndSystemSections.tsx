@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { Download, ExternalLink, Key, Languages, RefreshCw, Shield, Sparkles } from "lucide-react";
 import { isTauriRuntime } from "@/lib/backend";
+import { useTrayStatus } from "@/hooks/use-tray-status";
 import { COHERE_TRANSCRIBE_2, spokenLanguageOption } from "@/lib/transcription-options";
 import {
   desktopUpdateActivity,
@@ -277,7 +278,8 @@ function SystemSettings({ ctrl }: PanelProps) {
   const { t, formatNumber, desktopUpdate, desktopUpdateProgress, isCheckingDesktopUpdate, isInstallingDesktopUpdate } =
     ctrl;
   const activity = useSyncExternalStore(subscribeDesktopUpdateActivity, desktopUpdateActivity);
-  const installing = isInstallingDesktopUpdate || desktopUpdate.phase === "installing";
+  const tray = useTrayStatus();
+  const installing = tray.updateInstalling || isInstallingDesktopUpdate || desktopUpdate.phase === "installing";
   const blocked =
     isTauriRuntime() && desktopUpdate.available && !installing ? desktopUpdateBlockReason(activity) : null;
   return (
@@ -289,15 +291,24 @@ function SystemSettings({ ctrl }: PanelProps) {
     >
       <div className="flex flex-1 flex-col justify-between gap-3">
         <div id="setting-updates" tabIndex={-1} className="divide-y divide-border">
-          <SettingLine label={t("Update status")} description={t(desktopUpdate.message, desktopUpdate.messageValues)}>
-            <Badge variant={ctrl.desktopUpdateBadgeVariant}>{ctrl.desktopUpdateBadgeLabel}</Badge>
+          <SettingLine
+            label={t("Update status")}
+            description={
+              tray.updateInstalling
+                ? t("Scriber is downloading the update and will restart when it is ready.")
+                : t(desktopUpdate.message, desktopUpdate.messageValues)
+            }
+          >
+            <Badge variant={ctrl.desktopUpdateBadgeVariant}>
+              {tray.updateInstalling ? t("Installing update") : ctrl.desktopUpdateBadgeLabel}
+            </Badge>
           </SettingLine>
           <SettingLine label={t("Automatic checks")} description={t("Weekly background checks via GitHub.")}>
             <Switch
               aria-label={t("Automatic updates")}
               checked={desktopUpdate.autoCheckEnabled}
               onCheckedChange={ctrl.handleDesktopAutoCheckChange}
-              disabled={isInstallingDesktopUpdate}
+              disabled={installing}
             />
           </SettingLine>
         </div>
@@ -305,7 +316,13 @@ function SystemSettings({ ctrl }: PanelProps) {
         <div className="update-facts">
           {[
             { name: t("Installed"), label: desktopUpdate.currentVersion || t("Unknown") },
-            { name: t("Available"), label: ctrl.desktopUpdateAvailableVersionLabel },
+            {
+              name: t("Available"),
+              label:
+                tray.updateInstalling && tray.updateVersion
+                  ? tray.updateVersion
+                  : ctrl.desktopUpdateAvailableVersionLabel,
+            },
             { name: t("Last check"), ...ctrl.desktopUpdateLastChecked },
             { name: t("Next check"), ...ctrl.desktopUpdateNextCheck },
           ].map(({ name, label, title }) => (
@@ -340,7 +357,7 @@ function SystemSettings({ ctrl }: PanelProps) {
               variant="outline"
               className="h-8 text-ui-micro"
               onClick={ctrl.handleCheckDesktopUpdate}
-              disabled={isCheckingDesktopUpdate || isInstallingDesktopUpdate}
+              disabled={isCheckingDesktopUpdate || installing}
             >
               {isCheckingDesktopUpdate ? (
                 <WavePhysicsLoader className="mr-2" size="inline" />
@@ -376,7 +393,7 @@ function SystemSettings({ ctrl }: PanelProps) {
                 variant="outline"
                 className="h-8 text-ui-micro"
                 onClick={ctrl.handleRemindDesktopUpdateLater}
-                disabled={isCheckingDesktopUpdate || isInstallingDesktopUpdate}
+                disabled={isCheckingDesktopUpdate || installing}
               >
                 {t("Remind tomorrow")}
               </Button>
@@ -384,7 +401,7 @@ function SystemSettings({ ctrl }: PanelProps) {
                 variant="outline"
                 className="h-8 text-ui-micro"
                 onClick={ctrl.handleSkipDesktopUpdateVersion}
-                disabled={isCheckingDesktopUpdate || isInstallingDesktopUpdate}
+                disabled={isCheckingDesktopUpdate || installing}
               >
                 {t("Skip version")}
               </Button>
@@ -395,7 +412,7 @@ function SystemSettings({ ctrl }: PanelProps) {
             size="sm"
             className="h-8 justify-start px-1 text-ui-micro"
             onClick={ctrl.handleOpenDesktopUpdateReleaseNotes}
-            disabled={isInstallingDesktopUpdate}
+            disabled={installing}
           >
             <ExternalLink className="mr-2 h-4 w-4" />
             {t("Release notes")}

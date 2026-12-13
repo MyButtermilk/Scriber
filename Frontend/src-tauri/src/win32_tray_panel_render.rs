@@ -5,6 +5,7 @@
 
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
+use crate::desktop_update::{idle_for_update, Feedback, Problem};
 use crate::TrayMeetingState;
 
 pub const LOGICAL_WIDTH: f32 = 344.0;
@@ -48,8 +49,7 @@ pub struct TrayPanelModel {
     pub update_available: bool,
     pub update_installing: bool,
     pub update_version: Option<String>,
-    pub checking_updates: bool,
-    pub update_check_message: String,
+    pub(crate) update_feedback: Feedback,
     pub recording_shortcut: String,
     pub meeting_shortcut: String,
     pub recent: Vec<TrayPanelRecentItem>,
@@ -61,6 +61,14 @@ pub struct TrayPanelModel {
 impl TrayPanelModel {
     /// A tray status event carries no clipboard, request or local UI state.
     pub fn replace_status(&mut self, next: Self) {
+        if self.update_available != next.update_available
+            && matches!(
+                self.update_feedback,
+                Feedback::Available | Feedback::Current
+            )
+        {
+            self.update_feedback = Feedback::None;
+        }
         self.app_version = next.app_version;
         self.is_german = next.is_german;
         self.recording_active = next.recording_active;
@@ -146,12 +154,84 @@ impl TrayPanelModel {
     fn update_enabled(&self) -> bool {
         self.update_available
             && !self.update_installing
-            && !self.recording_active
-            && self.meeting_state.is_none()
-            && !matches!(
-                self.recording_mode.as_str(),
-                "initializing" | "transcribing"
+            && self.update_feedback != Feedback::Checking
+            && idle_for_update(
+                self.recording_active,
+                &self.recording_mode,
+                self.meeting_state.is_some(),
             )
+    }
+
+    // Recheck the latest model, since a click may refer to a previous layout.
+    pub fn start_update_action(&mut self, action: &str) -> bool {
+        match action {
+            "check_updates"
+                if self.update_feedback != Feedback::Checking && !self.update_installing =>
+            {
+                self.update_feedback = Feedback::Checking;
+            }
+            "install_update" if self.update_enabled() => {
+                self.update_feedback = Feedback::Preparing;
+                self.update_installing = true;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn update_feedback_label(&self) -> String {
+        let de = self.is_german;
+        let label = match (self.update_feedback, de) {
+            (Feedback::Available, _) => {
+                let version = self.update_version.as_deref().unwrap_or_default();
+                return if de {
+                    format!("Update {version} verfügbar")
+                } else {
+                    format!("Update {version} available")
+                };
+            }
+            (Feedback::Current, true) => "Scriber ist aktuell",
+            (Feedback::Current, false) => "Scriber is up to date",
+            (Feedback::Failed(Problem::Busy), true) => "Aufnahme oder Verarbeitung läuft",
+            (Feedback::Failed(Problem::Busy), false) => "Recording or processing in progress",
+            (Feedback::Failed(Problem::Changed), true) => "Aktivität erkannt. Erneut versuchen.",
+            (Feedback::Failed(Problem::Changed), false) => "Activity changed. Try again.",
+            (Feedback::Failed(Problem::Unconfirmed), true) => "Auf lokalen Dienst warten",
+            (Feedback::Failed(Problem::Unconfirmed), false) => "Wait for the local service",
+            (Feedback::Failed(Problem::Network), true) => "Internetverbindung prüfen",
+            (Feedback::Failed(Problem::Network), false) => "Check your internet connection",
+            (Feedback::Failed(Problem::Verification), true) => {
+                "Update nicht verifiziert. Gestoppt."
+            }
+            (Feedback::Failed(Problem::Verification), false) => "Stopped. Could not verify update.",
+            (Feedback::Failed(Problem::Failed), true) => "Update fehlgeschlagen. Neu versuchen.",
+            (Feedback::Failed(Problem::Failed), false) => "Update failed. Try again.",
+            _ => "",
+        };
+        label.into()
+    }
+
+    fn install_label(&self) -> String {
+        let de = self.is_german;
+        if !self.update_installing {
+            return if de {
+                "Installieren und neu starten"
+            } else {
+                "Install and restart"
+            }
+            .into();
+        }
+        match (self.update_feedback, de) {
+            (Feedback::Preparing, true) => "Update wird gesucht …".into(),
+            (Feedback::Preparing, false) => "Checking release…".into(),
+            (Feedback::Downloading(Some(percent)), _) => format!("Download · {percent} %"),
+            (Feedback::Downloading(None), true) => "Update wird geladen …".into(),
+            (Feedback::Downloading(None), false) => "Downloading update…".into(),
+            (Feedback::Verifying, true) => "Signatur wird geprüft …".into(),
+            (Feedback::Verifying, false) => "Verifying signature…".into(),
+            (_, true) => "Update wird installiert …".into(),
+            (_, false) => "Installing update…".into(),
+        }
     }
 }
 
@@ -546,18 +626,18 @@ fn main_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
     let mut check = PanelRow::new(
         "check_updates",
         UpdateCheck,
-        match (model.checking_updates, de) {
+        match (model.update_feedback == Feedback::Checking, de) {
             (true, true) => "Suche nach Updates …",
             (true, false) => "Checking for updates…",
             (false, true) => "Nach Updates suchen",
             _ => "Check for updates",
         },
     );
-    check.enabled = !model.checking_updates && !model.update_installing;
+    check.enabled = model.update_feedback != Feedback::Checking && !model.update_installing;
     if !check.enabled {
         check.variant = RowVariant::Muted;
     }
-    check.detail = model.update_check_message.trim().to_owned();
+    check.detail = model.update_feedback_label();
     let mut worker = PanelRow::new(
         "restart_backend",
         Refresh,
@@ -621,22 +701,19 @@ fn main_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
             .unwrap_or("")
             .trim()
             .trim_start_matches(['v', 'V']);
-        let label = match (model.update_installing, version.is_empty(), de) {
-            (true, _, true) => "Update wird installiert".into(),
-            (true, _, false) => "Installing update".into(),
-            (_, true, true) => "Update anzeigen".into(),
-            (_, true, false) => "View update".into(),
-            (_, _, true) => format!("Update auf {version} anzeigen"),
-            _ => format!("View update to {version}"),
-        };
-        let mut update = PanelRow::new("install_update", Download, label);
+        let mut update = PanelRow::new("install_update", Download, model.install_label());
         update.enabled = model.update_enabled();
         update.variant = if update.enabled {
             RowVariant::Update
         } else {
             RowVariant::Muted
         };
-        if !update.enabled && !model.update_installing {
+        if update.enabled && !version.is_empty() {
+            update.detail = format!("Scriber {version}");
+        } else if !update.enabled
+            && !model.update_installing
+            && model.update_feedback != Feedback::Checking
+        {
             update.detail = match (model.meeting_state, de) {
                 (Some(_), true) => "Nach dem Meeting",
                 (Some(_), false) => "Available after the meeting",
@@ -1242,8 +1319,6 @@ mod tests {
             recording_mode: "idle".to_string(),
             update_available: false,
             update_version: None,
-            checking_updates: false,
-            update_check_message: String::new(),
             recording_shortcut: "ctrl+shift+d".to_string(),
             meeting_shortcut: "ctrl+shift+m".to_string(),
             recent: vec![TrayPanelRecentItem {
@@ -1421,6 +1496,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn update_install_stays_in_the_panel_and_shows_progress_after_reopening() {
+        for (de, label, retry) in [
+            (
+                true,
+                "Installieren und neu starten",
+                "Internetverbindung prüfen",
+            ),
+            (
+                false,
+                "Install and restart",
+                "Check your internet connection",
+            ),
+        ] {
+            let mut model = TrayPanelModel {
+                is_german: de,
+                update_available: true,
+                update_version: Some("v0.5.159".into()),
+                ..sample_model()
+            };
+            for height in [456.0, MAIN_HEIGHT] {
+                let layout = build_layout(&model, TrayPanelView::Main, height);
+                let target = layout.target_for("install_update");
+                assert_eq!(layout.action(target), Some("install_update"));
+                assert!(layout
+                    .rows
+                    .iter()
+                    .any(|r| r.action == "install_update" && r.label == label));
+            }
+            assert!(model.start_update_action("check_updates"));
+            assert!(!model.start_update_action("check_updates"));
+            assert!(!model.start_update_action("install_update"));
+            model.update_feedback = Feedback::Available;
+            assert!(model.start_update_action("install_update"));
+            assert!(!model.start_update_action("install_update"));
+            assert!(!model.start_update_action("check_updates"));
+            model.update_feedback = Feedback::Downloading(Some(63));
+            let next = TrayPanelModel {
+                update_feedback: Feedback::None,
+                ..model.clone()
+            };
+            model.replace_status(next);
+            let progress = build_layout(&model, TrayPanelView::Main, 456.0);
+            assert!(progress
+                .rows
+                .iter()
+                .any(|r| r.label.contains("63 %") && !r.enabled));
+            model.update_feedback = Feedback::Failed(Problem::Network);
+            model.replace_status(TrayPanelModel {
+                update_installing: false,
+                ..model.clone()
+            });
+            let failed = build_layout(&model, TrayPanelView::Main, 456.0);
+            assert!(failed
+                .rows
+                .iter()
+                .any(|r| r.label == retry || r.detail == retry));
+            assert!(model.start_update_action("install_update"));
+        }
+    }
+
+    #[test]
+    fn update_ignores_stale_clicks_in_every_non_idle_mode() {
+        let mut model = TrayPanelModel {
+            update_available: true,
+            ..sample_model()
+        };
+        for mode in [
+            "initializing",
+            "recording",
+            "transcribing",
+            "cleanup",
+            "",
+            "unexpected",
+        ] {
+            model.recording_mode = mode.into();
+            assert!(!model.start_update_action("install_update"));
+        }
+        model.recording_mode = "hidden".into();
+        model.recording_active = true;
+        assert!(!model.start_update_action("install_update"));
+        model.recording_active = false;
+        assert!(model.start_update_action("install_update"));
     }
 
     #[test]
