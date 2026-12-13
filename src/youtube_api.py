@@ -2,35 +2,48 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
-from typing import Any
-from urllib.parse import ParseResult, parse_qs, urlparse
+import unicodedata
+from collections.abc import Collection, Iterator
+from datetime import UTC, datetime
+from typing import Any, Literal
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
 YOUTUBE_SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 YOUTUBE_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
+YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
+YOUTUBE_PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
 UNSUPPORTED_YOUTUBE_URL_MESSAGE = (
     "Unsupported YouTube URL format. Paste a YouTube watch, live, shorts, embed, or youtu.be link."
 )
 _YOUTUBE_VIDEO_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
+_YOUTUBE_CHANNEL_ID_RE = re.compile(r"UC[a-zA-Z0-9_-]{22}")
+_CHANNEL_HOST_RE = re.compile(r"(?:(?:www|m)\.)?youtube\.com(?::443)?", re.IGNORECASE | re.ASCII)
+_CHANNEL_TABS = {"featured", "videos", "shorts", "streams", "playlists", "community", "posts", "podcasts", "about"}
 _YOUTUBE_HOST_SUFFIXES = ("youtube.com", "youtube-nocookie.com")
 _YOUTU_BE_HOSTS = {"youtu.be", "www.youtu.be"}
 _MAX_YOUTUBE_API_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_PUBLIC_COUNT = (1 << 63) - 1
 
+type ChannelSelector = tuple[Literal["id", "forHandle", "forUsername"], str]
+
 
 class YouTubeApiError(RuntimeError):
-    def __init__(self, message: str, *, status: int = 500, details: Any | None = None):
+    """Only application-authored messages and codes may cross the HTTP boundary."""
+
+    def __init__(self, message: str, *, status: int = 502, code: str = "youtube_api_error"):
         super().__init__(message)
-        self.status = int(status)
-        self.details = details
+        self.status = status
+        self.code = code
 
 
 _DURATION_RE = re.compile(r"^PT(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?$")
 
 
 def parse_iso8601_duration(value: str) -> int:
+    if len(value or "") > 32:
+        return 0
     match = _DURATION_RE.match((value or "").strip().upper())
     if not match:
         return 0
@@ -49,17 +62,17 @@ def format_duration(seconds: int) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
-def _parse_youtube_url(value: str) -> ParseResult | None:
+def _parse_youtube_url(value: str) -> SplitResult | None:
     candidate = (value or "").strip()
     if candidate.startswith("//"):
         candidate = f"https:{candidate}"
-    elif "/" in candidate and "://" not in candidate:
+    elif ("/" in candidate or "?" in candidate) and not re.match(r"^[a-zA-Z][\w+.-]*://", candidate):
         candidate = f"https://{candidate}"
     try:
-        parsed = urlparse(candidate)
+        parsed = urlsplit(candidate)
         if parsed.scheme not in {"http", "https"} or parsed.username is not None:
             return None
-        host = (parsed.hostname or "").lower().rstrip(".")
+        host = (parsed.hostname or "").removesuffix(".")
     except ValueError:
         return None
     if host in _YOUTU_BE_HOSTS or any(
@@ -75,6 +88,48 @@ def _is_valid_video_id(value: str) -> bool:
 
 def is_youtube_url_like(value: str) -> bool:
     return _parse_youtube_url(value) is not None
+
+
+def _channel_name(value: str) -> bool:
+    # Keep international letters and combining marks intact for YouTube's lookup.
+    return (
+        1 <= len(value) <= 100
+        and value[0].isalnum()
+        and value[-1] not in "._-·"
+        and all(c.isalnum() or c in "._-·" or unicodedata.category(c).startswith("M") for c in value)
+    )
+
+
+def parse_youtube_channel_source(source: object) -> ChannelSelector | None:
+    """Extract one channels.list filter. Never fetch the submitted URL."""
+    if not isinstance(source, str) or len(source) > 2048:
+        return None
+    value = source.strip()
+    if _YOUTUBE_CHANNEL_ID_RE.fullmatch(value):
+        return "id", value
+    if value.startswith("@"):
+        return ("forHandle", value) if _channel_name(value[1:]) else None
+    if "\\" in value or any(c.isspace() or not c.isprintable() for c in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme != "https" or not _CHANNEL_HOST_RE.fullmatch(url.netloc):
+            return None
+        # Decode each segment once so an encoded slash cannot change the path.
+        parts = [unquote(part, errors="strict") for part in url.path.removeprefix("/").removesuffix("/").split("/")]
+    except ValueError:
+        return None
+    identity_segments = 1 if parts[0].startswith("@") else 2
+    if len(parts) == identity_segments + 1 and parts[-1] in _CHANNEL_TABS:
+        parts.pop()
+    match parts:
+        case [handle] if handle.startswith("@") and _channel_name(handle[1:]):
+            return "forHandle", handle
+        case ["channel", identifier] if _YOUTUBE_CHANNEL_ID_RE.fullmatch(identifier):
+            return "id", identifier
+        case ["user", username] if _channel_name(username):
+            return "forUsername", username
+    return None
 
 
 def _best_thumbnail_url(thumbnails: Any) -> str:
@@ -120,8 +175,51 @@ async def _read_youtube_json_response(resp: Any) -> Any:
         return {}
     try:
         return json.loads(body.decode(resp.charset or "utf-8"))
-    except (LookupError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise YouTubeApiError("Unexpected YouTube API response", status=502) from exc
+    except LookupError, ValueError, RecursionError:
+        # A decoder exception may retain the entire provider response.
+        pass
+    raise YouTubeApiError("Unexpected YouTube API response")
+
+
+def _channel_not_found() -> YouTubeApiError:
+    return YouTubeApiError("YouTube channel not found.", status=404, code="youtube_channel_not_found")
+
+
+def _api_failure(status: int, payload: Any) -> YouTubeApiError:
+    # Google can echo the key or a search term in its message and error details.
+    # Only use known reason codes for classification. Never forward the body.
+    error = _object_field(payload, "error") if isinstance(payload, dict) else {}
+    reasons = {_text_field(error, "status")}
+    for field in ("errors", "details"):
+        entries = error.get(field)
+        if isinstance(entries, list):
+            reasons.update(_text_field(entry, "reason") for entry in entries if isinstance(entry, dict))
+    if status == 429 or reasons & {
+        "quotaExceeded",
+        "dailyLimitExceeded",
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+        "RESOURCE_EXHAUSTED",
+    }:
+        return YouTubeApiError(
+            "YouTube API quota exceeded. Try again later.", status=429, code="youtube_quota_exceeded"
+        )
+    if status == 401 or reasons & {"keyInvalid", "API_KEY_INVALID", "accessNotConfigured", "SERVICE_DISABLED"}:
+        return YouTubeApiError(
+            "Check the YouTube API key in Settings and its access to the YouTube Data API.",
+            status=403,
+            code="youtube_api_key_invalid",
+        )
+    if status == 403:
+        return YouTubeApiError("YouTube denied access to this content.", status=403, code="youtube_access_denied")
+    if status in {408, 504}:
+        return YouTubeApiError("YouTube API request timed out", status=504, code="youtube_timeout")
+    if "channelNotFound" in reasons:
+        return _channel_not_found()
+    return YouTubeApiError(
+        "YouTube could not complete the request. Please try again later.",
+        status=status if status in {400, 404} else 502,
+    )
 
 
 async def _request_json(
@@ -132,34 +230,55 @@ async def _request_json(
     timeout: ClientTimeout | None = None,
 ) -> dict[str, Any]:
     try:
-        async with session.get(url, params=params, timeout=timeout) as resp:
-            payload: Any = await _read_youtube_json_response(resp)
-
-            if resp.status >= 400:
-                message = ""
-                if isinstance(payload, dict):
-                    err = payload.get("error")
-                    if isinstance(err, dict) and isinstance(err.get("message"), str):
-                        message = err["message"].strip()
-                if not message:
-                    message = f"YouTube API request failed ({resp.status})"
-                raise YouTubeApiError(message, status=resp.status, details=payload)
-
+        async with session.get(url, params=params, timeout=timeout, allow_redirects=False) as resp:
+            if resp.status == 404 and url == YOUTUBE_CHANNELS_URL:
+                raise _channel_not_found()
+            if resp.status not in {200, 400, 403, 404}:
+                raise _api_failure(resp.status, None)
+            try:
+                payload = await _read_youtube_json_response(resp)
+            except YouTubeApiError:
+                if resp.status != 403:
+                    raise
+                # Even a non-JSON denial gives no evidence of a bad key.
+                payload = None
+            if resp.status != 200 or (isinstance(payload, dict) and "error" in payload):
+                raise _api_failure(resp.status, payload)
             if not isinstance(payload, dict):
-                raise YouTubeApiError("Unexpected YouTube API response", status=502, details=payload)
+                raise YouTubeApiError("Unexpected YouTube API response")
             return payload
-    except TimeoutError as exc:
-        raise YouTubeApiError("YouTube API request timed out", status=504) from exc
-    except ClientError as exc:
-        raise YouTubeApiError("YouTube API request failed", status=502) from exc
+    except TimeoutError:
+        failure = _api_failure(504, None)
+    except ClientError, OSError:
+        failure = YouTubeApiError("YouTube API request failed", code="youtube_offline")
+    except ValueError:
+        failure = YouTubeApiError("Unexpected YouTube API response")
+    # Keep transport exceptions (and their request URLs) out of the error chain.
+    raise failure
 
 
-def _video_items(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def _items(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
     items = payload.get("items")
     if isinstance(items, list):
         for item in items:
             if isinstance(item, dict):
                 yield item
+
+
+def _verify_empty_channel_page(payload: dict[str, Any]) -> None:
+    """Distinguish a reported empty page from a page of unusable records.
+
+    The public API can omit every requested private or deleted video. Accept
+    an explicit empty list or a reported zero count without fetching more
+    pages. A nonempty page with no identifiable rows cannot establish that
+    the channel is empty and must not clear a previous successful result.
+    """
+    if payload.get("items") == []:
+        return
+    total = _object_field(payload, "pageInfo").get("totalResults")
+    if "items" not in payload and type(total) is int and total == 0:
+        return
+    raise YouTubeApiError("Unexpected YouTube API response")
 
 
 def _object_field(item: dict[str, Any], key: str) -> dict[str, Any]:
@@ -174,12 +293,14 @@ def _text_field(item: dict[str, Any], key: str) -> str:
 
 def _video_preview(video_id: str, item: dict[str, Any]) -> dict[str, Any]:
     snippet = _object_field(item, "snippet")
+    channel_id = _text_field(snippet, "channelId")
     return {
         "videoId": video_id,
         "url": f"https://www.youtube.com/watch?v={video_id}",
         "title": _text_field(snippet, "title"),
         "description": _text_field(snippet, "description"),
         "channelTitle": _text_field(snippet, "channelTitle"),
+        **({"channelId": channel_id} if _YOUTUBE_CHANNEL_ID_RE.fullmatch(channel_id) else {}),
         "publishedAt": _text_field(snippet, "publishedAt"),
         "thumbnailUrl": _best_thumbnail_url(snippet.get("thumbnails")),
     }
@@ -195,6 +316,161 @@ def _video_details(item: dict[str, Any]) -> dict[str, Any]:
         "viewCount": _safe_nonnegative_count(statistics.get("viewCount")),
         "likeCount": _safe_nonnegative_count(statistics.get("likeCount")),
     }
+
+
+def _requested_video_details(payload: dict[str, Any], requested: Collection[str]) -> dict[str, dict[str, Any] | None]:
+    """Keep only requested IDs. A conflicting owner cannot be resolved by response order."""
+    details: dict[str, dict[str, Any] | None] = {}
+    for video in _items(payload):
+        video_id = _text_field(video, "id")
+        if video_id not in requested:
+            continue
+        if video_id not in details:
+            details[video_id] = video
+            continue
+        previous = details[video_id]
+        if previous is not None:
+            owner = _text_field(_object_field(previous, "snippet"), "channelId")
+            if owner != _text_field(_object_field(video, "snippet"), "channelId"):
+                details[video_id] = None
+    return details
+
+
+def _published_channel_videos(
+    payload: dict[str, Any], channel_id: str, channel_title: str, requested: dict[str, None]
+) -> list[dict[str, Any]]:
+    now = datetime.now(UTC)
+    videos: dict[str, tuple[datetime, dict[str, Any]]] = {}
+    saw_excluded_upload = False
+    for video_id, video in _requested_video_details(payload, requested).items():
+        if video is None:
+            continue
+        snippet = _object_field(video, "snippet")
+        status = _object_field(video, "status")
+        owner = _text_field(snippet, "channelId")
+        if owner and owner != channel_id:
+            continue
+        privacy = status.get("privacyStatus")
+        upload = status.get("uploadStatus", "processed")
+        broadcast = snippet.get("liveBroadcastContent", "none")
+        # A deleted video can carry a status without a full snippet. Keep
+        # usable rows on mixed pages, but never treat missing fields alone
+        # as evidence that the video is private or unavailable.
+        if (
+            privacy in ("private", "unlisted")
+            or upload in ("deleted", "failed", "rejected", "uploaded")
+            or broadcast in ("live", "upcoming")
+        ):
+            saw_excluded_upload = True
+            continue
+        if not owner or privacy != "public" or upload != "processed" or broadcast != "none":
+            continue
+        # A playlist insertion time can be quite different from publication.
+        try:
+            published = datetime.fromisoformat(_text_field(snippet, "publishedAt"))
+        except ValueError:
+            continue
+        if published.tzinfo is None:
+            continue
+        if published > now:
+            saw_excluded_upload = True
+            continue
+        # Older uploads can retain a previous name after a channel is renamed.
+        preview = _video_preview(video_id, video)
+        preview["channelTitle"] = channel_title
+        videos[video_id] = (published, {**preview, **_video_details(video)})
+
+    if not videos and not saw_excluded_upload:
+        _verify_empty_channel_page(payload)
+
+    # Keep the uploads order for ties even if videos.list reorders its response.
+    matching = (videos[video_id] for video_id in requested if video_id in videos)
+    ordered = sorted(matching, key=lambda row: row[0], reverse=True)
+    return [item for _, item in ordered[:25]]
+
+
+async def get_youtube_channel(
+    api_key: str,
+    selector: ChannelSelector,
+    *,
+    session: ClientSession,
+    timeout: ClientTimeout,
+) -> dict[str, Any]:
+    """Resolve a public channel and fetch details for one page of uploads."""
+    selector_name, value = selector
+    channels = await _request_json(
+        session,
+        YOUTUBE_CHANNELS_URL,
+        {"part": "snippet,contentDetails", selector_name: value, "key": api_key},
+        timeout=timeout,
+    )
+    candidates = _items(channels)
+    channel = next(candidates, None)
+    if channel is None:
+        _verify_empty_channel_page(channels)
+        raise _channel_not_found()
+    if next(candidates, None) is not None:
+        # Each supported selector identifies exactly one channel. Never
+        # choose between conflicting results by their position.
+        raise YouTubeApiError("Unexpected YouTube API response")
+    channel_id = _text_field(channel, "id")
+    title = _text_field(_object_field(channel, "snippet"), "title")
+    playlists = _object_field(_object_field(channel, "contentDetails"), "relatedPlaylists")
+    uploads = _text_field(playlists, "uploads")
+    if (
+        not _YOUTUBE_CHANNEL_ID_RE.fullmatch(channel_id)
+        or (selector_name == "id" and channel_id != value)
+        or not title
+        or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", uploads)
+    ):
+        raise YouTubeApiError("Unexpected YouTube API response")
+
+    playlist = await _request_json(
+        session,
+        YOUTUBE_PLAYLIST_ITEMS_URL,
+        {"part": "contentDetails", "playlistId": uploads, "maxResults": "50", "key": api_key},
+        timeout=timeout,
+    )
+    video_ids: dict[str, None] = {}
+    for item in _items(playlist):
+        video_id = _text_field(_object_field(item, "contentDetails"), "videoId")
+        if _is_valid_video_id(video_id):
+            video_ids[video_id] = None
+            if len(video_ids) == 50:
+                break
+
+    items = []
+    if video_ids:
+        videos = await _request_json(
+            session,
+            YOUTUBE_VIDEOS_URL,
+            {"part": "snippet,contentDetails,statistics,status", "id": ",".join(video_ids), "key": api_key},
+            timeout=timeout,
+        )
+        items = _published_channel_videos(videos, channel_id, title, video_ids)
+    else:
+        _verify_empty_channel_page(playlist)
+    return {
+        "channelId": channel_id,
+        "title": title,
+        "url": f"https://www.youtube.com/channel/{channel_id}",
+        "items": items,
+    }
+
+
+def _update_search_preview(preview: dict[str, Any], video: dict[str, Any]) -> None:
+    preview.update(_video_details(video))
+    snippet = _object_field(video, "snippet")
+    # Prefer the video's current title to the search index's escaped or
+    # stale text. Literal entities in titles must remain literal.
+    if title := _text_field(snippet, "title"):
+        preview["title"] = title
+    owner = _text_field(snippet, "channelId")
+    if _YOUTUBE_CHANNEL_ID_RE.fullmatch(owner):
+        label = _text_field(snippet, "channelTitle")
+        if label or owner != preview.get("channelId"):
+            preview["channelTitle"] = label
+        preview["channelId"] = owner
 
 
 async def search_youtube_videos(
@@ -233,7 +509,7 @@ async def search_youtube_videos(
     search = await _request_json(session, YOUTUBE_SEARCH_URL, search_params, timeout=timeout)
     # Keep the first result for each playable ID in the original search order.
     results: dict[str, dict[str, Any]] = {}
-    for item in _video_items(search):
+    for item in _items(search):
         video_id = _text_field(_object_field(item, "id"), "videoId")
         if not _is_valid_video_id(video_id) or video_id in results:
             continue
@@ -244,18 +520,25 @@ async def search_youtube_videos(
             "viewCount": 0,
             "likeCount": 0,
         }
+        if len(results) >= max_results:
+            break
 
     if results:
         videos_params: dict[str, str] = {
-            "part": "contentDetails,statistics",
+            "part": "snippet,contentDetails,statistics",
+            "fields": "items(id,snippet(title,channelId,channelTitle),contentDetails(duration),statistics(viewCount,likeCount))",
             "id": ",".join(results),
             "key": api_key,
         }
         videos = await _request_json(session, YOUTUBE_VIDEOS_URL, videos_params, timeout=timeout)
-        for video in _video_items(videos):
-            video_id = _text_field(video, "id")
-            if video_id in results:
-                results[video_id].update(_video_details(video))
+        for video_id, detail in _requested_video_details(videos, results).items():
+            if detail is None:
+                # The video link is still usable, but do not offer a
+                # subscription based on contradictory channel IDs.
+                results[video_id].pop("channelId", None)
+                results[video_id]["channelTitle"] = ""
+            else:
+                _update_search_preview(results[video_id], detail)
 
     page_info = _object_field(search, "pageInfo")
     return {
@@ -291,27 +574,64 @@ async def get_video_by_id(
         "key": api_key,
     }
     videos = await _request_json(session, YOUTUBE_VIDEOS_URL, videos_params, timeout=timeout)
-    for video in _video_items(videos):
-        if _text_field(video, "id") == video_id:
-            return {**_video_preview(video_id, video), **_video_details(video)}
-    return None
+    details = _requested_video_details(videos, {video_id})
+    if not details:
+        return None
+    video = details[video_id]
+    if video is None:
+        raise YouTubeApiError("Unexpected YouTube API response")
+    return {**_video_preview(video_id, video), **_video_details(video)}
+
+
+def _youtube_video_token(url: str) -> str:
+    """Keep the same URL grammar as youtube-source.ts, including for old jobs."""
+    candidate = (url or "").strip()
+    if "\\" in candidate or any(c.isspace() or not c.isprintable() for c in candidate):
+        return ""
+    parsed = _parse_youtube_url(candidate)
+    if not parsed or not re.fullmatch(r"[\w.-]+(?::\d+)?", parsed.netloc, re.ASCII):
+        return ""
+    try:
+        if parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
+            return ""
+    except ValueError:
+        return ""
+    # yt-dlp can select another video from a hash route or a semicolon
+    # delimiter. A timestamp like #t=90 does not change the selected video.
+    if re.search(r"#!?/", candidate) or re.search(r"(?:^!?|[?&#;])v=", parsed.fragment):
+        return ""
+
+    host = (parsed.hostname or "").removesuffix(".")
+    path = parsed.path.removesuffix("/")
+    if host in _YOUTU_BE_HOSTS:
+        return path.removeprefix("/")
+    # A video path takes precedence over unrelated sharing parameters.
+    match = re.fullmatch(r"/(?:embed|v|shorts|live)/([\w-]+)", path, re.IGNORECASE | re.ASCII)
+    if match:
+        token = match[1]
+        return "" if token in {"videoseries", "live_stream"} else token
+    if path not in {"", "/watch"} or ";v=" in parsed.query:
+        return ""
+    values = parse_qs(parsed.query, keep_blank_values=True).get("v", [])
+    return values[0] if len(values) == 1 else ""
+
+
+def is_youtube_transcription_url(url: str) -> bool:
+    """Allow a single short legacy token without treating it as a durable identity."""
+    token = _youtube_video_token(url)
+    if _YOUTUBE_VIDEO_ID_RE.fullmatch(token):
+        return True
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,10}", token):
+        return False
+    parsed = _parse_youtube_url(url)
+    if not parsed or parsed.fragment:
+        return False
+    if (parsed.hostname or "").removesuffix(".") in _YOUTU_BE_HOSTS:
+        return not parsed.query
+    return parsed.path == "/watch" and parsed.query == f"v={token}"
 
 
 def extract_youtube_video_id(url: str) -> str | None:
-    """Extract video ID from various YouTube URL formats."""
-    parsed = _parse_youtube_url(url)
-    if not parsed:
-        return None
-
-    host = (parsed.hostname or "").lower().rstrip(".")
-    path_parts = [part for part in parsed.path.split("/") if part]
-    # A path-based link selects the video itself. Never guess from a nested
-    # URL, an unrelated query parameter or an 11-character prefix.
-    if host in _YOUTU_BE_HOSTS:
-        video_id = path_parts[0] if path_parts else ""
-    elif path_parts and path_parts[0].lower() in {"embed", "v", "shorts", "live"}:
-        video_id = path_parts[1] if len(path_parts) >= 2 else ""
-    else:
-        values = parse_qs(parsed.query, keep_blank_values=True).get("v", [])
-        video_id = values[0] if len(values) == 1 else ""
-    return video_id if _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id) else None
+    """Extract only a complete, unambiguous video ID."""
+    token = _youtube_video_token(url)
+    return token if _YOUTUBE_VIDEO_ID_RE.fullmatch(token) else None

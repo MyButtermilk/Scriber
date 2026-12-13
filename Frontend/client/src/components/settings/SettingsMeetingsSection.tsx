@@ -14,11 +14,14 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { useIsMutating } from "@tanstack/react-query";
+import { SpeakerNameControl } from "@/components/meeting/SpeakerNameControl";
+import { VoiceProfileMerge } from "@/components/meeting/VoiceProfileMerge";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
+import { COHERE_TRANSCRIBE_2 } from "@/lib/transcription-options";
 import { cn } from "@/lib/utils";
 import type { MeetingTranscriptionMode } from "@/lib/api-types";
 import {
@@ -49,24 +52,42 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
     speakerDiarizationFallbackEnabled,
     diarizationComponent,
     voiceprintLibraryOptIn,
-    mergeTargetProfileId,
-    mergeSourceProfileId,
-    speakerProfileName,
     voiceLibraryDeletePending,
     playingSpeakerProfileId,
     speakerProfilesQuery,
     speakerModelQuery,
     outlookQuery,
-    speakerProfileMutation,
     speakerModelMutation,
     outlookMutation,
     outlookCredentialStatusUnavailable,
+    meetingProfilesQuery,
     selectedMeetingFinalOption,
     meetingCostEstimate,
     finalOnlyHourlyCost,
     formatTimestamp,
     updateMeetingPreferences,
   } = ctrl;
+  const changingVoice = useIsMutating({ mutationKey: ["/api/meetings/speaker-profiles"] }) > 0;
+  const localFinal = selectedMeetingFinalOption.value === "onnx_local";
+  const localOption = meetingProfilesQuery.data?.finalProviderOptions?.find((option) => option.id === "onnx_local");
+  const localModel = ctrl.onnxModel || localOption?.model;
+  const cohere = localModel === COHERE_TRANSCRIBE_2.id;
+  const localName = cohere
+    ? COHERE_TRANSCRIBE_2.name
+    : ctrl.onnxModels.find((model) => model.id === localModel)?.name || localModel || t("Configured local model");
+  // The provider catalog is loaded only on its own page. Check the exact
+  // selection against the meeting service, including on a fresh app start.
+  const checkingLocal = ctrl.onnxSelectionPending || meetingProfilesQuery.isFetching;
+  const localStatusKnown =
+    !meetingProfilesQuery.isError &&
+    !!localModel &&
+    localOption?.model === localModel &&
+    typeof localOption.available === "boolean";
+  const localReady = !checkingLocal && localStatusKnown && localOption?.available === true;
+  const localStatus = checkingLocal ? t("Checking…") : t("Unavailable");
+  const showLocalHelp = !checkingLocal && !localReady && (localFinal || cohere);
+  const finalAvailable = !localFinal || localReady;
+  const fiveHourSupported = localFinal ? localOption?.fiveHourSupported : selectedMeetingFinalOption.fiveHourSupported;
 
   return (
     <SectionPanel
@@ -76,15 +97,15 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
         "Choose how new meetings are transcribed, summarized, protected, and connected to Outlook. Changes apply to new meetings.",
       )}
       icon={Users}
-      className="min-[1280px]:col-span-2"
     >
-      <div className="grid gap-3 min-[1280px]:grid-cols-2">
+      <div className="settings-meeting-groups">
         <SettingsSubsection
+          id="setting-meeting-recording"
           title={t("Transcription")}
           description={t("Choose whether to see live text or wait for the accurate transcript after the meeting.")}
           icon={Mic}
         >
-          <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
+          <div className="divide-y divide-border">
             <div className="pb-3" role="radiogroup" aria-label={t("Meeting transcription timing")}>
               <div className="grid gap-2 sm:grid-cols-2">
                 {(
@@ -126,27 +147,27 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                       className={cn(
                         "rounded-xl px-3.5 py-3 text-left outline-none transition-[background-color,box-shadow,transform] duration-150 focus-visible:ring-2 focus-visible:ring-primary/60 active:scale-[0.99]",
                         selected
-                          ? "bg-primary/[0.08] shadow-[inset_0_0_0_1.5px_hsl(var(--primary)/0.42)]"
-                          : "bg-slate-50 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.07)] hover:bg-slate-100/80 dark:bg-[var(--live-card)] dark:hover:bg-[var(--live-card-hover)]",
+                          ? "bg-primary/[0.08] ring-1 ring-inset ring-primary/60"
+                          : "bg-muted/65 ring-1 ring-inset ring-border/80 hover:bg-muted",
                       )}
                     >
                       <span className="flex items-start justify-between gap-3">
-                        <span className="text-xs font-semibold text-slate-950 dark:text-slate-100">{option.title}</span>
+                        <span className="text-xs font-semibold text-foreground">{option.title}</span>
                         <Badge variant="outline" className="shrink-0 text-ui-micro">
                           {option.badge}
                         </Badge>
                       </span>
-                      <span className="mt-1.5 block text-[11px] leading-4 text-slate-600 dark:text-slate-300">
+                      <span className="mt-1.5 block text-ui-micro leading-4 text-muted-foreground">
                         {option.description}
                       </span>
-                      <span className="mt-2 block font-mono text-ui-micro font-semibold text-slate-700 dark:text-slate-200">
+                      <span className="mt-2 block font-mono text-ui-micro font-semibold text-foreground">
                         {formatMeetingHourlyCost(option.cost, localeTag, t)}
                       </span>
                     </button>
                   );
                 })}
               </div>
-              <p className="mt-2 text-ui-micro leading-4 text-slate-500 dark:text-slate-400">
+              <p className="mt-2 text-ui-micro leading-4 text-muted-foreground">
                 {t(
                   meetingCostEstimate?.assumption ||
                     "Estimate for a typical meeting hour with separate microphone and system-audio tracks. Provider prices can change.",
@@ -158,10 +179,10 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               description={t("Shows words from your microphone and speakers as people talk.")}
             >
               <div className="text-right">
-                <p className="text-xs font-semibold text-slate-950 dark:text-slate-100">
+                <p className="text-xs font-semibold text-foreground">
                   {meetingTranscriptionMode === "live_final" ? "Soniox Realtime" : t("Off")}
                 </p>
-                <p className="font-mono text-ui-micro text-slate-500">
+                <p className="font-mono text-ui-micro text-muted-foreground">
                   {meetingTranscriptionMode === "live_final" ? ctrl.sonioxRealtimeModel : t("No live provider cost")}
                 </p>
               </div>
@@ -180,30 +201,61 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 <SelectTrigger
                   className="h-9 w-[248px] max-w-full text-xs"
                   aria-label={t("Final meeting transcription model")}
+                  aria-describedby={showLocalHelp ? "meeting-local-model-hint" : undefined}
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {MEETING_FINAL_STT_OPTIONS.map((option) => {
-                    const unavailable = Boolean(
-                      ctrl.missingCredentialReason(requiredCredentialForTranscriptionModel(option.credentialModel)),
-                    );
+                    const local = option.value === "onnx_local";
+                    const unavailable = local
+                      ? !localReady
+                      : Boolean(
+                          ctrl.missingCredentialReason(requiredCredentialForTranscriptionModel(option.credentialModel)),
+                        );
                     return (
                       <SelectItem key={option.value} value={option.value} disabled={unavailable}>
                         {option.recommended ? t("Recommended: ") : ""}
-                        {t(option.label)} ({option.model})
+                        {t(option.label)} ({local ? localName : option.model})
+                        {local && unavailable ? ` · ${localStatus}` : ""}
                       </SelectItem>
                     );
                   })}
                 </SelectContent>
               </Select>
             </SettingLine>
+            {showLocalHelp && (
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <p
+                  id="meeting-local-model-hint"
+                  className="min-w-[180px] flex-1 text-ui-micro leading-4 text-muted-foreground"
+                  role="status"
+                >
+                  {!localStatusKnown
+                    ? t("Scriber could not check the local meeting model.")
+                    : localOption?.unavailableReason ===
+                        "Download Cohere Transcribe 2 in Settings before using it offline."
+                      ? t(localOption.unavailableReason)
+                      : t("Local model unavailable")}
+                </p>
+                {!localStatusKnown && (
+                  <Button size="sm" variant="outline" onClick={() => void meetingProfilesQuery.refetch()}>
+                    {t("Try again")}
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => ctrl.requestSettingsSection("providers", "setting-onnx")}
+                >
+                  {t("Manage ONNX model")}
+                </Button>
+              </div>
+            )}
             <div className="py-3">
-              <div className="rounded-lg bg-slate-50 px-3 py-2.5 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-card)]">
+              <div className="rounded-lg bg-muted/65 px-3 py-2.5 ring-1 ring-inset ring-border/80">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-slate-950 dark:text-slate-100">
-                    {t(selectedMeetingFinalOption.label)}
-                  </p>
+                  <p className="text-xs font-semibold text-foreground">{t(selectedMeetingFinalOption.label)}</p>
                   <div className="flex flex-wrap items-center justify-end gap-1.5">
                     {selectedMeetingFinalOption.recommended && (
                       <Badge variant="outline" className="text-ui-micro">
@@ -213,38 +265,53 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     <Badge
                       variant="outline"
                       className={
-                        selectedMeetingFinalOption.fiveHourSupported
-                          ? "border-emerald-500/40 text-ui-micro text-emerald-700 dark:text-emerald-300"
-                          : "text-ui-micro text-slate-500"
+                        finalAvailable && fiveHourSupported
+                          ? "border-success/35 text-ui-micro text-success"
+                          : "text-ui-micro text-muted-foreground"
                       }
                     >
-                      {selectedMeetingFinalOption.fiveHourSupported
-                        ? t("Ready for 5 hours")
-                        : t("Not for 5-hour meetings")}
+                      {!finalAvailable
+                        ? localStatus
+                        : fiveHourSupported
+                          ? t("Ready for 5 hours")
+                          : t("Not for 5-hour meetings")}
                     </Badge>
                   </div>
                 </div>
-                <p className="mt-1 text-[11px] leading-4 text-slate-600 dark:text-slate-300">
+                <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
                   {t(selectedMeetingFinalOption.detail)}
+                  {localFinal && meetingTranscriptionMode === "live_final" && (
+                    <>
+                      {" "}
+                      {t(
+                        "When available, live captions send microphone and system audio to Soniox. Choose “Transcript after meeting” to keep audio on this device.",
+                      )}
+                    </>
+                  )}
+                  {localFinal && ctrl.meetingAutoAnalyze && (
+                    <> {t("Automatic meeting briefs can send transcripts and notes to your summary provider.")}</>
+                  )}
                 </p>
-                <p className="mt-1.5 font-mono text-ui-micro text-slate-500 dark:text-slate-400">
-                  {selectedMeetingFinalOption.model}.{" "}
-                  {selectedMeetingFinalOption.nativeDiarization
-                    ? t("Includes speaker names and exact timing.")
-                    : t("Scriber can add speaker names on this device.")}{" "}
-                  {selectedMeetingFinalOption.fiveHourSupported
-                    ? t("Works with meetings up to 5 hours.")
-                    : t("Choose a 5-hour option for very long meetings.")}
-                </p>
-                <p className="mt-1.5 text-ui-micro leading-4 text-slate-500 dark:text-slate-400">
+                {finalAvailable && (
+                  <p className="mt-1.5 font-mono text-ui-micro text-muted-foreground">
+                    {localFinal ? localName : selectedMeetingFinalOption.model}.{" "}
+                    {selectedMeetingFinalOption.nativeDiarization
+                      ? t("Includes speaker names and exact timing.")
+                      : t("Scriber can add speaker names on this device.")}{" "}
+                    {fiveHourSupported
+                      ? t("Works with meetings up to 5 hours.")
+                      : t("Choose a 5-hour option for very long meetings.")}
+                  </p>
+                )}
+                <p className="mt-1.5 text-ui-micro leading-4 text-muted-foreground">
                   {t(
                     "Remote voices and people sharing the selected microphone are separated when speaker detection is available. A single detected microphone speaker appears as You.",
                   )}
                 </p>
-                <div className="mt-2.5 grid gap-1 border-t border-slate-200/80 pt-2.5 text-ui-micro dark:border-[var(--workspace-border)] sm:grid-cols-3">
-                  <span className="text-slate-500">
+                <div className="mt-2.5 grid gap-1 border-t border-border pt-2.5 text-ui-micro sm:grid-cols-3">
+                  <span className="text-muted-foreground">
                     {t("During meeting")}{" "}
-                    <strong className="block font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    <strong className="block font-mono font-semibold text-foreground">
                       {formatMeetingHourlyCost(
                         meetingTranscriptionMode === "live_final" ? meetingCostEstimate?.livePreviewPerMeetingHour : 0,
                         localeTag,
@@ -252,13 +319,13 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                       )}
                     </strong>
                   </span>
-                  <span className="text-slate-500">
+                  <span className="text-muted-foreground">
                     {t("After meeting")}{" "}
-                    <strong className="block font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    <strong className="block font-mono font-semibold text-foreground">
                       {formatMeetingHourlyCost(finalOnlyHourlyCost, localeTag, t)}
                     </strong>
                   </span>
-                  <span className="text-slate-500">
+                  <span className="text-muted-foreground">
                     {t("Estimated total")}{" "}
                     <strong className="block font-mono font-semibold text-primary">
                       {formatMeetingHourlyCost(
@@ -283,7 +350,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                         <ExternalLink className="h-3 w-3" />
                       </a>
                     ))}
-                    <span className="text-ui-micro text-slate-500">
+                    <span className="text-ui-micro text-muted-foreground">
                       {t("Prices checked {{date}}", {
                         date: formatDate(`${meetingCostEstimate.pricingUpdatedAt}T00:00:00Z`, {
                           dateStyle: "medium",
@@ -311,13 +378,11 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
             </SettingLine>
             {speakerDiarizationFallbackEnabled && (
               <div className="py-3">
-                <div className="rounded-lg bg-slate-50 px-3 py-2.5 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-card)]">
+                <div className="rounded-lg bg-muted/65 px-3 py-2.5 ring-1 ring-inset ring-border/80">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <p className="text-xs font-semibold text-slate-950 dark:text-slate-100">
-                          {t("Local speaker separation")}
-                        </p>
+                        <p className="text-xs font-semibold text-foreground">{t("Local speaker separation")}</p>
                         <Badge variant="outline" className="text-ui-micro">
                           {diarizationComponent?.installed
                             ? t("Installed")
@@ -326,7 +391,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                               : t("Optional download")}
                         </Badge>
                       </div>
-                      <p className="mt-1 text-[11px] leading-4 text-slate-600 dark:text-slate-300">
+                      <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
                         {t(
                           "Separates speakers on this device for recordings up to 60 minutes. For longer recordings, choose a service that already includes speaker names.",
                         )}
@@ -354,7 +419,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     )}
                   </div>
                   {diarizationComponent?.installed && (
-                    <p className="mt-2 font-mono text-ui-micro text-slate-500 dark:text-slate-400">
+                    <p className="mt-2 font-mono text-ui-micro text-muted-foreground">
                       {t("v{{version}} · {{size}} MB installed locally", {
                         version: diarizationComponent.version,
                         size: formatNumber(diarizationComponent.byteSize / 1_048_576, {
@@ -365,7 +430,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     </p>
                   )}
                   {!diarizationComponent?.installed && diarizationComponent?.workerReady === false && (
-                    <p className="mt-2 text-ui-micro leading-4 text-amber-700 dark:text-amber-300">
+                    <p className="mt-2 text-ui-micro leading-4 text-warning">
                       {t(
                         "This version of Scriber does not include local speaker separation. Update Scriber or choose a service that includes speaker names.",
                       )}
@@ -411,11 +476,12 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
         </SettingsSubsection>
 
         <SettingsSubsection
+          id="setting-meeting-storage"
           title={t("Summaries and storage")}
           description={t("Choose how Scriber creates the meeting brief and how long it keeps local audio.")}
           icon={Sparkles}
         >
-          <div className="divide-y divide-slate-200/80 dark:divide-[var(--workspace-border)]">
+          <div className="divide-y divide-border">
             <SettingLine
               label={t("Meeting shortcut")}
               description={t("Open the meeting workspace from anywhere in Windows.")}
@@ -505,6 +571,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
         </SettingsSubsection>
 
         <SettingsSubsection
+          id="setting-voices"
           title={t("Voice Library")}
           description={t(
             "Optionally remember familiar voices and add their names in future meetings. Voice data stays on this device and is never included in exports or support files.",
@@ -512,7 +579,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
           icon={Users}
         >
           <div className="space-y-2.5">
-            <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200/80 px-3 dark:divide-[var(--workspace-border)] dark:border-[var(--workspace-border)]">
+            <div className="divide-y divide-border rounded-lg border border-border px-3">
               <SettingLine
                 label={t("Recognize familiar speakers")}
                 description={t("Turn this on only when everyone has agreed. Saved voice data stays on this device.")}
@@ -525,7 +592,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                       size="sm"
                       variant="ghost"
                       className="text-destructive hover:text-destructive"
-                      disabled={voiceLibraryDeletePending || speakerProfileMutation.isPending}
+                      disabled={voiceLibraryDeletePending || changingVoice}
                       onClick={() => ctrl.setVoiceLibraryDeleteOpen(true)}
                     >
                       <Trash2 className="mr-1.5 h-3.5 w-3.5" />
@@ -552,9 +619,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     variant="outline"
                     className={cn(
                       "text-ui-micro",
-                      voiceprintLibraryOptIn
-                        ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
-                        : "text-slate-500",
+                      voiceprintLibraryOptIn ? "border-success/35 text-success" : "text-muted-foreground",
                     )}
                   >
                     {voiceprintLibraryOptIn ? t("Ready") : t("Installed, off")}
@@ -577,12 +642,12 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 )}
               </SettingLine>
             </div>
-            <div className="flex flex-col gap-3 rounded-lg bg-slate-50 px-3 py-2.5 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-card)] sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-3 rounded-lg bg-muted/65 px-3 py-2.5 ring-1 ring-inset ring-border/80 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
-                <p className="text-xs font-semibold text-slate-950 dark:text-slate-100">
+                <p className="text-xs font-semibold text-foreground">
                   {speakerProfilesQuery.data?.enabled ? t("Voice recognition is ready") : t("Voice recognition is off")}
                 </p>
-                <p className="mt-1 text-[11px] leading-4 text-slate-600 dark:text-slate-300">
+                <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
                   {voiceprintLibraryOptIn && speakerModelQuery.data?.installed
                     ? t(
                         "Add a short named sample now, or let Scriber learn familiar voices from meetings. Saved voice data never leaves this device.",
@@ -621,7 +686,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               </div>
             )}
             {speakerProfilesQuery.isError && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2 text-ui-micro text-warning">
                 <span>{t("Saved speakers could not be loaded.")}</span>
                 <Button
                   type="button"
@@ -635,90 +700,43 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               </div>
             )}
             {speakerProfilesQuery.data?.items.length === 0 && (
-              <p className="rounded-lg border border-dashed border-slate-300 px-3 py-4 text-center text-[11px] text-slate-500 dark:border-[var(--workspace-border)]">
+              <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-ui-micro text-muted-foreground">
                 {t(
                   "No saved speakers yet. Add a named voice sample, or let Scriber learn familiar voices from future meetings.",
                 )}
               </p>
             )}
             {speakerProfilesQuery.data?.items.map((profile) => (
-              <div
-                key={profile.id}
-                className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-slate-200/80 px-2.5 py-2 dark:border-[var(--workspace-border)]"
-              >
-                {ctrl.editingSpeakerProfileId === profile.id ? (
-                  <Input
-                    autoFocus
-                    value={speakerProfileName}
-                    onChange={(event) => ctrl.setSpeakerProfileName(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && speakerProfileName.trim())
-                        speakerProfileMutation.mutate({
-                          action: "rename",
-                          id: profile.id,
-                          displayName: speakerProfileName,
-                        });
-                      if (event.key === "Escape") ctrl.setEditingSpeakerProfileId("");
-                    }}
-                    className="h-8 min-w-0 flex-1 text-xs"
-                    aria-label={t("Name saved speaker {{name}}", { name: profile.displayName })}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className="min-w-0 flex-1 rounded-md px-1 py-0.5 text-left transition-transform duration-150 active:scale-[0.98]"
-                    onClick={() => {
-                      ctrl.setEditingSpeakerProfileId(profile.id);
-                      ctrl.setSpeakerProfileName(profile.displayName);
-                    }}
-                    title={t("Rename saved speaker")}
-                  >
-                    <span className="block truncate text-xs font-semibold text-slate-950 dark:text-slate-100">
-                      {profile.displayName}
-                    </span>
-                    <span className="block text-ui-micro text-slate-500">
-                      {profile.enrolled
-                        ? t(
-                            profile.sampleCount === 1
-                              ? "Named voice sample saved. {{count}} sample total."
-                              : "Named voice sample saved. {{count}} samples total.",
-                            { count: formatNumber(profile.sampleCount) },
-                          )
-                        : t(
-                            profile.sampleCount === 1
-                              ? profile.isNamed
-                                ? "{{count}} meeting match. Name saved."
-                                : "{{count}} meeting match. Choose a name."
-                              : profile.isNamed
-                                ? "{{count}} meeting matches. Name saved."
-                                : "{{count}} meeting matches. Choose a name.",
-                            { count: formatNumber(profile.sampleCount) },
-                          )}
-                    </span>
-                  </button>
-                )}
-                {ctrl.editingSpeakerProfileId === profile.id && (
-                  <Button
-                    size="sm"
-                    className="h-8"
-                    disabled={!speakerProfileName.trim() || speakerProfileMutation.isPending}
-                    onClick={() =>
-                      speakerProfileMutation.mutate({
-                        action: "rename",
-                        id: profile.id,
-                        displayName: speakerProfileName,
-                      })
-                    }
-                  >
-                    {t("Save")}
-                  </Button>
-                )}
+              <div key={profile.id} className="settings-voice-row">
+                <SpeakerNameControl
+                  name={profile.displayName}
+                  profileId={profile.id}
+                  description={
+                    profile.enrolled
+                      ? t(
+                          profile.sampleCount === 1
+                            ? "Named voice sample saved. {{count}} sample total."
+                            : "Named voice sample saved. {{count}} samples total.",
+                          { count: formatNumber(profile.sampleCount) },
+                        )
+                      : t(
+                          profile.sampleCount === 1
+                            ? profile.isNamed
+                              ? "{{count}} meeting match. Name saved."
+                              : "{{count}} meeting match. Choose a name."
+                            : profile.isNamed
+                              ? "{{count}} meeting matches. Name saved."
+                              : "{{count}} meeting matches. Choose a name.",
+                          { count: formatNumber(profile.sampleCount) },
+                        )
+                  }
+                />
                 {profile.preview ? (
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="h-8 shrink-0 px-2.5 text-[11px]"
+                    className="h-8 shrink-0 px-2.5 text-ui-micro"
                     onClick={() => void ctrl.toggleSpeakerPreview(profile.id)}
                     aria-label={t(
                       playingSpeakerProfileId === profile.id
@@ -736,7 +754,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                   </Button>
                 ) : (
                   <span
-                    className="shrink-0 text-[11px] text-slate-500"
+                    className="shrink-0 text-ui-micro text-muted-foreground"
                     title={t("A reference sample will be saved after this voice is heard again.")}
                   >
                     {t("No sample yet")}
@@ -746,8 +764,8 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                   type="button"
                   size="icon"
                   variant="ghost"
-                  className="h-8 w-8 shrink-0 text-slate-500 hover:text-destructive active:scale-[0.96]"
-                  disabled={speakerProfileMutation.isPending || voiceLibraryDeletePending}
+                  className="h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive active:scale-[0.96]"
+                  disabled={changingVoice || voiceLibraryDeletePending}
                   onClick={() => ctrl.setSpeakerProfilePendingDelete({ id: profile.id, name: profile.displayName })}
                   aria-label={t("Delete saved speaker {{name}}", { name: profile.displayName })}
                 >
@@ -755,65 +773,20 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 </Button>
               </div>
             ))}
-            {(speakerProfilesQuery.data?.items.length ?? 0) >= 2 && (
-              <div className="rounded-lg border border-slate-200/80 p-3 dark:border-[var(--workspace-border)]">
-                <p className="text-xs font-semibold text-slate-950 dark:text-slate-100">
-                  {t("Merge duplicate speakers")}
-                </p>
-                <p className="mt-1 text-[11px] leading-4 text-slate-500">
-                  {t("Keep the correct speaker and merge the duplicate into it.")}
-                </p>
-                <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
-                  <Select value={mergeTargetProfileId} onValueChange={ctrl.setMergeTargetProfileId}>
-                    <SelectTrigger className="h-9 min-w-0 text-xs" aria-label={t("Saved speaker to keep")}>
-                      <SelectValue placeholder={t("Keep speaker…")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {speakerProfilesQuery.data?.items.map((profile) => (
-                        <SelectItem key={profile.id} value={profile.id}>
-                          {profile.displayName}, {formatNumber(profile.sampleCount)}{" "}
-                          {profile.sampleCount === 1 ? t("sample") : t("samples")}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Select value={mergeSourceProfileId} onValueChange={ctrl.setMergeSourceProfileId}>
-                    <SelectTrigger className="h-9 min-w-0 text-xs" aria-label={t("Duplicate saved speaker")}>
-                      <SelectValue placeholder={t("Merge duplicate…")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {speakerProfilesQuery.data?.items
-                        .filter((profile) => profile.id !== mergeTargetProfileId)
-                        .map((profile) => (
-                          <SelectItem key={profile.id} value={profile.id}>
-                            {profile.displayName}, {formatNumber(profile.sampleCount)}{" "}
-                            {profile.sampleCount === 1 ? t("sample") : t("samples")}
-                          </SelectItem>
-                        ))}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-9 sm:col-span-2"
-                    disabled={
-                      !mergeTargetProfileId ||
-                      !mergeSourceProfileId ||
-                      mergeTargetProfileId === mergeSourceProfileId ||
-                      ctrl.mergeProfilesMutation.isPending
-                    }
-                    onClick={() => ctrl.mergeProfilesMutation.mutate()}
-                  >
-                    {t("Merge speakers")}
-                  </Button>
-                </div>
-              </div>
-            )}
+            <VoiceProfileMerge
+              options={(speakerProfilesQuery.data?.items ?? []).map((profile) => ({
+                profileId: profile.id,
+                displayName: profile.displayName,
+                speakerLabel:
+                  formatNumber(profile.sampleCount) + " " + (profile.sampleCount === 1 ? t("sample") : t("samples")),
+                isNamed: profile.isNamed,
+              }))}
+            />
           </div>
         </SettingsSubsection>
 
         <SettingsSubsection
+          id="setting-outlook"
           title={t("Outlook calendar")}
           description={t(
             "Connect Outlook once. Scriber then suggests meeting titles and participants and addresses recap emails for you.",
@@ -821,9 +794,9 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
           icon={CalendarClock}
         >
           <div className="space-y-3">
-            <div className="rounded-lg bg-slate-50 px-3 py-2.5 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-card)]">
+            <div className="rounded-lg bg-muted/65 px-3 py-2.5 ring-1 ring-inset ring-border/80">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-950 dark:text-slate-100">
+                <p className="text-xs font-semibold text-foreground">
                   {outlookQuery.isLoading
                     ? t("Checking Outlook")
                     : outlookQuery.isError || outlookCredentialStatusUnavailable
@@ -845,10 +818,10 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     outlookQuery.data?.connected &&
                       !outlookQuery.data.authorizationPending &&
                       !outlookCredentialStatusUnavailable &&
-                      "border-emerald-500/40 text-emerald-700 dark:text-emerald-300",
+                      "border-success/35 text-success",
                     !outlookQuery.isLoading &&
                       (!outlookQuery.data?.connected || outlookQuery.data.authorizationPending) &&
-                      "border-amber-500/40 text-amber-700 dark:text-amber-300",
+                      "border-warning/35 text-warning",
                   )}
                 >
                   {outlookQuery.isLoading
@@ -862,7 +835,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                           : t("Not connected")}
                 </Badge>
               </div>
-              <p className="mt-1 text-[11px] leading-4 text-slate-600 dark:text-slate-300">
+              <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
                 {outlookQuery.isError || outlookCredentialStatusUnavailable
                   ? t(
                       "Scriber could not check the protected Outlook sign-in right now. Previously synchronized calendar entries stay on this device; choose Check again before reconnecting.",
@@ -884,31 +857,31 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                           )}
               </p>
               {outlookQuery.data?.connected && !outlookQuery.data.authorizationPending && outlookQuery.data.account && (
-                <p className="mt-1.5 truncate text-ui-micro text-slate-500">
+                <p className="mt-1.5 truncate text-ui-micro text-muted-foreground">
                   {t("Connected as")} {outlookQuery.data.account.name || outlookQuery.data.account.address} ·{" "}
                   {outlookQuery.data.account.address}
                 </p>
               )}
               {outlookQuery.data?.lastSyncAt && (
                 <p
-                  className="mt-1.5 font-mono text-ui-micro text-slate-500"
+                  className="mt-1.5 font-mono text-ui-micro text-muted-foreground"
                   title={formatTimestamp(outlookQuery.data.lastSyncAt).title}
                 >
                   {t("Last sync ·")} {formatTimestamp(outlookQuery.data.lastSyncAt).label}
                 </p>
               )}
               {outlookQuery.data?.lastError && (
-                <p className="mt-1.5 text-ui-micro text-amber-700 dark:text-amber-300">
+                <p className="mt-1.5 text-ui-micro text-warning">
                   {outlookSyncErrorMessage(outlookQuery.data.lastError, t)}
                 </p>
               )}
             </div>
             {outlookQuery.data?.connected && outlookQuery.data.calendars.length > 0 && (
-              <div className="rounded-lg border border-slate-200/80 px-3 py-2.5 dark:border-[var(--workspace-border)]">
+              <div className="rounded-lg border border-border px-3 py-2.5">
                 <Label htmlFor="outlook-calendar-selection" className="text-xs font-semibold">
                   {t("Calendar used for meetings")}
                 </Label>
-                <p className="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+                <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
                   {t("Only appointments from this Outlook calendar appear in Scriber.")}
                 </p>
                 <Select
@@ -935,7 +908,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               </div>
             )}
             {!outlookQuery.isLoading && (!outlookQuery.data?.connected || outlookQuery.data.authorizationPending) && (
-              <ol className="grid gap-2 rounded-lg border border-slate-200/80 p-3 text-[11px] leading-4 text-slate-600 dark:border-[var(--workspace-border)] dark:text-slate-300">
+              <ol className="grid gap-2 rounded-lg border border-border p-3 text-ui-micro leading-4 text-muted-foreground">
                 {(outlookQuery.isError || outlookCredentialStatusUnavailable
                   ? [
                       "Restart Scriber.",
@@ -961,7 +934,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                         ]
                 ).map((step, index) => (
                   <li key={step} className="flex items-start gap-2">
-                    <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-blue-600 text-ui-micro font-semibold text-white">
+                    <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-primary text-ui-micro font-semibold text-primary-foreground">
                       {index + 1}
                     </span>
                     <span className="pt-0.5">{t(step)}</span>
@@ -970,27 +943,23 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               </ol>
             )}
             {!outlookQuery.isLoading && !outlookQuery.isError && !outlookQuery.data?.configured && (
-              <details className="settings-disclosure rounded-lg border border-slate-200/80 px-3 py-2 dark:border-[var(--workspace-border)]">
-                <summary className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+              <details className="settings-disclosure rounded-lg border border-border px-3 py-2">
+                <summary className="text-ui-micro font-semibold text-foreground">
                   <ChevronRight className="settings-disclosure__chevron" aria-hidden="true" />
                   {t("Help for self-built copies")}
                 </summary>
-                <p className="mt-2 text-ui-micro leading-4 text-slate-500 dark:text-slate-400">
+                <p className="mt-2 text-ui-micro leading-4 text-muted-foreground">
                   {t("Before starting Scriber, set")}{" "}
-                  <code className="rounded bg-slate-100 px-1 py-0.5 font-mono dark:bg-[var(--live-well)]">
-                    SCRIBER_OUTLOOK_CLIENT_ID
-                  </code>{" "}
+                  <code className="rounded bg-muted/65 px-1 py-0.5 font-mono">SCRIBER_OUTLOOK_CLIENT_ID</code>{" "}
                   {t("to the application ID from your Microsoft Entra public-client registration.")}
                 </p>
               </details>
             )}
             {outlookQuery.data?.nextEvent && (
-              <div className="rounded-lg border border-slate-200/80 px-3 py-2.5 dark:border-[var(--workspace-border)]">
-                <p className="truncate text-xs font-semibold text-slate-950 dark:text-slate-100">
-                  {outlookQuery.data.nextEvent.subject}
-                </p>
+              <div className="rounded-lg border border-border px-3 py-2.5">
+                <p className="truncate text-xs font-semibold text-foreground">{outlookQuery.data.nextEvent.subject}</p>
                 <p
-                  className="mt-1 text-ui-micro text-slate-500"
+                  className="mt-1 text-ui-micro text-muted-foreground"
                   title={formatTimestamp(outlookQuery.data.nextEvent.start_at).title}
                 >
                   {t("Next event,")} {formatTimestamp(outlookQuery.data.nextEvent.start_at).label},{" "}

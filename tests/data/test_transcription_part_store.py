@@ -54,6 +54,10 @@ async def test_paid_parts_survive_restart_and_explicit_rejection_resume(checkpoi
     assert await resumed.lookup(1) == {"text": "already paid", "words": []}
     assert await resumed.lookup(2) is None
     await resumed.mark_started(2)
+    with pytest.raises(RuntimeError, match="ownership"):
+        await first.undo_unsent_start(2)
+    with pytest.raises(TranscriptionPartOutcomeUnknown):
+        await resumed.lookup(2)
     await resumed.save_success(2, {"text": "new missing part"})
     with pytest.raises(RuntimeError, match="ownership"):
         await first.save_success(1, {"text": "stale worker"})

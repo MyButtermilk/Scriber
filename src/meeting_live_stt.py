@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import Counter
+from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from operator import attrgetter
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 from loguru import logger
@@ -40,18 +41,91 @@ class LiveMeetingSegment:
     provider_segment_id: str
 
 
-@dataclass(frozen=True)
-class _QueuedAudio:
+class _QueuedAudio(NamedTuple):
     pcm: bytes
     timeline_start_ms: int
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class _SentTimelineSpan:
     provider_start_ms: float
     provider_end_ms: float
     meeting_start_ms: float
     meeting_end_ms: float
+
+
+_provider_end = attrgetter("provider_end_ms")
+
+
+@dataclass(slots=True, kw_only=True)
+class _WordTimes:
+    start_ms: int | None = None
+    end_ms: int | None = None
+    time_error: type[Exception] | None = None
+
+    def include(self, start: int | None, end: int | None) -> None:
+        if start is not None and (self.start_ms is None or start < self.start_ms):
+            self.start_ms = start
+        if end is not None and (self.end_ms is None or end > self.end_ms):
+            self.end_ms = end
+
+
+@dataclass(slots=True)
+class _SpeakerRun(_WordTimes):
+    first_piece: int
+    speaker: str
+
+
+@dataclass(slots=True)
+class _TurnWords(_WordTimes):
+    """Keep only the text, time range and ordered speaker votes needed by a preview."""
+
+    pieces: list[str] = field(default_factory=list)
+    speakers: dict[str, int] = field(default_factory=dict)
+
+    def append(self, token: dict[str, Any], text: str, runs: list[_SpeakerRun] | None = None) -> None:
+        raw = token.get("speaker")
+        speaker = str(raw).strip() if raw is not None and text.strip() else ""
+        # A single speaker needs no extra storage. Split only on a visible
+        # change, keeping leading punctuation and each run's own time range.
+        if runs is not None and speaker:
+            if not runs and self.speakers and speaker not in self.speakers:
+                first = next(iter(self.speakers))
+                runs.append(
+                    _SpeakerRun(0, first, start_ms=self.start_ms, end_ms=self.end_ms, time_error=self.time_error)
+                )
+            if runs and speaker != runs[-1].speaker:
+                runs.append(_SpeakerRun(len(self.pieces), speaker))
+        self.pieces.append(text)
+        if speaker:
+            self.speakers[speaker] = self.speakers.get(speaker, 0) + 1
+        start = token.get("start_ms")
+        end = token.get("end_ms")
+        try:
+            if start is not None:
+                start = int(start)
+            if end is not None:
+                end = int(end)
+        except (TypeError, ValueError, OverflowError) as exc:
+            # Time validation belongs to the visible run being emitted. A
+            # malformed later speaker must not suppress an earlier one. Keep
+            # only the error class, never the provider input or traceback.
+            self.time_error = self.time_error or type(exc)
+            if runs:
+                runs[-1].time_error = runs[-1].time_error or type(exc)
+            return
+        if runs:
+            runs[-1].include(start, end)
+        self.include(start, end)
+
+    def copy(self) -> _TurnWords:
+        return _TurnWords(
+            self.pieces.copy(),
+            self.speakers.copy(),
+            start_ms=self.start_ms,
+            end_ms=self.end_ms,
+            time_error=self.time_error,
+        )
 
 
 SegmentCallback = Callable[[LiveMeetingSegment], Awaitable[None]]
@@ -119,7 +193,8 @@ class SonioxMeetingStream:
         self.supervisor_task: asyncio.Task | None = None
         self.send_task: asyncio.Task | None = None
         self.receive_task: asyncio.Task | None = None
-        self.final_tokens: list[dict[str, Any]] = []
+        self._confirmed = _TurnWords()
+        self._speaker_runs: list[_SpeakerRun] = []
         self.turn_index = 0
         self.dropped_frames = 0
         self.reconnect_count = 0
@@ -139,8 +214,7 @@ class SonioxMeetingStream:
         self._provider_audio_cursor_ms = 0.0
         self._sent_timeline_spans: list[_SentTimelineSpan] = []
         self._interim_latency_samples_ms: list[int] = []
-        self._speaker_epoch = 0
-        self._speaker_numbers: dict[tuple[int, str], int] = {}
+        self._speaker_numbers: dict[str, int] = {}
         self._next_speaker_number = 1
         self.smart_turn_analyzer = smart_turn_analyzer
         self.smart_turn_analyses = 0
@@ -208,10 +282,7 @@ class SonioxMeetingStream:
                 # interrupt provider streaming or durable audio capture.
                 self.smart_turn_failures += 1
                 self.smart_turn_analyzer = None
-        frame = _QueuedAudio(
-            pcm=bytes(pcm),
-            timeline_start_ms=int(self._next_timeline_ms),
-        )
+        frame = _QueuedAudio(bytes(pcm), int(self._next_timeline_ms))
         self._next_timeline_ms += len(pcm) / 32.0
         if self.queue.full():
             try:
@@ -431,6 +502,9 @@ class SonioxMeetingStream:
                     return
 
                 await self._finish_interrupted_turn()
+                # Provider IDs are scoped to this socket. Keep the next
+                # anonymous number, never the disconnected speaker map.
+                self._speaker_numbers.clear()
                 if not outage_reported:
                     await self.on_gap(self.source, "live_stt_reconnect")
                     outage_reported = True
@@ -442,10 +516,6 @@ class SonioxMeetingStream:
                 while websocket is None and not self._stopping:
                     self.reconnect_attempts += 1
                     try:
-                        # Soniox speaker identifiers are scoped to one
-                        # WebSocket session. Never silently merge a reused raw
-                        # identifier from a reconnect with the earlier person.
-                        self._speaker_epoch += 1
                         websocket = await self._open_websocket()
                     except Exception:
                         with suppress(TimeoutError):
@@ -467,7 +537,7 @@ class SonioxMeetingStream:
             )
 
     async def _finish_interrupted_turn(self) -> None:
-        if self.final_tokens:
+        if self._confirmed.pieces:
             await self._emit_final()
         elif self._turn_emitted:
             self.turn_index += 1
@@ -501,12 +571,10 @@ class SonioxMeetingStream:
             and abs(previous.provider_end_ms - provider_start) < 0.001
             and abs(previous.meeting_end_ms - meeting_start) < 0.501
         ):
-            self._sent_timeline_spans[-1] = _SentTimelineSpan(
-                provider_start_ms=previous.provider_start_ms,
-                provider_end_ms=provider_end,
-                meeting_start_ms=previous.meeting_start_ms,
-                meeting_end_ms=meeting_end,
-            )
+            # Only the event-loop owner extends the open span. The closed
+            # spans stay ordered and immutable for subsequent timestamp seeks.
+            previous.provider_end_ms = provider_end
+            previous.meeting_end_ms = meeting_end
         else:
             self._sent_timeline_spans.append(
                 _SentTimelineSpan(
@@ -529,51 +597,77 @@ class SonioxMeetingStream:
         spans = self._sent_timeline_spans
         if not spans:
             return self._connection_timeline_offset_ms + round(provider_ms)
-        if endpoint == "start":
-            for span in spans:
-                if span.provider_start_ms <= provider_ms < span.provider_end_ms:
-                    return round(span.meeting_start_ms + provider_ms - span.provider_start_ms)
-        else:
-            for span in spans:
-                if span.provider_start_ms < provider_ms <= span.provider_end_ms:
-                    return round(span.meeting_start_ms + provider_ms - span.provider_start_ms)
-            if provider_ms == spans[0].provider_start_ms:
-                return round(spans[0].meeting_start_ms)
         if provider_ms < spans[0].provider_start_ms:
             return round(spans[0].meeting_start_ms)
+        # Provider audio is contiguous even across dropped preview frames.
+        # Its ordered end times already form an index, without a second list.
+        seek = bisect_right if endpoint == "start" else bisect_left
+        index = seek(spans, provider_ms, key=_provider_end)
+        if index < len(spans):
+            span = spans[index]
+            return round(span.meeting_start_ms + provider_ms - span.provider_start_ms)
         last = spans[-1]
         return round(last.meeting_end_ms + provider_ms - last.provider_end_ms)
 
     async def _receive_loop(self, websocket: Any) -> None:
         async for raw in websocket:
-            content = json.loads(raw)
-            tokens = content.get("tokens") if isinstance(content.get("tokens"), list) else []
-            interim_tokens: list[dict[str, Any]] = []
-            for token in tokens:
-                if not isinstance(token, dict):
-                    continue
-                text = str(token.get("text", ""))
-                if token.get("is_final"):
-                    if text in END_TOKENS:
-                        await self._finish_provider_turn()
-                    else:
-                        self.final_tokens.append(token)
-                elif text not in END_TOKENS:
-                    interim_tokens.append(token)
-            preview_tokens = self.final_tokens + interim_tokens
-            if preview_tokens:
-                await self._emit(preview_tokens, is_final=False)
-            if content.get("error_code") or content.get("error_message"):
-                await self._emit_final()
-                raise RuntimeError(str(content.get("error_code") or "soniox_live_error"))
-            if content.get("finished"):
-                await self._emit_final()
+            if await self._receive_message(json.loads(raw)):
                 return
 
+    async def _receive_message(self, content: dict[str, Any]) -> bool:
+        tokens = content.get("tokens")
+        if not isinstance(tokens, list):
+            tokens = []
+        interim: list[dict[str, Any]] = []
+        for index, token in enumerate(tokens):
+            # The decoded message is private to this receiver. Release each
+            # consumed dictionary before awaiting any further segment writes.
+            tokens[index] = None
+            if not isinstance(token, dict):
+                continue
+            text = str(token.get("text", ""))
+            if token.get("is_final"):
+                if text in END_TOKENS:
+                    await self._finish_provider_turn()
+                else:
+                    self._confirmed.append(token, text, self._speaker_runs if self.diarization else None)
+            elif text not in END_TOKENS:
+                interim.append(token)
+        # A partial message replaces the previous provisional suffix. It
+        # cannot change confirmed times, text or votes on the next message.
+        preview = self._confirmed
+        if interim:
+            preview = preview.copy()
+            for token in interim:
+                preview.append(token, str(token.get("text", "")))
+        if preview.pieces:
+            await self._emit_run(preview, is_final=False)
+        if content.get("error_code") or content.get("error_message"):
+            await self._emit_final()
+            raise RuntimeError(str(content.get("error_code") or "soniox_live_error"))
+        if content.get("finished"):
+            await self._emit_final()
+            return True
+        return False
+
     async def _emit_final(self) -> None:
-        if self.final_tokens:
-            await self._emit(self.final_tokens, is_final=True)
-            self.final_tokens = []
+        if self._confirmed.pieces:
+            runs = self._speaker_runs
+            if not runs:
+                await self._emit_run(self._confirmed, is_final=True)
+            else:
+                for index, run in enumerate(runs):
+                    end = runs[index + 1].first_piece if index + 1 < len(runs) else None
+                    words = _TurnWords(
+                        self._confirmed.pieces[run.first_piece : end],
+                        {run.speaker: 1},
+                        start_ms=run.start_ms,
+                        end_ms=run.end_ms,
+                        time_error=run.time_error,
+                    )
+                    await self._emit_run(words, is_final=True, run_index=index)
+            self._confirmed = _TurnWords()
+            self._speaker_runs.clear()
             self.turn_index += 1
             self._turn_emitted = False
         if self.smart_turn_analyzer is not None:
@@ -583,7 +677,7 @@ class SonioxMeetingStream:
                 self.smart_turn_failures += 1
 
     async def _finish_provider_turn(self) -> None:
-        if not self.final_tokens:
+        if not self._confirmed.pieces:
             return
         analyzer = self.smart_turn_analyzer
         if analyzer is None:
@@ -600,91 +694,45 @@ class SonioxMeetingStream:
             )
             if str(getattr(state, "name", state)).lower() == "incomplete":
                 self.smart_turn_incomplete += 1
-                await self._emit(self.final_tokens, is_final=False)
+                await self._emit_run(self._confirmed, is_final=False)
                 return
         except Exception:
             self.smart_turn_failures += 1
             self.smart_turn_analyzer = None
         await self._emit_final()
 
-    @staticmethod
-    def _contiguous_speaker_runs(
-        tokens: list[dict[str, Any]],
-    ) -> list[list[dict[str, Any]]]:
-        runs: list[list[dict[str, Any]]] = []
-        leading_speakerless: list[dict[str, Any]] = []
-        current_speaker: str | None = None
-        for token in tokens:
-            raw_speaker = token.get("speaker")
-            speaker = str(raw_speaker).strip() if raw_speaker is not None else ""
-            has_visible_text = bool(str(token.get("text", "")).strip())
-            if not speaker or not has_visible_text:
-                if runs:
-                    runs[-1].append(token)
-                else:
-                    leading_speakerless.append(token)
-                continue
-            if runs and speaker != current_speaker:
-                runs.append([])
-            elif not runs:
-                runs.append(leading_speakerless)
-                leading_speakerless = []
-            runs[-1].append(token)
-            current_speaker = speaker
-        if leading_speakerless:
-            runs.append(leading_speakerless)
-        return [run for run in runs if run]
-
-    def _speaker_label(self, tokens: list[dict[str, Any]]) -> str:
-        ordered_speakers = [
-            str(token.get("speaker")).strip()
-            for token in tokens
-            if str(token.get("text", "")).strip()
-            and token.get("speaker") is not None
-            and str(token.get("speaker")).strip()
-        ]
-        speakers = Counter(ordered_speakers)
+    def _speaker_label(self, speakers: dict[str, int]) -> str:
         if not speakers:
             return "You" if self.source == "microphone" else "Meeting audio"
-        for ordered_raw_speaker in ordered_speakers:
-            ordered_key = (self._speaker_epoch, ordered_raw_speaker)
-            if ordered_key not in self._speaker_numbers:
-                self._speaker_numbers[ordered_key] = self._next_speaker_number
+        for ordered_raw_speaker in speakers:
+            if ordered_raw_speaker not in self._speaker_numbers:
+                self._speaker_numbers[ordered_raw_speaker] = self._next_speaker_number
                 self._next_speaker_number += 1
-        raw_speaker = speakers.most_common(1)[0][0]
-        key = (self._speaker_epoch, raw_speaker)
-        number = self._speaker_numbers.get(key)
-        if number is None:  # defensive; the ordered pass above should own it
-            number = self._next_speaker_number
-            self._speaker_numbers[key] = number
-            self._next_speaker_number += 1
+        # Dict order breaks equal-count ties by first visible appearance.
+        raw_speaker = max(speakers, key=speakers.__getitem__)
+        number = self._speaker_numbers[raw_speaker]
         if self.source == "microphone" and number == 1:
             return "You"
         return f"Speaker {number}"
 
-    async def _emit(self, tokens: list[dict[str, Any]], *, is_final: bool) -> None:
-        runs = self._contiguous_speaker_runs(tokens) if is_final and self.diarization else [tokens]
-        for run_index, run in enumerate(runs):
-            await self._emit_run(run, is_final=is_final, run_index=run_index)
-
     async def _emit_run(
         self,
-        tokens: list[dict[str, Any]],
+        words: _TurnWords,
         *,
         is_final: bool,
-        run_index: int,
+        run_index: int = 0,
     ) -> None:
-        text = "".join(str(token.get("text", "")) for token in tokens).strip()
+        text = "".join(words.pieces).strip()
         if not text:
             return
-        start_ms_values = [int(token["start_ms"]) for token in tokens if token.get("start_ms") is not None]
-        end_ms_values = [int(token["end_ms"]) for token in tokens if token.get("end_ms") is not None]
-        label = self._speaker_label(tokens)
+        if words.time_error is not None:
+            raise words.time_error("Invalid meeting timestamp")
+        label = self._speaker_label(words.speakers)
         stable_base = f"live-{self.source}-{self.session_id[:8]}-{self.turn_index}"
         stable_id = stable_base if run_index == 0 else f"{stable_base}-r{run_index}"
-        absolute_start_ms = self._meeting_time_for_provider_ms(min(start_ms_values, default=0), endpoint="start")
-        absolute_end_ms = self._meeting_time_for_provider_ms(max(end_ms_values, default=0), endpoint="end")
-        if not is_final and end_ms_values:
+        absolute_start_ms = self._meeting_time_for_provider_ms(words.start_ms or 0, endpoint="start")
+        absolute_end_ms = self._meeting_time_for_provider_ms(words.end_ms or 0, endpoint="end")
+        if not is_final and words.end_ms is not None:
             latency_ms = max(0, round(self._next_timeline_ms - absolute_end_ms))
             self._interim_latency_samples_ms.append(latency_ms)
             if len(self._interim_latency_samples_ms) > 4096:

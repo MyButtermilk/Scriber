@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -62,11 +62,13 @@ beforeEach(() => {
     message: `Event ${line}`,
     context: { event: "test", meta: { count: line } },
   }));
-  vi.mocked(fetchWithTimeout).mockImplementation(async (url) =>
-    Response.json(
-      String(url).includes("/logs?") ? { items, sources: ["runtime.log"], loggingEnabled: true } : { items: [] },
-    ),
-  );
+  vi.mocked(fetchWithTimeout)
+    .mockReset()
+    .mockImplementation(async (url) =>
+      Response.json(
+        String(url).includes("/logs?") ? { items, sources: ["runtime.log"], loggingEnabled: true } : { items: [] },
+      ),
+    );
 });
 afterEach(() => {
   Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
@@ -74,11 +76,7 @@ afterEach(() => {
 });
 
 it("reuses all-record keys when refreshing an unchanged snapshot and scrolling", async () => {
-  const view = render(
-    <LocaleProvider>
-      <DebugConsole />
-    </LocaleProvider>,
-  );
+  const view = mountConsole();
   await screen.findByText("Event 1199");
   await waitFor(() => expect(screen.getByRole("button", { name: "Refresh logs" })).not.toBeDisabled());
   observed.keys = 0;
@@ -96,4 +94,118 @@ it("reuses all-record keys when refreshing an unchanged snapshot and scrolling",
   expect(view.container.querySelectorAll(".debug-log-row").length).toBeGreaterThan(0);
   expect(view.container.querySelectorAll(".debug-log-row").length).toBeLessThan(40);
   expect(screen.queryByText("Event 1199")).not.toBeInTheDocument();
+});
+
+function mountConsole() {
+  return render(
+    <LocaleProvider>
+      <DebugConsole />
+    </LocaleProvider>,
+  );
+}
+
+function sample(line: number, level = "INFO") {
+  return {
+    source: "test.log",
+    line,
+    timestamp: "11:44:12",
+    level,
+    message: "Test event " + line,
+    context: { event: "console.test" },
+  };
+}
+
+it("keeps the expanded log detail on the right row when newer events arrive", async () => {
+  const items = [sample(1), sample(2)];
+  vi.mocked(fetchWithTimeout).mockImplementation(async () => Response.json({ items, sources: ["test.log"] }));
+  mountConsole();
+  const first = await screen.findByText("Test event 2");
+  const details = first.closest("article")!.querySelector("details")!;
+  fireEvent.click(details.querySelector("summary")!);
+  expect(details).toHaveAttribute("open");
+  items.push(sample(3));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh logs" }));
+  const next = await screen.findByText("Test event 3");
+  expect(next.closest("article")!.querySelector("details")).not.toHaveAttribute("open");
+  expect(screen.getByText("Test event 2").closest("article")!.querySelector("details")).toHaveAttribute("open");
+});
+
+it("filters critical errors and restores hidden rows without deleting the log", async () => {
+  const items = [sample(1, "FATAL"), sample(2, "WARN"), sample(3, "ERROR")];
+  vi.mocked(fetchWithTimeout).mockImplementation(async () => Response.json({ items, sources: ["test.log"] }));
+  mountConsole();
+  fireEvent.click(await screen.findByRole("button", { name: "2 errors including critical events" }));
+  expect(screen.queryByText("Test event 2")).toBeNull();
+  expect(screen.getByText("Test event 1")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Clear view" }));
+  expect(await screen.findByText("No matching events")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Restore view" }));
+  expect(await screen.findByText("Test event 1")).toBeInTheDocument();
+  expect(screen.queryByText("Test event 2")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+  expect(await screen.findByText("Test event 2")).toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  const input = screen.getByRole("searchbox", { name: "Filter logs" });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "warning" } });
+  expect(await screen.findByText("Test event 2")).toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByText("Test event 3")).toBeNull());
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(input).toHaveValue("");
+  expect(
+    vi
+      .mocked(fetchWithTimeout)
+      .mock.calls.every(([url, options]) => String(url).includes("/logs?") && !options?.method),
+  ).toBe(true);
+});
+
+it("aborts pending refresh when deletion succeeds and ignores a late response", async () => {
+  const before = { items: [sample(1)], sources: ["test.log"] };
+  let resolveStale!: (response: Response) => void;
+  const stale = new Promise<Response>((resolve) => {
+    resolveStale = resolve;
+  });
+  let pending: AbortSignal | null | undefined;
+  vi.mocked(fetchWithTimeout)
+    .mockResolvedValueOnce(Response.json(before))
+    .mockImplementationOnce(async (_url, options) => {
+      pending = options?.signal;
+      return stale;
+    })
+    .mockResolvedValueOnce(Response.json({ ok: true, cleared: 1 }));
+  mountConsole();
+  await screen.findByText("Test event 1");
+  fireEvent.click(screen.getByRole("button", { name: "Log settings" }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh logs" }));
+  fireEvent.click(screen.getByRole("button", { name: "Clear logs" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(pending?.aborted).toBe(false);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Clear logs" }));
+  await screen.findByText("Cleared one runtime log source.");
+  expect(pending?.aborted).toBe(true);
+  await act(async () => resolveStale(Response.json(before)));
+  expect(screen.queryByText("Test event 1")).toBeNull();
+});
+
+it("leaves actionable load failures visible until a successful retry", async () => {
+  vi.mocked(fetchWithTimeout)
+    .mockResolvedValueOnce(Response.json({ error: "Private payload" }, { status: 500 }))
+    .mockResolvedValueOnce(Response.json({ items: [sample(1)] }));
+  mountConsole();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh logs.");
+  expect(screen.queryByText(/Private payload/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh logs" }));
+  await screen.findByText("Test event 1");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+it("searches the localized severity shown in the list", async () => {
+  const items = [sample(1, "ERROR"), sample(2, "WARN")];
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json({ items }));
+  mountConsole();
+  window.dispatchEvent(new StorageEvent("storage", { key: LANGUAGE_STORAGE_KEY, newValue: "de" }));
+  const input = await screen.findByRole("searchbox", { name: "Protokolle filtern" });
+  await screen.findByText("Test event 2");
+  fireEvent.change(input, { target: { value: "Fehler" } });
+  await waitFor(() => expect(screen.queryByText("Test event 2")).toBeNull());
+  expect(screen.getByText("Test event 1")).toBeInTheDocument();
 });

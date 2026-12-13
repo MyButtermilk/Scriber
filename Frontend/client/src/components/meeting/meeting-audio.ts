@@ -10,7 +10,7 @@ export function meetingDefault(endpoints: MeetingAudioEndpoint[]) {
 
 // Match the bottom of the -60 to 0 dBFS meter. Silent PCM alone is not a signal.
 const signalFloor = 0.001;
-const staleMs = 3000;
+export const LEVEL_STALE_MS = 3000;
 const holdMs = 1500;
 
 function validRms(value: number) {
@@ -38,6 +38,7 @@ export function createMeetingLevels() {
 }
 
 type Level = ReturnType<typeof emptyLevel>;
+export type MeetingLevelSink = (source: "microphone" | "system", rms: number) => void;
 
 export function updateMeetingLevel(level: Level, rms: number, now: number) {
   if (!validRms(rms)) return;
@@ -48,7 +49,7 @@ export function updateMeetingLevel(level: Level, rms: number, now: number) {
 
 export function readMeetingLevel(level: Level, now: number) {
   if (level.sampledAt === -Infinity) return { status: "waiting", percent: 0 } as const;
-  if (now - level.sampledAt >= staleMs) return { status: "stale", percent: 0 } as const;
+  if (now - level.sampledAt >= LEVEL_STALE_MS) return { status: "stale", percent: 0 } as const;
   return {
     status: now - level.audibleAt < holdMs ? "signal" : "quiet",
     percent: now - level.sampledAt < holdMs ? levelPercent(level.rms) : 0,

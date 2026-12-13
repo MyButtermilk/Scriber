@@ -185,7 +185,7 @@ describe("MeetingNotesEditor autosave", () => {
     expect(maximumActiveSaves).toBe(1);
 
     await resolveSave(secondSave, note("third", { generation: 2, applied: true }));
-    expect(screen.getByLabelText("Notes autosave and AI regeneration never overwrites them.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Saved")).toBeInTheDocument();
   });
 
   it("keeps B when pagehide B reaches the server before in-flight A", async () => {
@@ -209,7 +209,7 @@ describe("MeetingNotesEditor autosave", () => {
 
     expect(onSaved).toHaveBeenCalledTimes(1);
     expect(onSaved).toHaveBeenLastCalledWith(expect.objectContaining({ body: "B", writeGeneration: 2 }), "meeting-a");
-    expect(screen.getByLabelText("Notes autosave and AI regeneration never overwrites them.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Saved")).toBeInTheDocument();
   });
 
   it("keeps B when in-flight A completes before pagehide B", async () => {
@@ -230,7 +230,7 @@ describe("MeetingNotesEditor autosave", () => {
     await resolveSave(saveB, note("B", { generation: 2, applied: true }));
 
     expect(onSaved.mock.calls.map(([saved]) => saved.body)).toEqual(["A", "B"]);
-    expect(screen.getByLabelText("Notes autosave and AI regeneration never overwrites them.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Saved")).toBeInTheDocument();
   });
 
   it("saves a reverted draft on pagehide before an older autosave can overwrite it", async () => {
@@ -397,6 +397,39 @@ describe("MeetingNotesEditor autosave", () => {
     });
   });
 
+  it("keeps an oversized UTF-8 draft editable without sending it and resumes autosave at 48 KiB", async () => {
+    const saveNote = vi
+      .fn<SaveMeetingNote>()
+      .mockImplementation(async (_id, body, order) => note(body, { generation: order.generation, applied: true }));
+    const teardown = vi.fn<SaveMeetingNote>();
+    render(<NotesHarness saveNote={saveNote} saveNoteOnTeardown={teardown} />);
+    const field = screen.getByRole("textbox", { name: "Live notes" });
+    const limit = "📝".repeat(12 * 1024);
+    fireEvent.change(field, { target: { value: limit + "ö" } });
+    expect(field).toHaveValue(limit + "ö");
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("alert")).toHaveTextContent("48 KiB");
+    expect(screen.queryByText("Retry")).toBeNull();
+    await advanceAutosave();
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    expect(saveNote).not.toHaveBeenCalled();
+    expect(teardown).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: limit } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    await advanceAutosave();
+    expect(saveNote).toHaveBeenCalledOnce();
+    expect(saveNote.mock.calls[0][1].length).toBe(limit.length);
+  });
+
+  it("does not render a raw autosave failure in an editor tooltip", async () => {
+    const saveNote = vi.fn<SaveMeetingNote>().mockRejectedValue(new Error("private-error-detail"));
+    render(<NotesHarness saveNote={saveNote} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "new notes" } });
+    await advanceAutosave();
+    expect(screen.getByRole("alert")).toHaveTextContent("Note was not saved");
+    expect(screen.queryByTitle(/private-error-detail/)).toBeNull();
+  });
+
   it("warns and falls back to ordinary fetch when serialized teardown exceeds the cap", () => {
     const escapedBody = "\u0000".repeat(10_000);
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
@@ -455,7 +488,7 @@ describe("MeetingNotesEditor autosave", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(screen.getByLabelText("Notes autosave and AI regeneration never overwrites them.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Saved")).toBeInTheDocument();
     expect(renders.count).toBe(0);
   });
 

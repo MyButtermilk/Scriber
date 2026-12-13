@@ -39,9 +39,16 @@ def test_tauri_default_capability_is_minimal() -> None:
         "core:window:allow-toggle-maximize",
         "opener:allow-default-urls",
         "opener:allow-open-url",
+    ]
+
+    updates = read_json(TAURI_DIR / "capabilities" / "desktop-updates.json")
+    assert updates["windows"] == ["main", "tray-panel"]
+    assert updates["permissions"] == [
+        "core:resources:allow-close",
         "process:allow-restart",
         "updater:allow-check",
-        "updater:allow-download-and-install",
+        "updater:allow-download",
+        "updater:allow-install",
     ]
 
     denied_permissions = {
@@ -56,9 +63,13 @@ def test_tauri_default_capability_is_minimal() -> None:
         "shell:allow-execute",
         "shell:allow-spawn",
         "updater:default",
+        # A combined call could restart without checking for a new recording
+        # after a slow download.
+        "updater:allow-download-and-install",
     }
-    assert not denied_permissions.intersection(capability["permissions"])
-    assert all(not permission.startswith("shell:") for permission in capability["permissions"])
+    for profile in (capability, updates):
+        assert not denied_permissions.intersection(profile["permissions"])
+        assert all(not permission.startswith("shell:") for permission in profile["permissions"])
 
 
 def test_tauri_csp_restricts_webview_to_local_backend_and_assets() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,10 @@ from src.core.provider_audio_formats import (
     resolve_batch_provider_audio_capabilities,
     select_audio_input_format,
 )
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource, youtube_key
 from src.data.job_store import JobType
 from src.provider_transcript import azure_mai_used_text_fallback, has_speaker_evidence, normalize_provider_segments
-from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.runtime.cancellation import await_with_delayed_cancellation
 from src.speaker_diarization import DiarizationIneligibleError, format_speaker_transcript
 from src.transcript_artifacts import (
     FrozenTranscriptionRoute,
@@ -27,7 +29,8 @@ from src.transcript_artifacts import (
     stage_units_from_captions,
 )
 from src.web_api_models import TranscriptPersistenceError, TranscriptRecord
-from src.youtube_api import UNSUPPORTED_YOUTUBE_URL_MESSAGE, is_youtube_url_like
+from src.youtube_api import UNSUPPORTED_YOUTUBE_URL_MESSAGE, is_youtube_transcription_url
+from src.youtube_download import DownloadProgress
 
 
 def _wa() -> Any:
@@ -44,8 +47,17 @@ class _WebApiYoutubeMixin:
             raise ValueError("Missing video URL")
         if len(url) > 2048:
             raise ValueError("Video URL is too long")
-        if not is_youtube_url_like(url):
+        if not is_youtube_transcription_url(url):
             raise ValueError(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
+
+        source = None
+        if payload.get("duplicates") == "check" or "videoId" in payload:
+            video_id = youtube_key(url)
+            if video_id is None or ("videoId" in payload and payload["videoId"] != video_id.decode("ascii")):
+                raise ValueError(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
+            if payload.get("duplicates") == "check":
+                source = ImportSource("youtube", video_id, check_duplicates=True)
+                await self.check_import_duplicate(source)
 
         title = (payload.get("title") if isinstance(payload.get("title"), str) else "").strip()[:500] or "YouTube"
         channel = (payload.get("channelTitle") if isinstance(payload.get("channelTitle"), str) else "").strip()[:300]
@@ -102,7 +114,7 @@ class _WebApiYoutubeMixin:
             self._add_to_history(rec)
             try:
                 self._emit_workflow_event(
-                    message=f"YouTube job queued: {rec.title}",
+                    message="YouTube job queued",
                     event="api.job.created",
                     workflow="youtube",
                     stage="job_created",
@@ -130,11 +142,16 @@ class _WebApiYoutubeMixin:
                 _wa().logger.exception("Failed to broadcast durable YouTube job {}", rec.id)
 
         async with self._resume_jobs_lock:
-            _, parent_cancel = await await_with_delayed_cancellation(self._ensure_artifact_transcript_row(rec))
-            if parent_cancel is not None:
-                await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
-                raise parent_cancel
+            parent = (
+                self._ensure_artifact_transcript_row(rec, import_source=source)
+                if source is not None
+                else self._ensure_artifact_transcript_row(rec)
+            )
             try:
+                # The parent write can fail after commit, before enqueue begins.
+                _, parent_cancel = await await_with_delayed_cancellation(parent)
+                if parent_cancel is not None:
+                    raise parent_cancel
                 await self._enqueue_background_job_async(
                     rec,
                     job_type=JobType.YOUTUBE,
@@ -153,6 +170,9 @@ class _WebApiYoutubeMixin:
                         ),
                     },
                 )
+            except DuplicateImport, DuplicateCheckUnavailable:
+                # The duplicate guard rejected this insert before any write.
+                raise
             except BaseException:
                 job_id = self._job_ids_by_transcript.get(rec.id)
                 commit_confirmed = bool(job_id and self._uncertain_job_commits.get(rec.id) != job_id)
@@ -162,7 +182,7 @@ class _WebApiYoutubeMixin:
                     self._add_to_history(rec)
                     request_reconciliation("uncertain enqueue commit")
                 else:
-                    await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
+                    await self._rollback_unqueued_parent(rec)
                 raise
 
             if self._uncertain_job_commits.get(rec.id) == self._job_ids_by_transcript.get(rec.id):
@@ -224,6 +244,7 @@ class _WebApiYoutubeMixin:
             return []
         rec.step = "Separating speakers locally..."
         rec.updated_at = _wa().datetime.now().isoformat()
+        self._publish_media_progress(rec, "speakers")
         await self._broadcast_history_updated(record=rec, reason="progress")
         try:
             segments, _turns = await self._speaker_diarizer.transcribe_with_fallback_speakers(
@@ -246,15 +267,127 @@ class _WebApiYoutubeMixin:
             # turning a successful File or YouTube transcription into a failed
             # job.
             _wa().logger.warning(
-                "Optional local speaker separation failed; keeping the provider transcript unchanged: {}: {}",
+                "Optional local speaker separation failed, keeping the provider transcript unchanged ({})",
                 type(exc).__name__,
-                str(exc),
             )
             return []
         rendered = format_speaker_transcript(segments)
         if rendered:
             rec.replace_content(rendered)
         return segments
+
+    def _record_youtube_download_progress(self, rec: TranscriptRecord, progress: DownloadProgress) -> None:
+        """Keep the legacy step label and the structured measurement in sync on the loop."""
+        if progress.status == "finished":
+            step = "Download complete"
+            self._publish_media_progress(rec, "preparing")
+        elif progress.status == "retrying":
+            delay = f"{progress.retry_delay_seconds:g}"
+            step = f"Retrying audio download in {delay}s ({progress.retry_attempt}/{progress.retry_max_attempts})"
+            if rec.step == step:
+                return
+            self._publish_media_progress(rec, "retrying", eta_seconds=math.ceil(progress.retry_delay_seconds) or None)
+        elif progress.downloaded_bytes <= 0:
+            step = "Preparing audio download..."
+            self._publish_media_progress(rec, "download")
+        else:
+            completed = progress.downloaded_bytes
+            total = (
+                progress.total_bytes if not progress.total_is_estimate and progress.total_bytes >= completed else None
+            )
+            eta = progress.eta_seconds if progress.eta_seconds > 0 and completed != total else None
+            if not eta and total and completed < total and 0 < progress.speed_bytes < math.inf:
+                eta = math.ceil((total - completed) / progress.speed_bytes)
+            self._publish_media_progress(
+                rec, "download", unit="bytes", completed=completed, total=total, eta_seconds=eta
+            )
+            step = f"Downloading... {100 * completed // total}%" if total else "Downloading audio..."
+            if progress.speed:
+                step += f" • {progress.speed}"
+            if progress.eta and eta:
+                step += f" • ETA {progress.eta}"
+        rec.step = step
+        rec.updated_at = _wa().datetime.now().isoformat()
+        if progress.status == "retrying":
+            self._spawn_detached(
+                self._broadcast_history_updated(record=rec, reason="progress"),
+                name="youtube_download_progress_broadcast",
+            )
+
+    async def _youtube_audio_source(self, rec: TranscriptRecord, provider: str, out_dir: Path) -> Path:
+        """Reuse the frozen checkpoint source directly or report the actual download."""
+        job_id = self._job_ids_by_transcript.get(rec.id)
+        retained = await asyncio.to_thread(self._job_store.checkpoint_source_path, job_id) if job_id else None
+        if retained is not None:
+            if not retained.is_file():
+                raise ValueError("The original transcription source is no longer available")
+            return retained
+
+        rec.step = "Preparing audio download..."
+        rec.updated_at = _wa().datetime.now().isoformat()
+        self._publish_media_progress(rec, "download")
+        await self._broadcast_history_updated(record=rec, reason="progress")
+        self._emit_workflow_event(
+            message="YouTube download started",
+            event="youtube.download.started",
+            workflow="youtube",
+            stage="downloading",
+            component="youtube_download",
+            record=rec,
+            provider=provider,
+            milestone=True,
+            outcome="started",
+        )
+        started = _wa().time.monotonic()
+        owner = rec._media_progress
+        downloading = True
+        last_sample: float | None = None
+        retrying = False
+
+        def apply_progress(progress: DownloadProgress) -> None:
+            if downloading and rec.media_progress_active and rec._media_progress is owner:
+                self._record_youtube_download_progress(rec, progress)
+
+        def on_download_progress(progress: DownloadProgress) -> None:
+            # Throttle yt-dlp callbacks before they enter the controller loop.
+            nonlocal last_sample, retrying
+            if not downloading:
+                return
+            if progress.status == "downloading":
+                now = _wa().time.monotonic()
+                if last_sample is not None and now - last_sample < 0.25:
+                    return
+                if progress.downloaded_bytes <= 0 and not retrying:
+                    return  # The initial download phase has already been published.
+                retrying = False
+                if progress.downloaded_bytes > 0:
+                    last_sample = now
+            elif progress.status == "retrying":
+                last_sample = None
+                retrying = True
+            self._loop.call_soon_threadsafe(apply_progress, progress)
+
+        try:
+            audio_path = await self._await_with_timeout(
+                _wa().download_youtube_audio(rec.source_url, output_dir=out_dir, on_progress=on_download_progress),
+                timeout_seconds=self._timeout_seconds("SCRIBER_TIMEOUT_YOUTUBE_DOWNLOAD_SEC", 300.0),
+                timeout_label="YouTube download",
+            )
+        finally:
+            downloading = False
+        self._emit_workflow_event(
+            message="YouTube download completed",
+            event="youtube.download.completed",
+            workflow="youtube",
+            stage="download_done",
+            component="youtube_download",
+            record=rec,
+            provider=provider,
+            milestone=True,
+            duration_ms=(_wa().time.monotonic() - started) * 1000,
+            outcome="success",
+        )
+        return Path(audio_path)
 
     async def _run_youtube_transcription(
         self,
@@ -282,15 +415,27 @@ class _WebApiYoutubeMixin:
                     source="audio",
                 )
                 return
+        # A queued job may predate URL validation. Preserve a recoverable
+        # result above, but never start new work for an ambiguous source.
+        if not is_youtube_transcription_url(rec.source_url):
+            rec.fail_media(UNSUPPORTED_YOUTUBE_URL_MESSAGE)
+            await self._finish_media_job(rec, workflow="youtube", provider=provider or "", started_at=workflow_started)
+            return
         out_dir = self._downloads_dir / "youtube" / _wa()._safe_work_directory_component(rec.id)
         prefer_captions = (
             rec._youtube_prefer_captions
             if isinstance(rec._youtube_prefer_captions, bool)
             else bool(_wa().Config.YOUTUBE_PREFER_CAPTIONS)
         )
+        # A part checkpoint binds this job to its downloaded audio. Captions
+        # published in the meantime must not replace that frozen route.
+        job_id = self._job_ids_by_transcript.get(rec.id)
+        if prefer_captions and job_id:
+            prefer_captions = not await asyncio.to_thread(self._job_store.has_transcription_checkpoint, job_id)
         if prefer_captions:
             rec.step = "Checking YouTube captions..."
             rec.updated_at = _wa().datetime.now().isoformat()
+            self._publish_media_progress(rec, "captions")
             await self._broadcast_history_updated(record=rec, reason="progress")
             captions_started = _wa().time.monotonic()
             try:
@@ -313,6 +458,7 @@ class _WebApiYoutubeMixin:
                     type(caption_error).__name__,
                 )
             if captions is not None and captions.cues:
+                self._publish_media_progress(rec, "finalizing")
                 rec.language = captions.language or rec.language
                 if captions.duration_seconds is not None:
                     rec.duration = _wa()._format_duration(captions.duration_seconds)
@@ -359,9 +505,16 @@ class _WebApiYoutubeMixin:
                     rec.id,
                 )
 
-        if provider is None:
+        # Caption lookup can outlive a settings change. Check the original
+        # audio fallback only once captions and durable recovery are ruled out.
+        if frozen_route is not None:
+            provider = frozen_route.provider
+        elif provider is None:
             provider = self._select_available_provider()
-        _wa()._validate_provider_ready(provider)
+        if frozen_route is not None and provider == "onnx_local":
+            _wa()._validate_local_provider_ready(provider, model=frozen_route.model)
+        else:
+            _wa()._validate_provider_ready(provider)
         rec._youtube_stt_provider_used = provider
         route = frozen_route or self._freeze_background_provider_route(
             workload="youtube",
@@ -408,6 +561,7 @@ class _WebApiYoutubeMixin:
 
         attempt, owner, recovery = await self._begin_transcript_artifact_async(rec, route)
         if recovery is not None:
+            self._publish_media_progress(rec, "finalizing")
             content = await self._commit_transcript_artifact_async(
                 rec,
                 attempt=attempt,
@@ -452,88 +606,12 @@ class _WebApiYoutubeMixin:
         provider_result_received = False
         provider_result_attempt_id = ""
         provider_request_fence_persisted = False
-        rec.step = "Preparing audio download..."
-        rec.updated_at = _wa().datetime.now().isoformat()
-        await self._broadcast_history_updated(record=rec, reason="progress")
-        self._emit_workflow_event(
-            message="YouTube download started",
-            event="youtube.download.started",
-            workflow="youtube",
-            stage="downloading",
-            component="youtube_download",
-            record=rec,
-            provider=provider,
-            milestone=True,
-            outcome="started",
-        )
-        source_asset_id = ""
         try:
-            download_started = _wa().time.monotonic()
-
-            # Track download progress with speed and ETA
-            last_broadcast_time = [0.0]  # Use list to allow mutation in closure
-
-            def on_download_progress(progress) -> None:
-                if workflow_phase != "downloading" or rec.status != "processing":
-                    return
-                now = _wa().time.monotonic()
-                # Throttle broadcasts to max 4 per second to avoid flooding
-                # BUT always allow "finished" status through to show 100%
-                if progress.status not in {"finished", "retrying"} and now - last_broadcast_time[0] < 0.25:
-                    return
-                last_broadcast_time[0] = now
-
-                # Build step message with speed and ETA
-                if progress.status == "finished":
-                    step = "Download complete"
-                elif progress.status == "retrying":
-                    delay = f"{progress.retry_delay_seconds:g}"
-                    step = (
-                        f"Retrying audio download in {delay}s ({progress.retry_attempt}/{progress.retry_max_attempts})"
-                    )
-                elif progress.downloaded_bytes <= 0:
-                    step = "Preparing audio download..."
-                elif progress.speed and progress.eta:
-                    step = f"Downloading... {progress.percent:.0f}% • {progress.speed} • ETA {progress.eta}"
-                elif progress.speed:
-                    step = f"Downloading... {progress.percent:.0f}% • {progress.speed}"
-                elif progress.percent > 0:
-                    step = f"Downloading... {progress.percent:.0f}%"
-                else:
-                    step = "Downloading audio..."
-
-                def apply_progress() -> None:
-                    if workflow_phase != "downloading" or rec.status != "processing":
-                        return
-                    rec.step = step
-                    rec.updated_at = _wa().datetime.now().isoformat()
-                    self._spawn_detached(
-                        self._broadcast_history_updated(record=rec, reason="progress"),
-                        name="youtube_download_progress_broadcast",
-                    )
-
-                self._loop.call_soon_threadsafe(apply_progress)
-
-            job_id = self._job_ids_by_transcript.get(rec.id)
-            retained_source = (
-                await asyncio.to_thread(self._job_store.checkpoint_source_path, job_id) if job_id else None
-            )
-            if retained_source is not None:
-                if not retained_source.is_file():
-                    raise ValueError("The original transcription source is no longer available")
-                audio_path = retained_source
-            else:
-                download_timeout = self._timeout_seconds("SCRIBER_TIMEOUT_YOUTUBE_DOWNLOAD_SEC", 300.0)
-                audio_path = await self._await_with_timeout(
-                    _wa().download_youtube_audio(
-                        rec.source_url,
-                        output_dir=out_dir,
-                        on_progress=on_download_progress,
-                    ),
-                    timeout_seconds=download_timeout,
-                    timeout_label="YouTube download",
-                )
-            audio_path = Path(audio_path)
+            audio_path = await self._youtube_audio_source(rec, provider, out_dir)
+            workflow_phase = "preparing"
+            rec.step = "Preparing transcription..."
+            rec.updated_at = _wa().datetime.now().isoformat()
+            self._publish_media_progress(rec, "preparing")
             probed_duration_seconds = await asyncio.to_thread(_wa()._probe_media_duration_seconds, audio_path)
             duration_seconds = _wa()._resolved_media_duration_seconds(probed_duration_seconds, rec.duration)
             if duration_seconds > 0.0:
@@ -544,7 +622,8 @@ class _WebApiYoutubeMixin:
                 duration_seconds=duration_seconds,
                 workflow_label="YouTube",
             )
-            source_asset_id = await self._register_transcript_source_asset(rec, audio_path, asset_kind="youtube_audio")
+            register_source = await self._source_asset_registration(rec, audio_path, route, asset_kind="youtube_audio")
+            prepare_stack.push_async_callback(self._finish_pending_source_asset, register_source)
             if frozen_route is not None and _wa().supports_direct_file_upload(provider):
                 if not route.provider_audio_capability_id:
                     raise ValueError("The frozen provider/model route has no verified batch audio capability.")
@@ -559,22 +638,7 @@ class _WebApiYoutubeMixin:
                     )
                 )
                 route = await self._finalize_prepared_route(rec, route, prepared_audio)
-            workflow_phase = "preparing"
-            rec.step = "Preparing transcription..."
-            rec.updated_at = _wa().datetime.now().isoformat()
             await self._broadcast_history_updated(record=rec, reason="progress")
-            self._emit_workflow_event(
-                message="YouTube download completed",
-                event="youtube.download.completed",
-                workflow="youtube",
-                stage="download_done",
-                component="youtube_download",
-                record=rec,
-                provider=provider,
-                milestone=True,
-                duration_ms=(_wa().time.monotonic() - download_started) * 1000,
-                outcome="success",
-            )
 
             def on_transcription(text: str, is_final: bool) -> None:
                 if not is_final:
@@ -585,19 +649,7 @@ class _WebApiYoutubeMixin:
                     f"{len(text)} chars, buffered segments: {len(rec._pending_content_segments)}"
                 )
 
-            def on_progress(step: str) -> None:
-                if rec.status != "processing":
-                    return
-                rec.step = step
-                rec.updated_at = _wa().datetime.now().isoformat()
-                self._spawn_detached_threadsafe(
-                    lambda: self._broadcast_history_updated(record=rec, reason="progress"),
-                    name="youtube_transcription_progress_broadcast",
-                )
-
-            rec.step = "Transcribing..."
-            rec.updated_at = _wa().datetime.now().isoformat()
-            await self._broadcast_history_updated(record=rec, reason="progress")
+            on_progress, on_part_progress = self._media_provider_callbacks(rec, route, duration_seconds, attempt)
             transcribe_started = _wa().time.monotonic()
             self._emit_workflow_event(
                 message=f"YouTube transcription started ({provider})",
@@ -617,13 +669,16 @@ class _WebApiYoutubeMixin:
                 on_audio_level=None,
                 on_transcription=on_transcription,
                 on_progress=on_progress,
+                on_part_progress=on_part_progress,
                 enable_speaker_diarization=True,
                 execution_route=route.execution_route(),
                 direct_file_expected_duration_seconds=duration_seconds,
                 provider_http_transport=getattr(self, "_provider_http_transport", None),
             )
 
-            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(rec, audio_path, route)
+            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(
+                rec, audio_path, route, register_source=register_source
+            )
 
             transcribe_timeout = self._pipeline_transcription_timeout_seconds(
                 pipeline,
@@ -647,6 +702,7 @@ class _WebApiYoutubeMixin:
                 raise
 
             provider_result_received = True
+            self._publish_media_progress(rec, "finalizing")
             stage = self._provider_transcript(rec, provider, pipeline, duration_seconds)
             workflow_phase = "postprocessing"
             attempt = await self._persist_provider_stage_before_local_diarization_async(
@@ -663,7 +719,7 @@ class _WebApiYoutubeMixin:
                 provider=provider,
                 pipeline=pipeline,
                 audio_path=audio_path,
-                source_asset_id=source_asset_id,
+                source_asset_id=await register_source(None),
             )
             workflow_phase = "completed"
             if rec.id in self._job_ids_by_transcript:

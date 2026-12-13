@@ -139,3 +139,97 @@ it("unrelated parent input does not revisit visible history rows or reconnect pa
   expect(disconnect).not.toHaveBeenCalled();
   expect(loadMore).not.toHaveBeenCalled();
 });
+
+it("returns focus to an opened result once, preserving other history state", async () => {
+  const prior = window.history.state;
+  window.history.replaceState({ other: true, historyCard: { id: "two", top: 220 } }, "");
+  try {
+    const view = render(
+      <LocaleProvider>
+        <div data-app-scroll-container>
+          <VirtualTranscriptHistory
+            items={["one", "two", "three"]}
+            viewMode="list"
+            getItemKey={(item) => item}
+            renderItem={(item) => (
+              <div data-history-id={item}>
+                <h3>
+                  <button type="button">{item}</button>
+                </h3>
+              </div>
+            )}
+          />
+        </div>
+      </LocaleProvider>,
+    );
+    expect(screen.getByText("two")).toHaveFocus();
+    expect(window.history.state).toEqual({ other: true });
+    screen.getByText("one").focus();
+    fireEvent.scroll(view.container.querySelector("[data-app-scroll-container]")!);
+    expect(screen.getByText("one")).toHaveFocus();
+  } finally {
+    window.history.replaceState(prior, "");
+  }
+});
+
+it("starts a fresh grid row at a period boundary and counts each group once", async () => {
+  const view = render(
+    <LocaleProvider>
+      <div data-app-scroll-container>
+        <VirtualTranscriptHistory
+          items={["first", "second", "third", "fourth", "fifth", "sixth"]}
+          getItemKey={(item) => item}
+          getItemGroup={(_, index) => (index < 2 ? { key: "a", label: "Today" } : { key: "b", label: "Yesterday" })}
+          renderGroupHeader={(group, count) => (
+            <h3>
+              {group.label} {count}
+            </h3>
+          )}
+          viewMode="grid"
+          renderItem={(item, index) => (
+            <span>
+              {item} {index}
+            </span>
+          )}
+        />
+      </div>
+    </LocaleProvider>,
+  );
+  expect(screen.getByText("Today 2")).toBeInTheDocument();
+  expect(screen.getByText("Yesterday 4")).toBeInTheDocument();
+  expect(screen.getByText("second 1").closest("[data-index]")).not.toBe(
+    screen.getByText("third 2").closest("[data-index]"),
+  );
+  expect(screen.getByText("third 2").closest("[data-index]")).toBe(screen.getByText("fifth 4").closest("[data-index]"));
+  // The last group row is intentionally outside the initial overscan window.
+  const viewport = view.container.querySelector<HTMLElement>("[data-app-scroll-container]")!;
+  await act(async () => {
+    viewport.scrollTop = 1200;
+    fireEvent.scroll(viewport);
+  });
+  expect(view.container.querySelector('[data-index="4"]')).toHaveTextContent("sixth 5");
+});
+
+it("limits the number of grid cards outside the viewport on long histories", async () => {
+  const view = render(
+    <LocaleProvider>
+      <div data-app-scroll-container>
+        <VirtualTranscriptHistory
+          items={Array.from({ length: 2000 }, (_, index) => index)}
+          getItemKey={(id) => id}
+          viewMode="grid"
+          renderItem={(id) => <span>Card {id}</span>}
+        />
+      </div>
+    </LocaleProvider>,
+  );
+  const viewport = view.container.querySelector<HTMLElement>("[data-app-scroll-container]")!;
+  await act(async () => {
+    viewport.scrollTop = 30000;
+    fireEvent.scroll(viewport);
+  });
+  const cards = screen.getAllByText(/^Card /);
+  expect(cards.length).toBeGreaterThan(3);
+  expect(cards.length).toBeLessThanOrEqual(30);
+  expect(screen.queryByText("Card 0")).toBeNull();
+});

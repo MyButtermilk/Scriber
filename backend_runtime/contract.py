@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 RUNTIME_CONTRACT_NAME = "scriber-frozen-python-runtime"
-RUNTIME_CONTRACT_REVISION = 11
+RUNTIME_CONTRACT_REVISION = 12
 APPLICATION_LAYER_SCHEMA_VERSION = 1
 RUNTIME_LAYER_SCHEMA_VERSION = 1
 APPLICATION_ENTRY_POINT = "src.backend_worker:main"
@@ -79,6 +79,7 @@ RUNTIME_REQUIRED_IMPORTS: tuple[tuple[str, str], ...] = (
     ("reportlab.platypus", "PDF meeting export runtime"),
     ("sentencex", "Pipecat sentence segmentation runtime"),
     ("sounddevice", "audio device enumeration runtime"),
+    ("soxr", "streaming resampling for offline speech recognition"),
     ("sqlite3", "CPython SQLite persistence runtime"),
     ("ssl", "CPython OpenSSL transport runtime"),
     ("tqdm", "model download progress runtime"),
@@ -119,6 +120,7 @@ APPLICATION_EXTERNAL_IMPORT_ROOTS = frozenset(
         "pycaw",
         "reportlab",
         "sounddevice",
+        "soxr",
         "tqdm",
         "truststore",
         "websockets",

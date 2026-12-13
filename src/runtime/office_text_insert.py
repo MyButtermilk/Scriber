@@ -16,18 +16,17 @@ from collections.abc import Callable
 from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
-from enum import Enum
+from functools import cache
 
 from loguru import logger
 
 from src.core.logging_setup import emit_event
-
-
-class OfficeInsertOutcome(Enum):
-    UNAVAILABLE = "unavailable"
-    CANCELLED = "cancelled"
-    INSERTED = "inserted"
-    UNCERTAIN = "uncertain"
+from src.runtime.windows_editor import (
+    DirectInsertOutcome as OfficeInsertOutcome,
+    editor_api as _user32,
+    focused_control,
+    window_class,
+)
 
 
 class _OfficeDeadlineExpired(Exception):
@@ -61,56 +60,18 @@ class _EditorIdentity:
     host_class: str
 
 
-class _GUIThreadInfo(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("hwndActive", wintypes.HWND),
-        ("hwndFocus", wintypes.HWND),
-        ("hwndCapture", wintypes.HWND),
-        ("hwndMenuOwner", wintypes.HWND),
-        ("hwndMoveSize", wintypes.HWND),
-        ("hwndCaret", wintypes.HWND),
-        ("rcCaret", wintypes.RECT),
-    ]
-
-
-def _user32():
-    api = ctypes.WinDLL("user32", use_last_error=True)
-    for name, args, result in (
-        ("GetForegroundWindow", [], wintypes.HWND),
-        ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
-        ("GetGUIThreadInfo", [wintypes.DWORD, ctypes.POINTER(_GUIThreadInfo)], wintypes.BOOL),
-        ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
-        ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
-    ):
-        function = getattr(api, name)
-        function.argtypes, function.restype = args, result
-    return api
-
-
 def _focused_editor(api) -> _EditorIdentity | None:
     root = api.GetForegroundWindow()
     if not root:
         return None
-    class_name = ctypes.create_unicode_buffer(128)
-    api.GetClassNameW(root, class_name, len(class_name))
-    host_class = class_name.value.casefold()
+    host_class = window_class(api, root).casefold()
     if host_class not in {"opusapp", "rctrl_renwnd32"}:
         return None
-    pid = wintypes.DWORD()
-    tid = api.GetWindowThreadProcessId(root, ctypes.byref(pid))
-    info = _GUIThreadInfo(cbSize=ctypes.sizeof(_GUIThreadInfo))
-    if not tid or not api.GetGUIThreadInfo(tid, ctypes.byref(info)):
+    control = focused_control(api, root)
+    if not control or window_class(api, control[0]) != "_WwG":
         return None
-    # Menus, dialogs and ribbon/search/address fields must never receive body
-    # text through a previously selected document behind them.
-    if info.flags & 0x1E or not info.hwndFocus or api.GetAncestor(info.hwndFocus, 2) != root:
-        return None
-    api.GetClassNameW(info.hwndFocus, class_name, len(class_name))
-    if class_name.value != "_WwG":
-        return None
-    return _EditorIdentity(int(root), int(info.hwndFocus), int(pid.value), host_class)
+    focus, pid = control
+    return _EditorIdentity(int(root), focus, pid, host_class)
 
 
 def _unicode_variant(text: str):
@@ -129,7 +90,9 @@ def _unicode_variant(text: str):
     return value
 
 
-def _native_window(editor: _EditorIdentity):
+@cache
+def _native_bindings():
+    """Cache only DLL bindings and Python types, never an editor or COM interface."""
     from comtypes import GUID  # type: ignore[import-untyped]
     from comtypes.automation import IDispatch
     from comtypes.client.dynamic import Dispatch  # type: ignore[import-untyped]
@@ -141,6 +104,22 @@ def _native_window(editor: _EditorIdentity):
         ctypes.POINTER(GUID),
         ctypes.POINTER(ctypes.POINTER(IDispatch)),
     ]
+    return api, IDispatch, Dispatch
+
+
+def prepare_office_insert(root: int) -> None:
+    """Pay the cold import cost during a recording, without opening a document."""
+    try:
+        editor = _focused_editor(_user32())
+        if editor is not None and editor.root == root:
+            _native_bindings()
+    except Exception as exc:
+        # Optional preparation must never turn a valid recording into a failure.
+        logger.debug("Office insertion preparation unavailable ({})", type(exc).__name__)
+
+
+def _native_window(editor: _EditorIdentity):
+    api, IDispatch, Dispatch = _native_bindings()
     dispatch = ctypes.POINTER(IDispatch)()
     api.AccessibleObjectFromWindow(editor.focus, 0xFFFFFFF0, ctypes.byref(IDispatch._iid_), ctypes.byref(dispatch))
     return Dispatch(dispatch)
@@ -187,6 +166,8 @@ def _insert_into_window(
         return OfficeInsertOutcome.CANCELLED
     if on_marker:
         on_marker("paste_requested")
+        if not still_focused():
+            return OfficeInsertOutcome.CANCELLED
     try:
         dispatch(value)
         if on_marker:

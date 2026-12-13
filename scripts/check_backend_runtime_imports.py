@@ -29,6 +29,8 @@ CORE_RUNTIME_IMPORTS: tuple[tuple[str, str], ...] = (
     ("winsound", "Windows Meeting device-test tone playback"),
     ("onnxruntime", "Silero VAD native runtime dependency"),
     ("onnx_asr", "bundled local ONNX speech-to-text runtime dependency"),
+    ("src.cohere_transcribe", "offline Cohere Transcribe 2 model adapter"),
+    ("soxr", "streaming resampling for local speech recognition"),
     ("yt_dlp", "YouTube media extraction dependency"),
     ("yt_dlp_ejs", "YouTube external JavaScript challenge scripts"),
     ("pipecat.frames.frames", "Pipecat startup dependency"),
@@ -99,6 +101,8 @@ PYTHON314_NATIVE_RUNTIME_IMPORTS: tuple[str, ...] = (
     "numpy",
     "onnxruntime",
     "sounddevice",
+    "soxr",
+    "src.cohere_transcribe",
     "sqlite3",
     "ssl",
     "truststore",
@@ -552,6 +556,19 @@ def check_python314_native_runtime(
         onnxruntime = loaded["onnxruntime"]
         if not onnxruntime.get_available_providers():
             raise RuntimeError("ONNX Runtime has no execution provider")
+
+        # Exercise the shipped DSP assets on CPU without a model download or a microphone.
+        active_module = "soxr"
+        stream = loaded["soxr"].ResampleStream(48000, 16000, 1)
+        samples = stream.resample_chunk(numpy.zeros(48000, dtype=numpy.float32), last=True)
+        if samples.shape != (16000,):
+            raise RuntimeError("Cohere input resampling failed")
+
+        active_module = "src.cohere_transcribe"
+        frontend = loaded[active_module].create_preprocessor()
+        features, lengths = frontend(samples[None, :], numpy.array([samples.size], dtype=numpy.int64))
+        if features.shape[:2] != (1, 128) or int(lengths[0]) != 100:
+            raise RuntimeError("Cohere feature extraction failed")
 
         active_module = "sounddevice"
         sounddevice = loaded["sounddevice"]

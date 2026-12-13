@@ -12,12 +12,13 @@ import type {
   LocalPolishingVariant,
   PostProcessingEngine,
 } from "@/lib/api-types";
-import { LOCAL_POLISHING_MODEL_LABEL, LOCAL_POLISHING_VARIANTS } from "@/lib/local-polishing";
+import { canUseLocalPolishing, LOCAL_POLISHING_MODEL_LABEL, LOCAL_POLISHING_VARIANTS } from "@/lib/local-polishing";
+import { modelDownloadHelp } from "@/lib/local-polishing-help";
 import { cn } from "@/lib/utils";
 
 interface LocalPolishingSettingsProps {
   enabled: boolean;
-  engine: PostProcessingEngine;
+  engine: PostProcessingEngine | null;
   selectedVariant: LocalPolishingVariant;
   catalog: LocalPolishingModelsResponse | null;
   loading: boolean;
@@ -55,7 +56,7 @@ function progressValue(model: LocalPolishingModelInfo): number {
 
 function modelStatusLabel(model: LocalPolishingModelInfo, active: boolean, t: ReturnType<typeof useI18n>["t"]): string {
   if (active) return t("In use");
-  if (model.installed && model.runtimeError) return t("Runtime unavailable");
+  if (model.status === "ready" && model.runtimeError) return t("Runtime unavailable");
   if (model.status === "ready") return model.updateAvailable ? t("Update available") : t("Ready");
   if (model.status === "downloading") return t("Downloading");
   if (model.status === "verifying") return t("Verifying");
@@ -70,7 +71,7 @@ function modelStatusVariant(
   model: LocalPolishingModelInfo,
   active: boolean,
 ): "default" | "secondary" | "destructive" | "outline" {
-  if (model.status === "error" || (model.installed && model.runtimeError)) return "destructive";
+  if (model.status === "error" || (model.status === "ready" && model.runtimeError)) return "destructive";
   if (active || model.status === "ready") return "default";
   if (model.status === "downloading" || model.status === "verifying" || model.status === "cancelling") {
     return "secondary";
@@ -94,7 +95,9 @@ export function LocalPolishingSettings({
 }: LocalPolishingSettingsProps) {
   const { t, formatNumber } = useI18n();
   const selectedModel = modelForVariant(catalog, selectedVariant);
-  const readySelectedModel = selectedModel.status === "ready" && selectedModel.runtimeReady === true;
+  const readySelectedModel = !error && catalog?.available === true && canUseLocalPolishing(selectedModel);
+  const showInstallHint =
+    engine === "cloud" && catalog?.available && !readySelectedModel && !error && !selectedModel.runtimeError;
 
   const formatBytes = (bytes: number | undefined) => {
     if (!bytes || bytes < 0) return "";
@@ -111,31 +114,22 @@ export function LocalPolishingSettings({
     <div className="space-y-3" data-testid="local-polishing-settings">
       <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(250px,0.75fr)] sm:items-center">
         <div className="min-w-0">
-          <p className="text-[13px] font-semibold leading-4 text-slate-950 dark:text-slate-100">
-            {t("Processing engine")}
-          </p>
-          <p className="mt-1 text-[12px] leading-4 text-slate-600 dark:text-slate-400">
-            {engine === "local"
-              ? t("Cleanup runs only on this device. A failure returns the original transcript.")
-              : t("Cleanup uses the selected cloud model and custom prompt.")}
+          <p className="text-ui-caption font-semibold leading-4 text-foreground">{t("Processing engine")}</p>
+          <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
+            {engine === null
+              ? t("Waiting for Scriber to confirm the cleanup setting.")
+              : engine === "local"
+                ? t("Cleanup runs only on this device. A failure returns the original transcript.")
+                : t("Cleanup uses the selected cloud model and custom prompt.")}
           </p>
         </div>
-        <div
-          className="grid grid-cols-2 rounded-xl border border-slate-200/90 bg-white/70 p-1 dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)]"
-          role="group"
-          aria-label={t("Processing engine")}
-        >
+        <div className="segmented-control" role="group" aria-label={t("Processing engine")}>
           <button
             type="button"
             aria-pressed={engine === "cloud"}
             disabled={!enabled}
             onClick={() => onEngineChange("cloud")}
-            className={cn(
-              "flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 text-[12px] font-semibold outline-none transition-[background-color,color,box-shadow,transform] active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-blue-500/60 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-              engine === "cloud"
-                ? "bg-slate-950 text-white shadow-sm dark:bg-slate-100 dark:text-slate-950"
-                : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800",
-            )}
+            className="min-h-9 text-ui-caption disabled:opacity-50"
           >
             <Cloud className="h-4 w-4" aria-hidden="true" />
             {t("Cloud")}
@@ -144,29 +138,24 @@ export function LocalPolishingSettings({
             type="button"
             aria-pressed={engine === "local"}
             disabled={!enabled || (!readySelectedModel && engine !== "local")}
-            aria-describedby={!readySelectedModel && engine !== "local" ? "local-polishing-engine-hint" : undefined}
+            aria-describedby={showInstallHint ? "local-polishing-engine-hint" : undefined}
             onClick={() => onEngineChange("local")}
-            className={cn(
-              "flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 text-[12px] font-semibold outline-none transition-[background-color,color,box-shadow,transform] active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-blue-500/60 disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-              engine === "local"
-                ? "bg-slate-950 text-white shadow-sm dark:bg-slate-100 dark:text-slate-950"
-                : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800",
-            )}
+            className="min-h-9 text-ui-caption disabled:opacity-50"
           >
             <Cpu className="h-4 w-4" aria-hidden="true" />
             {t("Local")}
           </button>
         </div>
       </div>
-      {!readySelectedModel && engine !== "local" ? (
-        <p id="local-polishing-engine-hint" className="text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+      {showInstallHint ? (
+        <p id="local-polishing-engine-hint" className="text-ui-micro leading-4 text-muted-foreground">
           {t("Install a local model, then choose Use locally.")}
         </p>
       ) : null}
 
       <div className="py-1">
         <div className="flex flex-wrap items-center gap-2">
-          <p className="text-[12px] font-semibold text-slate-800 dark:text-slate-200">{t("Local polishing model")}</p>
+          <p className="text-ui-micro font-semibold text-foreground">{t("Local polishing model")}</p>
           <InfoTooltip label={t("Experimental")}>
             <p>
               {t(
@@ -175,7 +164,7 @@ export function LocalPolishingSettings({
             </p>
           </InfoTooltip>
         </div>
-        <p className="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+        <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
           {t(
             "Scriber supports only one local model: LFM2.5 350M quantized with QAD to Q4_0. Praxist by Sapient Intelligence.",
           )}
@@ -187,26 +176,26 @@ export function LocalPolishingSettings({
           {LOCAL_POLISHING_VARIANTS.map((variant) => (
             <div
               key={variant}
-              className="h-40 animate-pulse rounded-xl border border-slate-200/80 bg-slate-100/75 motion-reduce:animate-none dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)]"
+              className="h-40 animate-pulse rounded-xl border border-border bg-muted/65 motion-reduce:animate-none"
             />
           ))}
         </div>
       ) : error ? (
         <div
-          className="flex flex-col gap-3 rounded-xl border border-red-200 bg-red-50/70 p-3 dark:border-red-900/60 dark:bg-red-950/25 sm:flex-row sm:items-center sm:justify-between"
+          className="flex flex-col gap-3 rounded-xl border border-destructive/35 bg-destructive/10 p-3 sm:flex-row sm:items-center sm:justify-between"
           role="alert"
         >
-          <p className="text-[12px] leading-4 text-red-800 dark:text-red-200">{error}</p>
-          <Button size="sm" variant="outline" onClick={onRetry}>
+          <p className="text-ui-micro leading-4 text-destructive">{error}</p>
+          <Button size="sm" variant="outline" disabled={loading} onClick={onRetry}>
             <RefreshCw className="h-4 w-4" />
             {t("Try again")}
           </Button>
         </div>
       ) : catalog?.available === false ? (
-        <p className="rounded-xl border border-slate-200 bg-white/70 p-3 text-[12px] leading-4 text-slate-600 dark:border-[var(--workspace-border)] dark:bg-[var(--live-well)] dark:text-slate-300">
+        <p className="rounded-xl border border-border bg-background/70 p-3 text-ui-micro leading-4 text-muted-foreground">
           {catalog.message === "catalog_not_materialized"
             ? t("The local polishing model is unavailable in this build.")
-            : catalog.message || t("Local polishing is not available in this Scriber build.")}
+            : t("Local polishing is not available in this Scriber build.")}
         </p>
       ) : (
         <div className="grid gap-2">
@@ -223,20 +212,18 @@ export function LocalPolishingSettings({
                 key={variant}
                 data-testid={`local-polishing-model-${variant}`}
                 className={cn(
-                  "flex min-h-[176px] flex-col rounded-xl border bg-white/70 p-3.5 transition-[border-color,background-color,box-shadow,transform] active:translate-y-px motion-reduce:transition-none dark:bg-[var(--live-well)]",
-                  active
-                    ? "border-blue-400 shadow-[inset_0_0_0_1px_rgba(37,99,235,0.12)] dark:border-blue-700"
-                    : "border-slate-200/90 dark:border-[var(--workspace-border)]",
+                  "flex min-h-[176px] flex-col rounded-xl border bg-background/70 p-3.5 transition-[border-color,background-color,box-shadow,transform] active:translate-y-px motion-reduce:transition-none",
+                  active ? "border-primary/70 ring-1 ring-primary/20" : "border-border",
                 )}
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h4 className="text-[13px] font-bold text-slate-950 dark:text-slate-100">
+                      <h4 className="text-ui-caption font-bold text-foreground">
                         {model.name ? t(model.name) : LOCAL_POLISHING_MODEL_LABEL}
                       </h4>
                     </div>
-                    <p className="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+                    <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
                       {model.description
                         ? t(model.description)
                         : t("Optimized for fast, high-quality German dictation cleanup directly on this device.")}
@@ -248,7 +235,7 @@ export function LocalPolishingSettings({
                 </div>
 
                 {size ? (
-                  <p className="mt-2 flex items-center gap-1.5 text-ui-micro font-medium text-slate-500 dark:text-slate-400">
+                  <p className="mt-2 flex items-center gap-1.5 text-ui-micro font-medium text-muted-foreground">
                     <HardDrive className="h-3.5 w-3.5" aria-hidden="true" />
                     {size}
                   </p>
@@ -260,33 +247,32 @@ export function LocalPolishingSettings({
                       value={progress}
                       aria-label={t("{{model}} download progress", { model: LOCAL_POLISHING_MODEL_LABEL })}
                     />
-                    <div className="flex min-w-0 items-center gap-1.5 text-ui-micro text-slate-500 dark:text-slate-400">
+                    <div className="flex min-w-0 items-center gap-1.5 text-ui-micro text-muted-foreground">
                       <WavePhysicsLoader size="micro" />
                       <span className="min-w-0 truncate">
-                        {model.message ||
-                          (model.status === "cancelling"
-                            ? t("Canceling download...")
-                            : model.status === "verifying"
-                              ? t("Verifying model files...")
-                              : t("Downloading model files..."))}
+                        {model.status === "cancelling"
+                          ? t("Canceling download...")
+                          : model.status === "verifying"
+                            ? t("Verifying model files...")
+                            : t("Downloading model files...")}
                       </span>
                       <span className="ml-auto shrink-0 font-mono">{formatNumber(Math.round(progress))}%</span>
                     </div>
-                    {model.etaSeconds !== undefined ? (
-                      <p className="text-right text-ui-micro text-slate-500 dark:text-slate-400">
+                    {model.status === "downloading" && model.etaSeconds !== undefined && model.etaSeconds > 0 ? (
+                      <p className="text-right text-ui-micro text-muted-foreground">
                         {t("About {{minutes}} min remaining", {
                           minutes: formatNumber(Math.max(1, Math.ceil(model.etaSeconds / 60))),
                         })}
                       </p>
                     ) : null}
                   </div>
-                ) : model.installed && model.runtimeError ? (
-                  <p className="mt-2 text-[11px] leading-4 text-red-700 dark:text-red-300" role="alert">
+                ) : model.status === "ready" && model.runtimeError ? (
+                  <p className="mt-2 text-ui-micro leading-4 text-destructive" role="alert">
                     {t("The verified local runtime could not start. Reinstall Scriber or use cloud cleanup.")}
                   </p>
-                ) : model.status === "error" && (model.message || model.errorCode) ? (
-                  <p className="mt-2 text-[11px] leading-4 text-red-700 dark:text-red-300" role="alert">
-                    {model.message || model.errorCode}
+                ) : model.status === "error" ? (
+                  <p className="mt-2 text-ui-micro leading-4 text-destructive" role="alert">
+                    {modelDownloadHelp(model.errorCode || model.message, t)}
                   </p>
                 ) : null}
 
@@ -303,7 +289,11 @@ export function LocalPolishingSettings({
                     </Button>
                   ) : model.status === "ready" ? (
                     <>
-                      <Button size="sm" disabled={active || !enabled} onClick={() => onUse(variant)}>
+                      <Button
+                        size="sm"
+                        disabled={active || !enabled || !canUseLocalPolishing(model)}
+                        onClick={() => onUse(variant)}
+                      >
                         {active ? <Check className="h-4 w-4" /> : <Cpu className="h-4 w-4" />}
                         {active ? t("In use") : t("Use locally")}
                       </Button>
@@ -313,7 +303,12 @@ export function LocalPolishingSettings({
                           {t("Update")}
                         </Button>
                       ) : null}
-                      <Button size="sm" variant="outline" disabled={selected} onClick={() => onRemove(variant)}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={selected || engine === null}
+                        onClick={() => onRemove(variant)}
+                      >
                         <Trash2 className="h-4 w-4" />
                         {t("Remove")}
                       </Button>

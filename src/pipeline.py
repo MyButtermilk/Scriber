@@ -27,6 +27,7 @@ from src.audio_prepare import (
 )
 from src.config import Config as Config
 from src.core.error_diagnostics import exception_diagnostics
+from src.core.media_progress import PartProgressCallback
 from src.core.provider_audio_formats import (
     SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
     AudioInputFormat,
@@ -107,6 +108,7 @@ from src.pipeline_processors import (
     direct_file_workflow_timeout_seconds as direct_file_workflow_timeout_seconds,
 )
 from src.pipeline_stt_factory import _ScriberPipelineSttFactoryMixin
+from src.runtime.dictation_target import DictationInsertion
 from src.runtime.http_response import (
     read_response_json_limited as read_response_json_limited,
     read_response_text_limited as read_response_text_limited,
@@ -287,7 +289,7 @@ class ScriberPipeline(
         text_injection_enabled: bool = True,
         execution_route: Mapping[str, Any] | None = None,
         direct_file_expected_duration_seconds: float | None = None,
-        injection_target_guard: InjectionTargetGuard | None = None,
+        injection_target_guard: InjectionTargetGuard | DictationInsertion | None = None,
         injection_method_override: str | None = None,
         azure_mai_raw_transport=None,
         azure_mai_capture_time_mp3_enabled: bool | None = None,
@@ -302,6 +304,7 @@ class ScriberPipeline(
         on_silence_timeout: Callable[[], None] | None = None,
         on_capture_stopped: Callable[[], Awaitable[None]] | None = None,
         transcription_checkpoint: Any | None = None,
+        on_part_progress: PartProgressCallback | None = None,
     ):
         self.service_name = service_name
         self.on_status_change = on_status_change
@@ -316,6 +319,7 @@ class ScriberPipeline(
         self.on_text_injected = on_text_injected
         self.on_injection_marker = on_injection_marker
         self.on_progress = on_progress
+        self.on_part_progress = on_part_progress
         self.on_mic_ready = on_mic_ready
         self.on_last_audio_chunk_sent = on_last_audio_chunk_sent
         self.on_audio_start_marker = on_audio_start_marker
@@ -433,6 +437,16 @@ class ScriberPipeline(
         pipelines in focused tests retain their historical owned-session
         behavior and close it deterministically.
         """
+
+        if self.service_name == "onnx_local":
+            from src.onnx_stt import model_session
+
+            # The runner owns this lease through its final buffered flush, even
+            # after the controller detaches the stopping pipeline. No HTTP pool.
+            self.onnx_model_name = self._execution_model(Config.ONNX_MODEL)
+            with model_session(self.onnx_model_name):
+                yield None
+            return
 
         if self.provider_http_transport is not None:
 

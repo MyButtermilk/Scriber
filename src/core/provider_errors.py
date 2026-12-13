@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from src import cohere_model as cohere
 from src.config import Config
 from src.core.error_taxonomy import (
     ErrorCategory,
@@ -15,6 +16,16 @@ from src.core.error_taxonomy import (
     user_message_for_category,
 )
 from src.runtime.provider_dependencies import ProviderRuntimeDependencyError
+
+
+class OnnxModelMissing(RuntimeError):
+    """Local readiness requires an explicit model download."""
+
+    code = "onnx_model_missing"
+    message = cohere.MISSING_ERROR
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
 
 
 class ProviderTransportError(RuntimeError):
@@ -122,6 +133,8 @@ _KNOWN_CODES = (
     "missing_file_uri",
     "missing_job_id",
     "missing_provider_runtime",
+    "onnx_model_missing",
+    "onnx_model_verification_failed",
     "missing_api_key",
     "provider_error",
     "interaction_budget_exceeded",
@@ -267,6 +280,16 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
             code="missing_provider_runtime",
             retryable=False,
         )
+
+    if normalized_provider == "onnx_local":
+        for message, reason in (
+            (OnnxModelMissing.message, OnnxModelMissing.code),
+            (cohere.VERIFICATION_ERROR, "onnx_model_verification_failed"),
+        ):
+            if message in raw:
+                return _make_error(
+                    normalized_provider, label, ErrorCategory.CONFIG_INVALID, message, code=reason, retryable=False
+                )
 
     if status == 413 or (transport_error is not None and code == "audio_limit_exceeded" and status is None):
         if normalized_provider == "openrouter_stt":

@@ -13,6 +13,7 @@ from src.api.transcript_routes import (
     SummaryOutcome,
     TranscriptDocumentRenderCommand,
     TranscriptDocumentRendererPort,
+    TranscriptRecovery,
     TranscriptsControllerPort,
     TranscriptView,
     register_transcript_routes,
@@ -47,6 +48,8 @@ class _StubController:
     def __init__(self) -> None:
         self.view: _View | None = _View()
         self.stored: dict[str, Any] | None = {"id": "t-1"}
+        self.recovery: TranscriptRecovery | None = None
+        self.recovery_error: Exception | None = None
         self.outcome = _Outcome(kind="completed", summary="<p>done</p>")
         self.delete_result: tuple[str, Any] = ("deleted", _Deleted())
         self.cancel_result = True
@@ -62,6 +65,11 @@ class _StubController:
 
     async def get_transcript(self, transcript_id: str) -> dict[str, Any] | None:
         return self.stored
+
+    async def transcript_recovery(self, transcript_id: str) -> TranscriptRecovery | None:
+        if self.recovery_error:
+            raise self.recovery_error
+        return self.recovery
 
     async def recent_transcripts_for_tray(self) -> dict[str, Any]:
         if self.list_error is not None:
@@ -150,6 +158,34 @@ async def test_detail_reports_a_missing_transcript():
     client = await _client(controller)
     try:
         assert (await client.get("/api/transcripts/t-1")).status == 404
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_view_is_explicit_minimal_and_never_cached():
+    controller = _StubController()
+    controller.stored = {"id": "t-1", "content": "private text", "summary": "private summary"}
+    controller.recovery = TranscriptRecovery("t-1", "youtube", "failed", True)
+    client = await _client(controller)
+    try:
+        path = "/api/transcripts/t-1"
+        for suffix in ("", "?view=detail", "?other=recovery"):
+            assert await (await client.get(path + suffix)).json() == controller.stored
+        response = await client.get(path + "?view=recovery")
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert await response.json() == {"id": "t-1", "type": "youtube", "status": "failed", "resumeAvailable": True}
+
+        controller.recovery = None
+        missing = await client.get(path + "?view=recovery")
+        assert missing.status == 404
+        assert missing.headers["Cache-Control"] == "no-store"
+        controller.recovery_error = OSError("private C:/file/path")
+        unavailable = await client.get(path + "?view=recovery")
+        assert unavailable.status == 503
+        assert unavailable.headers["Cache-Control"] == "no-store"
+        assert await unavailable.json() == {"message": "Could not check saved progress."}
     finally:
         await client.close()
 
@@ -422,6 +458,7 @@ def test_controller_adapter_matches_the_transcript_port(assert_protocol_contract
         methods={
             "list_transcripts",
             "get_transcript",
+            "transcript_recovery",
             "recent_transcripts_for_tray",
             "transcript_for_tray_copy",
             "transcript_view",
@@ -431,6 +468,7 @@ def test_controller_adapter_matches_the_transcript_port(assert_protocol_contract
             "summarize_transcript",
         },
         returns={
+            "transcript_recovery": TranscriptRecovery | None,
             "transcript_view": TranscriptView | None,
             "summarize_transcript": SummaryOutcome,
         },

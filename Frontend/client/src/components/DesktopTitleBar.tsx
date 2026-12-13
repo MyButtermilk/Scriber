@@ -3,6 +3,7 @@ import type { MouseEvent } from "react";
 import { useCallback } from "react";
 import { isTauriRuntime } from "@/lib/backend";
 import { cn } from "@/lib/utils";
+import { notifyWindowClosing } from "@/lib/window-lifecycle";
 import { useI18n } from "@/i18n";
 
 type TauriWindowControls = {
@@ -46,6 +47,7 @@ export function DesktopTitleBar() {
   }, []);
 
   const handleClose = useCallback(() => {
+    notifyWindowClosing();
     void runWindowCommand("close");
   }, []);
 

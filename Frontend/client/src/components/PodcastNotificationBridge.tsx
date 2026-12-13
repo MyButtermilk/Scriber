@@ -3,10 +3,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { Radio } from "lucide-react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import { notifyPlayingEpisodeReady } from "@/contexts/PodcastPlaybackContext";
 import { ToastAction } from "@/components/ui/toast";
 import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
+import { isPodcastIdentifier } from "@/lib/podcast-types";
 
 const SEEN_EVENT_LIMIT = 200;
 
@@ -31,12 +33,20 @@ export function PodcastNotificationBridge() {
   const handleWsMessage = useCallback(
     (message: ScriberWebSocketMessage) => {
       if (message.type !== "podcast_episodes_discovered" && message.type !== "podcast_episode_ready") return;
+      if (
+        message.type === "podcast_episode_ready" &&
+        ![message.subscriptionId, message.episodeId, message.transcriptId].every(
+          (id) => typeof id === "string" && isPodcastIdentifier(id),
+        )
+      )
+        return;
       invalidatePodcastLibrary(queryClient);
       if (seenRef.current.has(message.eventId)) return;
       if (seenRef.current.size >= SEEN_EVENT_LIMIT) seenRef.current.clear();
       seenRef.current.add(message.eventId);
 
       if (message.type === "podcast_episode_ready") {
+        notifyPlayingEpisodeReady(queryClient, message);
         toast({
           title: <PodcastToastTitle>{t("Episode ready to read")}</PodcastToastTitle>,
           description: message.podcastTitle ? `${message.podcastTitle}: ${message.title}` : message.title,

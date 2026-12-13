@@ -12,7 +12,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import uuid4
 
 from aiohttp import ClientResponse
 from loguru import logger
@@ -29,6 +29,7 @@ from src.podcasts.feeds import (
     public_url,
 )
 from src.podcasts.processor import PodcastProcessor
+from src.podcasts.rules import PodcastRules
 from src.podcasts.store import PodcastStore, subscription_identifier
 from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.runtime.task_supervisor import AsyncTaskSupervisor
@@ -61,7 +62,7 @@ class PodcastService:
         self._artwork = root / "artwork"
         self._artwork_locks: dict[str, asyncio.Lock] = {}
         self._artwork_failures: dict[str, float] = {}
-        self._store = PodcastStore(root / "subscriptions.db")
+        self._store = PodcastStore(root / "subscriptions.db", keep_writer_open=True)
         self._processor = processor
         self._http = transport or PodcastHttp()
         self._supervisor = AsyncTaskSupervisor(owner="podcasts")
@@ -86,7 +87,10 @@ class PodcastService:
             raise PodcastError("Podcast processing is shutting down.")
         async with self._ready_lock:
             if not self._ready:
-                await to_thread_cancellation_barrier(self._store.initialize)
+                # Cold rule edits can migrate the subscription table without
+                # starting recovery. Serialize only the schema change with them.
+                async with self._subscription_lock:
+                    await to_thread_cancellation_barrier(self._store.initialize)
                 await self._prune_completed_audio()
                 self._ready = True
 
@@ -104,7 +108,10 @@ class PodcastService:
         while pending:
             logger.warning("Podcast shutdown still waiting for durable work (pending={})", pending)
             pending = await self._supervisor.drain(timeout_seconds=15, cancel=True)
-        await self._http.close()
+        try:
+            await self._http.close()
+        finally:
+            await to_thread_cancellation_barrier(self._store.close)
 
     async def search(self, query: str) -> list[dict[str, str]]:
         await self._ensure_ready()
@@ -118,7 +125,7 @@ class PodcastService:
             "newCount": sum(row["new_count"] for row in subscriptions),
             "unreadCount": sum(row["unread_count"] for row in subscriptions),
             "attentionCount": sum(row["attention_count"] for row in subscriptions),
-            "activeCount": await asyncio.to_thread(self._store.active_count),
+            "activeCount": sum(row["active_count"] for row in subscriptions),
             "refreshIntervalMinutes": int(self._refresh_seconds / 60),
             "cacheLimitBytes": MAX_CACHE_BYTES,
             "running": True,
@@ -157,6 +164,19 @@ class PodcastService:
         self._wake.set()
         return result
 
+    async def preview_rules(self, identifier: str, rules: PodcastRules) -> list[dict[str, Any]] | None:
+        if self._closed:
+            raise PodcastError("Podcast processing is shutting down.")
+        return await asyncio.to_thread(self._store.preview_rules, identifier, rules)
+
+    async def set_rules(self, identifier: str, rules: PodcastRules) -> bool:
+        # Discovery reads the current rules under this lock. Do not start the
+        # scheduler, run recovery or wake workers for a preference change.
+        async with self._subscription_lock:
+            if self._closed:
+                raise PodcastError("Podcast processing is shutting down.")
+            return await to_thread_cancellation_barrier(self._store.set_rules, identifier, rules)
+
     async def unsubscribe(self, identifier: str) -> bool:
         await self._ensure_ready()
         async with self._subscription_lock:
@@ -190,6 +210,21 @@ class PodcastService:
     async def episodes(self, identifier: str, *, offset: int = 0, unread_only: bool = False) -> dict[str, Any]:
         await self._ensure_ready()
         return await asyncio.to_thread(self._store.episodes, identifier, offset=offset, unread_only=unread_only)
+
+    async def search_episodes(
+        self, identifier: str | None, *, query: str, episode_filter: str, offset: int
+    ) -> dict[str, Any]:
+        # A local search must not trigger recovery or completed-audio cleanup.
+        if self._closed:
+            raise PodcastError("Podcast processing is shutting down.")
+        return await asyncio.to_thread(
+            self._store.episodes,
+            identifier,
+            offset=offset,
+            query=query,
+            unread_only=episode_filter == "unread",
+            transcript_only=episode_filter == "transcript",
+        )
 
     async def mark_seen(self, identifiers: list[str]) -> int:
         await self._ensure_ready()
@@ -397,8 +432,8 @@ class PodcastService:
             pass
         return names
 
-    def _completed_audio_snapshot(self) -> tuple[list[dict[str, Any]], set[str]]:
-        return self._store.completed_episodes(), self._audio_names()
+    def _completed_audio_snapshot(self) -> list[dict[str, str]]:
+        return self._store.completed_audio_candidates(self._audio_names())
 
     async def _prune_completed_audio(self) -> None:
         # Also releases downloads retained by older versions or an interrupted
@@ -407,15 +442,8 @@ class PodcastService:
         # run outside it so a held download can never stall subscription edits.
         # Deletion only frees space, so capacity checks stay conservative.
         async with self._subscription_lock:
-            episodes, present = await asyncio.to_thread(self._completed_audio_snapshot)
-            # A legacy audio-only download may have been renamed before its
-            # byte count committed. Disk presence remains authoritative.
-            candidates = [
-                episode
-                for episode in episodes
-                if episode["id"] not in self._active_episodes
-                and (episode["downloaded_bytes"] or f"{episode['id']}{episode['extension']}" in present)
-            ]
+            episodes = await asyncio.to_thread(self._completed_audio_snapshot)
+            candidates = [episode for episode in episodes if episode["id"] not in self._active_episodes]
         for episode in candidates:
             try:
                 if episode["id"] in self._active_episodes:
@@ -491,12 +519,14 @@ class PodcastService:
     async def _refresh(self) -> None:
         discovered: list[dict[str, Any]] = []
         queued_total = 0
-        for subscription in await asyncio.to_thread(self._store.subscriptions):
+        for subscription in await asyncio.to_thread(self._store.refresh_targets):
             started = time.monotonic()
             try:
                 feed = await self._http.feed(subscription["feed_url"])
                 async with self._subscription_lock:
-                    result = await to_thread_cancellation_barrier(self._store.refresh, subscription["id"], feed)
+                    result = await to_thread_cancellation_barrier(
+                        self._store.refresh, subscription["id"], feed, generation=subscription["generation"]
+                    )
                 self._wake.set()
                 if result.discovered:
                     discovered.append(
@@ -520,7 +550,9 @@ class PodcastService:
                     if isinstance(exc, PodcastError)
                     else "The podcast feed could not be refreshed. Try again later."
                 )
-                await to_thread_cancellation_barrier(self._store.refresh_failed, subscription["id"], message)
+                await to_thread_cancellation_barrier(
+                    self._store.refresh_failed, subscription["id"], message, generation=subscription["generation"]
+                )
                 self._event(
                     "feed_refreshed",
                     outcome="failed",
@@ -564,11 +596,8 @@ class PodcastService:
             episode["subscription_id"],
             episode["transcript_id"],
         )
-        transcript_id = episode["transcript_id"] or uuid5(NAMESPACE_URL, f"scriber:podcast:{identifier}").hex
+        transcript_id = episode["transcript_id"]
         started = time.monotonic()
-        await to_thread_cancellation_barrier(
-            self._store.update, identifier, status="downloading", transcript_id=transcript_id
-        )
         target = self._audio / f"{identifier}{episode['extension']}"
         current_stage = "downloading"
         stage_started = started
@@ -580,7 +609,7 @@ class PodcastService:
             meta={
                 "from_status": episode["status"],
                 "to_status": current_stage,
-                "resume": bool(episode["transcript_id"]),
+                "resume": episode["resuming"],
                 "download_only": bool(episode["download_only"]),
             },
         )

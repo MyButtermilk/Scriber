@@ -1,7 +1,8 @@
-import { useEffect, useState, useCallback, memo, useMemo, useRef, type RefObject } from "react";
+import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import { Clock, Globe, Mic } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { Link } from "wouter";
+import { AudioLines, CalendarClock, Clock, Globe, Mic, Square } from "lucide-react";
+import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { Button } from "@/components/ui/button";
 import {
   TranscriptHistoryActions,
@@ -9,42 +10,45 @@ import {
   TranscriptHistoryDate,
 } from "@/components/transcript-history-card";
 import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
-import { PageIntro } from "@/components/page-intro";
-import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
+import { RecordingHeader } from "@/components/live-mic/RecordingHeader";
+import { RecordingPreferences } from "@/components/live-mic/RecordingPreferences";
+import { LiveTranscript } from "@/components/live-mic/LiveTranscript";
+import { SoundRibbon } from "@/components/live-mic/SoundRibbon";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
-import { VirtualTranscriptHistory } from "@/components/virtual-transcript-history";
-import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
-import { EmptyState } from "@/components/ui/empty-state";
-import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useQueryClient } from "@tanstack/react-query";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { toast } from "@/hooks/use-toast";
+import { onTranscriptDeleted } from "@/lib/transcript-cache";
+import { createLiveTranscript } from "@/components/live-mic/live-transcript-store";
 import { showRecordingErrorToast } from "@/lib/recording-error-toast";
+import {
+  dictationHelp,
+  dictationNotice,
+  dictationTranscriptHelp,
+  isLocalSpeechModel,
+  type DictationHelp,
+} from "@/lib/dictation-help";
+import { isFailureOnlyContent } from "@/lib/request-errors";
+import { useOfflineHint } from "@/hooks/use-offline-hint";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { formatDurationLikeYoutube } from "@/lib/duration";
+import { normalizeVisualizerBarCount } from "@/lib/visualizer-settings";
 import {
-  DEFAULT_VISUALIZER_BAR_COUNT,
-  loadVisualizerBarCount,
-  normalizeVisualizerBarCount,
-} from "@/lib/visualizer-settings";
+  serviceToTranscriptionModel,
+  spokenLanguageOption,
+  TRANSCRIPTION_MODEL_OPTIONS,
+} from "@/lib/transcription-options";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { transcriptHistoryPeriod } from "@/lib/transcript-history-period";
-import {
-  captureBenchmarkButtonActivationMarker,
-  presentLiveMicControlFailure,
-  requestLiveMicStart,
-  requestLiveMicStop,
-} from "@/lib/live-mic-control";
-import { useBackendActions } from "@/hooks/use-backend-status";
+import { useLiveMicCommand } from "@/contexts/LiveMicContext";
 import { createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
-import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
-import { HotkeySentence } from "@/components/hotkey-keycaps";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
+import { useMicMeter } from "@/hooks/use-mic-meter";
+import { HotkeyKeycaps, HotkeySentence } from "@/components/hotkey-keycaps";
 import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
-
-import { overlayVisualizerLevelFromRms } from "@/lib/native-overlay-visualizer";
 
 type LiveRecordingState = "idle" | "initializing" | "recording" | "finalizing" | "completed" | "failed";
 type WebSocketStateMessage = Extract<ScriberWebSocketMessage, { type: "state" }>;
@@ -64,146 +68,71 @@ function coerceRecordingState(value: unknown, fallback: LiveRecordingState = "id
   }
 }
 
-function localizedLiveStatus(
-  value: string | null | undefined,
-  fallback: string,
-  t: ReturnType<typeof useI18n>["t"],
-): string {
-  const source = String(value || fallback).trim();
-  if (source.startsWith("Error: ")) {
-    return `${t("Error")}: ${source.slice("Error: ".length)}`;
+// Status can also carry provider diagnostics. Keep those out of the text pane.
+function liveStatus(value: unknown): string {
+  switch (value) {
+    case "Listening":
+    case "Preparing microphone...":
+    case "Transcribing...":
+    case "Finalizing your transcript":
+    case "Stopping recording":
+      return value;
+    default:
+      return "";
   }
-  return t(source);
 }
 
 function localizedTranscriptLanguage(value: string | null | undefined, t: ReturnType<typeof useI18n>["t"]): string {
   const source = String(value || "").trim();
   if (!source) return t("Unknown language");
-  const baseCode = source.toLowerCase().split(/[-_]/, 1)[0];
-  const labelByCode: Record<string, string> = {
-    auto: "Auto-detect",
-    de: "German",
-    en: "English",
-    es: "Spanish",
-    fr: "French",
-    it: "Italian",
-  };
-  return t(labelByCode[baseCode] || source);
+  return t(spokenLanguageOption(source)?.label || source);
 }
 
 // Memoized TranscriptCard to prevent unnecessary re-renders
 const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCardProps) {
-  const { item, viewMode } = props;
+  const { item } = props;
   const { t } = useI18n();
   const languageLabel = localizedTranscriptLanguage(item.language, t);
   const failed = item.status === "failed";
-  const failedBadge = failed ? (
-    <Badge variant="outline" className="border-red-200 bg-red-50 text-ui-micro text-red-600">
-      {t("Failed")}
-    </Badge>
-  ) : null;
-  const snippet = (item.preview || "").trim();
-  const visibleSnippet =
-    snippet && snippet !== item.title
-      ? snippet
-      : item.status === "processing" || item.status === "recording"
-        ? t(item.step || "Transcription in progress")
-        : item.title.trim() || t("No transcript preview available");
+  const issue = failed ? dictationTranscriptHelp(item) : null;
+  const preview = item.preview?.trim();
+  const hasPreview = preview && preview !== item.title && !isFailureOnlyContent(item.status, preview, item.mediaError);
+  const fallback = issue
+    ? t(issue.title)
+    : item.status === "processing" || item.status === "recording"
+      ? t(liveStatus(item.step) || "Transcription in progress")
+      : item.title.trim() || t("No transcript preview available");
+  const actionItem = isFailureOnlyContent(item.status, item.title, item.mediaError)
+    ? { ...item, title: fallback }
+    : item;
+  const description = issue && (hasPreview ? [t(issue.title), t(issue.guidance)].join(". ") : t(issue.guidance));
 
   return (
-    <TranscriptHistoryCard
-      {...props}
-      className={`live-recording-card ${viewMode === "grid" ? "perf-scroll-grid p-[18px]" : "p-3.5 sm:p-4"} h-full rounded-[18px]`}
-    >
-      {viewMode === "list" ? (
-        // List View
-        <div className="flex min-h-[72px] flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 flex-1 items-center gap-3.5">
-            <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
-              <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <h3>
-                <button
-                  type="button"
-                  className="line-clamp-2 min-h-11 w-full rounded-sm text-left font-heading text-[14.5px] font-medium leading-[1.45] tracking-[-0.006em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none sm:min-h-0"
-                >
-                  {visibleSnippet}
-                </button>
-              </h3>
-              <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                <TranscriptHistoryDate item={item} className="font-medium" />
-                <span aria-hidden="true" className="text-foreground/20">
-                  •
-                </span>
-                <span className="inline-flex items-center gap-1.5 tabular-nums">
-                  <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
-                  {formatDurationLikeYoutube(item.duration)}
-                </span>
-                <span aria-hidden="true" className="text-foreground/20">
-                  •
-                </span>
-                <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
-                  <span className="truncate">{languageLabel}</span>
-                </span>
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center justify-end gap-1">
-            {failedBadge}
-            <TranscriptHistoryActions {...props} />
-          </div>
-        </div>
-      ) : (
-        // Grid View
-        <div className="flex min-h-[178px] h-full flex-col">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="live-recording-icon flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]">
-              <Mic className="h-[18px] w-[18px] stroke-[1.65px]" aria-hidden="true" />
-            </div>
-            <TranscriptHistoryDate
-              item={item}
-              className="live-recording-date block min-w-0 truncate text-[12px] font-semibold leading-4 tracking-[-0.005em] tabular-nums text-foreground/75 transition-opacity duration-[var(--duration-quick)] motion-reduce:transition-none"
-            />
-          </div>
-          <h3 className="mt-[18px] flex-1">
-            <button
-              type="button"
-              className="line-clamp-3 w-full rounded-sm text-left font-heading text-[15px] font-medium leading-[1.52] tracking-[-0.009em] text-foreground outline-none transition-colors duration-[var(--duration-quick)] group-hover:text-primary focus-visible:ring-2 focus-visible:ring-ring/60 motion-reduce:transition-none"
-            >
-              {visibleSnippet}
-            </button>
-          </h3>
-          <div className="mt-[18px] flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-foreground/[0.07] pt-3 text-ui-micro text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
-              <Clock className="h-3 w-3 stroke-[1.65px]" aria-hidden="true" />
-              {formatDurationLikeYoutube(item.duration)}
-            </span>
-            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium" title={languageLabel}>
-              <Globe className="h-3 w-3 shrink-0 stroke-[1.65px]" aria-hidden="true" />
-              <span className="truncate">{languageLabel}</span>
-            </span>
-            {failedBadge}
-            <div className="live-recording-actions live-recording-actions--grid ml-auto flex items-center gap-1">
-              <TranscriptHistoryActions {...props} />
-            </div>
-          </div>
-        </div>
-      )}
+    <TranscriptHistoryCard {...props} className="live-recording-card">
+      <div className="history-date">
+        <AudioLines className="size-4 shrink-0 text-primary" aria-hidden="true" />
+        <TranscriptHistoryDate item={item} className="live-recording-date tabular-nums" />
+        {failed && <span className="history-failed">{t("Failed")}</span>}
+      </div>
+      <h3 className="history-title">
+        <button type="button" title={description || undefined} aria-description={description || undefined}>
+          {hasPreview ? preview : fallback}
+        </button>
+      </h3>
+      <div className="history-meta">
+        <span className="inline-flex items-center gap-1.5 tabular-nums">
+          <Clock className="size-3.5" aria-hidden="true" />
+          {formatDurationLikeYoutube(item.duration)}
+        </span>
+        <span className="inline-flex min-w-0 items-center gap-1.5" title={languageLabel}>
+          <Globe className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{languageLabel}</span>
+        </span>
+      </div>
+      <TranscriptHistoryActions {...props} item={actionItem} />
     </TranscriptHistoryCard>
   );
 });
-
-interface GlossyMicButtonProps {
-  isActive: boolean;
-  disabled?: boolean;
-  busy?: boolean;
-  label: string;
-  wrapperRef: RefObject<HTMLDivElement | null>;
-  rippleRef: RefObject<HTMLDivElement | null>;
-  onToggle: () => void;
-}
 
 interface InputWarningAction {
   id: string;
@@ -231,163 +160,6 @@ const INPUT_WARNING_ACTIONS_BY_CODE: Record<string, InputWarningAction[]> = {
   ],
 };
 
-function normalizeInputWarningActions(value: unknown): InputWarningAction[] {
-  if (!Array.isArray(value)) return [];
-  const normalized: InputWarningAction[] = [];
-  for (const raw of value) {
-    if (!raw || typeof raw !== "object") continue;
-    const action = raw as Record<string, unknown>;
-    const id = typeof action.id === "string" ? action.id.trim() : "";
-    const label = typeof action.label === "string" ? action.label.trim() : "";
-    const uri = typeof action.uri === "string" ? action.uri.trim() : "";
-    if (!id || !label || !uri) continue;
-    normalized.push({ id, label, uri });
-  }
-  return normalized;
-}
-
-function createWaveform(canvas: HTMLCanvasElement, barCount: number) {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const count = normalizeVisualizerBarCount(barCount);
-  const primary = getComputedStyle(document.documentElement).getPropertyValue("--primary").trim() || "220 60% 50%";
-  const center = (count - 1) / 2;
-  const shapes = Array.from({ length: count }, (_, index) => 1 - ((index - center) / center) ** 2 * 0.65);
-  let width = 0;
-  let height = 0;
-  let barWidth = 0;
-  let gap = 0;
-  let maxHeight = 0;
-  let smoothed = 0;
-
-  const resize = () => {
-    const rect = canvas.getBoundingClientRect();
-    width = Math.max(1, Math.floor(rect.width));
-    height = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-    canvas.width = Math.floor(width * dpr);
-    canvas.height = Math.floor(height * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = `hsl(${primary})`;
-    gap = Math.max(1, Math.min(4, width / (count * 6)));
-    barWidth = Math.max(1, (width - gap * (count - 1)) / count);
-    maxHeight = Math.max(8, height - 8);
-  };
-  resize();
-  const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
-  observer?.observe(canvas);
-  window.addEventListener("resize", resize);
-
-  return {
-    draw(time: number, level: number) {
-      smoothed = smoothed * 0.72 + level * 0.28;
-      ctx.clearRect(0, 0, width, height);
-      ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const motion = 0.78 + Math.sin(time * 0.008 + i * 0.7) * 0.22;
-        const size = Math.max(4, smoothed * maxHeight * shapes[i] * motion);
-        ctx.roundRect(i * (barWidth + gap), (height - size) / 2, barWidth, size, barWidth / 2);
-      }
-      ctx.fill();
-    },
-    dispose() {
-      observer?.disconnect();
-      window.removeEventListener("resize", resize);
-    },
-  };
-}
-
-function addRipple(container: HTMLDivElement, gain: number) {
-  if (container.childElementCount >= 5) container.firstElementChild?.remove();
-  const ripple = document.createElement("span");
-  ripple.className = "glossy-mic-ripple";
-  ripple.style.setProperty("--scale-target", (1.3 + gain * 0.8).toFixed(3));
-  ripple.style.setProperty("--ripple-alpha", (0.4 + gain * 0.5).toFixed(3));
-  ripple.addEventListener("animationend", () => ripple.remove(), { once: true });
-  container.append(ripple);
-}
-
-function useMicVisuals(active: boolean, recording: boolean, barCount: number) {
-  const audioLevelRef = useRef(0);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const rippleRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const button = wrapperRef.current;
-    const rings = rippleRef.current;
-    const wave = recording && canvasRef.current ? createWaveform(canvasRef.current, barCount) : undefined;
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    const animateButton = active && !reduced;
-    button?.style.setProperty("--audio-gain", active && reduced ? "0.350" : "0");
-    if (!animateButton && !wave) return;
-
-    let gain = 0;
-    let lastRipple = 0;
-    let lastFrame = 0;
-    let frameId: number;
-    function tick(now: number) {
-      frameId = requestAnimationFrame(tick);
-      if (now - lastFrame < 33) return;
-      lastFrame = now;
-      const raw = audioLevelRef.current;
-      const level = overlayVisualizerLevelFromRms(raw > 1 ? raw / 100 : raw);
-      wave?.draw(now, level);
-      if (!animateButton) return;
-      gain = gain * 0.75 + level * 0.25;
-      button?.style.setProperty("--audio-gain", gain.toFixed(3));
-      if (rings && gain > 0.25 && now - lastRipple > 350 - gain * 200) {
-        addRipple(rings, gain);
-        lastRipple = now;
-      }
-    }
-    frameId = requestAnimationFrame(tick);
-    return () => {
-      cancelAnimationFrame(frameId);
-      wave?.dispose();
-      rings?.replaceChildren();
-    };
-  }, [active, recording, barCount]);
-
-  return { audioLevelRef, canvasRef, wrapperRef, rippleRef };
-}
-
-const GlossyMicButton = memo(function GlossyMicButton({
-  isActive,
-  disabled = false,
-  busy = false,
-  label,
-  wrapperRef,
-  rippleRef,
-  onToggle,
-}: GlossyMicButtonProps) {
-  return (
-    <div ref={wrapperRef} className={`glossy-mic-wrapper ${isActive ? "is-recording" : ""}`}>
-      <div className="glossy-mic-outer-ring">
-        <div className="glossy-mic-trench">
-          <div className="glossy-mic-pulse-glow" />
-          <div ref={rippleRef} className="glossy-mic-ripple-container" aria-hidden="true" />
-          <button
-            type="button"
-            id="live-mic-toggle-button"
-            className="glossy-mic-central-button"
-            onClick={onToggle}
-            disabled={disabled}
-            aria-busy={busy}
-            aria-label={label}
-          >
-            <span className="glossy-mic-layer glossy-mic-idle-layer" />
-            <span className="glossy-mic-layer glossy-mic-recording-layer" />
-            <span className="glossy-mic-layer glossy-mic-flare-layer" />
-            <span className="glossy-mic-gloss-highlight" />
-            <Mic className="glossy-mic-icon" />
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-});
-
 interface LiveMicStageProps {
   onSessionFinished: () => void;
 }
@@ -396,24 +168,28 @@ interface LiveMicStageProps {
 // cadence; keep them inside this boundary so they never reconcile history.
 const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicStageProps) {
   const { t } = useI18n();
-  const { checkNow: checkBackendStatus } = useBackendActions();
+  const { pending: toggleAction, run } = useLiveMicCommand();
   const queryClient = useQueryClient();
-  const recordingHotkey = useRecordingHotkey();
-  const [isRecording, setIsRecording] = useState(false);
+  const settings = useRecordingSettings();
+  const offline = useOfflineHint();
+  const model = settings?.defaultSttService;
+  const currentModel = useRef(model);
+  useEffect(() => {
+    currentModel.current = model;
+  }, [model]);
+  const [failure, setFailure] = useState<DictationHelp | null>(null);
+  const meeting = useActiveMeeting();
   const [recordingState, setRecordingState] = useState<LiveRecordingState>("idle");
+  const isRecording = recordingState === "recording";
   const [micStartPending, setMicStartPending] = useState(false);
   const [nativeCleanupPending, setNativeCleanupPending] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [status, setStatus] = useState<string>("Stopped");
   const [inputWarning, setInputWarning] = useState("");
   const [inputWarningActions, setInputWarningActions] = useState<InputWarningAction[]>([]);
-  const [finalText, setFinalText] = useState("");
-  const [interimText, setInterimText] = useState("");
-  const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
-  const [toggleAction, setToggleAction] = useState<"start" | "stop" | null>(null);
-  const toggleRequestInFlightRef = useRef(false);
+  const [stream] = useState(createLiveTranscript);
   const recordingStartedAtMsRef = useRef<number | null>(null);
-  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const hasActiveSession =
     nativeCleanupPending ||
     micStartPending ||
@@ -422,34 +198,44 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     recordingState === "finalizing";
   const isMicCaptureActive =
     nativeCleanupPending || recordingState === "initializing" || recordingState === "recording";
-  const { audioLevelRef, canvasRef, wrapperRef, rippleRef } = useMicVisuals(
-    isMicCaptureActive,
+  const { updateLevel, canvasRef, haloRef } = useMicMeter(
     isRecording,
-    visualizerBarCount,
+    normalizeVisualizerBarCount(settings?.visualizerBarCount),
   );
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
-  const activeSessionIdRef = useRef<string | null>(null);
-  const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
-  const finalTextRevisionRef = useRef({ revision: 0, sessionId: null as string | null });
-  const interimTextRevisionRef = useRef({ revision: 0, sessionId: null as string | null });
-
-  const refreshVisualizerBarCount = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const count = await loadVisualizerBarCount(signal);
-      setVisualizerBarCount(count);
-    } catch (e: any) {
-      if (e?.name !== "AbortError") {
-        setVisualizerBarCount(DEFAULT_VISUALIZER_BAR_COUNT);
-      }
-    }
+  // Finishing, deleting or reconnecting must not let an older provider own the preview.
+  const previewRef = useRef<{ sessionId: string | null; transcriptId: string; closed: boolean }>({
+    sessionId: null,
+    transcriptId: "",
+    closed: false,
+  });
+  const beginPreview = useCallback((sessionId: string | null) => {
+    previewRef.current = { sessionId, transcriptId: sessionId ?? "", closed: false };
+    setFailure(null);
+    recordingStartedAtMsRef.current = null;
+    setElapsed(0);
   }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void refreshVisualizerBarCount(controller.signal);
-    return () => controller.abort();
-  }, [refreshVisualizerBarCount]);
+  const finishFailedPreview = useCallback(
+    (issue: DictationHelp, content?: string) => {
+      stream.finish("", content, "failed");
+      // The status, typed error and final record can arrive separately.
+      // A generic status must never replace a more specific diagnosis.
+      setFailure((previous) => (previous && previous.kind !== "failed" ? previous : issue));
+    },
+    [stream],
+  );
+  useEffect(
+    () =>
+      onTranscriptDeleted(queryClient, (id) => {
+        if (previewRef.current.transcriptId !== id) return;
+        previewRef.current.closed = true;
+        setFailure(null);
+        stream.clear();
+      }),
+    [queryClient, stream],
+  );
+  const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
 
   useEffect(() => {
     if (!isRecording) return;
@@ -465,53 +251,33 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     return () => window.clearInterval(interval);
   }, [isRecording]);
 
-  useEffect(() => {
-    if (!isRecording || !transcriptScrollRef.current) return;
-    const frame = window.requestAnimationFrame(() => {
-      const transcript = transcriptScrollRef.current;
-      if (transcript) transcript.scrollTop = transcript.scrollHeight;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [finalText, interimText, isRecording]);
-
   const applyInputWarning = useCallback((message: unknown, code: unknown, actions: unknown) => {
-    const normalizedMessage = String(message || "").trim();
-    setInputWarning(normalizedMessage);
-    if (!normalizedMessage) {
+    if (typeof message !== "string" || !message.trim()) {
+      setInputWarning("");
       setInputWarningActions([]);
       return;
     }
-
-    const normalizedActions = normalizeInputWarningActions(actions);
-    if (normalizedActions.length > 0) {
-      setInputWarningActions(normalizedActions);
-      return;
-    }
-
-    const normalizedCode = typeof code === "string" ? code.trim() : "";
-    const fallback = INPUT_WARNING_ACTIONS_BY_CODE[normalizedCode] || [];
-    setInputWarningActions(fallback.map((action) => ({ ...action })));
+    const low = code === "mic_level_very_low" || /very low|niedriger eingangspegel/i.test(message);
+    setInputWarning(low ? "Microphone input level is very low." : dictationNotice("audio").guidance);
+    // Use only known destinations and translate our own labels. Older servers
+    // supply German action labels even when the app language is English.
+    const known = INPUT_WARNING_ACTIONS_BY_CODE.mic_level_very_low;
+    const selected = Array.isArray(actions)
+      ? known.filter((action) => actions.some((entry) => entry?.id === action.id))
+      : [];
+    setInputWarningActions(selected.length ? selected : low ? known : []);
   }, []);
 
   const applyBackendStateSnapshot = useCallback(
     (state: BackendLiveStateSnapshot, { preserveFinalText = false, preserveInterimText = false } = {}) => {
-      const previousSessionId = activeSessionIdRef.current;
-      if (typeof state.sessionId === "string" && state.sessionId) {
-        activeSessionIdRef.current = state.sessionId;
-      } else if (!state.listening) {
-        activeSessionIdRef.current = null;
-      }
-      const newSession = activeSessionIdRef.current !== null && previousSessionId !== activeSessionIdRef.current;
-      if (newSession) {
-        recordingStartedAtMsRef.current = null;
-        setElapsed(0);
-      }
+      const sessionId = state.sessionId || String(state.current?.id ?? "") || null;
+      const newSession = sessionId !== null && sessionId !== previewRef.current.sessionId;
+      if (newSession) beginPreview(sessionId);
 
       const nextState = coerceRecordingState(state.recordingState, state.listening ? "recording" : "idle");
       setMicStartPending(state.micStartPending === true);
       setNativeCleanupPending(state.nativeCleanupPending === true);
       setRecordingState(nextState);
-      setIsRecording(nextState === "recording");
       if (nextState === "recording") {
         const current = state.current as Record<string, unknown> | null | undefined;
         const rawStartedAt = String(current?.processingStartedAt || current?.createdAt || "");
@@ -523,16 +289,23 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         }
       }
       if (nextState !== "recording") {
-        audioLevelRef.current = 0;
+        updateLevel(0);
       }
-      setStatus(state.status || "Stopped");
+      setStatus(liveStatus(state.status));
       applyInputWarning(state.inputWarning, state.inputWarningCode, state.inputWarningActions);
-      if (typeof state.current?.content === "string" || newSession) {
-        if (!preserveFinalText) setFinalText(String(state.current?.content || ""));
-        if (!preserveInterimText) setInterimText("");
+      if (previewRef.current.closed) return;
+      if (nextState === "failed" || state.current?.status === "failed") {
+        if (newSession) stream.clear();
+        const issue = dictationTranscriptHelp(state.current ?? {}, {
+          model: currentModel.current,
+          offline: navigator.onLine === false,
+        });
+        finishFailedPreview(issue, preserveFinalText ? undefined : state.current?.content);
+      } else if (typeof state.current?.content === "string" || newSession) {
+        stream.restore(state.current?.content ?? "", { preserveFinalText, preserveInterimText });
       }
     },
-    [applyInputWarning, audioLevelRef],
+    [applyInputWarning, beginPreview, finishFailedPreview, stream, updateLevel],
   );
 
   const handleInputWarningAction = useCallback(
@@ -545,10 +318,10 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           throw new Error("Unsupported settings URI scheme");
         }
         window.location.href = action.uri;
-      } catch (e: any) {
+      } catch {
         toast({
           title: t("Could not open settings"),
-          description: t(String(e?.message || e || "Please open Windows Sound settings manually.")),
+          description: t("Please open Windows Sound settings manually."),
           duration: 4000,
         });
       }
@@ -561,20 +334,36 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     (msg: ScriberWebSocketMessage) => {
       if (!msg || typeof msg !== "object") return;
       const msgSessionId = typeof msg.sessionId === "string" ? msg.sessionId : null;
-      const activeSessionId = activeSessionIdRef.current;
-      const ownsSession = !msgSessionId || !activeSessionId || msgSessionId === activeSessionId;
-      if (msg.type === "state" || msg.type === "session_started" || ownsSession) {
-        pendingSnapshotRef.current?.observe(msg);
+      const preview = previewRef.current;
+      const activeSessionId = preview.closed ? null : preview.sessionId;
+      if (
+        msg.type === "status" &&
+        msgSessionId &&
+        !activeSessionId &&
+        preview.sessionId !== msgSessionId &&
+        (msg.listening || msg.recordingState === "initializing" || msg.recordingState === "recording")
+      ) {
+        // A tab can open after session_started but before the initial state read completes.
+        beginPreview(msgSessionId);
+        stream.clear();
+      } else if (msg.type !== "state" && msg.type !== "session_started" && msg.type !== "settings_updated") {
+        if (msgSessionId && preview.sessionId && msgSessionId !== preview.sessionId) return;
+        if (
+          preview.closed &&
+          (msg.type === "transcript" ||
+            msg.type === "session_finished" ||
+            msg.type === "transcribing" ||
+            (msg.type === "status" && msg.listening && !msg.nativeCleanupPending))
+        )
+          return;
       }
+      pendingSnapshotRef.current?.observe(msg);
 
       switch (msg.type) {
         case "state":
           applyBackendStateSnapshot(msg);
           break;
         case "status":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           {
             const nextState = coerceRecordingState(msg.recordingState, msg.listening ? "recording" : "idle");
             if (typeof msg.micStartPending === "boolean") {
@@ -584,24 +373,18 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
               setNativeCleanupPending(msg.nativeCleanupPending);
             }
             setRecordingState(nextState);
-            setIsRecording(nextState === "recording");
+            if (nextState === "failed" && !preview.closed) finishFailedPreview(dictationNotice("failed"));
             if (nextState !== "recording") {
-              audioLevelRef.current = 0;
+              updateLevel(0);
             }
           }
-          setStatus(msg.status || "Stopped");
+          setStatus(liveStatus(msg.status));
           applyInputWarning(msg.inputWarning, msg.inputWarningCode, msg.inputWarningActions);
           break;
         case "audio_level":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
-          audioLevelRef.current = Number(msg.rms) || 0;
+          updateLevel(Number(msg.rms) || 0);
           break;
         case "input_warning":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
           if (msg.active) {
             applyInputWarning(msg.message || "Microphone input level is very low.", msg.code, msg.actions);
           } else {
@@ -609,93 +392,56 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           }
           break;
         case "transcript":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
-          if (msg.isFinal) {
-            finalTextRevisionRef.current = {
-              revision: finalTextRevisionRef.current.revision + 1,
-              sessionId: msgSessionId,
-            };
-            interimTextRevisionRef.current = {
-              revision: interimTextRevisionRef.current.revision + 1,
-              sessionId: msgSessionId,
-            };
-            if (msg.content) {
-              setFinalText(String(msg.content));
-              setInterimText("");
-              break;
-            }
-            const t = String(msg.text || "").trim();
-            if (t) setFinalText((prev) => (prev ? `${prev} ${t}` : t));
-            setInterimText("");
-          } else {
-            interimTextRevisionRef.current = {
-              revision: interimTextRevisionRef.current.revision + 1,
-              sessionId: msgSessionId,
-            };
-            setInterimText(String(msg.text || ""));
-          }
+          stream.receive(msg);
           break;
         case "session_started":
-          if (msgSessionId) {
-            activeSessionIdRef.current = msgSessionId;
-          }
-          audioLevelRef.current = 0;
+          beginPreview(msgSessionId);
+          updateLevel(0);
           setMicStartPending(false);
-          recordingStartedAtMsRef.current = Date.now();
-          setElapsed(0);
           setRecordingState("initializing");
-          setIsRecording(false);
           setStatus("Preparing microphone...");
           applyInputWarning("", "", []);
-          setFinalText("");
-          setInterimText("");
+          stream.clear();
           break;
         case "transcribing":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
-          audioLevelRef.current = 0;
+          updateLevel(0);
           setRecordingState("finalizing");
-          setIsRecording(false);
           setStatus("Transcribing...");
           break;
-        case "session_finished":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
-          activeSessionIdRef.current = null;
-          audioLevelRef.current = 0;
+        case "session_finished": {
+          const { id, status, content } = msg.session;
+          const transcriptId = String(id ?? msgSessionId ?? activeSessionId ?? "");
+          previewRef.current = { sessionId: msgSessionId ?? activeSessionId, transcriptId, closed: true };
+          updateLevel(0);
           setRecordingState("idle");
-          setIsRecording(false);
           setStatus("Stopped");
           applyInputWarning("", "", []);
-          if (msg.session?.content) {
-            setFinalText(String(msg.session.content));
-            setInterimText("");
+          if (status === "failed") {
+            const issue = dictationTranscriptHelp(msg.session, { model, offline: navigator.onLine === false });
+            finishFailedPreview(issue, content);
+          } else {
+            stream.finish(transcriptId, content, status);
+            setFailure(null);
           }
           onSessionFinished();
           break;
+        }
         case "error":
-          if (msgSessionId && activeSessionId && msgSessionId !== activeSessionId) {
-            break;
-          }
+          if (msgSessionId && preview.closed && stream.getSnapshot().outcome !== "failed") break;
           showRecordingErrorToast(toast, msg);
           if (!msgSessionId && activeSessionId) {
             // Sessionless errors are rejected starts; the displayed session,
             // for example a transcript still finalizing, is unaffected.
             break;
           }
-          audioLevelRef.current = 0;
+          setFailure(dictationHelp({ ...msg, model, offline: navigator.onLine === false }));
+          if (msgSessionId && !preview.closed) stream.finish("", undefined, "failed");
+          updateLevel(0);
           setRecordingState("idle");
-          setIsRecording(false);
           setStatus("Stopped");
           applyInputWarning("", "", []);
           break;
         case "settings_updated":
-          void refreshVisualizerBarCount();
-          // The hotkey hint reads the shared settings cache.
           void queryClient.invalidateQueries({ queryKey: ["/api/settings"], exact: true });
           break;
         default:
@@ -705,10 +451,13 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     [
       applyBackendStateSnapshot,
       applyInputWarning,
-      audioLevelRef,
+      beginPreview,
+      finishFailedPreview,
+      stream,
+      updateLevel,
       onSessionFinished,
       queryClient,
-      refreshVisualizerBarCount,
+      model,
     ],
   );
 
@@ -721,8 +470,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     const controller = new AbortController();
     const snapshotFence = createLiveMicSnapshotFence();
     pendingSnapshotRef.current = snapshotFence;
-    const finalTextRevision = finalTextRevisionRef.current.revision;
-    const interimTextRevision = interimTextRevisionRef.current.revision;
     void (async () => {
       try {
         const res = await fetchWithTimeout(
@@ -733,14 +480,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         if (!res.ok) return;
         const state = (await res.json()) as BackendStateResponse;
         if (controller.signal.aborted || !snapshotFence.acceptsSnapshot(state)) return;
-        applyBackendStateSnapshot(state, {
-          preserveFinalText:
-            finalTextRevision !== finalTextRevisionRef.current.revision &&
-            (!finalTextRevisionRef.current.sessionId || finalTextRevisionRef.current.sessionId === state.sessionId),
-          preserveInterimText:
-            interimTextRevision !== interimTextRevisionRef.current.revision &&
-            (!interimTextRevisionRef.current.sessionId || interimTextRevisionRef.current.sessionId === state.sessionId),
-        });
+        applyBackendStateSnapshot(state, snapshotFence.newerText(state.sessionId));
       } catch {
         // The shared socket and disconnected-session reconciliation can recover.
       } finally {
@@ -803,175 +543,186 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     return hours > 0 ? `${hours.toString().padStart(2, "0")}:${clock}` : clock;
   };
 
-  const handleToggle = useCallback(async () => {
-    if (toggleRequestInFlightRef.current) return;
-    toggleRequestInFlightRef.current = true;
+  const handleToggle = () => {
     const action = isMicCaptureActive || micStartPending ? "stop" : "start";
-    setToggleAction(action);
     if (action === "start") {
       recordingStartedAtMsRef.current = Date.now();
       setElapsed(0);
     }
-    try {
-      if (action === "stop") {
-        await requestLiveMicStop();
-      } else {
-        const benchmarkActivationMarker = await captureBenchmarkButtonActivationMarker();
-        await requestLiveMicStart(benchmarkActivationMarker);
-      }
-    } catch (error) {
-      presentLiveMicControlFailure(error, {
-        toast,
-        checkBackendStatus,
-      });
-    } finally {
-      toggleRequestInFlightRef.current = false;
-      setToggleAction(null);
-    }
-  }, [checkBackendStatus, isMicCaptureActive, micStartPending]);
+    void run(action, true);
+  };
 
-  const stageStatusLabel =
-    toggleAction === "start"
-      ? t("Starting")
-      : toggleAction === "stop"
-        ? t("Stopping")
-        : nativeCleanupPending
-          ? t("Stopping")
-          : micStartPending
-            ? t("Preparing next recording")
-            : isRecording
-              ? t("Listening")
-              : isPreparing
-                ? t("Preparing microphone")
-                : isTranscribing
-                  ? t("Transcribing")
-                  : isConnected
-                    ? t("Ready")
-                    : t("Offline");
+  const clock = formatTime(elapsed);
+  const canStop = isMicCaptureActive || micStartPending;
+  const meetingInUse = !canStop && !toggleAction && meeting;
+  const controlDisabled = toggleAction !== null || (!isConnected && !canStop);
+  const controlBusy = toggleAction !== null || micStartPending || isPreparing;
 
-  const stageStatusHint =
-    toggleAction === "start"
-      ? t("Connecting to your input device")
-      : toggleAction === "stop"
-        ? t("Saving your recording")
-        : nativeCleanupPending
-          ? t("Use the microphone button to stop")
-          : micStartPending
-            ? t("Starts as soon as the microphone is ready")
-            : isRecording
-              ? t("Use the microphone button to stop")
-              : isPreparing
-                ? t("Connecting to your input device")
-                : isTranscribing
-                  ? t("You can start your next recording now")
-                  : isConnected
-                    ? t("Use the microphone button to start")
-                    : t("Reconnecting to Scriber");
+  function recordingPrompt() {
+    if (toggleAction === "start")
+      return {
+        status: t("Starting"),
+        action: t("Starting recording"),
+        hint: t("Connecting to your input device"),
+      };
+    if (toggleAction === "stop")
+      return {
+        status: t("Stopping"),
+        action: t("Stopping recording"),
+        hint: t("Saving your recording"),
+      };
+    if (nativeCleanupPending)
+      return {
+        status: t("Stopping"),
+        action: t("Stop recording"),
+        hint: t("Use the microphone button to stop"),
+      };
+    if (micStartPending)
+      return {
+        status: t("Preparing next recording"),
+        action: t("Cancel next recording"),
+        hint: t("Starts as soon as the microphone is ready"),
+      };
+    if (isRecording) return { status: t("Listening"), action: t("Stop recording") };
+    if (isPreparing)
+      return {
+        status: t("Preparing microphone"),
+        action: t("Stop recording"),
+        hint: t("Connecting to your input device"),
+      };
+    if (meetingInUse)
+      return {
+        status: t("Active meeting"),
+        action: t("Open meeting"),
+        hint: t("Dictation is available after the meeting."),
+      };
+    if (!isConnected)
+      return {
+        status: t("Reconnecting to Scriber"),
+        action: t(isTranscribing ? "Start next recording" : "Start recording"),
+      };
+    if (isTranscribing)
+      return {
+        status: t("Transcribing"),
+        action: t("Start next recording"),
+        hint: t("You can start your next recording now"),
+      };
 
-  const isReadyToStart =
-    toggleAction === null &&
-    !nativeCleanupPending &&
-    !micStartPending &&
-    !isRecording &&
-    !isPreparing &&
-    !isTranscribing &&
-    isConnected;
-  const hotkeyKeys = hotkeyKeyLabels(recordingHotkey?.hotkey, t);
-  const stageHint =
-    isReadyToStart && hotkeyKeys.length > 0 ? (
-      <span data-testid="live-mic-hotkey-hint">
-        <HotkeySentence
-          template={
-            recordingHotkey?.mode === "push_to_talk"
-              ? t("Hold {{hotkey}} or use the microphone button")
-              : t("Start with {{hotkey}} or the microphone button")
-          }
-          keys={hotkeyKeys}
-        />
-      </span>
-    ) : (
-      stageStatusHint
-    );
+    const keys = hotkeyKeyLabels(settings?.hotkey || settings?.hotkeyRaw, t);
+    return {
+      status: t("Ready"),
+      action: t("Start recording"),
+      hint: keys.length > 0 && (
+        <span className="recorder-shortcut">
+          <span>{t("In the target window")}</span>
+          <span data-testid="live-mic-hotkey-hint">
+            {settings?.mode === "push_to_talk" ? (
+              <HotkeySentence template={t("Hold {{hotkey}}")} keys={keys} />
+            ) : (
+              <HotkeyKeycaps keys={keys} />
+            )}
+          </span>
+        </span>
+      ),
+    };
+  }
+
+  const prompt = recordingPrompt();
+  const phase = isRecording
+    ? "recording"
+    : controlBusy || isTranscribing
+      ? "pending"
+      : isConnected
+        ? "ready"
+        : "offline";
+  const placeholder = hasActiveSession
+    ? t(
+        liveStatus(status) ||
+          (isTranscribing ? "Transcribing..." : isPreparing ? "Preparing microphone..." : "Listening"),
+      )
+    : t("Your transcript will appear here.");
+
+  function currentNotice(): DictationHelp | null {
+    if (nativeCleanupPending) return dictationNotice("stopping");
+    if (!isConnected && !meetingInUse) return dictationNotice(isMicCaptureActive ? "active" : "service");
+    if (failure) return failure.kind === "offline" && !offline ? dictationNotice("backOnline") : failure;
+    if (!offline || !model || isLocalSpeechModel(model) || hasActiveSession || meetingInUse) return null;
+    const selected = serviceToTranscriptionModel(model, settings?.sonioxMode || "realtime");
+    return TRANSCRIPTION_MODEL_OPTIONS.some((option) => option.value === selected) ? dictationNotice("offline") : null;
+  }
+  const notice = currentNotice();
 
   return (
-    <section className="live-mic-stage-shell">
-      <div className="live-mic-stage-core">
-        <div className="live-mic-control-deck relative flex min-h-[270px] flex-col items-center justify-center px-6 py-6 lg:min-h-0 lg:py-7">
-          <div className="absolute left-5 top-5 inline-flex items-center gap-2 rounded-full bg-white/75 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.06)] dark:bg-[var(--live-card)] dark:text-slate-300">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isRecording
-                  ? "bg-red-500 shadow-[0_0_0_4px_rgba(239,68,68,0.12)]"
-                  : toggleAction !== null || micStartPending || isPreparing || isTranscribing
-                    ? "bg-amber-400"
-                    : isConnected
-                      ? "bg-emerald-500"
-                      : "bg-slate-400"
-              }`}
-              aria-hidden="true"
-            />
-            {stageStatusLabel}
-          </div>
-
-          <div className="flex flex-col items-center justify-center gap-3 pt-5">
-            {/* Controls */}
-            <GlossyMicButton
-              isActive={isMicCaptureActive}
-              disabled={toggleAction !== null || (!isConnected && !isMicCaptureActive && !micStartPending)}
-              busy={toggleAction !== null || micStartPending || isPreparing}
-              label={
-                toggleAction === "start"
-                  ? t("Starting recording")
-                  : toggleAction === "stop"
-                    ? t("Stopping recording")
-                    : micStartPending
-                      ? t("Cancel next recording")
-                      : isMicCaptureActive
-                        ? t("Stop recording")
-                        : isTranscribing
-                          ? t("Start next recording")
-                          : t("Start recording")
-              }
-              wrapperRef={wrapperRef}
-              rippleRef={rippleRef}
-              onToggle={handleToggle}
-            />
-
-            <div className="flex min-h-11 flex-col items-center justify-center gap-0.5">
-              <p className="live-mic-stage-hint text-center text-[12px] font-medium text-foreground/85">{stageHint}</p>
-              <p
-                className={`font-mono text-[13px] font-semibold tabular-nums transition-colors duration-200 ${isMicCaptureActive ? "text-red-500" : "text-muted-foreground"}`}
-              >
-                {formatTime(elapsed)}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="live-mic-transcript-deck flex min-w-0 flex-col p-5 md:p-6 lg:p-7">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-heading text-[18px] font-semibold tracking-[-0.015em] text-foreground">
-                {!hasActiveSession && finalText ? t("Last transcript") : t("Live transcript")}
-              </h2>
-              <p className="mt-1 text-[11.5px] leading-4 text-muted-foreground">
-                {!hasActiveSession && finalText
-                  ? t("Saved to Recent recordings.")
-                  : t("Speech appears here while you record.")}
-              </p>
-            </div>
-            {(micStartPending || isPreparing || isTranscribing) && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-ui-micro font-semibold text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
-                <WavePhysicsLoader size="micro" />
-                {stageStatusLabel}
+    <>
+      <RecordingHeader active={canStop} queued={micStartPending} control={toggleRef} elapsed={clock} />
+      <section className="recorder" data-phase={phase} aria-label={t("Live transcription")}>
+        <div className="recorder-console">
+          <div className="recorder-readout">
+            <span className="recorder-status">{prompt.status}</span>
+            {!meetingInUse && (
+              <span role="timer" className="recorder-clock">
+                {clock}
               </span>
             )}
           </div>
+          <div className="recorder-switch">
+            <SoundRibbon />
+            {meetingInUse ? (
+              <Link href={meetingInUse.path} className="recorder-trigger">
+                <span className="recorder-disc">
+                  <CalendarClock className="size-9" aria-hidden="true" />
+                </span>
+                <span>{prompt.action}</span>
+              </Link>
+            ) : (
+              <button
+                ref={toggleRef}
+                type="button"
+                id="live-mic-toggle-button"
+                className="recorder-trigger"
+                onClick={handleToggle}
+                disabled={controlDisabled}
+                aria-busy={controlBusy}
+                aria-label={prompt.action}
+                aria-describedby={phase === "ready" ? "dictation-insertion-tip" : undefined}
+                data-stop={canStop}
+              >
+                <span className="recorder-disc">
+                  <span className="recorder-halo" ref={haloRef} />
+                  {canStop ? (
+                    <Square className="size-7 fill-current" aria-hidden="true" />
+                  ) : (
+                    <Mic className="size-9" aria-hidden="true" />
+                  )}
+                </span>
+                <span>{prompt.action}</span>
+              </button>
+            )}
+          </div>
+          {phase === "ready" && (
+            <span id="dictation-insertion-tip" className="sr-only">
+              {t("Start here to copy the text. To insert it directly, use the shortcut in the target window.")}
+            </span>
+          )}
+          <div className="recorder-hint">
+            {isRecording ? (
+              <canvas
+                ref={canvasRef}
+                className="h-8 w-full max-w-[224px]"
+                aria-label={t("Recording audio level")}
+                role="img"
+              />
+            ) : (
+              prompt.hint
+            )}
+          </div>
+        </div>
 
-          {/* Live text sits directly on the transcript column; no inset well. */}
-          <div className="live-mic-transcript-surface flex min-h-[140px] flex-1 text-left md:min-h-[168px]">
-            <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-              {micStartPending
+        <div className="recorder-document">
+          <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {nativeCleanupPending
+              ? t("Microphone stop not confirmed")
+              : micStartPending
                 ? t("Next recording queued. Starts as soon as the microphone is ready.")
                 : isRecording
                   ? t("Recording started.")
@@ -980,46 +731,21 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                     : isTranscribing
                       ? t("Transcribing recording.")
                       : t("Recording stopped.")}
-            </p>
-            <div
-              ref={transcriptScrollRef}
-              data-testid="live-mic-transcript-output"
-              className="relative max-h-[228px] w-full overflow-y-auto overscroll-contain pr-1"
-              aria-label={!hasActiveSession && finalText ? t("Last saved transcript") : t("Live transcript")}
-            >
-              {isRecording || finalText || interimText ? (
-                <p className="max-w-[70ch] text-[17px] font-medium leading-relaxed md:text-[19px]">
-                  {finalText || interimText ? (
-                    <>
-                      <span className="text-foreground/90">{finalText}</span>
-                      {interimText && (
-                        <span className="text-muted-foreground italic">
-                          {finalText ? " " : ""}
-                          {interimText}
-                        </span>
-                      )}
-                    </>
-                  ) : isRecording ? (
-                    <span className="text-foreground/90">{localizedLiveStatus(status, "Listening", t)}…</span>
-                  ) : (
-                    <span className="text-muted-foreground">{t("No speech was detected.")}</span>
-                  )}
-                </p>
-              ) : isPreparing || isTranscribing ? (
-                <p className="text-[14px] text-muted-foreground">
-                  {localizedLiveStatus(status, isTranscribing ? "Transcribing..." : "Preparing microphone...", t)}
-                </p>
-              ) : (
-                <p className="live-mic-transcript-placeholder text-[17px] font-medium leading-relaxed md:text-[19px]">
-                  {t("No speech captured yet.")}
-                </p>
-              )}
-            </div>
-          </div>
+          </p>
+          <LiveTranscript
+            recording={isRecording}
+            active={hasActiveSession}
+            stream={stream}
+            placeholder={placeholder}
+            notice={notice}
+            onDismiss={
+              failure && (notice === failure || notice?.kind === "backOnline") ? () => setFailure(null) : undefined
+            }
+          />
 
-          {isRecording && inputWarning && (
+          {isConnected && isRecording && inputWarning && (
             <div
-              className="mt-3 space-y-3 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-200"
+              className="mt-3 space-y-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning"
               role="alert"
             >
               <p>{t(inputWarning)}</p>
@@ -1031,7 +757,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                       type="button"
                       variant="secondary"
                       size="sm"
-                      className="h-8 bg-amber-200/15 text-amber-800 hover:bg-amber-200/25 dark:text-amber-100"
+                      className="h-8 bg-warning/10 text-warning hover:bg-warning/20"
                       onClick={() => handleInputWarningAction(action)}
                     >
                       {t(action.label)}
@@ -1041,35 +767,18 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
               )}
             </div>
           )}
-
-          {isRecording ? (
-            <div className="live-mic-signal-bed mt-3 overflow-hidden rounded-lg px-1">
-              <canvas
-                ref={canvasRef}
-                className="h-12 w-full md:h-16"
-                aria-label={t("Recording audio level")}
-                role="img"
-              />
-            </div>
-          ) : null}
+          {!hasActiveSession && <RecordingPreferences settings={settings} />}
         </div>
-      </div>
-    </section>
+      </section>
+    </>
   );
 });
 
 export default function LiveMic() {
-  const { t } = useI18n();
-  const {
-    debouncedSearch,
-    searchValue: searchQuery,
-    setSearchValue: setSearchQuery,
-    setViewMode,
-    viewMode,
-  } = useTranscriptHistoryPanelState({ defaultViewMode: "grid" });
+  const filters = useTranscriptHistoryPanelState({ defaultViewMode: "grid" });
+  const { debouncedSearch, viewMode } = filters;
   const { cardProps, refreshHistory } = useTranscriptHistoryActions("mic", viewMode);
   const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "mic", q: debouncedSearch });
-  const transcripts = transcriptsQuery.items;
   const historyLocalDay = new Date().toDateString();
   const historyReferenceTime = useMemo(() => {
     void historyLocalDay;
@@ -1091,63 +800,17 @@ export default function LiveMic() {
       data-page-accent="voice"
       data-page-shell="live-mic"
     >
-      <PageIntro
-        eyebrow={t("Voice capture")}
-        title={t("Live transcription")}
-        description={t("Capture thoughts or longer dictation and watch the transcript appear as you speak.")}
-        accent="voice"
-      />
+      <LiveMicStage onSessionFinished={refreshHistory} />
 
-      <div className="space-y-7">
-        <LiveMicStage onSessionFinished={refreshHistory} />
-
-        {/* History Section */}
-        <section className="live-mic-history space-y-4 pb-2">
-          <TranscriptionHistoryToolbar
-            title={t("Recent recordings")}
-            description={t("Search, copy, or reopen your latest dictations.")}
-            total={transcriptsQuery.total}
-            itemLabel={transcriptsQuery.total === 1 ? t("recording") : t("recordings")}
-            searchValue={searchQuery}
-            onSearchChange={setSearchQuery}
-            searchPlaceholder={t("Search recordings…")}
-            searchAriaLabel={t("Search recording history")}
-            clearSearchLabel={t("Clear recording search")}
-            viewMode={viewMode}
-            onViewModeChange={setViewMode}
-          />
-
-          <TranscriptHistoryPanel
-            viewMode={viewMode}
-            isLoading={transcriptsQuery.isLoading}
-            isError={transcriptsQuery.isError}
-            isEmpty={transcripts.length === 0}
-            searchTerm={debouncedSearch}
-            errorTitle={t("Could not load recordings")}
-            errorDescription={t("Please retry loading your recording history.")}
-            onRetry={() => void transcriptsQuery.refetch()}
-            noMatchesState={
-              <p className="py-8 text-center text-muted-foreground">
-                {t("No recordings match “{{query}}”", { query: debouncedSearch })}
-              </p>
-            }
-            emptyState={<EmptyState type="mic" />}
-          >
-            <VirtualTranscriptHistory
-              items={transcripts}
-              viewMode={viewMode}
-              getItemKey={transcriptHistoryItemKey}
-              getItemGroup={getTranscriptHistoryGroup}
-              estimateListRowHeight={108}
-              estimateGridRowHeight={230}
-              hasMore={transcriptsQuery.hasNextPage}
-              isLoadingMore={transcriptsQuery.isFetchingNextPage}
-              onLoadMore={transcriptsQuery.fetchNextPage}
-              renderItem={renderHistoryItem}
-            />
-          </TranscriptHistoryPanel>
-        </section>
-      </div>
+      <section className="live-mic-history mt-7 space-y-3 pb-2">
+        <TranscriptHistoryPanel
+          source="mic"
+          filters={filters}
+          query={transcriptsQuery}
+          getItemGroup={getTranscriptHistoryGroup}
+          renderItem={renderHistoryItem}
+        />
+      </section>
     </div>
   );
 }

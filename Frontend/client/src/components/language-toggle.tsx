@@ -1,64 +1,43 @@
-import { Languages } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useI18n } from "@/i18n";
 
-interface LanguageToggleProps {
-  compact?: boolean;
-  className?: string;
-}
-
-export function LanguageToggle({ compact = false, className }: LanguageToggleProps) {
+export function LanguageToggle({ compact = false }: { compact?: boolean }) {
   const { locale, setLocale, toggleLocale, t } = useI18n();
-  const switchLabel = locale === "de" ? t("Switch interface to English") : t("Switch interface to German");
-
-  if (!compact) {
+  const german = t("Switch interface to German");
+  const english = t("Switch interface to English");
+  if (compact) {
+    const label = locale === "de" ? english : german;
     return (
-      <div
-        className={cn("flex h-10 min-w-0 flex-1 items-center gap-1", className)}
-        role="group"
-        aria-label={t("Language")}
-      >
-        {(["de", "en"] as const).map((option) => {
-          const selected = locale === option;
-          const optionLabel = option === "de" ? "Deutsch" : "English";
-          const switchOptionLabel =
-            option === "de" ? t("Switch interface to German") : t("Switch interface to English");
-          const ariaLabel = selected ? optionLabel : switchOptionLabel;
-
-          return (
-            <button
-              key={option}
-              type="button"
-              className={cn(
-                "neu-nav-item h-9 min-w-0 flex-1 rounded-[12px] border border-transparent px-2 text-xs font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-sidebar",
-                selected ? "neu-nav-active text-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => setLocale(option)}
-              aria-label={ariaLabel}
-              aria-pressed={selected}
-              title={ariaLabel}
-            >
-              {optionLabel}
-            </button>
-          );
-        })}
-      </div>
+      <button type="button" className="language-compact" onClick={toggleLocale} aria-label={label} title={label}>
+        <svg
+          viewBox="0 0 32 32"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path d="M4 5v4.5h4.5M4 9.5a13.6 13.6 0 0 1 23-1M28 27v-4.5h-4.5M28 22.5a13.6 13.6 0 0 1-23 1" />
+        </svg>
+        <span lang={locale}>{locale.toUpperCase()}</span>
+      </button>
     );
   }
-
   return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon"
-      className={cn("min-h-[44px] min-w-[44px]", className)}
-      onClick={toggleLocale}
-      aria-label={switchLabel}
-      title={switchLabel}
+    <ToggleGroup
+      type="single"
+      value={locale}
+      onValueChange={(value) => setLocale(value === "de" || value === "en" ? value : locale)}
+      aria-label={t("Interface language")}
+      className="segmented-control language-toggle"
     >
-      <Languages className="h-4 w-4 shrink-0" aria-hidden="true" />
-      <span className="sr-only">{switchLabel}</span>
-    </Button>
+      <ToggleGroupItem value="de" aria-label={german} title={german}>
+        <span lang="de">Deutsch</span>
+      </ToggleGroupItem>
+      <ToggleGroupItem value="en" aria-label={english} title={english}>
+        <span lang="en">English</span>
+      </ToggleGroupItem>
+    </ToggleGroup>
   );
 }

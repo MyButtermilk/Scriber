@@ -95,6 +95,16 @@ probe owns a hidden Edit target and preserves the prior clipboard; the Office
 probe creates/discards its own document and restores focus if still owned.
 Source tests do not establish an installed-app target matrix by themselves.
 
+The Windows real-browser job runs `scripts/smoke_chromium_dictation.py` in
+its own disposable profile. It checks delayed clipboard access with synthetic
+text, then verifies the resulting text inside a real input, textarea and
+editable chat surface. It reports the time from ready text to first and last
+DOM input events separately from dispatcher completion. These measurements
+exclude the provider and do not measure screen paint. The command refuses to
+run on a personal workstation.
+Use `tests/test_chromium_text_insert.py` locally for window, process,
+revocation, partial-write and timeout behavior without desktop interaction.
+
 Frozen validation must exercise the new RSS parser/DTD policy and Office's lazy
 `comtypes.client.dynamic` path plus UTF-16 BSTR behavior, not merely import
 `src.pipeline`. A fresh staged application must include every new first-party
@@ -551,6 +561,16 @@ Frontend browser smoke:
 scripts\project-python.cmd scripts\smoke_frontend_browser.py --output tmp\frontend-browser-smoke.json --fast-tab-switch
 ```
 
+Use `--layout` for screenshots with generated records and an isolated browser
+profile. The auxiliary run checks the WebView tray, the four style previews,
+keyboard navigation, the Stop target and Blue Wave at three input levels.
+It never opens an audio device. Use Windows Quality Gates for the separate
+native pixel renderer and IPC tests.
+
+```powershell
+scripts\project-python.cmd scripts\smoke_frontend_browser.py --layout de-dark --widths 1280 390 320 --auxiliary-windows --output tmp\overlay-de.json
+```
+
 Real-browser File-ingest smoke against production backend composition:
 
 ```powershell
@@ -782,6 +802,13 @@ scripts\project-python.cmd scripts\smoke_diarization_worker_resource.py `
   flags. This context is local to the Podcast client, with no process-wide SSL
   monkey patch. Dependency changes must remain identical in the release and
   test constraint files so an older cached runtime cannot omit the package.
+- Runtime contract revision 12 declares the existing pinned `soxr` dependency
+  for Cohere's streaming resampler. The runtime probe converts one second of
+  generated silence from 48 to 16 kHz and checks the bundled `nemo128` feature
+  extractor on CPU. It needs no microphone, Hub connection or model weights.
+  Run `tests/test_cohere_model.py` and `tests/test_cohere_transcribe.py` for
+  offline download, session, token, resampling and chunk-boundary coverage.
+  Real inference requires the separate verified Q4 download in Settings.
 - Provider tests for custom Pipecat services must run with deprecation warnings
   promoted to errors and assert complete Pipecat `STTSettings`. Lifecycle
   coverage also verifies that only the expected Windows Proactor WinError 10054

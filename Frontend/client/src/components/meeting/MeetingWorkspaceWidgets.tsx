@@ -1,6 +1,12 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { readMeetingLevel, type createMeetingLevels } from "./meeting-audio";
-import { ChevronLeft, ChevronRight, Headphones, Mic2 } from "lucide-react";
+import { memo, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  createMeetingLevels,
+  LEVEL_STALE_MS,
+  readMeetingLevel,
+  updateMeetingLevel,
+  type MeetingLevelSink,
+} from "./meeting-audio";
+import { AlertTriangle, ChevronDown, Clock3, ShieldCheck, PanelsTopLeft, Headphones, Mic2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AnimatedCheckbox } from "@/components/ui/animated-checkbox";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +15,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
 import { alphabeticalLabel } from "@/lib/meeting-display";
-import { calculateMeetingElapsedMs, formatMeetingOffset, meetingCheckpointFreshness } from "@/lib/meeting-playback";
+import {
+  CHECKPOINT_STALE_SECONDS,
+  calculateMeetingElapsedMs,
+  formatMeetingOffset,
+  meetingCheckpointFreshness,
+} from "@/lib/meeting-playback";
 import { useI18n } from "@/i18n";
 import type { MeetingActionItem, MeetingDetail } from "@/lib/api-types";
 import { MEETING_WORKSPACE_VIEWS, formatOffset, type MeetingWorkspaceView } from "./meeting-helpers";
@@ -120,7 +131,7 @@ export function ActionItems({
               checked={item.status === "done"}
               disabled={saving}
               onClick={() => onChange(item, { status: item.status === "done" ? "open" : "done" })}
-              className={`mt-1 flex h-6 w-6 items-center justify-center rounded-full border active:scale-[0.97] [&>svg]:h-3.5 [&>svg]:w-3.5 ${item.status === "done" ? "border-emerald-500 bg-emerald-500 text-white" : "border-border hover:border-primary"}`}
+              className={`mt-1 flex h-6 w-6 items-center justify-center rounded-full border active:scale-[0.97] [&>svg]:h-3.5 [&>svg]:w-3.5 ${item.status === "done" ? "border-success bg-success text-primary-foreground" : "border-border hover:border-primary"}`}
               ariaLabel={item.status === "done" ? t("Reopen action item") : t("Complete action item")}
             />
             <div key={item.updatedAt} className="min-w-0 space-y-2">
@@ -165,16 +176,8 @@ export function ActionItems({
   );
 }
 
-export const MeetingElapsedTime = memo(function MeetingElapsedTime({
-  startedAt,
-  audioGaps,
-  paused,
-  pausedAtTimelineMs,
-  pausedAtUtc,
-  recordingTimelineOffsetMs,
-  recordingTimelineStartedAtUtc,
-  finalProviderMaxDurationSeconds,
-}: {
+interface CaptureClock {
+  visible: boolean;
   startedAt: string | null;
   audioGaps: MeetingDetail["audioGaps"];
   paused: boolean;
@@ -182,15 +185,28 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
   pausedAtUtc?: unknown;
   recordingTimelineOffsetMs?: unknown;
   recordingTimelineStartedAtUtc?: unknown;
-  finalProviderMaxDurationSeconds?: number | null;
-}) {
-  const { t } = useI18n();
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (paused) return;
-    const handle = window.setInterval(() => setNow(Date.now()), 1_000);
+}
+
+function useCaptureClock(
+  {
+    visible,
+    startedAt,
+    audioGaps,
+    paused,
+    pausedAtTimelineMs,
+    pausedAtUtc,
+    recordingTimelineOffsetMs,
+    recordingTimelineStartedAtUtc,
+  }: CaptureClock,
+  refreshMs: number,
+) {
+  const [now, setNow] = useState(Date.now);
+  useLayoutEffect(() => {
+    if (paused || !visible) return;
+    setNow(Date.now());
+    const handle = window.setInterval(() => setNow(Date.now()), refreshMs);
     return () => window.clearInterval(handle);
-  }, [paused]);
+  }, [paused, refreshMs, visible]);
   const elapsedMs = calculateMeetingElapsedMs(
     startedAt,
     now,
@@ -200,6 +216,16 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
     paused ? undefined : recordingTimelineOffsetMs,
     paused ? undefined : recordingTimelineStartedAtUtc,
   );
+  return { elapsedMs, now };
+}
+
+export const MeetingElapsedTime = memo(function MeetingElapsedTime({
+  finalProviderMaxDurationSeconds,
+  ...clock
+}: CaptureClock & { finalProviderMaxDurationSeconds?: number | null }) {
+  const { t } = useI18n();
+  const { paused } = clock;
+  const { elapsedMs } = useCaptureClock(clock, 1_000);
   const providerRemainingMs =
     finalProviderMaxDurationSeconds == null ? null : finalProviderMaxDurationSeconds * 1_000 - elapsedMs;
   const showProviderLimit = providerRemainingMs != null && providerRemainingMs <= 30 * 60 * 1_000;
@@ -213,7 +239,7 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
         {formatOffset(elapsedMs)}
       </p>
       {showProviderLimit && (
-        <p className="mt-1 text-ui-micro font-semibold text-amber-700 dark:text-amber-300" role="status">
+        <p className="mt-1 text-ui-micro font-semibold text-warning" role="status">
           {providerRemainingMs > 0
             ? t("Final transcript time remaining: {{time}}", { time: formatOffset(providerRemainingMs) })
             : t("This transcription option has reached its time limit")}
@@ -226,69 +252,150 @@ export const MeetingElapsedTime = memo(function MeetingElapsedTime({
 export const MeetingCheckpointStatus = memo(function MeetingCheckpointStatus({
   checkpoint,
   expectedTrackCount,
-  paused,
-}: {
+  intervalSeconds,
+  liveText,
+  ...clock
+}: CaptureClock & {
   checkpoint: MeetingDetail["transcriptCheckpoints"][number] | undefined;
   expectedTrackCount: number;
-  paused: boolean;
+  intervalSeconds: number;
+  liveText: boolean;
 }) {
   const { t, formatNumber } = useI18n();
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!checkpoint || paused) return;
-    setNow(Date.now());
-    const handle = window.setInterval(() => setNow(Date.now()), 5_000);
-    return () => window.clearInterval(handle);
-  }, [checkpoint, paused]);
+  const { now, elapsedMs } = useCaptureClock(clock, 5_000);
+  const overdue = !clock.paused && elapsedMs - (checkpoint?.cutoffMs ?? 0) > CHECKPOINT_STALE_SECONDS * 1_000;
   if (!checkpoint) {
-    return <span>{t("First safety save at 0:30")}</span>;
+    return (
+      <div className="meeting-checkpoint" role="status" data-save={overdue ? "late" : "pending"}>
+        {overdue ? <AlertTriangle /> : <Clock3 />}
+        {overdue
+          ? t("First save not yet confirmed")
+          : t("First save at {{time}}", { time: formatOffset(intervalSeconds * 1_000) })}
+      </div>
+    );
   }
-  const freshness = meetingCheckpointFreshness(checkpoint.updatedAt, now, paused);
-  const ageLabel = /^([0-9]+) s ago$/.exec(freshness.ageLabel);
-  const localizedAge = ageLabel
-    ? t("{{seconds}} s ago", { seconds: formatNumber(Number(ageLabel[1])) })
-    : t(freshness.ageLabel);
+  const { ageSeconds, ageLabel, stale } = meetingCheckpointFreshness(checkpoint.updatedAt, now, clock.paused);
+  const late = stale || overdue;
+  // Each track is committed separately. Wait for all of them before showing a check.
+  const complete = checkpoint.sources.length >= expectedTrackCount;
+  const age =
+    !clock.paused && ageSeconds !== null && ageSeconds >= 5
+      ? t("{{seconds}} s ago", { seconds: formatNumber(ageSeconds) })
+      : t(ageLabel);
+  const time = formatOffset(checkpoint.cutoffMs);
+  const tracks = t("{{current}}/{{expected}} audio tracks", {
+    current: formatNumber(checkpoint.sources.length),
+    expected: formatNumber(expectedTrackCount),
+  });
+  const state = late ? "late" : complete ? "saved" : "partial";
   return (
-    <span className={freshness.stale ? "text-amber-700 dark:text-amber-300" : undefined}>
-      {t("Protected through {{time}} · {{age}} · {{current}}/{{expected}} audio sources", {
-        time: formatOffset(checkpoint.cutoffMs),
-        age: localizedAge,
-        current: formatNumber(checkpoint.sources.length),
-        expected: formatNumber(expectedTrackCount),
-      })}
-    </span>
+    <details className="meeting-checkpoint" data-save={state}>
+      <summary>
+        {late ? <AlertTriangle /> : complete ? <ShieldCheck className="text-success" /> : <Clock3 />}
+        <span>
+          {late
+            ? t("Last confirmed save at {{time}}", { time })
+            : complete
+              ? t("Saved through {{time}} · {{age}}", { time, age })
+              : t("{{tracks}} saved", { tracks })}
+        </span>
+        <ChevronDown />
+      </summary>
+      <p>
+        {complete && !late ? tracks : t("{{time}} · {{age}} · {{tracks}}", { time, age, tracks })}
+        {" · "}
+        {liveText
+          ? t(checkpoint.segmentCount === 1 ? "{{count}} transcript part saved" : "{{count}} transcript parts saved", {
+              count: formatNumber(checkpoint.segmentCount),
+            })
+          : t("Transcript starts after you stop")}
+      </p>
+    </details>
   );
 });
 
-export const MeetingLevelMeter = memo(function MeetingLevelMeter({
-  source,
+type LevelStatus = ReturnType<typeof readMeetingLevel>["status"];
+
+/** One visual sampling loop for both tracks. It sleeps after signal loss
+ * and restarts on the next sample without a render of the meeting page. */
+export const MeetingLevelMeters = memo(function MeetingLevelMeters({
+  visible,
   paused,
-  levels,
+  sink,
 }: {
-  source: "microphone" | "system";
+  visible: boolean;
   paused: boolean;
-  levels: { current: ReturnType<typeof createMeetingLevels> };
+  sink: RefObject<MeetingLevelSink | null>;
 }) {
-  const { t } = useI18n();
-  const barRef = useRef<HTMLDivElement>(null);
-  const [status, setStatus] = useState<ReturnType<typeof readMeetingLevel>["status"]>("waiting");
-  useEffect(() => {
-    if (paused) {
-      if (barRef.current) barRef.current.style.transform = "scaleX(0)";
-      setStatus("waiting");
+  const microphone = useRef<HTMLDivElement>(null);
+  const system = useRef<HTMLDivElement>(null);
+  const [micStatus, setMicStatus] = useState<LevelStatus>("waiting");
+  const [systemStatus, setSystemStatus] = useState<LevelStatus>("waiting");
+  useLayoutEffect(() => {
+    if (paused || !visible) {
+      if (microphone.current) microphone.current.style.transform = "scaleX(0)";
+      if (system.current) system.current.style.transform = "scaleX(0)";
+      setMicStatus("waiting");
+      setSystemStatus("waiting");
       return;
     }
+    const levels = createMeetingLevels();
     const started = performance.now();
+    const track = (source: keyof typeof levels, bar: HTMLDivElement, show: (status: LevelStatus) => void) => {
+      let width = 0;
+      let previous: LevelStatus = "waiting";
+      return (now: number) => {
+        const { status, percent } = readMeetingLevel(levels[source], now);
+        const next = status === "waiting" && now - started >= LEVEL_STALE_MS ? "stale" : status;
+        if (width !== percent) bar.style.transform = `scaleX(${percent / 100})`;
+        if (previous !== next) show(next);
+        width = percent;
+        previous = next;
+        return next;
+      };
+    };
+    const paintMic = track("microphone", microphone.current!, setMicStatus);
+    const paintSystem = track("system", system.current!, setSystemStatus);
+    let timer: number | undefined;
     const paint = () => {
       const now = performance.now();
-      const { status, percent } = readMeetingLevel(levels.current[source], now);
-      if (barRef.current) barRef.current.style.transform = `scaleX(${percent / 100})`;
-      setStatus(status === "waiting" && now - started >= 3000 ? "stale" : status);
+      const mic = paintMic(now);
+      const output = paintSystem(now);
+      if (mic === "stale" && output === "stale") {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
     };
-    paint();
-    const timer = window.setInterval(paint, 100);
-    return () => window.clearInterval(timer);
-  }, [levels, paused, source]);
+    timer = window.setInterval(paint, 100);
+    sink.current = (source, rms) => {
+      updateMeetingLevel(levels[source], rms, performance.now());
+      timer ??= window.setInterval(paint, 100);
+    };
+    return () => {
+      window.clearInterval(timer);
+      sink.current = null;
+    };
+  }, [paused, sink, visible]);
+  return (
+    <div className="meeting-levels">
+      <MeetingLevelMeter source="microphone" barRef={microphone} status={micStatus} paused={paused} />
+      <MeetingLevelMeter source="system" barRef={system} status={systemStatus} paused={paused} />
+    </div>
+  );
+});
+
+const MeetingLevelMeter = memo(function MeetingLevelMeter({
+  source,
+  barRef,
+  status,
+  paused,
+}: {
+  source: "microphone" | "system";
+  barRef: RefObject<HTMLDivElement | null>;
+  status: LevelStatus;
+  paused: boolean;
+}) {
+  const { t } = useI18n();
   const label = paused
     ? t("Paused")
     : status === "signal"
@@ -313,9 +420,9 @@ export const MeetingLevelMeter = memo(function MeetingLevelMeter({
               paused
                 ? "text-muted-foreground"
                 : status === "signal"
-                  ? "text-emerald-700 dark:text-emerald-300"
+                  ? "text-success"
                   : status === "stale"
-                    ? "text-amber-700 dark:text-amber-300"
+                    ? "text-warning"
                     : "text-muted-foreground"
             }
           >
@@ -365,81 +472,50 @@ export function MeetingChatComposer({
 export const MeetingWorkspaceTabs = memo(function MeetingWorkspaceTabs({
   value,
   onChange,
+  capturing,
 }: {
   value: MeetingWorkspaceView;
   onChange: (value: MeetingWorkspaceView) => void;
+  capturing: boolean;
 }) {
   const { t } = useI18n();
-  const scrollerRef = useRef<HTMLElement>(null);
-  const [overflow, setOverflow] = useState({ left: false, right: false });
-  const updateOverflow = useCallback(() => {
-    const node = scrollerRef.current;
-    if (!node) return;
-    setOverflow({
-      left: node.scrollLeft > 2,
-      right: node.scrollLeft + node.clientWidth < node.scrollWidth - 2,
-    });
-  }, []);
-  useEffect(() => {
-    const node = scrollerRef.current;
-    if (!node) return;
-    updateOverflow();
-    const observer = new ResizeObserver(updateOverflow);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [updateOverflow]);
-  const scroll = (direction: -1 | 1) => {
-    scrollerRef.current?.scrollBy({ left: direction * 220, behavior: "smooth" });
-  };
-  useEffect(() => {
-    const scroller = scrollerRef.current;
-    const selected = scroller?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (!scroller || !selected) return;
-    const bounds = scroller.getBoundingClientRect();
-    const tab = selected.getBoundingClientRect();
-    if (tab.left < bounds.left + 32) scroller.scrollLeft += tab.left - bounds.left - 32;
-    else if (tab.right > bounds.right - 32) scroller.scrollLeft += tab.right - bounds.right + 32;
-    updateOverflow();
-  }, [value, t, updateOverflow]);
+  const views = capturing
+    ? MEETING_WORKSPACE_VIEWS.filter(([view]) => view === "transcript" || view === "notes")
+    : MEETING_WORKSPACE_VIEWS;
+  const label = t("Meeting workspace views");
   return (
-    <div className="relative border-b border-border/60">
-      <nav
-        ref={scrollerRef}
-        className="meetings-view-list flex gap-1 overflow-x-auto px-6"
-        aria-label={t("Meeting workspace views")}
-        onScroll={updateOverflow}
-      >
-        {MEETING_WORKSPACE_VIEWS.map(([view, label]) => (
+    <nav className="meeting-views" aria-label={label} data-capturing={capturing || undefined}>
+      <div className="meetings-view-list">
+        {views.map(([view, title]) => (
           <button
             key={view}
             data-testid={`meeting-workspace-tab-${view}`}
             type="button"
             onClick={() => onChange(view)}
-            className="meetings-view-link whitespace-nowrap px-2.5 py-3 text-[13px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+            className="meetings-view-link"
             aria-current={value === view ? "page" : undefined}
           >
-            {t(label)}
+            {t(title)}
           </button>
         ))}
-      </nav>
-      <button
-        type="button"
-        onClick={() => scroll(-1)}
-        disabled={!overflow.left}
-        className="meetings-view-arrow absolute inset-y-0 left-0 grid w-8 place-items-center text-muted-foreground disabled:hidden"
-        aria-label={t("Previous meeting views")}
-      >
-        <ChevronLeft className="h-4 w-4" />
-      </button>
-      <button
-        type="button"
-        onClick={() => scroll(1)}
-        disabled={!overflow.right}
-        className="meetings-view-arrow absolute inset-y-0 right-0 grid w-8 place-items-center text-muted-foreground disabled:hidden"
-        aria-label={t("More meeting views")}
-      >
-        <ChevronRight className="h-4 w-4" />
-      </button>
-    </div>
+      </div>
+      {!capturing && (
+        <label className="meeting-view-select">
+          <PanelsTopLeft aria-hidden="true" />
+          <select
+            value={value}
+            aria-label={label}
+            onChange={(event) => onChange(event.target.value as MeetingWorkspaceView)}
+          >
+            {views.map(([view, title]) => (
+              <option key={view} value={view}>
+                {t(title)}
+              </option>
+            ))}
+          </select>
+          <ChevronDown aria-hidden="true" />
+        </label>
+      )}
+    </nav>
   );
 });

@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-updates",
+  "description": "Check and download signed updates, release unused packages, and install after confirming idle capture.",
+  "windows": ["main", "tray-panel"],
+  "permissions": [
+    "core:resources:allow-close",
+    "process:allow-restart",
+    "updater:allow-check",
+    "updater:allow-download",
+    "updater:allow-install"
+  ]
+}

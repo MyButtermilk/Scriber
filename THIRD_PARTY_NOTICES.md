@@ -132,6 +132,15 @@ applicable Gemma terms, prohibited-use policy, model notice, and modification
 notice beside the model artifacts. Use and redistribution remain subject to
 those terms.
 
+## Cohere Transcribe 2 Q4
+
+Scriber can download the [community ONNX conversion by ryusei-46](https://huggingface.co/ryusei-46/cohere-transcribe-2-ONNX/tree/e801bb77ee513e893d351fc9690a3dc60a892dfe)
+of [Cohere Labs' Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0).
+This is a third-party conversion and quantization. Scriber uses those
+graphs unchanged and supplies its own CPU inference adapter. The download
+includes the [Apache License 2.0](https://huggingface.co/ryusei-46/cohere-transcribe-2-ONNX/blob/e801bb77ee513e893d351fc9690a3dc60a892dfe/LICENSE)
+alongside the model. The installer contains no Cohere weights.
+
 ## LocalVQE 1.3
 
 - Project: LocalVQE by LocalAI
@@ -143,7 +152,8 @@ those terms.
 - Use: CPU meeting echo cancellation, noise suppression, and dereverberation
 - Modifications: static CPU-only build, bounded Rust streaming adapter,
   UTF-8 Windows file access, mandatory integrity checking, quiet initialization,
-  and disabled runtime backend discovery. Weights are embedded unchanged.
+  a shared CPU worker pool per recording and disabled runtime backend
+  discovery. Weights are embedded unchanged.
 
 Apache License
                            Version 2.0, January 2004

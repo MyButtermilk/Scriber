@@ -8,16 +8,13 @@ export function isCompletedStep(step?: string): boolean {
 }
 
 export function transcriptHistoryStatus(item: TranscriptHistoryItem): TranscriptHistoryStatus {
-  if (item.status === "failed" || item.status === "stopped") return item.status;
-  if (item.status === "completed" && item.summaryStatus === "pending" && item.summaryRunning === false)
-    return "summary_failed";
+  const { status, summaryStatus } = item;
+  if (status === "failed" || status === "stopped") return status;
+  if (summaryStatus === "pending")
+    return status === "completed" && item.summaryRunning === false ? "summary_failed" : "processing";
   // YouTube may report a completed step before its final status event.
-  if (
-    item.summaryStatus === "pending" ||
-    (item.status === "processing" && (item.type !== "youtube" || !isCompletedStep(item.step)))
-  )
-    return "processing";
-  return item.summaryStatus === "failed" ? "summary_failed" : "ready";
+  if (status === "processing" && (item.type !== "youtube" || !isCompletedStep(item.step))) return "processing";
+  return summaryStatus === "failed" ? "summary_failed" : "ready";
 }
 
 export function localizedProcessingStep(

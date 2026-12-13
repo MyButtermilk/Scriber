@@ -1,15 +1,29 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from aiohttp import ClientSession
 
 from scripts import smoke_frontend_browser
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_layout_evidence_preserves_unicode_on_a_windows_console(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = {"labels": ["↑ ↓", "↵", "Tür schließen", "🎙️"]}
+    path = tmp_path / "layout.json"
+    smoke_frontend_browser.write_result(report, str(path))
+
+    assert json.loads(capsys.readouterr().out.encode("ascii")) == report
+    assert "↑ ↓" in path.read_text(encoding="utf-8")
+    assert json.loads(path.read_text(encoding="utf-8")) == report
 
 
 @pytest.mark.parametrize("fast_tab_switch", [False, True])
@@ -49,6 +63,203 @@ def test_frontend_browser_smoke_validate_only_writes_requested_plan(tmp_path: Pa
         assert payload["fastTabSwitchCheck"]["validateOnly"] is True
     else:
         assert payload["fastTabSwitchCheck"] is None
+
+
+def test_layout_smoke_covers_every_workspace_and_only_navigates_known_routes():
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark"])
+    assert set(args.routes) == {
+        "/",
+        "/file",
+        "/youtube",
+        "/podcasts",
+        "/settings",
+        "/meetings",
+        "/debug",
+        "/transcript/file-00001",
+    }
+    assert args.widths == [1280, 960, 390]
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "en-light", "--routes", "//example.invalid"])
+
+
+def test_empty_library_layout_omits_detail_and_interaction_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark", "--items", "0"])
+    assert args.items == 0
+    assert set(args.routes) == {"/", "/file", "/youtube", "/meetings", "/podcasts", "/settings", "/debug"}
+    for extra in (
+        [],
+        ["--layout", "en-light", "--routes", "/meetings/example-0"],
+        ["--layout", "de-dark", "--connection-states"],
+    ):
+        with pytest.raises(SystemExit):
+            smoke_frontend_browser.parse_args(["--items", "0", *extra])
+
+
+@pytest.mark.asyncio
+async def test_cohere_layout_simulates_q4_verification_without_changing_provider() -> None:
+    smoke = smoke_frontend_browser
+    route = "/settings#setting-onnx"
+    assert smoke.parse_args(["--layout", "de-light", "--routes", route]).routes == [route]
+    backend = smoke.FrontendSmokeBackend(port=smoke.find_free_port(), item_count=0)
+    await backend.start()
+    try:
+        async with ClientSession(base_url=backend.base_url) as session:
+            pair = {"modelId": "cohere-transcribe-2", "quantization": "q4"}
+            async with session.post("/api/onnx/download", json=pair) as response:
+                assert response.status == 404
+            backend.reset_cohere_sample()
+            async with session.get("/api/onnx/models") as response:
+                catalog = await response.json()
+            assert catalog["quantization"] == "int8"
+            model = next(row for row in catalog["models"] if row["id"] == pair["modelId"])
+            assert not model["downloaded"] and model["supportedQuantizations"] == ["q4"]
+            assert len(model["languages"]) == 14 and not model["supportsTimestamps"]
+            async with session.ws_connect("/ws") as socket:
+                await socket.receive_json(timeout=3)  # Initial recorder state.
+                pending = asyncio.create_task(session.post("/api/onnx/download", json=pair))
+                try:
+                    verifying = await socket.receive_json(timeout=3)
+                    assert verifying["type"] == "onnx_download_progress" and verifying["progress"] == 99.9
+                    assert verifying["status"] == "downloading" and not pending.done()
+                finally:
+                    assert backend.cohere_gate is not None
+                    backend.cohere_gate.set()
+                    async with await pending as response:
+                        assert await response.json() == {"success": True, **pair}
+                assert (await socket.receive_json(timeout=3))["status"] == "ready"
+            async with session.get("/api/onnx/models") as response:
+                updated = (await response.json())["models"]
+            assert next(row for row in updated if row["id"] == pair["modelId"])["downloaded"]
+            assert backend.settings["defaultSttService"] == "soniox" and not backend.settings_patches
+            assert backend.cohere_downloads == 1
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_channel_layout_has_an_isolated_post_fixture_and_no_implicit_transcriptions() -> None:
+    smoke = smoke_frontend_browser
+    args = smoke.parse_args(
+        [
+            "--layout",
+            "de-dark",
+            "--routes",
+            "/youtube#channels",
+            "--widths",
+            "320",
+            "390",
+            "1280",
+            "--accessibility",
+            "contrast",
+        ]
+    )
+    assert args.routes == ["/youtube#channels"] and args.widths == [320, 390, 1280]
+    backend = smoke.FrontendSmokeBackend(port=smoke.find_free_port(), item_count=1)
+    await backend.start()
+    try:
+        async with ClientSession(base_url=backend.base_url) as session:
+            route = "/api/youtube/channel"
+            async with session.get("/api/youtube/search", params={"q": smoke.CHANNEL_SEARCH}) as response:
+                hit = (await response.json())["items"][0]
+            assert hit["channelId"] == smoke.CHANNEL_ID
+            async with session.post(route, json={"source": hit["channelId"]}) as response:
+                assert response.headers["Cache-Control"] == "no-store"
+                assert (await response.json())["items"] == [hit]
+            async with session.post(route, json={"source": smoke.SECOND_CHANNEL_HANDLE}) as response:
+                second = await response.json()
+            assert second["channelId"] == smoke.SECOND_CHANNEL_ID
+            assert second["items"][0]["channelId"] == second["channelId"]
+            assert second["items"][0]["videoId"] != hit["videoId"]
+            backend.youtube_channel_publication = "2026-01-02T03:04:05.000Z"
+            async with session.post(route, json={"source": smoke.CHANNEL_ID}) as response:
+                fresh, existing = (await response.json())["items"]
+            assert existing == hit and fresh["publishedAt"] == backend.youtube_channel_publication
+            assert fresh["videoId"] != existing["videoId"]
+            backend.youtube_channel_offline = True
+            async with session.post(route, json={"source": smoke.CHANNEL_ID}) as response:
+                assert response.status == 502 and (await response.json())["code"] == "youtube_offline"
+            async with session.get(route) as response:
+                assert response.status == 405
+            async with session.post(route + "?source=unknown", json={"source": smoke.CHANNEL_ID}) as response:
+                assert response.status == 400
+            assert backend.youtube_channel_requests == [
+                smoke.CHANNEL_ID,
+                smoke.SECOND_CHANNEL_HANDLE,
+                smoke.CHANNEL_ID,
+                smoke.CHANNEL_ID,
+                "invalid",
+            ]
+            assert not backend.youtube_transcribe_requests
+    finally:
+        await backend.close()
+
+
+def test_channel_preview_requires_the_full_action_and_uncovered_error_before_test_scrolling() -> None:
+    placement = {
+        "height": 844,
+        "targets": {
+            "title": {"top": 785, "bottom": 827, "hit": True},
+            "subscribe": {"top": 838, "bottom": 878, "hit": True},
+            "help": {"top": -390, "bottom": -186, "hit": False},
+            "covered": {"top": 10, "bottom": 70, "hit": False},
+        },
+    }
+    assert smoke_frontend_browser.hidden_channel_targets(placement) == ["subscribe", "help", "covered"]
+
+
+def test_accessibility_checks_are_scoped_to_workspace_samples() -> None:
+    parse = smoke_frontend_browser.parse_args
+    for mode in ("standard", "contrast"):
+        args = parse(["--layout", "en-dark", "--accessibility", mode])
+        assert args.accessibility == mode
+    for extra in ([], ["--layout", "de-dark", "--connection-states"], ["--layout", "en-light", "--auxiliary-windows"]):
+        with pytest.raises(SystemExit):
+            parse(["--accessibility", "contrast", *extra])
+
+
+def test_display_scale_only_applies_to_workspace_layouts() -> None:
+    parse = smoke_frontend_browser.parse_args
+    assert parse(["--layout", "de-light", "--display-scale", "1.25"]).display_scale == 1.25
+    for extra in ([], ["--layout", "de-dark", "--auxiliary-windows"], ["--layout", "en-light", "--connection-states"]):
+        with pytest.raises(SystemExit):
+            parse([*extra, "--display-scale", "1.5"])
+
+
+def test_layout_end_only_applies_to_workspace_layouts() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-light", "--routes", "/settings", "--layout-end"])
+    assert args.layout_end and args.routes == ["/settings"]
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout-end"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-light", "--layout-end", "--auxiliary-windows"])
+
+
+def test_connection_states_are_isolated_from_other_browser_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "de-dark", "--connection-states"])
+    assert args.connection_states
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--connection-states"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-light", "--connection-states", "--auxiliary-windows"])
+
+
+def test_overlay_samples_use_the_isolated_recording_window() -> None:
+    parse = smoke_frontend_browser.parse_args
+    args = parse(["--layout", "en-light", "--overlay-samples"])
+    assert args.auxiliary_windows and args.overlay_samples
+    for extra in ([], ["--layout", "de-dark", "--routes", "/"], ["--layout", "en-light", "--connection-states"]):
+        with pytest.raises(SystemExit):
+            parse([*extra, "--overlay-samples"])
+
+
+def test_auxiliary_windows_use_their_own_layout_scenarios() -> None:
+    args = smoke_frontend_browser.parse_args(["--layout", "en-dark", "--auxiliary-windows"])
+    assert args.auxiliary_windows is True
+    assert args.layout == "en-dark"
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--auxiliary-windows"])
+    with pytest.raises(SystemExit):
+        smoke_frontend_browser.parse_args(["--layout", "de-dark", "--auxiliary-windows", "--routes", "/"])
 
 
 class _SummaryReadingTrackCdp:

@@ -1,25 +1,30 @@
 import { memo, type ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { CopyActionButton } from "@/components/ui/copy-action-button";
 import { DeleteActionButton } from "@/components/ui/delete-action-button";
 import type { TranscriptHistoryCardProps } from "@/hooks/use-transcript-history-actions";
 import { useI18n } from "@/i18n";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
+import { MediaHelp } from "@/components/media-help";
+import { transcriptRecovery } from "@/lib/media-recovery";
 
 export function TranscriptHistoryCard({
   item,
+  viewMode,
   isDeleting,
   onNavigate,
   onHover,
   children,
   className,
 }: TranscriptHistoryCardProps & { children: ReactNode; className: string }) {
-  const state = isDeleting ? "pointer-events-none opacity-[0.55] scale-[0.985]" : "opacity-100 scale-100";
   return (
-    <div className="h-full w-full">
+    <div className="history-card-frame h-full w-full" data-view={viewMode} data-history-id={item.id}>
       <Card
-        className={`perf-scroll-item group cursor-pointer transform-gpu ${className} ${state}`}
-        onClick={() => onNavigate(item.id)}
+        className={`perf-scroll-item history-card group h-full cursor-pointer ${className}`}
+        inert={isDeleting}
+        aria-busy={isDeleting}
+        onClick={(event) => onNavigate(item.id, event.currentTarget)}
         onMouseEnter={() => onHover(item.id)}
       >
         {children}
@@ -45,12 +50,21 @@ export const TranscriptHistoryDate = memo(function TranscriptHistoryDate({
   );
 });
 
-const revealOnHover =
-  "opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity";
+export function HistoryFailure({ item, summary }: { item: TranscriptHistoryItem; summary: boolean }) {
+  const { t } = useI18n();
+  return (
+    <details className="history-failure" data-summary={summary} onClick={(event) => event.stopPropagation()}>
+      <summary>
+        <ChevronRight className="size-4 shrink-0" aria-hidden="true" />
+        {summary ? t("Summary failed") : t("Transcription failed")}
+      </summary>
+      <MediaHelp variant="history" recovery={transcriptRecovery(item, summary)} />
+    </details>
+  );
+}
 
 export function TranscriptHistoryActions({
   item,
-  viewMode,
   onCopy,
   onDelete,
   isCopying,
@@ -58,29 +72,24 @@ export function TranscriptHistoryActions({
   copied,
 }: TranscriptHistoryCardProps) {
   const { t } = useI18n();
-  const grid = viewMode === "grid";
-  const size = grid && item.type !== "mic" ? "sm" : "md";
-  const className = grid && item.type === "mic" ? undefined : revealOnHover;
   return (
-    <>
-      <CopyActionButton
-        onClick={(event) => onCopy(event, item.id)}
-        disabled={isCopying}
-        copied={copied}
-        title={t("Copy transcript")}
-        ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
-        size={size}
-        className={className}
-      />
+    <div className="history-actions">
+      {(item.status !== "processing" || item.preview || item.content) && (
+        <CopyActionButton
+          onClick={(event) => onCopy(event, item.id)}
+          disabled={isCopying || isDeleting}
+          copied={copied}
+          title={t("Copy transcript")}
+          ariaLabel={t("Copy transcript {{title}}", { title: item.title })}
+        />
+      )}
       <DeleteActionButton
         onClick={(event) => onDelete(event, item.id)}
         disabled={isDeleting}
         loading={isDeleting}
         title={t("Delete transcript")}
         ariaLabel={t("Delete transcript {{title}}", { title: item.title })}
-        size={size}
-        className={className}
       />
-    </>
+    </div>
   );
 }

@@ -34,6 +34,23 @@ def full_reprocess_metadata(meeting: Mapping[str, Any]) -> dict[str, Any]:
     return metadata if isinstance(metadata, dict) and metadata.get("reprocessKind") == "full_transcript" else {}
 
 
+def frozen_meeting_model(meeting: Mapping[str, Any], *, provider: str | None = None) -> str | None:
+    """Resolve the model for this attempt, including a proposed provider on retry."""
+    current = str(meeting.get("finalProvider") or "").strip().lower()
+    selected = provider or current
+    reprocess = full_reprocess_metadata(meeting)
+    if reprocess:
+        # A new full transcription owns its own choice, even for an originally local recording.
+        return str(reprocess.get("reprocessFinalModel") or "").strip() if selected == current else None
+    metadata = meeting.get("captureMetadata")
+    if selected == "onnx_local" and isinstance(metadata, dict):
+        model = metadata.get("initialOnnxModel")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    # Older recordings and all initial cloud jobs keep their existing resolution.
+    return None
+
+
 def retained_mix_source(asset: Mapping[str, Any]) -> str | None:
     """Return the input represented by the one timeline-aligned mono stream."""
     manifest = asset.get("trackManifest")

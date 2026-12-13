@@ -26,6 +26,7 @@ from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 
+from src import cohere_model as cohere
 from src.onnx_stt import is_onnx_available, start_model_preload, transcribe_audio_bytes
 
 # A completed chunk is cut in the quietest window of its tail so no word is split.
@@ -70,7 +71,7 @@ class _OnnxRecognition(STTService):
         *,
         model_name: str,
         language: str | None = "auto",
-        quantization: str = "int8",
+        quantization: str | None = None,
         **kwargs,
     ):
         if not is_onnx_available():
@@ -86,8 +87,8 @@ class _OnnxRecognition(STTService):
         )
         self._model_name = model_name
         self._language = resolved_language
-        self._quantization = quantization
-        logger.info("{} initialized (model={}, quantization={})", type(self).__name__, model_name, quantization)
+        self._quantization = quantization or cohere.default_quantization(model_name)
+        logger.info("{} initialized (model={}, quantization={})", type(self).__name__, model_name, self._quantization)
 
     @property
     def _local_settings(self) -> dict[str, str]:
@@ -136,7 +137,7 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
         *,
         model_name: str,
         language: str | None = "auto",
-        quantization: str = "int8",
+        quantization: str | None = None,
         sample_rate: int = 16000,
         channels: int = 1,
         max_buffer_secs: int = 300,
@@ -246,6 +247,7 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
                     await self.set_language(frame.delta.language)
                 if is_given(frame.delta.model) and frame.delta.model:
                     self._model_name = str(frame.delta.model)
+                    self._quantization = cohere.default_quantization(self._model_name, self._quantization)
             return
         if isinstance(frame, STTMuteFrame):
             self._muted = frame.mute

@@ -118,6 +118,7 @@ async def test_azure_real_parts_obey_limits_and_merge_native_words_on_source_clo
     uploaded = []
     billed_ms = []
     progress = []
+    measurements = []
 
     async def provider(**kwargs):
         assert len(manifests) == 1  # Every boundary is fixed before the first request.
@@ -149,7 +150,12 @@ async def test_azure_real_parts_obey_limits_and_merge_native_words_on_source_clo
         }
 
     monkeypatch.setattr(azure_mai_stt, "transcribe_azure_mai_file", provider)
-    result = await transcribe_file(mp3_recording, model="MAI-Transcribe-2", on_progress=progress.append)
+    result = await transcribe_file(
+        mp3_recording,
+        model="MAI-Transcribe-2",
+        on_progress=progress.append,
+        on_part_progress=lambda completed, total, _eta: measurements.append((completed, total)),
+    )
     manifest = manifests[0]
     assert not manifest.passthrough
     assert len(uploaded) == len(manifest.parts) == result["_scriberChunkCount"]
@@ -165,6 +171,7 @@ async def test_azure_real_parts_obey_limits_and_merge_native_words_on_source_clo
     assert [(word["text"], word["startMs"], word["endMs"]) for word in merged["words"]] == source_words
     assert result["usage"]["seconds"] == pytest.approx(sum(billed_ms) / 1000)
     assert f"Transcribing part {len(uploaded)} of {len(uploaded)}..." in progress
+    assert measurements == [(i, len(uploaded)) for i in range(len(uploaded) + 1)]
     assert all(not path.exists() and not path.parent.exists() for path in uploaded)
     assert mp3_recording.read_bytes() == original
 

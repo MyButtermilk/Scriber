@@ -5,7 +5,14 @@ export interface PodcastSearchResult {
   feedUrl: string;
 }
 
+export interface PodcastRuleSet {
+  include: string[];
+  exclude: string[];
+  maxDurationMinutes: number | null;
+}
+
 export interface PodcastSubscription {
+  rules?: PodcastRuleSet | null;
   id: string;
   title: string;
   author: string;
@@ -45,6 +52,8 @@ export type PodcastEpisodeStatus =
 
 export interface PodcastEpisode {
   id: string;
+  subscriptionId?: string;
+  mediaVersion?: string;
   title: string;
   description: string;
   publishedAt: string;
@@ -71,12 +80,18 @@ export interface PodcastEpisodePage {
 
 export type PodcastEpisodeView = "all" | "unread";
 
+/** A title and optional filter across local subscriptions only. */
+export interface PodcastLibrarySearch {
+  query: string;
+  filter: "all" | "transcript" | "unread";
+}
+
 export const PODCAST_LIBRARY_KEY = ["/api/podcasts"] as const;
 export const PODCAST_EPISODES_KEY = "/api/podcasts/episodes";
 const PODCAST_ID = /^[0-9a-f]{32}$/;
 
-export function isPodcastIdentifier(value: string): boolean {
-  return PODCAST_ID.test(value);
+export function isPodcastIdentifier(value: unknown): value is string {
+  return typeof value === "string" && PODCAST_ID.test(value);
 }
 
 export const podcastStatusLabels: Record<PodcastEpisodeStatus, string> = {

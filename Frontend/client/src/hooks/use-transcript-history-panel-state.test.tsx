@@ -1,0 +1,37 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { useTranscriptHistoryPanelState } from "./use-transcript-history-panel-state";
+import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.setItem(TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY, "grid");
+  window.history.replaceState({ visit: 2 }, "", "/file?q=morning&view=list");
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  localStorage.removeItem(TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY);
+  window.history.replaceState(null, "", "/");
+});
+
+it("loads a bookmarked query immediately, debounces edits and clears the URL before opening another item", () => {
+  const storageRead = vi.spyOn(Storage.prototype, "getItem");
+  const { result } = renderHook(() => useTranscriptHistoryPanelState({ defaultViewMode: "grid" }));
+  expect(result.current.viewMode).toBe("list");
+  expect(result.current.debouncedSearch).toBe("morning");
+  expect(result.current.searchPending).toBe(false);
+  for (const text of ["x", "xy", "  xyz "]) act(() => result.current.setSearchValue(text));
+  expect(result.current.debouncedSearch).toBe("morning");
+  expect(result.current.searchPending).toBe(true);
+  act(() => vi.advanceTimersByTime(300));
+  expect(result.current.debouncedSearch).toBe("xyz");
+  expect(window.location.search).toContain("q=xyz");
+  expect(result.current.searchPending).toBe(false);
+  act(() => result.current.setSearchValue(""));
+  expect(result.current.debouncedSearch).toBe("");
+  expect(window.location.search).toBe("?view=list");
+  expect(window.history.state).toEqual({ visit: 2 });
+  expect(storageRead.mock.calls.filter(([key]) => key === TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY)).toHaveLength(1);
+});

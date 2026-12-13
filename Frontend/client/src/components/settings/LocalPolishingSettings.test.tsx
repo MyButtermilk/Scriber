@@ -138,4 +138,64 @@ describe("LocalPolishingSettings", () => {
     fireEvent.click(within(qadCard).getByRole("button", { name: "Cancel" }));
     expect(onCancel).toHaveBeenCalledWith("operation-17");
   });
+
+  it.each(["verifying", "cancelling"] as const)(
+    "shows only the current %s phase, never the download ETA or prior error",
+    (status) => {
+      renderSettings({
+        catalog: {
+          available: true,
+          models: [
+            {
+              variant: "qad_q4_0",
+              status,
+              progress: 100,
+              etaSeconds: 0,
+              message: "download_failed",
+              errorCode: "download_failed",
+            },
+          ],
+        },
+      });
+      expect(screen.queryByText(/min remaining/)).toBeNull();
+      expect(screen.queryByText("download_failed")).toBeNull();
+      expect(
+        screen.getByText(status === "verifying" ? "Verifying model files..." : "Canceling download..."),
+      ).toBeVisible();
+    },
+  );
+
+  it("explains an incomplete download without printing backend text or claiming a specific cause", () => {
+    renderSettings({
+      catalog: {
+        available: true,
+        models: [
+          { variant: "qad_q4_0", status: "error", message: "private/path?token=hidden", errorCode: "download_failed" },
+        ],
+      },
+    });
+    const warning = screen.getByRole("alert");
+    expect(warning).toHaveTextContent(/internet connection/i);
+    expect(warning).toHaveTextContent(/disk space/i);
+    expect(warning).not.toHaveTextContent(/private|hidden|download_failed/);
+    expect(screen.getByRole("button", { name: "Try download again" })).toBeEnabled();
+  });
+
+  it("keeps a failed runtime disabled until Scriber confirms readiness", () => {
+    renderSettings({
+      catalog: {
+        available: true,
+        models: [
+          {
+            variant: "qad_q4_0",
+            status: "ready",
+            installed: true,
+            runtimeReady: false,
+            runtimeError: "runtime_unavailable",
+          },
+        ],
+      },
+    });
+    expect(screen.getByRole("button", { name: "Use locally" })).toBeDisabled();
+  });
 });

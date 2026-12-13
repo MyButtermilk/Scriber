@@ -241,7 +241,7 @@ export function OutlookMeetingPicker({
 
       {showSavedCalendarWarning && (
         <div
-          className="mx-3 mt-3 flex items-start gap-2.5 rounded-xl border border-amber-300/60 bg-amber-500/10 px-3 py-2.5 text-amber-950 dark:text-amber-100"
+          className="mx-3 mt-3 flex items-start gap-2.5 rounded-xl border border-warning/35 bg-warning/10 px-3 py-2.5 text-warning"
           role="alert"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -261,7 +261,7 @@ export function OutlookMeetingPicker({
 
       {selectionNeedsReview && (
         <div
-          className="mx-3 mt-3 flex items-start gap-2.5 rounded-xl border border-amber-300/60 bg-amber-500/10 px-3 py-2.5 text-amber-950 dark:text-amber-100"
+          className="mx-3 mt-3 flex items-start gap-2.5 rounded-xl border border-warning/35 bg-warning/10 px-3 py-2.5 text-warning"
           role="alert"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -274,7 +274,7 @@ export function OutlookMeetingPicker({
             </p>
             <button
               type="button"
-              className="mt-1.5 text-[11px] font-semibold underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-700"
+              className="mt-1.5 text-[11px] font-semibold underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning"
               onClick={() => onSelect(null)}
             >
               {t("Continue without Outlook")}

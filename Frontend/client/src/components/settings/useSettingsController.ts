@@ -5,7 +5,9 @@ import {
   setGlobalHotkeyCaptureActive,
   setAutostartEnabled as setDesktopAutostartEnabled,
 } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchJsonWithTimeout, fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { ApiRequestError } from "@/lib/request-errors";
+import { modelDownloadHelp } from "@/lib/local-polishing-help";
 import type {
   DiarizationComponentStatus,
   LocalModelActionResponse,
@@ -16,6 +18,7 @@ import type {
 } from "@/lib/api-types";
 import {
   checkDesktopUpdate,
+  desktopUpdateInstallErrorMessage,
   installDesktopUpdate,
   openDesktopUpdateReleaseNotes,
   remindDesktopUpdateLater,
@@ -23,13 +26,13 @@ import {
   updateDesktopUpdateSettings,
 } from "@/lib/desktop-updates";
 import { normalizeOverlayVisualizerStyle } from "@/lib/visualizer-settings";
-import { LOCAL_POLISHING_MODEL_LABEL, mergeLocalPolishingProgress } from "@/lib/local-polishing";
+import { canUseLocalPolishing, mergeLocalPolishingProgress } from "@/lib/local-polishing";
+import { CleanupConfirmationMissing, SpeechConfirmationMissing } from "@/lib/settings-writer";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import {
   API_CREDENTIAL_SPEC_BY_ID,
   DEFAULT_AZURE_MAI_MODEL,
   canonicalCustomOpenRouterModelCode,
-  hasValue,
   hotkeyDisplayFromKeyboardEvent,
   isCanonicalCustomOpenRouterModelCode,
   localizedSettingsError,
@@ -40,6 +43,16 @@ import {
 } from "./settings-catalog";
 import { useSettingsState } from "./useSettingsState";
 import { toast } from "@/hooks/use-toast";
+
+async function confirmModelAction<T extends LocalModelActionResponse = LocalModelActionResponse>(
+  url: string,
+  init: RequestInit,
+  timeout = 30_000,
+) {
+  const result = await fetchJsonWithTimeout<T>(url, { ...init, credentials: "include" }, timeout);
+  if (result?.success !== true) throw new Error("Unconfirmed model action");
+  return result;
+}
 
 function useHotkeyCapture(
   active: boolean,
@@ -116,7 +129,7 @@ function useOptimisticSetting<T>(state: SettingsState, current: T, select: (valu
   );
 }
 
-type ModelSetting = "transcriptionModel" | "summarizationModel" | "postProcessingModel" | "postProcessingFallbackModel";
+type ModelSetting = "summarizationModel" | "postProcessingModel" | "postProcessingFallbackModel";
 
 function useModelSelection(
   state: SettingsState,
@@ -128,15 +141,12 @@ function useModelSelection(
   const save = useOptimisticSetting(state, state[setting], select);
   return useCallback(
     async (model: string) => {
-      const isTranscription = setting === "transcriptionModel";
-      const requirement = isTranscription
-        ? requiredCredentialForTranscriptionModel(model)
-        : requiredCredentialForLanguageModel(model);
+      const requirement = requiredCredentialForLanguageModel(model);
       if (!isCredentialReady(requirement)) {
         openCredentialDialog(requirement);
         return;
       }
-      await save(model, isTranscription ? transcriptionSettingsPatch(model) : { [setting]: model }, successMessage);
+      await save(model, { [setting]: model }, successMessage);
     },
     [isCredentialReady, openCredentialDialog, save, setting, successMessage],
   );
@@ -185,23 +195,14 @@ export function useSettingsController() {
     hotkeyCaptureRef,
     postProcessingHotkeyCaptureRef,
     meetingHotkeyCaptureRef,
-    setSavedKeys,
-    savedKeyResetTimersRef,
-    setCredentialReadyKeys,
+    beginCredentialSave,
     customSummarizationModelStore,
     setCustomSummarizationModelInvalid,
     customPostProcessingModelStore,
     setCustomPostProcessingModelInvalid,
     voiceprintLibraryOptIn,
     setVoiceprintLibraryOptIn,
-    postProcessingEngine,
-    setPostProcessingEngine,
     localPolishingVariant,
-    setLocalPolishingVariant,
-    overlayVisualizerStyle,
-    setOverlayVisualizerStyle,
-    setOverlayVisualizerStyleSaving,
-    overlayVisualizerStyleSavingRef,
     setAutostartEnabled,
     setAutostartAvailable,
     diagnosticLoggingEnabled,
@@ -221,8 +222,6 @@ export function useSettingsController() {
     setSegmentSpeechWithVad,
     segmentSpeechWithVadSaving,
     setSegmentSpeechWithVadSaving,
-    setIsMicDropdownOpen,
-    setIsLanguageDropdownOpen,
     setVoiceLibraryDeleteOpen,
     voiceLibraryDeletePending,
     setVoiceLibraryDeletePending,
@@ -240,8 +239,7 @@ export function useSettingsController() {
     setLocalPolishingCatalog,
     localPolishingActionInFlightRef,
     speakerProfilesQuery,
-    loadOnnxModels,
-    loadLocalPolishingModels,
+    loadModels,
     updateSettings,
     saveCustomVocabulary,
   } = state;
@@ -252,6 +250,29 @@ export function useSettingsController() {
       description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
       duration,
     });
+  }
+
+  function modelActionError(error: unknown, title: string, onnxDownload = false) {
+    // The local service can forward exceptions with signed URLs and paths.
+    // A missing acknowledgement does not tell us whether the action ran.
+    if (!(error instanceof ApiRequestError) || !error.httpStatus) {
+      toast({
+        title: t("Model action not confirmed"),
+        description: t("Check the model status before trying again."),
+        duration: 5000,
+      });
+      return;
+    }
+    const status = error.httpStatus;
+    const description =
+      status === 409
+        ? t("The model is busy. Wait for the current operation to finish before trying again.")
+        : onnxDownload && status === 500
+          ? modelDownloadHelp(error.message, t)
+          : t("Scriber could not complete the action (HTTP {{status}}). Check the model status before trying again.", {
+              status,
+            });
+    toast({ title, description, duration: 5000 });
   }
 
   function saved(description: string, duration = 2000) {
@@ -267,35 +288,28 @@ export function useSettingsController() {
   }
 
   const handleSaveApiKey = async (provider: string) => {
+    const spec = API_CREDENTIAL_SPEC_BY_ID[provider];
+    if (!spec) return;
+    const finish = beginCredentialSave(provider);
+    if (!finish) return;
     try {
-      const spec = API_CREDENTIAL_SPEC_BY_ID[provider];
-      const apiKeys: Record<string, string> = {};
-      if (spec) {
-        apiKeys[spec.apiKeyField] = apiKeyValues[provider] || "";
-        if (provider === "Azure") {
-          apiKeys.azureMaiRegion = azureMaiRegion || "northeurope";
-          apiKeys.azureMaiModel = azureMaiModel || DEFAULT_AZURE_MAI_MODEL;
-        }
+      const apiKeys: Record<string, string> = { [spec.apiKeyField]: apiKeyValues[provider] || "" };
+      if (provider === "Azure") {
+        apiKeys.azureMaiRegion = azureMaiRegion || "northeurope";
+        apiKeys.azureMaiModel = azureMaiModel || DEFAULT_AZURE_MAI_MODEL;
       }
       await updateSettings({
         apiKeys,
         ...(provider === "Soniox" ? { sonioxRegion } : {}),
       });
-      const credentialReady = Boolean(
-        spec && hasValue(apiKeyValues[provider]) && (provider !== "Azure" || hasValue(azureMaiRegion || "northeurope")),
-      );
-      setCredentialReadyKeys((prev) => ({ ...prev, [provider]: credentialReady }));
-      setSavedKeys((prev) => ({ ...prev, [provider]: credentialReady }));
-      saved(t("{{provider}} settings updated.", { provider }));
-      const previousResetTimer = savedKeyResetTimersRef.current.get(provider);
-      if (previousResetTimer !== undefined) window.clearTimeout(previousResetTimer);
-      const resetTimer = window.setTimeout(() => {
-        setSavedKeys((prev) => ({ ...prev, [provider]: false }));
-        savedKeyResetTimersRef.current.delete(provider);
-      }, 2000);
-      savedKeyResetTimersRef.current.set(provider, resetTimer);
-    } catch (e) {
-      settingsError(e);
+      if (finish(true)) saved(t("{{provider}} settings updated.", { provider }));
+    } catch {
+      if (finish(false))
+        toast({
+          title: t("Credential not confirmed"),
+          description: t("Your entry is still here. Check the Scriber connection, then save again."),
+          duration: 5000,
+        });
     }
   };
 
@@ -309,11 +323,7 @@ export function useSettingsController() {
   useHotkeyCapture(isRecordingMeetingHotkey, setIsRecordingMeetingHotkey, setMeetingHotkey, meetingHotkeyCaptureRef);
 
   const saveMicrophone = useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId);
-  const handleMicDeviceSelectFromDropdown = async (deviceId: string) => {
-    if (await saveMicrophone(deviceId, { micDevice: deviceId })) {
-      window.setTimeout(() => setIsMicDropdownOpen(false), 500);
-    }
-  };
+  const handleMicDeviceSelectFromDropdown = (deviceId: string) => saveMicrophone(deviceId, { micDevice: deviceId });
 
   const saveFavorite = useOptimisticSetting(state, state.favoriteMic, state.setFavoriteMic);
   const handleSetFavoriteMic = async (deviceId: string) => {
@@ -329,47 +339,71 @@ export function useSettingsController() {
     }
   };
 
-  const handleTranscriptionModelChange = useModelSelection(state, "transcriptionModel", state.setTranscriptionModel);
+  const { isCredentialReady, openCredentialDialog } = state;
+  const providerPending = state.speechPhase === "saving" || state.speechPhase === "checking";
+  const handleTranscriptionModelChange = useCallback(
+    async (provider: string) => {
+      const requirement = requiredCredentialForTranscriptionModel(provider);
+      if (!isCredentialReady(requirement)) return openCredentialDialog(requirement);
+      if (provider === "onnx_local" && providerPending) return;
+      try {
+        await updateSettings(transcriptionSettingsPatch(provider));
+      } catch (error) {
+        if (error instanceof SpeechConfirmationMissing) return;
+        toast({
+          title: t("Save failed"),
+          description: localizedSettingsError(error, "The requested settings action failed.", locale, t),
+          duration: 4000,
+        });
+      }
+    },
+    [isCredentialReady, openCredentialDialog, providerPending, updateSettings, locale, t],
+  );
 
   const saveLanguage = useOptimisticSetting(state, state.language, state.setLanguage);
   const handleLanguageChange = (language: string) => saveLanguage(language, { language });
-  const handleLanguageSelectFromDropdown = async (value: string) => {
-    if (await handleLanguageChange(value)) window.setTimeout(() => setIsLanguageDropdownOpen(false), 500);
-  };
 
-  const handleOnnxModelChange = async (value: string) => {
-    const previousModel = onnxModel;
-    const previousQuantization = onnxQuantization;
-    setOnnxModel(value);
+  function refreshMeetingProfiles() {
+    // The local final-pass option follows the installed model, even if a
+    // download or deletion completed while its WebSocket was disconnected.
+    void queryClient.invalidateQueries({ queryKey: ["/api/meeting-profiles"] });
+  }
+
+  const saveOnnxSelection = async (model: string, quantization: string) => {
+    const modelChanged = model !== onnxModel;
+    const precisionChanged = quantization !== onnxQuantization;
+    if (state.onnxSelectionPending || !quantization || (!modelChanged && !precisionChanged)) return;
+    // Installation status belongs to a model/quantization pair. While saving
+    // and refreshing, never offer actions on the previous precision's files.
+    state.setOnnxSelectionPending(true);
+    setOnnxModel(model);
+    setOnnxQuantization(quantization);
     try {
-      const selected = onnxModels.find((m) => m.id === value);
-      const supported = selected?.supportedQuantizations || ["int8", "fp32"];
-      if (!supported.includes(onnxQuantization)) {
-        const nextQuant = supported[0];
-        setOnnxQuantization(nextQuant);
-        await updateSettings({ onnxModel: value, onnxQuantization: nextQuant });
-      } else {
-        await updateSettings({ onnxModel: value });
-      }
-      saved(t("Local model selection updated."));
+      await updateSettings({
+        ...(modelChanged && { onnxModel: model }),
+        ...(precisionChanged && { onnxQuantization: quantization }),
+      });
+      if (precisionChanged) await loadModels("providers", "changed");
+      saved(modelChanged ? t("Local model selection updated.") : t("Quantization updated."));
     } catch (e) {
-      setOnnxModel(previousModel);
-      setOnnxQuantization(previousQuantization);
+      setOnnxModel(onnxModel);
+      setOnnxQuantization(onnxQuantization);
       settingsError(e);
+    } finally {
+      refreshMeetingProfiles();
+      state.setOnnxSelectionPending(false);
     }
   };
 
-  const handleOnnxQuantizationChange = async (value: string) => {
-    const previousValue = onnxQuantization;
-    setOnnxQuantization(value);
-    try {
-      await updateSettings({ onnxQuantization: value });
-      await loadOnnxModels();
-      saved(t("Quantization updated."));
-    } catch (e) {
-      setOnnxQuantization(previousValue);
-      settingsError(e);
-    }
+  const handleOnnxModelChange = (value: string) => {
+    const selected = onnxModels.find((m) => m.id === value);
+    if (!selected) return;
+    const supported = selected.supportedQuantizations || ["int8", "fp32"];
+    return saveOnnxSelection(value, supported.includes(onnxQuantization) ? onnxQuantization : supported[0]);
+  };
+
+  const handleOnnxQuantizationChange = (value: string) => {
+    if (state.supportedQuantizations.includes(value)) return saveOnnxSelection(onnxModel, value);
   };
 
   const handleOnnxDownload = async (modelId: string) => {
@@ -381,66 +415,65 @@ export function useSettingsController() {
       ),
     );
     try {
-      const res = await fetchWithTimeout(
+      await confirmModelAction(
         apiUrl("/api/onnx/download"),
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ modelId, quantization: onnxQuantization }),
-          credentials: "include",
         },
         2 * 60 * 60_000,
       );
-      const data = (await res.json().catch(() => ({}))) as LocalModelActionResponse;
-      if (!res.ok || data?.success === false) {
-        throw new Error(data?.message || "Download failed");
+      // The visible status badge already announces readiness. Keep the
+      // activation button unobstructed on a small screen.
+      const panel = document.getElementById("setting-onnx");
+      const bounds = panel?.getBoundingClientRect();
+      if (panel?.dataset.modelId !== modelId || !bounds || bounds.bottom <= 0 || bounds.top >= window.innerHeight) {
+        toast({
+          title: t("Download finished"),
+          description: t("Model downloaded successfully."),
+          duration: 2000,
+        });
       }
-      toast({
-        title: t("Download finished"),
-        description: t("Model downloaded successfully."),
-        duration: 2000,
-      });
     } catch (e) {
-      settingsError(e, t("Download failed"));
+      modelActionError(e, t("Download failed"), true);
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
-      await loadOnnxModels();
+      refreshMeetingProfiles();
+      await loadModels("providers", "changed");
     }
   };
 
   const handleOnnxDelete = async (modelId: string) => {
     if (!modelId || onnxModelActionInFlightRef.current.has(modelId)) return;
     onnxModelActionInFlightRef.current.add(modelId);
+    state.setOnnxSelectionPending(true);
     try {
-      const res = await fetchWithTimeout(
+      await confirmModelAction(
         apiUrl(`/api/onnx/models/${encodeURIComponent(modelId)}?quantization=${encodeURIComponent(onnxQuantization)}`),
-        {
-          method: "DELETE",
-          credentials: "include",
-        },
-        30_000,
+        { method: "DELETE" },
       );
-      const data = (await res.json().catch(() => ({}))) as LocalModelActionResponse;
-      if (!res.ok || data?.success === false) {
-        throw new Error(data?.message || "Delete failed");
-      }
       toast({
         title: t("Deleted"),
         description: t("Model removed from cache."),
         duration: 2000,
       });
-      await loadOnnxModels();
     } catch (e) {
-      settingsError(e, t("Delete failed"));
+      modelActionError(e, t("Delete failed"));
     } finally {
       onnxModelActionInFlightRef.current.delete(modelId);
+      refreshMeetingProfiles();
+      await loadModels("providers", "changed");
+      state.setOnnxSelectionPending(false);
     }
   };
 
-  const handlePostProcessingEngineChange = async (engine: PostProcessingEngine) => {
+  const handlePostProcessingEngineChange = async (engine: PostProcessingEngine, variant?: LocalPolishingVariant) => {
     if (engine === "local") {
-      const selected = localPolishingCatalog?.models.find((model) => model.variant === localPolishingVariant);
-      if (selected?.status !== "ready") {
+      const selected = localPolishingCatalog?.models.find(
+        (model) => model.variant === (variant ?? localPolishingVariant),
+      );
+      if (!canUseLocalPolishing(selected)) {
         toast({
           title: t("Local model not ready"),
           description: t("Install a local model, then choose Use locally."),
@@ -449,21 +482,16 @@ export function useSettingsController() {
         return;
       }
     }
-    const previous = postProcessingEngine;
-    setPostProcessingEngine(engine);
     try {
-      await updateSettings({ postProcessingEngine: engine });
-      toast({
-        title: t("Saved"),
-        description:
-          engine === "local"
-            ? t("Live cleanup now runs on this device.")
-            : t("Live cleanup now uses the selected cloud model."),
-        duration: 2000,
-      });
+      await updateSettings({ postProcessingEngine: engine, ...(variant ? { localPolishingVariant: variant } : {}) });
+      if (engine === "local") void loadModels("cleanup", "changed");
+      saved(
+        engine === "local"
+          ? t("Live cleanup now runs on this device.")
+          : t("Live cleanup now uses the selected cloud model."),
+      );
     } catch (error) {
-      setPostProcessingEngine(previous);
-      settingsError(error);
+      if (!(error instanceof CleanupConfirmationMissing)) settingsError(error, t("Cleanup setting unchanged"));
     }
   };
 
@@ -475,34 +503,27 @@ export function useSettingsController() {
       mergeLocalPolishingProgress(current, { variant, status: "downloading", progress: 0 }),
     );
     try {
-      const response = await fetchWithTimeout(
+      const payload = await confirmModelAction<LocalPolishingOperationResponse>(
         apiUrl(`/api/local-polishing/models/${encodeURIComponent(variant)}/install`),
-        { method: "POST", credentials: "include" },
-        30_000,
+        { method: "POST" },
       );
-      const payload = (await response.json().catch(() => ({}))) as LocalPolishingOperationResponse;
-      if (!response.ok || payload.success === false) {
-        throw new Error(payload.message || `${response.status}: ${response.statusText}`);
-      }
-      if (payload.operationId) {
-        setLocalPolishingCatalog((current) =>
-          mergeLocalPolishingProgress(current, {
-            variant,
-            status: payload.status || "downloading",
-            operationId: payload.operationId,
-          }),
-        );
-      }
+      setLocalPolishingCatalog((current) => {
+        const model = current?.models.find((item) => item.variant === variant);
+        // A broadcast can already have completed the install before the POST returns.
+        if (model?.status !== "downloading" || model.operationId) return current;
+        return mergeLocalPolishingProgress(current, { ...payload, variant, status: payload.status || "downloading" });
+      });
+      if (payload.status !== "downloading" && payload.status !== "verifying") return;
       toast({
         title: t("Download started"),
         description: t("The model will stay inactive until you choose Use locally."),
         duration: 3000,
       });
     } catch (error) {
-      settingsError(error, t("Download failed"), 5000);
+      modelActionError(error, t("Download failed"));
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
-      await loadLocalPolishingModels();
+      await loadModels("cleanup", "changed");
     }
   };
 
@@ -510,71 +531,44 @@ export function useSettingsController() {
     const actionKey = `cancel:${operationId}`;
     if (!operationId || localPolishingActionInFlightRef.current.has(actionKey)) return;
     localPolishingActionInFlightRef.current.add(actionKey);
+    setLocalPolishingCatalog((current) => {
+      const model = current?.models.find((item) => item.operationId === operationId);
+      return model ? mergeLocalPolishingProgress(current, { ...model, status: "cancelling" }) : current;
+    });
     try {
-      const response = await fetchWithTimeout(
+      const payload = await confirmModelAction<LocalPolishingOperationResponse>(
         apiUrl(`/api/local-polishing/model-operations/${encodeURIComponent(operationId)}`),
-        { method: "DELETE", credentials: "include" },
-        30_000,
+        { method: "DELETE" },
       );
-      const payload = (await response.json().catch(() => ({}))) as LocalPolishingOperationResponse;
-      if (!response.ok || payload.success === false) {
-        throw new Error(payload.message || `${response.status}: ${response.statusText}`);
-      }
       toast({
         title: payload.status === "cancelled" ? t("Download canceled") : t("Cancellation requested"),
         duration: 2500,
       });
     } catch (error) {
-      settingsError(error, t("Cancel failed"));
+      modelActionError(error, t("Cancel failed"));
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
-      await loadLocalPolishingModels();
+      await loadModels("cleanup", "changed");
     }
   };
 
-  const handleLocalPolishingUse = async (variant: LocalPolishingVariant) => {
-    const model = localPolishingCatalog?.models.find((candidate) => candidate.variant === variant);
-    if (model?.status !== "ready") return;
-    const previousEngine = postProcessingEngine;
-    const previousVariant = localPolishingVariant;
-    setPostProcessingEngine("local");
-    setLocalPolishingVariant(variant);
-    try {
-      await updateSettings({ postProcessingEngine: "local", localPolishingVariant: variant });
-      toast({
-        title: t("Local cleanup selected"),
-        description: t("New post-processed dictations will use {{model}} on this device.", {
-          model: LOCAL_POLISHING_MODEL_LABEL,
-        }),
-        duration: 3000,
-      });
-    } catch (error) {
-      setPostProcessingEngine(previousEngine);
-      setLocalPolishingVariant(previousVariant);
-      settingsError(error);
-    }
-  };
+  const handleLocalPolishingUse = (variant: LocalPolishingVariant) =>
+    handlePostProcessingEngineChange("local", variant);
 
   const handleLocalPolishingRemove = async (variant: LocalPolishingVariant) => {
     const actionKey = `remove:${variant}`;
     if (localPolishingActionInFlightRef.current.has(actionKey)) return;
     localPolishingActionInFlightRef.current.add(actionKey);
     try {
-      const response = await fetchWithTimeout(
-        apiUrl(`/api/local-polishing/models/${encodeURIComponent(variant)}`),
-        { method: "DELETE", credentials: "include" },
-        30_000,
-      );
-      const payload = (await response.json().catch(() => ({}))) as LocalPolishingOperationResponse;
-      if (!response.ok || payload.success === false) {
-        throw new Error(payload.message || `${response.status}: ${response.statusText}`);
-      }
+      await confirmModelAction(apiUrl(`/api/local-polishing/models/${encodeURIComponent(variant)}`), {
+        method: "DELETE",
+      });
       toast({ title: t("Local model removed"), duration: 2500 });
     } catch (error) {
-      settingsError(error, t("Delete failed"), 4500);
+      modelActionError(error, t("Delete failed"));
     } finally {
       localPolishingActionInFlightRef.current.delete(actionKey);
-      await loadLocalPolishingModels();
+      await loadModels("cleanup", "changed");
     }
   };
 
@@ -659,47 +653,57 @@ export function useSettingsController() {
     }
   };
 
+  const previewRequest = useRef<AbortController | null>(null);
   const stopSpeakerPreview = useCallback(() => {
+    previewRequest.current?.abort();
+    previewRequest.current = null;
     const audio = speakerPreviewAudioRef.current;
     if (audio) {
       audio.pause();
       if (audio.src.startsWith("blob:")) URL.revokeObjectURL(audio.src);
       audio.removeAttribute("src");
       audio.load();
+      speakerPreviewAudioRef.current = null;
     }
-    speakerPreviewAudioRef.current = null;
     setPlayingSpeakerProfileId("");
   }, [setPlayingSpeakerProfileId, speakerPreviewAudioRef]);
 
-  useEffect(() => stopSpeakerPreview, [stopSpeakerPreview]);
+  useEffect(() => {
+    if (state.activeSettingsSection === "meetings") return stopSpeakerPreview;
+  }, [state.activeSettingsSection, stopSpeakerPreview]);
 
   const toggleSpeakerPreview = async (profileId: string) => {
-    if (playingSpeakerProfileId === profileId) {
-      stopSpeakerPreview();
-      return;
-    }
     stopSpeakerPreview();
-    const refreshed = await speakerProfilesQuery.refetch();
-    const current = refreshed.data?.items.find((item) => item.id === profileId);
-    if (!current?.preview) {
-      toast({
-        title: t("Voice sample is unavailable"),
-        description: t("A reference sample will be saved after this voice is heard again."),
-        variant: "destructive",
-      });
-      return;
-    }
+    if (playingSpeakerProfileId === profileId) return;
+    const request = new AbortController();
+    const { signal } = request;
+    previewRequest.current = request;
+    setPlayingSpeakerProfileId(profileId);
     try {
-      const response = await fetchWithTimeout(apiUrl(current.preview.url), { credentials: "include" }, 10_000);
+      const refreshed = await speakerProfilesQuery.refetch();
+      if (signal.aborted) return;
+      const preview = refreshed.data?.items.find((item) => item.id === profileId)?.preview;
+      if (!preview) {
+        stopSpeakerPreview();
+        toast({
+          title: t("Voice sample is unavailable"),
+          description: t("A reference sample will be saved after this voice is heard again."),
+          variant: "destructive",
+        });
+        return;
+      }
+      const response = await fetchWithTimeout(apiUrl(preview.url), { credentials: "include", signal }, 10_000);
       if (!response.ok) throw new Error(`Voice sample unavailable (${response.status})`);
-      const objectUrl = URL.createObjectURL(await response.blob());
-      const audio = new Audio(objectUrl);
+      const blob = await response.blob();
+      if (signal.aborted) return;
+      const audio = new Audio();
       speakerPreviewAudioRef.current = audio;
-      audio.addEventListener("ended", stopSpeakerPreview, { once: true });
-      audio.addEventListener("error", stopSpeakerPreview, { once: true });
-      setPlayingSpeakerProfileId(profileId);
-      void audio.play().catch(() => stopSpeakerPreview());
+      audio.src = URL.createObjectURL(blob);
+      audio.addEventListener("ended", stopSpeakerPreview, { once: true, signal });
+      audio.addEventListener("error", stopSpeakerPreview, { once: true, signal });
+      await audio.play();
     } catch {
+      if (signal.aborted) return;
       stopSpeakerPreview();
       toast({
         title: t("Voice sample is unavailable"),
@@ -738,10 +742,14 @@ export function useSettingsController() {
     }
   };
 
-  const savePostProcessing = useOptimisticSetting(state, state.postProcessingEnabled, state.setPostProcessingEnabled);
   const handlePostProcessingEnabledChange = async (enabled: boolean) => {
-    const message = enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled.");
-    if (await savePostProcessing(enabled, { postProcessingEnabled: enabled }, message)) await refreshHotkeys();
+    try {
+      await updateSettings({ postProcessingEnabled: enabled });
+      saved(enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled."));
+      await refreshHotkeys();
+    } catch (error) {
+      if (!(error instanceof CleanupConfirmationMissing)) settingsError(error, t("Cleanup setting unchanged"));
+    }
   };
 
   const handleRemoteDesktopHotkeysChange = async (enabled: boolean) => {
@@ -845,7 +853,6 @@ export function useSettingsController() {
       });
     } catch (error: any) {
       settingsError(error, t("Meeting settings could not be saved"), 5000);
-      throw error;
     }
   };
 
@@ -860,8 +867,15 @@ export function useSettingsController() {
   }, [setDiarizationComponent]);
 
   useEffect(() => {
+    if (state.activeSettingsSection !== "meetings" || !state.settingsLoaded || state.settingsError) return;
     void refreshDiarizationComponent().catch(() => setDiarizationComponent(null));
-  }, [refreshDiarizationComponent, setDiarizationComponent]);
+  }, [
+    refreshDiarizationComponent,
+    setDiarizationComponent,
+    state.activeSettingsSection,
+    state.settingsLoaded,
+    state.settingsError,
+  ]);
 
   const installDiarizationComponent = async () => {
     setDiarizationComponentPending(true);
@@ -918,25 +932,16 @@ export function useSettingsController() {
     if (!success && postProcessingPromptStore.get() === postProcessingPrompt) postProcessingPromptStore.set(previous);
   };
 
-  const handleOverlayVisualizerStyleChange = async (value: string) => {
+  const saveOverlayStyle = useOptimisticSetting(state, state.overlayVisualizerStyle, state.setOverlayVisualizerStyle);
+  const handleOverlayVisualizerStyleChange = (value: string) => {
     const style = normalizeOverlayVisualizerStyle(value);
-    if (overlayVisualizerStyleSavingRef.current || style === overlayVisualizerStyle) {
-      return;
-    }
-    const previousStyle = overlayVisualizerStyle;
-    overlayVisualizerStyleSavingRef.current = true;
-    setOverlayVisualizerStyleSaving(true);
-    setOverlayVisualizerStyle(style);
-    try {
-      const updatedSettings = await updateSettings({ overlayVisualizerStyle: style });
-      setOverlayVisualizerStyle(normalizeOverlayVisualizerStyle(updatedSettings.overlayVisualizerStyle));
-    } catch (e) {
-      setOverlayVisualizerStyle(previousStyle);
-      settingsError(e);
-    } finally {
-      overlayVisualizerStyleSavingRef.current = false;
-      setOverlayVisualizerStyleSaving(false);
-    }
+    if (value && style !== state.overlayVisualizerStyle)
+      void saveOverlayStyle(style, { overlayVisualizerStyle: style });
+  };
+
+  const saveBarCount = useOptimisticSetting(state, state.visualizerBarCount, state.setVisualizerBarCount);
+  const handleVisualizerBarCountChange = (count: number) => {
+    if (count !== state.visualizerBarCount) void saveBarCount(count, { visualizerBarCount: count });
   };
 
   const handleDiagnosticLoggingChange = async (enabled: boolean) => {
@@ -976,7 +981,12 @@ export function useSettingsController() {
       const status = await checkDesktopUpdate();
       setDesktopUpdate(status);
       toast({
-        title: status.available ? t("Update available") : t("Update check finished"),
+        title:
+          status.phase === "error"
+            ? t("Update check failed")
+            : status.available
+              ? t("Update available")
+              : t("Update check finished"),
         description: t(status.message, status.messageValues),
         duration: 3500,
       });
@@ -1001,25 +1011,28 @@ export function useSettingsController() {
 
   const handleInstallDesktopUpdate = async () => {
     setIsInstallingDesktopUpdate(true);
+    setDesktopUpdateProgress(null);
     try {
       const status = await installDesktopUpdate((progress) => {
         setDesktopUpdateProgress(progress);
       });
       setDesktopUpdate(status);
     } catch (e) {
-      const message = localizedSettingsError(e, "The requested settings action failed.", locale, t);
+      const message = desktopUpdateInstallErrorMessage(e);
       setDesktopUpdate((prev) => ({
         ...prev,
-        phase: "error",
-        message: "Update installation failed.",
+        phase: prev.available ? "available" : "error",
+        message,
+        messageValues: undefined,
       }));
       toast({
         title: t("Update failed"),
-        description: message,
+        description: t(message),
         duration: 5000,
       });
     } finally {
       setIsInstallingDesktopUpdate(false);
+      setDesktopUpdateProgress(null);
     }
   };
 
@@ -1108,9 +1121,9 @@ export function useSettingsController() {
     handleSaveApiKey,
     handleMicDeviceSelectFromDropdown,
     handleSetFavoriteMic,
+    providerPending,
     handleTranscriptionModelChange,
     handleLanguageChange,
-    handleLanguageSelectFromDropdown,
     handleOnnxModelChange,
     handleOnnxQuantizationChange,
     handleOnnxDownload,
@@ -1142,6 +1155,7 @@ export function useSettingsController() {
     handleCustomVocabBlur,
     handleSummarizationPromptBlur,
     handleOverlayVisualizerStyleChange,
+    handleVisualizerBarCountChange,
     handleDiagnosticLoggingChange,
     handleAutostartChange,
     handleCheckDesktopUpdate,

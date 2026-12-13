@@ -3404,7 +3404,7 @@ async def test_completed_youtube_detail_persists_probed_duration(
         ):
             rec = await ctl.start_youtube_transcription(
                 {
-                    "url": "https://youtube.com/watch?v=durationtest",
+                    "url": "https://youtube.com/watch?v=durTest_a01",
                     "duration": "--:--",
                     "preferCaptions": False,
                 }
@@ -3571,6 +3571,60 @@ def test_live_record_start_exposes_wall_clock_attempt_start() -> None:
     assert rec.processing_started_at
     assert datetime.fromisoformat(rec.processing_started_at)
     assert rec.to_public(include_content=False)["processingStartedAt"] == rec.processing_started_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_record", [True, False])
+async def test_history_update_deletion_identifies_the_record_even_during_throttling(
+    isolated_youtube_database, same_record
+) -> None:
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    ctl._history_broadcast_interval = 10.0
+    ctl._history_broadcast_last = time.monotonic()
+    removed = TranscriptRecord(
+        id="deleted-mic",
+        title="Private",
+        date="Today",
+        duration="00:04",
+        status="completed",
+        type="mic",
+        language="de",
+        step="Private detail",
+    )
+    pending = (
+        removed
+        if same_record
+        else TranscriptRecord(
+            id="separate",
+            title="Another",
+            date="Today",
+            duration="00:01",
+            status="processing",
+            type="file",
+            language="de",
+        )
+    )
+    with patch.object(ctl, "broadcast", new=AsyncMock()) as broadcast:
+        try:
+            await ctl._broadcast_history_updated(record=pending, reason="progress")
+            await ctl._broadcast_history_updated(record=removed, reason="deleted")
+            broadcast.assert_awaited_once()
+            assert broadcast.await_args.args[0] == {
+                "apiVersion": "1",
+                "type": "history_updated",
+                "reason": "deleted",
+                "transcriptId": "deleted-mic",
+                "transcriptType": "mic",
+            }
+            if same_record:
+                assert ctl._history_broadcast_pending_payload is None
+                assert ctl._history_broadcast_handle is None
+            else:
+                await ctl._broadcast_history_updated(force=True)
+                assert broadcast.await_args.args[0]["transcriptId"] == pending.id
+        finally:
+            if ctl._history_broadcast_handle is not None:
+                ctl._history_broadcast_handle.cancel()
 
 
 @pytest.mark.asyncio
@@ -4786,7 +4840,7 @@ def _completed_record(*, transcript_type: str, tmp_path) -> TranscriptRecord:
         type=transcript_type,
         language="auto",
         step="Queued",
-        source_url="https://youtube.com/watch?v=summaryfailure" if transcript_type == "youtube" else "",
+        source_url="https://youtube.com/watch?v=sumFail_b02" if transcript_type == "youtube" else "",
         created_at=now.isoformat(),
         updated_at=now.isoformat(),
         _youtube_prefer_captions=False if transcript_type == "youtube" else None,
@@ -4860,9 +4914,53 @@ async def test_youtube_captions_skip_audio_download_and_stt_provider(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cohere_planned", [False, True], ids=["installed-parakeet", "missing-cohere"])
+async def test_youtube_audio_fallback_checks_frozen_local_model_after_settings_change(
+    monkeypatch, isolated_youtube_database, cohere_planned
+):
+    from src import cohere_model, onnx_stt
+
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    rec = _completed_record(transcript_type="youtube", tmp_path=isolated_youtube_database)
+    rec._youtube_prefer_captions = True
+    planned = cohere_model.MODEL_ID if cohere_planned else onnx_stt.DEFAULT_MODEL
+    selected = onnx_stt.DEFAULT_MODEL if cohere_planned else cohere_model.MODEL_ID
+    monkeypatch.setattr(Config, "ONNX_MODEL", planned)
+    monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+    monkeypatch.setattr(onnx_stt, "is_model_downloaded", lambda model: model == onnx_stt.DEFAULT_MODEL)
+    route = ctl._freeze_background_provider_route(workload="youtube", provider="onnx_local", language=rec.language)
+    ctl._scheduled_frozen_routes[rec.id] = route
+
+    async def no_captions(*_args, **_kwargs):
+        monkeypatch.setattr(Config, "ONNX_MODEL", selected)
+        return None
+
+    audio = AsyncMock(side_effect=YouTubeDownloadError("Synthetic download failure"))
+    monkeypatch.setattr(web_api, "download_youtube_transcript", no_captions)
+    monkeypatch.setattr(ctl, "_youtube_audio_source", audio)
+    try:
+        if cohere_planned:
+            with pytest.raises(RuntimeError) as error:
+                await ctl._run_youtube_transcription(rec, provider=route.provider)
+            assert str(error.value) == cohere_model.MISSING_ERROR
+            audio.assert_not_awaited()
+        else:
+            await ctl._run_youtube_transcription(rec, provider=route.provider)
+            audio.assert_awaited_once()
+            assert rec._youtube_stt_provider_used == "onnx_local"
+        assert route.model == planned
+        assert route.model != Config.ONNX_MODEL
+    finally:
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=0.5)
+        ctl.shutdown()
+        ctl.close_persistence_stores()
+
+
+@pytest.mark.asyncio
 async def test_youtube_audio_status_is_truthful_before_bytes_and_during_403_retry(
     monkeypatch,
     tmp_path,
+    isolated_youtube_database,
 ):
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._downloads_dir = tmp_path / "downloads"
@@ -4908,11 +5006,11 @@ async def test_youtube_audio_status_is_truthful_before_bytes_and_during_403_retr
     ):
         await ctl._run_youtube_transcription(rec, provider="soniox")
 
-    assert observed_steps[:3] == [
-        "Preparing audio download...",
+    assert observed_steps[:2] == [
         "Preparing audio download...",
         "Retrying audio download in 2s (1/3)",
     ]
+    assert observed_steps.count("Preparing audio download...") == 1
     assert "Downloading audio..." not in observed_steps
     assert rec.status == "failed"
     assert rec.step == "Failed"
@@ -5047,7 +5145,8 @@ async def test_file_transcription_empty_provider_result_fails_job(monkeypatch, t
 
     assert rec.status == "failed"
     assert rec.step == "Failed"
-    assert "provider returned no transcript text" in rec.content
+    assert rec.content_text() == ""
+    assert "provider returned no transcript text" in rec.media_error
     assert save_mock.await_count >= 1
     assert broadcast_mock.await_count >= 1
     assert file_path.exists(), "source files outside Scriber's upload workspace must never be deleted"
@@ -5189,7 +5288,8 @@ async def test_youtube_transcription_empty_provider_result_fails_job(monkeypatch
 
     assert rec.status == "failed"
     assert rec.step == "Failed"
-    assert "provider returned no transcript text" in rec.content
+    assert rec.content_text() == ""
+    assert "provider returned no transcript text" in rec.media_error
     assert save_mock.await_count >= 1
     assert broadcast_mock.await_count >= 1
 
@@ -5232,7 +5332,7 @@ async def test_late_youtube_download_progress_cannot_overwrite_transcription_ste
         type="youtube",
         language="auto",
         step="Queued",
-        source_url="https://youtube.com/watch?v=lateprogress",
+        source_url="https://youtube.com/watch?v=lateLog_c03",
         created_at=now.isoformat(),
         updated_at=now.isoformat(),
         _youtube_prefer_captions=False,
@@ -5784,7 +5884,8 @@ async def test_file_duration_limit_uses_concrete_frozen_route_model_before_pipel
     assert observed_routes == [("soniox", "stt-async-concrete-test")]
     pipeline_mock.assert_not_called()
     assert rec.status == "failed"
-    assert "up to 10 minutes" in rec.content
+    assert rec.content_text() == ""
+    assert "up to 10 minutes" in rec.media_error
 
 
 @pytest.mark.asyncio
@@ -5827,7 +5928,8 @@ async def test_youtube_duration_limit_is_checked_after_real_audio_download(monke
     register_asset.assert_not_awaited()
     pipeline_mock.assert_not_called()
     assert rec.status == "failed"
-    assert "up to 10 minutes" in rec.content
+    assert rec.content_text() == ""
+    assert "up to 10 minutes" in rec.media_error
 
 
 @pytest.mark.asyncio

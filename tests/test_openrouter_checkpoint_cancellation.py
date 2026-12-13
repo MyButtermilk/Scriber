@@ -5,16 +5,21 @@ import io
 import json
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime
 from unittest.mock import Mock
 
+import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer as LocalServer
 
 from src import cloud_async_stt, openrouter_audio
 from src.audio_prepare import ProbedAudioInput
 from src.core.provider_audio_formats import AudioInputFormat
 from src.core.provider_errors import ProviderTransportError
-from src.data.job_store import JobStore, JobType
+from src.data.job_store import PROVIDER_REQUEST_MAY_BE_COMMITTED, JobStore, JobType
 from src.data.transcription_part_store import TranscriptionPartOutcomeUnknown, source_sha256
+from src.runtime.provider_http import ProviderHttpTransport
 
 
 @pytest.mark.asyncio
@@ -208,6 +213,88 @@ def checkpoint_parts(monkeypatch, tmp_path):
 
     yield setup
     store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,paid_parts",
+    [("connect", 0), ("timeout", 0), ("connect", 1), ("disconnect", 0), ("redirect", 0), ("untracked", 0)],
+)
+async def test_only_a_proven_unsent_openrouter_part_can_be_retried(monkeypatch, checkpoint_parts, failure, paid_parts):
+    """Run the actual HTTP client and request markers against an offline fixture."""
+    store, job, source, make_checkpoint = checkpoint_parts(paid_parts + 1)
+    checkpoint = make_checkpoint()
+    received = []
+    markers = []
+
+    async def accept(request):
+        received.append(await request.read())
+        if failure == "disconnect":
+            request.transport.abort()
+            return web.Response()
+        if failure == "redirect":
+            raise web.HTTPSeeOther(location="/unreachable")
+        return web.json_response({"text": f"Part {len(received)}."})
+
+    app = web.Application()
+    app.router.add_post("/transcribe", accept)
+    async with LocalServer(app) as server:
+        monkeypatch.setattr(cloud_async_stt, "OPENROUTER_STT_URL", str(server.make_url("/transcribe")))
+        transport = ProviderHttpTransport()
+        session = await transport.session_view(provider="openrouter_stt", marker=lambda name, **_: markers.append(name))
+        connect = session.connector.connect
+
+        async def fail_connection(req, **kwargs):
+            if req.url.path == "/unreachable" or (failure in ("connect", "untracked") and len(received) == paid_parts):
+                raise aiohttp.ClientConnectorError(req.connection_key, OSError("connection refused"))
+            if failure == "timeout":
+                raise TimeoutError
+            return await connect(req, **kwargs)
+
+        async def transcribe(owner):
+            return await cloud_async_stt.transcribe_openrouter_file(
+                session=session,
+                api_key="inert",
+                path=source,
+                content_type="audio/mpeg",
+                language="de",
+                checkpoint=owner,
+            )
+
+        try:
+            with monkeypatch.context() as failed_attempt:
+                failed_attempt.setattr(session.connector, "connect", fail_connection)
+                if failure == "untracked":
+                    failed_attempt.delattr(aiohttp, "UploadTracker", raising=False)
+                with pytest.raises(aiohttp.ClientConnectionError):
+                    await transcribe(checkpoint)
+            # Only the controller can reopen the separate job-wide retry fence.
+            assert store.get(job.id).provider_request_state == PROVIDER_REQUEST_MAY_BE_COMMITTED
+            assert markers.count("first_request_chunk_sent") == len(received)
+            if failure in ("disconnect", "redirect", "untracked"):
+                assert len(received) == (0 if failure == "untracked" else 1)
+                with pytest.raises(TranscriptionPartOutcomeUnknown):
+                    await checkpoint.lookup(1)
+                assert store.mark_failed(job.id, last_error="uncertain")
+                assert not store.checkpoint_resume_available(job.id)
+                return
+
+            assert len(received) == paid_parts
+            assert await checkpoint.lookup(paid_parts + 1) is None
+            if paid_parts:
+                assert (await checkpoint.lookup(1))["text"] == "Part 1."
+                assert store.mark_failed(job.id, last_error="interrupted")
+                assert store.queue_checkpoint_resume(job.id, source_digest=source_sha256(source), expected_attempt=1)
+            else:
+                # The controller permits automatic retry only before any provider bytes.
+                assert store.mark_provider_request_safe_to_retry(job.id)
+                assert store.set_retry(job.id, retry_at=datetime.now().isoformat())
+            assert store.mark_running(job.id)
+            result = await transcribe(make_checkpoint())
+            assert result["_scriberChunkCount"] == len(received) == paid_parts + 1
+            assert markers.count("first_request_chunk_sent") == len(received)
+        finally:
+            await transport.close()
 
 
 @pytest.mark.asyncio

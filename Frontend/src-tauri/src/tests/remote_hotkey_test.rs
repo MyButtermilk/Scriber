@@ -104,7 +104,7 @@ fn native_hook_thread_starts_and_shuts_down_repeatedly() {
     // Exercise the real Win32 hook/message-loop lifecycle without sending
     // keystrokes, changing foreground focus or requiring an RDP session.
     for _ in 0..3 {
-        let monitor = Monitor::start(&["ctrl+shift+F24".into()], |_, _| {}).unwrap();
+        let monitor = Monitor::start(&["ctrl+shift+F24".into()], |_, _, _| {}).unwrap();
         drop(monitor);
     }
 }

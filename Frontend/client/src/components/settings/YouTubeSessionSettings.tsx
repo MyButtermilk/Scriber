@@ -191,14 +191,14 @@ export function YouTubeSessionSettings({
   }
 
   return (
-    <div className="space-y-2 border-t border-slate-200/80 pt-3 dark:border-[var(--workspace-border)]">
-      <p className="text-[13px] font-semibold">{t("YouTube sign-in")}</p>
-      <p className="text-[12px] text-muted-foreground">
+    <div className="space-y-2 border-t border-border pt-3">
+      <p className="text-ui-caption font-semibold">{t("YouTube sign-in")}</p>
+      <p className="text-ui-micro text-muted-foreground">
         {t(
           "Reuse your existing YouTube sign-in from your normal browser via the Scriber add-on. Scriber uses only your YouTube sign-in, for up to two hours or until Scriber closes.",
         )}
       </p>
-      <p className="text-[12px]" role="status">
+      <p className="text-ui-micro" role="status">
         {status.isError
           ? t("YouTube sign-in status is unavailable.")
           : status.data?.connected
@@ -242,7 +242,7 @@ export function YouTubeSessionSettings({
         )}
       </div>
       {connectingBrowser && (
-        <p className="text-[12px] text-muted-foreground" role="status">
+        <p className="text-ui-micro text-muted-foreground" role="status">
           {onConnected
             ? t(
                 "YouTube opened in your browser. With add-on version 0.2.2 or later, your sign-in connects automatically and restarts this video. On older versions, click “Transcribe with Scriber” on the opened page.",
@@ -253,7 +253,7 @@ export function YouTubeSessionSettings({
         </p>
       )}
       {browserConnect.data?.state === "timed_out" && (
-        <p className="text-[12px] text-destructive" role="alert">
+        <p className="text-ui-micro text-destructive" role="alert">
           {t(
             "Browser connection timed out. Make sure the Scriber add-on is installed and YouTube sign-in is allowed, then try again.",
           )}
@@ -274,18 +274,18 @@ export function YouTubeSessionSettings({
           {t("Open add-on in Chrome Web Store")}
         </a>
       </Button>
-      <p className="text-[12px] text-muted-foreground">
+      <p className="text-ui-micro text-muted-foreground">
         {t(
           "Confirm the installation in Chrome, then allow YouTube sign-in once in the add-on. Future videos from inside Scriber can then connect with one click.",
         )}
       </p>
-      <details className="settings-disclosure text-[12px] text-muted-foreground">
+      <details className="settings-disclosure text-ui-micro text-muted-foreground">
         <summary>
           <ChevronRight className="settings-disclosure__chevron" aria-hidden="true" />
           {t("Alternative: private sign-in window or sign-in file")}
         </summary>
         <div className="mt-2 space-y-2">
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-ui-micro text-muted-foreground">
             {t(
               "Without the browser add-on you can try a private browser window or import a YouTube sign-in file. Note: Google may reject direct sign-in in isolated browser windows.",
             )}
@@ -315,14 +315,14 @@ export function YouTubeSessionSettings({
             </Button>
           </div>
           {signingIn && (
-            <p className="text-[12px] text-muted-foreground" role="status">
+            <p className="text-ui-micro text-muted-foreground" role="status">
               {onConnected
                 ? t("Complete sign-in in the browser. This video will then restart automatically.")
                 : t("Complete sign-in in the browser. Scriber will connect automatically.")}
             </p>
           )}
           {login.data?.state === "failed" && (
-            <p className="text-[12px] text-destructive" role="alert">
+            <p className="text-ui-micro text-destructive" role="alert">
               {login.data.error === "browser_missing"
                 ? t("Chrome or Edge is needed for this sign-in. You can also import a sign-in file below.")
                 : login.data.error === "timed_out"
@@ -333,7 +333,7 @@ export function YouTubeSessionSettings({
         </div>
       </details>
       {error && (
-        <p className="text-[12px] text-destructive" role="alert">
+        <p className="text-ui-micro text-destructive" role="alert">
           {error}
         </p>
       )}

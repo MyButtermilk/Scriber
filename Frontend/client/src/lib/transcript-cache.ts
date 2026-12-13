@@ -1,6 +1,25 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 type Selection = ReadonlySet<string> | "all";
+type Deleted = (id: string) => void;
+
+const listeners = new WeakMap<QueryClient, Set<Deleted>>();
+
+// The DELETE response and the socket notification may arrive in either order.
+// Notify transient UI synchronously, without retaining any transcript IDs.
+export function onTranscriptDeleted(client: QueryClient, listener: Deleted) {
+  const handlers = listeners.get(client) ?? new Set<Deleted>();
+  listeners.set(client, handlers);
+  handlers.add(listener);
+  return () => {
+    handlers.delete(listener);
+  };
+}
+
+export function forgetTranscript(client: QueryClient, id: string) {
+  for (const listener of listeners.get(client) ?? []) listener(id);
+  client.removeQueries({ queryKey: ["/api/transcripts", id], exact: true });
+}
 
 export function invalidateTranscripts(client: QueryClient, types: Selection, ids?: Selection) {
   // A single query-cache scan covers details, filtered history pages and the

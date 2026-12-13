@@ -132,10 +132,10 @@ fn open_frame_pipe_reader(pipe_path: &str) -> Result<HANDLE, String> {
 #[cfg(windows)]
 fn read_exact_from_pipe(
     handle: HANDLE,
-    size: usize,
+    bytes: &mut [u8],
     stop_rx: &mpsc::Receiver<()>,
-) -> Result<Vec<u8>, String> {
-    let mut bytes = vec![0u8; size];
+) -> Result<(), String> {
+    let size = bytes.len();
     let mut offset = 0usize;
     while offset < size {
         match stop_rx.try_recv() {
@@ -168,33 +168,28 @@ fn read_exact_from_pipe(
         }
         offset += read as usize;
     }
-    Ok(bytes)
+    Ok(())
 }
 
 #[cfg(windows)]
-fn read_meeting_frame(
-    handle: HANDLE,
-    stop_rx: &mpsc::Receiver<()>,
-) -> Result<(AudioFrameHeader, Vec<u8>), String> {
-    let header_bytes = read_exact_from_pipe(handle, AUDIO_FRAME_HEADER_LEN, stop_rx)?;
+const MEETING_SOURCE_BYTES: usize = MEETING_AEC_FRAME_SAMPLES * 2;
+
+#[cfg(windows)]
+fn read_meeting_frame_into(
+    payload: &mut [u8; MEETING_SOURCE_BYTES],
+    mut read_exact: impl FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<AudioFrameHeader, String> {
+    let mut header_bytes = [0; AUDIO_FRAME_HEADER_LEN];
+    read_exact(&mut header_bytes)?;
     let header = AudioFrameHeader::decode(&header_bytes)
         .map_err(|error| format!("meeting upstream frame header invalid: {error}"))?;
-    let payload = read_exact_from_pipe(handle, header.payload_len as usize, stop_rx)?;
-    Ok((header, payload))
-}
-
-#[cfg(windows)]
-fn pcm_i16_into(payload: &[u8], samples: &mut Vec<i16>) -> Result<(), String> {
-    if !payload.len().is_multiple_of(2) {
-        return Err("meeting PCM payload has an odd byte length".to_string());
+    if header.payload_len != 0 {
+        let bytes = payload
+            .get_mut(..header.payload_len as usize)
+            .ok_or("meeting LocalVQE received a non-10ms source frame")?;
+        read_exact(bytes)?;
     }
-    samples.clear();
-    samples.extend(
-        payload
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]])),
-    );
-    Ok(())
+    Ok(header)
 }
 
 fn meeting_frame_energy(samples: &[i16]) -> f64 {
@@ -209,29 +204,40 @@ fn meeting_render_active_energy_threshold() -> f64 {
 }
 
 #[cfg(windows)]
-fn downsample_meeting_48k_to_16k_into(
-    samples: &[i16],
-    output: &mut Vec<i16>,
-) -> Result<(), String> {
-    if samples.len() != MEETING_AEC_FRAME_SAMPLES || !samples.len().is_multiple_of(3) {
-        return Err("meeting downsampler requires one 48 kHz 10ms frame".to_string());
+fn downsample_meeting_frame(
+    header: Option<&AudioFrameHeader>,
+    payload: &[u8; MEETING_SOURCE_BYTES],
+) -> Result<[i16; MEETING_OUTPUT_SAMPLES], String> {
+    // A missing source pads only this interval. Retain the other source's
+    // lookahead until its timestamp is consumed.
+    let Some(header) = header else {
+        return Ok([0; MEETING_OUTPUT_SAMPLES]);
+    };
+    if header.payload_len as usize != payload.len() {
+        return Err("meeting LocalVQE received a non-10ms source frame".into());
     }
-    output.clear();
-    output.extend(samples.chunks_exact(3).map(|group| {
-        let sum = i32::from(group[0]) + i32::from(group[1]) + i32::from(group[2]);
-        (sum / 3).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
-    }));
-    Ok(())
+    let mut output = [0; MEETING_OUTPUT_SAMPLES];
+    for (sample, bytes) in output.iter_mut().zip(payload.chunks_exact(6)) {
+        // Same signed integer average as the decoded 48 kHz path, including
+        // truncation toward zero. The average of three i16s fits in an i16.
+        let sum = i32::from(i16::from_le_bytes([bytes[0], bytes[1]]))
+            + i32::from(i16::from_le_bytes([bytes[2], bytes[3]]))
+            + i32::from(i16::from_le_bytes([bytes[4], bytes[5]]));
+        *sample = (sum / 3) as i16;
+    }
+    Ok(output)
 }
 
 #[cfg(windows)]
-fn pcm_bytes_into(samples: &[i16], payload: &mut Vec<u8>) {
-    payload.clear();
-    payload.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+fn encode_pcm_into(samples: &[i16], bytes: &mut [u8]) {
+    debug_assert_eq!(samples.len() * 2, bytes.len());
+    for (sample, dst) in samples.iter().zip(bytes.chunks_exact_mut(2)) {
+        dst.copy_from_slice(&sample.to_le_bytes());
+    }
 }
 
 #[cfg(windows)]
-fn write_meeting_frame(
+fn write_capture_frame_bytes(
     handle: HANDLE,
     header: AudioFrameHeader,
     payload: &[u8],
@@ -240,6 +246,24 @@ fn write_meeting_frame(
     let header_bytes = write_all_to_pipe(handle, &encoded)?;
     let payload_bytes = write_all_to_pipe(handle, payload)?;
     Ok(u64::from(header_bytes) + u64::from(payload_bytes))
+}
+
+#[cfg(windows)]
+fn write_meeting_frame(
+    header: &[u8; AUDIO_FRAME_HEADER_LEN],
+    samples: &[i16],
+    write: impl FnOnce(&[u8]) -> Result<u32, String>,
+) -> Result<u64, String> {
+    if samples.len() != MEETING_OUTPUT_SAMPLES {
+        return Err("invalid meeting output frame length".into());
+    }
+    // One ordinary byte-pipe write per 10 ms output, with the same bounded
+    // retry loop for partial writes. Keep capture and terminal frames separate.
+    let mut packet = [0; AUDIO_FRAME_HEADER_LEN + MEETING_OUTPUT_SAMPLES * 2];
+    let (prefix, payload) = packet.split_at_mut(AUDIO_FRAME_HEADER_LEN);
+    prefix.copy_from_slice(header);
+    encode_pcm_into(samples, payload);
+    write(&packet).map(u64::from)
 }
 
 const MEETING_ALIGNMENT_TOLERANCE_MICROS: u64 = 5_000;
@@ -281,11 +305,10 @@ struct PendingMeetingFrame {
 #[cfg(windows)]
 fn emit_meeting_frame(
     outputs: &[HANDLE],
-    frame: PendingMeetingFrame,
+    frame: &PendingMeetingFrame,
     clean: &[i16],
     enhanced: bool,
     stats: &mut MeetingRelayStats,
-    payload: &mut Vec<u8>,
 ) -> Result<(), String> {
     let energy = meeting_frame_energy(&frame.system);
     if enhanced && energy >= meeting_render_active_energy_threshold() {
@@ -294,13 +317,14 @@ fn emit_meeting_frame(
         stats.aec_raw_mic_energy += meeting_frame_energy(&frame.microphone);
         stats.aec_clean_mic_energy += meeting_frame_energy(clean);
     }
+    let header = frame.header.encode().map_err(|error| error.to_string())?;
     for (handle, samples) in
         outputs
             .iter()
             .zip([frame.microphone.as_slice(), frame.system.as_slice(), clean])
     {
-        pcm_bytes_into(samples, payload);
-        stats.bytes_forwarded += write_meeting_frame(*handle, frame.header, payload)?;
+        stats.bytes_forwarded +=
+            write_meeting_frame(&header, samples, |bytes| write_all_to_pipe(*handle, bytes))?;
     }
     stats.frames_processed += 1;
     Ok(())
@@ -313,13 +337,13 @@ fn drain_meeting_enhancement(
     outputs: &[HANDLE],
     stats: &mut MeetingRelayStats,
     clean: &mut Vec<i16>,
-    payload: &mut Vec<u8>,
 ) -> Result<(), String> {
     while processor.pop(clean) {
         let frame = pending
-            .pop_front()
+            .front()
             .ok_or("LocalVQE output exceeded capture timeline")?;
-        emit_meeting_frame(outputs, frame, clean, true, stats, payload)?;
+        emit_meeting_frame(outputs, frame, clean, true, stats)?;
+        pending.pop_front();
     }
     Ok(())
 }
@@ -370,58 +394,42 @@ fn run_meeting_aec_relay(
         };
         let processing = (|| -> Result<(), String> {
             let mut relay_sequence = 0u64;
-            let mut microphone_frame = Some(read_meeting_frame(microphone, &stop_rx)?);
-            let mut system_frame = Some(read_meeting_frame(system, &stop_rx)?);
+            let read = |handle, payload: &mut [u8; MEETING_SOURCE_BYTES]| {
+                read_meeting_frame_into(payload, |bytes| {
+                    read_exact_from_pipe(handle, bytes, &stop_rx)
+                })
+            };
+            let mut microphone_pcm = [0; MEETING_SOURCE_BYTES];
+            let mut system_pcm = [0; MEETING_SOURCE_BYTES];
+            let mut microphone_frame = Some(read(microphone, &mut microphone_pcm)?);
+            let mut system_frame = Some(read(system, &mut system_pcm)?);
             let mut microphone_done = false;
             let mut system_done = false;
-            let mut mic_samples = Vec::with_capacity(MEETING_AEC_FRAME_SAMPLES);
-            let mut system_samples = Vec::with_capacity(MEETING_AEC_FRAME_SAMPLES);
-            let output_samples = MEETING_AEC_FRAME_SAMPLES / 3;
-            let mut microphone_16k = Vec::with_capacity(output_samples);
-            let mut system_16k = Vec::with_capacity(output_samples);
-            let mut clean_16k = Vec::with_capacity(output_samples);
-            let mut payload = Vec::with_capacity(output_samples * 2);
+            let mut clean_16k = Vec::with_capacity(MEETING_OUTPUT_SAMPLES);
             let mut pending = VecDeque::with_capacity(4);
             let mut relay_terminal_timestamp_micros = 0_u64;
             let relay_result = (|| -> Result<(), String> {
                 loop {
-                    if microphone_frame.as_ref().is_some_and(|(header, payload)| {
-                        header.flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0
-                            && header.frame_count == 0
-                            && payload.is_empty()
-                    }) {
-                        relay_terminal_timestamp_micros = relay_terminal_timestamp_micros.max(
-                            microphone_frame
-                                .as_ref()
-                                .map(|(header, _)| header.timestamp_micros)
-                                .unwrap_or_default(),
-                        );
+                    // Header validation permits a zero payload only for EOS.
+                    if let Some(header) = microphone_frame.filter(|header| header.payload_len == 0)
+                    {
+                        relay_terminal_timestamp_micros =
+                            relay_terminal_timestamp_micros.max(header.timestamp_micros);
                         microphone_done = true;
                         microphone_frame = None;
                     }
-                    if system_frame.as_ref().is_some_and(|(header, payload)| {
-                        header.flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0
-                            && header.frame_count == 0
-                            && payload.is_empty()
-                    }) {
-                        relay_terminal_timestamp_micros = relay_terminal_timestamp_micros.max(
-                            system_frame
-                                .as_ref()
-                                .map(|(header, _)| header.timestamp_micros)
-                                .unwrap_or_default(),
-                        );
+                    if let Some(header) = system_frame.filter(|header| header.payload_len == 0) {
+                        relay_terminal_timestamp_micros =
+                            relay_terminal_timestamp_micros.max(header.timestamp_micros);
                         system_done = true;
                         system_frame = None;
                     }
                     if microphone_done && system_done {
                         break;
                     }
-                    let microphone_timestamp = microphone_frame
-                        .as_ref()
-                        .map(|(header, _)| header.timestamp_micros);
-                    let system_timestamp = system_frame
-                        .as_ref()
-                        .map(|(header, _)| header.timestamp_micros);
+                    let microphone_timestamp =
+                        microphone_frame.map(|header| header.timestamp_micros);
+                    let system_timestamp = system_frame.map(|header| header.timestamp_micros);
                     let Some(action) =
                         meeting_alignment_action(microphone_timestamp, system_timestamp)
                     else {
@@ -454,25 +462,6 @@ fn run_meeting_aec_relay(
                         stats.system_padding_frames = stats.system_padding_frames.saturating_add(1);
                         None
                     };
-                    if let Some((_, payload)) = microphone_item.as_ref() {
-                        pcm_i16_into(payload, &mut mic_samples)?;
-                    } else {
-                        mic_samples.clear();
-                        mic_samples.resize(MEETING_AEC_FRAME_SAMPLES, 0);
-                    }
-                    if let Some((_, payload)) = system_item.as_ref() {
-                        pcm_i16_into(payload, &mut system_samples)?;
-                    } else {
-                        system_samples.clear();
-                        system_samples.resize(MEETING_AEC_FRAME_SAMPLES, 0);
-                    }
-                    if mic_samples.len() != MEETING_AEC_FRAME_SAMPLES
-                        || system_samples.len() != MEETING_AEC_FRAME_SAMPLES
-                    {
-                        return Err("meeting LocalVQE received a non-10ms source frame".to_string());
-                    }
-                    downsample_meeting_48k_to_16k_into(&mic_samples, &mut microphone_16k)?;
-                    downsample_meeting_48k_to_16k_into(&system_samples, &mut system_16k)?;
                     let timestamp_micros = match action {
                         MeetingAlignmentAction::Pair => microphone_timestamp
                             .unwrap_or_default()
@@ -484,46 +473,32 @@ fn run_meeting_aec_relay(
                     };
                     relay_terminal_timestamp_micros =
                         relay_terminal_timestamp_micros.max(timestamp_micros);
-                    let microphone_eos = microphone_item.as_ref().is_some_and(|(header, _)| {
-                        header.flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0
-                    });
-                    let system_eos = system_item.as_ref().is_some_and(|(header, _)| {
-                        header.flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0
-                    });
-                    let mut combined_flags = microphone_item
-                        .as_ref()
-                        .map(|(header, _)| header.flags)
-                        .unwrap_or_default()
-                        | system_item
-                            .as_ref()
-                            .map(|(header, _)| header.flags)
-                            .unwrap_or_default();
-                    combined_flags &= !AUDIO_FRAME_FLAG_END_OF_STREAM;
+                    let microphone_flags = microphone_item.map_or(0, |header| header.flags);
+                    let system_flags = system_item.map_or(0, |header| header.flags);
+                    let combined_flags =
+                        (microphone_flags | system_flags) & !AUDIO_FRAME_FLAG_END_OF_STREAM;
                     let common_header = AudioFrameHeader::new(
                         (MEETING_OUTPUT_SAMPLES * 2) as u32,
                         relay_sequence,
                         timestamp_micros,
-                        160,
+                        MEETING_OUTPUT_SAMPLES as u32,
                         1,
                         combined_flags,
                     )
                     .map_err(|error| error.to_string())?;
                     let frame = PendingMeetingFrame {
                         header: common_header,
-                        microphone: microphone_16k
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "invalid microphone frame")?,
-                        system: system_16k
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "invalid system frame")?,
+                        microphone: downsample_meeting_frame(
+                            microphone_item.as_ref(),
+                            &microphone_pcm,
+                        )?,
+                        system: downsample_meeting_frame(system_item.as_ref(), &system_pcm)?,
                     };
                     if let Some(processor) = aec.as_mut() {
                         if pending.len() >= 4 {
                             return Err("LocalVQE exceeded bounded timeline buffer".into());
                         }
-                        processor.push(&system_16k, &microphone_16k)?;
+                        processor.push(&frame.system, &frame.microphone)?;
                         pending.push_back(frame);
                         drain_meeting_enhancement(
                             processor,
@@ -531,31 +506,23 @@ fn run_meeting_aec_relay(
                             &outputs,
                             &mut stats,
                             &mut clean_16k,
-                            &mut payload,
                         )?;
                     } else {
-                        emit_meeting_frame(
-                            &outputs,
-                            frame,
-                            &microphone_16k,
-                            false,
-                            &mut stats,
-                            &mut payload,
-                        )?;
+                        emit_meeting_frame(&outputs, &frame, &frame.microphone, false, &mut stats)?;
                     }
                     relay_sequence = relay_sequence.saturating_add(1);
                     if consume_microphone {
-                        if microphone_eos {
+                        if microphone_flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0 {
                             microphone_done = true;
                         } else {
-                            microphone_frame = Some(read_meeting_frame(microphone, &stop_rx)?);
+                            microphone_frame = Some(read(microphone, &mut microphone_pcm)?);
                         }
                     }
                     if consume_system {
-                        if system_eos {
+                        if system_flags & AUDIO_FRAME_FLAG_END_OF_STREAM != 0 {
                             system_done = true;
                         } else {
-                            system_frame = Some(read_meeting_frame(system, &stop_rx)?);
+                            system_frame = Some(read(system, &mut system_pcm)?);
                         }
                     }
                 }
@@ -576,7 +543,6 @@ fn run_meeting_aec_relay(
                     &outputs,
                     &mut stats,
                     &mut clean_16k,
-                    &mut payload,
                 )?;
             }
             if !pending.is_empty() {
@@ -592,7 +558,7 @@ fn run_meeting_aec_relay(
             )
             .map_err(|error| error.to_string())?;
             for handle in &outputs {
-                stats.bytes_forwarded += write_meeting_frame(*handle, terminal, &[])?;
+                stats.bytes_forwarded += write_capture_frame_bytes(*handle, terminal, &[])?;
             }
             Ok(())
         })();
@@ -706,12 +672,12 @@ fn run_synthetic_frame_pipe_writer(
             0
         };
         let payload_sequence = sequence.saturating_sub(adopted_prebuffer_count);
-        let payload =
+        let mut payload =
             synthetic_frame_payload(&request, payload_sequence, synthetic_pcm_fixture.as_deref());
         if let Err(error) = write_wasapi_capture_frame(
             pipe_handle,
             &request,
-            payload,
+            &mut payload,
             flags,
             stream_started_micros,
             &mut sequence,
@@ -1409,6 +1375,8 @@ fn pump_wasapi_capture(
     let mut sequence = initial_sequence;
     let mut prebuffer_frames_written = 0_u32;
     let mut stop_requested = false;
+    let block_bytes = request.block_size as usize * usize::from(request.channels) * 2;
+    let mut payload = Vec::with_capacity(block_bytes);
     loop {
         if !stop_requested {
             match stop_rx.try_recv() {
@@ -1426,11 +1394,11 @@ fn pump_wasapi_capture(
             .map_err(|err| format!("WASAPI GetNextPacketSize failed: {err}"))?;
         if packet_frames == 0 {
             if stop_requested {
-                if let Some(payload) = converter.drain_partial_block() {
+                if let Some(mut tail) = converter.drain_partial_block() {
                     write_wasapi_capture_frame(
                         pipe_handle,
                         request,
-                        payload,
+                        &mut tail,
                         0,
                         stream_started_micros,
                         &mut sequence,
@@ -1441,16 +1409,13 @@ fn pump_wasapi_capture(
             }
             let now = Instant::now();
             if loopback && now >= next_loopback_frame_at {
-                let payload = vec![
-                    0_u8;
-                    request.block_size as usize
-                        * request.channels as usize
-                        * std::mem::size_of::<i16>()
-                ];
+                // Clear any preceding real audio before generating silence.
+                payload.clear();
+                payload.resize(block_bytes, 0);
                 write_wasapi_capture_frame(
                     pipe_handle,
                     request,
-                    payload,
+                    &mut payload,
                     0,
                     stream_started_micros,
                     &mut sequence,
@@ -1476,10 +1441,12 @@ fn pump_wasapi_capture(
                     .map_err(|err| format!("WASAPI GetBuffer failed: {err}"))?;
             }
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-            let blocks = converter.push_packet(data_ptr.cast_const(), frames_to_read, silent);
+            let converted = converter.convert_packet(data_ptr.cast_const(), frames_to_read, silent);
             let release_result = unsafe { capture_client.ReleaseBuffer(frames_to_read) };
             release_result.map_err(|err| format!("WASAPI ReleaseBuffer failed: {err}"))?;
-            for payload in blocks? {
+            converted?;
+            // Release the WASAPI packet before touching a potentially slow pipe.
+            converter.drain_complete_blocks_into(&mut payload, |payload| {
                 let flags = if prebuffer_frames_written < prebuffer_frame_target {
                     prebuffer_frames_written = prebuffer_frames_written.saturating_add(1);
                     AUDIO_FRAME_FLAG_PREBUFFER
@@ -1498,7 +1465,8 @@ fn pump_wasapi_capture(
                 if loopback {
                     next_loopback_frame_at = Instant::now() + loopback_frame_interval;
                 }
-            }
+                Ok(())
+            })?;
             packet_frames = unsafe { capture_client.GetNextPacketSize() }
                 .map_err(|err| format!("WASAPI GetNextPacketSize failed: {err}"))?;
         }

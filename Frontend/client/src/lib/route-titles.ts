@@ -1,3 +1,20 @@
+import type { TranscriptType } from "./api-types";
+
+const transcriptPaths = {
+  mic: "/",
+  meeting: "/meetings",
+  file: "/file",
+  youtube: "/youtube",
+} as const satisfies Record<TranscriptType, string>;
+
+export function transcriptHome(type: TranscriptType, podcast = false) {
+  return podcast ? "/podcasts" : (transcriptPaths[type] ?? "/");
+}
+
+export function pageAccent(path: string) {
+  return path.split(/[/?#]/, 2)[1] || "voice";
+}
+
 export type RouteTitleSource =
   "Console" | "File" | "Live Mic" | "Meetings" | "Podcasts" | "Page not found" | "Settings" | "Transcript" | "YouTube";
 

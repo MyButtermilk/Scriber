@@ -360,19 +360,20 @@ def test_database_cleanup_reopens_connections_owned_by_worker_threads(monkeypatc
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
 
-    def _connection_identity() -> int:
+    def worker_connection() -> sqlite3.Connection:
         conn = database._get_connection()
-        conn.execute("SELECT 1").fetchone()
-        return id(conn)
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+        return conn
 
     try:
         database.init_database()
         with ThreadPoolExecutor(max_workers=1) as executor:
-            first = executor.submit(_connection_identity).result(timeout=2.0)
+            first = executor.submit(worker_connection).result(timeout=2.0)
             database._close_all_connections()
-            second = executor.submit(_connection_identity).result(timeout=2.0)
-
-        assert second != first
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                first.execute("SELECT 1")
+            second = executor.submit(worker_connection).result(timeout=2.0)
+            assert second is not first
     finally:
         database._close_all_connections()
 
@@ -609,6 +610,7 @@ def test_transcript_views_share_fields_without_loading_bodies_in_history(monkeyp
             thumbnailUrl="cover",
             step="Completed",
             preview="Short preview",
+            mediaError="",
             summaryStatus="failed",
             summaryError="timeout",
             summaryUpdatedAt="yesterday",
@@ -713,6 +715,32 @@ def test_summary_format_roundtrip_and_fts_indexes_visible_html_only(monkeypatch,
         )
         assert database.get_transcript("html-summary")["summaryFormat"] == "html"
         assert database.search_transcript_metadata("Fresh")["total"] == 1
+    finally:
+        database._close_all_connections()
+
+
+def test_database_adds_separate_media_error_without_rewriting_old_speech(monkeypatch, tmp_path):
+    database._close_all_connections()
+    path = tmp_path / "transcripts.db"
+    monkeypatch.setattr(database, "_DB_PATH", path)
+    speech = "[Error] is part of this speech."
+    try:
+        database.init_database()
+        record = {"id": "older", "title": "Interview", "status": "failed", "type": "file", "content": speech}
+        database.save_transcript(record)
+        database._close_all_connections()
+        with sqlite3.connect(path) as conn:
+            conn.execute("ALTER TABLE transcripts DROP COLUMN media_error")
+        database.init_database()
+        item = database.get_transcript("older")
+        assert item["mediaError"] == "" and item["content"] == speech
+
+        database.save_transcript({**record, "mediaError": "YouTube download timed out."})
+        assert database.get_transcript("older")["mediaError"] == "YouTube download timed out."
+        assert database.search_transcript_metadata("speech")["items"][0]["mediaError"] == "YouTube download timed out."
+        assert database.search_transcript_metadata("download")["total"] == 0
+        database.save_transcript({**database.get_transcript("older"), "status": "processing"})
+        assert database.get_transcript("older")["mediaError"] == ""
     finally:
         database._close_all_connections()
 

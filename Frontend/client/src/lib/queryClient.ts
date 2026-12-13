@@ -1,6 +1,6 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
 import { apiUrl } from "./backend";
-import { fetchWithTimeout } from "./fetch-with-timeout";
+import { fetchJsonWithTimeout, fetchWithTimeout } from "./fetch-with-timeout";
 import { ApiRequestError, friendlyError, responseRequestError } from "./request-errors";
 import { translateNow } from "@/i18n";
 
@@ -56,7 +56,7 @@ export async function apiRequest(
 
 const defaultQueryFn: QueryFunction = async ({ queryKey, signal }) => {
   try {
-    const res = await fetchWithTimeout(
+    return await fetchJsonWithTimeout(
       apiUrl(queryKey.join("/")),
       {
         credentials: "include",
@@ -65,9 +65,6 @@ const defaultQueryFn: QueryFunction = async ({ queryKey, signal }) => {
       },
       15_000,
     );
-
-    await throwIfResNotOk(res);
-    return await res.json();
   } catch (error) {
     throw error instanceof Error ? error : new Error(translateNow("Query failed"));
   }
@@ -75,7 +72,10 @@ const defaultQueryFn: QueryFunction = async ({ queryKey, signal }) => {
 
 export const queryClient = new QueryClient({
   defaultOptions: {
+    // These requests target the local Scriber service. A Windows offline
+    // event must neither hide local data nor defer a command until reconnect.
     queries: {
+      networkMode: "always",
       queryFn: defaultQueryFn,
       refetchInterval: false,
       refetchOnWindowFocus: false,
@@ -83,6 +83,7 @@ export const queryClient = new QueryClient({
       retry: false,
     },
     mutations: {
+      networkMode: "always",
       retry: false,
     },
   },

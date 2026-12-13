@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { useMeetingControl } from "./useMeetingControl";
+import { useMeetingPlayback, type SampleSource } from "./useMeetingPlayback";
 import { meetingDefault, testSignal } from "./meeting-audio";
 import { apiUrl } from "@/lib/backend";
 import { apiRequest } from "@/lib/queryClient";
@@ -8,19 +10,15 @@ import { toast } from "@/hooks/use-toast";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { openMeetingExport, revealMeetingExport, saveMeetingExport } from "@/lib/meeting-export";
 import {
-  captureMeetingPlaybackRequest,
   meetingPlaybackOriginMs,
   meetingSpeakerSampleWindow,
-  meetingTimeToAssetTimeSeconds,
   MEETING_SPEAKER_SAMPLE_MIN_MS,
-  type MeetingPlaybackRequest,
 } from "@/lib/meeting-playback";
 import { genericMeetingSpeakerLabels } from "@/lib/meeting-display";
-import { SETTINGS_SECTION_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
+import { openSettingsSection } from "@/lib/open-settings-section";
 import {
   applyMeetingActionItem,
   applyMeetingNoteEvent,
-  applyMeetingSpeakerName,
   applyMeetingSpeakerProfileSplit,
   applyMeetingSummaryEvent,
   applyMeetingTranscriptEditedEvent,
@@ -30,26 +28,17 @@ import {
 } from "@/lib/meeting-cache";
 import { mergeMeetingImportProgress, upsertMeetingImportJob } from "@/lib/meeting-import-cache";
 import { saveWorkspaceMeetingNote, useMeetingNotesAutosave } from "@/components/meeting/useMeetingNotesAutosave";
-import {
-  createReviewPlaybackLookup,
-  createReviewFilter,
-  indexReviewSegments,
-  nextReviewMatchId,
-  reviewTimeRangeBounds,
-} from "@/lib/meeting-review-timeline";
+import { createReviewPlaybackLookup, indexReviewSegments } from "@/lib/meeting-review-timeline";
 import type { MeetingReviewTimelineMarker } from "./MeetingReviewToolbar";
-import { createMeetingSegmentProjector, type DisplayMeetingSegment } from "@/lib/meeting-segment-display";
+import type { DisplayMeetingSegment } from "@/lib/meeting-segment-display";
 import type {
   MeetingActionItem,
-  MeetingDetail,
   MeetingDeviceTestResponse,
   MeetingImportJob,
   MeetingNote,
   MeetingProviderProfile,
   MeetingSegment,
-  MeetingSpeakerAssignmentsResponse,
   MeetingSummary,
-  SpeakerProfilesResponse,
 } from "@/lib/api-types";
 import { formatImportDuration, waitForRouteCommit, type MeetingReprocessMode } from "./meeting-helpers";
 import { useMeetingsState } from "./useMeetingsState";
@@ -59,12 +48,10 @@ export function useMeetingsController(selectedId: string) {
   const {
     t,
     formatNumber,
-    localeTag,
     setLocation,
     queryClient,
     title,
     setTitle,
-    setEditingMeetingTitle,
     selectedCalendarEventId,
     setSelectedCalendarEventId,
     calendarSelectionNeedsReview,
@@ -74,25 +61,11 @@ export function useMeetingsController(selectedId: string) {
     setWorkspaceView,
     chatQuestionStore,
     setChatAnswer,
-    audioRef,
     meetingImportIdRef,
     meetingImportExplicitCancelRef,
-    pendingPlaybackRef,
-    speakerSnippetEndMsRef,
     speakerAssignmentRequestIdRef,
-    savedVoicePreviewRef,
-    savedVoicePreviewProfileIdRef,
-    setPlaybackError,
     setSpeakerAssignmentRequest,
     setMeetingPendingDelete,
-    transcriptSearch,
-    reviewSpeakerId,
-    reviewTimeRange,
-    reviewMatchId,
-    setReviewMatchId,
-    setReviewFocusSegmentId,
-    playbackMeetingTimeMs,
-    setPlaybackMeetingTimeMs,
     setEmailDialogOpen,
     setReprocessDialogOpen,
     setReprocessMode,
@@ -373,34 +346,7 @@ export function useMeetingsController(selectedId: string) {
     },
   });
 
-  const controlMutation = useMutation({
-    mutationFn: ({ id, action }: { id: string; action: "pause" | "resume" | "stop" }) =>
-      apiJson<MeetingSummary>("POST", `/api/meetings/${id}/${action}`),
-    onSuccess: (meeting, variables) => {
-      applyMeetingSummaryEvent(queryClient, meeting);
-      if (variables.action === "stop") {
-        void queryClient.invalidateQueries({
-          queryKey: ["/api/meetings", meeting.id],
-          exact: true,
-        });
-      }
-    },
-    onError: (error) => actionError(t("Meeting control failed"), error),
-  });
-
-  const titleMutation = useMutation({
-    mutationFn: ({ id, title: nextTitle }: { id: string; title: string }) =>
-      apiJson<MeetingSummary>("PATCH", `/api/meetings/${id}`, { title: nextTitle }),
-    onSuccess: (meeting) => {
-      applyMeetingSummaryEvent(queryClient, meeting);
-      queryClient.setQueryData<MeetingDetail>(["/api/meetings", meeting.id], (current) =>
-        current ? { ...current, title: meeting.title } : current,
-      );
-      setEditingMeetingTitle(false);
-      toast({ title: t("Meeting title updated") });
-    },
-    onError: (error) => actionError(t("Meeting title was not saved"), error),
-  });
+  const controlMutation = useMeetingControl();
 
   const deleteMeetingMutation = useMutation({
     mutationFn: async (id: string) => {
@@ -525,6 +471,7 @@ export function useMeetingsController(selectedId: string) {
     onError: (error) => actionError(t("Analysis could not start"), error),
   });
   const segmentEditMutation = useMutation({
+    mutationKey: ["meeting-transcript-edit", selectedId],
     mutationFn: ({ segment, action, text }: { segment: MeetingSegment; action: "edit" | "undo"; text?: string }) => {
       const path =
         action === "undo"
@@ -557,14 +504,20 @@ export function useMeetingsController(selectedId: string) {
       }),
   });
   const mutateSegment = segmentEditMutation.mutate;
+  const changeSegment = useCallback(
+    (segment: DisplayMeetingSegment, action: "edit" | "undo", text?: string, onSaved?: () => void) => {
+      // The version counter belongs to the whole transcript, not the individual row.
+      if (queryClient.isMutating({ mutationKey: ["meeting-transcript-edit", segment.meetingId] })) return;
+      mutateSegment({ segment, action, text }, { onSuccess: onSaved });
+    },
+    [mutateSegment, queryClient],
+  );
   const saveSegment = useCallback(
-    (segment: DisplayMeetingSegment, text: string) => mutateSegment({ segment, action: "edit", text }),
-    [mutateSegment],
+    (segment: DisplayMeetingSegment, text: string, onSaved: () => void) =>
+      changeSegment(segment, "edit", text, onSaved),
+    [changeSegment],
   );
-  const undoSegment = useCallback(
-    (segment: DisplayMeetingSegment) => mutateSegment({ segment, action: "undo" }),
-    [mutateSegment],
-  );
+  const undoSegment = useCallback((segment: DisplayMeetingSegment) => changeSegment(segment, "undo"), [changeSegment]);
   const recoveryMutation = useMutation({
     mutationFn: ({ id, action, finalProvider }: { id: string; action: "retry" | "discard"; finalProvider?: string }) =>
       apiJson<MeetingSummary>(
@@ -613,66 +566,9 @@ export function useMeetingsController(selectedId: string) {
         description: t(error.message),
       }),
   });
-  const speakerMutation = useMutation({
-    mutationFn: ({ id, speakerId, displayName }: { id: string; speakerId: string; displayName: string }) =>
-      apiJson<{ apiVersion: string; success: boolean }>("PATCH", `/api/meetings/${id}/speakers/${speakerId}`, {
-        displayName,
-      }),
-    onSuccess: (_payload, variables) => {
-      applyMeetingSpeakerName(queryClient, variables.id, variables.speakerId, variables.displayName);
-    },
-    onError: (error) => actionError(t("Speaker name was not saved"), error),
-  });
-  const speakerProfileNameMutation = useMutation({
-    mutationFn: ({ profileId, displayName }: { profileId: string; displayName: string }) =>
-      apiJson<{
-        apiVersion: string;
-        id: string;
-        displayName: string;
-        isNamed: boolean;
-        updatedAt: string;
-      }>("PATCH", `/api/meetings/speaker-profiles/${profileId}`, { displayName }),
-    onSuccess: (profile) => {
-      // Settings reads this exact query key. Update it synchronously so a user
-      // who navigates there immediately sees the name they just saved here.
-      queryClient.setQueryData<SpeakerProfilesResponse>(["/api/meetings/speaker-profiles"], (current) =>
-        current
-          ? {
-              ...current,
-              items: current.items.map((item) =>
-                item.id === profile.id
-                  ? { ...item, displayName: profile.displayName, isNamed: true, updatedAt: profile.updatedAt }
-                  : item,
-              ),
-            }
-          : current,
-      );
-      if (detail?.id) {
-        queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
-          ["/api/meetings", detail.id, "speaker-assignments"],
-          (current) =>
-            current
-              ? {
-                  ...current,
-                  items: current.items.map((item) =>
-                    item.profileMatch?.profileId === profile.id
-                      ? { ...item, profileMatch: { ...item.profileMatch, displayName: profile.displayName } }
-                      : item,
-                  ),
-                }
-              : current,
-        );
-      }
-      void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"], exact: true });
-      if (detail?.id) void refreshMeetingDetail(queryClient, detail.id);
-      toast({
-        title: t("Saved voice name updated"),
-        description: t("{{name}} will be used for future voice matches.", { name: profile.displayName }),
-      });
-    },
-    onError: (error) => actionError(t("Saved voice name was not updated"), error),
-  });
+  const splitSpeakerKey = ["/api/meetings", selectedId, "split-profile"];
   const splitSpeakerMutation = useMutation({
+    mutationKey: splitSpeakerKey,
     mutationFn: ({ id, speakerId }: { id: string; speakerId: string }) =>
       apiJson<{
         meetingId: string;
@@ -680,13 +576,13 @@ export function useMeetingsController(selectedId: string) {
         oldProfileId: string;
         newProfileId: string;
       }>("POST", `/api/meetings/${id}/speakers/${speakerId}/split-profile`),
-    onSuccess: (_payload, variables) => {
-      applyMeetingSpeakerProfileSplit(queryClient, variables.id, variables.speakerId);
+    onSuccess: (payload, variables) => {
+      applyMeetingSpeakerProfileSplit(queryClient, variables.id, variables.speakerId, payload.newProfileId);
       void refreshMeetingDetail(queryClient, variables.id);
       void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
       toast({ title: t("Speaker will be recognized separately") });
     },
-    onError: (error) => actionError(t("Speaker could not be separated"), error),
+    onError: () => toast({ variant: "destructive", title: t("Speaker could not be separated") }),
   });
   const chatMutation = useMutation({
     mutationFn: ({ id, question }: { id: string; question: string }) =>
@@ -846,12 +742,12 @@ export function useMeetingsController(selectedId: string) {
             })
           : t("Ready for a shorter meeting · review the details before a long recording.")));
   const meetingImportBusy = meetingImportMutation.isPending || Boolean(meetingImportId);
-  const liveSegments = useMemo(() => detail?.segments ?? [], [detail?.segments]);
+  const reviewSegments = useMemo(() => detail?.segments ?? [], [detail?.segments]);
   const playbackMix = detail?.audioAssets.find((asset) => asset.kind === "playback_mix") ?? null;
   const hasPlayableAudio = Boolean(playbackMix);
   const { segmentStarts, speakerSamples, transcriptEndMs, hasCanonicalTranscript } = useMemo(
-    () => indexReviewSegments(liveSegments, hasPlayableAudio),
-    [liveSegments, hasPlayableAudio],
+    () => indexReviewSegments(reviewSegments, hasPlayableAudio),
+    [reviewSegments, hasPlayableAudio],
   );
   const genericSpeakerNames = useMemo(() => {
     const names = new Map<string, string>();
@@ -860,58 +756,6 @@ export function useMeetingsController(selectedId: string) {
     });
     return names;
   }, [detail?.speakers, t]);
-  const [projectSegments] = useState(createMeetingSegmentProjector);
-  const segmentDisplayLabel = useCallback(
-    (segment: MeetingSegment) => {
-      const rawLabel =
-        (segment.speakerId ? genericSpeakerNames.get(segment.speakerId) : "") ||
-        segment.speakerLabel ||
-        (segment.source === "microphone" ? "You" : "Meeting audio");
-      return rawLabel === "You" || rawLabel === "Meeting audio" ? t(rawLabel) : rawLabel;
-    },
-    [genericSpeakerNames, t],
-  );
-  const groupedSegments = useMemo(
-    () => projectSegments(liveSegments, segmentDisplayLabel),
-    [liveSegments, projectSegments, segmentDisplayLabel],
-  );
-  const filterReview = useMemo(() => createReviewFilter(localeTag), [localeTag]);
-  const visibleTranscriptSegments = useMemo(
-    () =>
-      filterReview(groupedSegments, {
-        query: transcriptSearch,
-        speakerId: reviewSpeakerId,
-        ...reviewTimeRangeBounds(reviewTimeRange),
-      }),
-    [filterReview, groupedSegments, reviewSpeakerId, reviewTimeRange, transcriptSearch],
-  );
-  const reviewFiltersActive = visibleTranscriptSegments !== groupedSegments;
-  const reviewMatchIndex = useMemo(
-    () => (reviewMatchId ? visibleTranscriptSegments.findIndex((segment) => segment.id === reviewMatchId) : -1),
-    [reviewMatchId, visibleTranscriptSegments],
-  );
-  const canEditVisibleTranscript = useMemo(
-    () => detail?.state === "ready" && visibleTranscriptSegments.every((segment) => segment.revision === "canonical"),
-    [detail?.state, visibleTranscriptSegments],
-  );
-  const reviewSpeakers = useMemo(() => {
-    const speakers = new Map<string, string>();
-    groupedSegments.forEach((segment) => {
-      if (segment.speakerId && !speakers.has(segment.speakerId)) speakers.set(segment.speakerId, segment.label);
-    });
-    return Array.from(speakers, ([id, label]) => ({ id, label }));
-  }, [groupedSegments]);
-  useEffect(() => {
-    if (reviewMatchIndex < 0) setReviewMatchId(visibleTranscriptSegments[0]?.id ?? null);
-  }, [reviewMatchIndex, visibleTranscriptSegments, setReviewMatchId]);
-  const moveReviewMatch = useCallback(
-    (direction: 1 | -1) => {
-      const nextId = nextReviewMatchId(visibleTranscriptSegments, reviewMatchIndex, direction);
-      setReviewMatchId(nextId);
-      setReviewFocusSegmentId(nextId);
-    },
-    [reviewMatchIndex, visibleTranscriptSegments, setReviewFocusSegmentId, setReviewMatchId],
-  );
   const analysisOutput = detail?.outputs.find((output) => output.kind === "analysis" && output.status === "completed");
   const currentAnalysisOutput = detail?.outputs.find(
     (output) =>
@@ -952,16 +796,19 @@ export function useMeetingsController(selectedId: string) {
   // Live preview has no saved playback mix. Avoid rebuilding an unused index
   // for every incoming websocket segment on that path.
   const lookupPlaybackSegment = useMemo(
-    () => (hasPlayableAudio ? createReviewPlaybackLookup(liveSegments) : () => null),
-    [hasPlayableAudio, liveSegments],
+    () => (hasPlayableAudio ? createReviewPlaybackLookup(reviewSegments) : () => null),
+    [hasPlayableAudio, reviewSegments],
   );
-  const activePlaybackSegmentId = lookupPlaybackSegment(playbackMeetingTimeMs);
+  const playback = useMeetingPlayback(detail?.id, detail?.audioAssets);
+  const { playSegment, setPlaybackError } = playback;
+  const activePlaybackSegmentId = lookupPlaybackSegment(playback.playbackMeetingTimeMs);
   const playbackMixOriginMs = meetingPlaybackOriginMs(detail?.audioAssets, "mix");
   const playbackMixEndMs =
     playbackMix?.durationMs == null
       ? Math.max(transcriptEndMs, playbackMixOriginMs)
       : playbackMixOriginMs + playbackMix.durationMs;
   const savedTimelineMarkers = useMemo(() => {
+    if (!hasPlayableAudio) return [];
     const citationSegmentIds = new Set<string>();
     [analysis?.decisions, analysis?.risks, analysis?.openQuestions].forEach((items) => {
       if (!Array.isArray(items)) return;
@@ -984,18 +831,7 @@ export function useMeetingsController(selectedId: string) {
       }
     }
     return markers;
-  }, [analysis, detail?.actionItems, detail?.notes, segmentStarts, t]);
-  const reviewTimelineMarkers = useMemo(() => {
-    if (!reviewFiltersActive) return savedTimelineMarkers;
-    const matches: MeetingReviewTimelineMarker[] = [];
-    const step = Math.max(1, Math.ceil(visibleTranscriptSegments.length / 120));
-    const label = t("Search match");
-    for (let i = 0; i < visibleTranscriptSegments.length; i += step) {
-      const segment = visibleTranscriptSegments[i];
-      matches.push({ id: `match-${segment.id}`, atMs: segment.startMs, kind: "match", label });
-    }
-    return matches.concat(savedTimelineMarkers);
-  }, [reviewFiltersActive, visibleTranscriptSegments, savedTimelineMarkers, t]);
+  }, [analysis, detail?.actionItems, detail?.notes, hasPlayableAudio, segmentStarts, t]);
   const canPlaySpeakerSamples =
     hasPlayableAudio && playbackMixEndMs - playbackMixOriginMs >= MEETING_SPEAKER_SAMPLE_MIN_MS;
   const playableSpeakerIds = useMemo(
@@ -1014,66 +850,8 @@ export function useMeetingsController(selectedId: string) {
     }
     return detail?.aecEnabled ? 3 : 2;
   }, [detail?.aecEnabled, detail?.captureMetadata.sources]);
-  const playLoadedAudio = useCallback(
-    async (request: MeetingPlaybackRequest) => {
-      const audio = audioRef.current;
-      if (!audio) return;
-      try {
-        audio.currentTime = meetingTimeToAssetTimeSeconds(request.meetingTimeMs, detail?.audioAssets, "mix");
-        if (request.shouldPlay) {
-          await audio.play();
-        } else {
-          audio.pause();
-        }
-        setPlaybackError("");
-      } catch (error) {
-        setPlaybackError(error instanceof Error ? error.message : "Audio playback could not start.");
-      }
-    },
-    [audioRef, detail?.audioAssets, setPlaybackError],
-  );
-  const captureCurrentPlayback = useCallback((): MeetingPlaybackRequest => {
-    const audio = audioRef.current;
-    if (!audio) return { meetingTimeMs: 0, shouldPlay: false };
-    return captureMeetingPlaybackRequest(audio.currentTime, audio.paused, audio.ended, detail?.audioAssets, "mix");
-  }, [audioRef, detail?.audioAssets]);
-  const playSegment = useCallback(
-    (startMs: number) => {
-      if (!detail?.id) return;
-      speakerSnippetEndMsRef.current = null;
-      savedVoicePreviewRef.current?.pause();
-      savedVoicePreviewProfileIdRef.current = "";
-      if (!hasPlayableAudio) {
-        setPlaybackError("Saved audio is not available for this meeting.");
-        return;
-      }
-      const request: MeetingPlaybackRequest = {
-        meetingTimeMs: Math.max(0, startMs),
-        shouldPlay: true,
-      };
-      setPlaybackError("");
-      if ((audioRef.current?.readyState ?? 0) >= 1) {
-        pendingPlaybackRef.current = null;
-        void playLoadedAudio(request);
-      } else {
-        pendingPlaybackRef.current = request;
-        audioRef.current?.load();
-      }
-    },
-    [
-      audioRef,
-      detail?.id,
-      hasPlayableAudio,
-      pendingPlaybackRef,
-      playLoadedAudio,
-      savedVoicePreviewProfileIdRef,
-      savedVoicePreviewRef,
-      setPlaybackError,
-      speakerSnippetEndMsRef,
-    ],
-  );
   const playSpeakerSnippet = useCallback(
-    (speakerId: string) => {
+    (speakerId: string, source: SampleSource = "assignments") => {
       const segment = speakerSamples.get(speakerId);
       if (!segment) {
         setPlaybackError("No saved voice sample is available for this speaker.");
@@ -1089,10 +867,9 @@ export function useMeetingsController(selectedId: string) {
         setPlaybackError("No saved voice sample of at least 5 seconds is available for this speaker.");
         return;
       }
-      playSegment(sampleWindow.startMs);
-      speakerSnippetEndMsRef.current = sampleWindow.endMs;
+      playSegment(sampleWindow.startMs, { speakerId, endMs: sampleWindow.endMs, source });
     },
-    [speakerSamples, playbackMixEndMs, playbackMixOriginMs, playSegment, setPlaybackError, speakerSnippetEndMsRef],
+    [speakerSamples, playbackMixEndMs, playbackMixOriginMs, playSegment, setPlaybackError],
   );
   const focusSpeakerAssignment = useCallback(
     (speakerId: string) => {
@@ -1104,72 +881,6 @@ export function useMeetingsController(selectedId: string) {
     },
     [setSpeakerAssignmentRequest, speakerAssignmentRequestIdRef],
   );
-  const playSavedVoicePreview = useCallback(
-    async (profileId: string, previewUrl: string) => {
-      if (!previewUrl) return;
-      speakerSnippetEndMsRef.current = null;
-      audioRef.current?.pause();
-      let preview = savedVoicePreviewRef.current;
-      if (preview && savedVoicePreviewProfileIdRef.current === profileId && !preview.paused) {
-        preview.pause();
-        savedVoicePreviewProfileIdRef.current = "";
-        return;
-      }
-      if (!preview) {
-        preview = new Audio();
-        preview.preload = "metadata";
-        savedVoicePreviewRef.current = preview;
-      } else {
-        preview.pause();
-      }
-      savedVoicePreviewProfileIdRef.current = profileId;
-      preview.src = apiUrl(previewUrl);
-      preview.currentTime = 0;
-      preview.onended = () => {
-        if (savedVoicePreviewProfileIdRef.current === profileId) savedVoicePreviewProfileIdRef.current = "";
-      };
-      preview.onerror = () => {
-        if (savedVoicePreviewProfileIdRef.current === profileId) savedVoicePreviewProfileIdRef.current = "";
-        setPlaybackError("The saved voice sample could not be played.");
-        void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"], exact: true });
-      };
-      try {
-        await preview.play();
-        setPlaybackError("");
-      } catch (error) {
-        savedVoicePreviewProfileIdRef.current = "";
-        setPlaybackError(error instanceof Error ? error.message : "The saved voice sample could not be played.");
-      }
-    },
-    [
-      audioRef,
-      queryClient,
-      savedVoicePreviewProfileIdRef,
-      savedVoicePreviewRef,
-      setPlaybackError,
-      speakerSnippetEndMsRef,
-    ],
-  );
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!pendingPlaybackRef.current || !audio) return;
-    audio.load();
-  }, [audioRef, detail?.id, pendingPlaybackRef]);
-  const handlePlaybackMetadata = useCallback(() => {
-    const request = pendingPlaybackRef.current;
-    if (!request) return;
-    pendingPlaybackRef.current = null;
-    void playLoadedAudio(request);
-  }, [pendingPlaybackRef, playLoadedAudio]);
-  const handlePlaybackTimeUpdate = useCallback(() => {
-    const playback = captureCurrentPlayback();
-    setPlaybackMeetingTimeMs(Math.max(0, Math.round(playback.meetingTimeMs)));
-    const stopAtMs = speakerSnippetEndMsRef.current;
-    if (stopAtMs == null) return;
-    if (playback.meetingTimeMs < stopAtMs) return;
-    speakerSnippetEndMsRef.current = null;
-    audioRef.current?.pause();
-  }, [audioRef, captureCurrentPlayback, setPlaybackMeetingTimeMs, speakerSnippetEndMsRef]);
   const seekCitation = useCallback(
     (segmentId: string) => {
       const start = segmentStarts.get(segmentId);
@@ -1177,14 +888,7 @@ export function useMeetingsController(selectedId: string) {
     },
     [segmentStarts, playSegment],
   );
-  const openMeetingSettings = useCallback(() => {
-    try {
-      window.sessionStorage.setItem(SETTINGS_SECTION_REQUEST_STORAGE_KEY, "meetings");
-    } catch {
-      // Settings still opens when session storage is unavailable.
-    }
-    setLocation("/settings");
-  }, [setLocation]);
+  const openMeetingSettings = useCallback(() => openSettingsSection("meetings", setLocation), [setLocation]);
   const openReprocessDialog = useCallback(() => {
     const availability = detail?.reprocessing;
     reprocessMutation.reset();
@@ -1206,7 +910,6 @@ export function useMeetingsController(selectedId: string) {
     meetingImportMutation,
     meetingImportCancelMutation,
     controlMutation,
-    titleMutation,
     deleteMeetingMutation,
     exportMutation,
     runSavedExportAction,
@@ -1220,9 +923,11 @@ export function useMeetingsController(selectedId: string) {
     undoSegment,
     recoveryMutation,
     reprocessMutation,
-    speakerMutation,
-    speakerProfileNameMutation,
     splitSpeakerMutation,
+    separateVoice: (id: string, speakerId: string, onSuccess: () => void) => {
+      if (!queryClient.isMutating({ mutationKey: splitSpeakerKey }))
+        splitSpeakerMutation.mutate({ id, speakerId }, { onSuccess });
+    },
     chatMutation,
     meetings,
     meetingsTotal,
@@ -1256,36 +961,25 @@ export function useMeetingsController(selectedId: string) {
     testWarning,
     meetingStartStatus,
     meetingImportBusy,
-    liveSegments,
     segmentStarts,
     genericSpeakerNames,
-    groupedSegments,
-    reviewFiltersActive,
-    visibleTranscriptSegments,
-    reviewMatchIndex,
-    canEditVisibleTranscript,
-    reviewSpeakers,
-    moveReviewMatch,
     technicalAnalysisModel,
     analysis,
     hasCanonicalTranscript,
     outputsStale,
     generateAnalysis,
     hasPlayableAudio,
+    playNote: hasPlayableAudio && detail?.segments.length ? playSegment : undefined,
     activePlaybackSegmentId,
     playbackMixEndMs,
-    reviewTimelineMarkers,
-    canPlaySpeakerSamples,
+    savedTimelineMarkers,
     playableSpeakerIds,
     aecMetrics,
     latestCheckpoint,
     expectedCheckpointTrackCount,
-    playSegment,
+    ...playback,
     playSpeakerSnippet,
     focusSpeakerAssignment,
-    playSavedVoicePreview,
-    handlePlaybackMetadata,
-    handlePlaybackTimeUpdate,
     seekCitation,
     openMeetingSettings,
     openReprocessDialog,

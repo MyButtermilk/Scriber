@@ -11,14 +11,14 @@ import ssl
 import time
 import xml.etree.ElementTree as ET
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from html import unescape
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp.abc import AbstractResolver
@@ -29,6 +29,7 @@ from src.runtime.cancellation import to_thread_cancellation_barrier
 MAX_FEED_BYTES = 5 * 1024 * 1024
 MAX_AUDIO_BYTES = 256 * 1024 * 1024
 MAX_FEED_EPISODES = 200
+MAX_EPISODE_TITLE = 300
 # Feed refresh, search and processing downloads share this pool.
 SHARED_CONNECTIONS = 3
 # Long-lived listening streams use their own pool so they cannot starve it.
@@ -112,6 +113,14 @@ class FeedEpisode:
     extension: str
     published_at: str
     duration_seconds: int | None
+    title_complete: bool = True
+    identity_conflict: bool = False
+
+    @property
+    def has_guid(self) -> bool:
+        # A URL fallback is sufficient for manual playback, not proof of a
+        # publisher-stable episode identity.
+        return bool(self.guid and self.guid != self.media_url and not self.identity_conflict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +167,47 @@ def _plain(value: str, limit: int = 1600) -> str:
     return " ".join(unescape(re.sub(r"<[^>]*>", " ", value or "")).split())[:limit]
 
 
+def _episode_duration(item: ET.Element) -> int | None:
+    fields = item.findall(f"{_ITUNES}duration")
+    if len(fields) != 1 or len(fields[0]):
+        return None
+    raw = (fields[0].text or "").strip()
+    # RSS uses seconds, MM:SS or HH:MM:SS. Do not silently carry malformed
+    # clock fields into the next minute/hour or parse an unbounded integer.
+    if not re.fullmatch(r"[0-9]{1,6}(?::[0-5][0-9]){0,2}", raw):
+        return None
+    seconds = 0
+    for field in raw.split(":"):
+        seconds = seconds * 60 + int(field)
+    return seconds if 0 < seconds <= 7 * 24 * 3600 else None
+
+
+def _episode_title(item: ET.Element) -> tuple[str, bool]:
+    # XML has already decoded escaped punctuation. Treat e.g. "<Trailer>"
+    # as text, not as HTML to discard before applying an exclusion.
+    titles = item.findall("title")
+    # CDATA may still contain HTML entities, including letters within terms.
+    title = " ".join(unescape("".join(titles[0].itertext())).split()) if titles else ""
+    complete = len(titles) == 1 and not len(titles[0]) and 0 < len(title) <= MAX_EPISODE_TITLE
+    return title[:MAX_EPISODE_TITLE] or "Untitled episode", complete
+
+
+def unsigned_enclosure(url: str) -> str:
+    """Compare common expiring links without dropping content selectors like ?episode=."""
+    base, _, query = url.partition("?")
+    if not query:
+        return url
+    kept = []
+    for pair in query.split("&"):
+        key = unquote_plus(pair.partition("=")[0]).lower()
+        if key in {"sig", "signature", "token", "expires", "policy", "key-pair-id", "hdnea"} or key.startswith(
+            ("x-amz-", "x-goog-")
+        ):
+            continue
+        kept.append(pair)
+    return base + ("?" + "&".join(kept) if kept else "")
+
+
 class _NoDTD(ET.TreeBuilder):
     def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
         raise PodcastError("Podcast feeds with document type declarations are unsupported.")
@@ -177,8 +227,8 @@ def parse_feed(payload: bytes) -> PodcastFeed:
     if not title:
         raise PodcastError("The podcast feed has no title.")
     episodes: list[FeedEpisode] = []
-    seen: set[str] = set()
-    seen_urls: set[str] = set()
+    seen: dict[str, int] = {}
+    seen_urls: dict[str, int] = {}
     # Parse every supplied item's metadata, then take the newest bounded set.
     for item in channel.findall("item")[:4000]:
         enclosure = item.find("enclosure")
@@ -193,11 +243,20 @@ def parse_feed(payload: bytes) -> PodcastFeed:
         extension = _AUDIO_TYPES.get(mime) or (suffix if suffix in set(_AUDIO_TYPES.values()) else "")
         if not extension or (mime and not mime.startswith("audio/") and mime != "application/octet-stream"):
             continue
-        guid = (item.findtext("guid", "").strip() or media_url)[:4096]
+        identifiers = item.findall("guid")
+        guid = (identifiers[0].text or "").strip() if len(identifiers) == 1 and not len(identifiers[0]) else ""
+        if not guid or len(guid) > 4096:
+            guid = media_url
         if guid in seen or media_url in seen_urls:
+            # Keep the existing single manual entry for a duplicate. Conflicting
+            # identifiers must not make its first occurrence a paid selection.
+            for index in {seen.get(guid), seen_urls.get(media_url)}:
+                if index is not None:
+                    prior = episodes[index]
+                    if prior.guid != guid or prior.media_url != media_url:
+                        episodes[index] = replace(prior, identity_conflict=True)
             continue
-        seen.add(guid)
-        seen_urls.add(media_url)
+        seen[guid] = seen_urls[media_url] = len(episodes)
         published = ""
         try:
             stamp = parsedate_to_datetime(item.findtext("pubDate", ""))
@@ -206,22 +265,17 @@ def parse_feed(payload: bytes) -> PodcastFeed:
             published = stamp.astimezone(UTC).isoformat()
         except TypeError, ValueError, OverflowError:
             pass
-        duration = None
-        raw_duration = item.findtext(f"{_ITUNES}duration", "")
-        if re.fullmatch(r"\d+(?::\d{1,2}){0,2}", raw_duration):
-            duration = 0
-            for value in raw_duration.split(":"):
-                duration = duration * 60 + int(value)
-            duration = min(duration, 7 * 24 * 3600)
+        episode_title, title_complete = _episode_title(item)
         episodes.append(
             FeedEpisode(
                 guid=guid,
-                title=_plain(item.findtext("title", "Untitled episode"), 300),
+                title=episode_title,
                 description=_plain(item.findtext("description", "")),
                 media_url=media_url,
                 extension=extension,
                 published_at=published,
-                duration_seconds=duration,
+                duration_seconds=_episode_duration(item),
+                title_complete=title_complete,
             )
         )
     episodes.sort(key=lambda item: item.published_at, reverse=True)

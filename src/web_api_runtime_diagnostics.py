@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from src import desktop_notification
 from src.api.transcript_routes import TranscriptView
 from src.core.hot_path_tracer import HotPathTracer
 from src.core.logging_setup import run_diagnostic_write
@@ -498,6 +499,19 @@ class _WebApiRuntimeDiagnosticsMixin:
             if loop.is_running():
                 loop.call_soon_threadsafe(_spawn_toast)
 
+    def _notify_dictation_insertion_skipped(self, reason: str) -> None:
+        """Queue a best-effort background notice from the controller or insertion worker."""
+        if not desktop_notification.is_dictation_insertion_skip_reason(reason):
+            return
+        try:
+            self._spawn_detached_threadsafe(
+                lambda: desktop_notification.request_dictation_insertion_skipped_notification(reason),
+                name="dictation_insertion_skipped_notification",
+            )
+        except Exception:
+            # Optional delivery must never change the outcome of an insertion.
+            return
+
     def _hide_recording_overlay_async(self, *, session_id: str | None = None) -> None:
         # A successor's initializing overlay is shown before _session_id changes.
         # The native owner fence must therefore accompany the queued hide even
@@ -535,6 +549,7 @@ class _WebApiRuntimeDiagnosticsMixin:
             summary_status=data.get("summaryStatus", "idle"),
             summary_error=str(data.get("summaryError", "") or ""),
             summary_updated_at=str(data.get("summaryUpdatedAt", "") or ""),
+            media_error=str(data.get("mediaError", "") or ""),
             _preview=str(data.get("preview", "") or data.get("_previewText", "") or ""),
             _content_loaded=True,
             _summary_loaded=True,

@@ -24,7 +24,6 @@ from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionCo
 from src.data.meeting_import_store import MeetingImportStatus
 from src.data.meeting_store import InvalidMeetingTransition, MeetingConflict, MeetingNotFound
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
-from src.runtime.pcm_audio import pcm16le_rms
 from src.runtime.support_bundle import redact_text
 from src.soniox_region import soniox_realtime_websocket_url
 from src.web_api_meeting_helpers import (
@@ -620,25 +619,18 @@ class _WebApiMeetingSessionMixin:
             return
         if transcriber is not None:
             transcriber.enqueue_from_thread(provider_source, pcm)
-        now = _wa().time.monotonic()
-        key = (meeting_id, provider_source)
-        if now - self._meeting_last_level_broadcast.get(key, 0.0) < (1.0 / 30.0):
-            return
-        self._meeting_last_level_broadcast[key] = now
-        rms = min(1.0, pcm16le_rms(pcm) / 32768.0)
-        self._loop.call_soon_threadsafe(
-            self._enqueue_control_broadcast,
-            meeting_audio_level_event(meeting_id, provider_source, rms),
-        )
+        rms = self._meeting_levels.sample(meeting_id, provider_source, pcm)
+        if rms is not None:
+            self._loop.call_soon_threadsafe(
+                self._enqueue_control_broadcast,
+                meeting_audio_level_event(meeting_id, provider_source, rms),
+            )
 
     def clear_meeting_audio_level_state(self, meeting_id: str) -> None:
         """Drop per-meeting throttle state when capture ownership ends."""
-
-        level_state = getattr(self, "_meeting_last_level_broadcast", None)
-        if not isinstance(level_state, dict):
-            return
-        level_state.pop((meeting_id, "microphone"), None)
-        level_state.pop((meeting_id, "system"), None)
+        levels = getattr(self, "_meeting_levels", None)
+        if levels is not None:
+            levels.clear(meeting_id)
 
     def on_meeting_checkpoint(self, meeting_id: str, checkpoint: dict[str, Any]) -> None:
         """Forward durable checkpoint metadata from recorder threads."""

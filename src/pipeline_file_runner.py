@@ -50,6 +50,7 @@ from src.soniox_region import soniox_rest_api_base_url
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from src.core.media_progress import PartProgressCallback
     from src.data.transcription_part_store import DurableTranscriptionCheckpoint
 
 _DIRECT_CONTENT_TYPES = {
@@ -93,6 +94,7 @@ class _ScriberPipelineFileRunnerMixin:
         task: Any
         runner: Any
         on_progress: Callable[[str], None] | None
+        on_part_progress: PartProgressCallback | None
         on_status_change: Callable[[str], Any] | None
         on_transcription: Callable[[str, bool], None] | None
         _last_error_diagnostics: dict[str, Any]
@@ -767,6 +769,7 @@ class _ScriberPipelineFileRunnerMixin:
                     model=self._execution_model(Config.DEFAULT_OPENROUTER_STT_MODEL),
                     language=self._execution_language(),
                     on_progress=self.on_progress,
+                    on_part_progress=self.on_part_progress,
                     timeout_secs=batch_timeout_seconds,
                     checkpoint=self.transcription_checkpoint,
                     request_word_timestamps=(
@@ -842,6 +845,7 @@ class _ScriberPipelineFileRunnerMixin:
                         custom_vocab=self._execution_custom_vocab(),
                         diarize=self.direct_file_speaker_diarization,
                         on_progress=self.on_progress,
+                        on_part_progress=self.on_part_progress,
                         timeout_secs=batch_timeout_seconds,
                         checkpoint=self.transcription_checkpoint,
                         prepared_audio=prepared_audio,

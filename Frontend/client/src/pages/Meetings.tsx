@@ -1,9 +1,8 @@
-import { AlertTriangle, FileUp } from "lucide-react";
+import { AlertTriangle, ArrowLeft, FileUp, Library } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { PageIntro } from "@/components/page-intro";
-import { stateLabel, stateTone } from "@/components/meeting/meeting-helpers";
 import { useMeetingsController } from "@/components/meeting/useMeetingsController";
 import { MeetingHistoryRail } from "@/components/meeting/MeetingHistoryRail";
 import { MeetingNewSetupPanel } from "@/components/meeting/MeetingNewSetupPanel";
@@ -26,36 +25,74 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
     detail,
   } = ctrl;
 
+  const capturing = detail?.state === "recording" || detail?.state === "paused";
+  const importBlocked = meetingImportBusy || !!activeMeeting || ctrl.deviceTestPending || ctrl.startMutation.isPending;
+  const openFile = () => meetingImportRef.current?.click();
+  const importShortcut = useWorkspaceShortcut("O", openFile, !selectedId && !importBlocked);
+  const openHistory = () => {
+    const target = document.getElementById("saved-meetings");
+    if (!target) return;
+    target.scrollIntoView({ block: "start" });
+    (target.querySelector("input") ?? target).focus({ preventScroll: true });
+  };
   return (
     <div
-      className="app-page-shell transcription-page meetings-page flex min-h-[calc(100dvh-3.5rem)] flex-col px-4 py-5 md:px-6 md:py-6"
+      className="app-page-shell meetings-page"
+      data-meeting-view={selectedId ? "detail" : "setup"}
+      data-live-meeting={capturing || undefined}
       data-page-accent="meetings"
       data-page-shell="meetings"
       data-websocket-connected={meetingWsConnected ? "true" : "false"}
     >
-      <PageIntro
-        className={selectedId ? "meetings-detail-intro" : undefined}
-        eyebrow={t("Meeting workspace")}
-        title={t("Meetings")}
-        description={t(
-          "Choose the output you use in Teams. Scriber saves both audio tracks locally without accessing video.",
-        )}
-        accent="meetings"
-        titleAccessory={
-          activeMeeting && activeMeeting.id !== selectedId ? (
-            <Badge variant="outline" className={stateTone(activeMeeting.state)}>
-              {stateLabel(activeMeeting.state, t)}
-            </Badge>
-          ) : null
-        }
-        actions={
-          !selectedId ? (
+      {selectedId ? (
+        <div className="meeting-return">
+          <h1 className="sr-only">{t("Meetings")}</h1>
+          <Button type="button" size="sm" variant="ghost" onClick={() => ctrl.setLocation("/meetings")}>
+            <ArrowLeft aria-hidden="true" />
+            {t("All meetings")}
+          </Button>
+          {!capturing && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={openHistory}
+              aria-controls="saved-meetings"
+              aria-label={t("Saved meetings")}
+              title={t("Saved meetings")}
+            >
+              <Library aria-hidden="true" />
+              <span>{t("Saved meetings")}</span>
+            </Button>
+          )}
+        </div>
+      ) : (
+        <PageIntro
+          title={t("Meetings")}
+          actions={
             <>
+              {ctrl.meetings.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={openHistory}
+                  aria-controls="saved-meetings"
+                  aria-label={t("Saved meetings")}
+                  title={t("Saved meetings")}
+                  className="open-meeting-list"
+                >
+                  <Library aria-hidden="true" />
+                  <span>{t("Saved meetings")}</span>
+                </Button>
+              )}
               <input
                 ref={meetingImportRef}
                 type="file"
                 accept="audio/*,video/*,.m4a,.m4v,.mkv,.webm,.opus,.flac,.wav,.mp3,.mp4,.mov,.avi"
                 className="sr-only"
+                tabIndex={-1}
+                disabled={importBlocked}
                 aria-label={t("Import meeting recording")}
                 onChange={(event) => {
                   const file = event.target.files?.[0];
@@ -86,23 +123,23 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
               <Button
                 type="button"
                 variant="outline"
-                disabled={
-                  meetingImportBusy || Boolean(activeMeeting) || ctrl.deviceTestPending || ctrl.startMutation.isPending
-                }
-                onClick={() => meetingImportRef.current?.click()}
+                disabled={importBlocked}
+                onClick={openFile}
+                aria-keyshortcuts="Control+O"
+                title={t("Import recording") + " · " + importShortcut}
               >
                 {meetingImportBusy ? <WavePhysicsLoader size="inline" /> : <FileUp />}
                 <span className="hidden sm:inline">{t("Import recording")}</span>
                 <span className="sm:hidden">{t("Import")}</span>
               </Button>
             </>
-          ) : null
-        }
-      />
+          }
+        />
+      )}
 
-      {!capabilitiesQuery.isLoading && !capabilitiesQuery.data?.nativeMeetingCapture && (
+      {!selectedId && !capabilitiesQuery.isLoading && !capabilitiesQuery.data?.nativeMeetingCapture && (
         <div
-          className="mb-4 flex items-start gap-3 rounded-2xl border border-amber-300/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100"
+          className="mb-4 flex items-start gap-3 rounded-2xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning"
           role="status"
         >
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
@@ -117,30 +154,51 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
         </div>
       )}
 
-      <h2 className="sr-only">{t("Meeting workspace")}</h2>
-      <div className="grid min-h-[680px] flex-1 gap-4 min-[1100px]:grid-cols-[244px_minmax(0,1fr)]">
-        <MeetingHistoryRail ctrl={ctrl} />
-        <main
-          className={`meetings-workspace-panel min-w-0 overflow-hidden rounded-[26px] ${!selectedId ? "max-[1100px]:row-start-1" : ""}`}
-        >
-          {!selectedId ? (
-            <MeetingNewSetupPanel ctrl={ctrl} />
-          ) : detailQuery.isLoading ? (
-            <div className="flex min-h-96 items-center justify-center">
-              <WavePhysicsLoader size="panel" label={t("Loading…")} />
+      <section className="meetings-workspace-panel" aria-label={t("Meeting workspace")}>
+        <h2 className="sr-only">{t("Meeting workspace")}</h2>
+        {!selectedId ? (
+          <MeetingNewSetupPanel ctrl={ctrl} />
+        ) : detailQuery.isLoading ? (
+          <div className="flex min-h-96 items-center justify-center">
+            <WavePhysicsLoader size="panel" label={t("Loading…")} />
+          </div>
+        ) : !detail ? (
+          <div className="flex min-h-56 items-center justify-center p-5 text-center" role="alert">
+            <div>
+              <AlertTriangle className="mx-auto mb-3 h-8 w-8 text-destructive" />
+              <p className="font-medium">{t("Meeting could not be loaded.")}</p>
+              <Button variant="outline" type="button" className="mt-4" onClick={() => void detailQuery.refetch()}>
+                {t("Retry")}
+              </Button>
             </div>
-          ) : detailQuery.isError || !detail ? (
-            <div className="flex h-full items-center justify-center text-center">
-              <div>
-                <AlertTriangle className="mx-auto mb-3 h-8 w-8 text-destructive" />
-                <p className="font-medium">{t("Meeting could not be loaded.")}</p>
+          </div>
+        ) : (
+          <>
+            {detailQuery.isRefetchError && (
+              <div
+                role="status"
+                className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm"
+              >
+                <AlertTriangle className="size-4 shrink-0 text-warning" aria-hidden="true" />
+                <span className="min-w-40 flex-1">
+                  {t("The meeting could not be refreshed. You can still review the last loaded version.")}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={detailQuery.isFetching}
+                  onClick={() => void detailQuery.refetch()}
+                >
+                  {t("Retry")}
+                </Button>
               </div>
-            </div>
-          ) : (
+            )}
             <MeetingDetailWorkspace ctrl={ctrl} />
-          )}
-        </main>
-      </div>
+          </>
+        )}
+      </section>
+      {!capturing && <MeetingHistoryRail ctrl={ctrl} />}
 
       <MeetingDialogs ctrl={ctrl} />
     </div>

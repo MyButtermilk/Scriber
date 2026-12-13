@@ -23,10 +23,10 @@ export function transcriptHistoryPeriod(createdAt?: string, now: Date = new Date
     return { key: "today", label: translateNow("Today") };
   }
   if (ageInDays <= 7) {
-    return { key: "last-week", label: translateNow("Last week") };
+    return { key: "last-week", label: translateNow("Previous 7 days") };
   }
   if (ageInDays <= 30) {
-    return { key: "last-month", label: translateNow("Last month") };
+    return { key: "last-month", label: translateNow("Previous 30 days") };
   }
   return { key: "older", label: translateNow("Older") };
 }

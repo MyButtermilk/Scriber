@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -56,14 +56,49 @@ describe("shared backend connection", () => {
     vi.useRealTimers();
   });
 
+  it("only rerenders shared subscribers on a real connection change across 20 failed retries", () => {
+    const renders = vi.fn();
+    const receive = vi.fn();
+    function Subscriber() {
+      const { isConnected } = useSharedWebSocket(receive);
+      renders(isConnected);
+      return null;
+    }
+    const view = render(
+      <WebSocketProvider>
+        {Array.from({ length: 8 }, (_, key) => (
+          <Subscriber key={key} />
+        ))}
+      </WebSocketProvider>,
+    );
+    act(() => Socket.instances[0].open());
+    act(() => Socket.instances[0].close());
+    expect(renders.mock.calls.slice(-8)).toEqual(Array(8).fill([false]));
+    renders.mockClear();
+    for (let attempt = 1; attempt <= 20; attempt++) {
+      act(() => vi.advanceTimersByTime(30_000));
+      act(() => Socket.instances[attempt].close());
+    }
+    expect(renders).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(30_000));
+    const recovered = Socket.instances[21];
+    act(() => recovered.open());
+    expect(renders.mock.calls).toEqual(Array(8).fill([true]));
+    recovered.emit("state");
+    expect(receive).toHaveBeenCalledTimes(8);
+    view.unmount();
+  });
+
   it("only sends high-rate meter samples to interested views and keeps direct subscribers compatible", () => {
     const page = vi.fn();
     const mic = vi.fn();
     const meeting = vi.fn();
+    const progress = vi.fn();
     const all = vi.fn();
     const { result, unmount } = renderHook(
       () => {
         useSharedWebSocket(page);
+        useSharedWebSocket(progress, "transcript_progress");
         useSharedWebSocket(mic, "audio_level");
         useSharedWebSocket(meeting, "meeting_audio_level");
         return useWebSocketContext();
@@ -80,20 +115,68 @@ describe("shared backend connection", () => {
     for (let i = 0; i < 60; i++) {
       ws.emit("audio_level");
       ws.emit("meeting_audio_level");
+      ws.emit("transcript_progress");
     }
     ws.emit("state");
     expect(page).toHaveBeenCalledTimes(1);
+    expect(progress).toHaveBeenCalledTimes(61);
     expect(mic).toHaveBeenCalledTimes(61);
     expect(meeting).toHaveBeenCalledTimes(61);
-    expect(all).toHaveBeenCalledTimes(121);
+    expect(all).toHaveBeenCalledTimes(181);
     unsubscribe();
     ws.emit("status");
-    expect(all).toHaveBeenCalledTimes(121);
+    expect(all).toHaveBeenCalledTimes(181);
     result.current.send({ type: "ping" });
     expect(ws.send).toHaveBeenCalledWith('{"type":"ping"}');
     unmount();
     expect(ws.close).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("requests only the visible meeting stream and restores it on reconnect", () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const show = (state: DocumentVisibilityState) => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const pill = vi.fn();
+    const meter = vi.fn();
+    const { result, unmount } = renderHook(useWebSocketContext, { wrapper: Wrapper });
+    try {
+      const first = Socket.instances[0];
+      act(() => first.open());
+      const removePill = result.current.subscribe(pill, "meeting_audio_presence");
+      first.emit("meeting_audio_level");
+      const removeMeter = result.current.subscribe(meter, "meeting_audio_level");
+      first.emit("meeting_audio_level");
+      expect(pill).toHaveBeenCalledTimes(2);
+      expect(meter).toHaveBeenCalledOnce();
+      show("hidden");
+      show("hidden");
+      first.emit("meeting_state");
+      expect(pill).toHaveBeenCalledTimes(3);
+      show("visible");
+      removeMeter();
+      expect(first.send.mock.calls.flat()).toEqual([
+        "meeting_levels:off",
+        "meeting_levels:presence",
+        "meeting_levels:meter",
+        "meeting_levels:off",
+        "meeting_levels:meter",
+        "meeting_levels:presence",
+      ]);
+      act(() => first.onclose?.());
+      act(() => vi.advanceTimersByTime(1000));
+      const second = Socket.instances[1];
+      act(() => second.open());
+      removePill();
+      expect(second.send.mock.calls.flat()).toEqual(["meeting_levels:presence", "meeting_levels:off"]);
+      unmount();
+      show("hidden");
+      expect(second.send).toHaveBeenCalledTimes(2);
+    } finally {
+      visibility.mockRestore();
+    }
   });
 
   it("drops old messages during credential changes and waits for a new handshake", () => {

@@ -97,11 +97,40 @@ Validate accepted authentication with a real download before reporting sign-in r
   exists. Retain owned source audio while resume requires it, and delete the
   checkpoints with transcript deletion. Soniox can resume known remote IDs
   through polling; a lost create response is not an idempotent request.
+  For checkpointed OpenRouter uploads, release only the exact part of the
+  current attempt when the HTTP client reports an initial connection failure
+  or connect timeout, one transport attempt, zero bytes written and no response.
+  A redirect, missing telemetry or lost response leaves the part protected.
 - Caption-first YouTube jobs persist the audio STT route only as
   `plannedFallbackRoute`. They select one actual `executionRoute` after caption
   resolution, and `executedRoute` must later match that selection. A successful
   caption run must never be reported as if the planned billable audio fallback
-  executed.
+  executed. When a YouTube audio checkpoint exists, continue from that
+  audio and skip any new caption lookup, even if captions are now available.
+- File and YouTube progress belongs to the current in-memory attempt. Keep
+  status, summary ownership, cancellation, retry and paid-call fences authoritative.
+  Drop late callbacks after an attempt changes. A phase with no measurement has
+  no percentage or countdown. Report yt-dlp byte measurements at most four
+  times a second and omit an unverified total. For multipart STT, count a part
+  only after validation and any required durable checkpoint. Use elapsed time
+  for newly transcribed parts and their non-overlapping audio durations to
+  estimate remaining provider time. Reused parts count toward completion but
+  contribute no timing samples. Never poll a provider or persist an additional
+  checkpoint for progress. See [the transport contract](desktop-and-api.md#rest-and-websocket-contracts).
+- A separate estimate to canonical transcript completion excludes any summary.
+  On first attempts only, a read-only worker reads the latest 64 attempts
+  before indexed joins. It skips busy databases and discards results after
+  250 ms. It selects successful first File attempts from the past 30 days
+  with matching frozen provider, model, transport, language, response, timing,
+  diarization and request options. A File attempt spans the provider and local
+  finalization after input preparation. YouTube attempts include download time
+  and cannot supply samples.
+  Either workflow may use comparable File timings once its audio is ready.
+  Scale timings for recordings within 20% of the current duration. Require
+  at least three samples and at least 75% of candidates within 25% of the
+  median, then use the median of those inliers. Missing, stale, inconsistent
+  or unavailable evidence leaves this estimate absent. This lookup reads no
+  transcript text, filenames or source URLs and creates no new durable data.
 - Direct aiohttp provider calls created by the production controller share one
   `ProviderHttpTransport` on the owning asyncio event loop. Keep its bounded
   Happy-Eyeballs/DNS/connection pool and close it during backend shutdown.
@@ -517,13 +546,52 @@ Validate accepted authentication with a real download before reporting sign-in r
   30-second flush chunks. Pipecat no longer carries the legacy transport
   `vad_analyzer` parameter, so file transcription must not depend on transport
   VAD frames to trigger ONNX recognition. Long files and Live Mic dictations
-  beyond five minutes must flush completed chunks instead of dropping earlier
-  PCM; each chunk ends in the quietest 100 ms of its last 10 seconds so no word
-  is split. CancelFrame and the terminal-transcription skip mark discard the
-  buffer without inference. Live Mic starts loading an already downloaded
-  model at StartFrame (never a download), and its stop budget is
-  `max(30, 8 + 0.35 × recording length)` seconds, capped at 600, because the
-  buffered recording is transcribed locally after stop.
+  beyond five minutes flush each completed chunk and preserve every sample.
+  The service looks for a quiet 100 ms interval in the last ten seconds to
+  reduce cuts inside words. Cancellation and the skip flag discard the buffer
+  without inference. StartFrame preloads only an installed model. The stop
+  budget in seconds is `max(30, 8 + 0.35 × recording length)` for the existing
+  ONNX models and `max(45, 30 + recording length)` for Cohere's CPU decoder.
+  Both have a 600-second ceiling. Completion releases the wait immediately.
+  A selected `onnx_local` primary never falls through to a cloud STT fallback.
+  Separate caption, analysis, summary and text cleanup choices still apply.
+- `src/cohere_model.py` pins the public
+  [ryusei-46 export](https://huggingface.co/ryusei-46/cohere-transcribe-2-ONNX/tree/e801bb77ee513e893d351fc9690a3dc60a892dfe)
+  of Cohere Transcribe 2. Only explicit model download can fetch its nine
+  allowlisted files, with no Hub token or remote code. A mismatched file is
+  replaced independently. Require verified SHA-256 values before publishing
+  readiness and before opening a cold session. Polls use the marker, lengths
+  and modification timestamps. Deletion is confined to this managed revision.
+  `src/cohere_transcribe.py` uses the packaged `nemo128` feature extractor,
+  the Q4 cross-attention encoder and cached autoregressive decoder on CPU.
+  Audio is mono at 16 kHz. Resample streams with `soxr`, split at quiet points
+  within 30 seconds, and pass each sample once. Automatic detection and
+  explicit language prompts return plain text without word timestamps.
+  The two CPU sessions are shared across live and file paths under one
+  inference lock. The alignment output and a second Silero model are unused.
+  The local provider session reserves its model for the entire buffered
+  pipeline, including the final flush. Reserve each preload, load and inference
+  before submitting it to the executor. Release it when the worker finishes,
+  even if its asyncio waiter was cancelled while the worker was still queued.
+  Cancellation signals the CPU worker between decoder calls. Discard partial
+  text and leave temporary WAV cleanup with the worker until it has stopped.
+  For YouTube, defer checking the
+  frozen audio model until captions and durable results have been ruled out.
+- New local Meeting captures and imports pin `initialOnnxModel` before
+  calendar lookup or upload. Both tracks and retries use the original choice.
+  Explicit full retranscription takes precedence. Existing recordings without
+  the new field retain the previous resolution. Keep model files available
+  throughout active capture, pause, import and finalization. An idle Cohere
+  session may release RAM during capture and reload after stop. Keep one
+  session across both tracks, including settings changes and concurrent use
+  of another model. A switch may temporarily retain other leased models.
+  Retire them on last release and keep a single idle dictation model warm.
+  Persist each Cohere result before starting the next track. Release a
+  meeting-only session before either speaker pass, waiting only for an
+  eviction this finalizer initiated. On abort, a remaining worker or other
+  active user owns the last release. Other providers retain their per-track
+  speaker processing and paid-call recovery order.
+- Preserve the existing Parakeet download formats.
   Primeline Parakeet support uses ready Hugging Face artifacts only; Scriber
   must not quantize this model on end-user machines. Preserve `fp32` through
   `geier/deskscribe-parakeet-primeline-onnx` with the manifest/checksum-backed

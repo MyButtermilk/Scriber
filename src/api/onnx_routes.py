@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from aiohttp import web
 from loguru import logger
 
+from src import cohere_model as cohere
 from src.config import Config
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
@@ -23,9 +24,11 @@ _PROGRESS_BROADCAST_DRAIN_SECONDS = 2.0
 
 
 class OnnxControllerPort(Protocol):
-    """Only the WebSocket broadcast seam consumed by ONNX routes."""
+    """WebSocket notifications and durable recording reservations."""
 
     async def broadcast(self, payload: dict[str, Any]) -> None: ...
+
+    def is_onnx_model_in_use(self, model_id: str) -> bool: ...
 
 
 @dataclass
@@ -104,7 +107,7 @@ async def model_status(request: web.Request) -> web.Response:
     model_id = request.match_info.get("model_id", "")
     if not model_id:
         return web.json_response({"message": "Missing model ID"}, status=400)
-    quantization = request.query.get("quantization") or Config.ONNX_QUANTIZATION
+    quantization = request.query.get("quantization") or cohere.default_quantization(model_id, Config.ONNX_QUANTIZATION)
 
     try:
 
@@ -133,9 +136,11 @@ async def download_model_route(request: web.Request) -> web.Response:
         return web.json_response({"message": "JSON body must be an object"}, status=400)
 
     model_id = body.get("modelId", "")
-    quantization = body.get("quantization") or Config.ONNX_QUANTIZATION
-    if not model_id:
+    if not isinstance(model_id, str) or not model_id:
         return web.json_response({"message": "Missing modelId"}, status=400)
+    quantization = body.get("quantization") or cohere.default_quantization(model_id, Config.ONNX_QUANTIZATION)
+    if not isinstance(quantization, str):
+        return web.json_response({"message": "Invalid quantization"}, status=400)
 
     try:
         from src.onnx_stt import download_model, get_model_status
@@ -251,10 +256,17 @@ async def download_model_route(request: web.Request) -> web.Response:
                     "quantization": quantization,
                 }
             )
+        failure = "Download failed"
+        if model_id == cohere.MODEL_ID:
+            failure = (
+                cohere.VERIFICATION_ERROR
+                if final_status.get("message") == cohere.VERIFICATION_ERROR
+                else cohere.DOWNLOAD_ERROR
+            )
         return web.json_response(
             {
                 "success": False,
-                "message": "Download failed",
+                "message": failure,
                 "modelId": model_id,
                 "quantization": quantization,
             },
@@ -263,9 +275,10 @@ async def download_model_route(request: web.Request) -> web.Response:
 
     except ValueError as e:
         return web.json_response({"message": str(e)}, status=400)
-    except Exception as e:
-        logger.exception(f"Failed to download model {model_id}")
-        return web.json_response({"message": str(e)}, status=500)
+    except Exception as exc:
+        logger.error("Model download failed for {} (error_type={})", model_id, type(exc).__name__)
+        message = cohere.DOWNLOAD_ERROR if model_id == cohere.MODEL_ID else "Download failed"
+        return web.json_response({"message": message}, status=500)
     finally:
         if progress_tasks is not None:
             remaining = await progress_tasks.close(
@@ -285,11 +298,13 @@ async def delete_model_route(request: web.Request) -> web.Response:
     model_id = request.match_info.get("model_id", "")
     if not model_id:
         return web.json_response({"message": "Missing model ID"}, status=400)
-    quantization = request.query.get("quantization") or Config.ONNX_QUANTIZATION
+    quantization = request.query.get("quantization") or cohere.default_quantization(model_id, Config.ONNX_QUANTIZATION)
 
+    controller = _service(request).controller
     try:
 
         def delete_local_model() -> tuple[str, bool]:
+            from src.onnx_catalog import ModelBusyError
             from src.onnx_stt import delete_model, get_model_info, is_model_downloading
 
             info = get_model_info(model_id)
@@ -297,11 +312,24 @@ async def delete_model_route(request: web.Request) -> web.Response:
                 return "unknown", False
             if is_model_downloading(model_id):
                 return "downloading", False
-            return "deleted", delete_model(model_id, quantization=quantization)
+            try:
+                return "deleted", delete_model(
+                    model_id, quantization=quantization, reserved=controller.is_onnx_model_in_use
+                )
+            except ModelBusyError:
+                return "in_use", False
 
         delete_state, success = await asyncio.to_thread(delete_local_model)
         if delete_state == "unknown":
             return web.json_response({"message": "Unknown model"}, status=404)
+        if delete_state == "in_use":
+            return web.json_response(
+                {
+                    "code": "model_in_use",
+                    "message": "Finish the local recording or transcription before removing this model.",
+                },
+                status=409,
+            )
         if delete_state == "downloading":
             return web.json_response(
                 {"message": "Cannot delete a model while it is downloading"},
@@ -310,7 +338,7 @@ async def delete_model_route(request: web.Request) -> web.Response:
 
         if success:
             logger.info(f"Deleted ONNX model: {model_id}")
-            await _service(request).controller.broadcast(
+            await controller.broadcast(
                 {
                     "type": "onnx_models_updated",
                     "modelId": model_id,

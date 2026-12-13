@@ -1,104 +1,68 @@
 import type { MouseEvent } from "react";
-import { cn } from "@/lib/utils";
 import { useTheme } from "@/components/theme-provider";
 import { useI18n } from "@/i18n";
 
-type ThemeToggleProps = {
-  align?: "compact" | "edge";
-};
-
-export function ThemeToggle({ align = "compact" }: ThemeToggleProps) {
+export function ThemeToggle() {
   const { t } = useI18n();
   const { resolvedTheme, setTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
+  const label = isDark ? t("Switch to light mode") : t("Switch to dark mode");
 
-  const handleToggleClick = (event: MouseEvent<HTMLButtonElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    setTheme(isDark ? "light" : "dark", {
-      origin: {
-        x: rect.left + rect.width / 2,
-        y: rect.top + rect.height / 2,
-      },
+  function toggle(event: MouseEvent<HTMLButtonElement>) {
+    const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
+    setTheme((current) => (current === "dark" ? "light" : "dark"), {
+      origin: { x: left + width / 2, y: top + height / 2 },
     });
-  };
+  }
 
   return (
-    <div className={cn("flex items-center", align === "edge" && "shrink-0")}>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={isDark}
-        aria-label={isDark ? t("Switch to light mode") : t("Switch to dark mode")}
-        title={isDark ? t("Dark mode active") : t("Light mode active")}
-        className={`magic-theme-toggle ${isDark ? "is-dark" : ""}`}
-        onClick={handleToggleClick}
-      >
-        <span className="sr-only">{isDark ? t("Dark mode is active") : t("Light mode is active")}</span>
-
-        <span className="magic-theme-toggle__clouds" aria-hidden="true">
-          <svg className="magic-theme-toggle__cloud magic-theme-toggle__cloud--1" viewBox="0 0 24 24">
-            <path d="M17.5 19C19.9853 19 22 16.9853 22 14.5C22 12.1325 20.1764 10.1906 17.8596 10.0223C17.4116 7.18945 14.9458 5 12 5C9.44521 5 7.28821 6.64333 6.38605 8.91494C6.26257 8.90515 6.13313 8.90002 6 8.90002C3.23858 8.90002 1 11.1386 1 13.9C1 16.6614 3.23858 19 6 19H17.5Z" />
-          </svg>
-          <svg className="magic-theme-toggle__cloud magic-theme-toggle__cloud--2" viewBox="0 0 24 24">
-            <path d="M17.5 19C19.9853 19 22 16.9853 22 14.5C22 12.1325 20.1764 10.1906 17.8596 10.0223C17.4116 7.18945 14.9458 5 12 5C9.44521 5 7.28821 6.64333 6.38605 8.91494C6.26257 8.90515 6.13313 8.90002 6 8.90002C3.23858 8.90002 1 11.1386 1 13.9C1 16.6614 3.23858 19 6 19H17.5Z" />
-          </svg>
-          <svg className="magic-theme-toggle__cloud magic-theme-toggle__cloud--3" viewBox="0 0 24 24">
-            <path d="M17.5 19C19.9853 19 22 16.9853 22 14.5C22 12.1325 20.1764 10.1906 17.8596 10.0223C17.4116 7.18945 14.9458 5 12 5C9.44521 5 7.28821 6.64333 6.38605 8.91494C6.26257 8.90515 6.13313 8.90002 6 8.90002C3.23858 8.90002 1 11.1386 1 13.9C1 16.6614 3.23858 19 6 19H17.5Z" />
-          </svg>
-        </span>
-
-        <span className="magic-theme-toggle__stars" aria-hidden="true">
-          <svg className="magic-theme-toggle__star magic-theme-toggle__star--1" viewBox="0 0 24 24">
-            <path d="M12 2L14.4 9.6H22.4L16 14.4L18.4 22L12 17.2L5.6 22L8 14.4L1.6 9.6H9.6L12 2Z" />
-          </svg>
-          <svg className="magic-theme-toggle__star magic-theme-toggle__star--2" viewBox="0 0 24 24">
-            <path d="M12 2L14.4 9.6H22.4L16 14.4L18.4 22L12 17.2L5.6 22L8 14.4L1.6 9.6H9.6L12 2Z" />
-          </svg>
-          <svg className="magic-theme-toggle__star magic-theme-toggle__star--3" viewBox="0 0 24 24">
-            <path d="M12 2L14.4 9.6H22.4L16 14.4L18.4 22L12 17.2L5.6 22L8 14.4L1.6 9.6H9.6L12 2Z" />
-          </svg>
-          <svg className="magic-theme-toggle__star magic-theme-toggle__star--4" viewBox="0 0 24 24">
-            <path d="M12 2L14.4 9.6H22.4L16 14.4L18.4 22L12 17.2L5.6 22L8 14.4L1.6 9.6H9.6L12 2Z" />
-          </svg>
-          <svg className="magic-theme-toggle__star magic-theme-toggle__star--5" viewBox="0 0 24 24">
-            <path d="M12 2L14.4 9.6H22.4L16 14.4L18.4 22L12 17.2L5.6 22L8 14.4L1.6 9.6H9.6L12 2Z" />
-          </svg>
-          <svg className="magic-theme-toggle__star magic-theme-toggle__star--6" viewBox="0 0 24 24">
-            <path d="M12 2L14.4 9.6H22.4L16 14.4L18.4 22L12 17.2L5.6 22L8 14.4L1.6 9.6H9.6L12 2Z" />
-          </svg>
-        </span>
-
-        <span className="magic-theme-toggle__thumb" aria-hidden="true">
-          <span className="magic-theme-toggle__sun">
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="rgba(255,255,255,0.9)"
-              strokeWidth="2.2"
+    <button
+      type="button"
+      role="switch"
+      aria-checked={isDark}
+      aria-label={t("Dark mode")}
+      title={label}
+      className="magic-theme-toggle"
+      onClick={toggle}
+    >
+      <span className="theme-sky" aria-hidden="true">
+        <svg className="theme-horizon" viewBox="0 0 72 36" fill="currentColor">
+          <g className="theme-clouds">
+            <path opacity=".5" d="M22 30a8 8 0 0 1 11-6 7 7 0 0 1 11 2.5 9 9 0 0 1 12-3 10 10 0 0 1 15-6L76 38H22Z" />
+            <path d="M34 16.8a3.1 3.1 0 1 1 .6-6.1 5 5 0 0 1 9.6.7 2.8 2.8 0 1 1 .3 5.4Z" />
+            <path opacity=".9" d="M55 12a1.7 1.7 0 1 1 .2-3.3 2.9 2.9 0 0 1 5.5.6 1.4 1.4 0 1 1 .3 2.7Z" />
+            <path d="M35 37a7.5 7.5 0 0 1 11-5 8 8 0 0 1 10-4.1 8 8 0 0 1 14.3-3.1l4 14Z" />
+          </g>
+          <g className="theme-stars">
+            <path d="M14 9q.3 4 3.9 4.3Q14.3 13.6 14 18q-.4-4.4-4-4.7Q13.6 13 14 9Zm15 8q.4 3.1 3.4 3.4Q29.4 20.7 29 24q-.4-3.3-3.4-3.6Q28.6 20.1 29 17Z" />
+            <circle cx="7.5" cy="21" r="1" />
+            <circle cx="24" cy="8" r="1.15" />
+            <circle cx="35" cy="11.5" r=".8" />
+            <circle cx="18" cy="24" r="1.2" />
+            <circle cx="34" cy="28" r=".9" />
+            <path opacity=".24" d="M0 25Q7 23 14 28T28 28T49 32V38H0Z" />
+            <path opacity=".15" d="M4 23Q12 32 21 32T37 28L44 36H5Z" />
+          </g>
+        </svg>
+        <span className="theme-disc">
+          <svg className="theme-sun" viewBox="0 0 30 30" fill="#fffdf3">
+            <circle cx="15" cy="15" r="5.2" />
+            <path
+              d="M15 4.5v2.2m0 16.6v2.2M4.5 15h2.2m16.6 0h2.2M7.6 7.6l1.5 1.5m11.8 11.8 1.5 1.5M7.6 22.4l1.5-1.5M20.9 9.1l1.5-1.5"
+              stroke="#fffdf3"
+              strokeWidth="1.8"
               strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <circle cx="12" cy="12" r="5" fill="rgba(255,255,255,0.85)" />
-              <line x1="12" y1="1" x2="12" y2="3" />
-              <line x1="12" y1="21" x2="12" y2="23" />
-              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-              <line x1="1" y1="12" x2="3" y2="12" />
-              <line x1="21" y1="12" x2="23" y2="12" />
-              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-            </svg>
-          </span>
-          <span className="magic-theme-toggle__moon">
-            <span className="magic-theme-toggle__crater magic-theme-toggle__crater--1" />
-            <span className="magic-theme-toggle__crater magic-theme-toggle__crater--2" />
-            <span className="magic-theme-toggle__crater magic-theme-toggle__crater--3" />
-            <span className="magic-theme-toggle__crater magic-theme-toggle__crater--4" />
-          </span>
+            />
+          </svg>
+          <svg className="theme-moon" viewBox="0 0 30 30" fill="#5d7387" fillOpacity=".42">
+            <circle cx="10.6" cy="9.5" r="3.7" />
+            <circle cx="19" cy="19.3" r="4.3" />
+            <circle cx="9.2" cy="20" r="1.8" />
+            <circle cx="21.4" cy="9" r="1.7" />
+            <path d="M7.2 11a3.7 3.7 0 0 1 6.6-3A4.4 4.4 0 0 0 7.2 11ZM15 21a4.3 4.3 0 0 1 7.8-3.8A5.2 5.2 0 0 0 15 21Z" />
+          </svg>
         </span>
-      </button>
-    </div>
+      </span>
+    </button>
   );
 }

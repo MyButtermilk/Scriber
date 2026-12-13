@@ -1,13 +1,22 @@
 import type { QueryClient } from "@tanstack/react-query";
+import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { applyMeetingSummaryEvent, refreshMeetingDetail } from "@/lib/meeting-cache";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
 import { formatMeetingOffset } from "@/lib/meeting-playback";
 import type { TranslationValues } from "@/i18n";
 import type { MeetingImportJob, MeetingProcessingComponent, MeetingState } from "@/lib/api-types";
 
 export const GEMINI_KEY_FALLBACK_STATUS = "Gemini API key was rejected; continuing with OpenRouter fallback";
-export const OPEN_STATES = new Set<MeetingState>(["starting", "recording", "paused", "stopping", "finalizing", "analyzing"]);
+export const OPEN_STATES = new Set<MeetingState>([
+  "starting",
+  "recording",
+  "paused",
+  "stopping",
+  "finalizing",
+  "analyzing",
+]);
 export const TERMINAL_MEETING_STATES = new Set<MeetingState>([
   "ready",
   "capture_failed",
@@ -16,6 +25,33 @@ export const TERMINAL_MEETING_STATES = new Set<MeetingState>([
   "interrupted",
   "discarded",
 ]);
+
+type StateEvent = Extract<ScriberWebSocketMessage, { type: "meeting_state" }>;
+const applied = new WeakMap<QueryClient, WeakSet<StateEvent>>();
+
+export function isMeetingContentEvent(message: ScriberWebSocketMessage) {
+  return message.type === "meeting_segment" || message.type === "meeting_checkpoint" || message.type === "meeting_note";
+}
+
+// The bar and workspace receive the same object. Refreshing twice cancels
+// the first detail read. A new message, even for the same state, stays valid.
+export function applyMeetingStateEvent(client: QueryClient, event: StateEvent) {
+  let seen = applied.get(client);
+  if (!seen) {
+    seen = new WeakSet<StateEvent>();
+    applied.set(client, seen);
+  }
+  if (seen.has(event)) return;
+  seen.add(event);
+  const { meeting } = event;
+  applyMeetingSummaryEvent(client, meeting);
+  if (meeting.state === "discarded") {
+    void client.invalidateQueries({ queryKey: ["/api/meetings", meeting.id], exact: true, refetchType: "none" });
+  } else if (TERMINAL_MEETING_STATES.has(meeting.state)) {
+    void refreshMeetingDetail(client, meeting.id);
+  }
+}
+
 export type MeetingWorkspaceView = "overview" | "transcript" | "decisions" | "actions" | "questions" | "notes" | "chat";
 export type MeetingReprocessMode = "speaker_identity" | "full_transcript";
 export type Translate = (source: string, values?: TranslationValues) => string;
@@ -80,12 +116,12 @@ export function stateLabel(state: MeetingState, t: Translate): string {
 }
 
 export function stateTone(state: MeetingState): string {
-  if (state === "recording") return "border-red-300/60 bg-red-500/10 text-red-700 dark:text-red-300";
+  if (state === "recording") return "border-destructive/35 bg-destructive/10 text-destructive";
   if (["capture_failed", "finalization_failed", "analysis_failed", "interrupted"].includes(state)) {
-    return "border-amber-300/60 bg-amber-500/10 text-amber-800 dark:text-amber-200";
+    return "border-warning/35 bg-warning/10 text-warning";
   }
-  if (state === "ready") return "border-emerald-300/60 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200";
-  return "border-blue-300/60 bg-blue-500/10 text-blue-800 dark:text-blue-200";
+  if (state === "ready") return "border-success/35 bg-success/10 text-success";
+  return "border-info/35 bg-info/10 text-info";
 }
 
 export function formatMoment(value: string | null, formatDate: FormatDate): string {
@@ -102,9 +138,9 @@ export function meetingDisplayTitle(title: string, t: Translate): string {
 
 /** Rows stay quiet when a meeting is ready; only deviating states are shown. */
 export function meetingRowStateTone(state: MeetingState): string {
-  if (state === "recording") return "text-red-700 dark:text-red-300";
+  if (state === "recording") return "text-destructive";
   if (["capture_failed", "finalization_failed", "analysis_failed", "interrupted"].includes(state)) {
-    return "text-amber-700 dark:text-amber-300";
+    return "text-warning";
   }
   return "text-foreground/70";
 }
@@ -153,21 +189,22 @@ export function formatCapacity(seconds: number | null | undefined, t: Translate,
 export const TERMINAL_IMPORT_STATES = new Set(["failed", "canceled", "completed"]);
 
 export function importStateTone(state: MeetingImportJob["state"]): string {
-  if (state === "failed") return "text-amber-800 dark:text-amber-200";
+  if (state === "failed") return "text-warning";
   if (state === "canceled") return "text-muted-foreground";
-  if (state === "finalizing" || state === "committing") return "text-blue-700 dark:text-blue-300";
+  if (state === "finalizing" || state === "committing") return "text-info";
   return "text-primary";
 }
 
-
 export const MEETING_DETAIL_STALE_TIME_MS = 30_000;
 
-export async function fetchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+export async function fetchJson<T>(path: string, signal?: AbortSignal, unavailable?: () => T): Promise<T> {
   const response = await fetchWithTimeout(apiUrl(path), { credentials: "include", signal }, 15_000);
+  // A denied or missing document must replace the cached detail. A
+  // temporary transport failure should leave the last known version intact.
+  if (unavailable && [401, 403, 404, 410].includes(response.status)) return unavailable();
   if (!response.ok) throw new Error(`Request failed (${response.status})`);
   return response.json() as Promise<T>;
 }
-
 
 export function waitForRouteCommit(): Promise<void> {
   return new Promise((resolve) => {

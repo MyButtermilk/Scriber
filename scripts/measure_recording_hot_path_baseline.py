@@ -22,6 +22,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 # Repository imports intentionally follow the sys.path bootstrap above.
 from scripts.process_utils import terminate_process  # noqa: E402
+from src.runtime.dictation_target import capture_dictation_target  # noqa: E402
 
 SEGMENTS_BY_REQUIREMENT = {
     "hotkey_to_recording_state": "hotkey_received_to_mic_ready_ms",
@@ -565,6 +566,36 @@ class BackendClient:
     def post(self, path: str) -> dict[str, Any]:
         return self.request_json("POST", path, {})
 
+    def start_live_mic(self, target_process: subprocess.Popen | None) -> dict[str, Any]:
+        path = "/api/live-mic/start"
+        if target_process is None:
+            return self.post(path)
+        endpoint = urllib.parse.urlsplit(self.base_url)
+        if (
+            not self.token
+            or endpoint.scheme not in {"http", "https"}
+            or endpoint.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or endpoint.username is not None
+            or endpoint.password is not None
+        ):
+            raise RuntimeError("The benchmark editor requires an authenticated local backend")
+        # The benchmark is the gesture owner. Only its own, still-live editor
+        # can receive a recording. Never copy this identity to the report.
+        target = capture_dictation_target()
+        if target is None or target.process_id != target_process.pid or target_process.poll() is not None:
+            raise RuntimeError("The benchmark editor is not the active target")
+        return self.request_json(
+            "POST",
+            path,
+            {
+                "dictationTarget": {
+                    "processId": target.process_id,
+                    "processCreationTime100ns": target.process_creation_time_100ns,
+                    "windowHandle": target.window_handle,
+                }
+            },
+        )
+
 
 def wait_for_state(
     client: BackendClient,
@@ -622,7 +653,7 @@ def run_one_iteration(client: BackendClient, args: argparse.Namespace, index: in
             record_text_target_focus(sample, text_target, "target_launched")
             text_target_focus_keeper = start_text_target_focus_keeper(sample, text_target)
 
-        state = client.post("/api/live-mic/start")
+        state = client.start_live_mic(text_target_proc)
         started = True
         session_id = str(state.get("sessionId") or state.get("current", {}).get("id") or "")
         sample["sessionId"] = session_id

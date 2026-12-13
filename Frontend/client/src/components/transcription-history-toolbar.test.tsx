@@ -1,28 +1,23 @@
 import { useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import type { TranscriptHistoryViewMode } from "@/hooks/use-transcript-history-panel-state";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 
-class ResizeObserverMock {
-  observe = vi.fn();
-  disconnect = vi.fn();
-}
-
 function Harness() {
+  const [search, setSearch] = useState("");
   const [viewMode, setViewMode] = useState<TranscriptHistoryViewMode>("list");
   return (
     <LocaleProvider>
       <TranscriptionHistoryToolbar
         title="History"
-        description="Recent transcripts"
         total={2}
         itemLabel="transcripts"
-        searchValue=""
-        onSearchChange={vi.fn()}
-        searchPlaceholder="Search"
+        searchValue={search}
+        onSearchChange={setSearch}
         searchAriaLabel="Search transcripts"
         clearSearchLabel="Clear search"
         viewMode={viewMode}
@@ -35,31 +30,51 @@ function Harness() {
 describe("TranscriptionHistoryToolbar", () => {
   beforeEach(() => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-    vi.stubGlobal("ResizeObserver", ResizeObserverMock);
-    vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (this: HTMLElement) {
-      return this.getAttribute("aria-label") === "Grid view" ? 48 : 4;
-    });
-    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
-      return this.classList.contains("t-tab") ? 40 : 0;
-    });
   });
 
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
+  it("keeps a single selected layout with the mouse or keyboard", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const list = screen.getByRole("radio", { name: "List view" });
+    const grid = screen.getByRole("radio", { name: "Grid view" });
+    expect(list).toBeChecked();
+    await user.click(grid);
+    expect(grid).toBeChecked();
+    expect(list).not.toBeChecked();
+    await user.click(grid);
+    expect(grid).toBeChecked();
+    await user.keyboard("{ArrowLeft}");
+    await user.keyboard(" ");
+    expect(list).toBeChecked();
+    expect(grid).not.toBeChecked();
   });
 
-  it("positions the pill without an entrance tween and slides it with the controlled view mode", () => {
-    const { container } = render(<Harness />);
-    const pill = container.querySelector(".t-tabs-pill") as HTMLSpanElement;
+  it("selects the current search on Find, clears on Escape, and returns focus after clearing", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const search = screen.getByRole("searchbox", { name: "Search transcripts" });
+    await user.keyboard("{Control>}f{/Control}term");
+    expect(search).toHaveValue("term");
+    await user.keyboard("{Control>}f{/Control}new");
+    expect(search).toHaveValue("new");
+    await user.keyboard("{Escape}");
+    expect(search).toHaveValue("");
+    await user.type(search, "again");
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+  });
 
-    expect(pill).toHaveAttribute("aria-hidden", "true");
-    expect(pill.style.transform).toBe("translateX(4px)");
-    expect(pill.style.width).toBe("40px");
-
-    fireEvent.click(screen.getByRole("radio", { name: "Grid view" }));
-    expect(screen.getByRole("radio", { name: "Grid view" })).toHaveAttribute("data-state", "on");
-    expect(pill.style.transform).toBe("translateX(48px)");
-    expect(pill.style.width).toBe("40px");
+  it("leaves shortcuts with modifiers or an open dialog alone", () => {
+    const { rerender } = render(<Harness />);
+    expect(fireEvent.keyDown(window, { key: "f", ctrlKey: true, shiftKey: true })).toBe(true);
+    rerender(
+      <>
+        <Harness />
+        <div role="dialog" aria-modal="true" />
+      </>,
+    );
+    expect(fireEvent.keyDown(window, { key: "f", ctrlKey: true })).toBe(true);
+    expect(screen.getByRole("searchbox")).not.toHaveFocus();
   });
 });

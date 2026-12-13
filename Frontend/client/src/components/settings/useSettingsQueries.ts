@@ -28,13 +28,9 @@ async function fetchSettingsJson<T>(path: string, errorLabel: string, signal?: A
   return response.json() as Promise<T>;
 }
 
-export function useSettingsQueries() {
+export function useSettingsQueries(meetingsOpen: boolean) {
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
-  const [mergeTargetProfileId, setMergeTargetProfileId] = useState("");
-  const [mergeSourceProfileId, setMergeSourceProfileId] = useState("");
-  const [editingSpeakerProfileId, setEditingSpeakerProfileId] = useState("");
-  const [speakerProfileName, setSpeakerProfileName] = useState("");
   const [speakerProfilePendingDelete, setSpeakerProfilePendingDelete] = useState<{ id: string; name: string } | null>(
     null,
   );
@@ -52,6 +48,7 @@ export function useSettingsQueries() {
   }
   const speakerProfilesQuery = useQuery<SpeakerProfilesResponse>({
     queryKey: ["/api/meetings/speaker-profiles"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) => fetchSettingsJson("/api/meetings/speaker-profiles", "Saved speakers unavailable", signal),
   });
   const voiceEnrollmentDevicesQuery = useQuery<MeetingAudioDevicesResponse>({
@@ -62,32 +59,31 @@ export function useSettingsQueries() {
   });
   const meetingProfilesQuery = useQuery<MeetingProfilesResponse>({
     queryKey: ["/api/meeting-profiles"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) =>
       fetchSettingsJson("/api/meeting-profiles", "Meeting transcription options unavailable", signal),
   });
   const speakerModelQuery = useQuery<SpeakerModelStatus>({
     queryKey: ["/api/meetings/speaker-model"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) => fetchSettingsJson("/api/meetings/speaker-model", "Speaker model unavailable", signal),
   });
   const outlookQuery = useQuery<OutlookCalendarStatus>({
     queryKey: ["/api/calendar/outlook/status"],
+    enabled: meetingsOpen,
     queryFn: ({ signal }) => fetchSettingsJson("/api/calendar/outlook/status", "Outlook status unavailable", signal),
     refetchInterval: (query) => (query.state.data?.authorizationPending ? 2_000 : false),
   });
 
-  const speakerProfileMutation = useMutation({
-    mutationFn: ({ action, id, displayName }: { action: "rename" | "delete"; id: string; displayName?: string }) =>
-      action === "delete"
-        ? apiJson("DELETE", `/api/meetings/speaker-profiles/${id}`)
-        : apiJson("PATCH", `/api/meetings/speaker-profiles/${id}`, { displayName }),
-    onSuccess: (_result, variables) => {
+  const removeSpeakerProfile = useMutation({
+    mutationKey: ["/api/meetings/speaker-profiles", "delete"],
+    mutationFn: (id: string) => apiJson("DELETE", `/api/meetings/speaker-profiles/${id}`),
+    onSuccess: () => {
       setSpeakerProfilePendingDelete(null);
-      setEditingSpeakerProfileId("");
-      setSpeakerProfileName("");
-      void queryClient.invalidateQueries({ queryKey: ["/api/meetings/speaker-profiles"] });
-      toast({ title: variables.action === "delete" ? t("Saved speaker deleted") : t("Speaker name saved") });
+      void refreshAllMeetingSpeakerIdentityCaches(queryClient);
+      toast({ title: t("Saved speaker deleted") });
     },
-    onError: (error) => showError(t("Saved speaker could not be updated"), error),
+    onError: () => toast({ variant: "destructive", title: t("Saved speaker could not be updated") }),
   });
 
   const speakerModelMutation = useMutation({
@@ -129,21 +125,6 @@ export function useSettingsQueries() {
       voiceEnrollmentMutation.reset();
     }
   }
-
-  const mergeProfilesMutation = useMutation({
-    mutationFn: () =>
-      apiJson<{ targetProfileId: string; mergedProfileId: string }>("POST", "/api/meetings/speaker-profiles/merge", {
-        targetProfileId: mergeTargetProfileId,
-        sourceProfileId: mergeSourceProfileId,
-      }),
-    onSuccess: async (payload) => {
-      setMergeTargetProfileId(payload.targetProfileId);
-      setMergeSourceProfileId("");
-      await refreshAllMeetingSpeakerIdentityCaches(queryClient);
-      toast({ title: t("Duplicate speakers merged") });
-    },
-    onError: (error) => showError(t("Speakers could not be merged"), error),
-  });
 
   const outlookMutation = useMutation({
     mutationFn: (
@@ -197,14 +178,6 @@ export function useSettingsQueries() {
   });
 
   return {
-    mergeTargetProfileId,
-    setMergeTargetProfileId,
-    mergeSourceProfileId,
-    setMergeSourceProfileId,
-    editingSpeakerProfileId,
-    setEditingSpeakerProfileId,
-    speakerProfileName,
-    setSpeakerProfileName,
     speakerProfilePendingDelete,
     setSpeakerProfilePendingDelete,
     outlookDisconnectOpen,
@@ -220,10 +193,9 @@ export function useSettingsQueries() {
     meetingProfilesQuery,
     speakerModelQuery,
     outlookQuery,
-    speakerProfileMutation,
+    removeSpeakerProfile,
     speakerModelMutation,
     voiceEnrollmentMutation,
-    mergeProfilesMutation,
     outlookMutation,
     outlookCalendarMutation,
     outlookCredentialStatusUnavailable: outlookQuery.data?.credentialStatusAvailable === false,

@@ -20,7 +20,7 @@
         "minHeight": 640,
         "resizable": true,
         "visible": false,
-        "backgroundColor": "#202225",
+        "backgroundColor": "#07111d",
         "decorations": false,
         "shadow": false,
         "dragDropEnabled": false,

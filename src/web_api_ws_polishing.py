@@ -7,7 +7,7 @@ import json
 import sys
 from datetime import UTC
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
@@ -16,6 +16,7 @@ from src.core.provider_errors import ProviderUserError, provider_user_error
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import (
     audio_level_event,
+    dictation_insertion_skipped_event,
     error_event,
     history_updated_event,
     input_warning_event,
@@ -28,8 +29,13 @@ from src.core.ws_contracts import (
 )
 from src.local_polishing import LocalPolishingError
 from src.runtime.cancellation import await_with_delayed_cancellation
+from src.runtime.dictation_target import DictationInsertion
 from src.runtime.provider_replay import ProviderReplayExecution
+from src.web_api_meeting_levels import MeetingLevels
 from src.web_api_models import TranscriptRecord
+
+if TYPE_CHECKING:
+    from src.injector import InjectionTargetGuard
 
 
 def _wa() -> Any:
@@ -248,22 +254,31 @@ class _WebApiWsPolishingMixin:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _refresh_client_snapshots(self) -> None:
+        # Membership changes are synchronous on the event loop. Recorder
+        # threads only read the published snapshot, never the mutable clients.
+        self._clients_snapshot = tuple(self._clients)
+        self._client_count = len(self._clients)
+        self._meeting_levels = MeetingLevels(self._clients)
+
     async def add_client(self, ws: web.WebSocketResponse) -> None:
-        async with self._clients_lock:
-            self._clients.add(ws)
-            self._client_send_locks.setdefault(ws, asyncio.Lock())
-            self._client_count = len(self._clients)
-            self._clients_dirty = True
+        # Older WebViews never negotiate subscriptions and keep their original cadence.
+        self._clients[ws] = "legacy"
+        self._client_send_locks[ws] = asyncio.Lock()
+        self._refresh_client_snapshots()
         wake = getattr(self, "_meeting_detection_wake", None)
         if wake is not None:
             wake.set()
 
     async def remove_client(self, ws: web.WebSocketResponse) -> None:
-        async with self._clients_lock:
-            self._clients.discard(ws)
+        if self._clients.pop(ws, None) is not None:
             self._client_send_locks.pop(ws, None)
-            self._client_count = len(self._clients)
-            self._clients_dirty = True
+            self._refresh_client_snapshots()
+
+    def set_meeting_level_mode(self, ws: web.WebSocketResponse, mode: str) -> None:
+        if ws in self._clients and self._clients[ws] != mode and mode in ("meter", "presence", "off"):
+            self._clients[ws] = mode
+            self._meeting_levels = MeetingLevels(self._clients)
 
     async def send_client_text(self, ws: web.WebSocketResponse, message: str) -> bool:
         """Serialize all writes to one WebSocket and enforce a send deadline."""
@@ -288,13 +303,9 @@ class _WebApiWsPolishingMixin:
             payload_to_send = version_event_payload(payload)
             validate_event_payload(payload_to_send)
 
-        if self._clients_dirty:
-            async with self._clients_lock:
-                if self._clients_dirty:
-                    self._clients_snapshot = tuple(self._clients)
-                    self._client_count = len(self._clients)
-                    self._clients_dirty = False
         clients = self._clients_snapshot
+        if payload.get("type") == "meeting_audio_level":
+            clients = self._meeting_levels.clients(payload["meetingId"], payload["source"])
         if not clients:
             return
 
@@ -309,16 +320,14 @@ class _WebApiWsPolishingMixin:
             except Exception:
                 return ws
 
-        # Send to all clients in parallel
-        results = await asyncio.gather(*[send_safe(ws) for ws in clients], return_exceptions=True)
-        dead = [r for r in results if r is not None and isinstance(r, web.WebSocketResponse)]
-        if dead:
-            async with self._clients_lock:
-                for ws in dead:
-                    self._clients.discard(ws)
-                    self._client_send_locks.pop(ws, None)
-                self._client_count = len(self._clients)
-                self._clients_dirty = True
+        if len(clients) == 1:
+            if await send_safe(clients[0]) is not None:
+                await self.remove_client(clients[0])
+            return
+        results = await asyncio.gather(*(send_safe(ws) for ws in clients), return_exceptions=True)
+        for result in results:
+            if isinstance(result, web.WebSocketResponse):
+                await self.remove_client(result)
 
     async def _drain_audio_broadcasts(self) -> None:
         while self._pending_audio_payload is not None and not self._shutting_down:
@@ -351,6 +360,12 @@ class _WebApiWsPolishingMixin:
         if self._shutting_down or self._loop.is_closed():
             return
         event_type = str(payload.get("type") or "state")
+        if event_type == "transcript_progress":
+            # Concurrent imports must not evict each other's measurements.
+            event_type = f"transcript_progress:{payload['transcriptId']}"
+        elif event_type == "meeting_audio_level":
+            # Never mistake a busy second track for a missing microphone.
+            event_type = f"meeting_audio_level:{payload['meetingId']}:{payload['source']}"
         # Reinsert an updated type so dict order reflects the payload's latest
         # generation relative to other state-like event types.
         self._pending_control_payloads.pop(event_type, None)
@@ -371,6 +386,13 @@ class _WebApiWsPolishingMixin:
         while self._pending_control_payloads and not self._shutting_down:
             event_type = next(iter(self._pending_control_payloads))
             payload = self._pending_control_payloads.pop(event_type)
+            if payload.get("type") == "transcript_progress":
+                record = self._get_history_record(payload["transcriptId"])
+                if record is None or not record.media_progress_active:
+                    continue
+                current = record._media_progress.sample
+                if current is None or current.sampled_at != payload["progress"]["sampledAt"]:
+                    continue
             await self.broadcast(payload)
 
     def _on_control_broadcast_done(self, task: asyncio.Task) -> None:
@@ -525,9 +547,10 @@ class _WebApiWsPolishingMixin:
         )
 
     def _on_transcription(self, text: str, is_final: bool, *, session_id: str | None = None) -> None:
-        finalizing_record = self._live_mic_finalizing_records.get(session_id or "")
-        if session_id is not None and session_id != self._session_id and finalizing_record is None:
-            return
+        if session_id is not None and session_id != self._session_id:
+            finishing = self._live_mic_finalizing_records.get(session_id)
+            if finishing is None or finishing.step == "Deleting" or self.transcript_was_deleted(session_id):
+                return
         _wa().logger.debug(f"Transcription received: final={is_final}, len={len(text) if text else 0}")
         broadcast_text = text
         if is_final and text:
@@ -535,7 +558,8 @@ class _WebApiWsPolishingMixin:
             self._mark_hot_path(session_id or self._session_id, "provider_final_received")
             self._mark_hot_path(session_id or self._session_id, "transcript_parsed")
             with self._current_lock:
-                record = finalizing_record or self._current
+                # A stop can hand the record to the finalizer during this callback.
+                record = self._live_mic_finalizing_records.get(session_id or "") or self._current
                 # The record and the injector drop a repeated final. An empty
                 # final still clears the live interim text.
                 if record and (session_id is None or record.id == session_id) and not record.append_final_text(text):
@@ -568,13 +592,18 @@ class _WebApiWsPolishingMixin:
         """Coalesce interim transcript events without dropping final chunks."""
         if self._shutting_down or self._loop.is_closed():
             return
+        session_id = payload.get("sessionId")
         if is_final:
-            # A final event supersedes any not-yet-sent interim text for the
-            # same single active live session.
-            self._pending_transcript_partial = None
+            # Finalization can overlap a successor's capture. Only supersede
+            # the interim words belonging to this same recording.
+            partial = self._pending_transcript_partial
+            if partial is not None and partial.get("sessionId") == session_id:
+                self._pending_transcript_partial = None
             self._pending_transcript_finals.append(payload)
-        else:
+        elif session_id is None or session_id == self._session_id:
             self._pending_transcript_partial = payload
+        else:
+            return
 
         self._ensure_transcript_broadcast_task()
 
@@ -659,6 +688,8 @@ class _WebApiWsPolishingMixin:
             _wa().logger.debug("Ignoring completed pipeline task that is no longer active")
             return
 
+        failure: ProviderUserError | None = None
+
         async def _safe_cleanup():
             """Cleanup state with proper lock protection."""
             replay_execution: ProviderReplayExecution | None = None
@@ -669,9 +700,8 @@ class _WebApiWsPolishingMixin:
                 if task is not self._pipeline_task:
                     return
                 provider_used = self._active_provider
-                # The error path below already finalized a failed record. A
-                # runner that ended without a stop request or exception leaves
-                # the session open; retain its partial speech as a failure.
+                # An exception, cancellation and unexpected return share one
+                # owner for persistence and the subsequent insertion notice.
                 with self._current_lock:
                     if self._current and (session_id is None or self._current.id == session_id):
                         ended_record = self._current
@@ -743,7 +773,7 @@ class _WebApiWsPolishingMixin:
             if _wa()._audio_admission_owner(self).current is None:
                 self._resume_idle_mic_prewarm_after_capture()
             if ended_record is not None:
-                info = self._provider_user_error(
+                info = failure or self._provider_user_error(
                     RuntimeError("Live microphone session ended unexpectedly."),
                     provider=provider_used,
                 )
@@ -753,11 +783,11 @@ class _WebApiWsPolishingMixin:
                         error_category=info.category.value,
                     )
                     await self.broadcast(self._provider_error_event_from_info(info, session_id=session_id))
-                await self._persist_failed_live_mic_record(ended_record, step=info.message, reason="pipeline_ended")
-
-        async def _broadcast_error(payload: dict[str, Any]):
-            """Broadcast error to frontend."""
-            await self.broadcast(payload)
+                reason = "pipeline_failed" if failure is not None else "pipeline_ended"
+                await self._persist_failed_live_mic_record(ended_record, step=info.message, reason=reason)
+                await self._report_skipped_dictation_insertion(
+                    ended_record, getattr(pipeline, "injection_target_guard", None)
+                )
 
         try:
             task.result()
@@ -780,33 +810,33 @@ class _WebApiWsPolishingMixin:
                 type(exc).__name__,
             )
             provider_used = self._active_provider
-            self._record_provider_failure(provider_used or "", exc)
+            self._record_live_mic_provider_failure(session_id, provider_used or "", exc)
             self._live_transcribing_visible = False
             self._set_recording_state(RecordingState.FAILED, context="_on_pipeline_done_error")
             self._set_status("Error", session_id=session_id)
             self._overlay_audio_enabled = False
 
-            info = self._provider_user_error(exc, provider=provider_used)
-            category = info.category
-            user_msg = info.message
+            failure = self._provider_user_error(exc, provider=provider_used)
+            category = failure.category
+            microphone_failure = failure.provider == "microphone"
             self._notify_live_mic_failure_async(
                 session_id=session_id,
                 error_category=category.value,
             )
-            error_payload = self._provider_error_event(exc, provider=provider_used, session_id=session_id)
+            error_payload = self._provider_error_event_from_info(failure, session_id=session_id)
             _wa().logger.warning(
                 "Pipeline task failure (category={}, error_type={}, code={})",
                 category.value,
                 type(exc).__name__,
-                info.code or "unknown",
+                failure.code or "unknown",
             )
             self._emit_workflow_event(
-                message=f"Pipeline task failed: {user_msg}",
-                event="pipeline.audio.failed" if info.provider == "microphone" else "pipeline.session.failed",
+                message=f"Pipeline task failed: {failure.message}",
+                event="pipeline.audio.failed" if microphone_failure else "pipeline.session.failed",
                 workflow="live_mic",
-                stage="audio_start" if info.provider == "microphone" else "pipeline_error",
+                stage="audio_start" if microphone_failure else "pipeline_error",
                 level="ERROR",
-                component="microphone" if info.provider == "microphone" else "pipeline",
+                component="microphone" if microphone_failure else "pipeline",
                 session_id=session_id,
                 record=self._current,
                 provider=self._active_provider,
@@ -815,35 +845,42 @@ class _WebApiWsPolishingMixin:
                 error_category=category.value,
                 meta={
                     **diagnostics,
-                    "provider_error_code": info.code,
+                    "provider_error_code": failure.code,
                 },
             )
 
             self._spawn_detached_threadsafe(
-                lambda payload=error_payload: _broadcast_error(payload),
+                lambda payload=error_payload: self.broadcast(payload),
                 name="pipeline_error_broadcast",
             )
-
-            failed_current = None
-            with self._current_lock:
-                if self._current and (session_id is None or self._current.id == session_id):
-                    self._current.finish("failed")
-                    failed_current = self._current
-                    self._current = None
-            if failed_current:
-                failed_current.step = user_msg
-                self._add_to_history(failed_current)
-                self._schedule_transcript_save(failed_current)
-                self._spawn_detached_threadsafe(
-                    lambda: self._broadcast_history_updated(record=failed_current, reason="pipeline_failed"),
-                    name="pipeline_failure_history_broadcast",
-                )
         finally:
             # Schedule safe cleanup on the event loop
             self._spawn_detached_threadsafe(
                 _safe_cleanup,
                 name="pipeline_completion_cleanup",
             )
+
+    async def _report_skipped_dictation_insertion(self, record: TranscriptRecord, insertion: object) -> None:
+        if (
+            not isinstance(insertion, DictationInsertion)
+            or _wa().Config.DISABLE_TEXT_INJECTION
+            or record.step == "Deleting"
+            or self.transcript_was_deleted(record.id)
+            or not record.content_text().strip()
+        ):
+            return
+        reason = insertion.reason
+        if reason is None:
+            if insertion.delivered:
+                return
+            reason = "insertion_unconfirmed" if insertion.target is not None else "target_unavailable"
+        notify = getattr(self, "_notify_dictation_insertion_skipped", None)
+        if callable(notify):
+            try:
+                notify(reason)
+            except Exception:
+                _wa().logger.warning("Desktop dictation notice unavailable")
+        await self.broadcast(dictation_insertion_skipped_event(record.id, reason))
 
     async def _inject_live_transcript_text(
         self,
@@ -854,6 +891,7 @@ class _WebApiWsPolishingMixin:
         provider: str | None,
         post_processed: bool,
         provider_replay_execution: ProviderReplayExecution | None = None,
+        insertion: DictationInsertion | InjectionTargetGuard | None = None,
     ) -> bool:
         cleaned = (text or "").strip()
         if not cleaned:
@@ -901,7 +939,9 @@ class _WebApiWsPolishingMixin:
             on_injected=on_text_injected,
             on_injection_marker=on_injection_marker,
             target_guard=(
-                provider_replay_execution.injection_target_guard if provider_replay_execution is not None else None
+                provider_replay_execution.injection_target_guard
+                if provider_replay_execution is not None
+                else insertion or DictationInsertion(None)
             ),
             injection_method=("paste" if provider_replay_execution is not None else None),
         )
@@ -913,6 +953,7 @@ class _WebApiWsPolishingMixin:
         session_id: str | None,
         provider: str | None,
         provider_replay_execution: ProviderReplayExecution | None = None,
+        insertion: DictationInsertion | InjectionTargetGuard | None = None,
     ) -> None:
         raw_text = record.content_text().strip()
         if not raw_text:
@@ -1115,6 +1156,7 @@ class _WebApiWsPolishingMixin:
             provider=provider,
             post_processed=post_processed,
             provider_replay_execution=provider_replay_execution,
+            insertion=insertion,
         )
         fallback_model = str(
             processing_diagnostics.get("fallbackModel") or processing_diagnostics.get("usedModel") or ""
@@ -1251,7 +1293,21 @@ class _WebApiWsPolishingMixin:
         record: TranscriptRecord | None = None,
         reason: str = "",
     ) -> None:
-        """Broadcast history updates with global throttling to avoid refetch storms."""
+        """Coalesce progress updates, but identify each committed deletion immediately."""
+        if reason == "deleted" and record is not None:
+            # Frontends must retire the matching preview and any pending copy.
+            # Do not let an unrelated progress update erase the ID or stall its flush.
+            pending = self._history_broadcast_pending_payload
+            if pending and pending.get("transcriptId") == record.id:
+                self._history_broadcast_pending_payload = None
+                if self._history_broadcast_handle is not None:
+                    self._history_broadcast_handle.cancel()
+                    self._history_broadcast_handle = None
+            await self.broadcast(
+                history_updated_event(transcript_id=record.id, transcript_type=record.type, reason=reason)
+            )
+            return
+
         now = _wa().time.monotonic()
         payload = self._history_update_payload_for_record(record, reason=reason)
         if not force and now - self._history_broadcast_last < self._history_broadcast_interval:

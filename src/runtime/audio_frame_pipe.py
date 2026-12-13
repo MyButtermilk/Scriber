@@ -18,7 +18,7 @@ class AudioFrameProtocolError(ValueError):
     """Raised when a Rust audio-frame pipe message violates the protocol."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AudioFrameHeader:
     payload_len: int
     sequence: int
@@ -82,11 +82,12 @@ class AudioFrameSequenceGuard:
 
 
 def decode_audio_frame_header(data: bytes | bytearray | memoryview) -> AudioFrameHeader:
-    view = memoryview(data)
-    if len(view) < AUDIO_FRAME_HEADER_LEN:
+    if len(data) < AUDIO_FRAME_HEADER_LEN:
         raise AudioFrameProtocolError(
-            f"audio frame header too short: expected {AUDIO_FRAME_HEADER_LEN}, got {len(view)}"
+            f"audio frame header too short: expected {AUDIO_FRAME_HEADER_LEN}, got {len(data)}"
         )
+    if isinstance(data, memoryview) and not data.c_contiguous:
+        data = data[:AUDIO_FRAME_HEADER_LEN].tobytes()
     (
         magic,
         header_len,
@@ -97,21 +98,14 @@ def decode_audio_frame_header(data: bytes | bytearray | memoryview) -> AudioFram
         frame_count,
         channels,
         flags,
-    ) = _HEADER_STRUCT.unpack(bytes(view[:AUDIO_FRAME_HEADER_LEN]))
+    ) = _HEADER_STRUCT.unpack_from(data)
     if magic != AUDIO_FRAME_MAGIC:
         raise AudioFrameProtocolError(f"invalid audio frame magic: {magic!r}")
     if header_len != AUDIO_FRAME_HEADER_LEN:
         raise AudioFrameProtocolError(f"invalid audio frame header length: {header_len}")
     if version != AUDIO_FRAME_VERSION:
         raise AudioFrameProtocolError(f"unsupported audio frame version: {version}")
-    header = AudioFrameHeader(
-        payload_len=int(payload_len),
-        sequence=int(sequence),
-        timestamp_micros=int(timestamp_micros),
-        frame_count=int(frame_count),
-        channels=int(channels),
-        flags=int(flags),
-    )
+    header = AudioFrameHeader(payload_len, sequence, timestamp_micros, frame_count, channels, flags)
     header.validate()
     return header
 

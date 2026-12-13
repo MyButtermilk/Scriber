@@ -1,6 +1,6 @@
 import { apiUrl, getAutostartStatus } from "@/lib/backend";
 import type { AutostartStatus, MicrophonesResponse, SettingsResponse } from "@/lib/api-types";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 
 interface SettingsBootstrapData {
   settings: SettingsResponse;
@@ -71,7 +71,5 @@ export function invalidateSettingsBootstrap() {
 }
 
 async function fetchBootstrapJson<T>(path: string): Promise<T> {
-  const response = await fetchWithTimeout(apiUrl(path), { credentials: "include" }, 10_000);
-  if (!response.ok) throw new Error(await response.text());
-  return response.json() as Promise<T>;
+  return fetchJsonWithTimeout<T>(apiUrl(path), { credentials: "include", cache: "no-store" }, 10_000);
 }

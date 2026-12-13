@@ -84,7 +84,11 @@ test("list rows continuously cover the viewport without rendering the full histo
 test("grid rows continuously cover the viewport with a bounded virtual window", () => {
   const itemCount = 100_000;
   const columns = calculateHistoryGridColumns(920);
-  assert.equal(columns, 4);
+  assert.equal(columns, 3);
+  assert.equal(calculateHistoryGridColumns(799), 2);
+  assert.equal(calculateHistoryGridColumns(800), 3);
+  assert.equal(calculateHistoryGridColumns(1072), 4);
+  assert.equal(calculateHistoryGridColumns(280), 1);
 
   assertVirtualRowsCoverViewport({
     count: Math.ceil(itemCount / columns),

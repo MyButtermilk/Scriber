@@ -4,6 +4,11 @@ export type SummaryFormat = "html" | "markdown";
 
 export const REST_API_VERSION = "1";
 
+/** The local API creates new transcript, episode and support IDs with uuid4().hex. */
+export function isScriberId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+}
+
 export interface LiveMicRuntimeErrorResponse {
   apiVersion: typeof REST_API_VERSION;
   type: "error";
@@ -922,7 +927,36 @@ export interface TranscriptionBoundaryWarning {
   endMs: number;
 }
 
+export const TRANSCRIPT_PHASES = [
+  "captions",
+  "download",
+  "preparing",
+  "uploading",
+  "transcribing",
+  "finalizing",
+  "speakers",
+  "summary",
+  "retrying",
+] as const;
+
+/** A single backend measurement. Missing values are unknown, never zero. */
+export interface TranscriptProgress {
+  phase: (typeof TRANSCRIPT_PHASES)[number];
+  phaseStartedAt: string;
+  sampledAt: string;
+  completed?: number;
+  total?: number;
+  unit?: "bytes" | "parts";
+  /** For this phase only. A retry countdown is not an ETA for the result. */
+  etaSeconds?: number;
+  /** Time to the transcript, excluding optional summary generation. */
+  estimatedRemainingSeconds?: number;
+}
+
 export interface TranscriptHistoryItem {
+  /** Application-authored hint. A failure never replaces or extends captured speech. */
+  mediaError?: string;
+  progress?: TranscriptProgress;
   diarizationFallback?: "diarization_unavailable" | null;
   resumeAvailable?: boolean;
   chunkBoundaryWarnings?: TranscriptionBoundaryWarning[];
@@ -974,12 +1008,18 @@ export interface TranscriptDeleteResponse {
   message?: string;
 }
 
+/** Public YouTube channel IDs use the UC prefix and 22 opaque characters. */
+export function isYoutubeChannelId(value: unknown): value is string {
+  return typeof value === "string" && /^UC[a-zA-Z0-9_-]{22}$/.test(value);
+}
+
 export interface YouTubeSearchItem {
   videoId: string;
   url: string;
   title: string;
   description: string;
   channelTitle: string;
+  channelId?: string;
   publishedAt: string;
   thumbnailUrl: string;
   duration: string;
@@ -1116,7 +1156,8 @@ export interface SettingsApiKeys {
   youtubeApiKey?: string;
 }
 
-export type OverlayVisualizerStyle = "bars" | "energy_wave" | "blue_flame";
+export const OVERLAY_VISUALIZER_STYLES = ["bars", "blue_wave", "energy_wave", "blue_flame"] as const;
+export type OverlayVisualizerStyle = (typeof OVERLAY_VISUALIZER_STYLES)[number];
 
 interface SharedSettings {
   hotkey?: string;

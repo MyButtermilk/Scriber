@@ -22,7 +22,7 @@ from src.core.rest_contracts import REST_API_VERSION
 from src.core.ws_contracts import meeting_import_progress_event, meeting_progress_event, meeting_state_event
 from src.data.meeting_import_store import InvalidMeetingImportTransition, MeetingImportConflict, MeetingImportStatus
 from src.data.meeting_store import InvalidMeetingTransition, MeetingConflict, MeetingCreate, MeetingNotFound
-from src.meeting_audio_retention import compact_ready_meeting_audio, full_reprocess_metadata
+from src.meeting_audio_retention import compact_ready_meeting_audio, frozen_meeting_model, full_reprocess_metadata
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr
 from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
@@ -353,6 +353,8 @@ class _WebApiMeetingOpsMixin:
                     "byteSize": record.original_bytes,
                     "importId": import_id,
                 }
+                if profile.get("finalProvider") == "onnx_local" and profile.get("initialOnnxModel"):
+                    capture_metadata["initialOnnxModel"] = profile["initialOnnxModel"]
                 while True:
                     try:
                         meeting = await asyncio.to_thread(self._meeting_store.get, record.meeting_id)
@@ -1019,21 +1021,25 @@ class _WebApiMeetingOpsMixin:
                         status=400,
                         payload={"message": "Unsupported final meeting transcription provider."},
                     )
-                readiness_error = _wa()._provider_readiness_error(requested_final_provider)
+                current_provider = str(current.get("finalProvider") or "").strip().lower()
+                reprocess = full_reprocess_metadata(current)
+                if reprocess:
+                    previous_reprocess_final_model = str(reprocess.get("reprocessFinalModel") or "").strip()
+                retry_final_model = frozen_meeting_model(current, provider=requested_final_provider)
+                if retry_final_model is None:
+                    retry_final_model = _wa().provider_batch_model(requested_final_provider)
+                readiness_error = (
+                    await asyncio.to_thread(
+                        _wa()._provider_readiness_error, requested_final_provider, model=retry_final_model
+                    )
+                    if requested_final_provider == "onnx_local"
+                    else _wa()._provider_readiness_error(requested_final_provider)
+                )
                 if readiness_error:
                     return MeetingProcessingOutcome(
                         status=409,
                         payload={"message": readiness_error},
                     )
-                current_provider = str(current.get("finalProvider") or "").strip().lower()
-                reprocess = full_reprocess_metadata(current)
-                if reprocess:
-                    previous_reprocess_final_model = str(reprocess.get("reprocessFinalModel") or "").strip()
-                retry_final_model = (
-                    previous_reprocess_final_model
-                    if requested_final_provider == current_provider and previous_reprocess_final_model is not None
-                    else _wa().provider_batch_model(requested_final_provider)
-                )
                 provider_duration_limit = _wa().meeting_max_duration_seconds(
                     requested_final_provider,
                     retry_final_model,

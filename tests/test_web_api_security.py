@@ -369,8 +369,9 @@ async def test_live_mic_stop_request_is_immediate_idempotent_and_never_restarts(
     finish_stop = asyncio.Event()
     stop_calls = 0
 
-    async def controlled_stop():
+    async def controlled_stop(*, expected_session_id):
         nonlocal stop_calls
+        assert expected_session_id is None
         stop_calls += 1
         ctl._is_listening = False
         ctl._is_stopping = True

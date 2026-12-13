@@ -40,6 +40,7 @@ interface BackendAccess {
 export interface TrayStatus {
   recordingActive: boolean;
   recordingMode: string;
+  meetingState?: "starting" | "recording" | "paused" | "processing" | null;
   updateAvailable: boolean;
   updateInstalling: boolean;
   updateVersion?: string;

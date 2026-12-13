@@ -3,8 +3,19 @@ import { Button } from "@/components/ui/button";
 import { SectionHeading } from "@/components/ui/section-heading";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useI18n } from "@/i18n";
-import type { MeetingImportJob } from "@/lib/api-types";
+import type { MeetingImportJob, MeetingImportState } from "@/lib/api-types";
 import { TERMINAL_IMPORT_STATES, importStateTone } from "./meeting-helpers";
+
+// Match RECOVERABLE_IMPORT_STATUSES in meeting_import_store.py. An upload
+// in progress has no durable source yet.
+const resumable = new Set<MeetingImportState>([
+  "received",
+  "probing",
+  "preparing",
+  "waiting_for_workspace",
+  "committing",
+  "finalizing",
+]);
 
 export function MeetingImportInbox({
   items,
@@ -43,7 +54,6 @@ export function MeetingImportInbox({
         id="meeting-import-inbox-title"
         title={t("Imports")}
         count={!error ? formatNumber(items.length) : undefined}
-        description={t("Continues after you restart Scriber")}
         className="px-2 py-1"
       />
       {error ? (
@@ -58,6 +68,7 @@ export function MeetingImportInbox({
         <div className="mt-1 grid gap-x-2 px-1 sm:grid-cols-2 lg:grid-cols-3 min-[1100px]:grid-cols-1">
           {items.map((job) => {
             const active = !TERMINAL_IMPORT_STATES.has(job.state);
+            const canCancel = active && job.canCancel && !job.cancelRequested;
             const canceling = cancelingId === job.id;
             const retrying = Boolean(job.meetingId && retryingMeetingId === job.meetingId);
             return (
@@ -82,8 +93,8 @@ export function MeetingImportInbox({
                     <p className="truncate text-xs font-semibold text-foreground" title={job.title}>
                       {job.title}
                     </p>
-                    <div className="mt-0.5 flex min-w-0 items-center justify-between gap-2 text-ui-micro">
-                      <span className={`truncate font-medium ${importStateTone(job.state)}`}>{t(job.status)}</span>
+                    <div className="mt-0.5 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-ui-micro">
+                      <span className={`font-medium ${importStateTone(job.state)}`}>{t(job.status)}</span>
                       {job.updatedAt ? (
                         <time
                           className="shrink-0 tabular-nums text-muted-foreground"
@@ -111,12 +122,17 @@ export function MeetingImportInbox({
                     />
                   </div>
                 )}
+                {resumable.has(job.state) && !job.cancelRequested && (
+                  <p className="mt-1.5 text-ui-micro text-muted-foreground">
+                    {t("Continues after you restart Scriber")}
+                  </p>
+                )}
                 {job.errorMessage && (
                   <p className="mt-1.5 line-clamp-2 text-ui-micro leading-4 text-muted-foreground">
                     {t(job.errorMessage)}
                   </p>
                 )}
-                {(job.meetingId || job.canCancel) && (
+                {(job.meetingId || canCancel) && (
                   <div className="mt-2 flex flex-wrap items-center gap-1">
                     {job.meetingId && (
                       <Button
@@ -142,7 +158,7 @@ export function MeetingImportInbox({
                         {t("Retry")}
                       </Button>
                     )}
-                    {job.canCancel && (
+                    {canCancel && (
                       <Button
                         type="button"
                         size="sm"
@@ -165,4 +181,3 @@ export function MeetingImportInbox({
     </section>
   );
 }
-

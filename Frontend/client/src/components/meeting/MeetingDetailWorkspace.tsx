@@ -3,7 +3,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronLeft,
   CirclePause,
   CirclePlay,
   Download,
@@ -11,24 +10,20 @@ import {
   FolderOpen,
   Headphones,
   Mail,
-  Pencil,
   RefreshCw,
-  Search,
-  ShieldCheck,
   Sparkles,
   Square,
-  Users,
-  Waves,
   X,
 } from "lucide-react";
+import { useInlineMeetingControls } from "@/contexts/MeetingControlsContext";
+import { AudioPlayer } from "@/components/audio-player";
 import { apiUrl } from "@/lib/backend";
-import { isAutoMeetingTitle } from "@/lib/meeting-display";
+import { MeetingTitle } from "./MeetingTitle";
 import { meetingExportFolderName } from "@/lib/meeting-export";
 import { localizeMeetingErrorMessage } from "@/lib/meeting-error-message";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import {
   DropdownMenu,
@@ -38,21 +33,20 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { MeetingState } from "@/lib/api-types";
-import { MeetingNotesEditor } from "./MeetingNotesEditor";
-import { MeetingReviewToolbar } from "./MeetingReviewToolbar";
+import { MeetingNotesEditor, MeetingNoteList } from "./MeetingNotesEditor";
+import { MeetingTranscriptPanel } from "./MeetingTranscriptPanel";
 import { SpeakerAttendeeAssignments } from "./SpeakerAttendeeAssignments";
-import { VirtualMeetingTranscript } from "./MeetingTranscriptView";
 import {
   ActionItems,
   EvidenceList,
   MeetingChatComposer,
   MeetingCheckpointStatus,
   MeetingElapsedTime,
-  MeetingLevelMeter,
+  MeetingLevelMeters,
   MeetingWorkspaceTabs,
 } from "./MeetingWorkspaceWidgets";
 import { MeetingDetailSidebar } from "./MeetingDetailSidebar";
-import { OPEN_STATES, formatMoment, formatOffset, meetingDisplayTitle, stateLabel, stateTone } from "./meeting-helpers";
+import { OPEN_STATES, formatMoment, stateLabel, stateTone } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
 
 export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
@@ -61,13 +55,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     formatDate,
     formatFullDateTime,
     formatNumber,
-    setEditingMeetingTitle,
-    meetingTitleDraft,
-    workspaceView,
     chatAnswer,
-    transcriptSearch,
-    setReviewFocusSegmentId,
-    playbackMeetingTimeMs,
     lastExport,
     retryFinalProvider,
     meetingProgress,
@@ -75,122 +63,51 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     detail,
     analysisFailure,
     controlMutation,
-    titleMutation,
     exportMutation,
     actionItemMutation,
     analysisMutation,
     recoveryMutation,
-    speakerProfileNameMutation,
     segmentStarts,
     genericSpeakerNames,
-    groupedSegments,
-    visibleTranscriptSegments,
     analysis,
     hasCanonicalTranscript,
     generateAnalysis,
     hasPlayableAudio,
     latestCheckpoint,
-    playSegment,
     seekCitation,
   } = ctrl;
 
+  useInlineMeetingControls(detail && OPEN_STATES.has(detail.state) ? detail.id : undefined);
   if (!detail) return null;
+  const capturing = detail.state === "recording" || detail.state === "paused";
+  const workspaceView = capturing && ctrl.workspaceView !== "notes" ? "transcript" : ctrl.workspaceView;
+  const captureClock = {
+    visible: ctrl.visible,
+    startedAt: detail.startedAt,
+    audioGaps: detail.audioGaps,
+    paused: detail.state === "paused",
+    pausedAtTimelineMs: detail.captureMetadata.pauseStartedAtMs,
+    pausedAtUtc: detail.captureMetadata.pauseStartedAtUtc,
+    recordingTimelineOffsetMs: detail.captureMetadata.timelineOffsetMs,
+    recordingTimelineStartedAtUtc: detail.captureMetadata.timelineStartedAtUtc,
+  };
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <header className="meeting-detail-header grid gap-3 border-b border-border/60 px-5 py-5 md:px-6">
-        <div className="min-w-0">
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="mb-2 -ml-2 h-7 px-2 text-xs min-[1100px]:hidden"
-            onClick={() => ctrl.setLocation("/meetings")}
-          >
-            <ChevronLeft className="mr-1 h-3.5 w-3.5" />
-            {t("All meetings")}
-          </Button>
-          <div className="flex flex-wrap items-center gap-2">
-            {ctrl.editingMeetingTitle ? (
-              <form
-                className="flex min-w-0 flex-1 items-center gap-1.5"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const nextTitle = meetingTitleDraft.trim();
-                  if (nextTitle && nextTitle !== detail.title) {
-                    titleMutation.mutate({ id: detail.id, title: nextTitle });
-                  } else {
-                    setEditingMeetingTitle(false);
-                  }
-                }}
-              >
-                <Input
-                  data-testid="meeting-title-input"
-                  autoFocus
-                  value={meetingTitleDraft}
-                  maxLength={500}
-                  disabled={titleMutation.isPending}
-                  aria-label={t("Meeting title")}
-                  onChange={(event) => ctrl.setMeetingTitleDraft(event.target.value)}
-                  className="h-9 min-w-48 max-w-xl font-heading text-lg font-semibold"
-                />
-                <Button
-                  data-testid="meeting-title-save"
-                  type="submit"
-                  size="icon"
-                  variant="ghost"
-                  className="h-8 w-8"
-                  disabled={!meetingTitleDraft.trim() || titleMutation.isPending}
-                  aria-label={t("Save meeting title")}
-                >
-                  {titleMutation.isPending ? <WavePhysicsLoader size="inline" /> : <Check className="h-4 w-4" />}
-                </Button>
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  className="h-8 w-8"
-                  disabled={titleMutation.isPending}
-                  aria-label={t("Cancel title editing")}
-                  onClick={() => setEditingMeetingTitle(false)}
-                >
-                  <X className="h-4 w-4" />
-                </Button>
-              </form>
-            ) : (
-              <div className="flex min-w-0 items-start gap-1.5">
-                <h2
-                  data-testid="meeting-detail-title"
-                  className={`min-w-0 text-balance font-heading text-[22px] font-semibold leading-[1.15] tracking-[-0.025em] md:text-[24px] ${isAutoMeetingTitle(detail.title) ? "text-muted-foreground" : ""}`}
-                  data-untitled={isAutoMeetingTitle(detail.title) ? "true" : undefined}
-                >
-                  {meetingDisplayTitle(detail.title, t)}
-                </h2>
-                <Button
-                  data-testid="meeting-title-edit"
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  className="h-8 w-8 shrink-0 text-muted-foreground"
-                  aria-label={t("Edit meeting title")}
-                  onClick={() => {
-                    ctrl.setMeetingTitleDraft(detail.title);
-                    setEditingMeetingTitle(true);
-                  }}
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            )}
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+    <div className="meeting-detail flex min-h-0 flex-col" data-capture-view={capturing ? workspaceView : undefined}>
+      <header className="meeting-detail-header" data-live={capturing || undefined}>
+        <div className="meeting-heading min-w-0">
+          <MeetingTitle key={detail.id} id={detail.id} title={detail.title} />
+          <div className="meeting-metadata">
             <Badge variant="outline" className={stateTone(detail.state)}>
               {stateLabel(detail.state, t)}
             </Badge>
-            <span title={formatFullDateTime(detail.startedAt || detail.createdAt) || undefined}>
-              {t("Started {{moment}}", {
-                moment: formatMoment(detail.startedAt || detail.createdAt, formatDate),
+            <time
+              dateTime={detail.startedAt || detail.createdAt}
+              title={t("Started {{moment}}", {
+                moment: formatFullDateTime(detail.startedAt || detail.createdAt),
               })}
-            </span>
+            >
+              {formatMoment(detail.startedAt || detail.createdAt, formatDate)}
+            </time>
           </div>
         </div>
         <div
@@ -199,15 +116,9 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
           role="group"
           aria-label={t("Meeting recording controls")}
         >
-          {(detail.state === "recording" || detail.state === "paused") && (
+          {capturing && (
             <MeetingElapsedTime
-              startedAt={detail.startedAt}
-              audioGaps={detail.audioGaps}
-              paused={detail.state === "paused"}
-              pausedAtTimelineMs={detail.captureMetadata.pauseStartedAtMs}
-              pausedAtUtc={detail.captureMetadata.pauseStartedAtUtc}
-              recordingTimelineOffsetMs={detail.captureMetadata.timelineOffsetMs}
-              recordingTimelineStartedAtUtc={detail.captureMetadata.timelineStartedAtUtc}
+              {...captureClock}
               finalProviderMaxDurationSeconds={ctrl.detailFinalProviderCapability?.maxDurationSeconds}
             />
           )}
@@ -290,8 +201,8 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            {(detail.state === "recording" || detail.state === "paused") && (
-              <div className="flex shrink-0 items-center gap-2">
+            {capturing && (
+              <div className="meeting-control-pair">
                 {detail.state === "recording" ? (
                   <Button
                     data-testid="meeting-detail-pause"
@@ -335,16 +246,10 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
       </header>
 
       {lastExport && (
-        <div
-          className="border-b border-emerald-300/60 bg-emerald-500/10 px-5 py-3 text-emerald-950 dark:text-emerald-100 sm:px-6"
-          role="status"
-        >
+        <div className="border-b border-success/35 bg-success/10 px-5 py-3 text-success sm:px-6" role="status">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3">
-              <CheckCircle2
-                className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300"
-                aria-hidden="true"
-              />
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-hidden="true" />
               <div className="min-w-0">
                 <p className="text-sm font-semibold">
                   {lastExport.desktop
@@ -405,50 +310,29 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
         </div>
       )}
 
-      {(detail.state === "recording" || detail.state === "paused") && (
-        <div className="meetings-audio-monitor border-b border-border/60 px-5 py-3 sm:px-6">
-          <div className="grid gap-x-7 gap-y-2 sm:grid-cols-2">
-            {(["microphone", "system"] as const).map((source) => (
-              <MeetingLevelMeter
-                key={source}
-                source={source}
-                paused={detail.state === "paused"}
-                levels={ctrl.audioLevelsRef}
-              />
-            ))}
-          </div>
-          <div
-            className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground"
-            role="status"
-          >
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" />
-            <MeetingCheckpointStatus
-              checkpoint={latestCheckpoint}
-              expectedTrackCount={ctrl.expectedCheckpointTrackCount}
-              paused={detail.state === "paused"}
-            />
-            {latestCheckpoint && <span aria-hidden="true">·</span>}
-            {latestCheckpoint && (
-              <span>
-                {detail.transcriptionMode === "live_final"
-                  ? t(
-                      latestCheckpoint.segmentCount === 1
-                        ? "{{count}} transcript part saved"
-                        : "{{count}} transcript parts saved",
-                      { count: formatNumber(latestCheckpoint.segmentCount) },
-                    )
-                  : t("Transcript starts after you stop")}
-              </span>
-            )}
-          </div>
-          <div className="mt-2 space-y-2">
+      {capturing && (
+        <div className="meetings-audio-monitor">
+          <MeetingLevelMeters
+            key={detail.id}
+            paused={captureClock.paused}
+            visible={ctrl.visible}
+            sink={ctrl.levelSink}
+          />
+          <MeetingCheckpointStatus
+            {...captureClock}
+            checkpoint={latestCheckpoint}
+            expectedTrackCount={ctrl.expectedCheckpointTrackCount}
+            intervalSeconds={ctrl.longSession?.checkpointIntervalSeconds ?? 30}
+            liveText={detail.transcriptionMode === "live_final"}
+          />
+          <div className="meeting-live-messages">
             {(["microphone", "system"] as const).map(
               (source) =>
                 liveStatuses[source] && (
                   <div
                     key={`${source}-${liveStatuses[source]!.status}`}
                     role="status"
-                    className={`rounded-lg border px-3 py-2 text-xs ${liveStatuses[source]!.status === "recovered" ? "border-emerald-300/60 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100" : "border-amber-300/60 bg-amber-500/10 text-amber-900 dark:text-amber-100"}`}
+                    className={`rounded-lg border px-3 py-2 text-xs ${liveStatuses[source]!.status === "recovered" ? "border-success/35 bg-success/10 text-success" : "border-warning/35 bg-warning/10 text-warning"}`}
                   >
                     {source === "microphone" ? t("Microphone") : t("System audio")}:{" "}
                     {liveStatuses[source]!.status === "reconnecting"
@@ -506,7 +390,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
 
       {(detail.errorMessage || analysisFailure) && (
         <div
-          className="mt-4 rounded-xl border border-amber-300/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100"
+          className="mt-4 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning"
           role="alert"
         >
           {analysisFailure ? (
@@ -599,7 +483,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
       )}
       {ctrl.outputsStale && (
         <div
-          className="mx-5 mt-3 flex flex-col gap-3 rounded-xl border border-amber-300/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-950 dark:text-amber-100 sm:mx-6 sm:flex-row sm:items-center sm:justify-between"
+          className="mx-5 mt-3 flex flex-col gap-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-3 text-sm text-warning sm:mx-6 sm:flex-row sm:items-center sm:justify-between"
           role="status"
         >
           <div className="min-w-0">
@@ -628,47 +512,36 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
 
       {!OPEN_STATES.has(detail.state) && !ctrl.deletingSelectedMeeting && (
         <SpeakerAttendeeAssignments
+          key={detail.id}
           meetingId={detail.id}
           calendarEvent={detail.captureMetadata.calendarEvent ?? null}
           playableSpeakerIds={ctrl.playableSpeakerIds}
           onPlaySpeaker={ctrl.playSpeakerSnippet}
+          sample={ctrl.sample}
           focusRequest={ctrl.speakerAssignmentRequest}
-          onAssignmentsChanged={() => {
-            void ctrl.queryClient.invalidateQueries({
-              queryKey: ["/api/meetings", detail.id],
-              exact: true,
-            });
-          }}
+          genericNames={genericSpeakerNames}
+          onStopSample={ctrl.stopSample}
         />
       )}
 
-      <MeetingWorkspaceTabs value={workspaceView} onChange={ctrl.setWorkspaceView} />
+      <MeetingWorkspaceTabs value={workspaceView} onChange={ctrl.setWorkspaceView} capturing={capturing} />
       {detail.segments.length > 0 && hasPlayableAudio && (
-        <div className="mx-5 mt-4 flex flex-wrap items-center gap-3 sm:mx-6">
-          <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-            <Headphones className="meetings-accent-text h-4 w-4" aria-hidden="true" />
-            {t("Playback")}
-          </div>
-          <audio
-            ref={ctrl.audioRef}
-            controls
-            preload="metadata"
+        <div className="meeting-playback">
+          <AudioPlayer
+            audioRef={ctrl.audioRef}
             src={apiUrl(`/api/meetings/${detail.id}/audio`)}
             onLoadedMetadata={ctrl.handlePlaybackMetadata}
             onTimeUpdate={ctrl.handlePlaybackTimeUpdate}
-            onPlay={() => ctrl.setPlaybackError("")}
-            onError={() => ctrl.setPlaybackError("The saved meeting audio could not be loaded.")}
-            className="h-9 min-w-0 flex-1 basis-56"
-            aria-label={t("Playback")}
+            onPlay={ctrl.handlePlaybackStart}
+            onPause={ctrl.handlePlaybackPause}
+            onUserAction={ctrl.takePlaybackControl}
+            onVolumeChange={ctrl.syncVoiceVolume}
+            onError={ctrl.handlePlaybackError}
+            label={t("Playback")}
           />
-          {ctrl.playbackError && (
-            <p className="text-xs text-destructive sm:basis-full" role="alert">
-              {t(ctrl.playbackError)}
-            </p>
-          )}
         </div>
       )}
-      {detail.segments.length > 0 && !hasPlayableAudio && (
+      {detail.segments.length > 0 && !hasPlayableAudio && !OPEN_STATES.has(detail.state) && (
         <div
           className="mx-5 mt-3 flex items-center gap-2 rounded-xl border border-border/60 bg-muted/35 px-3 py-2 text-xs text-muted-foreground sm:mx-6"
           role="status"
@@ -678,6 +551,11 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             ? t("Audio is no longer retained. The transcript and meeting outputs remain available.")
             : t("No playable audio asset is available for this meeting.")}
         </div>
+      )}
+      {ctrl.playbackError && (
+        <p className="mx-5 mt-2 text-xs text-destructive sm:mx-6" role="alert">
+          {t(ctrl.playbackError)}
+        </p>
       )}
 
       <div className="meetings-detail-content grid min-h-0 flex-1">
@@ -723,14 +601,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                     {t("Your notes remain separate from generated outputs.")}
                   </p>
                   <MeetingNotesEditor autosave={ctrl.noteAutosave} rows={8} textareaClassName="mt-4" />
-                  {detail.notes
-                    .filter((savedNote) => savedNote.id !== "workspace")
-                    .map((savedNote) => (
-                      <div key={savedNote.id} className="mt-3 rounded-xl bg-muted/55 p-3">
-                        <p className="text-xs font-medium text-primary">{formatOffset(savedNote.atMs)}</p>
-                        <p className="mt-1 text-sm leading-6">{savedNote.body}</p>
-                      </div>
-                    ))}
+                  <MeetingNoteList notes={detail.notes} onPlay={ctrl.playNote} />
                 </div>
               ) : !analysis ? (
                 <div className="flex min-h-64 items-center justify-center rounded-2xl border border-dashed border-border text-center text-sm text-muted-foreground">
@@ -843,258 +714,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
               )}
             </div>
           ) : (
-            <>
-              {groupedSegments.length > 0 && (
-                <>
-                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <Users className="h-4 w-4 text-muted-foreground" />
-                      <h3 className="text-sm font-semibold">{t("Transcript")}</h3>
-                    </div>
-                    <span className="text-xs text-muted-foreground">
-                      {ctrl.reviewFiltersActive
-                        ? t("{{visible}} of {{total}} parts", {
-                            visible: formatNumber(visibleTranscriptSegments.length),
-                            total: formatNumber(groupedSegments.length),
-                          })
-                        : t(groupedSegments.length === 1 ? "{{count}} part" : "{{count}} parts", {
-                            count: formatNumber(groupedSegments.length),
-                          })}
-                    </span>
-                  </div>
-                  <MeetingReviewToolbar
-                    searchValue={transcriptSearch}
-                    onSearchChange={(value) => {
-                      ctrl.setTranscriptSearch(value);
-                      setReviewFocusSegmentId(null);
-                    }}
-                    matchIndex={Math.max(ctrl.reviewMatchIndex, 0)}
-                    matchCount={visibleTranscriptSegments.length}
-                    onPreviousMatch={() => ctrl.moveReviewMatch(-1)}
-                    onNextMatch={() => ctrl.moveReviewMatch(1)}
-                    onPlayCurrentMatch={() => {
-                      const match = visibleTranscriptSegments[ctrl.reviewMatchIndex];
-                      if (match) playSegment(match.startMs);
-                    }}
-                    speakers={ctrl.reviewSpeakers}
-                    speakerId={ctrl.reviewSpeakerId}
-                    onSpeakerChange={(speakerId) => {
-                      ctrl.setReviewSpeakerId(speakerId);
-                      setReviewFocusSegmentId(null);
-                    }}
-                    timeRange={ctrl.reviewTimeRange}
-                    onTimeRangeChange={(range) => {
-                      ctrl.setReviewTimeRange(range);
-                      setReviewFocusSegmentId(null);
-                    }}
-                    followPlayback={ctrl.followPlayback}
-                    onFollowPlaybackChange={ctrl.setFollowPlayback}
-                    currentTimeLabel={formatOffset(playbackMeetingTimeMs)}
-                    canBookmark={hasPlayableAudio && !ctrl.bookmarkMutation.isPending}
-                    onBookmark={() =>
-                      ctrl.bookmarkMutation.mutate({ meetingId: detail.id, atMs: playbackMeetingTimeMs })
-                    }
-                    timelineDurationMs={ctrl.playbackMixEndMs}
-                    timelineCurrentMs={playbackMeetingTimeMs}
-                    timelineMarkers={ctrl.reviewTimelineMarkers}
-                    onSeek={playSegment}
-                  />
-                </>
-              )}
-              {detail.speakers.length > 0 && (
-                <details className="group mb-4 mt-3 rounded-[16px] border border-border/55 bg-background/45">
-                  <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 text-xs font-semibold marker:content-none">
-                    <span className="flex items-center gap-2">
-                      <Users className="h-3.5 w-3.5 text-muted-foreground" />
-                      {t("Speaker names and samples")}
-                    </span>
-                    <span className="flex items-center gap-2 text-ui-micro font-normal text-muted-foreground">
-                      {t("{{count}} speakers", { count: formatNumber(detail.speakers.length) })}
-                      <ChevronDown className="h-3.5 w-3.5 group-open:rotate-180 motion-reduce:transform-none" />
-                    </span>
-                  </summary>
-                  <div className="grid gap-2 border-t border-border/50 p-2.5 lg:grid-cols-2">
-                    {detail.speakers.map((speaker) => {
-                      const speakerProfileId = speaker.profileId;
-                      const profile = speakerProfileId ? ctrl.speakerProfilesById.get(speakerProfileId) : null;
-                      const savedVoiceName = profile?.displayName || "";
-                      const savedVoicePreviewUrl = profile?.preview?.url || "";
-                      const rawMeetingSpeakerName =
-                        genericSpeakerNames.get(speaker.id) || speaker.displayName || speaker.label;
-                      const meetingSpeakerName =
-                        rawMeetingSpeakerName === "Meeting audio" ? t("Meeting audio") : rawMeetingSpeakerName;
-                      const voiceEvidenceCount = speaker.voiceMatch?.evidenceCount ?? 0;
-                      const hasSpeakerSnippet =
-                        ctrl.canPlaySpeakerSamples &&
-                        ctrl.liveSegments.some(
-                          (segment) => segment.speakerId === speaker.id && segment.endMs > segment.startMs,
-                        );
-                      const renamingProfile =
-                        speakerProfileNameMutation.isPending &&
-                        speakerProfileNameMutation.variables?.profileId === speaker.profileId;
-                      return (
-                        <div
-                          key={speaker.id}
-                          className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5 text-xs"
-                        >
-                          <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <span className="shrink-0 text-muted-foreground">
-                              {speaker.sourceHint === "microphone" ? t("Mic") : t("Remote")}
-                            </span>
-                            <input
-                              key={`${speaker.id}-${speaker.updatedAt}`}
-                              defaultValue={meetingSpeakerName}
-                              aria-label={t("Name in this meeting for {{speaker}}", {
-                                speaker: meetingSpeakerName,
-                              })}
-                              data-testid={`meeting-speaker-name-${speaker.id}`}
-                              className="min-w-24 flex-1 bg-transparent font-medium outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
-                              onBlur={(event) => {
-                                const displayName = event.target.value.trim();
-                                if (displayName && displayName !== meetingSpeakerName) {
-                                  ctrl.speakerMutation.mutate({ id: detail.id, speakerId: speaker.id, displayName });
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              disabled={!hasSpeakerSnippet}
-                              onClick={() => ctrl.playSpeakerSnippet(speaker.id)}
-                              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-background hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-                              title={
-                                hasSpeakerSnippet
-                                  ? t("Play a 5 to 8 second sample from this speaker")
-                                  : t("No saved audio sample is available")
-                              }
-                            >
-                              <CirclePlay className="h-3.5 w-3.5" />
-                              {t("Meeting sample")}
-                            </button>
-                          </div>
-                          {speakerProfileId && (
-                            <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 border-t border-border/55 pt-2">
-                              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" />
-                              <span className="shrink-0 text-[11px] text-muted-foreground">{t("Saved voice")}</span>
-                              <input
-                                key={`${speakerProfileId}-${profile?.updatedAt || "meeting"}`}
-                                defaultValue={savedVoiceName}
-                                placeholder={
-                                  ctrl.speakerProfilesQuery.isLoading
-                                    ? t("Loading name…")
-                                    : t("Saved voice unavailable")
-                                }
-                                disabled={!profile || renamingProfile}
-                                aria-label={t("Saved voice profile name for {{speaker}}", {
-                                  speaker: savedVoiceName || meetingSpeakerName,
-                                })}
-                                className="min-w-24 flex-1 rounded-md border border-transparent bg-background/65 px-2 py-1 font-medium outline-none hover:border-border focus:border-primary focus:ring-2 focus:ring-primary/15 disabled:opacity-60"
-                                onBlur={(event) => {
-                                  const displayName = event.target.value.trim();
-                                  if (profile && displayName && displayName !== savedVoiceName) {
-                                    speakerProfileNameMutation.mutate({
-                                      profileId: speakerProfileId,
-                                      displayName,
-                                    });
-                                  }
-                                }}
-                              />
-                              {renamingProfile && <WavePhysicsLoader size="inline" />}
-                              {profile && savedVoicePreviewUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() => void ctrl.playSavedVoicePreview(profile.id, savedVoicePreviewUrl)}
-                                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-ui-micro font-medium text-muted-foreground hover:bg-background hover:text-foreground"
-                                  title={t("Play the short sample stored for this saved voice")}
-                                >
-                                  <CirclePlay className="h-3.5 w-3.5" />
-                                  {t("Saved sample")}
-                                </button>
-                              )}
-                              {voiceEvidenceCount > 0 && (
-                                <span className="text-ui-micro text-muted-foreground">
-                                  {t(
-                                    voiceEvidenceCount === 1
-                                      ? "{{count}} matching sample"
-                                      : "{{count}} matching samples",
-                                    { count: formatNumber(voiceEvidenceCount) },
-                                  )}
-                                </span>
-                              )}
-                              <span className="text-ui-micro text-muted-foreground">
-                                {profile
-                                  ? t("Updates Settings too")
-                                  : ctrl.speakerProfilesQuery.isLoading
-                                    ? t("Loading saved profile")
-                                    : t("Profile unavailable")}
-                              </span>
-                              <button
-                                type="button"
-                                className="rounded px-1.5 py-1 text-ui-micro text-muted-foreground hover:bg-background hover:text-foreground"
-                                disabled={ctrl.splitSpeakerMutation.isPending}
-                                onClick={() =>
-                                  ctrl.splitSpeakerMutation.mutate({ id: detail.id, speakerId: speaker.id })
-                                }
-                                title={t("Do not match this speaker to the saved voice")}
-                              >
-                                {t("Wrong match")}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </details>
-              )}
-              <div>
-                {groupedSegments.length === 0 ? (
-                  <div className="flex min-h-44 items-center justify-center text-center text-sm text-muted-foreground">
-                    <div>
-                      <Waves className="meetings-accent-glyph mx-auto mb-3 h-7 w-7" aria-hidden="true" />
-                      <p>
-                        {detail.state === "paused"
-                          ? t("Recording paused")
-                          : detail.state === "recording"
-                            ? detail.transcriptionMode === "final_only"
-                              ? t("Recording safely. The transcript appears after you stop.")
-                              : t("Listening for speech…")
-                            : OPEN_STATES.has(detail.state)
-                              ? t("Processing…")
-                              : t("No transcript is available.")}
-                      </p>
-                    </div>
-                  </div>
-                ) : visibleTranscriptSegments.length === 0 ? (
-                  <div className="flex min-h-48 items-center justify-center rounded-2xl border border-dashed border-border text-center text-sm text-muted-foreground">
-                    <div>
-                      <Search className="mx-auto mb-3 h-6 w-6" />
-                      <p>{t("No transcript text matches “{{query}}”.", { query: transcriptSearch.trim() })}</p>
-                    </div>
-                  </div>
-                ) : (
-                  <VirtualMeetingTranscript
-                    key={detail.id}
-                    segments={visibleTranscriptSegments}
-                    search={transcriptSearch}
-                    activeSegmentId={ctrl.activePlaybackSegmentId}
-                    focusSegmentId={ctrl.reviewFocusSegmentId}
-                    followPlayback={ctrl.followPlayback}
-                    onFollowPlaybackChange={ctrl.setFollowPlayback}
-                    hasPlayableAudio={hasPlayableAudio}
-                    isLive={detail.state === "recording" || detail.state === "paused"}
-                    onPlay={playSegment}
-                    canAssignSpeakers={!OPEN_STATES.has(detail.state)}
-                    onAssignSpeaker={ctrl.focusSpeakerAssignment}
-                    canEdit={ctrl.canEditVisibleTranscript}
-                    savingSegmentId={
-                      ctrl.segmentEditMutation.isPending ? (ctrl.segmentEditMutation.variables?.segment.id ?? "") : ""
-                    }
-                    onSave={ctrl.saveSegment}
-                    onUndo={ctrl.undoSegment}
-                  />
-                )}
-              </div>
-            </>
+            <MeetingTranscriptPanel ctrl={ctrl} detail={detail} />
           )}
         </section>
 

@@ -1,175 +1,112 @@
-import { useEffect, useState } from "react";
-import { useBackendStatus } from "@/hooks/use-backend-status";
-import { AlertCircle, RefreshCw } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Monitor, RefreshCw, Unplug } from "lucide-react";
+import { DESKTOP_SESSION_REQUIRED, useBackendStatus } from "@/hooks/use-backend-status";
 import { Button } from "@/components/ui/button";
-import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
+import { WorkspaceMessage } from "@/components/ui/workspace-message";
 import { useI18n } from "@/i18n";
-import type { TranslationValues } from "@/i18n";
 
-const STARTUP_GRACE_MS = 9000;
-const STARTUP_RECOVERABLE_ERRORS = new Set([
+const STARTUP_GRACE_MS = 9_000;
+const WAIT_FOR_SERVICE = new Set([
   "Backend is starting",
-  "Managed backend process started",
-  "Managed backend is starting",
   "Backend is not running",
   "Connection timed out",
   "Connection failed",
 ]);
 
-type Translate = (source: string, values?: TranslationValues) => string;
-
-function localizedBackendStatus(message: string, t: Translate): string {
-  const serverStatus = message.match(/^Server returned\s+(\d+)$/);
-  if (serverStatus) {
-    return t("Server returned {{status}}", { status: serverStatus[1] });
-  }
-  const timeout = message.match(/^(.+) timed out$/);
-  if (timeout) {
-    return t("{{label}} timed out", { label: t(timeout[1]) });
-  }
-  if (message.startsWith("Managed backend process started")) {
-    return t("Managed backend process started");
-  }
-  if (message.startsWith("Managed backend restarted")) {
-    return t("Managed backend restarted");
-  }
-  const startFailure = message.match(/^Failed to start backend:\s*(.+)$/);
-  if (startFailure) {
-    return t("Failed to start backend: {{error}}", { error: startFailure[1] });
-  }
-  const exited = message.match(/^Managed backend exited with\s+(.+)$/);
-  if (exited) {
-    return t("Managed backend exited with {{status}}", { status: exited[1] });
-  }
-  const inspectionFailure = message.match(/^Failed to inspect backend process:\s*(.+)$/);
-  if (inspectionFailure) {
-    return t("Failed to inspect backend process: {{error}}", { error: inspectionFailure[1] });
-  }
-  return t(message);
+export function StartingScriber() {
+  const { t } = useI18n();
+  return (
+    <div className="connection-screen" data-connection-state="starting">
+      <WorkspaceMessage
+        title={t("Starting Scriber")}
+        description={t("Connecting to the local transcription service…")}
+      />
+    </div>
+  );
 }
 
-export function BackendOfflineBanner() {
+function RetryConnection({ compact = false }: { compact?: boolean }) {
+  const { isChecking, checkNow } = useBackendStatus();
   const { t } = useI18n();
-  const { isOnline, isChecking, hasConnected, backendStarting, backendMessage, error, checkNow } = useBackendStatus();
-  const [startupGraceElapsed, setStartupGraceElapsed] = useState(false);
+  return (
+    <Button
+      type="button"
+      variant={compact ? "outline" : "default"}
+      size={compact ? "sm" : "default"}
+      aria-disabled={isChecking}
+      aria-busy={isChecking}
+      onClick={() => {
+        if (!isChecking) void checkNow();
+      }}
+    >
+      <RefreshCw className={isChecking ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />
+      {compact ? t("Retry") : t("Retry Connection")}
+    </Button>
+  );
+}
 
+function WaitingForService() {
+  const { t } = useI18n();
+  const { error, backendStarting } = useBackendStatus();
+  const [delayed, setDelayed] = useState(false);
   useEffect(() => {
-    if (hasConnected) {
-      setStartupGraceElapsed(true);
-      return;
-    }
+    const timer = window.setTimeout(() => setDelayed(true), STARTUP_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
 
-    setStartupGraceElapsed(false);
-    const timeoutId = window.setTimeout(() => {
-      setStartupGraceElapsed(true);
-    }, STARTUP_GRACE_MS);
-
-    return () => window.clearTimeout(timeoutId);
-  }, [hasConnected]);
-
-  if (isOnline) {
-    return null;
+  const restricted = error === DESKTOP_SESSION_REQUIRED;
+  const incompatible = error === "Incompatible service version";
+  if (!restricted && !incompatible && !delayed && (backendStarting || !error || WAIT_FOR_SERVICE.has(error))) {
+    return <StartingScriber />;
   }
 
-  const isStartupRecoverable = !error || STARTUP_RECOVERABLE_ERRORS.has(error);
-  const showStartup = !hasConnected && (backendStarting || (!startupGraceElapsed && isStartupRecoverable));
-  const startupDetail = backendStarting
-    ? localizedBackendStatus(backendMessage || "Managed backend is starting", t)
-    : t("Connecting to the local API");
-
-  if (showStartup) {
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/98 px-5 backdrop-blur-md">
-        <div className="w-full max-w-[31rem] rounded-[1.75rem] border border-border/60 bg-card/90 p-7 text-card-foreground shadow-[0_24px_80px_-42px_rgba(15,23,42,0.55)] ring-1 ring-white/10 sm:p-8">
-          <div className="flex flex-col items-center text-center">
-            <div className="relative mb-6 flex h-20 w-20 items-center justify-center">
-              <div className="absolute inset-0 rounded-full bg-primary/10" />
-              <div className="relative flex h-14 w-14 items-center justify-center rounded-full border border-primary/20 bg-card shadow-[inset_0_1px_0_rgba(255,255,255,0.38)]">
-                <img
-                  src="/favicon.svg"
-                  alt=""
-                  aria-hidden="true"
-                  className="h-9 w-9 object-contain"
-                  draggable={false}
-                />
-              </div>
-            </div>
-
-            <p className="mb-2 text-xs font-semibold uppercase tracking-[0.22em] text-muted-foreground">
-              {t("Local service")}
-            </p>
-            <h2 className="mb-3 text-balance text-2xl font-semibold tracking-tight text-foreground">
-              {t("Starting Scriber")}
-            </h2>
-            <p className="max-w-sm text-pretty text-sm leading-6 text-muted-foreground">
-              {t("The desktop backend is coming online. This usually takes a few seconds after launch.")}
-            </p>
-
-            <div className="mt-7 w-full max-w-sm">
-              <WavePhysicsLoader size="panel" label={t("Starting Scriber")} />
-              <div
-                className="mt-3 text-pretty text-xs font-medium tabular-nums text-muted-foreground"
-                aria-live="polite"
-              >
-                {startupDetail}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+  // Never interpolate process diagnostics, URLs or server response text here.
+  const httpStatus = error?.match(/^Server returned (\d{3})$/)?.[1];
+  let title = t("Local service unavailable");
+  let description = t(
+    "Scriber will keep trying to connect. If this continues, restart the local service from the tray menu.",
+  );
+  if (restricted) {
+    title = t("Open Scriber on your desktop");
+    description = t(
+      "This backend requires a Scriber desktop session token. Open Scriber from the installed desktop app.",
     );
+  } else if (incompatible) {
+    title = t("Incompatible service version");
+    description = t("Close and reopen the desktop app so Scriber and its local service use the same version.");
+  } else if (backendStarting) {
+    title = t("Scriber is taking longer than usual");
+    description = t("The local service is still starting. Scriber will reconnect automatically when it is ready.");
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-[1.5rem] border border-destructive/25 bg-card p-8 shadow-[0_24px_80px_-42px_rgba(15,23,42,0.6)]">
-        <div className="flex flex-col items-center text-center">
-          <div className="mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-destructive/10">
-            <AlertCircle className="h-8 w-8 text-destructive" aria-hidden="true" />
-          </div>
-
-          <h2 className="mb-3 text-balance text-xl font-semibold tracking-tight text-foreground">
-            {t("Backend Not Available")}
-          </h2>
-
-          <p className="mb-6 text-pretty leading-6 text-muted-foreground">
-            {error === "Backend is not running" ? (
-              <>
-                {t(
-                  "Scriber tried to start the local backend, but it is not ready yet. Restart the backend from the tray icon or try again.",
-                )}
-              </>
-            ) : error === "Connection timed out" ? (
-              <>{t("The backend is taking too long to respond. It may be starting up or experiencing issues.")}</>
-            ) : (
-              <>{t("Unable to connect to the backend service. Please ensure the application is running properly.")}</>
-            )}
-            {error && !["Backend is not running", "Connection timed out"].includes(error) && (
-              <span className="mt-3 block text-sm">{localizedBackendStatus(error, t)}</span>
-            )}
-          </p>
-
-          <div className="flex flex-col gap-3 sm:flex-row">
-            <Button variant="outline" onClick={checkNow} disabled={isChecking} className="min-w-[140px]">
-              {isChecking ? (
-                <>
-                  <WavePhysicsLoader size="inline" />
-                  {t("Checking...")}
-                </>
-              ) : (
-                <>
-                  <RefreshCw className="h-4 w-4" />
-                  {t("Retry Connection")}
-                </>
-              )}
-            </Button>
-          </div>
-
-          <p className="mt-6 text-pretty text-xs text-muted-foreground/70">
-            {t("The app will automatically reconnect when the backend becomes available.")}
-          </p>
-        </div>
-      </div>
+    <div className="connection-screen" data-connection-state={restricted ? "session" : "unavailable"}>
+      <WorkspaceMessage alert icon={restricted ? Monitor : Unplug} title={title} description={description}>
+        <RetryConnection />
+        {httpStatus && <span className="text-ui-caption text-muted-foreground">HTTP {httpStatus}</span>}
+      </WorkspaceMessage>
     </div>
+  );
+}
+
+export function BackendOfflineBanner({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
+  const { isOnline, hasConnected, error } = useBackendStatus();
+  if (!isOnline && (!hasConnected || error === DESKTOP_SESSION_REQUIRED)) {
+    return <WaitingForService />;
+  }
+  // Keep the existing document, draft inputs and recording controls mounted
+  // through transient outages. The notice takes its own space in the frame.
+  return (
+    <>
+      {!isOnline && (
+        <div className="connection-notice" data-connection-state="reconnecting">
+          <Unplug aria-hidden="true" />
+          <span role="status">{t("Reconnecting to Scriber")}</span>
+          <RetryConnection compact />
+        </div>
+      )}
+      {children}
+    </>
   );
 }

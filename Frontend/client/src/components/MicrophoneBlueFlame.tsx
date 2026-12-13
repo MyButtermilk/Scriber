@@ -4,8 +4,7 @@ import {
   fillBlueFlameCoordinates,
 } from "@/lib/blue-flame-visualizer";
 import OverlayCanvas, { type CreateRenderer, type VisualizerProps } from "./OverlayCanvas";
-
-export const BLUE_FLAME_PILL_BACKGROUND = "linear-gradient(105deg, #040c18, #081a30 58%, #061021)";
+import { overlayBackground } from "@/lib/overlay-palette";
 
 const createFlame: CreateRenderer = ({ ctx, width, height, pixelRatio }) => {
   const coordinates = new Float32Array(BLUE_FLAME_STRAND_COUNT * BLUE_FLAME_SAMPLE_COUNT);
@@ -72,6 +71,6 @@ const createFlame: CreateRenderer = ({ ctx, width, height, pixelRatio }) => {
 
 export default function MicrophoneBlueFlame(props: VisualizerProps) {
   return (
-    <OverlayCanvas {...props} variant="flame" background={BLUE_FLAME_PILL_BACKGROUND} createRenderer={createFlame} />
+    <OverlayCanvas {...props} variant="flame" background={overlayBackground.blue_flame} createRenderer={createFlame} />
   );
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useState, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { MeetingNote } from "@/lib/api-types";
 import { backendBaseUrl, backendSessionToken } from "@/lib/backend";
 import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
@@ -15,7 +15,7 @@ const textEncoder = new TextEncoder();
 let inMemoryWriterId = "";
 let inMemoryGeneration = 0;
 
-export type MeetingNotesAutosaveStatus = "saved" | "dirty" | "saving" | "error";
+export type MeetingNotesAutosaveStatus = "saved" | "dirty" | "saving" | "error" | "oversized";
 
 export interface MeetingNoteWriteOrder {
   generation: number;
@@ -135,9 +135,17 @@ export function nextPersistentMeetingNoteGeneration(floor = 0): number {
   return generation;
 }
 
+function exceedsNoteLimit(body: string): boolean {
+  // One UTF-16 code unit contributes at most three UTF-8 bytes.
+  return (
+    body.length > MEETING_NOTE_MAX_UTF8_BYTES ||
+    (body.length * 3 > MEETING_NOTE_MAX_UTF8_BYTES && utf8ByteLength(body) > MEETING_NOTE_MAX_UTF8_BYTES)
+  );
+}
+
 function workspaceNotePayload(body: string, writeOrder: MeetingNoteWriteOrder): string {
   const normalizedBody = normalizeBody(body);
-  if (utf8ByteLength(normalizedBody) > MEETING_NOTE_MAX_UTF8_BYTES) {
+  if (exceedsNoteLimit(normalizedBody)) {
     throw new Error("Meeting note exceeds the 48 KiB UTF-8 size limit.");
   }
   if (
@@ -156,6 +164,11 @@ function workspaceNotePayload(body: string, writeOrder: MeetingNoteWriteOrder): 
 }
 
 export function canKeepaliveWorkspaceMeetingNote(body: string, writerId: string): boolean {
+  // A JSON escape is at most six bytes per code unit. The fixed fields,
+  // writer ID (<= 96 ASCII bytes) and generation fit in 256 bytes.
+  if (body.length * 6 + 256 <= MEETING_NOTE_KEEPALIVE_PAYLOAD_MAX_BYTES) {
+    return WRITER_ID_PATTERN.test(writerId);
+  }
   try {
     const payload = workspaceNotePayload(body, {
       writerId,
@@ -264,7 +277,7 @@ interface PendingWrite {
 class MeetingNotesSaveQueue {
   readonly meetingId: string;
 
-  private callbacks: MeetingNotesQueueCallbacks;
+  private readonly callbackRef: { current: MeetingNotesQueueCallbacks };
   private draftBody: string;
   private error: Error | null = null;
   private inFlightWrite: PendingWrite | null = null;
@@ -280,11 +293,11 @@ class MeetingNotesSaveQueue {
   constructor(
     meetingId: string,
     initialBody: string,
-    callbacks: MeetingNotesQueueCallbacks,
+    callbackRef: { current: MeetingNotesQueueCallbacks },
     onPrunable: (queue: MeetingNotesSaveQueue) => void,
   ) {
     this.meetingId = meetingId;
-    this.callbacks = callbacks;
+    this.callbackRef = callbackRef;
     this.draftBody = initialBody;
     this.onPrunable = onPrunable;
     this.savedBody = normalizeBody(initialBody);
@@ -300,8 +313,8 @@ class MeetingNotesSaveQueue {
     };
   };
 
-  setCallbacks(callbacks: MeetingNotesQueueCallbacks): void {
-    this.callbacks = callbacks;
+  private get callbacks() {
+    return this.callbackRef.current;
   }
 
   hydrate(initialBody: string): void {
@@ -320,11 +333,11 @@ class MeetingNotesSaveQueue {
     this.emit();
   }
 
-  setDraft(body: string): void {
+  setBody = (body: string): void => {
     this.draftBody = body;
     this.error = null;
     this.emit();
-  }
+  };
 
   isPrunable(): boolean {
     return (
@@ -337,6 +350,7 @@ class MeetingNotesSaveQueue {
   }
 
   requestSave = (): void => {
+    if (this.snapshot.status === "oversized") return;
     const targetBody = normalizeBody(this.draftBody);
     this.error = null;
 
@@ -362,6 +376,7 @@ class MeetingNotesSaveQueue {
   };
 
   flushForTeardown = (): void => {
+    if (this.snapshot.status === "oversized") return;
     const body = normalizeBody(this.draftBody);
     // Compare against the newest effective write. Matching the last saved body
     // or a superseded request does not protect a revert from a later write.
@@ -461,6 +476,7 @@ class MeetingNotesSaveQueue {
   }
 
   private queueLatestDraftIfNeeded(): void {
+    if (this.snapshot.status === "oversized") return;
     const latestBody = normalizeBody(this.draftBody);
     if (
       latestBody !== this.savedBody &&
@@ -472,9 +488,12 @@ class MeetingNotesSaveQueue {
   }
 
   private buildSnapshot(): MeetingNotesAutosaveSnapshot {
-    const isDirty = normalizeBody(this.draftBody) !== this.savedBody || this.queuedBody !== null;
+    const body = normalizeBody(this.draftBody);
+    const isDirty = body !== this.savedBody || this.queuedBody !== null;
     let status: MeetingNotesAutosaveStatus = "saved";
-    if (this.error) {
+    if (isDirty && exceedsNoteLimit(body)) {
+      status = "oversized";
+    } else if (this.error) {
       status = "error";
     } else if (this.inFlightWrite !== null || this.teardownWrite !== null) {
       status = "saving";
@@ -486,7 +505,7 @@ class MeetingNotesSaveQueue {
       error: this.error,
       isDirty,
       status,
-      teardownSafe: canKeepaliveWorkspaceMeetingNote(this.draftBody, this.callbacks.writerId),
+      teardownSafe: status !== "oversized" && canKeepaliveWorkspaceMeetingNote(body, this.callbacks.writerId),
     };
   }
 
@@ -552,66 +571,36 @@ export function useMeetingNotesAutosave({
   saveNoteOnTeardown = saveWorkspaceMeetingNoteOnTeardown,
   writerId,
 }: UseMeetingNotesAutosaveOptions): UseMeetingNotesAutosaveResult {
-  const stableWriterId = useRef(writerId || persistentMeetingNoteWriterId());
-  const callbackRef = useRef<MeetingNotesQueueCallbacks>({
+  const [stableWriterId] = useState(() => writerId || persistentMeetingNoteWriterId());
+  const callbacks: MeetingNotesQueueCallbacks = {
     nextWriteGeneration: (floor) => nextWriteGeneration?.(floor) ?? nextPersistentMeetingNoteGeneration(floor),
     onError,
     onSaved,
     recordGenerationFloor: nextWriteGeneration ? () => undefined : recordMeetingNoteGenerationFloor,
     saveNote,
     saveNoteOnTeardown,
-    writerId: stableWriterId.current,
-  });
-  callbackRef.current = {
-    nextWriteGeneration: (floor) => nextWriteGeneration?.(floor) ?? nextPersistentMeetingNoteGeneration(floor),
-    onError,
-    onSaved,
-    recordGenerationFloor: nextWriteGeneration ? () => undefined : recordMeetingNoteGenerationFloor,
-    saveNote,
-    saveNoteOnTeardown,
-    writerId: stableWriterId.current,
+    writerId: stableWriterId,
   };
+  const callbackRef = useRef(callbacks);
+  callbackRef.current = callbacks;
 
   const queues = useRef(new Map<string, MeetingNotesSaveQueue>());
   const activeQueue = useRef<MeetingNotesSaveQueue | null>(null);
   const queue = useMemo(() => {
     const existing = queues.current.get(meetingId);
     if (existing) return existing;
-    const created = new MeetingNotesSaveQueue(
-      meetingId,
-      initialBody,
-      {
-        nextWriteGeneration: (floor) => callbackRef.current.nextWriteGeneration(floor),
-        onError: (error, id) => callbackRef.current.onError(error, id),
-        onSaved: (note, id) => callbackRef.current.onSaved(note, id),
-        recordGenerationFloor: (generation) => callbackRef.current.recordGenerationFloor(generation),
-        saveNote: (id, body, order) => callbackRef.current.saveNote(id, body, order),
-        saveNoteOnTeardown: (id, body, order) => callbackRef.current.saveNoteOnTeardown(id, body, order),
-        writerId: stableWriterId.current,
-      },
-      (candidate) => {
-        if (
-          activeQueue.current !== candidate &&
-          candidate.isPrunable() &&
-          queues.current.get(candidate.meetingId) === candidate
-        ) {
-          queues.current.delete(candidate.meetingId);
-        }
-      },
-    );
+    const created = new MeetingNotesSaveQueue(meetingId, initialBody, callbackRef, (candidate) => {
+      if (
+        activeQueue.current !== candidate &&
+        candidate.isPrunable() &&
+        queues.current.get(candidate.meetingId) === candidate
+      ) {
+        queues.current.delete(candidate.meetingId);
+      }
+    });
     queues.current.set(meetingId, created);
     return created;
   }, [initialBody, meetingId]);
-
-  queue.setCallbacks({
-    nextWriteGeneration: (floor) => callbackRef.current.nextWriteGeneration(floor),
-    onError: (error, id) => callbackRef.current.onError(error, id),
-    onSaved: (note, id) => callbackRef.current.onSaved(note, id),
-    recordGenerationFloor: (generation) => callbackRef.current.recordGenerationFloor(generation),
-    saveNote: (id, body, order) => callbackRef.current.saveNote(id, body, order),
-    saveNoteOnTeardown: (id, body, order) => callbackRef.current.saveNoteOnTeardown(id, body, order),
-    writerId: stableWriterId.current,
-  });
 
   useEffect(() => {
     queue.hydrate(initialBody);
@@ -645,7 +634,8 @@ export function useMeetingNotesAutosave({
       if (scheduledFor && scheduledFor.body === snapshot.body && scheduledFor.isDirty === snapshot.isDirty) return;
       scheduledFor = { body: snapshot.body, isDirty: snapshot.isDirty };
       if (handle !== null) window.clearTimeout(handle);
-      handle = snapshot.isDirty ? window.setTimeout(queue.requestSave, debounceMs) : null;
+      handle =
+        snapshot.isDirty && snapshot.status !== "oversized" ? window.setTimeout(queue.requestSave, debounceMs) : null;
     };
     schedule();
     const unsubscribe = queue.subscribe(schedule);
@@ -655,19 +645,14 @@ export function useMeetingNotesAutosave({
     };
   }, [debounceMs, queue]);
 
-  const setBody = useCallback(
-    (body: string) => {
-      queue.setDraft(body);
-    },
-    [queue],
-  );
-  const retry = useCallback(() => {
-    queue.requestSave();
-  }, [queue]);
-
   return useMemo(
-    () => ({ getSnapshot: queue.getSnapshot, retry, setBody, subscribe: queue.subscribe }),
-    [queue, retry, setBody],
+    () => ({
+      getSnapshot: queue.getSnapshot,
+      retry: queue.requestSave,
+      setBody: queue.setBody,
+      subscribe: queue.subscribe,
+    }),
+    [queue],
   );
 }
 

@@ -97,15 +97,31 @@
   single-instance show actions must reveal that same WebView again; do not leave
   a headless tray process whose main window no longer exists. Explicit tray
   Quit and app exit still use the bounded graceful backend/audio cleanup path.
-- The custom tray WebView keeps all action targets visible without a scroll
-  container. Create it from an async command or background event task because
-  synchronous WebView2 creation can deadlock Windows IPC. Serialize competing
-  show requests. Rows share
-  the available height; supplementary descriptions collapse before actions.
-  The native window fits the monitor work area in logical pixels, including
-  high-DPI displays. Verify normal, update, error, and recent-history views
-  at 668, 560, and 480 logical pixels high when changing this layout. It refreshes
-  recent transcripts on every native show
+- The installed Windows app draws its tray panel in `win32_tray_panel.rs`
+  and `win32_tray_panel_render.rs`. Its 344 logical pixel card and the Win32
+  layered recording overlay work while the main WebView is closed. Fit the
+  panel to the selected monitor's work area at its DPI, preserving the top
+  action and footer when an update arrives. Keyboard selection follows the
+  action across refreshes. Mouse activation requires the same enabled target
+  on press and release. A copy completion and its dismissal timer belong to
+  the particular opening and selection. Empty and unavailable transcripts are
+  disabled, and a failed recent-history request offers a retry. The native
+  update action opens the Updates section without installing anything.
+  The classic menu and both panels expose Meetings, File, YouTube, Podcasts
+  and Settings. Keep the menu IDs, action IDs and destination paths together
+  in `TRAY_PAGES`. Opening a workspace does not start recording or submit a
+  transcription. During a meeting, its action opens the current session and
+  dictation stays unavailable while it owns audio.
+- The separate tray WebView fallback keeps all actions visible without a scroll
+  container. Create it asynchronously and serialize competing show requests.
+  Rows share available height and supplementary descriptions collapse first.
+  Use `scripts\project-python.cmd scripts\smoke_frontend_browser.py --layout de-dark --auxiliary-windows`
+  for idle, meeting, update, error and recent views at 386 × 668, 560 and 480 logical
+  pixels. This check simulates Tauri events in Chrome. It covers the fallback
+  only. Arrow keys, Home and End skip disabled targets. Entering history and
+  returning restore focus. Invalidate delayed hides on navigation or reopening
+  and serialize live toggles while a command or its dismissal is pending.
+  The WebView refreshes recent transcripts on every native show
   through `scriber-tray-opened`, and after installing its listener on first
   startup. Abort and generation guards prevent older requests from replacing
   newer history. The Transcript routes' `/recent` and `/{id}/copy` reads use
@@ -155,7 +171,8 @@
   checks and user-facing update UX. Keep update checks non-blocking, cached,
   about weekly by default, and suppress automatic prompts while recording or
   transcription is active. Do not add a Python backend updater cron or ping.
-  Tray and main-window installs share `desktop-updates.ts` and the native
+  The WebView tray disables installation during dictation and transcription.
+  WebView tray and main-window installs share `desktop-updates.ts` and the native
   cross-window installation gate. Both checked-in and generated updater configs
   use quiet installation; cancellation/failure releases the gate for retry.
   Keep the installing phase process-local: Windows exits before the installer
@@ -191,17 +208,39 @@
   SHA-256, and bounded download hash immediately after publication. On any
   postcondition failure, restore that exact release ID to a verified draft; if
   rollback cannot be verified, delete only that ID and require an HTTP 404.
-- Rust also exposes a private shell IPC channel for opt-in native text
-  injection. `SCRIBER_INJECT_METHOD=tauri` is strict; `auto` stays Python-owned.
+- Ordinary [Live Mic dictation](microphone.md) uses Python-owned `auto` or
+  guarded `paste`. A global sequence of typed characters and the legacy
+  `injectText` IPC cannot enforce the per-session window identity. Explicit
+  `type`, `sendinput` and `tauri` selections therefore require manual insertion
+  from history for these sessions. Never silently substitute clipboard paste.
+  Standalone and explicit benchmark paths retain their existing strict methods.
   `office_text_insert.py` first binds the exact focused classic Office `_WwG`
   editor by HWND and inserts via NativeOM without touching the clipboard.
+  At recording start the ordered worker may prepare Python and DLL bindings
+  for the focused Office target. This preparation must never obtain a
+  document, selection or COM object. Reacquire those at delivery, including
+  for polished text. A preparation failure must leave lazy loading available.
   Preserve the UTF-16 BSTR length, repeated target checks, bounded COM
   cancellation, conservative unsupported-selection fallback, and terminal
   outcome after an uncertain write; never retry that write through paste.
+  In a Chromium browser or Electron host, `auto` uses
+  `runtime/windows_editor.py` to send printable UTF-16 units directly to the
+  original `Chrome_WidgetWin_1`. Chromium can open the clipboard without a
+  reader HWND on a worker thread. Keep anonymous reads blocked. Revalidate
+  the target, revocation and focused native control before each bounded
+  `WM_CHAR` call. Send no Enter or Tab commands. Represent line breaks with
+  U+2028 and tabs with spaces in the editor only. A timeout or partial write
+  ends automatic delivery for this dictation. Never also send Ctrl+V. A
+  message acknowledgement alone does not establish what a web page displayed.
+  This identifies a native window and focus control, not a particular DOM
+  field or tab. An explicit `paste` choice keeps its guarded clipboard path.
   `windows_clipboard_lease.py` restores verified standard Edit consumers after
-  their confirmed read completes. Unknown readers, including RichEdit, keep the
-  conservative delay because
-  Office and other consumers may reread formats during one paste operation.
+  their confirmed read completes. Other controls, including RichEdit, may
+  reread formats and keep the conservative delay. For bound dictation, always
+  delay rendering, even with early restoration disabled. Verify the foreground
+  before publication, immediately before dispatch and again when the reader
+  requests text. Reject unknown or foreign readers, other visible windows
+  and owner-destruction renders. A dispatched Ctrl+V alone is no receipt.
   Clipboard-based injection paths, including the default Python
   paste path and Tauri `injectText`, must preserve a bounded snapshot of safe
   HGLOBAL-backed clipboard formats before setting transcript text. This includes
@@ -229,7 +268,7 @@
   If that deferred recording fails, insert its retained raw speech after the
   predecessor, respecting disabled text injection and skipping LLM polishing.
   The synchronous `flush()` remains only for the benchmark visible-text
-  contract. Keystroke typing is the last fallback: an interrupted
+  contract. In standalone injectors that permit a typing fallback, an interrupted
   `keyboard.write` is terminal, never retyped through pyautogui, and injector
   failures log exception types only. Log FFmpeg upload-encoding failures by
   exit code and error type only; its stderr names temporary paths under the
@@ -291,16 +330,160 @@
   Cargo's multiple-binary ambiguity from making the Meeting route test disagree
   with installed capture behavior.
 
+### Background dictation insertion notice
+
+The optional private shell command `dictationInsertionSkippedNotify` accepts
+only `reason` with the exact value `target_changed`, `target_unavailable`,
+`clipboard_changed`, `insertion_unconfirmed` or `method_unsupported`. Reject
+extra payload fields.
+Queue it off the insertion path without transcript, target or session data.
+The foreground main window owns the in-app notice. Otherwise Windows can show
+a short localized reminder to copy the dictation from History. For uncertain
+insertion, check the target first to avoid duplicates. For an unsupported
+method, offer manual paste. A changed clipboard before dispatch means the
+user can copy the full text, unless a previous part was already inserted.
+Delivery never changes the clipboard or overlay.
+
 ## REST and WebSocket Contracts
 
 - WebSocket events are versioned with `apiVersion`. The app and recording
   overlay each own their connection. Ignore stale callbacks after a token
   change. Only the app reports frontend readiness.
-- `useSharedWebSocket` delivers lifecycle events by default. Meter consumers
-  opt into `audio_level` or `meeting_audio_level`. The low-level `subscribe`
-  API still receives both by default. Refresh cached histories and details
+- `useSharedWebSocket` delivers lifecycle events by default. Consumers opt
+  into `audio_level`, `meeting_audio_level` or `transcript_progress`. The
+  low-level `subscribe` API receives all three by default. The main app
+  subscribes to transcript progress. Refresh cached histories and details
   after reconnect so missed changes do not leave a stale transcript.
+  A client can send `meeting_levels:meter`, `meeting_levels:presence` or
+  `meeting_levels:off` on its authenticated socket. The first is for visible
+  meters, the second is for the small activity indicator. Hidden views opt
+  out. Preserve the old cadence until a client requests a mode. This controls
+  only visual feedback. Keep recording, live speech and lifecycle events
+  independent of the meter subscription.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
+- `GET /api/settings` reads the current runtime configuration under the same
+  lock as `PUT /api/settings`. A GET can reconcile an unconfirmed change once
+  the update has entered the controller. It cannot confirm delivery of a PUT
+  still in transit. Successful responses share the same uncached snapshot,
+  including `postProcessingEngine`, `localPolishingVariant` and unmasked
+  `apiKeys`. Keep these values out of logs. Persistence is debounced, so the
+  response confirms runtime state without guaranteeing a completed disk write.
+- The speech provider and live cleanup have independent confirmation states
+  shared across navigation. Only the newest provider selection owns its label.
+  Hide stale local claims in Settings and Live Mic while a change is pending.
+  Reconcile an unknown PUT outcome with a fresh GET without repeating the PUT.
+  If a cloud switch could still be in transit and the GET reports local, keep
+  the warning and offer a separate check before dictation.
+- `GET /api/onnx/models` separates installed files from the selected model
+  and active speech provider. Use `POST /api/onnx/download` with
+  `{"modelId":"cohere-transcribe-2","quantization":"q4"}` for the optional
+  export. Treat the verification phase as pending. The UI applies model and
+  format together, waits for installation and confirms `defaultSttService`
+  separately before claiming that recognition runs locally. Deleting a model
+  in use returns HTTP 409. No client should retry a removal in the background.
+- File and YouTube starts opt into a duplicate check with `?duplicates=check`.
+  HTTP 409 with a validated `duplicate` object identifies a prior or running
+  transcript. Offer to open it. Only an explicit restart uses
+  `?duplicates=allow`. HTTP 503 with `duplicate_check_unavailable` means the
+  check failed before a job was created. HTTP 400 with `onnx_model_missing`
+  links to `/settings#setting-onnx`. A timeout or unusable success response
+  still requires reconciliation. Never infer from it that no job was started.
+- `POST /api/youtube/channel` resolves a public `source` (handle, channel ID
+  or supported HTTPS channel link) using the configured YouTube Data API key.
+  The result contains `channelId`, `title`, `url` and up to 25 public videos in
+  `items`. Keep errors to a stable `code` and a user-safe `message`. The app
+  stores subscriptions and seen markers locally. It does not subscribe the
+  user's YouTube account. Only explicit actions fetch updates, advance read
+  markers or submit a video. Batch refresh allows three concurrent channels.
+- `POST /api/podcasts/subscriptions` accepts `feedUrl` and an optional boolean
+  `autoProcess`. Directory and RSS entry default to manual in the UI and send
+  the chosen value explicitly. Omitting it still means `true` for older clients.
+  When enabled at creation, only the newest supported episode can queue, and
+  only with an unambiguous publisher GUID. There is no older substitute.
+  To apply rules before any paid work, subscribe manually, preview and save
+  the rules, then enable automatic processing for future discoveries.
+- `GET /api/podcasts/episodes` searches the local library. Optional `subscription`
+  scopes it to one current subscription. Without an ID, supply a nonempty `q`
+  or a `filter` other than `all`. Match trimmed `q` (up to 500 characters) as a
+  literal substring of podcast or episode titles after NFC normalization and
+  Unicode case folding. `filter=transcript` accepts completed File transcripts
+  even after summary failure. Exclude pending deletions without loading text.
+  `filter=unread` selects completed episodes neither read nor played.
+  Return uncached `{items, total}` with each item's `subscriptionId`, up to 50
+  items at `offset` (0–100000), ordered by publication, discovery and ID descending.
+  `GET /api/podcasts/subscriptions/{id}/episodes` also accepts `q` and `filter`
+  and preserves its existing `view=unread` contract. Reject conflicting `view`
+  and `filter` values. Searches never mark episodes seen or read, schedule work
+  or call the external directory.
+- Both episode lists and the episode in `GET /api/podcasts/transcripts/{id}`
+  include `mediaVersion` for local playback positions. Use the first 16 lowercase
+  hex characters of SHA-256 over the UTF-8 enclosure URL including the query,
+  excluding the fragment. Treat it as an opaque change detector. A rotated
+  signature can invalidate a position even for unchanged audio. Never return
+  the media URL itself. A missing transcript link still returns `{episode: null}`.
+  Keep resume positions in local webview storage. Only actual playback sets
+  `playedAt` automatically. Opening a page or a resume choice starts no stream.
+- `GET /api/podcasts` includes each subscription's local `rules`. An unrestricted
+  subscription has `{"include":[],"exclude":[],"maxDurationMinutes":null}`.
+  Migration keeps each `autoProcess` setting and adds unrestricted rules. An
+  unreadable stored rule set is returned as `null` and prevents new automatic
+  jobs until the user saves valid rules. The library response is uncached.
+- `POST /api/podcasts/subscriptions/{id}/rules/preview` accepts only `{rules}`
+  with all three fields. Use a request body to keep title terms out of URLs.
+  Return an uncached `{items}` for up to the 20 newest locally known episodes
+  in library order. Each item contains `id`, `title`, `durationSeconds` and
+  `reason` (`match`, `excluded`, `no_match`, `unknown_title`, `too_long`,
+  `unknown_duration`, `uncertain_identity`). Apply the same title, duration and
+  identity checks as discovery. A match does not imply a new or queued episode.
+  Preview never starts the scheduler, migrates data, refreshes feeds, reads
+  transcripts, downloads audio or marks progress. The editor requires a
+  successful preview of the current draft to save rules.
+- `PATCH /api/podcasts/subscriptions/{id}` accepts either `{rules}` as above
+  or the existing `{autoProcess: boolean}`. Both return `{ok:true}`. Unknown
+  subscriptions return 404. Reject malformed or mixed updates with 400.
+  Both title lists accept up to 12 trimmed, nonempty terms of at most 64
+  characters each. Use literal substrings with NFC and Unicode case folding.
+  Any exclusion wins. An empty inclusion list accepts all remaining titles,
+  otherwise require at least one inclusion. Title rules require a complete
+  episode title. The optional limit is an integer from 1 to 1440 minutes or
+  `null`. With a limit, unknown, invalid or longer durations require a manual
+  start. Feed metadata cannot cap provider charges.
+  Rules only restrict automatic queuing of newly discovered eligible episodes
+  during refresh when `autoProcess` is on. Editing rules never toggles that
+  switch, revisits existing jobs, or changes manual queue and retry semantics.
+  Enabling it never backfills. Disabling it releases queued episodes without
+  a transcript ID and leaves active work alone.
+  Keep rule terms and preview rows out of logs, events and provider requests.
+- `GET /api/transcripts/{id}?view=recovery` checks saved progress on demand.
+  The response contains only `id`, `type`, `status` and the boolean
+  `resumeAvailable`. Read the live record or just its type and status in SQLite.
+  Only failed or stopped File and YouTube transcripts need the latest job's
+  checkpoint and retained source check. Keep these responses uncached. Missing
+  or deleting transcripts return 404 and unavailable storage returns 503.
+  This read never queues work. An explicit `POST /api/transcripts/{id}/resume-file`
+  rechecks ownership, source hash, frozen route and pending provider requests.
+  The default detail response remains unchanged.
+- Active File and YouTube history, search and detail responses may include
+  `progress`. Each sample fully replaces the previous one. It contains `phase`
+  (`captions`, `download`, `preparing`, `uploading`, `transcribing`, `finalizing`,
+  `speakers`, `retrying` or `summary`) and UTC ISO timestamps `phaseStartedAt`
+  and `sampledAt`. Optional `unit` and `completed` describe downloaded `bytes`
+  or completed `parts`. Include `total` only when known. `etaSeconds` covers
+  the current phase only, including the delay until a scheduled retry.
+  `estimatedRemainingSeconds` covers time to the transcript during transcription.
+  Subtract the time since `sampledAt` once. Expiration never means success.
+  [Provider measurements](providers-and-media.md#provider-requests-and-media-processing)
+  explain when each estimate is available.
+- The versioned `transcript_progress` event carries `transcriptId`,
+  `transcriptType` and that same snapshot. Coalesce pending sends per transcript.
+  Update only the running item without invalidating queries per sample. Keep
+  `history_updated` for lifecycle changes and active summary ownership. Ignore
+  superseded samples and clear them on cancellation, deletion or a terminal
+  status. A pending summary only shows progress with a live worker.
+  A scheduled retry reports `processing` and reason `retry_scheduled`.
+  Preserve its countdown even on an earlier backend reporting `job_done`
+  for a single attempt. Retrieving the provider output remains part of
+  transcription until the result is available.
 - `/api/health`, `/api/runtime`, and frontend-ready payloads are versioned and
   validated through `src/core/rest_contracts.py`.
 - Add or update contract tests when changing payload shape.
@@ -373,6 +556,16 @@
   their 90-second ceiling. A 90-second ceiling for whole-recording uploads
   cancelled long dictations and discarded them. Stop-path failure logs carry
   exception types only.
+- A Stop click in a recording overlay carrying a session owner sends that UUID
+  as `expectedSessionId` (lowercase hexadecimal or hyphenated). A malformed
+  value or combination with `pushToTalk` returns 400. A changed owner returns
+  409 before any side effects. Recheck ownership after waiting for the capture
+  lock. A scoped Stop must preserve queued successors, including when its
+  original recording is already finalizing. An ordinary unscoped Stop may
+  still cancel a queued start. The Win32 capsule and WebView both suppress a
+  duplicate click while waiting. A transport failure or four seconds without
+  a lifecycle event after acceptance offers an explicit retry. Reconcile
+  completion and retry feedback only against the same visible recording.
 - Meeting segments treat `startMs`, `endMs`, and `durationMs` as one contract.
   `durationMs` must equal `endMs - startMs` in REST and `meeting_segment`
   events; transcript and citation controls must preserve timestamp seeking.
@@ -474,9 +667,10 @@
   text—as untrusted input, and require explicit human confirmation before
   persisting any proposed speaker-to-participant link.
 - LLM speaker suggestions are ephemeral and may be paid provider results.
-  Confirming one speaker must patch only that assignment in the client cache;
-  it must not discard the remaining unconfirmed suggestions and force another
-  provider request.
+  Honor the suggestion response's availability and model even when speakers
+  remain unresolved. Discard older in-flight list reads and keep manual
+  confirmations made during generation. Confirming one speaker must preserve
+  the remaining speakers' unconfirmed suggestions in the client cache.
 - Post-Meeting speaker naming must also accept a meeting-local free-text label
   for people, teams, rooms, or shared microphones. That label may update this
   Meeting's segments, but must not rename a Voice Library profile, create an

@@ -56,6 +56,7 @@ class _Controller:
         self.added: list[web.WebSocketResponse] = []
         self.removed: list[web.WebSocketResponse] = []
         self.sent: list[str] = []
+        self.levels: list[tuple[web.WebSocketResponse, str]] = []
 
     async def add_client(self, ws: web.WebSocketResponse) -> None:
         self.added.append(ws)
@@ -69,6 +70,9 @@ class _Controller:
             return False
         await ws.send_str(message)
         return True
+
+    def set_meeting_level_mode(self, ws: web.WebSocketResponse, mode: str) -> None:
+        self.levels.append((ws, mode))
 
     def get_state(self) -> dict[str, Any]:
         return {"status": "idle", "mode": "transcribe"}
@@ -89,6 +93,8 @@ async def test_websocket_sends_initial_state_answers_ping_and_removes_client() -
     try:
         websocket = await client.ws_connect("/ws", headers={"Origin": "http://tauri.localhost"})
         initial = await websocket.receive_json()
+        for mode in ("meter", "off", "any", "presence", "legacy", "off:more"):
+            await websocket.send_str(f"meeting_levels:{mode}")
         await websocket.send_str("ping")
         pong = await websocket.receive_str()
         await websocket.close()
@@ -101,6 +107,7 @@ async def test_websocket_sends_initial_state_answers_ping_and_removes_client() -
     assert pong == "pong"
     assert len(controller.added) == 1
     assert controller.removed == controller.added
+    assert controller.levels == [(controller.added[0], mode) for mode in ("meter", "off", "presence")]
     assert json.loads(controller.sent[0]) == initial
 
 
@@ -194,6 +201,6 @@ def test_websocket_port_matches_the_production_controller(assert_protocol_contra
     assert_protocol_contract(
         WebSocketControllerPort,
         ScriberWebController,
-        methods={"add_client", "remove_client", "send_client_text", "get_state"},
+        methods={"add_client", "remove_client", "set_meeting_level_mode", "send_client_text", "get_state"},
         returns={"send_client_text": bool, "get_state": dict[str, Any]},
     )

@@ -13,11 +13,10 @@ export function BrandMark({ className, decorative = false }: BrandMarkProps) {
       aria-label={decorative ? undefined : "Scriber"}
       role={decorative ? undefined : "img"}
     >
-      <img src="/favicon.svg" alt="" className="h-[70%] w-[70%] object-contain dark:hidden" draggable={false} />
       <img
-        src="/favicon-dark.svg"
+        src="/favicon.svg"
         alt=""
-        className="hidden h-full w-full object-contain dark:block"
+        className="h-[85%] w-[85%] object-contain dark:invert dark:hue-rotate-180 dark:brightness-110"
         draggable={false}
       />
     </span>

@@ -253,18 +253,13 @@ fn set_tray_recording_state(
     active: bool,
     mode: Option<String>,
 ) -> Result<TrayStatus, String> {
-    let next = update_tray_status_for_app(&app, |state| {
-        state.recording_active = active;
-        state.recording_mode = normalize_tray_recording_mode(mode.as_deref(), active);
-    });
-    Ok(next)
+    Ok(update_tray_status_for_app(&app, |state| {
+        state.apply_recording_status(active, mode.as_deref());
+    }))
 }
 
 fn tray_action_blocks_on_backend(action: &str) -> bool {
-    matches!(
-        action.trim(),
-        "toggle_live" | "start_live" | "restart_backend"
-    )
+    TrayMicCommand::from_action(action).is_some() || action.trim() == "restart_backend"
 }
 
 fn apply_desktop_window_frame<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), String> {

@@ -1,0 +1,129 @@
+/* Match the logical 212 × 44 Windows capsule. Its round cap and stop
+   control share a center, also when the desktop scale is fractional. */
+.native-recording-pill {
+  --indicator: #93c5fd;
+  --rim: rgb(255 255 255 / 13%);
+  color: #f4fafa;
+  font:
+    500 13px/1.2 "Segoe UI",
+    Inter,
+    sans-serif;
+  user-select: none;
+  forced-color-adjust: none;
+}
+.native-recording-pill[data-visualizer-style="bars"] {
+  --indicator: #ffca74;
+}
+.native-recording-pill[data-visualizer-style="energy_wave"] {
+  --indicator: #ffeec8;
+}
+.native-recording-pill[data-visualizer-style="blue_wave"] {
+  --indicator: #88eaff;
+}
+.native-recording-pill[data-mode="error"] {
+  --rim: rgb(248 113 113 / 38%);
+}
+.native-recording-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--rim);
+  pointer-events: none;
+}
+.native-recording-pill:where([data-visualizer-style="blue_wave"]:not([data-mode="error"]))::after {
+  box-shadow:
+    inset 0 0 0 1px rgb(117 184 237 / 15%),
+    inset 0 1px 0 rgb(195 226 255 / 22%),
+    inset 0 -1px 0 rgb(112 188 230 / 10%);
+}
+.native-recording-pill:has(:focus-visible)::after {
+  box-shadow: inset 0 0 0 2px #fff;
+}
+.native-recording-stop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px;
+  border-radius: inherit;
+  outline: none;
+  transition: opacity 110ms ease-in-out;
+}
+.native-recording-stop[data-feedback="true"] {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  gap: 0;
+  text-align: center;
+}
+.native-recording-stop[aria-disabled="true"] {
+  cursor: wait;
+}
+.native-recording-pill:not([data-visualizer-style="blue_wave"]) .native-recording-stop[data-feedback="false"] {
+  background: inherit;
+  mask-image: linear-gradient(to right, #000 39px, transparent 57px);
+}
+.native-stop-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #d93850;
+  box-shadow: inset 0 0 0 1px rgb(255 224 220 / 30%);
+}
+.native-stop-icon::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 2.25px;
+  background: #fff;
+}
+.native-recording-status {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  align-items: center;
+  width: 100%;
+  padding: 0 8px;
+  text-align: center;
+}
+.native-dictation-alert,
+.native-dictation-progress {
+  justify-self: center;
+  border-radius: 50%;
+}
+.native-dictation-alert {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  font-size: 15px;
+  font-weight: 700;
+  background: #ef405a;
+}
+.native-dictation-progress {
+  width: 20px;
+  height: 20px;
+  background: conic-gradient(var(--indicator), color-mix(in srgb, var(--indicator) 20%, transparent), var(--indicator));
+  mask-image: radial-gradient(closest-side, transparent 72%, #000 81%);
+  animation: dictation-spin 1.21s linear infinite;
+}
+@keyframes dictation-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .native-recording-pill:not(:hover, :focus-within) .native-recording-stop[data-feedback="false"] {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .native-recording-stop {
+    transition: none;
+  }
+  .native-dictation-progress {
+    animation: none;
+  }
+}

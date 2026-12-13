@@ -4,10 +4,9 @@
 //! and a premultiplied 32-bit BGRA DIB section, eliminating the dedicated
 //! WebView2 renderer/GPU footprint in tray-idle and during dictation.
 //!
-//! - Uses a DWM VSync (`DwmFlush`) 60 FPS pacer thread that sleeps at 0% CPU
-//!   whenever the pill is hidden.
-//! - Uses per-monitor HiDPI sizing (`GetDpiForWindow`), pre-rendered style
-//!   backdrops, and a precomputed capsule alpha mask.
+//! - Uses a DWM VSync pacer that sleeps when hidden, idle or showing static copy.
+//! - Uses per-monitor HiDPI sizing, a pre-rendered status backdrop and a
+//!   precomputed capsule alpha mask.
 //! - Explicitly handles `WM_SETCURSOR` (`IDC_HAND` on clickable recording pill,
 //!   `IDC_ARROW` otherwise) so Windows never shows a loading-spinner cursor.
 //! - Tracks mouse hover (`WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)` +
@@ -23,9 +22,10 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps,
-        ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, LOGPIXELSX,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
+        GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
+        DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, LOGPIXELSX, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,27 +35,27 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsWindowVisible,
         LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow,
         SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HTCLIENT, HWND_TOPMOST,
-        IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SW_HIDE,
-        SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
+        SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::win32_overlay_render::{
-        advance_visualizer_envelope, build_capsule_mask, clamp_bar_count,
-        overlay_visualizer_level_from_rms, point_inside_pill, render_pill_background_for_style,
-        render_pill_dynamic_styled, RenderFrameParams, VisualizerStyle,
-        DEFAULT_VISUALIZER_BAR_COUNT,
+        build_capsule_mask, clamp_bar_count, overlay_visualizer_level_from_rms, point_inside_pill,
+        render_pill_background_for_style, render_pill_dynamic_styled, status_label_bounds,
+        OverlayContent, OverlayMotion, OverlayView, RenderFrameParams, VisualizerStyle,
+        DEFAULT_VISUALIZER_BAR_COUNT, LOGICAL_BOTTOM_MARGIN, LOGICAL_PILL_HEIGHT,
+        LOGICAL_PILL_WIDTH,
     };
+    use crate::win32_text::{draw_text_rect, make_font, utf16_null};
 
-    const LOGICAL_PILL_WIDTH: f32 = 244.0;
-    const LOGICAL_PILL_HEIGHT: f32 = 72.0;
-    const LOGICAL_BOTTOM_MARGIN: f32 = 12.0;
     const TARGET_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
     const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(12);
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const WM_OVERLAY_SYNC: u32 = WM_APP + 1;
     const WM_OVERLAY_TICK: u32 = WM_APP + 2;
+    const WM_OVERLAY_REFRESH: u32 = WM_APP + 3;
 
     fn system_dpi_scale() -> f32 {
         unsafe {
@@ -101,28 +101,28 @@ mod imp {
         let w = (LOGICAL_PILL_WIDTH * scale).round() as i32;
         let h = (LOGICAL_PILL_HEIGHT * scale).round() as i32;
         let margin = (LOGICAL_BOTTOM_MARGIN * scale).round() as i32;
-        (w.max(244), h.max(72), margin.max(12))
+        (
+            w.max(LOGICAL_PILL_WIDTH as i32),
+            h.max(LOGICAL_PILL_HEIGHT as i32),
+            margin.max(LOGICAL_BOTTOM_MARGIN as i32),
+        )
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Copy)]
     struct Snapshot {
-        visible: bool,
-        mode: String,
-        rms: f32,
+        view: OverlayView,
+        level: f32,
         visualizer_style: VisualizerStyle,
         visualizer_bar_count: usize,
-        on_click_stop: Option<fn()>,
     }
 
     impl Default for Snapshot {
         fn default() -> Self {
             Self {
-                visible: false,
-                mode: "hidden".to_string(),
-                rms: 0.0,
+                view: OverlayView::default(),
+                level: 0.0,
                 visualizer_style: VisualizerStyle::Bars,
                 visualizer_bar_count: DEFAULT_VISUALIZER_BAR_COUNT,
-                on_click_stop: None,
             }
         }
     }
@@ -130,6 +130,7 @@ mod imp {
     struct OverlayRuntime {
         hwnd: AtomicIsize,
         snapshot: Mutex<Snapshot>,
+        changed: Condvar,
         sync_reply: Mutex<Option<mpsc::SyncSender<bool>>>,
         pacer_gate: Arc<(Mutex<bool>, Condvar)>,
         tick_pending: Arc<AtomicBool>,
@@ -145,18 +146,17 @@ mod imp {
         width: i32,
         height: i32,
         capsule_mask: Vec<u8>,
-        base_bg_bars: Vec<u8>,
-        base_bg_energy: Vec<u8>,
-        base_bg_blue_flame: Vec<u8>,
-        base_bg_error: Vec<u8>,
+        backdrop: Vec<u8>,
+        view: OverlayView,
+        style: VisualizerStyle,
+        reduced_motion: bool,
         cached_pos: (i32, i32),
         started_at: Instant,
         last_present: Instant,
-        envelope: f32,
+        motion: OverlayMotion,
         hovered: bool,
         tracking_mouse: bool,
         pressed_in_pill: bool,
-        hover_alpha: f32,
     }
 
     impl Surface {
@@ -192,39 +192,6 @@ mod imp {
 
             let byte_len = (width as usize) * (height as usize) * 4;
             let capsule_mask = build_capsule_mask(width, height);
-            let mut base_bg_bars = vec![0u8; byte_len];
-            let mut base_bg_energy = vec![0u8; byte_len];
-            let mut base_bg_blue_flame = vec![0u8; byte_len];
-            let mut base_bg_error = vec![0u8; byte_len];
-            render_pill_background_for_style(
-                &mut base_bg_bars,
-                width,
-                height,
-                VisualizerStyle::Bars,
-                false,
-            );
-            render_pill_background_for_style(
-                &mut base_bg_energy,
-                width,
-                height,
-                VisualizerStyle::EnergyWave,
-                false,
-            );
-            render_pill_background_for_style(
-                &mut base_bg_blue_flame,
-                width,
-                height,
-                VisualizerStyle::BlueFlame,
-                false,
-            );
-            render_pill_background_for_style(
-                &mut base_bg_error,
-                width,
-                height,
-                VisualizerStyle::Bars,
-                true,
-            );
-
             let now = Instant::now();
             Ok(Self {
                 hdc: mem_dc,
@@ -234,68 +201,112 @@ mod imp {
                 width,
                 height,
                 capsule_mask,
-                base_bg_bars,
-                base_bg_energy,
-                base_bg_blue_flame,
-                base_bg_error,
+                backdrop: vec![0; byte_len],
+                view: OverlayView::default(),
+                style: VisualizerStyle::Bars,
+                reduced_motion: false,
                 cached_pos: work_area_position(width, height, bottom_margin),
                 started_at: now,
                 last_present: now,
-                envelope: 0.0,
+                motion: OverlayMotion::default(),
                 hovered: false,
                 tracking_mouse: false,
                 pressed_in_pill: false,
-                hover_alpha: 0.0,
             })
         }
 
-        unsafe fn present(
-            &mut self,
-            hwnd: HWND,
-            mode: &str,
-            style: VisualizerStyle,
-            bar_count: usize,
-            target_rms: f32,
-        ) {
+        unsafe fn prepare(&mut self, snap: Snapshot) {
+            let mut animations = 1_i32;
+            self.reduced_motion = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&raw mut animations).cast(),
+                0,
+            ) != 0
+                && animations == 0;
+            if self.view == snap.view && self.style == snap.visualizer_style {
+                return;
+            }
+            // Even two consecutive "recording" events may have different owners.
+            self.pressed_in_pill = false;
+            if self.view.owner != snap.view.owner {
+                self.motion = OverlayMotion::default();
+            }
+            self.view = snap.view;
+            self.style = snap.visualizer_style;
+            render_pill_background_for_style(
+                &mut self.backdrop,
+                self.width,
+                self.height,
+                self.style,
+                self.view.content,
+            );
+            let Some(label) = self.view.content.label() else {
+                return;
+            };
+            let scale = self.width as f32 / LOGICAL_PILL_WIDTH;
+            let px = |value: f32| (value * scale).round() as i32;
+            let [left, top, right, bottom] = status_label_bounds(self.width);
+            let rect = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let len = self.backdrop.len();
+            std::ptr::copy_nonoverlapping(self.backdrop.as_ptr(), self.bits, len);
+            SetBkMode(self.hdc, TRANSPARENT as i32);
+            let font = make_font(px(13.0), 500);
+            draw_text_rect(
+                self.hdc,
+                font,
+                (244, 250, 250),
+                label,
+                rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            DeleteObject(font);
+            GdiFlush();
+            // GDI clears destination alpha under glyphs. This rectangle lies
+            // entirely inside the opaque capsule, away from its shadow.
+            self.backdrop
+                .copy_from_slice(std::slice::from_raw_parts(self.bits, len));
+            for y in rect.top..rect.bottom {
+                let row = (y * self.width) as usize;
+                for x in rect.left..rect.right {
+                    self.backdrop[(row + x as usize) * 4 + 3] = 255;
+                }
+            }
+        }
+
+        unsafe fn present(&mut self, hwnd: HWND, rt: &OverlayRuntime, snap: Snapshot) {
+            if self.view != snap.view || self.style != snap.visualizer_style {
+                // A sync message for a different background is already queued.
+                return;
+            }
             let now = Instant::now();
             let dt_ms = (now.duration_since(self.last_present).as_secs_f32() * 1000.0).min(100.0);
             self.last_present = now;
-
-            let target_level = overlay_visualizer_level_from_rms(target_rms);
-            self.envelope = advance_visualizer_envelope(self.envelope, target_level, dt_ms);
-
-            let target_hover = if mode == "recording" && self.hovered {
-                1.0_f32
-            } else {
-                0.0_f32
-            };
-            let hover_step = (dt_ms / 110.0).clamp(0.0, 1.0);
-            if target_hover > self.hover_alpha {
-                self.hover_alpha = (self.hover_alpha + hover_step).min(1.0);
-            } else {
-                self.hover_alpha = (self.hover_alpha - hover_step).max(0.0);
-            }
-
-            let phase = self.started_at.elapsed().as_secs_f32();
-            let byte_len = (self.width as usize) * (self.height as usize) * 4;
-            let slice = std::slice::from_raw_parts_mut(self.bits, byte_len);
-            let backdrop = if mode == "error" {
-                &self.base_bg_error
-            } else {
-                match style {
-                    VisualizerStyle::Bars => &self.base_bg_bars,
-                    VisualizerStyle::EnergyWave => &self.base_bg_energy,
-                    VisualizerStyle::BlueFlame => &self.base_bg_blue_flame,
-                }
-            };
-            slice.copy_from_slice(backdrop);
+            let animate = self.motion.advance(
+                self.view.content,
+                snap.level,
+                self.hovered,
+                self.reduced_motion,
+                dt_ms,
+            );
+            let slice = std::slice::from_raw_parts_mut(self.bits, self.backdrop.len());
+            slice.copy_from_slice(&self.backdrop);
             let frame = RenderFrameParams {
-                mode,
-                style,
-                bar_count,
-                phase,
-                envelope: self.envelope,
-                stop_hover_alpha: self.hover_alpha,
+                content: self.view.content,
+                style: self.style,
+                bar_count: snap.visualizer_bar_count,
+                phase: if self.reduced_motion {
+                    0.0
+                } else {
+                    self.started_at.elapsed().as_secs_f32()
+                },
+                envelope: self.motion.envelope,
+                stop_hover_alpha: self.motion.hover,
             };
             render_pill_dynamic_styled(
                 slice,
@@ -319,11 +330,28 @@ mod imp {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
 
-            let screen_dc = GetDC(null_mut());
             let _ = UpdateLayeredWindow(
-                hwnd, screen_dc, &dst_pt, &size, self.hdc, &src_pt, 0, &blend, ULW_ALPHA,
+                hwnd,
+                null_mut(),
+                &dst_pt,
+                &size,
+                self.hdc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
             );
-            ReleaseDC(null_mut(), screen_dc);
+
+            if animate {
+                set_pacer_active(rt, true);
+            } else {
+                // Serialize going to sleep with update_rms. A new sample that
+                // arrived while drawing must not lose its wakeup.
+                let current = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                if current.view == snap.view && current.level == snap.level {
+                    set_pacer_active(rt, false);
+                }
+            }
         }
     }
 
@@ -369,10 +397,6 @@ mod imp {
         (x, y)
     }
 
-    fn utf16_null(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     fn runtime_ref() -> Result<&'static OverlayRuntime, String> {
         RUNTIME
             .get_or_init(start_overlay_thread)
@@ -383,6 +407,9 @@ mod imp {
     fn set_pacer_active(rt: &OverlayRuntime, active: bool) {
         let (lock, cvar) = &*rt.pacer_gate;
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if *guard == active {
+            return;
+        }
         *guard = active;
         if active {
             cvar.notify_one();
@@ -548,10 +575,82 @@ mod imp {
         Ok(OverlayRuntime {
             hwnd: AtomicIsize::new(hwnd_raw),
             snapshot: Mutex::new(Snapshot::default()),
+            changed: Condvar::new(),
             sync_reply: Mutex::new(None),
             pacer_gate,
             tick_pending,
         })
+    }
+
+    // Visual feedback is independent of WM_OVERLAY_SYNC. It must not consume
+    // the pending visibility acknowledgement of a backend show/hide command.
+    fn refresh(rt: &OverlayRuntime) {
+        let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_OVERLAY_REFRESH, 0, 0);
+            }
+        }
+    }
+
+    fn finish_stop(rt: &OverlayRuntime, pending: OverlayView, accepted: bool) {
+        let mut snapshot = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        if accepted {
+            // HTTP 202 schedules finalization. A native lifecycle event normally
+            // follows straight away. A missing event may only offer a retry.
+            (snapshot, _) = rt
+                .changed
+                .wait_timeout_while(snapshot, Duration::from_secs(4), |s| s.view == pending)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        if snapshot.view.offer_retry(pending) {
+            drop(snapshot);
+            refresh(rt);
+        }
+    }
+
+    fn request_stop(rt: &'static OverlayRuntime, displayed: OverlayView) {
+        let pending = {
+            let mut snapshot = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(pending) = snapshot.view.begin_stop(displayed) else {
+                return;
+            };
+            pending
+        };
+        refresh(rt);
+        let sent = std::thread::Builder::new()
+            .name("overlay-stop".into())
+            .spawn(move || {
+                if rt.snapshot.lock().unwrap_or_else(|p| p.into_inner()).view != pending {
+                    return;
+                }
+                let accepted = crate::native_overlay::on_win32_overlay_click_stop(pending.owner);
+                finish_stop(rt, pending, accepted);
+            });
+        if sent.is_err() {
+            finish_stop(rt, pending, false);
+        }
+    }
+
+    fn set_overlay_cursor(clickable: bool) {
+        unsafe {
+            let cursor = LoadCursorW(null_mut(), if clickable { IDC_HAND } else { IDC_ARROW });
+            if !cursor.is_null() {
+                SetCursor(cursor);
+            }
+        }
+    }
+
+    fn set_hovered(surface: &mut Surface, hovered: bool) {
+        if surface.hovered == hovered {
+            return;
+        }
+        surface.hovered = hovered;
+        if surface.view.content == OverlayContent::Recording {
+            if let Some(Ok(rt)) = RUNTIME.get() {
+                set_pacer_active(rt, true);
+            }
+        }
     }
 
     unsafe extern "system" fn overlay_wnd_proc(
@@ -564,25 +663,14 @@ mod imp {
             WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
             WM_SETCURSOR => {
                 if (lparam as u32 & 0xFFFF) == HTCLIENT {
-                    let is_recording = RUNTIME
-                        .get()
-                        .and_then(|r| r.as_ref().ok())
-                        .map(|rt| {
-                            let s = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-                            s.visible && s.mode == "recording"
+                    let clickable = THREAD_SURFACE.with(|cell| {
+                        cell.try_borrow().is_ok_and(|surface| {
+                            surface
+                                .as_ref()
+                                .is_some_and(|s| s.view.content.can_stop() && s.hovered)
                         })
-                        .unwrap_or(false);
-                    let hovered = THREAD_SURFACE
-                        .with(|cell| cell.borrow().as_ref().map(|s| s.hovered).unwrap_or(false));
-                    let cursor_id = if is_recording && hovered {
-                        IDC_HAND
-                    } else {
-                        IDC_ARROW
-                    };
-                    let cursor = LoadCursorW(null_mut(), cursor_id);
-                    if !cursor.is_null() {
-                        SetCursor(cursor);
-                    }
+                    });
+                    set_overlay_cursor(clickable);
                     return 1;
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -590,9 +678,10 @@ mod imp {
             WM_MOUSEMOVE => {
                 let x = (lparam as i32 & 0xFFFF) as i16 as i32;
                 let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
-                let hovered_now = THREAD_SURFACE.with(|cell| {
+                let clickable = THREAD_SURFACE.with(|cell| {
                     if let Some(surface) = cell.borrow_mut().as_mut() {
-                        surface.hovered = point_inside_pill(surface.width, surface.height, x, y);
+                        let inside = point_inside_pill(surface.width, surface.height, x, y);
+                        set_hovered(surface, inside);
                         if !surface.tracking_mouse {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -604,34 +693,18 @@ mod imp {
                                 surface.tracking_mouse = true;
                             }
                         }
-                        surface.hovered
+                        inside && surface.view.content.can_stop()
                     } else {
                         false
                     }
                 });
-                let is_recording = RUNTIME
-                    .get()
-                    .and_then(|r| r.as_ref().ok())
-                    .map(|rt| {
-                        let s = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-                        s.visible && s.mode == "recording"
-                    })
-                    .unwrap_or(false);
-                let cursor_id = if is_recording && hovered_now {
-                    IDC_HAND
-                } else {
-                    IDC_ARROW
-                };
-                let cursor = LoadCursorW(null_mut(), cursor_id);
-                if !cursor.is_null() {
-                    SetCursor(cursor);
-                }
+                set_overlay_cursor(clickable);
                 0
             }
             WM_MOUSELEAVE => {
                 THREAD_SURFACE.with(|cell| {
                     if let Some(surface) = cell.borrow_mut().as_mut() {
-                        surface.hovered = false;
+                        set_hovered(surface, false);
                         surface.tracking_mouse = false;
                         surface.pressed_in_pill = false;
                     }
@@ -644,7 +717,10 @@ mod imp {
                 THREAD_SURFACE.with(|cell| {
                     if let Some(surface) = cell.borrow_mut().as_mut() {
                         surface.pressed_in_pill =
-                            point_inside_pill(surface.width, surface.height, x, y);
+                            surface
+                                .view
+                                .content
+                                .hit_stop(surface.width, surface.height, x, y);
                     }
                 });
                 0
@@ -652,40 +728,27 @@ mod imp {
             WM_LBUTTONUP => {
                 let x = (lparam as i32 & 0xFFFF) as i16 as i32;
                 let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
-                let should_fire = THREAD_SURFACE.with(|cell| {
-                    if let Some(surface) = cell.borrow_mut().as_mut() {
-                        let was_pressed = surface.pressed_in_pill;
-                        surface.pressed_in_pill = false;
-                        was_pressed && point_inside_pill(surface.width, surface.height, x, y)
-                    } else {
-                        false
-                    }
+                let displayed = THREAD_SURFACE.with(|cell| {
+                    let mut surface = cell.borrow_mut();
+                    let surface = surface.as_mut()?;
+                    let pressed = std::mem::take(&mut surface.pressed_in_pill);
+                    (pressed
+                        && surface
+                            .view
+                            .content
+                            .hit_stop(surface.width, surface.height, x, y))
+                    .then_some(surface.view)
                 });
-                if should_fire {
-                    if let Some(Ok(rt)) = RUNTIME.get() {
-                        let snap = rt
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone();
-                        if snap.visible && snap.mode == "recording" {
-                            if let Some(callback) = snap.on_click_stop {
-                                std::thread::spawn(callback);
-                            }
-                        }
-                    }
+                if let (Some(view), Some(Ok(rt))) = (displayed, RUNTIME.get()) {
+                    request_stop(rt, view);
                 }
                 0
             }
             WM_OVERLAY_SYNC => {
                 if let Some(Ok(rt)) = RUNTIME.get() {
-                    let snap = rt
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
+                    let snap = *rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
                     THREAD_SURFACE.with(|cell| {
-                        if snap.visible {
+                        if snap.view.content != OverlayContent::Hidden {
                             let (target_w, target_h, bottom_margin) =
                                 physical_pill_size_for_scale(dpi_scale_for_window(hwnd));
                             let needs_recreate = cell
@@ -717,25 +780,19 @@ mod imp {
                                     SWP_NOACTIVATE,
                                 );
                                 surface.last_present = Instant::now();
-                                surface.present(
-                                    hwnd,
-                                    &snap.mode,
-                                    snap.visualizer_style,
-                                    snap.visualizer_bar_count,
-                                    snap.rms,
-                                );
+                                surface.prepare(snap);
+                                surface.present(hwnd, rt, snap);
                                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                set_pacer_active(rt, true);
                             }
                         } else {
                             set_pacer_active(rt, false);
                             rt.tick_pending.store(false, Ordering::Release);
                             if let Some(surface) = cell.borrow_mut().as_mut() {
-                                surface.envelope = 0.0;
+                                surface.view = snap.view;
+                                surface.motion = OverlayMotion::default();
                                 surface.hovered = false;
                                 surface.tracking_mouse = false;
                                 surface.pressed_in_pill = false;
-                                surface.hover_alpha = 0.0;
                             }
                             ShowWindow(hwnd, SW_HIDE);
                         }
@@ -752,24 +809,22 @@ mod imp {
                 }
                 0
             }
-            WM_OVERLAY_TICK => {
+            WM_OVERLAY_TICK | WM_OVERLAY_REFRESH => {
                 if let Some(Ok(rt)) = RUNTIME.get() {
-                    rt.tick_pending.store(false, Ordering::Release);
-                    let snap = rt
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if snap.visible {
+                    if msg == WM_OVERLAY_TICK {
+                        rt.tick_pending.store(false, Ordering::Release);
+                    }
+                    let snap = *rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                    if snap.view.content != OverlayContent::Hidden {
                         THREAD_SURFACE.with(|cell| {
                             if let Some(surface) = cell.borrow_mut().as_mut() {
-                                surface.present(
-                                    hwnd,
-                                    &snap.mode,
-                                    snap.visualizer_style,
-                                    snap.visualizer_bar_count,
-                                    snap.rms,
-                                );
+                                if msg == WM_OVERLAY_REFRESH {
+                                    surface.prepare(snap);
+                                    if surface.hovered {
+                                        set_overlay_cursor(snap.view.content.can_stop());
+                                    }
+                                }
+                                surface.present(hwnd, rt, snap);
                             }
                         });
                     }
@@ -781,11 +836,8 @@ mod imp {
         }
     }
 
-    pub fn ensure_created(on_click_stop: fn()) -> Result<(), String> {
-        let rt = runtime_ref()?;
-        let mut snap = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-        snap.on_click_stop = Some(on_click_stop);
-        Ok(())
+    pub fn ensure_created() -> Result<(), String> {
+        runtime_ref().map(|_| ())
     }
 
     pub fn set_visualizer_settings(style: &str, bar_count: u32) {
@@ -798,26 +850,21 @@ mod imp {
                     snap.visualizer_style != parsed || snap.visualizer_bar_count != clamped;
                 snap.visualizer_style = parsed;
                 snap.visualizer_bar_count = clamped;
-                changed && snap.visible
+                changed && snap.view.content != OverlayContent::Hidden
             };
             if should_refresh {
-                let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
-                if !hwnd.is_null() {
-                    unsafe {
-                        let _ = PostMessageW(hwnd, WM_OVERLAY_SYNC, 0, 0);
-                    }
-                }
+                refresh(rt);
             }
         }
     }
 
     pub fn sync_visibility(
-        visible: bool,
-        mode: &str,
+        content: OverlayContent,
+        owner: Option<uuid::Uuid>,
+        locale: crate::UiLocale,
         rms: f64,
         visualizer_style: &str,
         visualizer_bar_count: u32,
-        on_click_stop: fn(),
     ) -> Result<bool, String> {
         let rt = runtime_ref()?;
         let hwnd = rt.hwnd.load(Ordering::Acquire) as HWND;
@@ -827,13 +874,12 @@ mod imp {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut snap = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-            snap.visible = visible;
-            snap.mode = mode.to_string();
-            snap.rms = rms as f32;
+            snap.view.sync(content, owner, locale);
+            snap.level = overlay_visualizer_level_from_rms(rms as f32);
             snap.visualizer_style = VisualizerStyle::parse(visualizer_style);
             snap.visualizer_bar_count = clamp_bar_count(visualizer_bar_count as usize);
-            snap.on_click_stop = Some(on_click_stop);
         }
+        rt.changed.notify_all();
         {
             let mut slot = rt.sync_reply.lock().unwrap_or_else(|p| p.into_inner());
             *slot = Some(tx);
@@ -850,7 +896,13 @@ mod imp {
     pub fn update_rms(rms: f64) {
         if let Some(Ok(rt)) = RUNTIME.get() {
             let mut snap = rt.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-            snap.rms = rms as f32;
+            if snap.view.content == OverlayContent::Recording {
+                let level = overlay_visualizer_level_from_rms(rms as f32);
+                if snap.level != level {
+                    snap.level = level;
+                    set_pacer_active(rt, true);
+                }
+            }
         }
     }
 

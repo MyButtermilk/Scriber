@@ -255,6 +255,7 @@ def test_overlay_visualizer_style_defaults_invalid_values_to_bars(tmp_path):
     assert _read_fresh_overlay_visualizer_style(tmp_path, "unknown") == "bars"
     assert _read_fresh_overlay_visualizer_style(tmp_path, " ENERGY_WAVE ") == "energy_wave"
     assert _read_fresh_overlay_visualizer_style(tmp_path, " BLUE_FLAME ") == "blue_flame"
+    assert _read_fresh_overlay_visualizer_style(tmp_path, " BLUE_WAVE ") == "blue_wave"
 
 
 def test_fresh_post_processing_fallback_model_preserves_precedence_and_legacy_aliases(tmp_path):
@@ -714,16 +715,13 @@ def test_overlay_visualizer_style_is_validated_and_persisted(monkeypatch, tmp_pa
     monkeypatch.setenv("SCRIBER_OVERLAY_VISUALIZER_STYLE", "bars")
     monkeypatch.setattr(Config, "OVERLAY_VISUALIZER_STYLE", "bars", raising=False)
 
-    Config.set_overlay_visualizer_style(" ENERGY_WAVE ")
-    Config.persist_to_env_file(str(target))
+    for style in ("energy_wave", "blue_flame", "blue_wave", "bars"):
+        Config.set_overlay_visualizer_style(f" {style.upper()} ")
+        Config.persist_to_env_file(str(target))
 
-    assert Config.OVERLAY_VISUALIZER_STYLE == "energy_wave"
-    assert os.environ["SCRIBER_OVERLAY_VISUALIZER_STYLE"] == "energy_wave"
-    assert "SCRIBER_OVERLAY_VISUALIZER_STYLE=energy_wave" in target.read_text(encoding="utf-8")
-    Config.set_overlay_visualizer_style(" BLUE_FLAME ")
-    Config.persist_to_env_file(str(target))
-    assert Config.OVERLAY_VISUALIZER_STYLE == "blue_flame"
-    assert "SCRIBER_OVERLAY_VISUALIZER_STYLE=blue_flame" in target.read_text(encoding="utf-8")
+        assert style == Config.OVERLAY_VISUALIZER_STYLE
+        assert os.environ["SCRIBER_OVERLAY_VISUALIZER_STYLE"] == style
+        assert f"SCRIBER_OVERLAY_VISUALIZER_STYLE={style}" in target.read_text(encoding="utf-8")
     with pytest.raises(ValueError, match="bars.*energy_wave"):
         Config.set_overlay_visualizer_style("unknown")
 

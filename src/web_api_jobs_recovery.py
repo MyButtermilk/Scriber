@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.api.transcript_routes import CancellationPersistenceUnavailable
+from src.core.error_diagnostics import exception_diagnostics
 from src.core.logging_setup import emit_event
 from src.data.job_store import PROVIDER_REQUEST_RESULT_DURABLE, JobRecord, JobStatus, JobType
 from src.data.transcript_artifact_store import AttemptState
@@ -23,6 +24,16 @@ if TYPE_CHECKING:
 
 def _wa() -> Any:
     return sys.modules["src.web_api"]
+
+
+def _delete_abandoned_parent(transcript_id: str) -> bool:
+    """A false delete may mean either an already absent row or a storage error."""
+    db = _wa().db
+    try:
+        return bool(db.delete_transcript(transcript_id) or not db.transcript_exists_or_raise(transcript_id))
+    except Exception as exc:
+        _wa().logger.warning("Could not verify admission cleanup (error_type={})", type(exc).__name__)
+        return False
 
 
 class _WebApiJobsRecoveryMixin:
@@ -550,9 +561,7 @@ class _WebApiJobsRecoveryMixin:
                 raise
             except Exception as exc:
                 if not await self._schedule_retry_if_allowed(rec, exc):
-                    rec.status = "failed"
-                    rec.step = "Failed"
-                    rec.append_final_text(f"[Error] {exc}")
+                    rec.fail_media(self._provider_user_error(exc, provider=provider or "").message)
                 rec.updated_at = _wa().datetime.now().isoformat()
                 await self._save_transcript_to_db_async(
                     rec,
@@ -575,11 +584,11 @@ class _WebApiJobsRecoveryMixin:
                     await self._finalize_canceled_background_job(rec)
                 raise
             except Exception as exc:
-                _wa().logger.exception("YouTube background job failed outside the transcription runner")
+                _wa().logger.error(
+                    "YouTube background job failed outside the transcription runner ({})", exception_diagnostics(exc)
+                )
                 if not await self._schedule_retry_if_allowed(rec, exc):
-                    rec.status = "failed"
-                    rec.step = "Failed"
-                    rec.append_final_text(f"[Error] {exc}")
+                    rec.fail_media(self._provider_user_error(exc, provider=provider or "").message)
                 rec.updated_at = _wa().datetime.now().isoformat()
                 await self._save_transcript_to_db_async(
                     rec,
@@ -627,9 +636,7 @@ class _WebApiJobsRecoveryMixin:
                 raise
             except Exception as exc:
                 if not await self._schedule_retry_if_allowed(rec, exc):
-                    rec.status = "failed"
-                    rec.step = "Failed"
-                    rec.append_final_text(f"[Error] {self._provider_user_error(exc, provider='').message}")
+                    rec.fail_media(self._provider_user_error(exc, provider="").message)
                 self._emit_workflow_event(
                     message="File job admission failed",
                     event="api.job.admission_failed",
@@ -729,10 +736,7 @@ class _WebApiJobsRecoveryMixin:
                 authoritative.processing_started_at = processing_started_at
             for record_field in fields(TranscriptRecord):
                 setattr(rec, record_field.name, getattr(authoritative, record_field.name))
-        rec.status = "failed"
-        rec.step = "Failed"
-        rec.append_final_text(f"[Error] {message}")
-        rec.updated_at = _wa().datetime.now().isoformat()
+        rec.fail_media(message)
         await self._transition_terminal_parent_to_db_async(rec)
         await self._settle_terminal_background_job(rec, cleanup_reason="resume_failed")
         await self._broadcast_history_updated(record=rec, reason="job_failed")
@@ -990,6 +994,19 @@ class _WebApiJobsRecoveryMixin:
                 transcript_id,
             )
 
+    async def _rollback_unqueued_parent(self, rec: TranscriptRecord) -> None:
+        """Only for a failed or cancelled admission with no committed job."""
+        removed, pending_cancel = await await_with_delayed_cancellation(
+            asyncio.to_thread(_delete_abandoned_parent, rec.id)
+        )
+        if not removed:
+            # The normal resume lane rechecks this exact job before cleanup.
+            # Other controllers may still be admitting unrelated Queued rows.
+            self._startup_orphan_admissions.setdefault(rec.id, rec)
+            self._schedule_retry_scan(self._job_retry_base_seconds)
+        if pending_cancel is not None:
+            raise pending_cancel
+
     async def _cleanup_abandoned_background_admission(
         self,
         rec: TranscriptRecord,
@@ -1002,24 +1019,8 @@ class _WebApiJobsRecoveryMixin:
         source_cleanup = await self._cleanup_terminal_file_source(rec, reason=reason)
         if source_cleanup == _BackgroundCleanupOutcome.FAILED:
             return source_cleanup
-        try:
-            parent_deleted = await asyncio.to_thread(_wa().db.delete_transcript, rec.id)
-        except Exception:
-            _wa().logger.exception(
-                "Failed to delete abandoned transcript parent {}",
-                rec.id,
-            )
+        if not await asyncio.to_thread(_delete_abandoned_parent, rec.id):
             return _BackgroundCleanupOutcome.FAILED
-        if not parent_deleted:
-            try:
-                parent_still_exists = await asyncio.to_thread(
-                    _wa().db.transcript_exists_or_raise,
-                    rec.id,
-                )
-            except Exception:
-                return _BackgroundCleanupOutcome.FAILED
-            if parent_still_exists:
-                return _BackgroundCleanupOutcome.FAILED
         self._remove_from_history(rec.id)
         if expected_job_id is None or self._job_ids_by_transcript.get(rec.id) == expected_job_id:
             self._job_ids_by_transcript.pop(rec.id, None)
@@ -1214,7 +1215,7 @@ class _WebApiJobsRecoveryMixin:
         return frozenset(reconciled)
 
     async def _sweep_startup_background_admission_orphans(self, *, discover: bool) -> int:
-        """Delete crash-left processing parents that have no lifecycle row."""
+        """Retry known rollbacks and deletions. Only discover unknown parents at startup."""
 
         if discover:
             for transcript_type in ("file", "youtube"):
@@ -1261,7 +1262,7 @@ class _WebApiJobsRecoveryMixin:
                 )
             except Exception as exc:
                 _wa().logger.warning(
-                    "Could not inspect startup admission {} (error_type={})",
+                    "Could not inspect pending admission {} (error_type={})",
                     rec.id,
                     type(exc).__name__,
                 )

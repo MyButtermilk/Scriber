@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from src.api.transcript_routes import CancellationPersistenceUnavailable, SummaryOutcome
+from src import cohere_model as cohere
+from src.api.transcript_routes import CancellationPersistenceUnavailable, SummaryOutcome, TranscriptRecovery
 from src.audio_devices import normalize_device_name
+from src.core.media_progress import MediaProgressSample
 from src.core.provider_capabilities import get_capabilities
 from src.core.provider_errors import provider_user_error
 from src.core.ws_contracts import local_polishing_model_progress_event
 from src.device_monitor import get_device_guard_lock
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.web_api_helpers import release_idle_cohere
 from src.web_api_models import TranscriptRecord, _BackgroundCleanupOutcome
 
 if TYPE_CHECKING:
@@ -25,6 +29,11 @@ def _wa() -> Any:
 
 class _WebApiSettingsTranscriptsMixin:
     """Settings get/update, transcript summarization/cancel/delete/list/get, and microphone queries."""
+
+    async def settings_snapshot(self) -> dict[str, Any]:
+        """Wait for admitted changes before reconciling a missing PUT response."""
+        async with self._settings_update_lock:
+            return await asyncio.to_thread(self.get_settings)
 
     def get_settings(self) -> dict[str, Any]:
         # Track favorite mic availability for UI feedback
@@ -191,6 +200,7 @@ class _WebApiSettingsTranscriptsMixin:
         old_post_processing_hotkey = _wa().Config.POST_PROCESSING_HOTKEY
         old_meeting_hotkey = _wa().Config.MEETING_HOTKEY
         old_mode = _wa().Config.MODE
+        previous_stt = (_wa().Config.DEFAULT_STT_SERVICE, _wa().Config.ONNX_MODEL)
         old_mic_device = str(getattr(_wa().Config, "MIC_DEVICE", "default") or "default")
         old_favorite_mic = str(getattr(_wa().Config, "FAVORITE_MIC", "") or "")
         if "remoteDesktopHotkeys" in payload and not isinstance(payload["remoteDesktopHotkeys"], bool):
@@ -223,7 +233,6 @@ class _WebApiSettingsTranscriptsMixin:
             validated_mode = _wa()._validate_mode(payload["mode"])
         if "defaultSttService" in payload and isinstance(payload["defaultSttService"], str):
             validated_service = _wa()._validate_default_stt_service(payload["defaultSttService"])
-            _wa()._validate_local_provider_ready(validated_service)
         if "sonioxMode" in payload and isinstance(payload["sonioxMode"], str):
             validated_soniox_mode = _wa()._validate_soniox_mode(payload["sonioxMode"])
         if "sonioxRegion" in payload:
@@ -275,19 +284,23 @@ class _WebApiSettingsTranscriptsMixin:
             str,
         )
         if has_onnx_model or has_onnx_quantization:
+            requested_model = payload["onnxModel"].strip() if has_onnx_model else _wa().Config.ONNX_MODEL
+            preferred = cohere.default_quantization(requested_model, _wa().Config.ONNX_QUANTIZATION)
             selected_model, selected_quantization = _wa()._validate_onnx_selection(
-                payload["onnxModel"] if has_onnx_model else _wa().Config.ONNX_MODEL,
-                payload["onnxQuantization"] if has_onnx_quantization else _wa().Config.ONNX_QUANTIZATION,
+                requested_model,
+                payload["onnxQuantization"] if has_onnx_quantization else preferred,
             )
             if has_onnx_model:
                 validated_onnx_model = selected_model
-            if has_onnx_quantization:
+            if has_onnx_quantization or selected_quantization != _wa().Config.ONNX_QUANTIZATION:
                 validated_onnx_quantization = selected_quantization
+        if validated_service is not None:
+            _wa()._validate_local_provider_ready(validated_service, model=validated_onnx_model)
         if "overlayVisualizerStyle" in payload:
             if not isinstance(payload["overlayVisualizerStyle"], str):
                 raise ValueError("Overlay visualizer style must be a string.")
             candidate_overlay_visualizer_style = payload["overlayVisualizerStyle"].strip().lower()
-            if candidate_overlay_visualizer_style not in {"bars", "energy_wave", "blue_flame"}:
+            if candidate_overlay_visualizer_style not in _wa().Config.OVERLAY_VISUALIZER_STYLES:
                 raise ValueError("Unsupported overlay visualizer style.")
             validated_overlay_visualizer_style = candidate_overlay_visualizer_style
 
@@ -582,12 +595,19 @@ class _WebApiSettingsTranscriptsMixin:
         ):
             self.register_hotkeys()
 
+        if previous_stt == ("onnx_local", cohere.MODEL_ID) and previous_stt != (
+            _wa().Config.DEFAULT_STT_SERVICE,
+            _wa().Config.ONNX_MODEL,
+        ):
+            release_idle_cohere()
+
         if mic_runtime_changed:
             await self._sync_idle_mic_prewarm_after_settings(
                 force_route_restart=mic_route_changed,
             )
 
         await self.broadcast({"type": "settings_updated"})
+        # update_settings already holds the snapshot lock.
         settings = await asyncio.to_thread(self.get_settings)
         # Start the quiet period only after the update response snapshot is
         # ready. Slow device/config reads must not consume the debounce window
@@ -939,11 +959,31 @@ class _WebApiSettingsTranscriptsMixin:
     async def transcript_for_tray_copy(self, transcript_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._transcript_artifacts.read_for_tray_copy, transcript_id)
 
-    def _include_summary_owner(self, item: dict[str, Any]) -> None:
+    def _include_transcript_activity(self, item: dict[str, Any]) -> None:
+        # A search result may come from SQLite even for a running transcript.
+        # Overlay the current in-memory sample without persisting it.
+        media = item.get("type") in ("file", "youtube")
+        if media and item.get("status") == "processing":
+            record = self._get_history_record(item["id"])
+            if record and record.media_progress_active and record._media_progress.sample:
+                item["progress"] = record._media_progress.sample.public()
         # Pending is durable, the worker is process-local. A restart can
         # leave a retryable summary behind in both history and detail.
         if item.get("summaryStatus") == "pending":
             item["summaryRunning"] = self._summary_running(item["id"])
+            owner = self._summary_tasks.get(item["id"])
+            if media and item.get("status") == "completed" and owner is not None and not owner.done():
+                record = self._get_history_record(item["id"])
+                stamp = (
+                    record.summary_updated_at
+                    if record and record.summary_status == "pending"
+                    else item.get("summaryUpdatedAt")
+                )
+                try:
+                    started = datetime.fromisoformat(str(stamp)).astimezone(UTC).isoformat()
+                except ValueError, OverflowError, OSError:
+                    return
+                item["progress"] = MediaProgressSample("summary", started, started).public()
 
     async def list_transcripts(
         self,
@@ -999,7 +1039,7 @@ class _WebApiSettingsTranscriptsMixin:
             )
         items.extend(result.get("items", []))
         for item in items:
-            self._include_summary_owner(item)
+            self._include_transcript_activity(item)
         total = len(active) + int(result.get("total", 0))
         return {
             "items": items,
@@ -1036,6 +1076,34 @@ class _WebApiSettingsTranscriptsMixin:
             rec._summary_loaded = True
         return rec
 
+    async def transcript_recovery(self, transcript_id: str) -> TranscriptRecovery | None:
+        """Check eligibility without loading transcript bodies or processing evidence."""
+        if self.transcript_was_deleted(transcript_id):
+            return None
+        state = None
+        if not self.has_transcript_record(transcript_id):
+            state = await asyncio.to_thread(_wa().db.get_transcript_state, transcript_id)
+            if self.transcript_was_deleted(transcript_id):
+                return None
+        record = self._get_history_record(transcript_id)
+        if record is not None:
+            if record.step == "Deleting":
+                return None
+            state = (record.type, record.status)
+        if state is None:
+            return None
+        kind, status = state
+        available = False
+        if kind in ("file", "youtube") and status in ("failed", "stopped"):
+            available = await asyncio.to_thread(self._job_store.transcript_resume_available, transcript_id)
+            # A deletion or resume may have won while the worker checked the source.
+            current = self._get_history_record(transcript_id)
+            if self.transcript_was_deleted(transcript_id) or (current is not None and current.step == "Deleting"):
+                return None
+            if current is not None and (current.type, current.status) != state:
+                return TranscriptRecovery(transcript_id, current.type, current.status, False)
+        return TranscriptRecovery(transcript_id, kind, status, available)
+
     def _transcript_detail_fields(self, transcript_id: str) -> dict[str, Any]:
         """Collect the UI-only fields in one worker, exposing only supported evidence."""
         fields: dict[str, Any] = {"resumeAvailable": self._job_store.transcript_resume_available(transcript_id)}
@@ -1067,5 +1135,5 @@ class _WebApiSettingsTranscriptsMixin:
             return None
         result = source.to_public(include_content=True) if isinstance(source, TranscriptRecord) else source
         result.update(fields)
-        self._include_summary_owner(result)
+        self._include_transcript_activity(result)
         return result

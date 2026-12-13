@@ -144,6 +144,20 @@ async def test_buffered_onnx_file_service_flushes_instead_of_dropping_full_chunk
 
 
 @pytest.mark.asyncio
+async def test_busy_preload_does_not_prevent_buffered_dictation(monkeypatch, recognized):
+    from src.onnx_catalog import ModelBusyError
+
+    def busy(*_args):
+        raise ModelBusyError("model busy")
+
+    monkeypatch.setattr(onnx_local_service, "start_model_preload", busy)
+    audio = _speech(1)
+    down, _up = await run_test(_live_service(), frames_to_send=_audio_frames(audio))
+    assert recognized[0] == [audio]
+    assert [frame.text for frame in down if isinstance(frame, TranscriptionFrame)] == ["chunk 1"]
+
+
+@pytest.mark.asyncio
 async def test_long_live_dictation_keeps_every_word_in_completed_chunks(recognized):
     chunks, preloads = recognized
     # Live chunks are five minutes long; this dictation lasts 12 minutes.
@@ -208,6 +222,28 @@ async def test_cancelled_live_dictation_discards_audio_without_inference(recogni
 
     assert chunks == []
     assert not any(isinstance(frame, TranscriptionFrame) for frame in down)
+
+
+@pytest.mark.parametrize(
+    ("selected", "format_name", "frozen", "expected"),
+    [
+        ("parakeet-primeline", "int8", "cohere-transcribe-2", "q4"),
+        ("cohere-transcribe-2", "q4", "parakeet-primeline", "int8"),
+        ("parakeet-primeline", "fp32", "parakeet-primeline", "fp32"),
+    ],
+)
+def test_frozen_local_file_model_keeps_a_compatible_format(monkeypatch, selected, format_name, frozen, expected):
+    from src.config import Config
+
+    monkeypatch.setattr(onnx_local_service, "is_onnx_available", lambda: True)
+    monkeypatch.setattr(Config, "ONNX_MODEL", selected)
+    monkeypatch.setattr(Config, "ONNX_QUANTIZATION", format_name)
+    pipeline = ScriberPipeline(service_name="onnx_local", execution_route={"model": frozen, "language": "de"})
+    service = pipeline._create_stt_service(object(), for_file=True)
+    assert service._local_settings == {"model": frozen, "language": "de", "quantization": expected}
+    assert service._max_buffer_secs == 30
+    live = ScriberPipeline(service_name="onnx_local")._create_stt_service(object())
+    assert live._model_name == selected and live._quantization == format_name
 
 
 @dataclass

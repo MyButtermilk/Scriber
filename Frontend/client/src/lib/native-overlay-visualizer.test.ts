@@ -16,6 +16,7 @@ test("maps microphone RMS into a bounded monotonic display level", () => {
   assert.equal(overlayVisualizerLevelFromRms(Number.NaN), 0);
   assert.equal(overlayVisualizerLevelFromRms(-1), 0);
   assert.equal(overlayVisualizerLevelFromRms(0.00003), 0);
+  assert.equal(overlayVisualizerLevelFromRms(0.000031), 0);
   assert.equal(overlayVisualizerLevelFromRms(2), 1);
 
   const quiet = overlayVisualizerLevelFromRms(0.0005);

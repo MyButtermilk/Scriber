@@ -477,7 +477,7 @@ async function waitForLiveMicTranscript(page, sessionId, timeoutMs) {
 }
 
 async function clickControl(page, meetingId, action, timeoutMs) {
-  const selector = `[data-testid="active-meeting-${action}"]`;
+  const selector = `[data-testid="meeting-detail-${action}"], [data-testid="active-meeting-${action}"]`;
   await page.waitForSelector(selector, { visible: true, timeout: timeoutMs });
   const responsePromise = page.waitForResponse(
     (response) => {

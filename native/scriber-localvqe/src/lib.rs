@@ -33,6 +33,11 @@ pub struct Model {
 
 impl Model {
     pub fn new() -> Result<Self, String> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32;
+        Self::with_threads(threads)
+    }
+
+    fn with_threads(threads: i32) -> Result<Self, String> {
         if !cpu_supported() {
             return Err("LocalVQE requires an AVX2/FMA/F16C-capable CPU".into());
         }
@@ -53,7 +58,6 @@ impl Model {
                 .ok_or("LocalVQE model path is not UTF-8")?,
         )
         .map_err(|_| "LocalVQE invalid model path")?;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32;
         // SAFETY: the NUL-terminated path lives throughout construction; the loader
         // owns the weights before returning. Only this wrapper owns the handle.
         let handle = unsafe { scriber_vqe_new(path.as_ptr(), threads) };
@@ -102,6 +106,21 @@ mod tests {
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn new_worker_pool_starts_with_clean_state_after_shutdown() {
+        // Exercise both serial and sleeping multi-thread workers, including
+        // releasing a newly constructed session before it processed a hop.
+        drop(Model::with_threads(2).unwrap());
+        for threads in [1, 2, 2] {
+            let mut model = Model::with_threads(threads).unwrap();
+            let mut out = [0.0; HOP];
+            for _ in 0..4 {
+                model.process(&[0.0; HOP], &[0.0; HOP], &mut out).unwrap();
+                assert!(out.iter().all(|sample| sample.abs() < 1e-5));
+            }
+        }
     }
 
     #[test]

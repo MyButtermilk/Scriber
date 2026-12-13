@@ -144,6 +144,7 @@ async def test_direct_pipeline_emits_one_complete_transcript_after_all_parts(mon
     monkeypatch.setattr(Config, "get_api_key", lambda _provider: "inert")
     calls = []
     emitted = []
+    measurements = []
 
     class Transport:
         async def session_view(self, **_kwargs):
@@ -163,9 +164,11 @@ async def test_direct_pipeline_emits_one_complete_transcript_after_all_parts(mon
         execution_route=route.execution_route(),
         provider_http_transport=Transport(),
         on_transcription=lambda text, final: emitted.append((text, final)),
+        on_part_progress=lambda completed, total, _eta: measurements.append((completed, total)),
     )
     await pipeline.transcribe_file_direct(str(mp3_recording))
     assert len(calls) == 3
+    assert measurements == [(0, 3), (1, 3), (2, 3), (3, 3)]
     assert emitted == [("Part 1.\n\nPart 2.\n\nPart 3.", True)]
     assert pipeline.last_structured_transcript_payload["_scriberChunkCount"] == 3
 

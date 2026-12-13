@@ -20,12 +20,14 @@ from typing import Any
 from loguru import logger
 
 from src.core.logging_setup import emit_event
+from src.runtime.dictation_target import DictationInsertion
 
 _WM_RENDERFORMAT = 0x0305
 _WM_RENDERALLFORMATS = 0x0306
 _WM_DESTROYCLIPBOARD = 0x0307
 _CF_UNICODETEXT = 13
 _SINGLE_READ_CONTROL_CLASSES = {"edit"}
+_HANDOFF_GRACE_SECONDS = 0.1
 
 _WIN32_LOCK = threading.Lock()
 _WIN32_APIS: tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]] | None = None
@@ -85,6 +87,8 @@ def _get_win32_clipboard_apis() -> tuple[Any, Any, type[ctypes.Structure], Any, 
             "EmptyClipboard": ([], wintypes.BOOL),
             "GetClipboardOwner": ([], wintypes.HWND),
             "GetOpenClipboardWindow": ([], wintypes.HWND),
+            "GetAncestor": ([wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            "IsWindowVisible": ([wintypes.HWND], wintypes.BOOL),
             "GetClipboardSequenceNumber": ([], wintypes.DWORD),
             "GetWindowThreadProcessId": ([wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
             "GetClassNameW": ([wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
@@ -138,10 +142,16 @@ class WindowsClipboardLease:
         target_process_id: int,
         restore_delay_ms: int,
         expected_sequence: int | None = None,
+        dictation: DictationInsertion | None = None,
+        early_restore: bool = True,
     ) -> None:
         self._text_bytes = text.encode("utf-16-le") + b"\0\0"
         self._snapshot = tuple(snapshot)
         self._target_process_id = target_process_id
+        self._dictation = dictation
+        self._early_restore = early_restore
+        self._handoff = threading.Event()
+        self._delivered = False
         self._restore_delay = max(0, restore_delay_ms) / 1000
         self._expected_initial_sequence = expected_sequence
         self._ready = threading.Event()
@@ -178,11 +188,84 @@ class WindowsClipboardLease:
     def arm_for_paste(self) -> None:
         self._dispatch_at = time.perf_counter()
 
+    def arm_dictation_paste(self) -> bool:
+        """A newer user copy must win both before Ctrl+V and on restore."""
+        if not self._hwnd or not self._sequence or self._finished.is_set() or self._cancelled.is_set():
+            return False
+        user32 = _get_win32_clipboard_apis()[0]
+        if user32.GetClipboardOwner() != self._hwnd or user32.GetClipboardSequenceNumber() != self._sequence:
+            self.status = "clipboardChanged"
+            return False
+        self.arm_for_paste()
+        return True
+
     def finish(self, *, dispatched: bool) -> None:
-        self._restore_at = time.perf_counter() + (self._restore_delay if dispatched else 0)
+        delay = self._restore_delay if dispatched else 0
+        if dispatched and self._dictation is not None and not delay:
+            # SendInput can return before the recipient handles Ctrl+V. Use
+            # only the existing handoff budget for its first verified read.
+            delay = _HANDOFF_GRACE_SECONDS
+        self._restore_at = time.perf_counter() + delay
+
+    def _restore_due(self) -> bool:
+        # With a zero delay, restore as soon as the reader releases the
+        # clipboard, including when it read synchronously before finish().
+        return self._restore_at is not None and (
+            (self._delivered and not self._restore_delay) or time.perf_counter() >= self._restore_at
+        )
 
     def wait(self, timeout: float) -> bool:
         return self._finished.wait(timeout)
+
+    def wait_for_handoff(self) -> bool:
+        """Wait for the requested bytes, not for the restore-delay timer."""
+        if not self._handoff.wait(min(self._restore_delay + _HANDOFF_GRACE_SECONDS, 2.0)):
+            self._cancelled.set()
+        return self._delivered
+
+    def _may_render(self, user32, reader, reader_pid: int) -> bool:
+        guard = self._dictation
+        if guard is None:
+            return True
+        if self._dispatch_at is None or self._cancelled.is_set() or guard.target is None or self._restore_due():
+            return False
+        root = user32.GetAncestor(reader, 2) if reader and reader_pid == guard.target.process_id else None  # GA_ROOT
+        # Some editors use an invisible clipboard helper in the same process.
+        # Never service a second visible top-level window of that application.
+        intended_reader = bool(
+            root
+            and (root == guard.target.window_handle or not user32.IsWindowVisible(root))
+            and user32.GetOpenClipboardWindow() == reader
+        )
+        # A background probe alone cannot revoke a valid paste. But a real
+        # focus change observed during any read seals this session immediately.
+        if not guard.allows():
+            self._cancelled.set()
+            self._handoff.set()
+            return False
+        # Native foreground queries can outlast the caller's handoff wait.
+        return intended_reader and not self._cancelled.is_set() and not self._restore_due()
+
+    def _render(self, user32, kernel32, allocate: Callable, reader=None, reader_pid: int = 0) -> bool:
+        if self._rendered:
+            return False
+        handle = allocate(self._text_bytes)
+        try:
+            # The foreground may have changed since Ctrl+V, or a clipboard
+            # monitor may be requesting the delayed format before the app.
+            if not self._may_render(user32, reader, reader_pid):
+                return False
+            if not user32.SetClipboardData(_CF_UNICODETEXT, handle):
+                raise OSError("clipboardSetFailed")
+            handle = None
+            self._rendered = True
+            self._sequence = int(user32.GetClipboardSequenceNumber())
+            self._delivered = True
+            self._handoff.set()
+            return True
+        finally:
+            if handle:
+                kernel32.GlobalFree(handle)
 
     def _run(self) -> None:
         user32, kernel32, WNDCLASS, wndproc_type, exclusion_formats = _get_win32_clipboard_apis()
@@ -205,12 +288,6 @@ class WindowsClipboardLease:
                 kernel32.GlobalFree(handle)
                 raise OSError("clipboardSetFailed")
 
-        def render() -> None:
-            if not self._rendered:
-                put(_CF_UNICODETEXT, self._text_bytes)
-                self._rendered = True
-                self._sequence = int(user32.GetClipboardSequenceNumber())
-
         @wndproc_type
         def window_proc(hwnd, message, wparam, lparam):
             try:
@@ -222,19 +299,24 @@ class WindowsClipboardLease:
                     reader_class = ctypes.create_unicode_buffer(128)
                     if reader:
                         user32.GetClassNameW(reader, reader_class, len(reader_class))
-                    render()
+                    if not self._render(user32, kernel32, allocate, reader, reader_pid.value):
+                        return 0
                     self._consumed = bool(
-                        self._dispatch_at is not None
+                        self._early_restore
+                        and self._dispatch_at is not None
                         and reader_pid.value
                         and reader_pid.value == self._target_process_id
                         and reader_class.value.casefold() in _SINGLE_READ_CONTROL_CLASSES
                     )
                     return 0
                 if message == _WM_RENDERALLFORMATS:
+                    if self._dictation is not None:
+                        # Destruction has no authenticated paste reader.
+                        return 0
                     if user32.OpenClipboard(hwnd):
                         try:
                             if user32.GetClipboardOwner() == hwnd:
-                                render()
+                                self._render(user32, kernel32, allocate)
                         finally:
                             user32.CloseClipboard()
                     return 0
@@ -272,6 +354,8 @@ class WindowsClipboardLease:
                     int(user32.GetClipboardSequenceNumber()) != self._expected_initial_sequence
                 ):
                     raise OSError("clipboardChangedBeforePublish")
+                if self._dictation is not None and not self._dictation.allows():
+                    return
                 if not user32.EmptyClipboard():
                     raise OSError("clipboardEmptyFailed")
                 self._mutated = True
@@ -302,7 +386,7 @@ class WindowsClipboardLease:
                 if user32.GetClipboardOwner() != self._hwnd:
                     self.status = "clipboardChanged"
                     break
-                restore_due = self._restore_at is not None and time.perf_counter() >= self._restore_at
+                restore_due = self._restore_due()
                 acknowledged = self._consumed and self._restore_at is not None
                 if (acknowledged or restore_due or self._cancelled.is_set()) and user32.OpenClipboard(self._hwnd):
                     try:
@@ -320,7 +404,8 @@ class WindowsClipboardLease:
                     finally:
                         user32.CloseClipboard()
                     break
-                user32.MsgWaitForMultipleObjectsEx(0, None, 2 if self._consumed else 10, 0x04FF, 4)
+                prompt_restore = self._consumed or (self._delivered and not self._restore_delay)
+                user32.MsgWaitForMultipleObjectsEx(0, None, 2 if prompt_restore else 10, 0x04FF, 4)
             else:
                 self.status = "clipboardBusyTimeout"
                 # Preserve readable text when a stuck consumer prevents restore.
@@ -352,6 +437,9 @@ class WindowsClipboardLease:
                 user32.UnregisterClassW(class_name, instance)
             self._snapshot = ()
             self._text_bytes = b""
+            self._target_process_id = 0
+            self._dictation = None
+            self._handoff.set()
             self._finished.set()
             if self._published:
                 emit_event(

@@ -10,6 +10,7 @@ import {
   type MeetingDetail,
   type MeetingNote,
   type MeetingProcessingProgress,
+  type MeetingSegment,
   type MeetingSpeakerAssignmentsResponse,
   type MeetingState,
   type MeetingSummary,
@@ -19,11 +20,16 @@ import {
   applyMeetingActionItem,
   applyMeetingNoteEvent,
   applyMeetingProgressEvent,
-  applyMeetingSpeakerName,
+  applyMeetingSpeakerAssignment,
+  applyMeetingSpeakerProfileSplit,
+  applySavedVoiceName,
   applyMeetingSummaryEvent,
+  createLiveSegmentBatch,
+  deferClosedMeetingUpdate,
   isMeetingWebSocketReconnect,
   isNewMeetingSetupEnabled,
   meetingDetailRefetchInterval,
+  mergeMeetingSegment,
   mergeMeetingProcessingProgress,
   MEETING_HISTORY_QUERY_KEY,
   MEETING_LIST_QUERY_KEY,
@@ -130,6 +136,104 @@ test("flat active-meeting cache and paginated history never share a data shape",
   );
   assert.equal(cachedFlat?.activeMeeting?.id, "new");
   assert.equal(client.getQueryData(MEETING_HISTORY_QUERY_KEY), undefined);
+});
+
+test("a missed live update survives pause and a pending note save until the next complete read", async () => {
+  const client = new QueryClient();
+  const key = ["/api/meetings", "live"];
+  const live = meeting("live", "recording");
+  deferClosedMeetingUpdate(client, "live");
+  assert.equal(client.getQueryState(key), undefined);
+  client.setQueryData(key, { ...live, segments: [], notes: [] });
+  deferClosedMeetingUpdate(client, "live");
+  applyMeetingSummaryEvent(client, meeting("live", "paused"));
+  applyMeetingNoteEvent(client, "live", {
+    id: "n",
+    meetingId: "live",
+    body: "A saved note",
+    createdAt: live.createdAt,
+    updatedAt: live.updatedAt,
+    atMs: null,
+  });
+  assert.equal(client.getQueryData<MeetingDetail>(key)?.state, "paused");
+  assert.equal(client.getQueryData<MeetingDetail>(key)?.notes[0].id, "n");
+  assert.equal(client.getQueryState(key)?.isInvalidated, true);
+
+  let reads = 0;
+  const observer = new QueryObserver(client, {
+    queryKey: key,
+    staleTime: Infinity,
+    queryFn: async () => ({ ...live, title: "Complete " + ++reads }),
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  await observer.getCurrentQuery().promise;
+  assert.equal(reads, 1);
+  assert.equal(client.getQueryState(key)?.isInvalidated, false);
+  deferClosedMeetingUpdate(client, "live");
+  assert.equal(client.getQueryState(key)?.isInvalidated, false);
+  await refreshMeetingDetail(client, "live");
+  assert.equal(reads, 2);
+  unsubscribe();
+});
+
+test("batched live words agree with sequential updates for both tracks, ties and older snapshots", () => {
+  const client = new QueryClient();
+  const key = ["/api/meetings", "live"];
+  const batch = createLiveSegmentBatch(client, "live");
+  const row = (id: string, startMs: number, sequence: number): MeetingSegment => ({
+    id,
+    meetingId: "live",
+    revision: "live",
+    source: sequence % 2 ? "system" : "microphone",
+    speakerId: null,
+    speakerLabel: "",
+    startMs,
+    endMs: startMs + 500,
+    durationMs: 500,
+    text: id,
+    confidence: null,
+    alignmentQuality: "provider_segment",
+    isFinal: true,
+    sequence,
+    createdAt: "2026-07-12T10:00:00.000Z",
+    editVersion: 0,
+    editedAt: null,
+  });
+  const first = row("first", 0, 0);
+  const second = row("second", 1_000, 1);
+  const incoming = [
+    { ...row("third", 500, -1), isFinal: false },
+    row("fourth", 1_000, 1),
+    row("third", 1_000, 2),
+    row("second", 50, 1),
+    row("fifth", 1_000, 1),
+  ];
+  for (const segments of [
+    [first, second],
+    [second, first],
+    [first, { ...second, revision: "canonical" as const }],
+  ]) {
+    client.setQueryData(key, { segments });
+    incoming.forEach(batch.add);
+    batch.flush();
+    assert.deepEqual(client.getQueryData<MeetingDetail>(key)?.segments, incoming.reduce(mergeMeetingSegment, segments));
+  }
+});
+
+test("a delayed analysis or completion cannot replace a newer capture", () => {
+  const client = new QueryClient();
+  const active = { ...meeting("live", "recording"), createdAt: "2026-07-12T10:30:00Z" };
+  applyMeetingSummaryEvent(client, active);
+  const initial = client.getQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY);
+  assert.equal(initial?.activeMeeting?.id, active.id);
+  for (const phase of ["analyzing", "ready"] as const) {
+    applyMeetingSummaryEvent(client, meeting("old", phase));
+    const current = client.getQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY);
+    assert.equal(current?.activeMeeting?.id, active.id);
+    assert.equal(current?.items.length, 1);
+  }
+  applyMeetingSummaryEvent(client, { ...active, state: "ready" });
+  assert.equal(client.getQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY)?.activeMeeting, null);
 });
 
 test("older meeting summaries cannot regress any cache surface", () => {
@@ -317,6 +421,8 @@ test("note events patch only the detail and preserve ephemeral speaker suggestio
   client.setQueryData(["/api/meetings", "a", "speaker-assignments"], assignments);
 
   applyMeetingNoteEvent(client, "a", note);
+  // A delayed socket event for the previous save must not undo the current one.
+  applyMeetingNoteEvent(client, "a", { ...note, updatedAt: note.createdAt, body: "Outdated note" });
 
   assert.equal(client.getQueryData<MeetingDetail>(["/api/meetings", "a"])?.notes[0].body, "Updated note");
   assert.deepEqual(
@@ -325,7 +431,22 @@ test("note events patch only the detail and preserve ephemeral speaker suggestio
   );
 });
 
-test("manual speaker rename clears only the target's stale participant identity", () => {
+function confirmRoomName(client: QueryClient) {
+  applyMeetingSpeakerAssignment(client, "a", {
+    apiVersion: REST_API_VERSION,
+    requiresConfirmation: false,
+    assignment: {
+      speakerId: "speaker-1",
+      displayName: "Alexander",
+      confirmedAttendee: null,
+      customDisplayName: "Alexander",
+      confirmedAt: "2026-07-14T20:00:00Z",
+      source: "custom_name",
+    },
+  });
+}
+
+test("a local speaker name supersedes the Outlook link and preserves the durable voice", () => {
   const client = new QueryClient();
   const attendee = {
     participantId: "participant-1",
@@ -366,13 +487,14 @@ test("manual speaker rename clears only the target's stale participant identity"
   } satisfies MeetingSpeakerAssignmentsResponse;
   client.setQueryData(["/api/meetings", "a", "speaker-assignments"], assignments);
 
-  applyMeetingSpeakerName(client, "a", "speaker-1", "Alexander");
+  confirmRoomName(client);
 
   const updated = client.getQueryData<MeetingSpeakerAssignmentsResponse>(["/api/meetings", "a", "speaker-assignments"]);
   assert.equal(updated?.items[0].currentDisplayName, "Alexander");
   assert.equal(updated?.items[0].confirmedAttendee, null);
-  assert.equal(updated?.items[0].participantLinkSource, "");
-  assert.equal(updated?.items[0].profileMatch?.displayName, "Alexander");
+  assert.equal(updated?.items[0].participantLinkSource, "custom_name");
+  assert.equal(updated?.items[0].confirmedCustomName, "Alexander");
+  assert.equal(updated?.items[0].profileMatch?.displayName, "Alex");
   assert.deepEqual(updated?.items[0].suggestions, []);
   assert.deepEqual(updated?.items[1], untouched);
 });
@@ -404,7 +526,7 @@ test("speaker rename immediately propagates to linked action-item owners", () =>
     transcriptCheckpoints: [],
   } satisfies MeetingDetail);
 
-  applyMeetingSpeakerName(client, "a", "speaker-1", "Alexander");
+  confirmRoomName(client);
 
   const actionItems = client.getQueryData<MeetingDetail>(["/api/meetings", "a"])?.actionItems;
   assert.equal(actionItems?.[0].owner, "Alexander");
@@ -498,4 +620,55 @@ test("Meeting detail polling survives missed terminal websocket events", () => {
   assert.equal(meetingDetailRefetchInterval("analyzing", true), 2_000);
   assert.equal(meetingDetailRefetchInterval("ready", false), false);
   assert.equal(meetingDetailRefetchInterval("capture_failed", false), false);
+});
+
+test("separating a voice removes its old merge identity and suggestions while preserving a manual label", () => {
+  const client = new QueryClient();
+  const guest = { participantId: "ada", name: "Ada", address: "guest@example.com" };
+  const target = {
+    speakerId: "1",
+    speakerLabel: "Speaker 1",
+    currentDisplayName: "Meeting room",
+    confirmedCustomName: "Meeting room",
+    confirmedAttendee: null,
+    profileId: "old",
+    profileDisplayName: "Ada",
+    profileIsNamed: true,
+    profileMatch: { profileId: "old", displayName: "Ada", confidence: 0.93 },
+    suggestions: [{ attendee: guest, source: "voice_profile" as const, confidence: 0.93, reason: "" }],
+  };
+  const untouched = {
+    ...target,
+    speakerId: "2",
+    profileId: "other",
+    profileMatch: null,
+    suggestions: [{ attendee: guest, source: "llm" as const, confidence: 0.76, reason: "" }],
+  };
+  const data = {
+    apiVersion: REST_API_VERSION,
+    requiresConfirmation: true,
+    calendarEvent: null,
+    llmSuggestionAvailable: true,
+    items: [target, untouched],
+  } satisfies MeetingSpeakerAssignmentsResponse;
+  const key = ["/api/meetings", "a", "speaker-assignments"];
+  client.setQueryData(key, data);
+  client.setQueryData(["/api/meetings", "a"], { speakers: [{ id: "1", profileId: "old" }] });
+  applySavedVoiceName(client, { id: "old", displayName: "Ada Hall", isNamed: true, updatedAt: "2026-07-14" });
+  const renamed = client.getQueryData<MeetingSpeakerAssignmentsResponse>(key)!;
+  assert.equal(renamed.items[0].profileDisplayName, "Ada Hall");
+  assert.equal(renamed.items[0].profileMatch?.displayName, "Ada Hall");
+  assert.equal(renamed.items[0].currentDisplayName, "Meeting room");
+  assert.equal(client.getQueryState(["/api/meetings", "a"])?.isInvalidated, true);
+  assert.equal(client.getQueryState(key)?.isInvalidated, false);
+  applyMeetingSpeakerProfileSplit(client, "a", "1", "new");
+  const items = client.getQueryData<MeetingSpeakerAssignmentsResponse>(key)!.items;
+  assert.equal(items[0].confirmedCustomName, "Meeting room");
+  assert.equal(items[0].currentDisplayName, "Meeting room");
+  assert.equal(items[0].profileId, "new");
+  assert.equal(items[0].profileMatch, null);
+  assert.equal(items[0].profileDisplayName, null);
+  assert.equal(items[0].profileIsNamed, false);
+  assert.deepEqual(items[0].suggestions, []);
+  assert.deepEqual(items[1], untouched);
 });

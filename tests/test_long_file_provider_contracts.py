@@ -159,6 +159,8 @@ async def test_low_bitrate_openrouter_mai_two_uses_model_duration_bound(
         return candidate
 
     async def transcribe(**kwargs):
+        kwargs["on_progress"]("Waiting before retrying transcription...")
+        kwargs["on_progress"]("Uploading audio...")
         uploads.append(kwargs["audio_source"].read())
         return {"text": f"Part {len(uploads)}"}
 
@@ -167,12 +169,25 @@ async def test_low_bitrate_openrouter_mai_two_uses_model_duration_bound(
     monkeypatch.setattr(openrouter_audio, "_silence_cut", cut)
     monkeypatch.setattr(openrouter_audio, "require_media_tool", lambda _name: "fixture-ffmpeg")
     monkeypatch.setattr(cloud_async_stt, "transcribe_with_openrouter_audio_transcription", transcribe)
+    measurements = []
+    steps = []
     result = await cloud_async_stt.transcribe_openrouter_file(
-        session=object(), api_key="inert", path=source, content_type="audio/mpeg", language="de", model=model
+        session=object(),
+        api_key="inert",
+        path=source,
+        content_type="audio/mpeg",
+        language="de",
+        model=model,
+        on_progress=steps.append,
+        on_part_progress=lambda completed, total, eta: measurements.append((completed, total, eta)),
     )
     assert result["_scriberChunkCount"] == expected_count
     assert len(uploads) == expected_count
+    assert "Waiting before retrying transcription..." in steps
     if expected_count == 1:
         assert uploads == [source.read_bytes()]
+        assert measurements == []
     else:
+        assert measurements[0] == (0, expected_count, None)
+        assert measurements[-1] == (expected_count, expected_count, None)
         assert all(value <= 7_200_000 for value in durations.values())

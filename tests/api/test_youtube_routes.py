@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientError, web
 from aiohttp.test_utils import TestClient, TestServer
 
-from src import youtube_login
-from src.api import youtube_routes
+from src import youtube_api, youtube_login
+from src.api import operation_diagnostics, youtube_routes
 from src.api.app_keys import APP_HTTP_SESSION
 from src.api.youtube_routes import (
     PublicRecordPort,
@@ -225,6 +226,146 @@ async def test_video_requires_an_identifier():
 
 
 @pytest.mark.asyncio
+async def test_channel_is_an_authenticated_read_only_post_and_never_logs_the_source(monkeypatch):
+    from src import web_api
+    from src.api.youtube_browser_session import browser_session_middleware
+
+    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "test-token")
+    monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "test-key")
+    events = []
+    monkeypatch.setattr(operation_diagnostics, "emit_event", lambda *args, **kwargs: events.append(kwargs))
+    channel_id = "UC" + "a" * 22
+    channel = {
+        "id": channel_id,
+        "snippet": {"title": "Public title"},
+        "contentDetails": {"relatedPlaylists": {"uploads": "UUabc"}},
+    }
+    api = AsyncMock(side_effect=[{"items": [channel]}, {"items": []}])
+    monkeypatch.setattr(youtube_api, "_request_json", api)
+    controller = _StubController()
+    app = web.Application(
+        middlewares=[
+            browser_session_middleware,
+            web_api.cors_middleware,
+            web_api.session_token_middleware,
+            operation_diagnostics.operation_diagnostics_middleware,
+        ]
+    )
+    register_youtube_routes(app, controller=controller)
+    app[APP_HTTP_SESSION] = object()
+    path = "/api/youtube/channel"
+    assert [route.method for route in app.router.routes() if route.resource.canonical == path] == ["POST"]
+    headers = {"Origin": "http://tauri.localhost", "X-Scriber-Token": "test-token"}
+    body = {"source": "https://youtube.com/@private/videos?si=discard"}
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.post(path, headers={**headers, "Origin": "https://example.com"}, json=body)).status == 403
+        assert (await client.post(path, headers={"Origin": headers["Origin"]}, json=body)).status == 401
+        api.assert_not_awaited()
+        response = await client.post(path, headers=headers, json=body)
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert await response.json() == {
+            "channelId": channel_id,
+            "title": "Public title",
+            "url": f"https://www.youtube.com/channel/{channel_id}",
+            "items": [],
+        }
+    assert controller.started == []
+    assert api.await_count == 2
+    assert api.await_args_list[0].args[2] == {
+        "part": "snippet,contentDetails",
+        "forHandle": "@private",
+        "key": "test-key",
+    }
+    assert all(0 < request.kwargs["timeout"].total <= 10 for request in api.await_args_list)
+    assert len(events) == 1
+    assert events[0]["meta"] == {"method": "POST", "route": path, "status": 200}
+    assert not any(value in str(events) for value in ("private", "discard", "test-key", "test-token"))
+
+
+@pytest.mark.asyncio
+async def test_channel_requires_a_bounded_json_object_and_key_before_api_access(monkeypatch):
+    session = Mock()
+    monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "")
+    client = await _client(_StubController(), session=session)
+
+    async def oversized():
+        yield b'{"source":"@valid"}'
+        yield b" " * 8192
+
+    try:
+        for data in (
+            {"json": []},
+            {"json": {}},
+            {"json": {"source": 1}},
+            {"json": {"source": " "}},
+            {"json": {"source": "@valid", "key": "discard"}},
+            {"json": {"source": "https://user:pass@youtube.com/@private"}},
+            {"data": "not-json"},
+            {"data": '{"source":"@valid"}'},
+            {"data": b'{"source":', "headers": {"Content-Type": "application/json"}},
+            {"data": b" " * 8193, "headers": {"Content-Type": "application/json"}},
+            {"data": oversized(), "headers": {"Content-Type": "application/json"}},
+        ):
+            response = await client.post("/api/youtube/channel", **data)
+            assert response.status == 400
+            assert (await response.json())["code"] == "youtube_channel_invalid"
+            assert "private" not in await response.text()
+        missing = await client.post("/api/youtube/channel", json={"source": "@valid"})
+        assert missing.status == 400
+        assert (await missing.json())["code"] == "youtube_api_key_missing"
+        session.get.assert_not_called()
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "code"),
+    [
+        (ClientError, 502, "youtube_offline"),
+        (TimeoutError, 504, "youtube_timeout"),
+        (RuntimeError, 500, "youtube_api_error"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_channel_returns_fixed_failures_without_provider_or_user_input(monkeypatch, failure, status, code):
+    monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "private-key")
+    log = Mock()
+    monkeypatch.setattr(youtube_routes, "logger", log)
+    session = Mock()
+    session.get.side_effect = failure("private-key @private-user")
+    client = await _client(_StubController(), session=session)
+    try:
+        response = await client.post("/api/youtube/channel", json={"source": "@private-user"})
+        assert response.status == status
+        assert (await response.json())["code"] == code
+        assert response.headers["Cache-Control"] == "no-store"
+        assert "private" not in await response.text()
+        assert "private" not in str(log.mock_calls)
+        log.exception.assert_not_called()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_channel_limits_the_entire_lookup_even_if_one_request_stalls(monkeypatch):
+    async def stalled(*args, **kwargs):
+        await asyncio.Future()
+
+    monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "test-key")
+    monkeypatch.setattr(youtube_routes, "_CHANNEL_LOOKUP_SECONDS", 0.01)
+    monkeypatch.setattr(youtube_api, "_request_json", stalled)
+    client = await _client(_StubController(), session=object())
+    try:
+        async with asyncio.timeout(2):
+            response = await client.post("/api/youtube/channel", json={"source": "@valid"})
+        assert response.status == 504
+        assert (await response.json())["code"] == "youtube_timeout"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_thumbnail_rejects_a_host_outside_the_allowlist():
     client = await _client(_StubController())
     try:
@@ -240,6 +381,8 @@ async def test_thumbnail_rejects_a_host_outside_the_allowlist():
 
 @pytest.mark.asyncio
 async def test_transcribe_maps_controller_failures_onto_status_codes():
+    from src import cohere_model
+
     controller = _StubController()
     client = await _client(controller)
     try:
@@ -252,9 +395,12 @@ async def test_transcribe_maps_controller_failures_onto_status_codes():
         assert rejected.status == 400
         assert (await rejected.json())["message"] == "unsupported url"
 
-        controller.error = RuntimeError("provider down")
-        failed = await client.post("/api/youtube/transcribe", json={})
-        assert failed.status == 500
+        # A matching exception text alone cannot prove that admission failed.
+        for error in ("private provider details", cohere_model.MISSING_ERROR):
+            controller.error = RuntimeError(error)
+            failed = await client.post("/api/youtube/transcribe", json={})
+            assert failed.status == 500
+            assert await failed.json() == {"message": "Failed to start YouTube transcription"}
 
         invalid = await client.post("/api/youtube/transcribe", data="not json")
         assert invalid.status == 400

@@ -8,6 +8,28 @@ from src import injector
 from src.runtime import office_text_insert as office
 
 
+@pytest.mark.parametrize("focused", [None, 42, 71])
+def test_office_preparation_loads_only_bindings_for_the_original_editor(monkeypatch, focused):
+    load = Mock()
+    editor = SimpleNamespace(root=focused) if focused else None
+    monkeypatch.setattr(office, "_user32", Mock())
+    monkeypatch.setattr(office, "_focused_editor", Mock(return_value=editor))
+    monkeypatch.setattr(office, "_native_bindings", load)
+    monkeypatch.setattr(office, "_native_window", lambda *_: pytest.fail("document access during recording"))
+    office.prepare_office_insert(42)
+    assert load.call_count == int(focused == 42)
+
+
+def test_failed_preparation_does_not_prevent_later_insertion(monkeypatch):
+    load = Mock(side_effect=[ImportError("optional dependency"), object()])
+    monkeypatch.setattr(office, "_user32", Mock())
+    monkeypatch.setattr(office, "_focused_editor", Mock(return_value=SimpleNamespace(root=42)))
+    monkeypatch.setattr(office, "_native_bindings", load)
+    office.prepare_office_insert(42)
+    office.prepare_office_insert(42)
+    assert load.call_count == 2
+
+
 @pytest.fixture
 def window(monkeypatch):
     monkeypatch.setattr(office, "_unicode_variant", lambda text: text)
@@ -24,6 +46,14 @@ def window(monkeypatch):
 
 def test_office_rechecks_focus_before_any_mutation(window):
     result = office._insert_into_window(window, "dictation", still_focused=lambda: False, on_marker=None)
+    assert result is office.OfficeInsertOutcome.CANCELLED
+    window.Selection.TypeText.assert_not_called()
+
+
+def test_office_focus_change_inside_marker_stops_before_type_text(window):
+    markers = []
+    result = office._insert_into_window(window, "speech", still_focused=lambda: not markers, on_marker=markers.append)
+    assert markers == ["paste_requested"]
     assert result is office.OfficeInsertOutcome.CANCELLED
     window.Selection.TypeText.assert_not_called()
 

@@ -5,19 +5,30 @@ Local SQLite database for persisting transcripts.
 import atexit
 import sqlite3
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
+from functools import partial
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
+from src.data.import_identity import (
+    DuplicateCheckUnavailable,
+    DuplicateImport,
+    ImportAdmissionPending,
+    ImportSource,
+    youtube_key,
+)
+from src.data.job_store import ImportJobLookup, import_job_active
 from src.data.transcript_index import (
     sync_fts_row as _sync_fts_row,
     transcript_fts_query as _build_fts_query,
     transcript_preview,
 )
 from src.runtime.paths import database_path
-from src.runtime.sqlite_guard import GuardedConnection
+from src.runtime.sqlite_guard import GuardedConnection, ensure_wal
 from src.summary_html import summary_visible_text
 
 _DB_PATH = database_path()
@@ -46,7 +57,7 @@ def _get_connection() -> sqlite3.Connection:
         conn = sqlite3.connect(_DB_PATH, check_same_thread=False, timeout=30.0, factory=GuardedConnection)
         conn.row_factory = sqlite3.Row
         # Enable WAL mode for better concurrent read performance
-        conn.execute("PRAGMA journal_mode=WAL")
+        ensure_wal(conn)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA cache_size=-1024")
@@ -56,6 +67,7 @@ def _get_connection() -> sqlite3.Connection:
             summary_visible_text,
             deterministic=True,
         )
+        conn.create_function("scriber_youtube_key", 1, youtube_key, deterministic=True)
         _thread_local.conn = conn
         # Track all connections for cleanup on exit
         with _connections_lock:
@@ -131,11 +143,28 @@ def init_database() -> None:
                 summary_format TEXT DEFAULT 'markdown',
                 summary_status TEXT DEFAULT 'idle',
                 summary_error TEXT DEFAULT '',
-                summary_updated_at TEXT DEFAULT ''
+                summary_updated_at TEXT DEFAULT '',
+                media_error TEXT DEFAULT '',
+                import_key BLOB
             )
         """)
         # Migration: add columns for existing databases.
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(transcripts)").fetchall()}
+        if "import_key" not in cols:
+            conn.execute("ALTER TABLE transcripts ADD COLUMN import_key BLOB")
+        # This private column lives and dies with the parent. The job's path and
+        # checkpoint digest may identify *prepared* audio, never the original upload.
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_transcripts_import_key
+            ON transcripts(type, import_key, status, created_at DESC, id DESC)
+            WHERE import_key IS NOT NULL OR type = 'youtube'
+        """)
+        conn.execute("""
+            UPDATE transcripts SET import_key = scriber_youtube_key(source_url)
+            WHERE type = 'youtube' AND import_key IS NULL AND source_url <> ''
+        """)
+        if "media_error" not in cols:
+            conn.execute("ALTER TABLE transcripts ADD COLUMN media_error TEXT DEFAULT ''")
         if "preview" not in cols:
             conn.execute("ALTER TABLE transcripts ADD COLUMN preview TEXT DEFAULT ''")
         if "summary_status" not in cols:
@@ -254,23 +283,152 @@ def _transcript_fields(data: dict[str, Any], status: str) -> tuple[Any, ...]:
         data.get("summaryStatus", "completed" if summary else "idle"),
         data.get("summaryError", ""),
         data.get("summaryUpdatedAt", ""),
+        data.get("mediaError", "") if status == "failed" and data.get("type") in ("file", "youtube") else "",
     )
 
 
-def save_transcript(record: Any) -> None:
+# Match str.strip() inside SQLite so that old, blank transcripts (including
+# non-breaking spaces) never require loading the transcript body into Python.
+_TRANSCRIPT_WHITESPACE = (
+    " \t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _check_import_duplicate(
+    conn: sqlite3.Connection, source: ImportSource, *, exclude_id: str = "", job_lookup: ImportJobLookup | None = None
+) -> None:
+    # Prefer the newest readable text over pending work. Project no bodies,
+    # previews, source keys, URLs or job payloads, even for an active match.
+    candidates = conn.execute(
+        """
+        SELECT id, type, status, COALESCE(title, '') AS title, COALESCE(date, '') AS date,
+               COALESCE(duration, '') AS duration, COALESCE(created_at, '') AS createdAt, COALESCE(step, '') AS step
+        FROM transcripts
+        WHERE type = ? AND import_key = ? AND id <> ? AND id <> ''
+          -- Older builds indexed ambiguous links. Revalidate only matching
+          -- candidates so a stale key cannot identify the wrong video.
+          AND (type <> 'youtube' OR import_key = scriber_youtube_key(source_url))
+          AND status IN ('completed', 'processing', 'failed', 'stopped')
+          AND COALESCE(step, '') NOT IN ('Deleting', 'Stopping...', 'Cancellation pending')
+          AND (status <> 'completed' OR trim(content, ?) <> '')
+        ORDER BY (status = 'completed') DESC, created_at DESC, id DESC
+        """,
+        (source.kind, source.key, exclude_id, _TRANSCRIPT_WHITESPACE),
+    )
+    lookup = job_lookup or partial(import_job_active, conn)
+    pending = None
+    # A match escapes in an exception. Its traceback may outlive this
+    # transaction, so release any remaining rows and the WAL snapshot here.
+    with closing(candidates):
+        for row in candidates:
+            if not all(isinstance(value, str) for value in row):
+                raise DuplicateCheckUnavailable()
+            metadata = dict(row)
+            step = metadata.pop("step")
+            if row["status"] != "completed":
+                active = lookup(row["id"], source.kind, row["status"])
+                if not active:
+                    # Only a new Queued parent can precede its job. A later
+                    # progress step without a job is an orphan, not a match.
+                    if active is None and step == "Queued":
+                        pending = metadata
+                    continue
+                metadata["status"] = "processing"
+            raise DuplicateImport(metadata)
+    if pending is not None:
+        raise ImportAdmissionPending(pending)
+
+
+def check_import_duplicate(source: ImportSource, *, job_lookup: ImportJobLookup | None = None) -> None:
+    """Preflight before any media preparation. A failed read is never a miss."""
+    try:
+        with _get_connection() as conn:
+            _check_import_duplicate(conn, source, job_lookup=job_lookup)
+    except DuplicateImport:
+        raise
+    except Exception:
+        raise DuplicateCheckUnavailable() from None
+
+
+@contextmanager
+def resume_duplicate_guard(job_path: Path, jobs: sqlite3.Connection, transcript_id: str, kind: str) -> Iterator[None]:
+    """Reserve history through checkpoint authorization without reading a transcript body."""
+    with ExitStack() as reservation:
+        try:
+            if job_path == _DB_PATH:
+                # JobStore already owns BEGIN IMMEDIATE on this database.
+                history = jobs
+            else:
+                history = reservation.enter_context(_get_connection())
+                history.execute("BEGIN IMMEDIATE")
+            parent = history.execute(
+                """
+                SELECT CASE WHEN type = 'youtube' THEN scriber_youtube_key(source_url) ELSE import_key END AS identity
+                FROM transcripts WHERE id = ? AND type = ? AND status IN ('failed', 'stopped')
+                  AND COALESCE(step, '') <> 'Deleting'
+                """,
+                (transcript_id, kind),
+            ).fetchone()
+            if parent is None or kind not in {"file", "youtube"}:
+                raise DuplicateCheckUnavailable()
+            key = parent["identity"]
+            # Legacy files can lack an original-byte key. Neither a filename
+            # nor the checkpoint's prepared-audio digest proves identity.
+            if key is not None:
+                if not isinstance(key, bytes):
+                    raise DuplicateCheckUnavailable()
+                source = ImportSource("youtube" if kind == "youtube" else "file", key, check_duplicates=True)
+                _check_import_duplicate(
+                    history, source, exclude_id=transcript_id, job_lookup=partial(import_job_active, jobs)
+                )
+        except ImportAdmissionPending:
+            # The other controller needs the writer to settle its admission.
+            raise DuplicateCheckUnavailable() from None
+        except DuplicateImport:
+            raise
+        except Exception:
+            raise DuplicateCheckUnavailable() from None
+        yield
+
+
+def save_transcript(
+    record: Any, *, import_source: ImportSource | None = None, job_lookup: ImportJobLookup | None = None
+) -> None:
     """Save or update a transcript record."""
     try:
         data = record if isinstance(record, dict) else record.to_public(include_content=True)
         transcript_id = data.get("id")
         fields = _transcript_fields(data, data.get("status", ""))
+        if import_source is not None and import_source.kind != data.get("type"):
+            raise ValueError("Media identity does not match the transcript type")
+        import_key = import_source.key if import_source else None
+        if data.get("type") == "youtube":
+            import_key = youtube_key(data.get("sourceUrl", ""))
+            if import_source is not None and import_source.key != import_key:
+                raise DuplicateCheckUnavailable()
         with _get_connection() as conn:
+            if import_source is not None and import_source.check_duplicates:
+                if not isinstance(transcript_id, str) or not transcript_id:
+                    raise DuplicateCheckUnavailable()
+                # Another controller may have admitted this source during
+                # preparation. Reserve the SQLite writer before the final
+                # lookup and keep it through the parent insert. Ignore only
+                # this exact parent on a post-commit persistence retry.
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    _check_import_duplicate(conn, import_source, exclude_id=transcript_id, job_lookup=job_lookup)
+                except DuplicateImport:
+                    raise
+                except Exception:
+                    raise DuplicateCheckUnavailable() from None
             conn.execute(
                 """
                 INSERT INTO transcripts
                 (id, title, date, duration, status, type, language, step,
                  source_url, channel, thumbnail_url, content, preview, created_at, updated_at,
-                 summary, summary_format, summary_status, summary_error, summary_updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 summary, summary_format, summary_status, summary_error, summary_updated_at, media_error, import_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     date = excluded.date,
@@ -290,15 +448,20 @@ def save_transcript(record: Any) -> None:
                     summary_format = excluded.summary_format,
                     summary_status = excluded.summary_status,
                     summary_error = excluded.summary_error,
-                    summary_updated_at = excluded.summary_updated_at
+                    summary_updated_at = excluded.summary_updated_at,
+                    media_error = excluded.media_error,
+                    import_key = CASE WHEN transcripts.type = 'file' AND excluded.type = 'file'
+                                      THEN transcripts.import_key ELSE excluded.import_key END
             """,
-                (transcript_id, *fields),
+                (transcript_id, *fields, import_key),
             )
             if transcript_id:
                 _sync_fts_row(conn, transcript_id)
             conn.commit()
+    except DuplicateImport, DuplicateCheckUnavailable:
+        raise
     except Exception as e:
-        logger.error(f"Failed to save transcript: {e}")
+        logger.error("Failed to save transcript (error_type={})", type(e).__name__)
         raise
 
 
@@ -326,7 +489,7 @@ def save_transcript_terminal_transition(record: Any) -> bool:
                 language = ?, step = ?, source_url = ?, channel = ?,
                 thumbnail_url = ?, content = ?, preview = ?, created_at = ?,
                 updated_at = ?, summary = ?, summary_format = ?,
-                summary_status = ?, summary_error = ?, summary_updated_at = ?
+                summary_status = ?, summary_error = ?, summary_updated_at = ?, media_error = ?
             WHERE id = ? AND status = 'processing'
             """,
             (*fields, transcript_id),
@@ -348,6 +511,7 @@ def save_transcript_terminal_transition(record: Any) -> bool:
 _TRANSCRIPT_COLUMNS = """
     t.id, t.title, t.date, t.duration, t.status, t.type, t.language, t.step,
     t.source_url AS sourceUrl, t.channel, t.thumbnail_url AS thumbnailUrl,
+    CASE WHEN t.status = 'failed' THEN COALESCE(t.media_error, '') ELSE '' END AS mediaError,
     t.created_at AS createdAt, t.updated_at AS updatedAt,
     COALESCE(NULLIF(t.summary_format, ''), 'markdown') AS summaryFormat,
     COALESCE(t.summary_error, '') AS summaryError,
@@ -468,6 +632,16 @@ def get_transcript(transcript_id: str) -> dict | None:
     except Exception as exc:
         logger.error(f"Failed to get transcript: {exc}")
         return None
+
+
+def get_transcript_state(transcript_id: str) -> tuple[str, str] | None:
+    """Read only type and status for recovery. Let storage errors propagate."""
+    with _get_connection() as conn:
+        row = conn.execute(
+            "SELECT type, status FROM transcripts WHERE id = ? AND step IS NOT 'Deleting'",
+            (transcript_id,),
+        ).fetchone()
+        return (row["type"], row["status"]) if row is not None else None
 
 
 def transcript_exists_or_raise(transcript_id: str) -> bool:

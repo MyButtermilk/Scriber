@@ -252,6 +252,8 @@ async def create_import(request: web.Request) -> web.Response:
             "audioRetentionDays": Config.MEETING_AUDIO_RETENTION_DAYS,
             "autoAnalyze": Config.MEETING_AUTO_ANALYZE,
         }
+        if provider == "onnx_local":
+            profile["initialOnnxModel"] = Config.ONNX_MODEL
         record = await asyncio.to_thread(
             deps.store.create,
             source_filename=safe_filename,

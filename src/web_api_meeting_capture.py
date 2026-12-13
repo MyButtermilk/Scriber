@@ -13,9 +13,12 @@ from src.api.meeting_readiness_routes import MeetingDeviceTestCommand, MeetingRe
 from src.core.rest_contracts import REST_API_VERSION
 from src.core.ws_contracts import meeting_state_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict
+from src.data.meeting_import_store import MeetingImportStatus
 from src.data.meeting_store import MeetingConflict, MeetingNotFound
+from src.meeting_audio_retention import frozen_meeting_model
 from src.meeting_capture import MeetingDeviceLevelProbe
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.web_api_helpers import release_idle_cohere
 from src.web_api_meeting_helpers import (
     _commit_meeting_recording,
     _MeetingCaptureCleanupIncomplete,
@@ -33,6 +36,34 @@ def _wa() -> Any:
 
 class _WebApiMeetingCaptureMixin:
     """Meeting audio capabilities, device tests, capture watchdog, start/pause/stop capture."""
+
+    def is_onnx_model_in_use(self, model_id: str) -> bool:
+        """Check durable reservations in the deletion worker, including paused capture."""
+        active = self._meeting_store.active()
+        if (
+            active
+            and active["state"] != "analyzing"
+            and active.get("finalProvider") == "onnx_local"
+            and (frozen_meeting_model(active) or _wa().Config.ONNX_MODEL) == model_id
+        ):
+            return True
+
+        for job in self._meeting_import_store.list_unfinished():
+            # An abandoned upload must not reserve model files indefinitely.
+            if (
+                job.status in {MeetingImportStatus.CREATED, MeetingImportStatus.RECEIVING}
+                and job.id not in self._meeting_import_upload_tasks
+            ):
+                continue
+            if job.status == MeetingImportStatus.CANCEL_REQUESTED:
+                continue
+            profile = job.profile_snapshot
+            if (
+                profile.get("finalProvider") == "onnx_local"
+                and (profile.get("initialOnnxModel") or _wa().Config.ONNX_MODEL) == model_id
+            ):
+                return True
+        return False
 
     async def get_meeting_capabilities(self) -> MeetingReadinessOutcome:
         """Return native-capture and long-session readiness without opening devices."""
@@ -436,8 +467,7 @@ class _WebApiMeetingCaptureMixin:
         try:
             while not self._shutting_down:
                 await asyncio.sleep(2.0)
-                current = await asyncio.to_thread(self._meeting_store.get, meeting_id)
-                if current.get("state") != "recording":
+                if await asyncio.to_thread(self._meeting_store.state, meeting_id) != "recording":
                     return
                 active_recorder = self._meeting_recorders.get(meeting_id)
                 recorder_snapshot = active_recorder.snapshot() if active_recorder is not None else {}
@@ -486,24 +516,30 @@ class _WebApiMeetingCaptureMixin:
                             timeout_seconds=2.0,
                         )
                     except Exception as exc:
+                        status_error = type(exc).__name__
+                    else:
+                        payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
+                        if response.get("success") and payload.get("active") is True:
+                            consecutive_status_failures = 0
+                            continue
+                        # The IPC client normally returns transport failures as
+                        # envelopes. Never defer a confirmed inactive producer.
+                        status_error = (
+                            "transportError"
+                            if response.get("errorCode") == "transportError" and "active" not in payload
+                            else ""
+                        )
+                    if status_error:
                         consecutive_status_failures += 1
                         _wa().logger.warning(
                             "Meeting capture status retry: error={} attempt={}",
-                            type(exc).__name__,
+                            status_error,
                             consecutive_status_failures,
                         )
                         if consecutive_status_failures < 3:
                             continue
-                        response = {
-                            "success": False,
-                            "errorCode": "meeting_capture_status_unavailable",
-                        }
-                        payload = {"reason": "meeting_capture_status_unavailable"}
-                    else:
-                        consecutive_status_failures = 0
-                        payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
-                        if response.get("success") and payload.get("active") is True:
-                            continue
+                        response = {"success": False, "errorCode": "meeting_capture_status_unavailable"}
+                        payload = {}
 
                 # Status polling stays outside admission, but every destructive
                 # recovery step shares the same lane as HTTP pause/stop/resume.
@@ -697,7 +733,8 @@ class _WebApiMeetingCaptureMixin:
                 started_at = _wa().datetime.now(UTC).isoformat()
                 degraded = await callbacks.attach_preview(ownership, meeting, stage="Meeting")
 
-                capture_metadata = {"sources": [str(item["source"]) for item in native_sources]}
+                capture_metadata = dict(create_request.capture_metadata or {})
+                capture_metadata["sources"] = [str(item["source"]) for item in native_sources]
                 _update_meeting_capture_metadata(
                     capture_metadata,
                     meeting,
@@ -731,6 +768,9 @@ class _WebApiMeetingCaptureMixin:
                 await _publish_meeting_recording(
                     self, ownership.meeting_id, ownership.capture_id, recording, degraded=degraded
                 )
+                # Audio is already durably recording. STT for the final tracks
+                # starts after stop and can reload the installed model then.
+                release_idle_cohere()
                 return MeetingCaptureOutcome(
                     status=201,
                     payload={**recording, "apiVersion": REST_API_VERSION},

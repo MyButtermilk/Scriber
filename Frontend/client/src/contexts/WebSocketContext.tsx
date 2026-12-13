@@ -15,9 +15,12 @@ import {
   reportFrontendReady,
   wsUrl,
 } from "@/lib/backend";
-import type { MicrophoneDevice } from "@/lib/api-types";
+import type { MicrophoneDevice, TranscriptProgress } from "@/lib/api-types";
 import type { LocalPolishingProgressUpdate } from "@/lib/local-polishing";
 import type { MeetingNote, MeetingSegment, MeetingSummary, MeetingTranscriptCheckpoint } from "@/lib/api-types";
+
+export type DictationInsertionReason =
+  "target_unavailable" | "target_changed" | "clipboard_changed" | "method_unsupported" | "insertion_unconfirmed";
 
 type BaseWsMessage = {
   apiVersion: string;
@@ -108,6 +111,12 @@ export type ScriberWebSocketMessage =
       retryable?: boolean;
     })
   | (BaseWsMessage & {
+      type: "transcript_progress";
+      transcriptId: string;
+      transcriptType: "file" | "youtube";
+      progress: TranscriptProgress;
+    })
+  | (BaseWsMessage & {
       type: "history_updated";
       transcriptId?: string;
       transcriptType?: "mic" | "file" | "youtube" | string;
@@ -126,6 +135,11 @@ export type ScriberWebSocketMessage =
   | (BaseWsMessage & { type: "transcribing" })
   | (BaseWsMessage & { type: "session_started"; session: TranscriptSession })
   | (BaseWsMessage & { type: "session_finished"; session: TranscriptSession })
+  | (BaseWsMessage & {
+      type: "dictation_insertion_skipped";
+      transcriptId: string;
+      reason: DictationInsertionReason;
+    })
   | (BaseWsMessage & {
       type: "microphones_updated";
       devices: MicrophoneDevice[];
@@ -206,8 +220,9 @@ export type ScriberWebSocketMessage =
     });
 
 type MessageHandler = (data: ScriberWebSocketMessage) => void;
-type Meter = "audio_level" | "meeting_audio_level";
-type Subscription = Meter | "all" | "events";
+type Stream = "audio_level" | "meeting_audio_level" | "transcript_progress";
+type Subscription = Stream | "meeting_audio_presence" | "all" | "events";
+type MeetingLevels = "off" | "presence" | "meter";
 
 export function isScriberWebSocketMessage(data: unknown): data is ScriberWebSocketMessage {
   if (!data || typeof data !== "object") {
@@ -228,7 +243,10 @@ interface WebSocketContextValue {
   send: (data: unknown) => void;
 }
 
-const WebSocketContext = createContext<WebSocketContextValue | null>(null);
+// Most views subscribe to connection edges and messages. A failed retry
+// changes neither, so only consumers of the retry counter should rerender.
+const WebSocketContext = createContext<Omit<WebSocketContextValue, "reconnectCount"> | null>(null);
+const ReconnectCountContext = createContext(0);
 
 interface WebSocketProviderProps {
   children: React.ReactNode;
@@ -262,6 +280,7 @@ export function useBackendSocket({
   onOpen,
 }: BackendSocketOptions) {
   const wsRef = useRef<WebSocket | null>(null);
+  const meetingLevels = useRef<MeetingLevels>("off");
   const [isConnected, setIsConnected] = useState(false);
   const [reconnectCount, setReconnectCount] = useState(0);
   const receive = useEffectEvent(onMessage);
@@ -305,6 +324,7 @@ export function useBackendSocket({
         attempts = 0;
         setReconnectCount(0);
         setIsConnected(true);
+        ws.send(`meeting_levels:${meetingLevels.current}`);
         opened(openedOnce);
         openedOnce = true;
       };
@@ -351,7 +371,15 @@ export function useBackendSocket({
       wsRef.current.send(typeof data === "string" ? data : JSON.stringify(data));
     }
   }, []);
-  return { isConnected, reconnectCount, send };
+  const setMeetingLevels = useCallback(
+    (mode: MeetingLevels) => {
+      if (meetingLevels.current === mode) return;
+      meetingLevels.current = mode;
+      send(`meeting_levels:${mode}`);
+    },
+    [send],
+  );
+  return { isConnected, reconnectCount, send, setMeetingLevels };
 }
 
 export function WebSocketProvider({ children, ...options }: WebSocketProviderProps) {
@@ -359,28 +387,21 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
     events: new Set<MessageHandler>(),
     audio_level: new Set<MessageHandler>(),
     meeting_audio_level: new Set<MessageHandler>(),
+    transcript_progress: new Set<MessageHandler>(),
+    // The status pill only needs proof that each source is still arriving.
+    meters: new Set<MessageHandler>(),
   }));
-  const subscribe = useCallback(
-    (handler: MessageHandler, subscription: Subscription = "all") => {
-      const groups = [listeners.events];
-      if (subscription === "all" || subscription === "audio_level") groups.push(listeners.audio_level);
-      if (subscription === "all" || subscription === "meeting_audio_level") groups.push(listeners.meeting_audio_level);
-      for (const group of groups) group.add(handler);
-      return () => {
-        for (const group of groups) group.delete(handler);
-      };
-    },
-    [listeners],
-  );
-
-  const { isConnected, reconnectCount, send } = useBackendSocket({
+  const { isConnected, reconnectCount, send, setMeetingLevels } = useBackendSocket({
     ...options,
     onOpen() {
       void reportFrontendReady({ force: true }).catch(() => console.debug("Frontend readiness beacon failed."));
     },
     onMessage(message) {
       const type = message.type;
-      const group = type === "audio_level" || type === "meeting_audio_level" ? listeners[type] : listeners.events;
+      const group =
+        type === "audio_level" || type === "meeting_audio_level" || type === "transcript_progress"
+          ? listeners[type]
+          : listeners.events;
       for (const handler of group) {
         try {
           handler(message);
@@ -390,14 +411,42 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
       }
     },
   });
-  const value = useMemo(
-    () => ({ isConnected, reconnectCount, subscribe, send }),
-    [isConnected, reconnectCount, subscribe, send],
+  const updateMeetingLevels = useCallback(() => {
+    if (document.hidden || document.visibilityState === "hidden" || !listeners.meeting_audio_level.size) {
+      setMeetingLevels("off");
+    } else {
+      setMeetingLevels(listeners.meters.size ? "meter" : "presence");
+    }
+  }, [listeners, setMeetingLevels]);
+  useEffect(() => {
+    document.addEventListener("visibilitychange", updateMeetingLevels);
+    return () => document.removeEventListener("visibilitychange", updateMeetingLevels);
+  }, [updateMeetingLevels]);
+
+  const subscribe = useCallback(
+    (handler: MessageHandler, subscription: Subscription = "all") => {
+      const groups = subscription === "all" ? Object.values(listeners) : [listeners.events];
+      if (subscription === "meeting_audio_presence") groups.push(listeners.meeting_audio_level);
+      else if (subscription !== "events" && subscription !== "all") groups.push(listeners[subscription]);
+      if (subscription === "meeting_audio_level") groups.push(listeners.meters);
+      for (const group of groups) group.add(handler);
+      updateMeetingLevels();
+      return () => {
+        for (const group of groups) group.delete(handler);
+        updateMeetingLevels();
+      };
+    },
+    [listeners, updateMeetingLevels],
   );
-  return <WebSocketContext.Provider value={value}>{children}</WebSocketContext.Provider>;
+  const value = useMemo(() => ({ isConnected, subscribe, send }), [isConnected, subscribe, send]);
+  return (
+    <WebSocketContext.Provider value={value}>
+      <ReconnectCountContext.Provider value={reconnectCount}>{children}</ReconnectCountContext.Provider>
+    </WebSocketContext.Provider>
+  );
 }
 
-export function useWebSocketContext(): WebSocketContextValue {
+function useSocketConnection() {
   const context = useContext(WebSocketContext);
   if (!context) {
     throw new Error("useWebSocketContext must be used within WebSocketProvider");
@@ -405,9 +454,15 @@ export function useWebSocketContext(): WebSocketContextValue {
   return context;
 }
 
-/** Only subscribe to high-rate meter samples when a view actually renders them. */
+export function useWebSocketContext(): WebSocketContextValue {
+  const connection = useSocketConnection();
+  const reconnectCount = useContext(ReconnectCountContext);
+  return useMemo(() => ({ ...connection, reconnectCount }), [connection, reconnectCount]);
+}
+
+/** Only subscribe to high-rate samples when the consumer needs that stream. */
 export function useSharedWebSocket(onMessage: MessageHandler, subscription: Subscription = "events") {
-  const { isConnected, subscribe, send } = useWebSocketContext();
+  const { isConnected, subscribe, send } = useSocketConnection();
   const receive = useEffectEvent(onMessage);
   useEffect(() => subscribe((message) => receive(message), subscription), [subscribe, subscription]);
   return { isConnected, send };

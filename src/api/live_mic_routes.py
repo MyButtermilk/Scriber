@@ -19,6 +19,7 @@ from src.core.rest_contracts import (
     validate_tauri_hotkey_marker_request_payload,
 )
 from src.core.ws_contracts import error_event
+from src.runtime.dictation_target import DictationTarget
 from src.runtime.provider_replay import ProviderReplayConflict
 
 _TAURI_HOTKEY_BENCHMARK_RUN_ID_ENV = "SCRIBER_TAURI_BENCHMARK_HOTKEY_RUN_ID"
@@ -76,6 +77,7 @@ class LiveMicStartCommand:
     tauri_hotkey_marker: Mapping[str, Any] | None
     provider_replay_activation: bool
     push_to_talk: PushToTalkCommand | None = None
+    dictation_target: DictationTarget | None = None
 
     @classmethod
     async def from_request(
@@ -113,11 +115,18 @@ class LiveMicStartCommand:
                 provider_replay_activation=False,
                 push_to_talk=push_to_talk,
             )
+        target = None
+        if "dictationTarget" in payload:
+            try:
+                target = DictationTarget.from_payload(payload["dictationTarget"])
+            except ValueError as exc:
+                raise RESTContractError("Invalid dictation target") from exc
         return cls(
             post_process=post_process,
             tauri_hotkey_marker=None,
             provider_replay_activation=False,
             push_to_talk=push_to_talk,
+            dictation_target=target,
         )
 
 
@@ -136,7 +145,9 @@ class LiveMicControllerPort(Protocol):
 
     async def stop_live_mic(self) -> LiveMicOutcome: ...
 
-    def request_live_mic_stop(self, push_to_talk: PushToTalkCommand | None = None) -> LiveMicOutcome: ...
+    def request_live_mic_stop(
+        self, push_to_talk: PushToTalkCommand | None = None, *, expected_session_id: str | None = None
+    ) -> LiveMicOutcome: ...
 
 
 class LiveMicReplayPort(Protocol):
@@ -219,13 +230,30 @@ async def stop_live(request: web.Request) -> web.Response:
     return web.json_response(dict(outcome.payload), status=outcome.status)
 
 
+def _overlay_stop_target(payload: dict[str, Any]) -> str | None:
+    if "expectedSessionId" not in payload:
+        return None
+    value = payload["expectedSessionId"]
+    if "pushToTalk" in payload or not isinstance(value, str):
+        raise RESTContractError("A recording stop requires a single session UUID")
+    try:
+        owner = UUID(value)
+    except ValueError as exc:
+        raise RESTContractError("Invalid stop session UUID") from exc
+    if not owner.int or value not in (str(owner), owner.hex):
+        raise RESTContractError("Invalid stop session UUID")
+    return owner.hex
+
+
 async def request_stop_live(request: web.Request) -> web.Response:
     try:
-        marker = PushToTalkCommand.from_payload(await _read_control_payload(request))
+        payload = await _read_control_payload(request)
+        marker = PushToTalkCommand.from_payload(payload)
+        session_id = _overlay_stop_target(payload)
     except RESTContractError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     control = request.app[APP_LIVE_MIC_ROUTES].control
-    outcome = control.request_live_mic_stop(marker) if marker is not None else control.request_live_mic_stop()
+    outcome = control.request_live_mic_stop(marker, expected_session_id=session_id)
     return web.json_response(dict(outcome.payload), status=outcome.status)
 
 

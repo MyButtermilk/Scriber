@@ -583,18 +583,22 @@ def test_job_store_normalizes_offset_aware_retry_timestamps(tmp_path):
 def test_job_store_reopens_worker_connection_after_close(tmp_path):
     store = JobStore(db_path=tmp_path / "jobs.db")
 
-    def _connection_identity() -> int:
+    def worker_connection() -> sqlite3.Connection:
         conn = store._connect()
-        conn.execute("SELECT 1").fetchone()
-        return id(conn)
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+        return conn
 
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        first = executor.submit(_connection_identity).result(timeout=2.0)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            # Keep the object alive. Python can reuse its address after close.
+            first = executor.submit(worker_connection).result(timeout=2.0)
+            store.close()
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                first.execute("SELECT 1")
+            second = executor.submit(worker_connection).result(timeout=2.0)
+            assert second is not first
+    finally:
         store.close()
-        second = executor.submit(_connection_identity).result(timeout=2.0)
-
-    assert second != first
-    store.close()
 
 
 def test_job_store_deletes_all_rows_for_transcript(tmp_path):

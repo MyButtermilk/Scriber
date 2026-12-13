@@ -1,4 +1,4 @@
-"""YouTube search, lookup, thumbnail proxy, and transcription routes.
+"""YouTube search, channel and video lookup, thumbnail proxy, and transcription routes.
 
 Third domain lifted out of ``web_api.create_app``, following the shape of
 :mod:`src.api.runtime_routes`.
@@ -12,6 +12,7 @@ with the handler, since nothing else used them.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -30,12 +31,15 @@ from src.api.youtube_browser_session import (
     browser_connect_status,
 )
 from src.config import Config
+from src.core.provider_errors import OnnxModelMissing
 from src.youtube_api import (
     UNSUPPORTED_YOUTUBE_URL_MESSAGE,
     YouTubeApiError,
     extract_youtube_video_id,
     get_video_by_id,
+    get_youtube_channel,
     is_youtube_url_like,
+    parse_youtube_channel_source,
     search_youtube_videos,
 )
 from src.youtube_login import YouTubeLogin
@@ -46,6 +50,8 @@ APP_YOUTUBE_LOGIN = web.AppKey("youtube_login", YouTubeLogin)
 THUMBNAIL_ALLOWED_HOSTS = {"i.ytimg.com", "img.youtube.com"}
 THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024
 _MISSING_API_KEY_MESSAGE = "Missing YouTube API key. Set YOUTUBE_API_KEY or save it in Settings."
+_CHANNEL_BODY_BYTES = 8192
+_CHANNEL_LOOKUP_SECONDS = 12
 
 
 class PublicRecordPort(Protocol):
@@ -124,6 +130,56 @@ def _http_session(request: web.Request) -> ClientSession | None:
     return request.app.get(APP_HTTP_SESSION)
 
 
+def _api_error(error: YouTubeApiError) -> web.Response:
+    return web.json_response(
+        {"message": str(error), "code": error.code}, status=error.status, headers={"Cache-Control": "no-store"}
+    )
+
+
+async def channel(request: web.Request) -> web.Response:
+    """Resolve a channel on demand without retaining a subscription or using login cookies."""
+    try:
+        if request.content_type != "application/json" or (request.content_length or 0) > _CHANNEL_BODY_BYTES:
+            raise ValueError
+        payload = json.loads(await read_limited_response_body(request.content, _CHANNEL_BODY_BYTES))
+        if not isinstance(payload, dict) or payload.keys() != {"source"}:
+            raise ValueError
+        selector = parse_youtube_channel_source(payload["source"])
+        if selector is None:
+            raise ValueError
+    except ValueError, RecursionError:
+        return _api_error(
+            YouTubeApiError(
+                "Enter a YouTube @handle, channel ID or HTTPS channel link.",
+                status=400,
+                code="youtube_channel_invalid",
+            )
+        )
+
+    api_key = _configured_api_key()
+    if not api_key:
+        return _api_error(YouTubeApiError(_MISSING_API_KEY_MESSAGE, status=400, code="youtube_api_key_missing"))
+    session = _http_session(request)
+    if session is None:
+        return _api_error(YouTubeApiError("The YouTube service is not ready. Please try again.", status=503))
+
+    try:
+        async with asyncio.timeout(_CHANNEL_LOOKUP_SECONDS):
+            result = await get_youtube_channel(api_key, selector, session=session, timeout=ClientTimeout(total=6))
+    except YouTubeApiError as exc:
+        if exc.code == "youtube_offline":
+            return _api_error(
+                YouTubeApiError("Could not reach YouTube. Check your internet connection and try again.", code=exc.code)
+            )
+        return _api_error(exc)
+    except TimeoutError:
+        return _api_error(YouTubeApiError("YouTube API request timed out", status=504, code="youtube_timeout"))
+    except Exception:
+        logger.warning("YouTube channel lookup failed")
+        return _api_error(YouTubeApiError("Could not load the YouTube channel. Please try again.", status=500))
+    return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+
 async def search(request: web.Request) -> web.Response:
     q = (request.query.get("q") or "").strip()
     if not q:
@@ -151,7 +207,6 @@ async def search(request: web.Request) -> web.Response:
 
     direct_video_id = extract_youtube_video_id(q)
     if direct_video_id:
-        logger.info("YouTube search query resolved as direct video URL: {}", direct_video_id)
         try:
             video = await get_video_by_id(
                 api_key,
@@ -162,14 +217,12 @@ async def search(request: web.Request) -> web.Response:
         except ValueError as exc:
             return web.json_response({"message": str(exc)}, status=400)
         except YouTubeApiError as exc:
-            logger.warning("YouTube direct URL lookup failed: status={} video_id={}", exc.status, direct_video_id)
-            return web.json_response({"message": str(exc), "details": exc.details}, status=exc.status)
+            return _api_error(exc)
         except Exception:
-            logger.exception("YouTube direct URL lookup failed")
+            logger.warning("YouTube direct URL lookup failed")
             return web.json_response({"message": "YouTube video fetch failed"}, status=500)
 
         if not video:
-            logger.warning("YouTube direct URL lookup returned no item for video_id={}", direct_video_id)
             return web.json_response({"message": "Video not found", "code": "youtube_video_not_found"}, status=404)
 
         return web.json_response(
@@ -201,9 +254,9 @@ async def search(request: web.Request) -> web.Response:
     except ValueError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     except YouTubeApiError as exc:
-        return web.json_response({"message": str(exc), "details": exc.details}, status=exc.status)
+        return _api_error(exc)
     except Exception:
-        logger.exception("YouTube search failed")
+        logger.warning("YouTube search failed")
         return web.json_response({"message": "YouTube search failed"}, status=500)
 
     return web.json_response(payload)
@@ -214,15 +267,17 @@ async def video(request: web.Request) -> web.Response:
     video_id = (request.query.get("id") or "").strip()
     url_param = (request.query.get("url") or "").strip()
 
-    # If URL provided, extract video ID from it
-    if url_param and not video_id:
-        video_id = extract_youtube_video_id(url_param) or ""
-        if not video_id and is_youtube_url_like(url_param):
-            logger.warning("Unsupported YouTube URL format sent to video endpoint")
-            return web.json_response(
-                {"message": UNSUPPORTED_YOUTUBE_URL_MESSAGE, "code": "unsupported_youtube_url"},
-                status=400,
-            )
+    selected = extract_youtube_video_id(url_param) if url_param else None
+    if (
+        len(request.query.getall("id", [])) > 1
+        or len(request.query.getall("url", [])) > 1
+        or (url_param and (not selected or (video_id and video_id != selected)))
+    ):
+        return web.json_response(
+            {"message": UNSUPPORTED_YOUTUBE_URL_MESSAGE, "code": "unsupported_youtube_url"},
+            status=400,
+        )
+    video_id = selected or video_id
 
     if not video_id:
         return web.json_response({"message": "Missing video ID or URL parameter"}, status=400)
@@ -245,13 +300,12 @@ async def video(request: web.Request) -> web.Response:
     except ValueError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     except YouTubeApiError as exc:
-        return web.json_response({"message": str(exc), "details": exc.details}, status=exc.status)
+        return _api_error(exc)
     except Exception:
-        logger.exception("YouTube video fetch failed")
+        logger.warning("YouTube video fetch failed")
         return web.json_response({"message": "YouTube video fetch failed"}, status=500)
 
     if not found:
-        logger.warning("YouTube video lookup returned no item for video_id={}", video_id)
         return web.json_response({"message": "Video not found"}, status=404)
 
     return web.json_response(found)
@@ -318,6 +372,9 @@ async def thumbnail(request: web.Request) -> web.Response:
 
 
 async def transcribe(request: web.Request) -> web.Response:
+    from src.api.import_duplicates import check_requested, check_unavailable, duplicate_response
+    from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport
+
     controller = request.app[APP_YOUTUBE_SERVICE].controller
     try:
         payload = await request.json()
@@ -325,12 +382,23 @@ async def transcribe(request: web.Request) -> web.Response:
         return web.json_response({"message": "Invalid JSON"}, status=400)
 
     try:
-        rec = await controller.start_youtube_transcription(payload if isinstance(payload, dict) else {})
+        command = payload if isinstance(payload, dict) else {}
+        # Only the query selects the policy. Never let a JSON field silently override it.
+        command.pop("duplicates", None)
+        if check_requested(request):
+            command["duplicates"] = "check"
+        rec = await controller.start_youtube_transcription(command)
+    except DuplicateImport as exc:
+        return duplicate_response(exc)
+    except DuplicateCheckUnavailable:
+        return check_unavailable()
+    except OnnxModelMissing:
+        return web.json_response({"code": OnnxModelMissing.code, "message": OnnxModelMissing.message}, status=400)
     except ValueError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     except Exception as exc:
-        logger.exception("Failed to start YouTube transcription")
-        return web.json_response({"message": str(exc) or "Failed to start YouTube transcription"}, status=500)
+        logger.error("Failed to start YouTube transcription (error_type={})", type(exc).__name__)
+        return web.json_response({"message": "Failed to start YouTube transcription"}, status=500)
 
     return web.json_response(rec.to_public(include_content=True))
 
@@ -397,6 +465,7 @@ def register_youtube_routes(app: web.Application, *, controller: YoutubeControll
     app.router.add_post("/api/youtube/session/browser-accept", accept_browser_session)
 
     app.router.add_get("/api/youtube/search", search)
+    app.router.add_post("/api/youtube/channel", channel)
     app.router.add_get("/api/youtube/video", video)
     app.router.add_get("/api/youtube/thumbnail", thumbnail)
     app.router.add_post("/api/youtube/transcribe", transcribe)

@@ -18,6 +18,9 @@ class _StubController:
     def __init__(self) -> None:
         self.events: list[dict] = []
 
+    def is_onnx_model_in_use(self, model_id: str) -> bool:
+        return False
+
     async def broadcast(self, event: dict) -> None:
         self.events.append(event)
 
@@ -379,11 +382,139 @@ async def test_delete_reports_unknown_busy_and_deleted_states(monkeypatch):
         await client.close()
 
 
+@pytest.mark.asyncio
+async def test_live_and_file_pipelines_keep_their_own_model_until_the_last_flush(monkeypatch):
+    from src import cohere_model as cohere, onnx_stt
+    from src.config import Config
+    from src.pipeline import ScriberPipeline
+
+    removed = []
+    monkeypatch.setattr(onnx_stt, "_delete_model_files", lambda name, _format: removed.append(name) is None)
+    monkeypatch.setattr("src.onnx_local_service.is_onnx_available", lambda: True)
+    monkeypatch.setattr(Config, "ONNX_MODEL", cohere.MODEL_ID)
+    controller = _StubController()
+    client = await _client(controller)
+    url = f"/api/onnx/models/{cohere.MODEL_ID}?quantization=q4"
+    try:
+        # Even with an app transport the local pipeline must not request an HTTP session.
+        live = ScriberPipeline(service_name="onnx_local", provider_http_transport=object())
+        file = ScriberPipeline(service_name="onnx_local", execution_route={"model": cohere.MODEL_ID})
+        async with live._provider_session() as local:
+            assert local is None
+            monkeypatch.setattr(Config, "ONNX_MODEL", "parakeet-primeline")
+            assert live._create_stt_service(local)._model_name == cohere.MODEL_ID
+            async with file._provider_session() as frozen:
+                assert file._create_stt_service(frozen, for_file=True)._model_name == cohere.MODEL_ID
+                busy = await client.delete(url)
+                assert busy.status == 409
+                assert (await busy.json())["code"] == "model_in_use"
+            # Completing one of two jobs cannot release the other's protection.
+            assert (await client.delete(url)).status == 409
+            assert not controller.events
+            assert not removed
+        monkeypatch.setattr(controller, "is_onnx_model_in_use", lambda name: name == cohere.MODEL_ID)
+        assert (await client.delete(url)).status == 409
+        assert not controller.events and not removed
+        monkeypatch.setattr(controller, "is_onnx_model_in_use", lambda _name: False)
+        assert (await client.delete(url)).status == 200
+        assert removed == [cohere.MODEL_ID]
+        assert controller.events == [{"type": "onnx_models_updated", "modelId": cohere.MODEL_ID}]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_removal_cannot_race_a_new_local_job_or_block_an_unrelated_model(monkeypatch):
+    from src import cohere_model as cohere, onnx_stt
+    from src.config import Config
+    from src.pipeline import ScriberPipeline
+
+    monkeypatch.setattr(Config, "ONNX_MODEL", cohere.MODEL_ID)
+    pipeline = ScriberPipeline(service_name="onnx_local")
+    with onnx_stt.model_session(cohere.MODEL_ID, removing=True):
+        with pytest.raises(onnx_stt.ModelBusyError):
+            async with pipeline._provider_session():
+                pytest.fail("recording started during model removal")
+        with onnx_stt.model_session("parakeet-primeline"):
+            pass
+    with pytest.raises(asyncio.CancelledError):
+        async with pipeline._provider_session():
+            raise asyncio.CancelledError
+    with onnx_stt.model_session(cohere.MODEL_ID, removing=True):
+        pass
+
+
 def test_controller_adapter_matches_the_onnx_port(assert_protocol_contract):
     from src.web_api import ScriberWebController
 
     assert_protocol_contract(
         OnnxControllerPort,
         ScriberWebController,
-        methods={"broadcast"},
+        methods={"broadcast", "is_onnx_model_in_use"},
     )
+
+
+@pytest.mark.asyncio
+async def test_cohere_routes_choose_q4_while_an_int8_model_is_selected(monkeypatch, tmp_path):
+    import hashlib
+
+    from src import cohere_model as cohere, onnx_stt
+    from src.config import Config
+
+    monkeypatch.setattr(Config, "ONNX_QUANTIZATION", "int8")
+    monkeypatch.setattr(onnx_stt, "get_model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(onnx_stt, "_download_state", {})
+    monkeypatch.setattr(onnx_stt, "_model_cache", {})
+    monkeypatch.setattr(cohere, "FILES", {"config.json": (2, hashlib.sha256(b"{}").hexdigest())})
+    root = cohere.directory(tmp_path)
+    root.mkdir(parents=True)
+    (root / "config.json").write_bytes(b"{}")
+    controller = _StubController()
+    client = await _client(controller)
+    endpoint = f"/api/onnx/models/{cohere.MODEL_ID}"
+    try:
+        assert not (await (await client.get(endpoint)).json())["downloaded"]
+        rejected = await client.post("/api/onnx/download", json={"modelId": cohere.MODEL_ID, "quantization": "fp32"})
+        assert rejected.status == 400
+        response = await client.post("/api/onnx/download", json={"modelId": cohere.MODEL_ID})
+        assert response.status == 200 and (await response.json())["quantization"] == "q4"
+        assert controller.events[-1]["status"] == "ready" and controller.events[-1]["quantization"] == "q4"
+        status = await (await client.get(endpoint)).json()
+        assert status["downloaded"] and status["supportedQuantizations"] == ["q4"]
+        assert not (await (await client.get(f"{endpoint}?quantization=int8")).json())["downloaded"]
+        assert (await client.delete(endpoint)).status == 200
+        assert not root.exists()
+        assert Config.ONNX_QUANTIZATION == "int8"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [True, False])
+async def test_cohere_error_uses_same_safe_text_for_http_and_progress(monkeypatch, tmp_path, corrupt):
+    import hashlib
+
+    import huggingface_hub
+
+    from src import cohere_model as cohere, onnx_stt
+
+    def transfer(*, local_dir, filename, **_kwargs):
+        if not corrupt:
+            raise OSError("private URL with secret query")
+        local_dir.mkdir(parents=True)
+        (local_dir / filename).write_bytes(b"xx")
+
+    monkeypatch.setattr(onnx_stt, "get_model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(onnx_stt, "_download_state", {})
+    monkeypatch.setattr(cohere, "FILES", {"config.json": (2, hashlib.sha256(b"{}").hexdigest())})
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", transfer)
+    controller = _StubController()
+    client = await _client(controller)
+    try:
+        response = await client.post("/api/onnx/download", json={"modelId": cohere.MODEL_ID})
+        expected = cohere.VERIFICATION_ERROR if corrupt else cohere.DOWNLOAD_ERROR
+        assert response.status == 500 and (await response.json())["message"] == expected
+        assert controller.events[-1]["message"] == expected
+        assert "secret" not in repr(controller.events)
+    finally:
+        await client.close()

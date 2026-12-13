@@ -358,7 +358,8 @@ def test_show_error_overlay_passes_owner_and_category(monkeypatch):
     ]
 
 
-def test_overlay_start_and_settings_sync_forward_visualizer_style_and_bar_count(monkeypatch):
+@pytest.mark.parametrize("style", ["blue_flame", "blue_wave"])
+def test_overlay_start_and_settings_sync_forward_visualizer_style_and_bar_count(monkeypatch, style):
     from src.config import Config
 
     calls = []
@@ -370,7 +371,7 @@ def test_overlay_start_and_settings_sync_forward_visualizer_style_and_bar_count(
     monkeypatch.setattr(native_overlay, "_tauri_overlay_enabled", lambda: True)
     monkeypatch.setattr(native_overlay, "_call_overlay_response", fake_call)
     monkeypatch.setattr(native_overlay, "_last_synced_visualizer_settings", None)
-    monkeypatch.setattr(Config, "OVERLAY_VISUALIZER_STYLE", "blue_flame")
+    monkeypatch.setattr(Config, "OVERLAY_VISUALIZER_STYLE", style)
     monkeypatch.setattr(Config, "VISUALIZER_BAR_COUNT", 72)
 
     overlay = native_overlay.RecordingOverlay()
@@ -387,7 +388,7 @@ def test_overlay_start_and_settings_sync_forward_visualizer_style_and_bar_count(
             "overlayPrepare",
             {
                 "mode": "initializing",
-                "visualizerStyle": "blue_flame",
+                "visualizerStyle": style,
                 "visualizerBarCount": 72,
             },
         ),

@@ -82,6 +82,48 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("HTTP readiness", () => {
+  beforeEach(() => {
+    native.isTauriRuntime.mockReturnValue(false);
+  });
+
+  it("keeps the deadline active until a stalled health response body finishes", async () => {
+    vi.mocked(fetch).mockImplementationOnce(async (_url, init) => {
+      const response = Response.json({});
+      response.json = () =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        });
+      return response;
+    });
+    const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
+    await settle();
+    expect(result.current.isChecking).toBe(true);
+    expect(result.current.isOnline).toBe(false);
+    expect(result.current.hasConnected).toBe(false);
+    await act(async () => vi.advanceTimersByTimeAsync(3001));
+    expect(result.current.isChecking).toBe(false);
+    expect(result.current.error).toBe("Connection timed out");
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true, ready: true, apiVersion: "1" }));
+    await act(async () => {
+      await result.current.checkNow();
+    });
+    expect(result.current.isOnline).toBe(true);
+    expect(result.current.checkCount).toBe(2);
+  });
+
+  it.each([
+    [{ ok: true, ready: false, apiVersion: "1" }, "Backend is starting"],
+    [{ ok: true, ready: true, apiVersion: "2" }, "Incompatible service version"],
+  ])("explains an unready HTTP 200 without displaying a success code", async (body, reason) => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(body));
+    const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
+    await settle();
+    expect(result.current.isOnline).toBe(false);
+    expect(result.current.error).toBe(reason);
+  });
+});
+
 describe("backend status invalidation", () => {
   it("subscribes before the initial authoritative snapshot", async () => {
     const registration = deferred<() => void>();
@@ -89,6 +131,8 @@ describe("backend status invalidation", () => {
     const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
     await settle();
 
+    expect(result.current.isOnline).toBe(false);
+    expect(result.current.hasConnected).toBe(false);
     expect(native.listen).toHaveBeenCalledWith("backend-status-changed", expect.any(Function));
     expect(native.invoke).not.toHaveBeenCalled();
     await act(async () => registration.resolve(native.unlisten));

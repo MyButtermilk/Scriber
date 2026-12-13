@@ -23,6 +23,7 @@ from src.api.voice_component_routes import APP_VOICE_COMPONENT_STATE
 from src.data.meeting_import_store import MeetingImportStatus, MeetingImportStore
 from src.data.meeting_store import MeetingCreate, MeetingStore
 from src.data.transcript_artifact_store import SourceAssetState, TranscriptArtifactStore
+from src.runtime import shell_ipc
 from src.speaker_enrollment import voice_reference_wav
 
 
@@ -227,13 +228,60 @@ class FakeWebhookSession:
         pass
 
 
+class _RecordingState:
+    @staticmethod
+    def state(_meeting_id):
+        return "recording"
+
+
+@pytest.mark.asyncio
+async def test_meeting_capture_watchdog_survives_two_real_transport_timeouts_between_healthy_checks(monkeypatch):
+    """The IPC adapter returns a failed envelope for a timeout instead of raising."""
+    controller = object.__new__(web_api.ScriberWebController)
+    controller._shutting_down = False
+    controller._meeting_recorders = {}
+    calls = []
+    statuses = iter(["recording"] * 6 + ["paused"])
+    controller._meeting_store = SimpleNamespace(state=lambda _id: next(statuses))
+    monkeypatch.setattr(shell_ipc.sys, "platform", "win32")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_PIPE_ENV, r"\\.\pipe\scriber-shell-synthetic")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_TOKEN_ENV, "synthetic-token")
+
+    def transport(_pipe, line, _seconds):
+        request = json.loads(line)
+        calls.append(request["command"])
+        if len(calls) % 3:
+            raise TimeoutError("synthetic busy pipe")
+        return json.dumps(
+            {
+                "apiVersion": request["apiVersion"],
+                "requestId": request["requestId"],
+                "success": True,
+                "payload": {"active": True},
+            }
+        )
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(web_api.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(shell_ipc, "_call_shell_ipc_windows", transport)
+    monkeypatch.setattr(web_api, "call_shell_ipc", shell_ipc.call_shell_ipc)
+    try:
+        await controller._meeting_capture_watchdog("transient", "current")
+        assert calls == ["audioMeetingStatus"] * 6
+        assert not controller._shutting_down
+    finally:
+        shell_ipc._reset_diagnostics_for_tests()
+
+
 @pytest.mark.asyncio
 async def test_meeting_capture_watchdog_stops_visibly_on_disk_full(monkeypatch):
     transitions = []
     events = []
     shell_calls = []
 
-    class Store:
+    class Store(_RecordingState):
         def get(self, _meeting_id):
             return {"id": "meeting-disk", "state": "recording"}
 
@@ -296,6 +344,7 @@ async def test_meeting_capture_watchdog_stops_visibly_on_disk_full(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered_watchdog", [False, True])
+@pytest.mark.parametrize("failure", ["exception", "transportError"])
 @pytest.mark.parametrize(
     ("claim_kind", "claim_id", "should_release"),
     [
@@ -303,8 +352,9 @@ async def test_meeting_capture_watchdog_stops_visibly_on_disk_full(monkeypatch):
         ("live_mic", "foreign-live-session", False),
     ],
 )
-async def test_meeting_capture_watchdog_fails_after_three_status_exceptions_and_releases_only_matching_claim(
+async def test_meeting_capture_watchdog_fails_after_three_status_errors_and_releases_only_matching_claim(
     monkeypatch,
+    failure,
     claim_kind,
     claim_id,
     should_release,
@@ -318,7 +368,7 @@ async def test_meeting_capture_watchdog_fails_after_three_status_exceptions_and_
     released = []
     prewarm_resumes = []
 
-    class Store:
+    class Store(_RecordingState):
         def get(self, _meeting_id):
             return {
                 "id": meeting_id,
@@ -368,6 +418,8 @@ async def test_meeting_capture_watchdog_fails_after_three_status_exceptions_and_
     def shell_call(command, payload, **_kwargs):
         shell_calls.append((command, payload))
         if command == "audioMeetingStatus":
+            if failure == "transportError":
+                return {"success": False, "errorCode": "transportError", "payload": {}}
             raise OSError("private IPC transport failed")
         assert command == "audioMeetingStop"
         return {"success": True, "payload": {"stopped": True}}
@@ -452,7 +504,7 @@ async def test_meeting_capture_watchdog_retains_every_claim_until_reader_join(
     released = []
     timeline = []
 
-    class Store:
+    class Store(_RecordingState):
         def get(self, _meeting_id):
             return {
                 "id": meeting_id,
@@ -560,7 +612,7 @@ async def test_meeting_capture_watchdog_retains_claim_when_native_stop_is_unconf
     prewarm_resumes = []
     events = []
 
-    class Store:
+    class Store(_RecordingState):
         @staticmethod
         def get(_meeting_id):
             return {
@@ -666,18 +718,16 @@ async def test_meeting_capture_watchdog_aborts_stale_status_failure_after_locked
             self.get_count = 0
             self.transitions = []
 
+        def state(self, _meeting_id):
+            self.get_count += 1
+            return "recording"
+
         def get(self, _meeting_id):
             self.get_count += 1
-            if self.get_count <= 3:
-                state = "recording"
-                current_capture_id = capture_id
-            else:
-                state = reread_state
-                current_capture_id = reread_capture_id
             return {
                 "id": meeting_id,
-                "state": state,
-                "captureMetadata": {"captureId": current_capture_id},
+                "state": reread_state,
+                "captureMetadata": {"captureId": reread_capture_id},
             }
 
         def transition(self, changed_id, state, **kwargs):
@@ -1832,6 +1882,35 @@ async def test_meeting_profile_treats_missing_live_key_as_non_blocking_preview_w
     assert "Durable local recording" in profile["livePreviewWarning"]
     assert profile["name"] == "Live text + Local ONNX STT final"
     assert "Live captions are unavailable" in profile["description"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("installed", [False, True])
+async def test_meeting_profile_and_picker_agree_about_local_cohere_availability(monkeypatch, installed):
+    from src import cohere_model as cohere, onnx_stt
+
+    monkeypatch.setattr(web_api.Config, "MEETING_TRANSCRIPTION_MODE", "final_only")
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "onnx_local")
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere.MODEL_ID)
+    monkeypatch.setattr(web_api.Config, "get_api_key", lambda _provider: "")
+    monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+    lookups = []
+
+    def downloaded(model):
+        lookups.append(model)
+        return installed
+
+    monkeypatch.setattr(onnx_stt, "is_model_downloaded", downloaded)
+    app = web_api.create_app(object())
+    handler = _route_handler(app, "GET", "/api/meeting-profiles")
+    body = json.loads((await handler(_DirectRequest(app))).body)
+    profile = body["profiles"][0]
+    option = next(row for row in body["finalProviderOptions"] if row["id"] == "onnx_local")
+    assert lookups == [cohere.MODEL_ID]
+    assert profile["available"] is option["available"] is installed
+    assert profile["unavailableReason"] == option["unavailableReason"] == ("" if installed else cohere.MISSING_ERROR)
+    assert profile["stages"][1]["model"] == option["model"] == cohere.MODEL_ID
+    assert not body["providerCapabilities"]["onnx_local"]["timestamps"]
 
 
 @pytest.mark.asyncio
@@ -3177,6 +3256,66 @@ async def test_meeting_start_keeps_durable_capture_when_live_preview_fails(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["onnx_local", "soniox_async"])
+async def test_meeting_start_pins_local_model_before_calendar_lookup(monkeypatch, tmp_path, provider):
+    from src import cohere_model as cohere, onnx_stt
+
+    releases = []
+    monkeypatch.setattr(onnx_stt, "release_idle_model", releases.append)
+
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", provider)
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere.MODEL_ID)
+
+    class Calendar:
+        def current_event(self):
+            # The user changes Settings while capture admission is still in progress.
+            assert bool(onnx_stt._model_users[cohere.MODEL_ID]) is (provider == "onnx_local")
+            web_api.Config.ONNX_MODEL = "nemo-parakeet-tdt-0.6b-v3"
+            return None
+
+    controller, store = _calendar_start_controller(monkeypatch, tmp_path, "model-selection.db", Calendar())
+    native_call = web_api.call_shell_ipc
+    starting = []
+
+    def observe_admission(command, payload, **kwargs):
+        if command == "audioMeetingStart":
+            starting.append(store.active())
+        return native_call(command, payload, **kwargs)
+
+    monkeypatch.setattr(web_api, "call_shell_ipc", observe_admission)
+    app = web_api.create_app(controller)
+    handler = _route_handler(app, "POST", "/api/meetings")
+    try:
+        response = await handler(
+            _DirectRequest(
+                app,
+                payload={"transcriptionMode": "final_only", "initialOnnxModel": "untrusted"},
+            )
+        )
+        assert response.status == 201
+        assert releases == [cohere.MODEL_ID]
+        assert not onnx_stt._model_users[cohere.MODEL_ID]
+        meeting = store.active()
+        assert meeting["state"] == "recording"
+        assert meeting["finalProvider"] == provider
+        assert web_api.Config.ONNX_MODEL != cohere.MODEL_ID
+        assert starting[0]["state"] == "starting"
+        assert meeting["captureMetadata"]["captureId"]
+        for metadata in (
+            starting[0]["captureMetadata"],
+            meeting["captureMetadata"],
+            json.loads(response.body)["captureMetadata"],
+        ):
+            if provider == "onnx_local":
+                assert metadata["initialOnnxModel"] == cohere.MODEL_ID
+            else:
+                assert "initialOnnxModel" not in metadata
+    finally:
+        await web_api._release_persistent_audio(controller)
+        database._close_all_connections()
+
+
+@pytest.mark.asyncio
 async def test_meeting_start_freezes_only_the_locally_resolved_calendar_event(monkeypatch, tmp_path):
     frozen_event = {
         "id": "graph-event-1",
@@ -3382,7 +3521,7 @@ async def test_final_only_start_skips_live_provider_but_records_durably(monkeypa
 async def test_meeting_pcm_without_live_preview_still_emits_local_audio_level():
     controller = object.__new__(web_api.ScriberWebController)
     controller._loop = asyncio.get_running_loop()
-    controller._meeting_last_level_broadcast = {}
+    controller._meeting_levels = web_api.MeetingLevels({object(): "meter"})
     events: list[dict] = []
     controller._enqueue_control_broadcast = events.append
 
@@ -3403,15 +3542,16 @@ async def test_meeting_pcm_without_live_preview_still_emits_local_audio_level():
 
 def test_meeting_audio_level_throttle_state_is_cleared_per_meeting():
     controller = object.__new__(web_api.ScriberWebController)
-    controller._meeting_last_level_broadcast = {
-        ("meeting-a", "microphone"): 1.0,
-        ("meeting-a", "system"): 2.0,
-        ("meeting-b", "microphone"): 3.0,
-    }
+    levels = controller._meeting_levels = web_api.MeetingLevels({object(): "presence"})
+    assert levels.sample("meeting-a", "microphone", b"\0\0") == 0
+    assert levels.sample("meeting-a", "system", b"\0\0") == 0
+    assert levels.sample("meeting-b", "microphone", b"\0\0") == 0
 
     controller.clear_meeting_audio_level_state("meeting-a")
 
-    assert controller._meeting_last_level_broadcast == {("meeting-b", "microphone"): 3.0}
+    assert levels.sample("meeting-a", "microphone", b"\0\0") == 0
+    assert levels.sample("meeting-a", "system", b"\0\0") == 0
+    assert levels.sample("meeting-b", "microphone", b"\0\0") is None
 
 
 @pytest.mark.asyncio
@@ -4243,6 +4383,10 @@ def _prepared_durable_import(
         },
         metadata={"title": "Durable interview", "origin": "imported"},
     )
+    return _prepare_synthetic_import(tmp_path, import_store, record)
+
+
+def _prepare_synthetic_import(tmp_path, import_store, record):
     import_store.begin_receiving(record.id)
     source_root = tmp_path / "meeting-imports" / record.id
     source_root.mkdir(parents=True)
@@ -4325,6 +4469,75 @@ async def test_legacy_multipart_meeting_import_is_retired_in_favor_of_durable_pr
 
 
 @pytest.mark.asyncio
+async def test_meeting_import_keeps_local_model_across_restart_and_workspace_commit(monkeypatch, tmp_path):
+    from src import cohere_model as cohere
+
+    database._close_all_connections()
+    db_path = tmp_path / "import-model.db"
+    monkeypatch.setattr(database, "_DB_PATH", db_path)
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "onnx_local")
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", cohere.MODEL_ID)
+    monkeypatch.setattr(web_api, "_validate_provider_ready", lambda _provider: None)
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    imports = MeetingImportStore(db_path)
+    try:
+        controller = _durable_import_controller(store, imports)
+        app = web_api.create_app(controller)
+        create = _route_handler(app, "POST", "/api/meeting-imports")
+        response = await create(
+            _DirectRequest(app, payload={"filename": "sample.wav", "byteSize": 4, "initialOnnxModel": "untrusted"})
+        )
+        assert response.status == 201
+        import_id = json.loads(response.body)["id"]
+        record = imports.require(import_id)
+        assert record.profile_snapshot["initialOnnxModel"] == cohere.MODEL_ID
+        monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
+        assert not controller.is_onnx_model_in_use(cohere.MODEL_ID)
+        controller._meeting_import_upload_tasks[import_id] = asyncio.current_task()
+        assert controller.is_onnx_model_in_use(cohere.MODEL_ID)
+        assert not controller.is_onnx_model_in_use(web_api.Config.ONNX_MODEL)
+        controller._meeting_import_upload_tasks.clear()
+        _prepare_synthetic_import(tmp_path, imports, record)
+        assert controller.is_onnx_model_in_use(cohere.MODEL_ID)
+        imports.close()
+        imports = MeetingImportStore(db_path)
+        worker = _durable_import_controller(store, imports)
+        await worker._run_meeting_import(import_id)
+        persisted = imports.require(import_id)
+        assert persisted.status == MeetingImportStatus.FINALIZING
+        assert worker.scheduled == [persisted.meeting_id]
+        meeting = store.get(persisted.meeting_id)
+        assert meeting["finalProvider"] == "onnx_local"
+        assert meeting["captureMetadata"]["initialOnnxModel"] == cohere.MODEL_ID
+        assert meeting["captureMetadata"]["importId"] == import_id
+        assert worker.is_onnx_model_in_use(cohere.MODEL_ID)
+    finally:
+        imports.close()
+        database._close_all_connections()
+
+
+@pytest.mark.parametrize("state", ["starting", "recording", "paused", "stopping", "finalizing", "analyzing"])
+def test_active_local_meeting_reserves_only_its_frozen_recognizer_until_analysis(state):
+    from src import cohere_model as cohere
+
+    meeting = {
+        "state": state,
+        "finalProvider": "onnx_local",
+        "captureMetadata": {"initialOnnxModel": cohere.MODEL_ID},
+    }
+    controller = web_api.ScriberWebController.__new__(web_api.ScriberWebController)
+    controller._meeting_store = SimpleNamespace(active=lambda: meeting)
+    controller._meeting_import_store = SimpleNamespace(list_unfinished=lambda: [])
+    assert controller.is_onnx_model_in_use(cohere.MODEL_ID) is (state != "analyzing")
+    assert not controller.is_onnx_model_in_use("parakeet-primeline")
+    meeting["finalProvider"] = "soniox_async"
+    assert not controller.is_onnx_model_in_use(cohere.MODEL_ID)
+
+
+@pytest.mark.asyncio
 async def test_durable_meeting_import_commits_upload_before_background_processing(monkeypatch, tmp_path):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "meeting-import-api.db")
@@ -4376,6 +4589,7 @@ async def test_durable_meeting_import_commits_upload_before_background_processin
         assert uploaded_payload["state"] == "received"
         assert controller.scheduled_imports == [import_id]
         persisted = controller._meeting_import_store.require(import_id)
+        assert "initialOnnxModel" not in persisted.profile_snapshot
         assert persisted.status == MeetingImportStatus.RECEIVED
         assert persisted.original_bytes == 4096
         assert (tmp_path / persisted.original_relative_path).read_bytes() == b"a" * 4096
@@ -5347,6 +5561,50 @@ async def test_retry_does_not_mutate_state_while_previous_task_is_still_owned(mo
 
 
 @pytest.mark.asyncio
+async def test_local_initial_retry_checks_the_admitted_model_before_reserving_work(monkeypatch, tmp_path):
+    from src import cohere_model as cohere
+
+    database._close_all_connections()
+    db_path = tmp_path / "initial-model-retry.db"
+    monkeypatch.setattr(database, "_DB_PATH", db_path)
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    meeting = store.create(
+        MeetingCreate(
+            title="Retry local meeting",
+            final_provider="onnx_local",
+            capture_metadata={"initialOnnxModel": cohere.MODEL_ID},
+        )
+    )
+    store.transition(meeting["id"], "finalizing")
+    store.transition(meeting["id"], "finalization_failed")
+    checked = []
+
+    def readiness(provider, *, model=None):
+        checked.append((provider, model))
+        return cohere.MISSING_ERROR if model == cohere.MODEL_ID else None
+
+    monkeypatch.setattr(web_api, "_provider_readiness_error", readiness)
+    controller = FakeController(store)
+    app = web_api.create_app(controller)
+    retry = _route_handler(app, "POST", "/api/meetings/{id}/retry")
+    request = _DirectRequest(app, meeting_id=meeting["id"], payload={"finalProvider": "onnx_local"})
+    request.can_read_body = True
+    try:
+        response = await retry(request)
+        assert response.status == 409
+        assert json.loads(response.body)["message"] == cohere.MISSING_ERROR
+        assert checked == [("onnx_local", cohere.MODEL_ID)]
+        assert store.get(meeting["id"])["state"] == "finalization_failed"
+        assert not controller.scheduled
+    finally:
+        database._close_all_connections()
+
+
+@pytest.mark.asyncio
 async def test_finalization_retry_can_switch_to_a_ready_compatible_provider(monkeypatch, tmp_path):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "retry-provider.db")
@@ -5414,23 +5672,39 @@ async def test_finalization_retry_can_switch_to_a_ready_compatible_provider(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retained_mix_ms,expected_status", [(0, 202), (10_800_001, 409)])
-async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(
-    monkeypatch, tmp_path, retained_mix_ms, expected_status
+@pytest.mark.parametrize(
+    "provider, frozen_model, retained_mix_ms, expected_error",
+    [
+        ("mistral_async", "voxtral-mini-2602", 0, None),
+        ("mistral_async", "voxtral-mini-2602", 10_800_001, "180 minutes"),
+        ("onnx_local", "nemo-parakeet-tdt-0.6b-v3", 0, None),
+        ("onnx_local", "cohere-transcribe-2", 0, "Download Cohere Transcribe 2"),
+    ],
+)
+async def test_full_reprocess_retry_checks_availability_and_duration_of_its_frozen_model(
+    monkeypatch, tmp_path, provider, frozen_model, retained_mix_ms, expected_error
 ):
+    from src import cohere_model as cohere, onnx_stt
+
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "retry-frozen-model.db")
     monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
-    monkeypatch.setattr(web_api, "_provider_readiness_error", lambda _provider: None)
-    monkeypatch.setattr(web_api.Config, "MISTRAL_ASYNC_MODEL", "voxtral-mini-2507")
+    if provider == "onnx_local":
+        current = "nemo-parakeet-tdt-0.6b-v3" if frozen_model == cohere.MODEL_ID else cohere.MODEL_ID
+        monkeypatch.setattr(web_api.Config, "ONNX_MODEL", current)
+        monkeypatch.setattr(onnx_stt, "is_onnx_available", lambda: True)
+        monkeypatch.setattr(onnx_stt, "is_model_downloaded", lambda name: name != cohere.MODEL_ID)
+    else:
+        monkeypatch.setattr(web_api, "_provider_readiness_error", lambda _provider: None)
+        monkeypatch.setattr(web_api.Config, "MISTRAL_ASYNC_MODEL", "voxtral-mini-2507")
     monkeypatch.delenv("SCRIBER_SESSION_TOKEN", raising=False)
     database.init_database()
     store = MeetingStore()
     store.initialize()
     meeting = store.create(
         MeetingCreate(
-            title="Keep the frozen Mistral route",
-            final_provider="mistral_async",
+            title="Keep the frozen transcription route",
+            final_provider=provider,
         )
     )
     store.add_audio_chunk(
@@ -5449,8 +5723,8 @@ async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(
         )
     store.reserve_full_reprocess(
         meeting["id"],
-        final_provider="mistral_async",
-        final_model="voxtral-mini-2602",
+        final_provider=provider,
+        final_model=frozen_model,
         analysis_model="gpt-5-mini",
         voice_library_enabled=False,
     )
@@ -5464,16 +5738,18 @@ async def test_full_reprocess_retry_duration_uses_its_frozen_mistral_model(
     try:
         response = await client.post(
             f"/api/meetings/{meeting['id']}/retry",
-            json={"finalProvider": "mistral_async"},
+            json={"finalProvider": provider},
         )
         payload = await response.json()
-        assert response.status == expected_status
-        if expected_status == 409:
-            assert "180 minutes" in payload["message"]
+        if expected_error:
+            assert response.status == 409
+            assert expected_error in payload["message"]
+            assert store.get(meeting["id"])["state"] == "finalization_failed"
             return
+        assert response.status == 202
         assert payload["state"] == "finalizing"
         persisted = store.get(meeting["id"])
-        assert persisted["captureMetadata"]["reprocessFinalModel"] == ("voxtral-mini-2602")
+        assert persisted["captureMetadata"]["reprocessFinalModel"] == frozen_model
     finally:
         await client.close()
         import_store.close()

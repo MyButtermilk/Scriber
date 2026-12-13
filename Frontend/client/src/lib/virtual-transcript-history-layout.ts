@@ -1,5 +1,5 @@
 const GRID_GAP_PX = 16;
-const DEFAULT_MIN_GRID_COLUMN_WIDTH = 210;
+const DEFAULT_MIN_GRID_COLUMN_WIDTH = 256;
 
 export function calculateHistoryGridColumns(width: number) {
   if (width <= 0) return 1;

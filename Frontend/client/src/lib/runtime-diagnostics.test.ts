@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RuntimeLogEntry } from "./api-types";
-import { diagnosticWorkflow, indexRuntimeLogs, runtimeLatencySamples, workflowCounts } from "./runtime-diagnostics";
+import {
+  diagnosticWorkflow,
+  indexRuntimeLogs,
+  runtimeLatencySamples,
+  workflowCounts,
+  orderRuntimeLogs,
+} from "./runtime-diagnostics";
 
 function entry(context: RuntimeLogEntry["context"] = {}, component = ""): RuntimeLogEntry {
   return { source: "latest.structured.jsonl", line: 1, level: "INFO", message: "Complete", context, component };
@@ -18,7 +24,35 @@ test("structured workflow ownership precedes legacy module inference", () => {
 test("search indexes structured error details and counts each event once", () => {
   const logs = [entry({ workflow: "podcasts", errorCategory: "NetworkError" }), entry({ workflow: "meetings" })];
   assert.equal(indexRuntimeLogs(logs)[0].search.includes("networkerror"), true);
-  assert.deepEqual(workflowCounts(logs), { all: 2, podcasts: 1, meetings: 1 });
+  assert.deepEqual(workflowCounts(indexRuntimeLogs(logs)), { all: 2, podcasts: 1, meetings: 1 });
+});
+
+test("one snapshot supports stable log identities, local date filtering and both sort orders", () => {
+  const warning = { ...entry(), level: "WARN", timestamp: "14.11.2026 10:52:01" };
+  const error = { ...entry(), level: "FATAL", timestamp: "2026-11-14T10:52:00" };
+  const events = [warning, warning, error, { ...entry(), timestampMs: 0, level: "err" }];
+  const rows = indexRuntimeLogs(events);
+  assert.equal(new Set(rows.map((row) => row.key)).size, 4);
+  assert.equal(rows[0].date, "2026-11-14");
+  assert.equal(rows[3].timestamp, 0);
+  assert.deepEqual(
+    rows.map((row) => row.level),
+    ["WARNING", "WARNING", "CRITICAL", "ERROR"],
+  );
+  assert.deepEqual(
+    orderRuntimeLogs(rows, true).map((row) => row.sequence),
+    [1, 0, 2, 3],
+  );
+  assert.deepEqual(
+    orderRuntimeLogs(rows, false).map((row) => row.sequence),
+    [3, 2, 0, 1],
+  );
+  assert.deepEqual(
+    rows.map((row) => row.key),
+    indexRuntimeLogs([entry(), ...events])
+      .slice(1)
+      .map((row) => row.key),
+  );
 });
 
 test("latencies keep the newest valid measurement for each exact stage", () => {

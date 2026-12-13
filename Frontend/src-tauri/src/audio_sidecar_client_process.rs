@@ -133,8 +133,13 @@ fn shutdown_request() -> Value {
     sidecar_request(&Uuid::new_v4().simple().to_string(), "shutdown", json!({}))
 }
 
-fn write_sidecar_json_line(stdin: &mut ChildStdin, value: &Value) -> Result<(), String> {
-    writeln!(stdin, "{value}").map_err(|err| format!("sidecar request write failed: {err}"))?;
+fn write_sidecar_json_line(stdin: &mut impl Write, value: &Value) -> Result<(), String> {
+    // Display writes a JSON value piecemeal. Assemble one packet before
+    // touching the unbuffered child pipe, including for every status poll.
+    let line = format!("{value}\n");
+    stdin
+        .write_all(line.as_bytes())
+        .map_err(|err| format!("sidecar request write failed: {err}"))?;
     stdin
         .flush()
         .map_err(|err| format!("sidecar stdin flush failed: {err}"))

@@ -4,11 +4,58 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from scripts.measure_recording_hot_path_baseline import (
+    BackendClient,
     build_summary,
     iteration_text_target_path,
 )
+from src.runtime.dictation_target import DictationTarget
+
+
+def test_baseline_start_binds_only_its_live_editor_without_recording_the_identity(monkeypatch):
+    client = BackendClient("http://127.0.0.1:8765", token="test")
+    request = Mock(return_value={"sessionId": "test"})
+    monkeypatch.setattr(client, "request_json", request)
+    capture = Mock(return_value=DictationTarget(44, 134_567_890_123_456_789, 8080))
+    monkeypatch.setattr("scripts.measure_recording_hot_path_baseline.capture_dictation_target", capture)
+    client.start_live_mic(None)
+    request.assert_called_once_with("POST", "/api/live-mic/start", {})
+    capture.assert_not_called()
+    request.reset_mock()
+    editor = Mock(pid=44, poll=Mock(return_value=None))
+    assert client.start_live_mic(editor) == {"sessionId": "test"}
+    request.assert_called_once_with(
+        "POST",
+        "/api/live-mic/start",
+        {
+            "dictationTarget": {
+                "processId": 44,
+                "processCreationTime100ns": 134_567_890_123_456_789,
+                "windowHandle": 8080,
+            }
+        },
+    )
+    request.reset_mock()
+    for pid, status in ((77, None), (44, 0)):
+        with pytest.raises(RuntimeError, match="not the active target"):
+            client.start_live_mic(Mock(pid=pid, poll=Mock(return_value=status)))
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize("base, token", [("http://127.0.0.1:8765", ""), ("https://example.invalid", "test")])
+def test_baseline_never_forwards_a_target_to_an_unauthenticated_or_remote_backend(monkeypatch, base, token):
+    client = BackendClient(base, token=token)
+    capture, request = Mock(), Mock()
+    monkeypatch.setattr("scripts.measure_recording_hot_path_baseline.capture_dictation_target", capture)
+    monkeypatch.setattr(client, "request_json", request)
+    with pytest.raises(RuntimeError, match="authenticated local backend"):
+        client.start_live_mic(Mock())
+    capture.assert_not_called()
+    request.assert_not_called()
 
 
 def test_recording_hot_path_baseline_script_validate_only_writes_artifact(tmp_path: Path):

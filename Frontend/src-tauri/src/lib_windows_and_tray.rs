@@ -13,7 +13,7 @@ fn ensure_or_create_main_window<R: Runtime>(app: &AppHandle<R>) -> Option<Webvie
         .min_inner_size(960.0, 640.0)
         .resizable(true)
         .visible(false)
-        .background_color(Color(0x20, 0x22, 0x25, 0xFF))
+        .background_color(Color(0x07, 0x11, 0x1D, 0xFF))
         .decorations(false)
         .shadow(false)
         .disable_drag_drop_handler()
@@ -414,20 +414,19 @@ fn is_shell_menu_item(item_id: &str) -> bool {
         item_id,
         MENU_ITEM_SHOW_WINDOW
             | MENU_ITEM_START_LIVE
-            | MENU_ITEM_YOUTUBE
-            | MENU_ITEM_FILE
-            | MENU_ITEM_SETTINGS
+            | MENU_ITEM_STOP_LIVE
             | MENU_ITEM_INSTALL_UPDATE
             | MENU_ITEM_RESTART_BACKEND
             | MENU_ITEM_REFRESH_RECENT
             | MENU_ITEM_QUIT
-    ) || item_id.starts_with(MENU_ITEM_COPY_TRANSCRIPT_PREFIX)
+    ) || TRAY_PAGES.iter().any(|page| page.menu_id == item_id)
+        || item_id.starts_with(MENU_ITEM_COPY_TRANSCRIPT_PREFIX)
 }
 
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
 fn build_native_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
-    recent: &[(String, String)],
+    recent: &[win32_tray_panel_render::TrayPanelRecentItem],
 ) -> tauri::Result<Menu<R>> {
     let locale = ui_locale_for_app(app);
     let status = tray_status_for_app(app);
@@ -460,16 +459,10 @@ fn build_native_tray_menu<R: Runtime>(
     } else {
         "No recent transcripts"
     };
-    let file_label = if is_de {
-        "Datei transkribieren"
-    } else {
-        "Transcribe file"
-    };
-    let settings_label = if is_de { "Einstellungen" } else { "Settings" };
     let update_label = if is_de {
-        "Update installieren"
+        "Update anzeigen"
     } else {
-        "Install update"
+        "View update"
     };
     let restart_label = if is_de {
         "Backend neu starten"
@@ -488,9 +481,13 @@ fn build_native_tray_menu<R: Runtime>(
     )?)?;
     menu.append(&MenuItem::with_id(
         app,
-        MENU_ITEM_START_LIVE,
+        if status.recording_active {
+            MENU_ITEM_STOP_LIVE
+        } else {
+            MENU_ITEM_START_LIVE
+        },
         live_label,
-        true,
+        status.recording_active || status.meeting_state.is_none(),
         None::<&str>,
     )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -505,9 +502,16 @@ fn build_native_tray_menu<R: Runtime>(
             None::<&str>,
         )?)?;
     } else {
-        for (id, label) in recent {
-            let item_id = format!("{MENU_ITEM_COPY_TRANSCRIPT_PREFIX}{id}");
-            recent_submenu.append(&MenuItem::with_id(app, item_id, label, true, None::<&str>)?)?;
+        for item in recent {
+            let item_id = format!("{MENU_ITEM_COPY_TRANSCRIPT_PREFIX}{}", item.id);
+            let label = item.label.replace('&', "&&");
+            recent_submenu.append(&MenuItem::with_id(
+                app,
+                item_id,
+                label,
+                item.available,
+                None::<&str>,
+            )?)?;
         }
     }
     recent_submenu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -521,33 +525,21 @@ fn build_native_tray_menu<R: Runtime>(
     menu.append(&recent_submenu)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
 
-    menu.append(&MenuItem::with_id(
-        app,
-        MENU_ITEM_YOUTUBE,
-        "YouTube",
-        true,
-        None::<&str>,
-    )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        MENU_ITEM_FILE,
-        file_label,
-        true,
-        None::<&str>,
-    )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        MENU_ITEM_SETTINGS,
-        settings_label,
-        true,
-        None::<&str>,
-    )?)?;
+    for page in TRAY_PAGES {
+        menu.append(&MenuItem::with_id(
+            app,
+            page.menu_id,
+            if is_de { page.label_de } else { page.label },
+            true,
+            None::<&str>,
+        )?)?;
+    }
     if status.update_available {
         menu.append(&MenuItem::with_id(
             app,
             MENU_ITEM_INSTALL_UPDATE,
             update_label,
-            true,
+            !status.recording_active && status.meeting_state.is_none(),
             None::<&str>,
         )?)?;
     }
@@ -569,76 +561,122 @@ fn build_native_tray_menu<R: Runtime>(
     Ok(menu)
 }
 
-fn fetch_recent_transcript_menu_entries(access: &BackendAccess) -> Vec<(String, String)> {
-    let Ok(value) = request_backend_json(access, "GET", "/api/transcripts/recent") else {
-        return Vec::new();
-    };
-    let Some(items) = value.get("items").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
+fn fetch_recent_transcript_menu_entries(
+    access: &BackendAccess,
+    german: bool,
+) -> Option<Vec<win32_tray_panel_render::TrayPanelRecentItem>> {
+    let value = request_backend_json(access, "GET", "/api/transcripts/recent").ok()?;
+    recent_menu_entries(&value, german)
+}
+
+fn recent_menu_entries(
+    value: &Value,
+    german: bool,
+) -> Option<Vec<win32_tray_panel_render::TrayPanelRecentItem>> {
+    use win32_tray_panel_render::TrayPanelRecentItem;
+    let items = value.get("items")?.as_array()?;
+    let mut entries: Vec<TrayPanelRecentItem> = Vec::new();
     for item in items {
-        let status = value_string(item, "status");
-        if !status.eq_ignore_ascii_case("completed") {
+        if !value_string(item, "status").eq_ignore_ascii_case("completed") {
             continue;
         }
         let id = value_string(item, "id");
-        if !is_safe_transcript_id(&id) {
+        if !is_safe_transcript_id(&id) || entries.iter().any(|entry| entry.id == id) {
             continue;
         }
-        let preview = value_string(item, "preview");
-        let title = value_string(item, "title");
-        let raw_label = if !preview.trim().is_empty() {
-            preview
-        } else if !title.trim().is_empty() {
-            title
+        let preview = truncate_menu_label(&value_string(item, "preview"), 72);
+        let unavailable = item.get("contentUnavailable").and_then(Value::as_bool) == Some(true);
+        let available = !unavailable
+            && item
+                .get("contentAvailable")
+                .and_then(Value::as_bool)
+                .unwrap_or(!preview.is_empty());
+        let label = if unavailable {
+            if german {
+                "Transkript nicht verfügbar"
+            } else {
+                "Transcript unavailable"
+            }
+            .to_owned()
+        } else if !available {
+            if german {
+                "Leeres Transkript"
+            } else {
+                "Empty transcript"
+            }
+            .to_owned()
+        } else if preview.is_empty() {
+            if german { "Transkript" } else { "Transcript" }.to_owned()
         } else {
-            id.clone()
+            preview
         };
-        entries.push((id, truncate_menu_label(&raw_label, 52)));
-        if entries.len() >= TRAY_RECENT_TRANSCRIPT_LIMIT {
+        let kind = match value_string(item, "type").as_str() {
+            "mic" => {
+                if german {
+                    "Mikrofon"
+                } else {
+                    "Mic"
+                }
+            }
+            "file" => {
+                if german {
+                    "Datei"
+                } else {
+                    "File"
+                }
+            }
+            "youtube" => "YouTube",
+            "podcast" => "Podcast",
+            "meeting" => "Meeting",
+            _ => "",
+        };
+        let date = truncate_menu_label(&value_string(item, "date"), 24);
+        let duration = truncate_menu_label(&value_string(item, "duration"), 12);
+        let detail = [kind, date.as_str(), duration.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        entries.push(TrayPanelRecentItem {
+            id,
+            label,
+            detail,
+            available,
+        });
+        if entries.len() == TRAY_RECENT_TRANSCRIPT_LIMIT {
             break;
         }
     }
-    entries
+    Some(entries)
 }
 
 fn truncate_menu_label(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= max_chars {
-        return collapsed;
+    // Match the WebView's bounded plain-text previews. Direction overrides,
+    // menu shortcuts and NULs must not change how a transcript is presented.
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .chars().filter(|ch| !ch.is_control() && !matches!(*ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        .take(max_chars+1).collect();
+    if clean.chars().count() > max_chars {
+        let mut label: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        label.push('…');
+        label
+    } else {
+        clean.trim().to_owned()
     }
-    let mut out = collapsed
-        .chars()
-        .take(max_chars.saturating_sub(3))
-        .collect::<String>();
-    out.push_str("...");
-    out
-}
-
-#[cfg(all(not(test), windows))]
-static TRAY_RECENT_CACHE: OnceLock<Mutex<Vec<win32_tray_panel::TrayPanelRecentItem>>> =
-    OnceLock::new();
-
-#[cfg(all(not(test), windows))]
-fn cached_tray_recent_items() -> Vec<win32_tray_panel::TrayPanelRecentItem> {
-    let lock = TRAY_RECENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    lock_unpoisoned(lock).clone()
 }
 
 #[cfg(all(not(test), windows))]
 fn refresh_tray_recent_cache_for_app<R: Runtime>(app: &AppHandle<R>) {
-    let entries = app
-        .try_state::<BackendManager>()
-        .map(|manager| fetch_recent_transcript_menu_entries(&manager.access()))
-        .unwrap_or_default();
-    let items: Vec<win32_tray_panel::TrayPanelRecentItem> = entries
-        .into_iter()
-        .map(|(id, label)| win32_tray_panel::TrayPanelRecentItem { id, label })
-        .collect();
-    let lock = TRAY_RECENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    *lock_unpoisoned(lock) = items.clone();
-    win32_tray_panel::update_recent(items);
+    let Some(request) = win32_tray_panel::begin_recent_refresh() else {
+        return;
+    };
+    let entries = app.try_state::<BackendManager>().and_then(|manager| {
+        fetch_recent_transcript_menu_entries(
+            &manager.access(),
+            ui_locale_for_app(app) == UiLocale::De,
+        )
+    });
+    win32_tray_panel::finish_recent_refresh(request, entries);
 }
 
 #[cfg(all(not(test), windows))]
@@ -661,14 +699,13 @@ fn build_tray_panel_model<R: Runtime>(app: &AppHandle<R>) -> win32_tray_panel::T
         app_version,
         recording_active: status.recording_active,
         recording_mode: status.recording_mode,
+        meeting_state: status.meeting_state,
         update_available: status.update_available,
         update_version: status.update_version,
-        checking_updates: false,
-        update_check_message: String::new(),
+        update_installing: status.update_installing,
         recording_shortcut,
         meeting_shortcut,
-        recent: cached_tray_recent_items(),
-        copied_id: None,
+        ..Default::default()
     }
 }
 
@@ -734,7 +771,7 @@ fn check_for_updates_from_tray<R: Runtime>(app: &AppHandle<R>) {
 
 #[cfg(any(test, not(windows)))]
 fn check_for_updates_from_tray<R: Runtime>(app: &AppHandle<R>) {
-    let _ = show_main_window_path(app, "/settings");
+    let _ = show_main_window_path(app, UPDATES_SETTINGS_PATH);
 }
 
 #[cfg(all(not(test), windows))]
@@ -757,7 +794,12 @@ fn refresh_tray_menu_for_app<R: Runtime>(app: &AppHandle<R>, reason: &str) {
     };
     let recent = if matches!(reason, "backend ready" | "manual refresh") {
         app.try_state::<BackendManager>()
-            .map(|manager| fetch_recent_transcript_menu_entries(&manager.access()))
+            .and_then(|manager| {
+                fetch_recent_transcript_menu_entries(
+                    &manager.access(),
+                    ui_locale_for_app(app) == UiLocale::De,
+                )
+            })
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -1060,7 +1102,7 @@ fn apply_desktop_window_icon_to_window<R: Runtime>(window: &WebviewWindow<R>, re
 }
 
 fn tray_icon_kind(status: &TrayStatus) -> TrayIconKind {
-    if status.recording_active {
+    if status.recording_active || status.meeting_state == Some(TrayMeetingState::Recording) {
         return TrayIconKind::Recording;
     }
     if status.update_available || status.update_installing {
@@ -1070,11 +1112,31 @@ fn tray_icon_kind(status: &TrayStatus) -> TrayIconKind {
 }
 
 fn tray_tooltip(status: &TrayStatus, locale: UiLocale) -> String {
+    if status.recording_mode == "cleanup" {
+        return match locale {
+            UiLocale::De => "Scriber · Mikrofonstopp wiederholen",
+            UiLocale::En => "Scriber · Retry stopping the microphone",
+        }
+        .to_string();
+    }
     if status.recording_active {
         return match locale {
             UiLocale::De => "Scriber nimmt auf".to_string(),
             UiLocale::En => "Scriber is recording".to_string(),
         };
+    }
+    if let Some(meeting) = status.meeting_state {
+        return match (meeting, locale) {
+            (TrayMeetingState::Starting, UiLocale::De) => "Scriber startet das Meeting",
+            (TrayMeetingState::Starting, UiLocale::En) => "Scriber is starting the meeting",
+            (TrayMeetingState::Recording, UiLocale::De) => "Scriber zeichnet das Meeting auf",
+            (TrayMeetingState::Recording, UiLocale::En) => "Scriber is recording the meeting",
+            (TrayMeetingState::Paused, UiLocale::De) => "Scriber · Meeting pausiert",
+            (TrayMeetingState::Paused, UiLocale::En) => "Scriber · Meeting paused",
+            (TrayMeetingState::Processing, UiLocale::De) => "Scriber verarbeitet das Meeting",
+            (TrayMeetingState::Processing, UiLocale::En) => "Scriber is processing the meeting",
+        }
+        .to_string();
     }
     if status.update_installing {
         return match locale {
@@ -1162,15 +1224,11 @@ pub(crate) fn sync_tray_recording_from_overlay<R: Runtime>(
         _ => (false, "idle"),
     };
     let app = app.clone();
-    let tray_mode = tray_mode.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         if revision != 0 && LAST_SYNCED_OVERLAY_REV.load(Ordering::Acquire) > revision {
             return;
         }
-        update_tray_status_for_app(&app, |state| {
-            state.recording_active = active;
-            state.recording_mode = tray_mode;
-        });
+        update_tray_status_for_app(&app, |state| state.apply_overlay_status(active, tray_mode));
     });
 }
 

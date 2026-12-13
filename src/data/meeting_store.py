@@ -145,6 +145,13 @@ class MeetingStore(
             raise MeetingNotFound(meeting_id)
         return self._meeting(row)
 
+    def state(self, meeting_id: str) -> str:
+        """Read only the lifecycle state for the recurring recording watchdog."""
+        row = db._get_connection().execute("SELECT state FROM meetings WHERE id=?", (meeting_id,)).fetchone()
+        if row is None:
+            raise MeetingNotFound(meeting_id)
+        return str(row[0])
+
     def rename(self, meeting_id: str, title: str) -> dict[str, Any]:
         normalized = " ".join(str(title or "").split())
         if not normalized or len(normalized) > 500:

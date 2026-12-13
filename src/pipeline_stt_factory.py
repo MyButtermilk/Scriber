@@ -13,6 +13,7 @@ from pipecat.frames.frames import EndFrame
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
 
+from src import cohere_model as cohere
 from src.config import Config
 from src.core.provider_audio_formats import (
     SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
@@ -44,6 +45,9 @@ def _pl() -> Any:
 
 class _ScriberPipelineSttFactoryMixin:
     """Builds Pipecat/async STT service instances for all supported transcription providers."""
+
+    # Retain only the ID for stop budgets and diagnostics, never the large session.
+    onnx_model_name: str | None = None
 
     def stt_runtime_configuration(self) -> dict[str, Any]:
         """Return the effective, credential-free STT route for diagnostics."""
@@ -93,7 +97,7 @@ class _ScriberPipelineSttFactoryMixin:
             "modulate_async": configured_models["modulate-async"],
             "meta_stt": configured_models["meta-realtime"],
             "meta_stt_async": configured_models["meta-async"],
-            "onnx_local": configured_models["onnx_local"],
+            "onnx_local": self.onnx_model_name or configured_models["onnx_local"],
         }
         modes: dict[str, str] = {
             "soniox": "batch" if soniox_async else "realtime",
@@ -967,24 +971,17 @@ class _ScriberPipelineSttFactoryMixin:
         elif self.service_name == "onnx_local":
             from src.onnx_local_service import OnnxLocalBufferedSTTService
 
-            if for_file:
-                return OnnxLocalBufferedSTTService(
-                    model_name=self._execution_model(Config.ONNX_MODEL),
-                    language=self._execution_language(),
-                    quantization=Config.ONNX_QUANTIZATION,
-                    sample_rate=Config.SAMPLE_RATE,
-                    channels=Config.CHANNELS,
-                    # Keep file chunks within the duration exercised by the
-                    # local model. Each full chunk emits a final frame and the
-                    # terminal frame flushes the remainder.
-                    max_buffer_secs=30,
-                )
+            model_name = self.onnx_model_name or self._execution_model(Config.ONNX_MODEL)
+            self.onnx_model_name = model_name
+            # A resumed job retains its frozen model even if the user switched
+            # between Q4 and a different format while it was waiting.
             return OnnxLocalBufferedSTTService(
-                model_name=Config.ONNX_MODEL,
-                language=Config.LANGUAGE,
-                quantization=Config.ONNX_QUANTIZATION,
+                model_name=model_name,
+                language=self._execution_language() if for_file else Config.LANGUAGE,
+                quantization=cohere.default_quantization(model_name, Config.ONNX_QUANTIZATION),
                 sample_rate=Config.SAMPLE_RATE,
                 channels=Config.CHANNELS,
+                max_buffer_secs=30 if for_file else 300,
             )
 
         else:

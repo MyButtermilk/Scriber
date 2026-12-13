@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 122" fill="none">
+  <defs>
+    <linearGradient id="track">
+      <stop stop-color="#75b8ed" stop-opacity="0"/>
+      <stop offset=".31" stop-color="#75b8ed" stop-opacity=".85"/>
+      <stop offset=".67" stop-color="#b6dfff" stop-opacity=".72"/>
+      <stop offset="1" stop-color="#77ace2" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="input">
+      <stop stop-color="#b5cbe0" stop-opacity="0"/>
+      <stop offset=".35" stop-color="#b5cbe0"/>
+      <stop offset=".7" stop-color="#e6f6ff" stop-opacity=".62"/>
+      <stop offset="1" stop-color="#e6f6ff" stop-opacity="0"/>
+    </linearGradient>
+    <path id="a" d="M0 67C111 67 106 18 174 18S261 92 324 92C391 92 398 26 540 26"/>
+    <path id="b" d="M0 34C122 34 134 107 203 107C266 107 276 31 353 31C415 31 435 83 540 83"/>
+  </defs>
+  <g stroke="url(#track)">
+    <use href="#a" opacity=".8"/>
+    <use href="#a" y="6" opacity=".56"/>
+    <use href="#a" y="12" opacity=".38"/>
+    <use href="#a" y="18" opacity=".24"/>
+    <use href="#a" y="24" opacity=".12"/>
+  </g>
+  <g stroke="url(#input)">
+    <use href="#b" opacity=".75"/>
+    <use href="#b" y="-6" opacity=".55"/>
+    <use href="#b" y="-12" opacity=".36"/>
+    <use href="#b" y="-18" opacity=".23"/>
+    <use href="#b" y="-24" opacity=".13"/>
+  </g>
+  <g fill="#ffb652">
+    <circle cx="174" cy="18" r="3.5"/>
+    <circle cx="174" cy="18" r="9" opacity=".1"/>
+    <circle cx="324" cy="92" r="2.5"/>
+  </g>
+  <circle cx="353" cy="31" r="3" fill="#e9f4fa"/>
+</svg>

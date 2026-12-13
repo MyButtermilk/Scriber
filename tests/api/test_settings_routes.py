@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
@@ -16,7 +20,7 @@ class _StubController:
         self.received: list[dict] = []
         self.update_error: Exception | None = None
 
-    def get_settings(self) -> dict[str, Any]:
+    async def settings_snapshot(self) -> dict[str, Any]:
         return {"language": "de"}
 
     async def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -38,9 +42,111 @@ async def _client(controller: _StubController) -> TestClient:
 async def test_get_returns_the_controller_snapshot():
     client = await _client(_StubController())
     try:
-        assert await (await client.get("/api/settings")).json() == {"language": "de"}
+        response = await client.get("/api/settings")
+        assert response.headers["Cache-Control"] == "no-store"
+        assert await response.json() == {"language": "de"}
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", ["before_engine_change", "before_key_change"])
+async def test_reconciliation_get_waits_for_the_entire_cloud_switch(monkeypatch, tmp_path, pause):
+    """The client has no PUT acknowledgement when it requests the runtime settings again."""
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_POST_PROCESSING_ENGINE", "local")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    from src import config, web_api
+    from src.runtime import diagnostic_preferences
+
+    monkeypatch.setattr(config, "_json_settings", {})
+    monkeypatch.setattr(config.Config, "POST_PROCESSING_ENGINE", "local")
+    monkeypatch.setattr(config.Config, "OPENROUTER_API_KEY", "")
+    loop = asyncio.get_running_loop()
+    paused = asyncio.Event()
+    release = threading.Event()
+    read_attempted = asyncio.Event()
+    snapshots = []
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                read_attempted.set()
+            return await super().acquire()
+
+    def pause_update(*_args):
+        loop.call_soon_threadsafe(paused.set)
+        assert release.wait(5)
+
+    async def unload():
+        if pause == "before_engine_change":
+            await asyncio.to_thread(pause_update)
+
+    def snapshot():
+        assert threading.current_thread() is not threading.main_thread()
+        snapshots.append(config.Config.POST_PROCESSING_ENGINE)
+        loop.call_soon_threadsafe(read_attempted.set)
+        return {
+            "postProcessingEngine": config.Config.POST_PROCESSING_ENGINE,
+            "apiKeys": {"openrouter": config.Config.OPENROUTER_API_KEY},
+        }
+
+    # Exercise the production update and its actual suspension points without
+    # constructing device, provider, database or settings persistence services.
+    controller = object.__new__(web_api.ScriberWebController)
+    controller._settings_update_lock = ObservedLock()
+    controller._local_polisher = SimpleNamespace(unload=unload)
+    controller._local_polishing_prewarm_tasks = {}
+    controller._local_polishing_model_snapshot = Mock(return_value=None)
+    controller._schedule_settings_persist = Mock()
+    controller.broadcast = AsyncMock()
+    controller.get_settings = snapshot
+    payload = {"postProcessingEngine": "cloud", "apiKeys": {"openrouter": " synthetic "}}
+    if pause == "before_key_change":
+        monkeypatch.setattr(diagnostic_preferences, "apply_diagnostic_logging_preference", pause_update)
+        payload["diagnosticLoggingEnabled"] = False
+
+    app = web.Application()
+    register_settings_routes(app, controller=controller)
+    async with TestClient(TestServer(app)) as client, asyncio.timeout(10):
+        write = asyncio.create_task(client.put("/api/settings", json=payload))
+        try:
+            await paused.wait()
+            expected_engine = "local" if pause == "before_engine_change" else "cloud"
+            assert expected_engine == config.Config.POST_PROCESSING_ENGINE
+            assert config.Config.OPENROUTER_API_KEY == ""
+            read = asyncio.create_task(client.get("/api/settings"))
+            await read_attempted.wait()
+            assert snapshots == []
+        finally:
+            release.set()
+            response = await write
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        # Ignore the PUT result and reconcile only from the GET.
+        response.release()
+        assert await (await read).json() == {"postProcessingEngine": "cloud", "apiKeys": {"openrouter": "synthetic"}}
+        assert snapshots == ["cloud", "cloud"]
+        controller._schedule_settings_persist.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconciliation_does_not_release_the_writers_lock():
+    from src.web_api import ScriberWebController
+
+    controller = object.__new__(ScriberWebController)
+    controller._settings_update_lock = asyncio.Lock()
+    controller.get_settings = Mock(return_value={"postProcessingEngine": "cloud"})
+    async with controller._settings_update_lock:
+        waiting = asyncio.create_task(controller.settings_snapshot())
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert controller._settings_update_lock.locked()
+        controller.get_settings.assert_not_called()
+    assert await asyncio.wait_for(controller.settings_snapshot(), timeout=5) == {"postProcessingEngine": "cloud"}
 
 
 @pytest.mark.asyncio
@@ -102,5 +208,5 @@ def test_controller_adapter_matches_the_settings_port(assert_protocol_contract):
     assert_protocol_contract(
         SettingsControllerPort,
         ScriberWebController,
-        methods={"get_settings", "update_settings"},
+        methods={"settings_snapshot", "update_settings"},
     )

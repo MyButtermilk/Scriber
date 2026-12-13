@@ -5,18 +5,29 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sys
-from collections.abc import Awaitable, Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, TypedDict
 from uuid import uuid4
 
-from src.api.file_transcription_routes import FileUploadPlan
+from src.api.file_transcription_routes import FileProviderUnavailable, FileUploadPlan
 from src.api.upload_policy import file_upload_limits
 from src.audio_prepare import PreparedProviderAudio
 from src.core.error_diagnostics import exception_diagnostics
 from src.core.error_taxonomy import ErrorCategory, classify_error_message
-from src.core.provider_errors import ProviderTransportError
-from src.data.job_store import JobType
+from src.core.media_progress import (
+    MediaPhase,
+    MediaProgress,
+    MediaUnit,
+    PartProgressCallback,
+    estimate_transcription_seconds,
+)
+from src.core.provider_errors import OnnxModelMissing, ProviderTransportError
+from src.core.ws_contracts import transcript_progress_event
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportAdmissionPending, ImportSource
+from src.data.job_store import JobStore, JobType
 from src.data.transcript_artifact_store import (
     ArtifactConflict,
     ArtifactInputDraft,
@@ -26,6 +37,7 @@ from src.data.transcript_artifact_store import (
     SourceAssetState,
     StageUnit,
 )
+from src.data.transcription_part_store import DurableTranscriptionCheckpoint, TranscriptionPartOutcomeUnknown
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.provider_http import ProviderRequestAcceptanceUnknown
 from src.transcript_artifacts import (
@@ -46,12 +58,181 @@ class _ProviderTranscript(TypedDict):
     evidence: dict[str, Any]
 
 
+_PROVIDER_STEPS: tuple[tuple[str, MediaPhase, str], ...] = (
+    ("Preparing", "preparing", "preparing"),
+    ("Loading model", "preparing", "preparing"),
+    ("Uploading", "uploading", "uploading"),
+    ("Processing", "transcribing", "provider_processing"),
+    ("Transcribing", "transcribing", "transcribing"),
+    ("Retrieving", "transcribing", "retrieving"),
+    ("Complete", "finalizing", "provider_completed"),
+    ("Waiting before retrying", "retrying", ""),
+)
+
+
 def _wa() -> Any:
     return sys.modules["src.web_api"]
 
 
+_IMPORT_SETTLE_DELAYS = (0.0, 0.02, 0.05, 0.1, 0.2, 0.4)
+
+
+async def _check_settled_import(store: JobStore, operation: Callable[..., None]) -> None:
+    lookup = store.separate_import_lookup(_wa().db._DB_PATH)
+    if lookup is not None:
+        operation = partial(operation, job_lookup=lookup)
+    # Independent controllers do not share the resume lock. Only retry a
+    # provisional Queued parent, after its SQLite transaction has unwound.
+    for delay in _IMPORT_SETTLE_DELAYS:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            await asyncio.to_thread(operation)
+            return
+        except ImportAdmissionPending:
+            continue
+    raise DuplicateCheckUnavailable()
+
+
 class _WebApiFileMediaMixin:
     """Canonical transcript artifact leases/commits and file upload/transcription runners."""
+
+    def _publish_media_progress(
+        self,
+        rec: TranscriptRecord,
+        phase: MediaPhase,
+        *,
+        unit: MediaUnit | None = None,
+        completed: int | None = None,
+        total: int | None = None,
+        eta_seconds: int | None = None,
+    ) -> None:
+        """Publish a changed measurement without touching history, SQLite or provider ownership."""
+        if not rec.media_progress_active:
+            return
+        try:
+            sample = rec._media_progress.update(
+                phase, unit=unit, completed=completed, total=total, eta_seconds=eta_seconds
+            )
+            if sample and getattr(self, "_client_count", 0):
+                self._enqueue_control_broadcast(
+                    transcript_progress_event(transcript_id=rec.id, transcript_type=rec.type, progress=sample)
+                )
+        except Exception as exc:
+            _wa().logger.debug("Skipping media progress update: {}", type(exc).__name__)
+
+    async def _estimate_media_transcription(
+        self,
+        rec: TranscriptRecord,
+        progress: MediaProgress,
+        route: FrozenTranscriptionRoute,
+        duration_seconds: float,
+        started: float,
+    ) -> None:
+        """Optional, detached lookup. Never delay a job or reuse a previous attempt's estimate."""
+
+        def estimate() -> float | None:
+            timings = self._transcript_artifacts.recent_file_timings(route.snapshot_draft())
+            return estimate_transcription_seconds(
+                duration_seconds,
+                ((_wa()._resolved_media_duration_seconds(None, label), elapsed) for label, elapsed in timings),
+            )
+
+        try:
+            async with asyncio.timeout(0.25):
+                expected = await asyncio.to_thread(estimate)
+        except Exception:
+            return
+        sample = progress.sample
+        if (
+            expected is None
+            or rec._media_progress is not progress
+            or not rec.media_progress_active
+            or sample is None
+            or sample.phase not in ("transcribing", "uploading", "preparing")
+            or sample.completed
+        ):
+            return
+        progress.estimated_finish = started + expected
+        if sample.phase == "transcribing":
+            self._publish_media_progress(
+                rec, "transcribing", unit=sample.unit, completed=sample.completed, total=sample.total
+            )
+
+    def _media_provider_callbacks(
+        self, rec: TranscriptRecord, route: FrozenTranscriptionRoute, duration_seconds: float, attempt: AttemptRecord
+    ) -> tuple[Callable[[str], None], PartProgressCallback]:
+        """Share legacy labels and structured, attempt-scoped measurements across both media workflows."""
+        progress = rec._media_progress
+        if rec.media_progress_active:
+            rec.step = "Transcribing..."
+            rec.updated_at = _wa().datetime.now().isoformat()
+            self._publish_media_progress(rec, "transcribing")
+            if duration_seconds > 0 and getattr(attempt, "attempt_number", None) == 1:
+                self._spawn_detached(
+                    self._estimate_media_transcription(rec, progress, route, duration_seconds, time.monotonic()),
+                    name="media_transcription_estimate",
+                )
+        stages: set[str] = set()
+        last_parts: tuple[int, int] | None = None
+
+        def active() -> bool:
+            return (
+                rec._media_progress is progress
+                and rec.media_progress_active
+                and (progress.sample is None or progress.sample.phase not in ("finalizing", "speakers"))
+            )
+
+        def apply_step(step: str) -> None:
+            if not active() or not isinstance(step, str) or not step:
+                return
+            rec.step = step
+            rec.updated_at = _wa().datetime.now().isoformat()
+            for prefix, phase, stage in _PROVIDER_STEPS:
+                if not step.startswith(prefix):
+                    continue
+                if phase == "transcribing" and last_parts:
+                    # Preserve the measured count through a provider's internal backoff.
+                    # Repeated labels must not erase a fresh part ETA.
+                    if progress.sample is None or progress.sample.unit != "parts":
+                        self._publish_media_progress(
+                            rec, phase, unit="parts", completed=last_parts[0], total=last_parts[1]
+                        )
+                else:
+                    self._publish_media_progress(rec, phase)
+                if rec.type == "file" and stage and stage not in stages:
+                    stages.add(stage)
+                    self._emit_workflow_event(
+                        message="File transcription progress",
+                        event="file.progress",
+                        workflow="file",
+                        stage=stage,
+                        record=rec,
+                        provider=route.provider,
+                        outcome="progress",
+                    )
+                break
+
+        def on_progress(step: str) -> None:
+            # Some local providers call back from their worker thread.
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is self._loop:
+                apply_step(step)
+            elif not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(apply_step, step)
+
+        def on_parts(completed: int, total: int, eta: int | None) -> None:
+            nonlocal last_parts
+            if active():
+                last_parts = completed, total
+                self._publish_media_progress(
+                    rec, "transcribing", unit="parts", completed=completed, total=total, eta_seconds=eta
+                )
+
+        return on_progress, on_parts
 
     def _begin_transcript_artifact(
         self,
@@ -152,16 +333,30 @@ class _WebApiFileMediaMixin:
             raise pending_cancel
         return result
 
-    async def _ensure_artifact_transcript_row(self, rec: TranscriptRecord) -> None:
+    async def check_import_duplicate(self, source: ImportSource) -> None:
+        """Check the durable history without warming the provider or loading transcript text."""
+        await _check_settled_import(self._job_store, partial(_wa().db.check_import_duplicate, source))
+
+    async def _ensure_artifact_transcript_row(
+        self, rec: TranscriptRecord, *, import_source: ImportSource | None = None
+    ) -> None:
         """Persist the FK parent before an artifact attempt can be scheduled."""
         last_error: Exception | None = None
         for delay in _wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS:
             if delay:
                 await asyncio.sleep(delay)
             try:
-                await asyncio.to_thread(_wa().db.save_transcript, rec.to_public(include_content=True))
+                snapshot = rec.to_public(include_content=True)
+                if import_source is None:
+                    await asyncio.to_thread(_wa().db.save_transcript, snapshot)
+                else:
+                    await _check_settled_import(
+                        self._job_store, partial(_wa().db.save_transcript, snapshot, import_source=import_source)
+                    )
                 rec._persistence_failed = False
                 return
+            except DuplicateImport, DuplicateCheckUnavailable:
+                raise
             except Exception as exc:
                 last_error = exc
         rec._persistence_failed = True
@@ -492,12 +687,51 @@ class _WebApiFileMediaMixin:
             **kwargs,
         )
 
+    async def _source_asset_registration(
+        self,
+        rec: TranscriptRecord,
+        path: Path,
+        route: FrozenTranscriptionRoute,
+        *,
+        asset_kind: str,
+    ) -> Callable[[DurableTranscriptionCheckpoint | None], Awaitable[str]]:
+        """Bind the asset to the fresh checkpoint read of the job source.
+
+        A failed setup still needs an asset for the two-phase source purge. Routes
+        without a checkpoint keep their original, immediate registration.
+        """
+        asset_id: str | None = None
+
+        async def register(checkpoint: DurableTranscriptionCheckpoint | None) -> str:
+            nonlocal asset_id
+            if asset_id is None:
+                asset_id = ""  # Do not retry a failed registration during cleanup.
+                asset_id = await self._register_transcript_source_asset(
+                    rec, path, asset_kind=asset_kind, checkpoint=checkpoint
+                )
+            return asset_id
+
+        if not self._file_checkpoint_job_id(rec, route):
+            await register(None)
+        return register
+
+    @staticmethod
+    async def _finish_pending_source_asset(
+        register: Callable[[DurableTranscriptionCheckpoint | None], Awaitable[str]],
+    ) -> None:
+        """Preserve the original setup failure and allow normal source cleanup to run."""
+        try:
+            await register(None)
+        except Exception as exc:
+            _wa().logger.warning("Source asset registration during cleanup failed ({})", type(exc).__name__)
+
     async def _register_transcript_source_asset(
         self,
         rec: TranscriptRecord,
         path: Path,
         *,
         asset_kind: str,
+        checkpoint: DurableTranscriptionCheckpoint | None = None,
     ) -> str:
         resolved = path.resolve()
         try:
@@ -518,7 +752,12 @@ class _WebApiFileMediaMixin:
                     byte_count += len(chunk)
             return digest.hexdigest(), byte_count
 
-        digest, byte_count = await asyncio.to_thread(digest_file)
+        if checkpoint is None:
+            digest, byte_count = await to_thread_cancellation_barrier(digest_file)
+        else:
+            if checkpoint.source_path != str(resolved) or checkpoint.job_id != self._job_ids_by_transcript.get(rec.id):
+                raise TranscriptPersistenceError("Transcription source changed before asset registration")
+            digest, byte_count = checkpoint.source_digest, resolved.stat().st_size
         asset = self._transcript_artifacts.add_source_asset(
             transcript_id=rec.id,
             source_track="mix",
@@ -555,8 +794,17 @@ class _WebApiFileMediaMixin:
     def plan_file_upload(self, *, source_is_video: bool) -> FileUploadPlan:
         """Select one provider route and every byte limit used by this upload."""
 
-        provider = self._select_available_provider()
-        _wa()._validate_provider_ready(provider)
+        provider = None
+        try:
+            provider = self._select_available_provider()
+            _wa()._validate_provider_ready(provider)
+        except RuntimeError as exc:
+            # An explicit duplicate check can still read the original bytes
+            # under the selected provider's raw limit (the default if none).
+            limits = file_upload_limits(provider, source_is_video=source_is_video)
+            raise FileProviderUnavailable(
+                ingest=limits.ingest, missing_onnx_model=isinstance(exc, OnnxModelMissing)
+            ) from exc
         route = self._freeze_background_provider_route(
             workload="file",
             provider=provider,
@@ -601,6 +849,7 @@ class _WebApiFileMediaMixin:
         *,
         plan: FileUploadPlan,
         transcript_id: str | None = None,
+        import_source: ImportSource | None = None,
     ) -> TranscriptRecord:
         """Adopt an upload and bind it atomically to one durable queued job.
 
@@ -648,15 +897,8 @@ class _WebApiFileMediaMixin:
 
         async def release_unenqueued_source() -> None:
             await self._cleanup_owned_file_source(file_path, reason="enqueue_failed")
-            if rec is None:
-                return
-            try:
-                await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
-            except Exception:
-                _wa().logger.exception(
-                    "Failed to remove transcript parent for unqueued file job {}",
-                    rec.id,
-                )
+            if rec is not None:
+                await self._rollback_unqueued_parent(rec)
 
         try:
             if not file_path.exists():
@@ -702,7 +944,9 @@ class _WebApiFileMediaMixin:
 
             async with self._resume_jobs_lock:
                 try:
-                    _, pending_cancel = await await_with_delayed_cancellation(self._ensure_artifact_transcript_row(rec))
+                    _, pending_cancel = await await_with_delayed_cancellation(
+                        self._ensure_artifact_transcript_row(rec, import_source=import_source)
+                    )
                     if pending_cancel is not None:
                         raise pending_cancel
 
@@ -823,6 +1067,10 @@ class _WebApiFileMediaMixin:
         fence_persisted: bool,
         error: Exception,
     ) -> None:
+        # A previous attempt can still own an in-flight part even when the
+        # current worker has not sent any data.
+        if isinstance(error, TranscriptionPartOutcomeUnknown):
+            return
         if not getattr(pipeline, "_provider_request_started", False):
             if fence_persisted:
                 await self._mark_job_provider_request_safe_to_retry(rec, provider=provider)
@@ -875,6 +1123,7 @@ class _WebApiFileMediaMixin:
             pipeline=pipeline,
             audio_path=audio_path,
         )
+        self._publish_media_progress(rec, "finalizing")
         if local_segments:
             units = stage_units_from_local_segments(local_segments)
             stage = {
@@ -965,9 +1214,15 @@ class _WebApiFileMediaMixin:
             duration_seconds=duration_seconds,
             workflow_label="file",
         )
-        source_asset_id = await self._register_transcript_source_asset(rec, file_path, asset_kind="uploaded_audio")
-        attempt, owner, recovery = await self._begin_transcript_artifact_async(rec, route)
+        register_source = await self._source_asset_registration(rec, file_path, route, asset_kind="uploaded_audio")
+        try:
+            attempt, owner, recovery = await self._begin_transcript_artifact_async(rec, route)
+        except Exception, asyncio.CancelledError:
+            await self._finish_pending_source_asset(register_source)
+            raise
         if recovery is not None:
+            source_asset_id = await register_source(None)
+            self._publish_media_progress(rec, "finalizing")
             content = await self._commit_transcript_artifact_async(
                 rec,
                 attempt=attempt,
@@ -990,54 +1245,18 @@ class _WebApiFileMediaMixin:
                 return
             rec.append_final_text(text)
 
-        progress_stages: set[str] = set()
-
-        def on_progress(step: str) -> None:
-            rec.step = step
-            rec.updated_at = _wa().datetime.now().isoformat()
-            # Provider callbacks may contain dynamic text. Emit only bounded,
-            # recognized stage names once per attempt; never each poll/frame.
-            stage = next(
-                (
-                    value
-                    for prefix, value in (
-                        ("Preparing", "preparing"),
-                        ("Uploading", "uploading"),
-                        ("Processing", "provider_processing"),
-                        ("Retrieving", "retrieving"),
-                        ("Transcribing", "transcribing"),
-                        ("Completed", "provider_completed"),
-                    )
-                    if step.startswith(prefix)
-                ),
-                None,
-            )
-            if stage is not None and stage not in progress_stages:
-                progress_stages.add(stage)
-                self._emit_workflow_event(
-                    message="File transcription progress",
-                    event="file.progress",
-                    workflow="file",
-                    stage=stage,
-                    record=rec,
-                    provider=provider,
-                    outcome="progress",
-                )
-            self._spawn_detached_threadsafe(
-                lambda: self._broadcast_history_updated(record=rec, reason="progress"),
-                name="file_transcription_progress_broadcast",
-            )
-
         pipeline: Any | None = None
         provider_request_fence_persisted = False
         provider_started = _wa().time.monotonic()
         try:
+            on_progress, on_part_progress = self._media_provider_callbacks(rec, route, duration_seconds, attempt)
             pipeline = await _wa()._create_scriber_pipeline_off_loop(
                 service_name=provider,
                 on_status_change=None,
                 on_audio_level=None,
                 on_transcription=on_transcription,
                 on_progress=on_progress,
+                on_part_progress=on_part_progress,
                 enable_speaker_diarization=True,
                 execution_route=route.execution_route(),
                 direct_file_expected_duration_seconds=duration_seconds,
@@ -1047,7 +1266,9 @@ class _WebApiFileMediaMixin:
                 pipeline,
                 env_key="SCRIBER_TIMEOUT_FILE_TRANSCRIBE_SEC",
             )
-            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(rec, file_path, route)
+            pipeline.transcription_checkpoint = await self._file_transcription_checkpoint(
+                rec, file_path, route, register_source=register_source
+            )
             provider_request_fence_persisted = await self._mark_job_provider_request_may_be_committed(
                 rec,
                 provider=provider,
@@ -1075,6 +1296,7 @@ class _WebApiFileMediaMixin:
                     timeout_seconds=transcribe_timeout,
                     timeout_label="File transcription",
                 )
+            self._publish_media_progress(rec, "finalizing")
             self._emit_workflow_event(
                 message="File provider response received",
                 event="file.provider.completed",
@@ -1125,6 +1347,8 @@ class _WebApiFileMediaMixin:
             await self._terminate_artifact_attempt_before_result_async(attempt, owner=owner, canceled=False)
             await self._check_provider_request_failure(rec, provider, pipeline, provider_request_fence_persisted, exc)
             raise
+        finally:
+            await self._finish_pending_source_asset(register_source)
 
         try:
             stage = self._provider_transcript(rec, provider, pipeline, duration_seconds)
@@ -1141,7 +1365,7 @@ class _WebApiFileMediaMixin:
                 provider=provider,
                 pipeline=pipeline,
                 audio_path=file_path,
-                source_asset_id=source_asset_id,
+                source_asset_id=await register_source(None),
             )
             if rec.id in self._job_ids_by_transcript:
                 await self._record_job_executed_route(rec, route, prepared=prepared_audio)
@@ -1312,39 +1536,41 @@ class _WebApiFileMediaMixin:
         if await self._schedule_retry_if_allowed(rec, retry_error):
             return
 
-        rec.status = "failed"
-        rec.step = "Failed to save transcript" if storage else "Failed"
         meta = exception_diagnostics(exc)
         category = classify_error_message(str(exc))
+        message = f"{label} transcription failed"
         if storage:
-            detail = str(exc) if youtube else "Failed to save transcript. Retry local completion."
-            rec.append_final_text(f"[Storage error] {detail}")
+            detail = "Failed to save transcript."
             message = f"{label} transcript persistence failed"
             category = ErrorCategory.INTERNAL_BUG
         elif download:
-            rec.append_final_text(f"[Download error] {exc}")
+            detail = exc.public_message()
             message = "YouTube download failed"
         elif isinstance(exc, TimeoutError):
-            detail = str(exc) if youtube else "File transcription timed out. Please try again."
-            rec.append_final_text(f"[Timeout] {detail}")
+            subject = "YouTube download" if youtube and not provider_phase else f"{label} transcription"
+            detail = f"{subject} timed out."
             message = f"{label} transcription timed out"
-        elif isinstance(exc, (ValueError, ImportError)):
-            if youtube or isinstance(exc, _TranscriptionValidationError):
-                detail = str(exc)
-            else:
-                detail = self._provider_user_error(exc, provider=provider).message
-            if not youtube and isinstance(exc, _TranscriptionValidationError):
-                category = ErrorCategory.AUDIO_INVALID
-            rec.append_final_text(f"[Error] {detail}")
-            message = f"{label} transcription failed"
+        elif isinstance(exc, (ProviderRequestAcceptanceUnknown, TranscriptionPartOutcomeUnknown)):
+            detail = "The provider request outcome is unknown. Automatic replay was disabled."
+        elif isinstance(exc, _TranscriptionValidationError):
+            detail = str(exc)
+            category = ErrorCategory.AUDIO_INVALID
+        elif isinstance(exc, OSError) and (exc.errno == 28 or getattr(exc, "winerror", None) == 112):
+            detail = "Not enough disk space."
+        elif str(exc) in (
+            "Uploaded file not found",
+            "The original transcription source is no longer available",
+            "The frozen provider/model route has no verified batch audio capability.",
+        ):
+            detail = str(exc)
         else:
             public_error = self._provider_user_error(exc, provider=provider)
             detail = public_error.message
             category = public_error.category
-            message = f"{label} job failed"
-            rec.append_final_text(f"[Error] {detail}")
             if isinstance(exc, ProviderTransportError):
                 meta.update(exc.diagnostic_metadata())
+
+        rec.fail_media(detail, step="Failed to save transcript" if storage else "Failed")
 
         self._emit_workflow_event(
             message=message,
@@ -1379,7 +1605,11 @@ class _WebApiFileMediaMixin:
         rec.updated_at = _wa().datetime.now().isoformat()
         if rec.status != "completed" and not rec._persistence_failed:
             await self._save_transcript_to_db_async(rec, terminal_parent_transition=rec.status in {"failed", "stopped"})
-        await self._broadcast_history_updated(record=rec, reason="job_done")
+        reason = "job_done"
+        if rec.status == "processing":
+            sample = rec._media_progress.sample
+            reason = "retry_scheduled" if sample and sample.phase == "retrying" else "progress"
+        await self._broadcast_history_updated(record=rec, reason=reason)
 
     async def _run_file_transcription(
         self,
@@ -1396,6 +1626,7 @@ class _WebApiFileMediaMixin:
         provider_result_durable = False
         rec.step = "Preparing audio..."
         rec.updated_at = _wa().datetime.now().isoformat()
+        self._publish_media_progress(rec, "preparing")
         await self._broadcast_history_updated(record=rec, reason="progress")
         self._emit_workflow_event(
             message="File transcription started",
@@ -1409,9 +1640,6 @@ class _WebApiFileMediaMixin:
             outcome="started",
         )
         try:
-            rec.step = "Transcribing..."
-            rec.updated_at = _wa().datetime.now().isoformat()
-            await self._broadcast_history_updated(record=rec, reason="progress")
             transcribe_started = _wa().time.monotonic()
             if frozen_route is None:
                 content = await self._transcribe_file_to_canonical_artifact(rec, file_path, provider=provider)

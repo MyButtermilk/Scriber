@@ -174,6 +174,119 @@ page or a loading screen. A separate run of `scripts/smoke_real_file_upload_brow
 verified recovery and two independent uploads through the Python backend.
 It held the worker at the queue so no external provider received audio.
 
+### Active Meeting recording (2026-12-12)
+
+Run `scripts\project-python.cmd scripts/measure_meeting_recording.py --minutes 120`
+from the repository root. The fixture creates a temporary database with one
+new live sentence every four seconds. It commits microphone, system and
+cleaned microphone chunks every 30 seconds. The final rotation measures peak
+Python allocations separately, leaving 239 timed rotations. The row counts
+are SQLite logical changes during the chunk commits. They do not measure bytes
+written to disk. The two-hour snapshots had identical SHA-256 digests.
+
+| Two hours, 1,800 sentences, 720 chunks | Before | With indexed checkpoint bases |
+| --- | ---: | ---: |
+| SQLite row changes | 68,160 | 2,360 |
+| Process CPU for timed rotations | 63.67 s | 4.41 s |
+| Sum of timed rotations | 64.88 s | 4.71 s |
+| Median per rotation | 292.01 ms | 15.54 ms |
+| 95th percentile | 420.54 ms | 41.34 ms |
+| Last rotation, peak traced allocations | 9,713,947 B | 807,894 B |
+
+With `--minutes 300`, the same check covered 4,500 sentences and 1,800 chunks.
+It recorded 5,960 row changes, a 21.10 ms median and a 50.17 ms 95th percentile
+across 599 timed rotations.
+
+Use `--scenario capture` to feed three byte streams of synthetic ten-millisecond
+packets through the recorder threads. The source is in memory. WAV and SQLite
+writes are real. For 9,000 packets plus three terminal packets, five trials
+and one separate allocation trace gave the following results.
+
+| Thirty seconds of input | Before | With packet reads |
+| --- | ---: | ---: |
+| Raw read calls | 18,003 | 9,003 |
+| Median process CPU | 109.38 ms | 93.75 ms |
+| Median elapsed time | 105.10 ms | 84.92 ms |
+| Peak traced allocations | 4,100,949 B | 957,393 B |
+
+The WAV digests matched, including with fragmented reads. These accelerated
+tests isolate persistence and packet handling. They do not measure total
+desktop CPU usage, battery life, a physical audio driver or a Teams call.
+The preview subscription test separately counted 500 legacy events, 200
+visible meter events, 20 activity events and zero hidden meter events over ten
+simulated seconds. The choice of view did not change live PCM delivery.
+
+### Cohere Transcribe 2 offline recognition (2026-12-12)
+
+The verified community Q4 export at revision
+`e801bb77ee513e893d351fc9690a3dc60a892dfe` contains 1,419,328,103 bytes
+across the nine selected files. The model is optional and is never part of
+the installer. A local Windows test used Python 3.14.9, ONNX Runtime 1.24.4,
+two CPU threads per speech graph and synthetic 16 kHz speech. Hub offline
+mode was enabled. A Python audit hook rejected DNS lookups and socket connects.
+The two speech sessions used the CPU execution provider with fallback disabled.
+
+| Local step | First or warm | Elapsed |
+| --- | --- | ---: |
+| Verify files and open the model | First | 13.50 s |
+| German WAV, 8.61 s, explicit language | Warm | 4.36 s |
+| Same German speech as 100 ms PCM input to Live Mic, automatic | Warm | 4.36 s |
+| English WAV, 7.98 s, explicit language | Warm | 5.09 s |
+| Same English speech through Live Mic, automatic | Warm | 5.58 s |
+| German WAV, 38.42 s with four sentence groups | Warm | 22.65 s |
+
+The two short texts each matched across file and Live Mic paths. A second
+run used the full file pipeline including FFmpeg and Pipecat. It took
+21.30 seconds cold for German, 3.80 seconds warm for English and 16.34 seconds
+for the longer German sample. Two final frames contained all four sentence
+groups. The three jobs shared one model and recorded zero network attempts.
+Process working set peaked at 1,809 MiB and fell to 118 MiB after explicit
+release. The separate direct recognition run peaked at 1,872 MiB.
+A separate capture-start check with simulated shell IPC released the idle
+model from a 1,558 MiB process, leaving 156 MiB. Model removal returned
+HTTP 409 during recording, pause, resume and finalization. A real two-track
+CPU finalization used the same loaded instance for a German microphone
+track and an English system track. The working set fell from 1,607 to
+133 MiB automatically once both tracks finished. The selected dictation
+model in that test was different. The synthetic inputs and single-host
+timings do not establish word error rates or the full app's memory needs.
+
+### Podcast library reads (2026-12-12)
+
+Run `scripts\project-python.cmd scripts/diagnostics/benchmark_podcast_library.py --iterations 9`
+from the repository root. To measure the baseline, use the same script in a
+checkout of `39f4cdaa`. The script creates disposable SQLite databases under
+`tmp/` with 100 synthetic subscriptions, long Unicode titles and descriptions,
+six active episodes, and two possible retained audio files. One has a byte
+counter and no file, the other has a file and a zero counter. The processor
+and HTTP transport are mocks. No subscription refresh or provider work runs.
+Each fixture binds the controller's history database to its own directory.
+The benchmark closes the service writer before measuring the database file
+so committed pages still in the WAL count toward the reported size.
+
+Windows, Python 3.14.9, SQLite 3.53.1. Values are elapsed milliseconds in the
+Python service, excluding HTTP and rendering. Each process discarded one
+warm-up and measured nine passes. The table shows the median of three process
+medians per version. Baseline runs preceded the revised runs.
+
+| Service operation | 2,400 before | 2,400 after | 20,000 before | 20,000 after |
+| --- | ---: | ---: | ---: | ---: |
+| Subscription list and counters | 20.77 | 7.98 | 75.19 | 16.17 |
+| First page of one subscription | 3.98 | 4.77 | 4.84 | 5.29 |
+| Unread filter across subscriptions | 11.36 | 5.54 | 68.70 | 9.68 |
+| Literal title search | 15.40 | 11.74 | 80.98 | 48.93 |
+| Readable transcript filter | 14.16 | 9.84 | 68.45 | 34.83 |
+| Retained audio check | 23.46 | 4.83 | 187.45 | 4.35 |
+
+Both versions returned the same counters, page identifiers, totals and audio
+candidates (result digests `14c02eacefa26e6b` and `e2745853563eeb38`).
+The library now groups counters in one read. Refresh reads only feed targets.
+Audio cleanup looks up indexed candidates and files found on disk before
+checking transcript and summary state. Indexes add storage and maintenance on
+writes. The synthetic podcast database grew from 5.74 to 6.50 MiB and from
+46.99 to 53.32 MiB respectively. The single-subscription first page was
+slightly slower in both samples. No write or cold-start speedup is claimed.
+
 ### Frontend verification toolchain (2026-10-18)
 
 The current frontend verification path uses Bun 1.4.3 for both type projects
@@ -1253,35 +1366,22 @@ Live mic:
   they therefore do not establish an activation-to-visible-text speedup.
 - Audio-level UI work is throttled to about 60 Hz.
 - Live waveform uses Canvas/RAF instead of per-frame React state.
-- The recording overlay is prepared hidden so the first hotkey has immediate
-  visual feedback. WebSocket audio levels remain the primary 60 Hz path; a
-  coalesced 20 Hz native event fallback keeps the waveform responsive while the
-  WebView connects or recovers without blocking the audio reader.
-- The selectable overlay energy wave keeps its blue shading in a static,
-  full-pill CSS gradient and draws only the animated strands on a transparent
-  Canvas. The installed transparent WebView uses the standard alpha-composited
-  2D context rather than the `desynchronized` hint because WebView2 can promote
-  that low-latency path into an opaque rectangular compositor surface. The
-  Canvas repeats the static pill background and rounded clip, while an isolated
-  static rounded sibling owns the capsule-shaped shadow; neither adds per-frame
-  filters, layout, or allocations. The renderer reuses typed arrays for a fixed
-  9-by-96 strand/sample field, uses two stroke passes with a
-  one-physical-pixel core, caps DPR at 3, and draws at most 60 FPS in normal
-  operation. Reduced motion keeps its separately throttled, phase-frozen path.
-  The wave spans the full pill from its left edge; on fine-pointer devices the
-  stop control is revealed with a CSS-only opacity transition on pill hover or
-  keyboard focus, without changing Canvas geometry or creating React animation
-  state.
-- The classic black bar variant shares the same pill wrapper and static
-  capsule shadow. Its Canvas path also runs at most 60 FPS, caps DPR at 3,
-  reuses typed buffers, and reads colors from a module-level palette so the
-  draw loop performs no geometry reads, context lookup, or color-string
-  interpolation. It fills the same full-pill layer as the energy wave, so the
-  bars begin at the far-left edge and the hover-only stop can overlay them
-  without reserving an empty slot. On fine-pointer devices both selectable
-  variants keep the stop control hidden until pill hover or keyboard focus.
-- Overlay and live mic visualizers keep per-frame audio updates out of React
-  state; no animation frame is represented by a React render.
+- Prepare the recording overlay hidden. On Windows, the layered window caches
+  the capsule, mask, recording light and status text for the current state and
+  DPI. Only the signal, progress arc and hover transition animate. Once quiet,
+  the render thread waits for an input or state change. Reduced motion uses a
+  fixed phase. Keep pixel rendering allocation-free after initialization.
+- The WebView fallback uses WebSocket levels with a native event fallback
+  during connection loss. Keep the static background and shadow isolated
+  from the alpha-composited canvas. The overlay meter notifies a single
+  pending frame on level changes. Hold the last frame at silence and at
+  steady input in reduced motion. A device scale change also wakes the canvas.
+  Cap normal drawing at 60 FPS, reduced motion at 10 FPS and DPR at 3.
+- Classic bars reuse a color table and typed buffers. Energy wave and Blue
+  flame reuse 96 samples per strand. Blue Wave evaluates three 81-point
+  curves at every DPI and draws ribbons between them. The 212 × 44 capsule
+  reserves its left cap for the recording light in this style. Keep drawing
+  independent of React rendering, per-frame allocations and layout reads.
 
 Backend/WebSocket:
 

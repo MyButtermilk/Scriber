@@ -24,6 +24,8 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: desktopThemeBoundary.invoke,
 }));
 
+import { LocaleProvider } from "@/i18n";
+import { ThemeToggle } from "./theme-toggle";
 import { ThemeProvider, useTheme } from "./theme-provider";
 
 type ResolvedTheme = "dark" | "light";
@@ -160,6 +162,84 @@ describe("ThemeProvider circular reveal", () => {
     document.documentElement.classList.remove("dark", "light");
     document.documentElement.style.colorScheme = "";
     delete document.documentElement.dataset.themeRevealActive;
+  });
+
+  function renderToggle() {
+    const storageKey = "scriber-theme";
+    window.localStorage.setItem(storageKey, "light");
+    render(
+      <LocaleProvider>
+        <ThemeProvider storageKey={storageKey} initializeWindowFrame={false}>
+          <ThemeToggle />
+        </ThemeProvider>
+      </LocaleProvider>,
+    );
+    return screen.getByRole("switch");
+  }
+
+  it("reverses an immediate second switch even before a view transition takes its snapshot", async () => {
+    const snapshots: Array<() => void> = [];
+    const requests: Deferred[] = [];
+    Object.defineProperty(document, "startViewTransition", {
+      configurable: true,
+      value: (update: () => void) => {
+        const transition = deferred();
+        requests.push(transition);
+        snapshots.push(update);
+        return { ready: transition.promise, finished: transition.promise };
+      },
+    });
+    const animate = installAnimateSpy();
+    const button = renderToggle();
+    fireEvent.click(button);
+    expect(localStorage.getItem("scriber-theme")).toBe("dark");
+    fireEvent.click(button);
+    expect(localStorage.getItem("scriber-theme")).toBe("light");
+    // A tardy callback from the first click must neither reapply dark nor
+    // attach a stale animation to a more recent transition.
+    await act(async () => {
+      for (const snapshot of snapshots.reverse()) snapshot();
+      for (const request of requests) request.resolve();
+      await flushMicrotasks();
+    });
+    expect(animate.mock.calls.length).toBeLessThanOrEqual(1);
+    expect(button).toHaveAttribute("aria-checked", "false");
+    expect(document.documentElement).toHaveClass("light");
+    expect(document.documentElement).not.toHaveAttribute("data-theme-reveal-active");
+  });
+
+  it("responds immediately without covering the workspace if view transitions are unavailable", () => {
+    vi.useFakeTimers();
+    const button = renderToggle();
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("aria-checked", "true");
+    expect(document.documentElement).toHaveClass("dark");
+    expect(document.querySelector(".theme-reveal-overlay")).toBeNull();
+    fireEvent.click(button);
+    act(() => {
+      vi.runAllTimers();
+    });
+    expect(button).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("scriber-theme")).toBe("light");
+    expect(document.documentElement).toHaveClass("light");
+  });
+
+  it("announces the mode consistently even when the transition API throws", () => {
+    Object.defineProperty(document, "startViewTransition", {
+      configurable: true,
+      value: () => {
+        throw new Error("Cannot snapshot this WebView");
+      },
+    });
+    const button = renderToggle();
+    expect(button).toHaveAccessibleName("Dark mode");
+    button.focus();
+    fireEvent.click(button);
+    expect(button).toHaveFocus();
+    expect(button).toHaveAccessibleName("Dark mode");
+    expect(button).toHaveAttribute("aria-checked", "true");
+    expect(button).toHaveAttribute("title", "Switch to light mode");
+    expect(document.documentElement).not.toHaveAttribute("data-theme-reveal-active");
   });
 
   it("initializes the theme-invariant desktop frame once on startup", async () => {

@@ -1,33 +1,38 @@
 import { Search } from "lucide-react";
-import { useEffect, useState } from "react";
 import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
 
 interface SidebarSearchProps {
-  placeholder?: string;
-  onOpenCommandPalette?: () => void;
+  compact?: boolean;
+  onOpenCommandPalette: () => void;
 }
 
-export function SidebarSearch({ placeholder = "Search", onOpenCommandPalette }: SidebarSearchProps) {
+export function SidebarSearch({ compact = false, onOpenCommandPalette }: SidebarSearchProps) {
   const { locale, t } = useI18n();
-  const [isMac, setIsMac] = useState(false);
-
-  useEffect(() => {
-    setIsMac(navigator.platform.toLowerCase().includes("mac"));
-  }, []);
+  const shortcut = navigator.platform?.toLowerCase().includes("mac") ? "⌘K" : locale === "de" ? "Strg+K" : "Ctrl+K";
+  const label = t("Open command palette");
 
   return (
     <button
       type="button"
-      className="neu-search-inset flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-sidebar"
-      aria-label={t("Open command palette")}
+      className={cn(
+        "neu-search-inset ui-hit-target flex w-full items-center justify-center gap-2 text-muted-foreground hover:text-foreground",
+        !compact && "px-2.5 text-left",
+      )}
+      aria-label={label}
+      title={`${label} (${shortcut})`}
       aria-keyshortcuts="Control+K Meta+K"
-      onClick={() => onOpenCommandPalette?.()}
+      onClick={onOpenCommandPalette}
     >
-      <Search className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <span className="min-w-0 flex-1 truncate text-ui-body-sm text-muted-foreground">{t(placeholder)}</span>
-      <kbd className="inline-flex min-w-9 shrink-0 items-center justify-center rounded-md border border-border/90 bg-background/90 px-1.5 py-0.5 text-ui-micro font-medium leading-none text-muted-foreground">
-        {isMac ? "⌘K" : locale === "de" ? "Strg+K" : "Ctrl+K"}
-      </kbd>
+      <Search className="size-[17px] shrink-0" aria-hidden="true" />
+      {!compact && (
+        <>
+          <span className="flex-1 text-sm">{t("Search")}</span>
+          <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-sans text-[11px] font-medium">
+            {shortcut}
+          </kbd>
+        </>
+      )}
     </button>
   );
 }

@@ -7,6 +7,9 @@ export const coreTranslations = {
   "Back to Live Mic": "Zurück zum Live-Mikrofon",
   Cancel: "Abbrechen",
   Close: "Schließen",
+  "Clear search": "Suche leeren",
+  "Move selection": "Auswählen",
+  "Run command": "Ausführen",
   "Confirm?": "Sicher?",
   "Confirm deletion": "Löschen bestätigen",
   Console: "Konsole",
@@ -29,6 +32,10 @@ export const coreTranslations = {
   Loading: "Wird geladen",
   "Loading section": "Bereich wird geladen",
   "Main navigation": "Hauptnavigation",
+  "Collapse sidebar": "Seitenleiste einklappen",
+  "Expand sidebar": "Seitenleiste ausklappen",
+  Recordings: "Aufnahmen",
+  Media: "Medien",
   "Meeting controls opened": "Meeting-Steuerung geöffnet",
   "Meeting recording requires confirmation": "Meeting-Aufnahme muss bestätigt werden",
   Meetings: "Meetings",
@@ -75,8 +82,6 @@ export const coreTranslations = {
   "Skip to main content": "Zum Hauptinhalt springen",
   "Switch interface to English": "Oberfläche auf Englisch umstellen",
   "Switch interface to German": "Oberfläche auf Deutsch umstellen",
-  "The interface language applies immediately and is saved on this device.":
-    "Die Oberflächensprache wird sofort angewendet und auf diesem Gerät gespeichert.",
   "The rest of Scriber is still available. Try opening this section again.":
     "Der Rest von Scriber ist weiterhin verfügbar. Versuche, diesen Bereich erneut zu öffnen.",
   "The page you requested does not exist or may have moved.":
@@ -89,11 +94,11 @@ export const coreTranslations = {
   "Adjust the active filters or refresh the runtime stream.":
     "Passe die aktiven Filter an oder aktualisiere den Laufzeitdatenstrom.",
   All: "Alle",
-  "All dates": "Alle Daten",
+  "All dates": "Alle Tage",
   "All sources": "Alle Quellen",
   "Auto refresh": "Automatisch aktualisieren",
   "Auto scroll": "Automatisch scrollen",
-  "Clear logs": "Logs löschen",
+  "Clear logs": "Protokolle löschen",
   "Clear logs failed: {{error}}": "Protokolle konnten nicht gelöscht werden: {{error}}",
   "Clear runtime logs?": "Laufzeitprotokolle löschen?",
   "Clear view": "Ansicht leeren",
@@ -192,6 +197,6 @@ export const coreTranslations = {
   "{{count}} warnings": "Warnungen: {{count}}",
   "{{filename}} was saved by the browser download manager.":
     "{{filename}} wurde vom Download-Manager des Browsers gespeichert.",
-  "{{visible}} of {{total}} logs visible": "Sichtbar: {{visible}}/{{total}}",
+  "{{visible}} of {{total}} logs visible": "{{visible}} von {{total}} Einträgen",
   YouTube: "YouTube",
 } satisfies TranslationCatalog;

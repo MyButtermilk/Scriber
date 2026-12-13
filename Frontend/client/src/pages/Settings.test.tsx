@@ -1,12 +1,17 @@
+import { SettingsConfirmation } from "@/components/SettingsConfirmation";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { getAutostartStatus } from "@/lib/backend";
-import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
+import {
+  defaultPostProcessingPrompt,
+  SETTINGS_SECTION_IDS,
+  type SettingsSectionKey,
+} from "@/lib/settings-presentation";
+import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-section";
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
 import {
   TRANSCRIPTION_MODEL_OPTIONS,
@@ -38,9 +43,12 @@ vi.mock("@/components/ui/slider", () => ({
     />
   ),
 }));
-vi.mock("@/contexts/WebSocketContext", () => ({ useSharedWebSocket: vi.fn(() => ({ isConnected: true })) }));
+const socket = vi.hoisted(() => ({ connected: true }));
+vi.mock("@/contexts/WebSocketContext", () => ({
+  useSharedWebSocket: vi.fn(() => ({ isConnected: socket.connected })),
+}));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
-vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
+const settingsFetch = vi.fn<typeof fetch>();
 vi.mock("@/lib/backend", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/backend")>()),
   getAutostartStatus: vi.fn(),
@@ -57,7 +65,11 @@ let finishMicrophones: (response: Response) => void;
 let finishAutostart: (status: { enabled: boolean; available: boolean }) => void;
 
 beforeEach(() => {
+  socket.connected = true;
+  // Rendering is exercised with a real drawing harness in OverlayCanvas.test.
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.stubGlobal("scrollTo", vi.fn());
+  vi.stubGlobal("fetch", settingsFetch.mockReset());
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -77,28 +89,46 @@ beforeEach(() => {
       finishAutostart = resolve;
     }),
   );
-  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+  settingsFetch.mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith("/api/settings"))
-      return Response.json({ hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" } });
+      return Response.json({ ...cloudCleanup, hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" } });
     if (path.endsWith("/api/microphones")) return microphones;
     return Response.json({ items: [], models: [], available: false, profiles: [] });
   });
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   client.clear();
   invalidateSettingsBootstrap();
 });
 
-function mount() {
-  return render(
+function navigate(section: SettingsSectionKey) {
+  fireEvent.click(document.querySelector('[data-settings-nav-section="' + section + '"]')!);
+}
+function mount(initial: SettingsSectionKey | null = "transcription") {
+  if (initial) {
+    const original = window.location.href;
+    history.replaceState(null, "", "/settings#" + SETTINGS_SECTION_IDS[initial]);
+    onTestFinished(() => history.replaceState(null, "", original));
+  }
+  const tree = () => (
     <QueryClientProvider client={client}>
       <LocaleProvider>
+        <SettingsConfirmation />
         <Settings />
       </LocaleProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(tree());
+  return {
+    ...view,
+    connect(connected: boolean) {
+      socket.connected = connected;
+      view.rerender(tree());
+    },
+  };
 }
 
 it("shows persisted settings before slow devices and autostart, and keeps them after device failure", async () => {
@@ -148,7 +178,7 @@ it("keeps a restored favorite when startup device discovery returns an older lis
 
 it("merges focus refreshes, discards stale results and rolls back a failed microphone selection", async () => {
   await mountLoaded();
-  const request = vi.mocked(fetchWithTimeout);
+  const request = settingsFetch;
   const original = request.getMockImplementation()!;
   let finish!: (response: Response) => void;
   const outdated = new Promise<Response>((resolve) => {
@@ -201,22 +231,78 @@ it("section nav scrolls only the app viewport, clamped to its range, so the layo
     </QueryClientProvider>,
   );
   const viewport = view.getByTestId("viewport");
-  const scrollTo = vi.fn();
-  viewport.scrollTo = scrollTo as unknown as typeof viewport.scrollTo;
   Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 3000 });
   Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 800 });
   await waitFor(() => expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"));
-  const language = view.container.querySelector<HTMLElement>("#settings-language")!;
-  language.getBoundingClientRect = () => ({ top: 5000 }) as DOMRect;
+  viewport.scrollTop = 500;
+  expect(view.container.querySelector("#settings-language")).toBeNull();
+  navigate("language");
+  expect(viewport.scrollTop).toBe(0);
+  expect(view.container.querySelector("#settings-transcription")).toBeNull();
+  const target = view.container.querySelector<HTMLElement>("#setting-language")!;
+  target.getBoundingClientRect = () => ({ top: 5000 }) as DOMRect;
 
-  fireEvent.click(view.container.querySelector('[data-settings-nav-section="language"]')!);
-
+  const input = screen.getByRole("combobox", { name: "Search settings" });
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "preferred language" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(target).toHaveFocus();
   expect(scrollIntoView).not.toHaveBeenCalled();
-  expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 2200 }));
+  expect(viewport.scrollTop).toBe(2200);
+});
+
+it("opens the tray update destination immediately inside Settings without overwriting a later selection", async () => {
+  const view = mount("providers");
+  await waitFor(() => expect(view.container.querySelector("#settings-providers")).not.toBeNull());
+  const route = vi.fn();
+  act(() => openDesktopPath("/settings#settings-updates", route));
+  expect(view.container.querySelector("#settings-updates")).not.toBeNull();
+  expect(window.location.hash).toBe("#settings-updates");
+  expect(route).not.toHaveBeenCalled();
+  navigate("language");
+  expect(view.container.querySelector("#settings-language")).not.toBeNull();
+  openDesktopPath("/meetings", route);
+  expect(route).toHaveBeenCalledWith("/meetings");
+});
+
+it("opens a shareable section link without writing temporary state", () => {
+  const write = vi.spyOn(Storage.prototype, "setItem");
+  const route = vi.fn();
+  openSettingsSection("updates", route);
+  expect(route).toHaveBeenCalledWith("/settings#settings-updates");
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["setting-mic", "settings-transcription"],
+  ["setting-provider-filter", "settings-providers"],
+  ["setting-onnx", "settings-providers"],
+  ["setting-language", "settings-language"],
+  ["setting-cleanup", "settings-cleanup"],
+])("opens %s after the settings response and keeps focus there", async (target, section) => {
+  const original = window.location.href;
+  history.replaceState(null, "", "/settings#" + target);
+  onTestFinished(() => history.replaceState(null, "", original));
+  mount(null);
+  await waitFor(() => expect(document.getElementById(target)).toHaveFocus());
+  expect(document.getElementById(section)).toContainElement(document.getElementById(target));
+  expect(window.location.hash).toBe("#" + target);
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("does not focus arbitrary elements from the fragment or trigger changes", async () => {
+  const original = window.location.href;
+  history.replaceState(null, "", "/settings#setting-warm");
+  onTestFinished(() => history.replaceState(null, "", original));
+  mount(null);
+  await waitFor(() => expect(document.getElementById("setting-warm")).toBeInTheDocument());
+  expect(document.getElementById("setting-warm")).not.toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
 });
 
 it("reports only the primary settings error when settings and microphones both fail", async () => {
-  vi.mocked(fetchWithTimeout).mockImplementation(async (url) =>
+  settingsFetch.mockImplementation(async (url) =>
     String(url).endsWith("/api/settings")
       ? new Response("settings failed", { status: 500 })
       : String(url).endsWith("/api/microphones")
@@ -226,27 +312,33 @@ it("reports only the primary settings error when settings and microphones both f
   mount();
   await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Failed to load settings" }));
+  expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  expect(screen.queryByRole("combobox", { name: "Search settings" })).not.toBeInTheDocument();
 });
 
 function settingsPuts(): Array<Record<string, unknown>> {
-  return vi
-    .mocked(fetchWithTimeout)
-    .mock.calls.filter(([url, init]) => String(url).endsWith("/api/settings") && init?.method === "PUT")
+  return settingsFetch.mock.calls
+    .filter(([url, init]) => String(url).endsWith("/api/settings") && init?.method === "PUT")
     .map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
 }
 
-async function mountLoaded(settings: Record<string, unknown> = {}) {
-  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+async function mountLoaded(settings: Record<string, unknown> = {}, initial: SettingsSectionKey = "transcription") {
+  settingsFetch.mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith("/api/settings")) {
-      return Response.json({ hotkey: "Ctrl + Alt + X", apiKeys: { openai: "saved-key" }, ...settings });
+      return Response.json({
+        ...cloudCleanup,
+        hotkey: "Ctrl + Alt + X",
+        apiKeys: { openai: "saved-key" },
+        ...settings,
+      });
     }
     if (path.endsWith("/api/microphones")) return Response.json({ devices: [] });
     if (path.endsWith("/api/meetings/speaker-model")) return Response.json({ installed: true });
     if (path.endsWith("/api/meetings/audio-devices")) return Response.json({ available: true, capture: [] });
     return Response.json({ items: [], models: [], available: false, profiles: [] });
   });
-  const view = mount();
+  const view = mount(initial);
   await waitFor(() => expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"));
   await act(async () => {
     finishAutostart({ enabled: false, available: true });
@@ -258,7 +350,7 @@ it.each([
   [undefined, "MAI-Transcribe-2.5"],
   ["MAI-Transcribe-2", "MAI-Transcribe-2"],
 ])("loads the Azure model field for saved value %s", async (savedModel, expectedModel) => {
-  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } });
+  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } }, "apiKeys");
   fireEvent.click(view.container.querySelector('[data-credential-id="Azure"]')!);
   expect(screen.getByPlaceholderText("MAI-Transcribe-2.5")).toHaveValue(expectedModel);
 });
@@ -278,7 +370,7 @@ it("keeps historical service aliases readable and preserves unfamiliar providers
 });
 
 it("opens missing credentials without saving or rebuilding unrelated provider choices", async () => {
-  await mountLoaded();
+  await mountLoaded({}, "providers");
   const missing = screen.getByTitle(/^Meta Muse Voice Transcribe Realtime:/);
   expect(missing).toHaveAttribute("aria-haspopup", "dialog");
   expect(missing).toHaveAccessibleName(/Key missing/);
@@ -290,6 +382,773 @@ it("opens missing credentials without saving or rebuilding unrelated provider ch
   expect(await screen.findByRole("dialog")).toBeInTheDocument();
   expect(settingsPuts()).toEqual([]);
   expect(routeNotes()).toHaveLength(0);
+});
+
+it("keeps a disconnected favorite private and only clears it on a deliberate action", async () => {
+  await mountLoaded({ favoriteMic: "private-device-id" });
+  expect(screen.getByText(/favorite microphone is unavailable/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Select input device")).toHaveTextContent("No microphones available.");
+  expect(document.body.innerHTML).not.toContain("private-device-id");
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Clear favorite" }));
+  await waitFor(() => expect(settingsPuts()).toEqual([{ favoriteMic: "" }]));
+  expect(screen.queryByText(/favorite microphone is unavailable/)).toBeNull();
+});
+
+it("allows arrow-key exploration without changing the saved microphone", async () => {
+  await mountLoaded();
+  restoreFavorite();
+  const picker = screen.getByLabelText("Select input device");
+  fireEvent.click(picker);
+  const selected = screen.getByLabelText("Select microphone Insta360 Link");
+  selected.focus();
+  fireEvent.keyDown(selected, { key: "ArrowDown" });
+  const other = screen.getByLabelText("Select microphone Default microphone");
+  expect(other).toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(other, { key: "Escape" });
+  expect(picker).toHaveFocus();
+  expect(screen.queryByLabelText("Select microphone Insta360 Link")).toBeNull();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(picker);
+  fireEvent.keyDown(screen.getByLabelText("Select microphone Default microphone"), { key: "Enter" });
+  await waitFor(() => expect(picker).toHaveAttribute("aria-expanded", "false"));
+  expect(settingsPuts()).toEqual([{ micDevice: "default" }]);
+  expect(picker).toHaveFocus();
+});
+
+it("lets people choose a spoken language directly without guessing English or changing the interface", async () => {
+  await mountLoaded({ language: "auto" }, "language");
+  expect(screen.queryByRole("switch", { name: "Auto-detect language" })).toBeNull();
+  const detect = screen.getByRole("radio", { name: "Auto-detect" });
+  const german = screen.getByRole("radio", { name: "German" });
+  expect(detect).toBeChecked();
+  detect.focus();
+  fireEvent.keyDown(detect, { key: "ArrowRight" });
+  expect(german).toHaveFocus();
+  expect(detect).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  await act(async () => fireEvent.keyDown(german, { key: "Enter" }));
+  expect(german).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "de" }]);
+  expect(screen.getByRole("radio", { name: "Switch interface to English" })).toHaveAttribute("aria-checked", "true");
+  await act(async () => fireEvent.click(detect));
+  expect(detect).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "de" }, { language: "auto" }]);
+});
+
+it("preserves an existing language outside the short list and restores it when a save fails", async () => {
+  await mountLoaded({ language: "pt-BR" }, "language");
+  const existing = screen.getByRole("radio", { name: "pt-BR" });
+  expect(existing).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  settingsFetch.mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  await act(async () => fireEvent.click(screen.getByRole("radio", { name: "French" })));
+  expect(screen.getByRole("radio", { name: "pt-BR" })).toBeChecked();
+  expect(settingsPuts()).toEqual([{ language: "fr" }]);
+});
+
+const cohereSelection = { onnxModel: "cohere-transcribe-2", onnxQuantization: "q4" };
+const cohereLanguages = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
+
+it("offers Cohere's 14 languages plus automatic detection from settings alone and preserves regional tags", async () => {
+  await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local", language: "pt-BR" }, "language");
+  expect(screen.getByRole("radio", { name: "Portuguese" })).toBeChecked();
+  const codes = Array.from(
+    document.querySelectorAll<HTMLInputElement>(".settings-languages input"),
+    (input) => input.value,
+  );
+  expect(codes.sort()).toEqual([...cohereLanguages, "auto"].sort());
+  expect(settingsPuts()).toEqual([]);
+  await act(async () => fireEvent.click(screen.getByRole("radio", { name: "Japanese" })));
+  expect(settingsPuts()).toEqual([{ language: "ja" }]);
+  expect(modelReads()).toEqual([]);
+});
+
+it("explains unsupported Cohere languages without silently rewriting the saved preference", async () => {
+  await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local", language: "ru" }, "language");
+  expect(screen.getByText(/Cohere uses auto-detect/)).toBeVisible();
+  expect(screen.getByRole("radio", { name: "ru" })).toBeChecked();
+  expect(settingsPuts()).toEqual([]);
+  await act(async () => fireEvent.click(screen.getByRole("radio", { name: "Auto-detect" })));
+  expect(screen.queryByText(/Cohere uses auto-detect/)).toBeNull();
+  expect(settingsPuts()).toEqual([{ language: "auto" }]);
+});
+
+it("cancels the voice sample if settings change during download", async () => {
+  await mountLoaded({ voiceprintLibraryOptIn: true });
+  const requests = settingsFetch;
+  const original = requests.getMockImplementation()!;
+  const audio = vi.fn();
+  vi.stubGlobal("Audio", audio);
+  let requestSignal: AbortSignal | null | undefined;
+  let finish!: (value: Response) => void;
+  requests.mockImplementation(async (url, ...args) => {
+    if (String(url).endsWith("/api/meetings/speaker-profiles")) {
+      return Response.json({
+        items: [
+          { id: "voice-1", displayName: "Example", isNamed: true, sampleCount: 1, preview: { url: "/sample-test" } },
+        ],
+      });
+    }
+    if (String(url).endsWith("/sample-test")) {
+      requestSignal = args[0]?.signal;
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    }
+    return original(url, ...args);
+  });
+  navigate("meetings");
+  fireEvent.click(await screen.findByRole("button", { name: "Play voice sample for Example" }));
+  await waitFor(() => expect(requestSignal).toBeTruthy());
+  navigate("language");
+  expect(requestSignal?.aborted).toBe(true);
+  await act(async () => finish(new Response("test")));
+  expect(audio).not.toHaveBeenCalled();
+});
+
+it("only asks for meeting, ONNX and local cleanup resources when their panel opens", async () => {
+  await mountLoaded();
+  const requests = () => settingsFetch.mock.calls.map(([url]) => new URL(String(url), "http://local").pathname);
+  const meetings = [
+    "/api/meeting-profiles",
+    "/api/meetings/speaker-model",
+    "/api/meetings/speaker-profiles",
+    "/api/calendar/outlook/status",
+    "/api/meetings/diarization-component",
+  ];
+  const models = ["/api/onnx/models", "/api/local-polishing/models"];
+  expect(requests().filter((path) => [...meetings, ...models].includes(path))).toEqual([]);
+  navigate("meetings");
+  await waitFor(() => expect(requests()).toEqual(expect.arrayContaining(meetings)));
+  expect(requests().filter((path) => models.includes(path))).toEqual([]);
+  navigate("providers");
+  await waitFor(() => expect(requests()).toContain(models[0]));
+  expect(requests()).not.toContain(models[1]);
+  navigate("cleanup");
+  await waitFor(() => expect(requests()).toContain(models[1]));
+});
+
+const modelReads = () =>
+  settingsFetch.mock.calls
+    .map(([url]) => new URL(String(url), "http://local").pathname)
+    .filter((path) => path === "/api/onnx/models" || path === "/api/local-polishing/models");
+const polishing = (fields: Record<string, unknown>) =>
+  Response.json({ available: true, models: [{ variant: "qad_q4_0", ...fields }] });
+const onnx = (fields: Record<string, unknown>) =>
+  Response.json({
+    available: true,
+    currentModel: "sample",
+    quantization: "int8",
+    models: [{ id: "sample", name: "Sample", supportedQuantizations: ["int8"], ...fields }],
+  });
+const receiveModel = () => vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];
+
+it("allows a verified installation to start its cold runtime only after an explicit use action", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "ready", installed: true, runtimeReady: false, active: false }),
+  );
+  navigate("cleanup");
+  const use = await screen.findByRole("button", { name: "Use locally" });
+  expect(settingsPuts()).toEqual([]);
+  expect(use).toBeEnabled();
+  settingsFetch.mockResolvedValueOnce(Response.json(localCleanup));
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "ready", installed: true, runtimeReady: true, active: true }),
+  );
+  fireEvent.click(use);
+  await waitFor(() =>
+    expect(settingsPuts()).toEqual([{ postProcessingEngine: "local", localPolishingVariant: "qad_q4_0" }]),
+  );
+  await waitFor(() => expect(screen.getByRole("button", { name: "Local" })).toHaveAttribute("aria-pressed", "true"));
+  expect(await screen.findByRole("button", { name: "In use" })).toBeDisabled();
+  expect(modelReads()).toHaveLength(2);
+});
+
+it("keeps local catalog failures private and lets a manual read recover without activating a model", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(new Response("C:/private/secret", { status: 503 }));
+  navigate("cleanup");
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  expect(document.body).not.toHaveTextContent(/private|secret/);
+  expect(screen.getByRole("alert")).toHaveTextContent(/Scriber/);
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "not_installed", installed: false }));
+  fireEvent.click(retry);
+  expect(await screen.findByRole("button", { name: "Download" })).toBeEnabled();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("refreshes only the visible model catalog on reconnect and coalesces overlapping focus requests", async () => {
+  const view = await mountLoaded({}, "language");
+  act(() => receiveModel()({ apiVersion: "1", type: "onnx_models_updated", modelId: "sample" }));
+  view.connect(false);
+  view.connect(true);
+  expect(modelReads()).toEqual([]);
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "downloading", operationId: "job", progress: 12, etaSeconds: 93 }),
+  );
+  navigate("cleanup");
+  expect(await screen.findByText(/min remaining/)).toBeVisible();
+  view.connect(false);
+  const finish = deferNextResponse();
+  view.connect(true);
+  const expected = "/api/local-polishing/models";
+  expect(modelReads()).toEqual([expected, expected]);
+  fireEvent.focus(window);
+  fireEvent.focus(window);
+  expect(modelReads()).toEqual([expected, expected]);
+  await act(async () => finish(polishing({ status: "ready", installed: true, runtimeReady: true })));
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("does not restore stale download progress over a later websocket completion", async () => {
+  await mountLoaded({}, "language");
+  const delayed = deferNextResponse();
+  navigate("cleanup");
+  act(() =>
+    receiveModel()({
+      apiVersion: "1",
+      type: "local_polishing_model_progress",
+      variant: "qad_q4_0",
+      operationId: "same",
+      status: "ready",
+      runtimeReady: true,
+      installed: true,
+    }),
+  );
+  await act(async () =>
+    delayed(polishing({ status: "downloading", operationId: "same", progress: 17, etaSeconds: 330 })),
+  );
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+  expect(modelReads()).toHaveLength(1);
+});
+
+it("replaces a pending pre-disconnect status read and ignores its late result", async () => {
+  const view = await mountLoaded({}, "language");
+  const delayed = deferNextResponse();
+  navigate("cleanup");
+  const signal = settingsFetch.mock.calls.at(-1)?.[1]?.signal;
+  view.connect(false);
+  expect(modelReads()).toHaveLength(1);
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "ready", installed: true }));
+  view.connect(true);
+  expect(signal?.aborted).toBe(true);
+  expect(modelReads()).toHaveLength(2);
+  expect(await screen.findByRole("button", { name: "Use locally" })).toBeEnabled();
+  await act(async () => delayed(polishing({ status: "downloading", operationId: "stale", etaSeconds: 100 })));
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+});
+
+it("stops estimating immediately on cancel and never displays the server's rejection text", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    polishing({ status: "downloading", operationId: "job", progress: 22, etaSeconds: 180 }),
+  );
+  navigate("cleanup");
+  const cancel = await screen.findByRole("button", { name: "Cancel" });
+  const finish = deferNextResponse();
+  fireEvent.click(cancel);
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Canceling" })).toBeDisabled();
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "ready", installed: true }));
+  await act(async () => finish(Response.json({ code: "unknown_operation", message: "private path" }, { status: 404 })));
+  expect(screen.getByRole("button", { name: "Use locally" })).toBeEnabled();
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "Cancel failed", description: expect.stringMatching(/status/i) }),
+  );
+  expect(JSON.stringify(toast.mock.calls)).not.toContain("private");
+});
+
+it("reconciles successful cancellation even if a pending focus read predates it", async () => {
+  await mountLoaded({}, "language");
+  const transfer = { status: "downloading", operationId: "job", etaSeconds: 180 };
+  settingsFetch.mockResolvedValueOnce(polishing(transfer));
+  navigate("cleanup");
+  const cancel = await screen.findByRole("button", { name: "Cancel" });
+  const delayed = deferNextResponse();
+  fireEvent.focus(window);
+  settingsFetch.mockResolvedValueOnce(Response.json({ success: true, operationId: "job", status: "cancelled" }));
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "cancelled" }));
+  fireEvent.click(cancel);
+  await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Download canceled" })));
+  await act(async () => delayed(polishing(transfer)));
+  expect(screen.queryByText(/min remaining/)).toBeNull();
+  expect(await screen.findByText("Canceled")).toBeVisible();
+});
+
+it("does not report a started download when the action reply is empty", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "not_installed" }));
+  navigate("cleanup");
+  const download = await screen.findByRole("button", { name: "Download" });
+  settingsFetch.mockResolvedValueOnce(new Response(null, { status: 202 }));
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "not_installed" }));
+  fireEvent.click(download);
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: expect.stringMatching(/check the model status/i) }),
+  );
+  expect(JSON.stringify(toast.mock.calls)).not.toContain("Download started");
+});
+
+it("shows a safe ONNX host status even when the action fails before progress is broadcast", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(onnx({ status: "not_installed" }));
+  navigate("providers");
+  const download = await screen.findByRole("button", { name: "Download" });
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({ message: "403 Client Error: https://private.test/?token=secret" }, { status: 500 }),
+  );
+  settingsFetch.mockResolvedValueOnce(onnx({ status: "not_installed" }));
+  fireEvent.click(download);
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "Download failed", description: expect.stringContaining("HTTP 403") }),
+  );
+  expect(JSON.stringify(toast.mock.calls)).not.toMatch(/private|secret/);
+});
+
+it("keeps a failed operation out of the next polishing download and never follows a hidden action with a read", async () => {
+  await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    polishing({
+      status: "error",
+      errorCode: "download_failed",
+      message: "private-message",
+      operationId: "failed-job",
+      etaSeconds: 83,
+    }),
+  );
+  navigate("cleanup");
+  const retry = await screen.findByRole("button", { name: "Try download again" });
+  const finish = deferNextResponse();
+  fireEvent.click(retry);
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  expect(document.body).not.toHaveTextContent(/private-message|min remaining/);
+  navigate("language");
+  await act(async () => finish(Response.json({ success: true, operationId: "new-job", status: "downloading" })));
+  expect(modelReads()).toHaveLength(1);
+  settingsFetch.mockResolvedValueOnce(polishing({ status: "cancelled", operationId: "new-job" }));
+  navigate("cleanup");
+  expect(await screen.findByText("Canceled")).toBeVisible();
+  expect(modelReads()).toHaveLength(2);
+  expect(settingsFetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+it("recovers a missed ONNX failure on reconnect and drops it on a fresh transfer", async () => {
+  const view = await mountLoaded({}, "language");
+  settingsFetch.mockResolvedValueOnce(
+    onnx({ status: "downloading", progress: 25, message: "Downloading files 1/4..." }),
+  );
+  navigate("providers");
+  expect(await screen.findByText(/Downloading files 1\/4/)).toBeVisible();
+  view.connect(false);
+  settingsFetch.mockResolvedValueOnce(
+    onnx({ status: "error", progress: -1, message: "[Errno 28] No space left on device: C:/private" }),
+  );
+  view.connect(true);
+  expect(modelReads()).toEqual(["/api/onnx/models", "/api/onnx/models"]);
+  expect(await screen.findByText(/disk space/i)).toBeVisible();
+  expect(document.body).not.toHaveTextContent(/private|Errno/);
+  act(() =>
+    receiveModel()({
+      apiVersion: "1",
+      type: "onnx_download_progress",
+      modelId: "sample",
+      quantization: "int8",
+      status: "downloading",
+      progress: 22,
+    }),
+  );
+  expect(document.body).not.toHaveTextContent(/disk space|private|Errno/i);
+  expect(screen.getByText("22%")).toBeVisible();
+  expect(settingsPuts()).toEqual([]);
+});
+
+function allowSelectScrolling() {
+  const original = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = vi.fn();
+  onTestFinished(() => {
+    Element.prototype.scrollIntoView = original;
+  });
+}
+
+it("loads the matching ONNX download state when selecting a model without the previous quantization", async () => {
+  allowSelectScrolling();
+  await mountLoaded({}, "language");
+  const first = { id: "first", name: "First", supportedQuantizations: ["int8", "fp16"], status: "not_downloaded" };
+  const second = { id: "second", name: "Second", supportedQuantizations: ["int8"] };
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({
+      available: true,
+      currentModel: "first",
+      quantization: "fp16",
+      models: [first, { ...second, status: "not_downloaded" }],
+    }),
+  );
+  navigate("providers");
+  const trigger = await screen.findByRole("combobox", { name: "Model" });
+  fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  const option = await screen.findByRole("option", { name: /Second/ });
+  const change = { onnxModel: "second", onnxQuantization: "int8" };
+  settingsFetch.mockResolvedValueOnce(Response.json(change));
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({
+      available: true,
+      currentModel: "second",
+      quantization: "int8",
+      models: [first, { ...second, status: "ready", downloaded: true }],
+    }),
+  );
+  fireEvent.keyDown(option, { key: "Enter" });
+  await waitFor(() => expect(settingsPuts()).toEqual([change]));
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Use Local ONNX" })).toBeEnabled();
+});
+
+const parakeetSelection = { onnxModel: "nemo-parakeet-tdt-0.6b-v3", onnxQuantization: "int8" };
+function speechCatalog(selection: typeof cohereSelection, installed: boolean) {
+  return Response.json({
+    available: true,
+    currentModel: selection.onnxModel,
+    quantization: selection.onnxQuantization,
+    models: [
+      {
+        id: parakeetSelection.onnxModel,
+        name: "Parakeet",
+        supportedQuantizations: ["int8", "fp32"],
+        status: "ready",
+        downloaded: true,
+      },
+      {
+        id: cohereSelection.onnxModel,
+        name: "Cohere Transcribe 2",
+        description: "Cohere Transcribe 2 – 14 languages with automatic language detection (Q4)",
+        languages: cohereLanguages,
+        runtime: "onnxruntime",
+        supportedQuantizations: ["q4"],
+        supportsTimestamps: false,
+        sizeMbByQuantization: { q4: 1420 },
+        hfRepo: "ryusei-46/cohere-transcribe-2-ONNX",
+        status: installed ? "ready" : "not_downloaded",
+        downloaded: installed,
+      },
+    ],
+  });
+}
+
+it("finds Cohere, confirms the Q4 pair before enabling actions and requires explicit download and provider choices", async () => {
+  allowSelectScrolling();
+  await mountLoaded({ ...parakeetSelection, defaultSttService: "soniox", autoSummarize: true }, "language");
+  const profiles = ["/api/meeting-profiles"];
+  client.setQueryData(profiles, { profiles: [] });
+  settingsFetch.mockResolvedValueOnce(speechCatalog(parakeetSelection, false));
+  const search = screen.getByRole("combobox", { name: "Search settings" });
+  fireEvent.change(search, { target: { value: "Cohere Q4" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  const trigger = await screen.findByRole("combobox", { name: "Model" });
+  expect(trigger).toHaveTextContent("Parakeet");
+  fireEvent.change(screen.getByRole("searchbox", { name: "Filter providers and models" }), {
+    target: { value: "Cohere" },
+  });
+  const local = screen.getByRole("radio", { name: /Local ONNX/ });
+  expect(local).toHaveAttribute("aria-checked", "false");
+  fireEvent.click(local);
+  expect(screen.getByRole("group", { name: "ONNX model" })).toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  const option = await screen.findByRole("option", { name: /Cohere Transcribe 2/ });
+  expect(option).toHaveTextContent("ONNX Runtime · 1.4 GB");
+  settingsFetch.mockResolvedValueOnce(Response.json(cohereSelection));
+  const refresh = deferNextResponse();
+  fireEvent.keyDown(option, { key: "Enter" });
+  await waitFor(() => expect(modelReads()).toHaveLength(2));
+  expect(settingsPuts()).toEqual([cohereSelection]);
+  const download = screen.getByRole("button", { name: "Download" });
+  expect(download).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+  await act(async () => refresh(speechCatalog(cohereSelection, false)));
+  expect(download).toBeEnabled();
+  expect(client.getQueryState(profiles)?.isInvalidated).toBe(true);
+  client.setQueryData(profiles, { profiles: [] });
+  fireEvent.click(screen.getByRole("radio", { name: /Local ONNX/ }));
+  const setup = screen.getByRole("group", { name: "ONNX model" });
+  expect(setup).toHaveFocus();
+  expect(setup).toHaveAccessibleDescription(/Soniox STT Streaming is still selected.*installed and verified/);
+  expect(settingsPuts()).toEqual([cohereSelection]);
+  expect(screen.getByText(/separate cleanup shortcut still sends/)).toBeVisible();
+  expect(screen.getByText(/No word timestamps/)).toBeVisible();
+  const sourceDetails = screen.getByText("Languages and model source");
+  fireEvent.click(sourceDetails);
+  expect(screen.getByText(/ryusei-46\/cohere-transcribe-2-ONNX/)).toBeVisible();
+  expect(screen.getByText(/Vietnamese, Chinese/)).toBeVisible();
+  fireEvent.click(sourceDetails);
+  expect(screen.queryByRole("combobox", { name: "Quantization" })).toBeNull();
+  expect(trigger).toHaveTextContent("Q4");
+
+  const downloads = () => settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/onnx/download"));
+  expect(downloads()).toHaveLength(0);
+  const finishDownload = deferNextResponse();
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  fireEvent.click(download);
+  act(() =>
+    receiveModel()({
+      apiVersion: "1",
+      type: "onnx_download_progress",
+      modelId: cohereSelection.onnxModel,
+      quantization: "q4",
+      status: "downloading",
+      progress: 99.9,
+      message: "Verifying model files...",
+    }),
+  );
+  expect(screen.getByText("Verifying")).toBeVisible();
+  expect(screen.getByText("99%")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Use Local ONNX" })).toBeNull();
+  await act(async () => finishDownload(Response.json({ success: true })));
+  const activate = await screen.findByRole("button", { name: "Use Local ONNX" });
+  expect(client.getQueryState(profiles)?.isInvalidated).toBe(true);
+  expect(downloads()).toHaveLength(1);
+  expect(downloads()[0][1]?.method).toBe("POST");
+  expect(JSON.parse(String(downloads()[0][1]?.body))).toEqual({
+    modelId: cohereSelection.onnxModel,
+    quantization: "q4",
+  });
+  expect(settingsPuts()).toEqual([cohereSelection]);
+  const confirmActivation = deferNextResponse();
+  fireEvent.click(activate);
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(setup).toHaveAccessibleDescription("Checking speech provider…");
+  await act(async () => confirmActivation(Response.json({ ...cohereSelection, defaultSttService: "onnx_local" })));
+  expect(screen.getByText("Local speech recognition is active.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  expect(settingsPuts()).toEqual([cohereSelection, { defaultSttService: "onnx_local" }]);
+  expect(screen.getByText(/separate cleanup shortcut still sends/)).toBeVisible();
+  expect(screen.getByText(/Automatic summaries send file and YouTube transcripts/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Auto-summarize" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Transcription language" }));
+  expect(screen.getByRole("radio", { name: "Chinese" })).toBeVisible();
+});
+
+it("keeps the cloud provider visible if the response does not confirm local activation", async () => {
+  const saved = { ...cohereSelection, defaultSttService: "soniox" };
+  await mountLoaded(saved, "language");
+  expect(screen.queryByRole("radio", { name: "Japanese" })).toBeNull();
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  const activate = await screen.findByRole("button", { name: "Use Local ONNX" });
+  expect(screen.queryByText(/Automatic summaries send file and YouTube transcripts/)).toBeNull();
+  settingsFetch.mockResolvedValueOnce(Response.json(saved));
+  await act(async () => fireEvent.click(activate));
+  expect(screen.getByText(/Soniox STT Streaming is still selected/)).toBeVisible();
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: "Local speech recognition was not confirmed." }),
+  );
+  expect(settingsPuts()).toEqual([{ defaultSttService: "onnx_local" }]);
+});
+
+it("reconciles a lost cloud switch acknowledgement without replaying the PUT", async () => {
+  await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local" }, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  await screen.findByText("Local speech recognition is active.");
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cohereSelection, defaultSttService: "openai" }));
+  fireEvent.click(screen.getByTitle(/^OpenAI Realtime:/));
+  await waitFor(() => expect(client.getQueryData(["/api/settings"])).toMatchObject({ defaultSttService: "openai" }));
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(screen.getByTitle(/^OpenAI Realtime:/)).toHaveAttribute("aria-checked", "true");
+  expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }]);
+  expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("keeps the provider change across navigation and ignores an older settings snapshot", async () => {
+  const view = await mountLoaded({ ...cohereSelection, defaultSttService: "onnx_local" }, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  await screen.findByText("Local speech recognition is active.");
+  const confirm = deferNextResponse();
+  fireEvent.click(screen.getByTitle(/^OpenAI Realtime:/));
+  await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+  view.unmount();
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  const returned = mount("providers");
+  await waitFor(() =>
+    expect(returned.container.querySelector('[data-page-shell="settings"]')).toHaveClass("opacity-100"),
+  );
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  await act(async () => confirm(Response.json({ ...cohereSelection, defaultSttService: "openai" })));
+  expect(screen.getByTitle(/^OpenAI Realtime:/)).toHaveAttribute("aria-checked", "true");
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("warns before dictation when a settings read may have overtaken the cloud switch", async () => {
+  const local = { ...cohereSelection, defaultSttService: "onnx_local" };
+  await mountLoaded(local, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  await screen.findByText("Local speech recognition is active.");
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  settingsFetch.mockResolvedValueOnce(Response.json(local));
+  fireEvent.click(screen.getByTitle(/^OpenAI Realtime:/));
+  const check = await screen.findByRole("button", { name: "Check speech provider" });
+  expect(screen.queryByText("Local speech recognition is active.")).toBeNull();
+  expect(screen.getByText(/Cloud speech recognition may be active/)).toBeVisible();
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...local, defaultSttService: "openai" }));
+  fireEvent.click(check);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Check speech provider" })).toBeNull());
+  expect(screen.getByTitle(/^OpenAI Realtime:/)).toHaveAttribute("aria-checked", "true");
+  expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }]);
+});
+
+it("removes only the explicit Q4 installation and drops it from the ready filter without changing provider", async () => {
+  localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
+  await mountLoaded(
+    { ...cohereSelection, defaultSttService: "onnx_local", postProcessingPrompt: "Saved custom cleanup ${output}" },
+    "language",
+  );
+  await screen.findByRole("radio", { name: "Japanisch" });
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  expect(await screen.findByText(/14 Sprachen mit automatischer Erkennung/)).toBeVisible();
+  fireEvent.click(screen.getByText("Sprachen und Modellquelle"));
+  expect(screen.getByText(/Niederländisch, Polnisch, Portugiesisch, Vietnamesisch, Chinesisch/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Nur einsatzbereite" }));
+  expect(screen.getByRole("radio", { name: /Cohere Transcribe 2/ })).toHaveAttribute("aria-checked", "true");
+  client.setQueryData(["/api/meeting-profiles"], { profiles: [] });
+  settingsFetch.mockResolvedValueOnce(Response.json({ success: true }));
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, false));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Löschen" })));
+  const deletes = settingsFetch.mock.calls.filter(([, init]) => init?.method === "DELETE");
+  expect(deletes).toHaveLength(1);
+  expect(String(deletes[0][0])).toMatch(/\/api\/onnx\/models\/cohere-transcribe-2\?quantization=q4$/);
+  expect(client.getQueryState(["/api/meeting-profiles"])?.isInvalidated).toBe(true);
+  expect(screen.queryByRole("radio", { name: /Cohere Transcribe 2/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Herunterladen" })).toBeEnabled();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("keeps the active local Q4 pair on failure and restores the other model's precision on retry", async () => {
+  allowSelectScrolling();
+  await mountLoaded({ ...localCleanup, ...cohereSelection, defaultSttService: "onnx_local" }, "language");
+  settingsFetch.mockResolvedValueOnce(speechCatalog(cohereSelection, true));
+  navigate("providers");
+  const trigger = await screen.findByRole("combobox", { name: "Model" });
+  expect(screen.queryByText(/separate cleanup shortcut still sends/)).toBeNull();
+  const chooseParakeet = async () => {
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const option = await screen.findByRole("option", { name: /Parakeet/ });
+    await act(async () => fireEvent.keyDown(option, { key: "Enter" }));
+  };
+  settingsFetch.mockResolvedValueOnce(new Response(null, { status: 400 }));
+  await chooseParakeet();
+  expect(trigger).toHaveTextContent("Cohere Transcribe 2");
+  expect(trigger).toHaveTextContent("Q4");
+  expect(screen.queryByRole("combobox", { name: "Quantization" })).toBeNull();
+  settingsFetch.mockResolvedValueOnce(Response.json(parakeetSelection));
+  settingsFetch.mockResolvedValueOnce(speechCatalog(parakeetSelection, true));
+  await chooseParakeet();
+  expect(screen.getByRole("combobox", { name: "Quantization" })).toHaveTextContent("int8");
+  expect(trigger).toHaveTextContent("Parakeet");
+  expect(settingsPuts()).toEqual([parakeetSelection, parakeetSelection]);
+  navigate("language");
+  expect(screen.queryByRole("radio", { name: "Japanese" })).toBeNull();
+});
+
+it("keeps live ONNX progress for the catalog quantization during a slow status read", async () => {
+  await mountLoaded({}, "language");
+  const delayed = deferNextResponse();
+  navigate("providers");
+  const progress = {
+    apiVersion: "1",
+    type: "onnx_download_progress",
+    modelId: "sample",
+    status: "downloading",
+  } as const;
+  act(() => {
+    receiveModel()({ ...progress, quantization: "int8", progress: 76 });
+    receiveModel()({ ...progress, quantization: "fp16", progress: 44 });
+  });
+  await act(async () => delayed(onnx({ status: "downloading", progress: 25 })));
+  expect(screen.getByText("76%")).toBeVisible();
+  expect(modelReads()).toHaveLength(1);
+});
+
+it("does not mistake an older key acknowledgement for the unsaved draft", async () => {
+  await mountLoaded({}, "apiKeys");
+  fireEvent.click(document.querySelector('[data-credential-id="Mistral"]')!);
+  const field = await screen.findByLabelText("Credential");
+  const finish = deferNextResponse();
+  fireEvent.change(field, { target: { value: "first-stub" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(settingsPuts()).toHaveLength(1));
+  fireEvent.change(field, { target: { value: "second-stub" } });
+  await act(async () => finish(Response.json({})));
+  expect(field).toHaveValue("second-stub");
+  expect(screen.queryByRole("button", { name: "Saved" })).toBeNull();
+  fireEvent.keyDown(field, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  navigate("providers");
+  expect(screen.getByTitle(/^Mistral Batch:/)).toHaveAttribute("aria-haspopup", "dialog");
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("keeps the filtered model visible and focused after a credential dialog, and masks it on reopen", async () => {
+  await mountLoaded({}, "providers");
+  const search = screen.getByRole("searchbox", { name: "Filter providers and models" });
+  fireEvent.change(search, { target: { value: "mistral" } });
+  expect(screen.queryByTitle(/^OpenAI Batch:/)).not.toBeInTheDocument();
+  const model = screen.getByTitle(/^Mistral Batch:/);
+  model.focus();
+  fireEvent.click(model);
+  const field = await screen.findByLabelText("Credential");
+  fireEvent.click(screen.getByRole("button", { name: "Show credential" }));
+  expect(field).toHaveAttribute("type", "text");
+  fireEvent.keyDown(field, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(model).toHaveFocus());
+  expect(search).toHaveValue("mistral");
+  fireEvent.click(model);
+  expect(await screen.findByLabelText("Credential")).toHaveAttribute("type", "password");
+});
+
+it("finds German settings by simple spelling without ever searching credentials, vocabulary, or prompts", async () => {
+  await mountLoaded(
+    {
+      postProcessingPrompt: "user template ${output}",
+      customVocab: "private-vocabulary",
+      summarizationPrompt: "private-prompt",
+      apiKeys: { mistral: "private-credential" },
+    },
+    "language",
+  );
+  fireEvent.click(screen.getByRole("radio", { name: "Switch interface to German" }));
+  const search = await screen.findByRole("combobox", { name: "Einstellungen suchen" });
+  search.focus();
+  for (const name of ["private-prompt", "private-vocabulary", "private-credential"]) {
+    fireEvent.change(search, { target: { value: name } });
+    expect(screen.queryByRole("option", { selected: false, name: /private/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Keine passenden Einstellungen");
+  }
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(search).toHaveValue("");
+  fireEvent.change(search, { target: { value: "schluessel Soniox" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(document.querySelector('[data-credential-id="Soniox"]')).toHaveFocus();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  fireEvent.change(search, { target: { value: "Termin" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(document.getElementById("setting-outlook")).toHaveFocus();
+  expect(settingsPuts()).toHaveLength(0);
 });
 
 function cleanupPromptField(locale: "de" | "en"): HTMLTextAreaElement {
@@ -310,10 +1169,93 @@ function typeInto(field: HTMLTextAreaElement | HTMLInputElement, text: string): 
   return value;
 }
 
+const localCleanup = { postProcessingEngine: "local", postProcessingEnabled: true, localPolishingVariant: "qad_q4_0" };
+const cloudCleanup = { ...localCleanup, postProcessingEngine: "cloud" };
+
+it("verifies a lost cloud switch with a read and never replays the change", async () => {
+  await mountLoaded(localCleanup, "cleanup");
+  const field = screen.getByPlaceholderText("Enter terms, one per line...");
+  fireEvent.change(field, { target: { value: "private draft" } });
+  const switchEngine = screen.getByRole("button", { name: "Cloud" });
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  const acknowledge = deferNextResponse();
+  fireEvent.click(switchEngine);
+  await waitFor(() => expect(settingsPuts()).toEqual([{ postProcessingEngine: "cloud" }]));
+  expect(switchEngine).toBeDisabled();
+  expect(screen.queryByText(/Cleanup runs only on this device/)).toBeNull();
+  expect(settingsFetch.mock.calls.at(-1)?.[1]?.method ?? "GET").toBe("GET");
+  await act(async () => acknowledge(Response.json({ ...cloudCleanup, customVocab: "server value" })));
+  expect(switchEngine).toHaveAttribute("aria-pressed", "true");
+  expect(field).toHaveValue("private draft");
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it.each(["down", "malformed"])("keeps an uncertain route visible until a successful check (%s)", async (mode) => {
+  await mountLoaded(localCleanup, "cleanup");
+  settingsFetch.mockResolvedValueOnce(Response.json({}));
+  if (mode === "down") settingsFetch.mockRejectedValueOnce(new TypeError("unreachable"));
+  else settingsFetch.mockResolvedValueOnce(Response.json({ postProcessingEngine: "local" }));
+  fireEvent.click(screen.getByRole("button", { name: "Cloud" }));
+  const check = await screen.findByRole("button", { name: "Check cleanup setting" });
+  expect(screen.getByText("Cleanup setting unconfirmed")).toBeVisible();
+  expect(screen.queryByText(/Cleanup runs only on this device/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Cloud" })).toBeDisabled();
+  expect(screen.getByRole("switch", { name: "Live post-processing" })).toBeDisabled();
+  navigate("language");
+  expect(check).toBeVisible();
+  navigate("cleanup");
+  settingsFetch.mockResolvedValueOnce(Response.json(cloudCleanup));
+  fireEvent.click(check);
+  await waitFor(() => expect(screen.queryByText("Cleanup setting unconfirmed")).toBeNull());
+  expect(screen.getByRole("button", { name: "Cloud" })).toHaveAttribute("aria-pressed", "true");
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("uses the service's actual cleanup switch after it rejects the requested change", async () => {
+  await mountLoaded(cloudCleanup, "cleanup");
+  settingsFetch.mockResolvedValueOnce(new Response("private response", { status: 500 }));
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...localCleanup, postProcessingEnabled: false }));
+  fireEvent.click(screen.getByRole("switch", { name: "Live post-processing" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Local" })).toHaveAttribute("aria-pressed", "true"));
+  expect(screen.getByRole("switch", { name: "Live post-processing" })).not.toBeChecked();
+  expect(settingsPuts()).toEqual([{ postProcessingEnabled: false }]);
+  expect(JSON.stringify(toast.mock.calls)).not.toContain("private response");
+});
+
+it.each([{}, { apiKeys: { mistral: "old-credential" } }])(
+  "leaves a key editable when its value is not acknowledged %#",
+  async (payload) => {
+    await mountLoaded({}, "apiKeys");
+    fireEvent.click(document.querySelector('[data-credential-id="Mistral"]')!);
+    const field = await screen.findByLabelText("Credential");
+    settingsFetch.mockResolvedValueOnce(Response.json(payload));
+    fireEvent.change(field, { target: { value: "new-credential" } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(field).toHaveValue("new-credential");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Credential not confirmed" }));
+    expect(JSON.stringify(toast.mock.calls)).not.toMatch(/(old|new)-credential/);
+    settingsFetch.mockResolvedValueOnce(Response.json({ apiKeys: { mistral: "new-credential" } }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(screen.getByRole("button", { name: "Saved" })).toBeDisabled();
+    expect(settingsPuts()).toHaveLength(2);
+  },
+);
+
 const typedPhrase = "Scriber, Pipecat, MAI-2";
 
+it("associates the cloud cleanup menus with their distinct visible labels", async () => {
+  await mountLoaded({ postProcessingEnabled: true, postProcessingEngine: "cloud" }, "cleanup");
+  for (const name of ["Post-processing model", "Fallback model (OpenRouter)"]) {
+    const trigger = screen.getByRole("combobox", { name });
+    expect(screen.getByLabelText(name)).toBe(trigger);
+    expect(screen.getByRole("button", { name: `Help with ${name}` })).toBeVisible();
+  }
+  expect(settingsPuts()).toEqual([]);
+});
+
 it("typing custom vocabulary renders only its field and autosaves the final text once", async () => {
-  await mountLoaded({ customVocab: "Saved" });
+  await mountLoaded({ customVocab: "Saved" }, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
   expect(field.value).toBe("Saved");
   vi.mocked(InfoTooltip).mockClear();
@@ -334,7 +1276,7 @@ it("typing custom vocabulary renders only its field and autosaves the final text
 });
 
 it("custom vocabulary blur saves the newest text before the debounce without a duplicate later", async () => {
-  await mountLoaded();
+  await mountLoaded({}, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
 
   const finalValue = typeInto(field, typedPhrase);
@@ -348,20 +1290,24 @@ it("custom vocabulary blur saves the newest text before the debounce without a d
 });
 
 it("prompt fields keep keystrokes local and persist the newest text on blur and reset", async () => {
-  await mountLoaded({ summarizationPrompt: "Old summary prompt", postProcessingPrompt: "Old cleanup ${output}" });
+  await mountLoaded(
+    { summarizationPrompt: "Old summary prompt", postProcessingPrompt: "Old cleanup ${output}" },
+    "summarization",
+  );
   const summaryPrompt = screen.getByPlaceholderText<HTMLTextAreaElement>(
     "Summarize the key points, decisions, and action items. Keep it concise and structured.",
   );
-  const cleanupPrompt = cleanupPromptField("en");
   expect(summaryPrompt.value).toBe("Old summary prompt");
+  vi.mocked(InfoTooltip).mockClear();
+  summaryPrompt.focus();
+  const summaryValue = typeInto(summaryPrompt, ` ${typedPhrase}`);
+  expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
+  navigate("cleanup");
+  const cleanupPrompt = cleanupPromptField("en");
   expect(cleanupPrompt.value).toBe("Old cleanup ${output}");
   vi.mocked(InfoTooltip).mockClear();
-
-  const summaryValue = typeInto(summaryPrompt, ` ${typedPhrase}`);
   const cleanupValue = typeInto(cleanupPrompt, ` ${typedPhrase}`);
-
   expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
-  fireEvent.blur(summaryPrompt);
   fireEvent.blur(cleanupPrompt);
   await waitFor(() =>
     expect(settingsPuts()).toEqual([{ summarizationPrompt: summaryValue }, { postProcessingPrompt: cleanupValue }]),
@@ -376,7 +1322,7 @@ it("prompt fields keep keystrokes local and persist the newest text on blur and 
 
 it("replaces a stored default cleanup prompt from another interface language once loaded", async () => {
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
-  await mountLoaded({ postProcessingPrompt: defaultPostProcessingPrompt("en") });
+  await mountLoaded({ postProcessingPrompt: defaultPostProcessingPrompt("en") }, "cleanup");
 
   const germanDefault = defaultPostProcessingPrompt("de");
   await waitFor(() => expect(settingsPuts()).toEqual([{ postProcessingPrompt: germanDefault }]));
@@ -384,7 +1330,7 @@ it("replaces a stored default cleanup prompt from another interface language onc
 });
 
 it("custom OpenRouter model input updates its own action and saves the canonical code", async () => {
-  await mountLoaded({ apiKeys: { openai: "saved-key", openrouter: "saved-router-key" } });
+  await mountLoaded({ apiKeys: { openai: "saved-key", openrouter: "saved-router-key" } }, "summarization");
   const field = document.querySelector<HTMLInputElement>("#summary-custom-openrouter-model")!;
   const form = field.closest("form")!;
   const useButton = () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
@@ -409,7 +1355,7 @@ it("custom OpenRouter model input updates its own action and saves the canonical
 
 function deferNextResponse() {
   let finish!: (response: Response) => void;
-  vi.mocked(fetchWithTimeout).mockReturnValueOnce(
+  settingsFetch.mockReturnValueOnce(
     new Promise((resolve) => {
       finish = resolve;
     }),
@@ -418,7 +1364,7 @@ function deferNextResponse() {
 }
 
 it("updates only the voice sample dialog during recording and resets it after a successful retry", async () => {
-  await mountLoaded({ voiceprintLibraryOptIn: true });
+  await mountLoaded({ voiceprintLibraryOptIn: true }, "meetings");
   const add = screen.getByText("Add voice").closest("button")!;
   await waitFor(() => expect(add).toBeEnabled());
   fireEvent.click(add);
@@ -458,7 +1404,7 @@ it("updates only the voice sample dialog during recording and resets it after a 
 });
 
 it("preserves text entered while a failed reset is pending", async () => {
-  await mountLoaded({ postProcessingPrompt: "Prior cleanup ${output}" });
+  await mountLoaded({ postProcessingPrompt: "Prior cleanup ${output}" }, "cleanup");
   const field = cleanupPromptField("en");
   const finish = deferNextResponse();
   fireEvent.click(screen.getByRole("button", { name: "Reset prompt" }));
@@ -472,7 +1418,7 @@ it("preserves text entered while a failed reset is pending", async () => {
 });
 
 it("restores the saved caption preference if both queued changes fail", async () => {
-  await mountLoaded({ youtubePreferCaptions: true });
+  await mountLoaded({ youtubePreferCaptions: true }, "summarization");
   const toggle = screen.getByRole("switch", { name: "Use YouTube captions before audio transcription" });
   const finishFirst = deferNextResponse();
   const finishSecond = deferNextResponse();
@@ -492,7 +1438,7 @@ it("restores the saved caption preference if both queued changes fail", async ()
 it.each([false, true])(
   "keeps the newest provider choice while saves queue and restores the last confirmed model (first save succeeds %s)",
   async (firstSucceeds) => {
-    await mountLoaded({ defaultSttService: "deepgram" });
+    await mountLoaded({ defaultSttService: "deepgram" }, "providers");
     const initial = screen
       .getAllByTitle(/^Deepgram:/)
       .find((button) => button.getAttribute("aria-checked") === "true")!;
@@ -511,6 +1457,7 @@ it.each([false, true])(
     });
     expect(settingsPuts()).toEqual([{ defaultSttService: "openai" }, { defaultSttService: "openai_async" }]);
     expect(batch).toHaveAttribute("aria-checked", "true");
+    settingsFetch.mockResolvedValueOnce(Response.json({ defaultSttService: firstSucceeds ? "openai" : "deepgram" }));
     await act(async () => {
       finishSecond(new Response("failed", { status: 500 }));
     });
@@ -543,10 +1490,80 @@ it("dragging the bar-count slider updates only its control and saves once on com
   await waitFor(() => expect(settingsPuts()).toEqual([{ visualizerBarCount: 65 }]));
 });
 
+it("compares animated samples without saving until the chosen style is applied", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "bars" });
+  const button = (name: string) => screen.getByRole("button", { name });
+  const trigger = button("Preview");
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Recording indicator" });
+  expect(dialog).toHaveTextContent("Simulated signal without microphone access.");
+  fireEvent.keyDown(dialog, { key: "ArrowRight" });
+  expect(dialog).toHaveTextContent("Blue Wave");
+  fireEvent.click(button("Freeze"));
+  fireEvent.click(button("Replay"));
+  fireEvent.click(button("Next style"));
+  expect(dialog).toHaveTextContent("Energy wave");
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(settingsPuts()).toEqual([]);
+
+  fireEvent.click(trigger);
+  expect(await screen.findByRole("dialog")).toHaveTextContent("Bars");
+  fireEvent.click(button("Previous style"));
+  fireEvent.click(button("Next style"));
+  fireEvent.click(button("Next style"));
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(button("Use style"));
+  await waitFor(() => expect(settingsPuts()).toEqual([{ overlayVisualizerStyle: "blue_wave" }]));
+  expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
+});
+
+it("restores Blue Wave from settings and keeps it distinct from Blue flame", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "blue_wave" });
+  expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("radio", { name: "Blue flame" })).toHaveAttribute("aria-checked", "false");
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("keeps the most recent overlay style and rolls a failed save back to the last success", async () => {
+  await mountLoaded({ overlayVisualizerStyle: "bars" });
+  const first = deferNextResponse();
+  const energy = screen.getByRole("radio", { name: "Energy wave" });
+  const flame = screen.getByRole("radio", { name: "Blue flame" });
+  fireEvent.click(energy);
+  await waitFor(() => expect(settingsPuts()).toEqual([{ overlayVisualizerStyle: "energy_wave" }]));
+  fireEvent.click(flame);
+  expect(flame).toHaveAttribute("aria-checked", "true");
+  settingsFetch.mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  await act(async () => first(Response.json({ overlayVisualizerStyle: "energy_wave" })));
+  await waitFor(() =>
+    expect(settingsPuts()).toEqual([
+      { overlayVisualizerStyle: "energy_wave" },
+      { overlayVisualizerStyle: "blue_flame" },
+    ]),
+  );
+  expect(energy).toHaveAttribute("aria-checked", "true");
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("retains the saved bar count across settings section switches", async () => {
+  await mountLoaded({ visualizerBarCount: 45 });
+  const slider = screen.getByLabelText("Visualizer bar count");
+  settingsFetch.mockResolvedValueOnce(Response.json({ visualizerBarCount: 68 }));
+  fireEvent.change(slider, { target: { value: "68" } });
+  await act(async () => fireEvent.blur(slider));
+  expect(settingsPuts()).toEqual([{ visualizerBarCount: 68 }]);
+  navigate("language");
+  expect(screen.queryByLabelText("Visualizer bar count")).toBeNull();
+  navigate("transcription");
+  expect(screen.getByLabelText("Visualizer bar count")).toHaveValue("68");
+});
+
 it("rolls a failed bar-count commit back to the last saved count", async () => {
   await mountLoaded({ visualizerBarCount: 70 });
   const slider = screen.getByLabelText("Visualizer bar count");
-  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(new Response("save failed", { status: 500 }));
+  settingsFetch.mockResolvedValueOnce(new Response("save failed", { status: 500 }));
   fireEvent.change(slider, { target: { value: "80" } });
   fireEvent.blur(slider);
   await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" })));
@@ -597,7 +1614,7 @@ function updateTileValue(label: string): HTMLElement {
 
 it("labels the installed version tile and offers install only when an update is available", async () => {
   localStorage.removeItem(DESKTOP_UPDATE_CACHE_KEY);
-  await mountLoaded();
+  await mountLoaded({}, "updates");
   expect(screen.getByText("Installed")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Check for updates" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Install and restart" })).not.toBeInTheDocument();
@@ -619,7 +1636,7 @@ it("shows install for an available update with relative check times and full-dat
     }),
   );
   onTestFinished(() => localStorage.removeItem(DESKTOP_UPDATE_CACHE_KEY));
-  await mountLoaded();
+  await mountLoaded({}, "updates");
   expect(screen.getByRole("button", { name: "Install and restart" })).toBeEnabled();
   const lastCheck = updateTileValue("Last check");
   expect(lastCheck.textContent).toMatch(/^Today, /);

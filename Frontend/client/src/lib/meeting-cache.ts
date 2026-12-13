@@ -1,4 +1,6 @@
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import { REST_API_VERSION } from "./api-types";
+import { applySpeakerAssignmentConfirmation } from "./meeting-speaker-assignments";
 import type {
   MeetingActionItem,
   MeetingCapabilities,
@@ -6,11 +8,14 @@ import type {
   MeetingNote,
   MeetingProcessingProgress,
   MeetingSegment,
+  MeetingSpeakerAssignmentConfirmationResponse,
   MeetingSpeakerAssignmentsResponse,
   MeetingState,
   MeetingSummary,
   MeetingsResponse,
   MeetingTranscriptCheckpoint,
+  SpeakerProfilesResponse,
+  SpeakerProfileSummary,
 } from "@/lib/api-types";
 
 const ACTIVE_MEETING_STATES = new Set<MeetingState>([
@@ -160,22 +165,71 @@ export function applyMeetingProgressEvent(
   );
 }
 
+// The server exposes the newest active meeting. A background analysis of an
+// older one must not take over the controls for a newer recording.
+function nextActiveMeeting(current: MeetingSummary | null, incoming: MeetingSummary) {
+  if (!isActiveMeetingState(incoming.state)) return current?.id === incoming.id ? null : current;
+  if (current && current.id !== incoming.id && Date.parse(current.createdAt) > Date.parse(incoming.createdAt)) {
+    return current;
+  }
+  return incoming;
+}
+
+// Outside the workspace, keep the last usable snapshot and request one
+// fresh detail when it reopens. Ignore further events and unopened IDs.
+export function deferClosedMeetingUpdate(client: QueryClient, meetingId: string): boolean {
+  const queryKey = ["/api/meetings", meetingId];
+  const cached = client.getQueryState(queryKey);
+  // A speculative read already in flight must see the newer cache write.
+  if (cached?.fetchStatus === "fetching") return false;
+  if (cached?.data && !cached.isInvalidated) {
+    void client.invalidateQueries({ queryKey, exact: true, type: "inactive", refetchType: "none" });
+  }
+  return true;
+}
+
+// setQueryData treats a patch as a fresh response. A pause, title change
+// or pending note save must not erase a previously missed live update.
+function patchMeetingDetail(
+  client: QueryClient,
+  meetingId: string,
+  patch: (current: MeetingDetail | undefined) => MeetingDetail | undefined,
+) {
+  const queryKey = ["/api/meetings", meetingId];
+  const stale = client.getQueryState(queryKey)?.isInvalidated;
+  client.setQueryData<MeetingDetail>(queryKey, patch);
+  if (stale) void client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+}
+
 export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: MeetingSummary): void {
-  const activeMeeting = isActiveMeetingState(meeting.state) ? meeting : null;
   queryClient.setQueryData<MeetingsResponse>(MEETING_LIST_QUERY_KEY, (current) => {
-    if (!current) return current;
-    if (hasNewerMeetingSummary(meeting, [current.items.find((item) => item.id === meeting.id), current.activeMeeting]))
-      return current;
+    if (!current) {
+      // A socket event may arrive while the first compact read is pending.
+      if (
+        !isActiveMeetingState(meeting.state) &&
+        !queryClient.isFetching({ queryKey: MEETING_LIST_QUERY_KEY, exact: true })
+      )
+        return;
+      return {
+        apiVersion: REST_API_VERSION,
+        items: [meeting],
+        total: 1,
+        limit: 1,
+        offset: 0,
+        activeMeeting: nextActiveMeeting(null, meeting),
+      };
+    }
     const index = current.items.findIndex((item) => item.id === meeting.id);
+    if (hasNewerMeetingSummary(meeting, [current.items[index], current.activeMeeting])) return current;
     const items =
       index >= 0
         ? current.items.map((item, itemIndex) => (itemIndex === index ? meeting : item))
-        : [meeting, ...current.items];
+        : [meeting, ...current.items].slice(0, current.limit);
     return {
       ...current,
       items,
       total: Math.max(current.total, current.items.length) + (index >= 0 ? 0 : 1),
-      activeMeeting: activeMeeting ?? (current.activeMeeting?.id === meeting.id ? null : current.activeMeeting),
+      activeMeeting: nextActiveMeeting(current.activeMeeting, meeting),
     };
   });
   queryClient.setQueryData<InfiniteData<MeetingsResponse, number>>(MEETING_HISTORY_QUERY_KEY, (current) => {
@@ -203,7 +257,7 @@ export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: Meet
         items: pageItems,
         total,
         offset,
-        activeMeeting: activeMeeting ?? (page.activeMeeting?.id === meeting.id ? null : page.activeMeeting),
+        activeMeeting: nextActiveMeeting(page.activeMeeting, meeting),
       };
     });
     return {
@@ -215,10 +269,10 @@ export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: Meet
     if (!current || isOlderMeetingSummary(meeting, current.activeMeeting)) return current;
     return {
       ...current,
-      activeMeeting: activeMeeting ?? (current.activeMeeting?.id === meeting.id ? null : current.activeMeeting),
+      activeMeeting: nextActiveMeeting(current.activeMeeting, meeting),
     };
   });
-  queryClient.setQueryData<MeetingDetail>(["/api/meetings", meeting.id], (current) => {
+  patchMeetingDetail(queryClient, meeting.id, (current) => {
     if (!current || isOlderMeetingSummary(meeting, current)) return current;
     return {
       ...current,
@@ -236,6 +290,51 @@ export function applyMeetingSegmentEvent(queryClient: QueryClient, meetingId: st
         }
       : current,
   );
+}
+
+// Merge only the small set of new rows into the sorted transcript. Repeated
+// interim words for the same turn have already been replaced in the map.
+function mergeLiveBatch(current: MeetingSegment[], pending: Map<string, MeetingSegment>) {
+  const incoming = [...pending.values()].sort(compareMeetingSegments);
+  const result: MeetingSegment[] = [];
+  let head = 0;
+  let previous: MeetingSegment | undefined;
+  for (const row of current) {
+    if (row.revision === "canonical") return current;
+    if (previous && compareMeetingSegments(previous, row) >= 0) {
+      // Older unsorted snapshots retain the individual merge semantics.
+      return [...pending.values()].reduce(mergeMeetingSegment, current);
+    }
+    previous = row;
+    if (pending.has(row.id)) continue;
+    while (head < incoming.length && compareMeetingSegments(incoming[head], row) < 0) result.push(incoming[head++]);
+    result.push(row);
+  }
+  while (head < incoming.length) result.push(incoming[head++]);
+  return result;
+}
+
+/** Unfinished words exist only in the socket events. Keep just the latest
+ * reference per turn while the selected transcript isn't being displayed. */
+export function createLiveSegmentBatch(client: QueryClient, meetingId: string) {
+  const pending = new Map<string, MeetingSegment>();
+  const flush = () => {
+    if (!pending.size) return;
+    patchMeetingDetail(client, meetingId, (current) => {
+      // The completed transcript may legitimately contain no speech.
+      if (!current || current.state === "ready" || current.state === "discarded") return;
+      const segments = mergeLiveBatch(current.segments, pending);
+      return segments === current.segments ? undefined : { ...current, segments };
+    });
+    pending.clear();
+  };
+  return {
+    flush,
+    add(segment: MeetingSegment) {
+      pending.set(segment.id, segment);
+      if (pending.size >= 32) flush();
+    },
+  };
 }
 
 export function applyMeetingCheckpointEvent(
@@ -274,9 +373,12 @@ export function applyMeetingActionItem(queryClient: QueryClient, meetingId: stri
 /** Apply a returned or websocket note without refetching the complete transcript. */
 export function applyMeetingNoteEvent(queryClient: QueryClient, meetingId: string, note: MeetingNote): void {
   if (note.meetingId !== meetingId) return;
-  queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) => {
+  patchMeetingDetail(queryClient, meetingId, (current) => {
     if (!current) return current;
     const index = current.notes.findIndex((item) => item.id === note.id);
+    // Writer generations are scoped to one client. Use server time across
+    // writers when HTTP and websocket delivery reach us out of order.
+    if (index >= 0 && Date.parse(note.updatedAt) < Date.parse(current.notes[index].updatedAt)) return current;
     const notes =
       index >= 0
         ? current.notes.map((item, itemIndex) => (itemIndex === index ? note : item))
@@ -285,13 +387,13 @@ export function applyMeetingNoteEvent(queryClient: QueryClient, meetingId: strin
   });
 }
 
-/** Keep the transcript and assignment card in sync after an inline speaker rename. */
-export function applyMeetingSpeakerName(
+/** Only the confirmed name applies to this meeting. Keep the durable voice and all other suggestions intact. */
+export function applyMeetingSpeakerAssignment(
   queryClient: QueryClient,
   meetingId: string,
-  speakerId: string,
-  displayName: string,
+  response: MeetingSpeakerAssignmentConfirmationResponse,
 ): void {
+  const { speakerId, displayName, source } = response.assignment;
   queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) =>
     current
       ? {
@@ -301,7 +403,7 @@ export function applyMeetingSpeakerName(
               ? {
                   ...speaker,
                   displayName,
-                  displayNameSource: "manual",
+                  displayNameSource: source ? "manual" : speaker.label === displayName ? "anonymous" : "profile",
                 }
               : speaker,
           ),
@@ -326,39 +428,72 @@ export function applyMeetingSpeakerName(
   );
   queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
     ["/api/meetings", meetingId, "speaker-assignments"],
-    (current) =>
-      current
-        ? {
-            ...current,
-            items: current.items.map((item) =>
-              item.speakerId === speakerId
-                ? {
-                    ...item,
-                    currentDisplayName: displayName,
-                    // The backend treats a manual rename as a new identity decision: it
-                    // clears the confirmed Outlook participant link and renames a linked
-                    // Voice Library profile. Cached suggestions were derived from the old
-                    // identity, so none of them are safe to keep for this speaker.
-                    confirmedAttendee: null,
-                    confirmedCustomName: null,
-                    participantLinkSource: "",
-                    profileMatch: item.profileMatch
-                      ? {
-                          ...item.profileMatch,
-                          displayName,
-                        }
-                      : null,
-                    suggestions: [],
-                  }
-                : item,
-            ),
-          }
-        : current,
+    (current) => applySpeakerAssignmentConfirmation(current, response),
   );
+  void queryClient.invalidateQueries({ queryKey: ["/api/meetings", meetingId, "email-preview"], exact: true });
+  // Clearing an alias may restore a durable profile or an anonymous label.
+  if (!source) void refreshMeetingDetail(queryClient, meetingId);
+}
+
+export type SavedVoiceName = Pick<SpeakerProfileSummary, "id" | "displayName" | "isNamed" | "updatedAt">;
+
+/** A library rename affects automatic matches, never a manually assigned meeting name. */
+export function applySavedVoiceName(client: QueryClient, profile: SavedVoiceName) {
+  const profiles = ["/api/meetings/speaker-profiles"];
+  client.setQueryData<SpeakerProfilesResponse>(
+    profiles,
+    (current) =>
+      current && {
+        ...current,
+        items: current.items.map((item) =>
+          item.id === profile.id
+            ? {
+                ...item,
+                displayName: profile.displayName,
+                isNamed: profile.isNamed,
+                updatedAt: profile.updatedAt,
+              }
+            : item,
+        ),
+      },
+  );
+  client.setQueriesData<MeetingSpeakerAssignmentsResponse>(
+    { predicate: ({ queryKey: key }) => key[0] === "/api/meetings" && key[2] === "speaker-assignments" },
+    (current) =>
+      current && {
+        ...current,
+        items: current.items.map((item) => {
+          if (item.profileId !== profile.id && item.profileMatch?.profileId !== profile.id) return item;
+          return {
+            ...item,
+            profileDisplayName: profile.displayName,
+            profileIsNamed: profile.isNamed,
+            profileMatch:
+              item.profileMatch?.profileId === profile.id
+                ? { ...item.profileMatch, displayName: profile.displayName }
+                : item.profileMatch,
+          };
+        }),
+      },
+  );
+  // The backend owns match thresholds. Reload only linked meeting details so
+  // unrelated, one-off speaker suggestions survive this change.
+  void client.invalidateQueries({
+    predicate: ({ queryKey: key, state }) =>
+      key[0] === "/api/meetings" &&
+      key.length === 2 &&
+      Boolean((state.data as MeetingDetail | undefined)?.speakers?.some((s) => s.profileId === profile.id)),
+  });
+  void client.invalidateQueries({ queryKey: profiles, exact: true });
 }
 
 /** A split invalidates the local match, but preserves unrelated paid suggestions. */
-export function applyMeetingSpeakerProfileSplit(queryClient: QueryClient, meetingId: string, speakerId: string): void {
+export function applyMeetingSpeakerProfileSplit(
+  queryClient: QueryClient,
+  meetingId: string,
+  speakerId: string,
+  newProfileId: string,
+): void {
   queryClient.setQueryData<MeetingSpeakerAssignmentsResponse>(
     ["/api/meetings", meetingId, "speaker-assignments"],
     (current) =>
@@ -369,7 +504,11 @@ export function applyMeetingSpeakerProfileSplit(queryClient: QueryClient, meetin
               item.speakerId === speakerId
                 ? {
                     ...item,
+                    profileId: newProfileId,
+                    profileDisplayName: null,
+                    profileIsNamed: false,
                     profileMatch: null,
+                    suggestions: item.suggestions.filter((suggestion) => suggestion.source !== "voice_profile"),
                   }
                 : item,
             ),

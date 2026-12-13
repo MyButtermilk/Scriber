@@ -27,11 +27,11 @@ pub const OVERLAY_WINDOW_LABEL: &str = "recording-overlay";
 pub const OVERLAY_EVENT: &str = "scriber-overlay-state";
 
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
-const OVERLAY_WIDTH: f64 = 255.0;
+const OVERLAY_WIDTH: f64 = crate::win32_overlay_render::LOGICAL_PILL_WIDTH as f64;
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
-const OVERLAY_HEIGHT: f64 = 78.0;
+const OVERLAY_HEIGHT: f64 = crate::win32_overlay_render::LOGICAL_PILL_HEIGHT as f64;
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
-const OVERLAY_BOTTOM_MARGIN: f64 = 12.0;
+const OVERLAY_BOTTOM_MARGIN: f64 = crate::win32_overlay_render::LOGICAL_BOTTOM_MARGIN as f64;
 const MAX_FALLBACK_NOTIFICATION_EVENTS: usize = 100;
 #[cfg(all(not(test), windows))]
 const FALLBACK_NOTIFICATION_RESULT_TIMEOUT: Duration = Duration::from_millis(350);
@@ -47,8 +47,6 @@ static FALLBACK_NOTIFICATION_HISTORY: OnceLock<Mutex<FallbackNotificationHistory
     OnceLock::new();
 #[cfg(all(not(test), windows))]
 static FALLBACK_NOTIFICATION_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
-#[cfg(all(not(test), windows))]
-static PILL_STOP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Default)]
 struct FallbackNotificationHistory {
@@ -149,6 +147,8 @@ struct OverlayEventPayload {
     revision: u64,
     mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    owner_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error_category: Option<String>,
     visible: bool,
     rms: Option<f64>,
@@ -163,25 +163,13 @@ pub fn set_app_handle(app: tauri::AppHandle) {
 pub fn set_app_handle(_app: tauri::AppHandle) {}
 
 #[cfg(all(not(test), windows))]
-fn on_win32_overlay_click_stop() {
-    if PILL_STOP_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
+pub(crate) fn on_win32_overlay_click_stop(owner: Option<uuid::Uuid>) -> bool {
+    let sent = overlay_app_handle()
+        .is_ok_and(|app| crate::stop_live_recording_from_shell(&app, owner).is_ok());
+    if !sent {
+        crate::write_shell_log("native overlay stop was not acknowledged");
     }
-    struct StopLatchGuard;
-    impl Drop for StopLatchGuard {
-        fn drop(&mut self) {
-            PILL_STOP_IN_FLIGHT.store(false, Ordering::Release);
-        }
-    }
-    let _guard = StopLatchGuard;
-    if let Ok(app) = overlay_app_handle() {
-        if let Err(err) = crate::stop_live_recording_from_shell(&app) {
-            crate::write_shell_log(&format!("native overlay click stop failed: {err}"));
-        }
-    }
+    sent
 }
 
 #[cfg(all(not(test), windows))]
@@ -189,7 +177,7 @@ fn on_win32_overlay_click_stop() {
 pub fn create_overlay_window(_app: &tauri::App) -> tauri::Result<()> {
     // Native Win32 layered overlay is lazily initialized on first prepare/show,
     // avoiding any WebView2 process at startup or in tray-idle.
-    if let Err(err) = crate::win32_overlay::ensure_created(on_win32_overlay_click_stop) {
+    if let Err(err) = crate::win32_overlay::ensure_created() {
         crate::write_shell_log(&format!("win32 native overlay init warning: {err}"));
         return Ok(());
     }
@@ -453,10 +441,56 @@ fn live_mic_error_notification_copy(category: &str, locale: crate::UiLocale) -> 
     }
 }
 
+fn dictation_insertion_skipped_copy(
+    payload: &Value,
+    locale: crate::UiLocale,
+) -> Result<(&'static str, &'static str), String> {
+    let reason = payload
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.get("reason"))
+        .and_then(Value::as_str);
+    match (reason, locale) {
+        (Some("target_changed" | "target_unavailable"), crate::UiLocale::De) => Ok((
+            "Diktat nicht eingefügt",
+            "Du kannst dein Diktat aus dem Verlauf kopieren und im gewünschten Fenster einfügen.",
+        )),
+        (Some("target_changed" | "target_unavailable"), crate::UiLocale::En) => Ok((
+            "Dictation not inserted",
+            "You can copy your dictation from History and paste it into the intended window.",
+        )),
+        (Some("clipboard_changed"), crate::UiLocale::De) => Ok((
+            "Diktat nicht eingefügt",
+            "Die Zwischenablage hat sich geändert. Du kannst dein Diktat aus dem Verlauf kopieren.",
+        )),
+        (Some("clipboard_changed"), crate::UiLocale::En) => Ok((
+            "Dictation not inserted",
+            "The clipboard changed before pasting. You can copy your dictation from History.",
+        )),
+        (Some("insertion_unconfirmed"), crate::UiLocale::De) => Ok((
+            "Einfügen nicht bestätigt",
+            "Prüfe zuerst das Zielfenster, damit du nichts doppelt einfügst. Fehlt der Text, kopiere ihn aus dem Verlauf.",
+        )),
+        (Some("insertion_unconfirmed"), crate::UiLocale::En) => Ok((
+            "Insertion unconfirmed",
+            "Check the target window first to avoid pasting twice. If the text is missing, copy it from History.",
+        )),
+        (Some("method_unsupported"), crate::UiLocale::De) => Ok((
+            "Diktat manuell einfügen",
+            "Kopiere dein Diktat aus dem Verlauf und füge es im gewünschten Fenster ein.",
+        )),
+        (Some("method_unsupported"), crate::UiLocale::En) => Ok((
+            "Paste your dictation manually",
+            "Copy your dictation from History and paste it into the intended window.",
+        )),
+        _ => Err("invalid dictation insertion notification".to_string()),
+    }
+}
+
 #[cfg(not(test))]
 fn show_windows_desktop_notification(
     app: &tauri::AppHandle,
-    event_id: String,
+    event_id: Option<String>,
     title: String,
     body: String,
 ) -> Result<Value, String> {
@@ -473,14 +507,15 @@ fn show_windows_desktop_notification(
             }));
         }
 
-        {
+        // Reason-only notices have no event identity. A later dictation may have the same reason.
+        if let Some(event_id) = &event_id {
             let history = match fallback_notification_history().lock() {
                 Ok(history) => history,
                 Err(_) => {
                     return Err("fallback notification history lock poisoned".to_string());
                 }
             };
-            if history.contains(&event_id) {
+            if history.contains(event_id) {
                 return Ok(json!({ "accepted": true, "duplicate": true }));
             }
         }
@@ -491,7 +526,7 @@ fn show_windows_desktop_notification(
 
         // A prior worker can finish between the history check and reservation. Reconcile once
         // after owning the lane so the same event is never submitted twice.
-        {
+        if let Some(event_id) = &event_id {
             let history = match fallback_notification_history().lock() {
                 Ok(history) => history,
                 Err(_) => {
@@ -499,25 +534,24 @@ fn show_windows_desktop_notification(
                     return Err("fallback notification history lock poisoned".to_string());
                 }
             };
-            if history.contains(&event_id) {
+            if history.contains(event_id) {
                 FALLBACK_NOTIFICATION_WORKER_ACTIVE.store(false, Ordering::Release);
                 return Ok(json!({ "accepted": true, "duplicate": true }));
             }
         }
 
         let app_id = app.config().identifier.clone();
-        let worker_event_id = event_id.clone();
         let (result_tx, result_rx) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("scriber-desktop-notification".to_string())
             .spawn(move || {
                 let _reservation = FallbackNotificationWorkerReservation;
                 let result = submit_windows_fallback_notification(&app_id, &title, &body);
-                if result.is_ok() {
+                if let (Ok(()), Some(event_id)) = (&result, event_id) {
                     let mut history = fallback_notification_history()
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    history.record(worker_event_id);
+                    history.record(event_id);
                 }
                 let _ = result_tx.send(result);
             });
@@ -557,7 +591,7 @@ pub fn show_post_processing_fallback_notification(payload: &Value) -> Result<Val
         &fallback_model,
         crate::ui_locale_for_app(&app),
     );
-    show_windows_desktop_notification(&app, event_id, title, body)
+    show_windows_desktop_notification(&app, Some(event_id), title, body)
 }
 
 #[cfg(test)]
@@ -574,13 +608,26 @@ pub fn show_live_mic_error_notification(payload: &Value) -> Result<Value, String
     let category = live_mic_error_category(payload)?;
     let app = overlay_app_handle()?;
     let (title, body) = live_mic_error_notification_copy(&category, crate::ui_locale_for_app(&app));
-    show_windows_desktop_notification(&app, event_id, title, body)
+    show_windows_desktop_notification(&app, Some(event_id), title, body)
 }
 
 #[cfg(test)]
 pub fn show_live_mic_error_notification(payload: &Value) -> Result<Value, String> {
     fallback_notification_event_id(payload)?;
     live_mic_error_category(payload)?;
+    Err("desktop notification runtime is unavailable in tests".to_string())
+}
+
+#[cfg(not(test))]
+pub fn show_dictation_insertion_skipped_notification(payload: &Value) -> Result<Value, String> {
+    let app = overlay_app_handle()?;
+    let (title, body) = dictation_insertion_skipped_copy(payload, crate::ui_locale_for_app(&app))?;
+    show_windows_desktop_notification(&app, None, title.to_string(), body.to_string())
+}
+
+#[cfg(test)]
+pub fn show_dictation_insertion_skipped_notification(payload: &Value) -> Result<Value, String> {
+    dictation_insertion_skipped_copy(payload, crate::UiLocale::En)?;
     Err("desktop notification runtime is unavailable in tests".to_string())
 }
 
@@ -774,7 +821,7 @@ fn prepare_overlay(payload: &Value) -> Result<Value, String> {
 
 #[cfg(all(not(test), windows))]
 fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
-    crate::win32_overlay::ensure_created(on_win32_overlay_click_stop)?;
+    crate::win32_overlay::ensure_created()?;
     let (style, bar_count) = update_state(|state| {
         state.window_created = true;
         state.renderer_ready = true;
@@ -817,13 +864,26 @@ fn show_overlay_mode(
             state.visualizer_bar_count,
         )
     });
-    let visible = crate::win32_overlay::sync_visibility(
-        true,
+    let locale = overlay_app_handle()
+        .map(|app| crate::ui_locale_for_app(&app))
+        .unwrap_or(crate::UiLocale::En);
+    let content = crate::win32_overlay_render::OverlayContent::from_status(
         &mode,
+        error_category.as_deref(),
+        locale,
+    );
+    let owner = owner_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|_| "invalid overlay identity".to_string())?;
+    let visible = crate::win32_overlay::sync_visibility(
+        content,
+        owner,
+        locale,
         rms,
         &visualizer_style,
         visualizer_bar_count,
-        on_win32_overlay_click_stop,
     )?;
     if !visible {
         return Err("overlay show failed: native Win32 window remained hidden".to_string());
@@ -869,6 +929,7 @@ fn show_overlay_mode(
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            owner_id: state.owner_id.clone(),
             error_category: state.error_category.clone(),
             visible: state.visible,
             rms: None,
@@ -938,12 +999,12 @@ fn hide_overlay() -> Result<Value, String> {
     let (visualizer_style, visualizer_bar_count) =
         update_state(|state| (state.visualizer_style.clone(), state.visualizer_bar_count));
     let visible = crate::win32_overlay::sync_visibility(
-        false,
-        "hidden",
+        crate::win32_overlay_render::OverlayContent::Hidden,
+        None,
+        crate::UiLocale::En,
         0.0,
         &visualizer_style,
         visualizer_bar_count,
-        on_win32_overlay_click_stop,
     )?;
     if visible {
         return Err("overlay hide failed: native Win32 window remained visible".to_string());
@@ -971,6 +1032,7 @@ fn hide_overlay() -> Result<Value, String> {
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            owner_id: None,
             error_category: None,
             visible: state.visible,
             rms: None,
@@ -1016,6 +1078,7 @@ fn record_audio_level(payload: &Value) -> Result<Value, String> {
             renderer: "tauri-webview",
             revision: state.revision,
             mode: state.mode.clone(),
+            owner_id: state.owner_id.clone(),
             error_category: state.error_category.clone(),
             visible: state.visible,
             rms: Some(rms),
@@ -1232,10 +1295,9 @@ fn overlay_position_for_work_area(
 }
 
 fn normalize_visualizer_style(raw: &str) -> Result<String, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "bars" | "energy_wave" | "blue_flame" => Ok(raw.trim().to_ascii_lowercase()),
-        other => Err(format!("unsupported overlay visualizer style: {other}")),
-    }
+    crate::win32_overlay_render::VisualizerStyle::try_parse(raw)
+        .map(|style| style.as_str().to_owned())
+        .ok_or_else(|| "unsupported overlay visualizer style".to_owned())
 }
 
 fn apply_visualizer_settings_from_payload(payload: &Value) -> Result<(), String> {

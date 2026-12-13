@@ -8,6 +8,7 @@ Only validated code identities from the recording stack cross this boundary.
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections import deque
 from types import TracebackType
 from typing import Any
@@ -51,6 +52,10 @@ def _code_stack(traceback: TracebackType | None) -> list[str]:
 
 def _exception_entry(exc: BaseException) -> dict[str, Any]:
     details: dict[str, Any] = {"error_type": _exception_type(exc)}
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", None)
+        if type(code) is int and 0 <= code <= 0xFFFF:
+            details["sqlite_errorcode"] = code
     stack = _code_stack(exc.__traceback__)
     if stack:
         details["error_stack"] = stack

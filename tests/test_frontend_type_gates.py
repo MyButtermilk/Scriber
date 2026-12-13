@@ -14,7 +14,7 @@ _SOURCE_TOKEN_PATTERN = re.compile(
     |'(?:\\.|[^'\\])*'
     |`(?:\\.|[^`\\])*`
     |[A-Za-z_$][A-Za-z0-9_$]*
-    |\d+(?:\.\d+)?
+    |\d(?:_?\d)*(?:\.\d+)?
     |===|!==|==|!=|=>|\?\?|\?\.|&&|\|\||<=|>=|\+\+|--|\+=|-=|\*=|/=|\*\*
     |[^\s]
     """,
@@ -35,7 +35,7 @@ def source_token_sequence_position(source: str, expected: str) -> int:
         escaped = re.escape(token)
         if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", token):
             escaped = rf"(?<![A-Za-z0-9_$]){escaped}(?![A-Za-z0-9_$])"
-        elif re.fullmatch(r"\d+(?:\.\d+)?", token):
+        elif re.fullmatch(r"\d(?:_?\d)*(?:\.\d+)?", token):
             escaped = rf"(?<![A-Za-z0-9_$.]){escaped}(?![A-Za-z0-9_$.])"
         pattern_parts.append(escaped)
 
@@ -91,23 +91,28 @@ def test_main_webview_reports_only_bounded_long_task_timings() -> None:
 
 
 def test_settings_put_commits_the_server_response_to_the_global_query_cache() -> None:
-    source = _settings_sources()
-    update_section = source[source.index("const updateSettings =") : source.index("const saveCustomVocabulary =")]
+    root = REPO_ROOT / "Frontend" / "client" / "src"
+    writer = (root / "lib" / "settings-writer.ts").read_text(encoding="utf-8")
+    assert "await writer.update(patch)" in _settings_sources()
+    assert "new WeakMap<QueryClient" in writer
+    assert "tail.then(perform)" in writer
+    assert "tail = next.then(" in writer
+    assert "enqueue(() => send(patch, changesRoute))" in writer
 
-    parsed_response = "const updatedSettings = (await res.json()) as SettingsResponse;"
-    cache_write = 'queryClient.setQueryData<SettingsResponse>(["/api/settings"], updatedSettings);'
-    bootstrap_invalidation = "invalidateSettingsBootstrap();"
-    returned_response = "return updatedSettings;"
-
-    assert parsed_response in update_section
-    assert cache_write in update_section
-    assert bootstrap_invalidation in update_section
-    assert returned_response in update_section
-    assert "settingsUpdateQueueRef.current.then(async () =>" in update_section
-    assert "settingsUpdateQueueRef.current = request.then(" in update_section
-    assert update_section.index(parsed_response) < update_section.index(cache_write)
-    assert update_section.index(cache_write) < update_section.index(bootstrap_invalidation)
-    assert update_section.index(bootstrap_invalidation) < update_section.index(returned_response)
+    # A confirmed PUT and a reconciliation GET must both update the recorder
+    # cache before subscribers see the new provider or cleanup state.
+    send = writer[writer.index("async function send(") :]
+    commit = source_token_sequence_position(send, "acceptSettings(changesRoute, saved)")
+    assert send.index("saved = await fetchJsonWithTimeout") < commit < send.index("return saved;")
+    check = writer[writer.index("async function checkRoute(") : writer.index("async function send(")]
+    assert_source_contains_tokens(check, "acceptSettings(change, current, expect)")
+    accept = writer[writer.index("function acceptSettings(") : writer.index("function checking(")]
+    cache = source_token_sequence_position(accept, "remember(settings)")
+    assert cache < source_token_sequence_position(accept, "publish(route)")
+    assert cache < source_token_sequence_position(accept, 'setSpeech("ready", model)')
+    remember = writer[writer.index("function remember(") : writer.index("function acceptSettings(")]
+    write = remember.index('client.setQueryData(["/api/settings"], settings)')
+    assert remember.index("client.cancelQueries(") < write < remember.index("invalidateSettingsBootstrap();")
 
 
 def test_history_and_command_requests_are_abortable_and_deadlined() -> None:
@@ -124,12 +129,12 @@ def test_history_and_command_requests_are_abortable_and_deadlined() -> None:
         encoding="utf-8"
     )
 
-    assert "fetchWithTimeout(" in history_source
+    assert "fetchJsonWithTimeout<TranscriptHistoryPage<TItem>>(" in history_source
     assert "queryFn: ({ pageParam, signal })" in history_source
     assert "offset: pageParam, pageSize, signal" in history_source
     assert "signal?: AbortSignal" in history_source
-    assert command_source.count("fetchWithTimeout(") >= 2
-    assert "fetchWithTimeout(" in live_mic_control_source
+    assert command_source.count("fetchJsonWithTimeout<") >= 2
+    assert "fetchAndReadWithTimeout(" in live_mic_control_source
     assert "queryFn: async ({ signal })" in command_source
     assert "fetchWithTimeout(" in tray_source
 
@@ -160,14 +165,16 @@ def test_windows_taskbar_identity_uses_the_contrast_safe_tray_artwork() -> None:
     assert taskbar_frame.size == tray_frame.size == (32, 32)
     mean_channel_delta = sum(
         abs(taskbar_channel - tray_channel)
-        for taskbar_pixel, tray_pixel in zip(taskbar_frame.getdata(), tray_frame.getdata(), strict=True)
+        for taskbar_pixel, tray_pixel in zip(
+            taskbar_frame.get_flattened_data(), tray_frame.get_flattened_data(), strict=True
+        )
         for taskbar_channel, tray_channel in zip(taskbar_pixel, tray_pixel, strict=True)
     ) / (32 * 32 * 4)
     assert mean_channel_delta < 1.0
     assert (
         sum(
             alpha >= 220 and red >= 235 and green >= 235 and blue >= 235
-            for red, green, blue, alpha in taskbar_frame.getdata()
+            for red, green, blue, alpha in taskbar_frame.get_flattened_data()
         )
         >= 450
     )
@@ -211,7 +218,8 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 
         normal = Image.frombytes("RGBA", (size, size), (icon_dir / f"tray-normal-{size}.rgba").read_bytes())
         assert sum(
-            alpha >= 200 and red >= 225 and green >= 225 and blue >= 225 for red, green, blue, alpha in normal.getdata()
+            alpha >= 200 and red >= 225 and green >= 225 and blue >= 225
+            for red, green, blue, alpha in normal.get_flattened_data()
         ) >= round(size * size * 0.40)
 
     for state in ("normal", "update", "recording"):
@@ -236,7 +244,7 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 
         white_disc_pixels = sum(
             alpha >= 220 and red >= 235 and green >= 235 and blue >= 235
-            for red, green, blue, alpha in state_icon.getdata()
+            for red, green, blue, alpha in state_icon.get_flattened_data()
         )
         assert white_disc_pixels >= 320
 
@@ -246,17 +254,17 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
         dark_taskbar = Image.new("RGBA", (16, 16), (32, 34, 37, 255))
         composited = Image.alpha_composite(dark_taskbar, small)
         light_pixels = sum(
-            red >= 205 and green >= 205 and blue >= 205 for red, green, blue, _alpha in composited.getdata()
+            red >= 205 and green >= 205 and blue >= 205 for red, green, blue, _alpha in composited.get_flattened_data()
         )
         assert light_pixels >= 65
 
     update_blue_pixels = sum(
         alpha >= 180 and blue >= 150 and blue > red * 1.4 and blue > green * 1.1
-        for red, green, blue, alpha in icons["update"].getdata()
+        for red, green, blue, alpha in icons["update"].get_flattened_data()
     )
     recording_red_pixels = sum(
         alpha >= 180 and red >= 160 and red > green * 1.5 and red > blue * 1.5
-        for red, green, blue, alpha in icons["recording"].getdata()
+        for red, green, blue, alpha in icons["recording"].get_flattened_data()
     )
     assert update_blue_pixels >= 50
     assert recording_red_pixels >= 50
@@ -278,22 +286,25 @@ def test_settings_microphones_use_shared_api_types() -> None:
     assert "import type {" in source
     assert "MicrophoneDevice," in source
     assert "MicrophonesResponse," in source
-    assert "useState<MicrophoneDevice[]>([])" in source
+    assert "useState<MicrophoneDevice[] | null>(null)" in source
     assert "(await response.json()) as MicrophonesResponse" in source
     assert "(await res.json()) as MicrophonesResponse" in source
     assert "let microphonePayload = microphones;" in source
     assert "if (!Array.isArray(microphonePayload.devices))" in source
     assert "fetchWithTimeout(" in source
     assert 'apiUrl("/api/microphones")' in source
-    assert 'aria-label={t("Select input device")}' in source
-    assert 'aria-label={t("Select microphone {{microphone}}", { microphone: deviceLabel })}' in source
+    assert 't("Select input device")' in source
+    assert 'aria-describedby={id + "-selection"}' in source
+    assert 't("Select microphone {{microphone}}", { microphone: label })' in source
+    assert 't("No microphones available.")' in source
     assert 't("Loading devices...")' in source
     assert "useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId)" in source
-    assert "if (await saveMicrophone(deviceId, { micDevice: deviceId }))" in source
+    assert "saveMicrophone(deviceId, { micDevice: deviceId })" in source
+    assert "saved && revision === selection.current" in source
     assert "if (!pending.current) confirmed.current = current;" in source
     assert "select(confirmed.current);" in source
     assert 'favoriteMicRestored && typeof msg.restoredDeviceId === "string"' in source
-    assert "import type { MicrophoneDevice }" in websocket_source
+    assert re.search(r'import type \{[^}]*\bMicrophoneDevice\b[^}]*\} from "@/lib/api-types"', websocket_source)
     assert "devices: MicrophoneDevice[]" in websocket_source
     assert "function closeCurrentSocket()" in websocket_source
     assert "if (wsRef.current !== ws)" in websocket_source
@@ -343,7 +354,10 @@ def test_settings_provider_help_links_are_safe_external_links() -> None:
     assert "aaLanguageBenchmarkDetail(0.1, 57, localeTag, t)" in source
     assert 'provider: "OpenRouter"' in source
     assert 'apiKeyField: "openrouter"' in source
-    assert 'apiKeys[spec.apiKeyField] = apiKeyValues[provider] || "";' in source
+    assert_source_contains_tokens(
+        source, 'const apiKeys: Record<string, string> = { [spec.apiKeyField]: apiKeyValues[provider] || "" }'
+    )
+    assert "pending.get(provider) !== token" in source
 
 
 def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
@@ -352,20 +366,25 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     api_types = (frontend / "lib" / "api-types.ts").read_text(encoding="utf-8")
     processing = (frontend / "lib" / "transcript-processing.ts").read_text(encoding="utf-8")
     actions = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
+    queue = (frontend / "components" / "media-processing-queue.tsx").read_text(encoding="utf-8")
+    urls = (frontend / "lib" / "youtube-source.ts").read_text(encoding="utf-8")
+    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
 
     assert "export interface YouTubeSearchItem" in api_types
     assert "export interface YouTubeSearchResponse" in api_types
-    assert "TranscriptDetailResponse," in actions
-    assert_source_contains_tokens(
-        source,
-        'import type { TranscriptHistoryItem, YouTubeSearchItem, YouTubeSearchResponse } from "@/lib/api-types";',
-    )
-    assert "(await res.json()) as YouTubeSearchItem" in source
-    assert "(await res.json()) as YouTubeSearchResponse" in source
-    assert "(await res.json()) as TranscriptDetailResponse" in actions
+    assert "useTranscriptCopy(type)" in actions
+    assert "import type { TranscriptHistoryItem, YouTubeSearchItem }" in source
+    # Search responses are untrusted until each video and its source agree.
+    assert "fetchJsonWithTimeout<unknown>" in source
+    assert "youtubeSearchResults(response, videoId)" in source
+    assert "function youtubeSearchResults(payload: unknown" in urls
+    assert "youtubeVideoId(item.url) !== videoId" in urls
+    copy = (frontend / "hooks" / "use-transcript-copy.ts").read_text(encoding="utf-8")
+    assert "fetchJsonWithTimeout<TranscriptDetailResponse>" in copy
+    assert_source_contains_tokens(copy, "data?.id !== id || data.type !== type")
     assert "type YouTubeSearchItem = {" not in source
     assert "/api/youtube/thumbnail?url=" in source
-    assert "/api/youtube/video?url=${encodeURIComponent(q)}" in source
+    assert "/api/youtube/video?url=${encodeURIComponent(link)}" in source
     assert "encodeURIComponent(value)" in source
     assert 'decoding="async"' in source
     assert 'referrerPolicy="no-referrer"' in source
@@ -373,29 +392,37 @@ def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
     assert "historyStatus = transcriptHistoryStatus(item)" in source
     assert "function isCompletedStep" in processing
     assert 'item.type !== "youtube" || !isCompletedStep(item.step)' in processing
-    assert 'item.summaryStatus === "pending"' in processing
+    assert 'summaryStatus === "pending"' in processing
+    assert 'status === "completed" && item.summaryRunning === false' in processing
     assert (
         'type TranscriptHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";' in processing
     )
     assert "function transcriptHistoryStatus(item: TranscriptHistoryItem): TranscriptHistoryStatus" in processing
-    assert 'item.summaryStatus === "failed" ? "summary_failed"' in processing
+    assert 'summaryStatus === "failed" ? "summary_failed"' in processing
     assert 'historyStatus === "summary_failed"' in source
-    assert "TranscriptSummaryRetryButton" in source
+    assert "TranscriptSummaryButton" in source
     assert "onComplete={onTranscriptChange}" in source
-    assert "onStop={() => onTranscriptChange(item.id)}" in source
+    assert "onStop={refreshHistory}" in source
+    assert "onStop={() => onStop(item.id)}" in queue
     assert 'historyStatus === "failed"' in source
     assert "onTranscriptionRetry(event, item)" in source
     assert 't("Retry transcription")' in source
-    assert 'apiUrl("/api/youtube/transcribe")' in source
-    assert 'description: t("No source URL is available for this video."),' in source
-    assert (
-        'description: t("A new transcription attempt for “{{title}}” has been queued.", { title: item.title }),'
-        in source
-    )
+    assert "apiUrl(`/api/youtube/transcribe?duplicates=${policy}`)" in submission
+    assert 'policy: DuplicatePolicy = "check"' in submission
+    assert 'readMediaSubmission<Partial<TranscriptHistoryItem>>(response, "youtube")' in submission
+    assert 'stage: "start", error: "Missing video URL"' in submission
+    assert "A new transcription attempt for “{{title}}” has been queued." in submission
     assert "isRetryingTranscription={retryingTranscriptId === item.id}" in source
-    assert '? t("Summarizing…")' in source
-    assert source.count("{statusControls}") == 2
-    assert "border-red-200 bg-red-50/95" in source
+    assert "<TranscriptProgressDisplay item={item}" in source
+    assert "<MediaProcessingQueue" in source
+    # Both layouts share a single reachable set of state-dependent actions.
+    assert queue.count("<TranscriptStopButton") == 1
+    assert "<TranscriptStopButton" not in source
+    assert source.count("<TranscriptSummaryButton") == 1
+    assert 'historyStatus !== "ready"' in source
+    assert '<HistoryFailure item={item} summary={historyStatus === "summary_failed"}' in source
+    assert "onClick={() => onStart(item)}" in source
+    assert "disabled={pending || !link}" in source
     assert "isVisiblyProcessing" not in source
     assert "youtubePreferCaptions" in api_types
     settings_source = _settings_sources()
@@ -422,47 +449,69 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
         assert "<TranscriptHistoryActions {...props}" in page_sources[page]
 
     source = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
-    assert "const copyRequestRef = useRef<AbortController | null>(null);" in source
-    assert "if (copyRequestRef.current) return;" in source
-    assert "copyRequestRef.current = request;" in source
-    assert "copyRequestRef.current?.abort()" in source
-    assert "copyRequestRef.current = null;" in source
-    assert source.index("if (request.signal.aborted) return;") < source.index("await navigator.clipboard.writeText(")
-    assert source.index("await navigator.clipboard.writeText(") < source.index("setCopiedId(id)")
-    assert "window.clearTimeout(timer)" in source
+    # A delete can abort just one card. A late response for that card must
+    # never release the lock held by a newer copy on another card.
+    assert_source_contains_tokens(source, "if (deletingRef.current !== id) void copy(id);")
+    assert "cancelCopy(id);" in source
+    copy = (frontend / "hooks" / "use-transcript-copy.ts").read_text(encoding="utf-8")
+    assert_source_contains_tokens(copy, "if (copyRequestRef.current) return false;")
+    assert_source_contains_tokens(copy, "copyRequestRef.current = { id, controller: request };")
+    assert_source_contains_tokens(
+        copy, "if (pending?.id === id) { copyRequestRef.current = null; pending.controller.abort();"
+    )
+    assert_source_contains_tokens(copy, "copyRequestRef.current?.controller.abort()")
+    assert_source_contains_tokens(
+        copy, "if (copyRequestRef.current?.controller === request) { copyRequestRef.current = null;"
+    )
+    assert copy.index("if (request.signal.aborted) return false;") < copy.index("await navigator.clipboard.writeText(")
+    assert_source_contains_tokens(
+        copy, "await navigator.clipboard.writeText(content); if (request.signal.aborted) return false; setCopiedId(id);"
+    )
+    assert "window.clearTimeout(timer)" in copy
     assert "const deletingRef = useRef<string | null>(null);" in source
     assert "if (deletingRef.current) return;" in source
     assert "deletingRef.current = id;" in source
     assert "deleted?.success === false" in source
 
-    live_source = page_sources["LiveMic.tsx"]
-    assert "const toggleRequestInFlightRef = useRef(false);" in live_source
-    assert "if (toggleRequestInFlightRef.current) return;" in live_source
+    commands = (frontend / "contexts" / "LiveMicContext.tsx").read_text(encoding="utf-8")
+    assert "const inFlight = useRef(false);" in commands
+    assert "if (inFlight.current) return false;" in commands
+    assert "inFlight.current = true;" in commands
+    assert "inFlight.current = false;" in commands
+    for consumer in ("pages/LiveMic.tsx", "components/CommandPalette.tsx", "components/live-mic/DictationStop.tsx"):
+        source = (frontend / consumer).read_text(encoding="utf-8")
+        assert "useLiveMicCommand()" in source
+        assert "requestLiveMicStop(" not in source
 
     youtube_source = page_sources["Youtube.tsx"]
     assert "const searchRequestRef = useRef<AbortController | null>(null);" in youtube_source
     assert "if (!q || searchRequestRef.current) return;" in youtube_source
     assert "searchRequestRef.current = request;" in youtube_source
     assert "searchRequestRef.current?.abort()" in youtube_source
-    assert "const startRequestInFlightRef = useRef<string | null>(null);" in youtube_source
-    assert "if (!item?.url || startRequestInFlightRef.current) return;" in youtube_source
-    assert "startRequestInFlightRef.current = requestKey;" in youtube_source
+    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
+    lock = (frontend / "lib" / "youtube-submissions.ts").read_text(encoding="utf-8")
+    assert submission.index("if (!submissions.begin()) return;") < submission.index(
+        "await submit(item, videoId, policy)"
+    )
+    assert "submissions.finish();" in submission
+    assert_source_contains_tokens(lock, "if (this.busy) return false; this.busy = true;")
 
 
-def test_youtube_async_start_only_navigates_while_the_user_is_still_on_youtube() -> None:
-    source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
-    start_section = source[
-        source.index("const startTranscription = useCallback(") : source.index("const retryYoutubeTranscription")
-    ]
-
-    assert "const [location, setLocation] = useLocation();" in source
-    assert ('const currentPath = typeof window !== "undefined" ? window.location.pathname : location;') in start_section
-    assert "const queuedBrowserImport =" in start_section
-    assert (
-        'if (currentPath === "/youtube" && !queuedBrowserImport) {\n'
-        "            setLocation(`/transcript/${rec.id}`);\n"
-        "          }"
-    ) in start_section
+def test_youtube_async_start_only_navigates_from_a_mounted_origin() -> None:
+    frontend = REPO_ROOT / "Frontend" / "client" / "src"
+    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
+    # Both the reader and the search page can initiate work. History gets
+    # the result even if the submitting component has since unmounted.
+    update = submission.index("client.setQueryData")
+    owns_request = submission.index("if (signal.aborted) return;", update)
+    navigation = submission.index("navigate(`/transcript/")
+    assert update < owns_request < navigation
+    assert 'window.location.pathname === "/youtube"' in submission[owns_request:navigation]
+    assert "!parseBrowserYoutubeImport(window.location.search)" in submission[owns_request:navigation]
+    assert "request.current?.controller.abort();" in submission[:update]
+    check = submission.index("await readMediaRetryState(")
+    send = submission.index("await submit(item, videoId, policy)")
+    assert check < submission.index("if (signal.aborted) return;", check) < send < update
 
 
 def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> None:
@@ -473,6 +522,12 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     )
     youtube_source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
     detail_source = (REPO_ROOT / "Frontend" / "client" / "src" / "pages" / "TranscriptDetail.tsx").read_text(
+        encoding="utf-8"
+    )
+    submission = (REPO_ROOT / "Frontend" / "client" / "src" / "hooks" / "use-youtube-submission.ts").read_text(
+        encoding="utf-8"
+    )
+    recovery = (REPO_ROOT / "Frontend" / "client" / "src" / "components" / "youtube-recovery.tsx").read_text(
         encoding="utf-8"
     )
 
@@ -487,16 +542,25 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert 'saveHotkeySetting("hotkey", hotkey,' in settings_source
     assert 'mode: mode === "press_hold" ? "push_to_talk" : "toggle"' in settings_source
     assert "await saveRecordingMode(mode, patch)" in settings_source
-    assert "onSave={(count) => ctrl.updateSettings({ visualizerBarCount: count })}" in settings_source
-    assert "await onSave(count);" in settings_source
+    assert "useOptimisticSetting(state, state.visualizerBarCount, state.setVisualizerBarCount)" in settings_source
+    assert "saveBarCount(count, { visualizerBarCount: count })" in settings_source
+    assert "saveOverlayStyle(style, { overlayVisualizerStyle: style })" in settings_source
     assert "fetchWithTimeout(" in visualizer_helper_source
     assert '{ credentials: "include", signal }' in visualizer_helper_source
 
-    assert 'fetchWithTimeout(apiUrl(url), { credentials: "include", signal: request.signal }, 30_000)' in youtube_source
-    assert_source_contains_tokens(youtube_source, 'fetchWithTimeout(apiUrl("/api/youtube/transcribe"), {')
-    assert 'credentials: "include",' in youtube_source
-    assert re.search(r'fetchWithTimeout\(\s*apiUrl\("/api/youtube/transcribe"\),\s*\{', detail_source)
-    assert 'credentials: "include",' in detail_source
+    assert_source_contains_tokens(
+        youtube_source,
+        'fetchJsonWithTimeout<unknown>(apiUrl(url), { credentials: "include", signal: request.signal }, 30_000)',
+    )
+    assert "useYoutubeSubmission(" in youtube_source
+    assert "<YoutubeTranscriptHelp" in detail_source
+    assert "useYoutubeSubmission({ readerId: props.transcript.id })" in recovery
+    assert_source_contains_tokens(
+        submission,
+        'apiUrl(`/api/youtube/transcribe?duplicates=${policy}`), { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",',
+    )
+    for source in (youtube_source, detail_source, recovery):
+        assert "/api/youtube/transcribe" not in source
 
 
 def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:
@@ -580,7 +644,8 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
     assert "Delete this saved speaker?" in settings
     assert "voiceLibraryDeletePending" in settings
     assert "toggleSpeakerPreview" in settings
-    assert "apiUrl(current.preview.url)" in settings
+    assert 'fetchWithTimeout(apiUrl(preview.url), { credentials: "include", signal }' in settings
+    assert "previewRequest.current?.abort()" in settings
     assert 't("Play sample")' in settings
 
 
@@ -588,7 +653,11 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
     client = REPO_ROOT / "Frontend" / "client" / "src"
     settings = _settings_sources()
     meetings = _meetings_sources()
-    assignments = (client / "components" / "meeting" / "SpeakerAttendeeAssignments.tsx").read_text(encoding="utf-8")
+    meeting = client / "components" / "meeting"
+    assignments = (meeting / "SpeakerAttendeeAssignments.tsx").read_text(encoding="utf-8")
+    speaker = (meeting / "SpeakerAssignmentRow.tsx").read_text(encoding="utf-8")
+    confirm = (meeting / "useSpeakerAssignment.ts").read_text(encoding="utf-8")
+    editor = (meeting / "SpeakerNameControl.tsx").read_text(encoding="utf-8")
 
     assert "outlookDisconnectOpen" in settings
     assert "Disconnect Outlook?" in settings
@@ -601,23 +670,29 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
 
     assert "<SpeakerAttendeeAssignments" in meetings
     assert "speaker-assignments/suggest" in assignments
-    assert "confirmed: true" in assignments
-    assert "participantId" in assignments
-    assert "suggestionSource" in assignments
+    assert "useSpeakerAssignment(" in speaker and "useSpeakerAssignment(" in editor
+    assert "onBlur" not in editor
+    assert "confirmed: true" in confirm
+    assert "/speakers/${speakerId}/attendee" in confirm
+    assert "participantId" in confirm and "suggestionSource" in confirm
+    assert "Save profile name" in editor and "Save name" in editor
     assert 'contact.type === "resource"' in assignments
-    assert "declined invitation" in assignments
+    assert "declined invitation" in speaker
     assert "Saved voice and account matches run first on this device." in assignments
     assert "Outlook email addresses are not sent." in assignments
     assert "Every suggestion stays unconfirmed until you approve it." in assignments
-    assert "Confirmed mappings improve speaker names in the transcript." in assignments
+    assert "Only people from the calendar event can receive an email." in assignments
+    assert "provider may charge" in assignments and "Request suggestions" in assignments
 
 
 def test_meeting_workspace_guards_async_state_and_touch_delete_controls() -> None:
     meetings = _meetings_sources()
 
-    assert "min-[1100px]:pointer-events-none" in meetings
-    assert "min-[1100px]:group-hover:pointer-events-auto" in meetings
-    assert "h-11 w-11" in meetings
+    # Deletion is now directly reachable by touch, keyboard and mouse at every width.
+    assert 'className="meeting-delete h-11 w-11 ' in meetings
+    assert "disabled={OPEN_STATES.has(meeting.state)}" in meetings
+    assert "onClick={() => ctrl.setMeetingPendingDelete(meeting)}" in meetings
+    assert 'aria-label={t("Delete {{title}}", { title: displayTitle })}' in meetings
     assert 'scope: { id: "meeting-action-item-updates" }' in meetings
     assert "<div key={item.id}" in meetings
     assert "<div key={item.updatedAt}" in meetings

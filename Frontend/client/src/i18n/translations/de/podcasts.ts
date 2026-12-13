@@ -2,14 +2,13 @@ import type { TranslationCatalog } from "@/i18n/types";
 
 export const podcastTranslations: TranslationCatalog = {
   "Reference: {{id}}": "Referenz: {{id}}",
-  Retry: "Wiederholen",
   "Please try again.": "Bitte versuche es erneut.",
   "Podcast retry queued": "Podcast wird erneut verarbeitet",
   "The new attempt will appear in File history.": "Der neue Versuch erscheint im Dateiverlauf.",
   "Podcast retry failed": "Podcast konnte nicht erneut gestartet werden",
   "Retry transcription": "Transkription wiederholen",
-  "Audio is deleted after transcription and summary. Listen streams from the publisher and requires an internet connection.":
-    "Audio wird nach Transkription und Zusammenfassung gelöscht. Zum Anhören wird direkt vom Anbieter gestreamt; dafür ist eine Internetverbindung nötig.",
+  "Scriber removes audio after transcription and summary. Listening streams it again over the internet. This device remembers your place for up to 90 days.":
+    "Nach Transkription und Zusammenfassung löscht Scriber die Audiodatei. Zum Anhören brauchst du Internet. Dieses Gerät merkt sich deine Hörposition bis zu 90 Tage.",
   "Podcast playback failed": "Podcast-Wiedergabe fehlgeschlagen",
   "The audio stream is unavailable. Check your internet connection and try again.":
     "Der Audiostream ist nicht verfügbar. Prüfe deine Internetverbindung und versuche es erneut.",
@@ -17,19 +16,51 @@ export const podcastTranslations: TranslationCatalog = {
   "The podcast host returned unsupported compressed data.":
     "Der Podcast-Anbieter hat nicht unterstützte komprimierte Daten geliefert.",
   Podcasts: "Podcasts",
+  "Add podcast": "Podcast hinzufügen",
+  "Back to subscriptions": "Zurück zu den Abos",
+  "Search all subscriptions": "Alle Abos durchsuchen",
+  "Search shows and episodes…": "Podcasts und Folgen durchsuchen…",
+  "Find a podcast online…": "Online nach Podcasts suchen…",
+  "Choose episodes yourself or preview rules after subscribing.":
+    "Nach dem Abonnieren kannst du Folgen auswählen oder Regeln testen.",
+  "Filter across subscriptions": "Alle Abos filtern",
+  "With transcript": "Mit Transkript",
+  "All subscriptions": "Alle Abos",
+  "No unread episodes match. Try a different title or filter.":
+    "Keine ungelesenen Folgen gefunden. Ändere den Suchbegriff oder den Filter.",
+  "No transcripts match. Try another title or turn off the filter.":
+    "Keine passenden Transkripte gefunden. Ändere den Suchbegriff oder schalte den Filter aus.",
+  "No matching episodes. Try the name of a podcast or an episode.":
+    "Keine passenden Folgen gefunden. Suche nach dem Namen eines Podcasts oder einem Folgentitel.",
   "Previous page": "Vorherige Seite",
   "Next page": "Nächste Seite",
   Summarizing: "Wird zusammengefasst",
+  "1 episode": "1 Folge",
   "1 episode in progress": "1 Folge in Verarbeitung",
   "The podcast download could not be removed safely.": "Der Podcast-Download konnte nicht sicher entfernt werden.",
   "How podcast subscriptions work": "So funktionieren Podcast-Abos",
-  "New episodes are checked every 30 minutes while Scriber is running. Up to three episodes are transcribed and summarized at the same time.":
-    "Solange Scriber läuft, werden alle 30 Minuten neue Folgen gesucht. Bis zu drei Folgen werden gleichzeitig transkribiert und zusammengefasst.",
-  "A new subscription starts with the latest episode. Older episodes are available on demand. Your configured transcription and summary providers apply; their normal usage charges may apply.":
-    "Ein neues Abo beginnt mit der neuesten Folge. Ältere Folgen lassen sich einzeln abrufen. Deine eingestellten Anbieter für Transkription und Zusammenfassung werden verwendet; dabei können deren übliche Nutzungskosten anfallen.",
-  "Search uses Apple's public podcast directory without an API key. Audio comes directly from the publisher's public RSS feed. Downloads are limited to 256 MB per episode and 2 GB in total.":
-    "Die Suche nutzt Apples öffentliches Podcast-Verzeichnis ohne API-Schlüssel. Audio stammt direkt aus dem öffentlichen RSS-Feed des Anbieters. Downloads sind auf 256 MB je Folge und insgesamt 2 GB begrenzt.",
+  "Scriber checks for new episodes every {{minutes}} minutes while running. Up to three episodes can be processed at once.":
+    "Solange Scriber läuft, sucht die App alle {{minutes}} Minuten nach neuen Folgen. Bis zu drei Folgen können gleichzeitig verarbeitet werden.",
+  "When you enable automatic processing, Scriber queues new episodes that match your rules. You can still start any episode yourself. Your providers' normal usage charges may apply.":
+    "Mit der Automatik verarbeitet Scriber neue Folgen, die zu deinen Regeln passen. Du kannst jede Folge auch selbst starten. Je nach Anbieter entstehen Kosten.",
+  "Scriber searches your subscriptions locally. Add podcast searches Apple’s public directory. Audio comes directly from the publisher's public RSS feed. Downloads are limited to 256 MB per episode and 2 GB in total.":
+    "Die Suche in deinen Abos bleibt auf diesem Gerät. Über „Podcast hinzufügen“ durchsuchst du Apples öffentliches Verzeichnis. Audio stammt direkt aus dem öffentlichen RSS-Feed des Anbieters. Downloads sind auf 256 MB je Folge und insgesamt 2 GB begrenzt.",
   "Podcast action failed": "Podcast-Aktion fehlgeschlagen",
+  "You can still search your subscriptions and open saved transcripts. Adding shows, updating feeds and streaming need internet access.":
+    "Abos durchsuchen und Transkripte lesen geht weiterhin. Für neue Folgen und die Wiedergabe brauchst du Internet.",
+  "Scriber could not confirm the subscription. Check your subscriptions before trying again.":
+    "Das Abo wurde nicht bestätigt. Prüfe vor einem neuen Versuch deine Abonnements.",
+  "Scriber could not confirm whether this episode was queued. Check its status before trying again.":
+    "Es ist unklar, ob diese Folge vorgemerkt wurde. Prüfe vor einem neuen Versuch ihren Status.",
+  "The library could not be updated. Showing the last loaded subscriptions.":
+    "Aktualisierung fehlgeschlagen. Du siehst die zuletzt geladenen Abos.",
+  "The episode list could not be updated. Showing the last loaded episodes.":
+    "Aktualisierung fehlgeschlagen. Du siehst die zuletzt geladenen Folgen.",
+  "Scriber could not confirm the change. Check your podcast library before trying again.":
+    "Die Änderung wurde nicht bestätigt. Prüfe vor einem neuen Versuch deine Podcast-Bibliothek.",
+  "Episode status not confirmed": "Folgenstatus nicht bestätigt",
+  "Check the read and listened marks in your library. If needed, update the episode again.":
+    "Prüfe in der Bibliothek, ob die Folge als gelesen oder angehört markiert ist. Du kannst den Status dort erneut ändern.",
   "{{minutes}} min": "{{minutes}} Min.",
   Available: "Verfügbar",
   Downloading: "Wird heruntergeladen",
@@ -40,6 +71,8 @@ export const podcastTranslations: TranslationCatalog = {
   "Retry episode": "Folge erneut versuchen",
   "Download & transcribe": "Herunterladen & transkribieren",
   "Close player": "Player schließen",
+  "Minimize player": "Player verkleinern",
+  "Expand player": "Player vergrößern",
   Listen: "Anhören",
   "Episode options": "Optionen zur Folge",
   "Remove download": "Download entfernen",
@@ -48,7 +81,15 @@ export const podcastTranslations: TranslationCatalog = {
     "Abonniere Gespräche, die dich interessieren. Neue Folgen werden zu durchsuchbaren Transkripten und kompakten Zusammenfassungen.",
   "Check for episodes": "Neue Folgen suchen",
   "Find a podcast": "Podcast finden",
-  "Find a podcast by title or creator…": "Podcast nach Titel oder Autor suchen…",
+  "Transcribe new episodes automatically": "Neue Folgen automatisch transkribieren",
+  "Starts with the latest episode if it can be identified. Provider charges may apply.":
+    "Scriber startet mit der neuesten Folge, wenn sie sich eindeutig erkennen lässt. Dabei können Kosten entstehen.",
+  "Show subscriptions": "Abos anzeigen",
+  "Hide subscriptions": "Abos ausblenden",
+  "Podcast description": "Über den Podcast",
+  "Show description": "Beschreibung anzeigen",
+  "Hide description": "Beschreibung ausblenden",
+  "Go to player": "Zum Player",
   "Add RSS feed": "RSS-Feed hinzufügen",
   "Podcast RSS feed URL": "URL des Podcast-RSS-Feeds",
   Subscribe: "Abonnieren",
@@ -59,11 +100,14 @@ export const podcastTranslations: TranslationCatalog = {
     "Keine Podcasts gefunden. Versuche einen anderen Titel oder füge einen öffentlichen RSS-Feed hinzu.",
   "Your podcast library could not be loaded.": "Deine Podcast-Bibliothek konnte nicht geladen werden.",
   "Loading podcasts…": "Podcasts werden geladen…",
-  "Your next good listen starts here": "Dein nächster guter Podcast beginnt hier",
-  "Search for a podcast or paste its RSS feed. Subscribe once and let new episodes arrive with a transcript and summary.":
-    "Suche einen Podcast oder füge seinen RSS-Feed ein. Einmal abonnieren – neue Folgen kommen mit Transkript und Zusammenfassung.",
-  "No extra podcast account or API key needed": "Kein zusätzliches Podcast-Konto oder API-Schlüssel nötig",
+  "Listen to podcasts and read along": "Podcasts hören und nachlesen",
+  "Search by title or creator, or add a public RSS feed.":
+    "Suche nach Titel oder Autor oder füge einen öffentlichen RSS-Feed hinzu.",
+  "When you subscribe, choose whether to transcribe new episodes automatically. Your provider may charge for transcription and summaries.":
+    "Beim Abonnieren wählst du, ob Scriber neue Folgen automatisch transkribiert. Je nach Anbieter können für Transkripte und Zusammenfassungen Kosten anfallen.",
   "Your subscriptions": "Deine Abos",
+  "Use Up and Down to move, Home and End to jump, and Enter or Space to open a podcast.":
+    "Mit den Pfeiltasten nach oben oder unten wechseln, mit Pos1 und Ende zum ersten oder letzten Abo springen. Mit der Eingabe- oder Leertaste den Podcast öffnen.",
   "{{count}} episodes in progress": "{{count}} Folgen in Verarbeitung",
   "Up to date. Checking while Scriber is running.": "Aktuell. Neue Folgen werden geprüft, solange Scriber läuft.",
   "Subscription options": "Abo-Optionen",

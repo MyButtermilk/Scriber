@@ -427,6 +427,7 @@ class _MeetingStoreSchemaMixin:
                     sources_json TEXT NOT NULL DEFAULT '[]',
                     frontiers_json TEXT NOT NULL DEFAULT '{}',
                     commit_ordinal INTEGER NOT NULL DEFAULT 0,
+                    snapshot_kind TEXT NOT NULL DEFAULT '',
                     snapshot_json TEXT NOT NULL DEFAULT '[]',
                     snapshot_sha256 TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -839,10 +840,21 @@ class _MeetingStoreSchemaMixin:
                     """ALTER TABLE meeting_transcript_checkpoints
                        ADD COLUMN commit_ordinal INTEGER NOT NULL DEFAULT 0"""
                 )
+            if "snapshot_kind" not in checkpoint_columns:
+                conn.execute(
+                    """ALTER TABLE meeting_transcript_checkpoints
+                       ADD COLUMN snapshot_kind TEXT NOT NULL DEFAULT ''"""
+                )
             conn.execute(
                 """CREATE UNIQUE INDEX IF NOT EXISTS idx_meeting_checkpoint_commit_ordinal
                    ON meeting_transcript_checkpoints(meeting_id,commit_ordinal)
                    WHERE commit_ordinal > 0"""
+            )
+            # Older rows remain unclassified and are checked from their original bytes.
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_meeting_checkpoint_active
+                   ON meeting_transcript_checkpoints(meeting_id,commit_ordinal DESC,updated_at DESC,snapshot_kind)
+                   WHERE snapshot_kind <> 'pruned'"""
             )
             output_columns = {row["name"] for row in conn.execute("PRAGMA table_info(meeting_outputs)")}
             if "version" not in output_columns:

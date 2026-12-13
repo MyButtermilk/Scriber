@@ -509,6 +509,11 @@ fn shell_ipc_capabilities_are_explicitly_limited() {
         .unwrap()
         .iter()
         .any(|command| command == "postProcessingFallbackNotify"));
+    assert!(value["payload"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command == "dictationInsertionSkippedNotify"));
 }
 
 #[test]
@@ -532,6 +537,33 @@ fn shell_ipc_fallback_notification_has_a_bounded_failure_contract() {
     assert_eq!(value["success"], false);
     assert_eq!(value["errorCode"], "desktopNotificationUnavailable");
     assert_eq!(value["payload"]["accepted"], false);
+}
+
+#[test]
+fn shell_ipc_dictation_insertion_notice_never_returns_input_or_native_error_text() {
+    for payload in [
+        json!({ "reason": "target_unavailable" }),
+        json!({ "reason": "PRIVATE_TEXT" }),
+        json!({ "reason": "target_changed", "title": "PRIVATE_TEXT" }),
+    ] {
+        let request = json!({
+            "apiVersion": API_VERSION,
+            "requestId": "r-insertion-notice",
+            "command": "dictationInsertionSkippedNotify",
+            "token": "secret",
+            "payload": payload,
+        })
+        .to_string();
+
+        let response = handle_shell_ipc_request(&request, "secret");
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        // The test shell never calls WinRT, even for a valid payload.
+        assert_eq!(value["success"], false);
+        assert_eq!(value["errorCode"], "desktopNotificationUnavailable");
+        assert!(value["fallbackReason"].is_null());
+        assert_eq!(value["payload"], json!({ "accepted": false }));
+        assert!(!response.contains("PRIVATE_TEXT"));
+    }
 }
 
 #[test]

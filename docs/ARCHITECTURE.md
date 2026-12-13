@@ -1175,12 +1175,35 @@ subscription/episode state in a separate WAL database, including each
 subscription's cover URL. Covers reach the webview only through the
 authenticated, size- and type-limited local artwork route backed by a bounded
 disk cache, never as remote image URLs.
+
 `service.py` supervises three concurrent processors and an independent 30-minute
-feed checker, starting after the initial desktop startup window. The first
-subscription queues only its latest episode; subsequent genuinely new episodes
-queue automatically. Historical entries remain manual and automatic processing
-can be paused per subscription. Playback proxies the publisher's audio on demand
-in bounded chunks without writing a local file or queuing provider work. The
+feed checker, starting after the initial desktop startup window. Each refresh
+commits against the subscription generation it fetched, so removing and adding
+the same feed invalidates outstanding results. Discovery reads the current
+rules and automatic-processing switch in the insertion transaction. Only new
+rows can queue automatically. At creation only the newest supported episode
+qualifies. Later checks skip publications predating the subscription. Changing
+rules or enabling automation never queues the back catalogue.
+
+`rules.py` applies the same checks to new discoveries and the read-only preview
+of up to 20 recent local episodes. Exclusions override literal title matches.
+Incomplete titles under title rules, missing or malformed RSS durations under
+a limit, and uncertain identities require manual processing. RSS durations
+cannot guarantee actual length or cap provider costs. Migration
+preserves automatic-processing preferences and adds unrestricted rules.
+Unreadable rules block new automatic jobs.
+
+Automatic processing requires a nonconflicting GUID distinct from the enclosure
+URL. A stable GUID can refresh a signed URL without reprocessing. For URL-only
+entries a signature change can renew an unprocessed row with matching metadata,
+but never reassign paid results. The feed window holds up to 200 episodes.
+Pruning protects listed episodes, jobs, transcripts and downloads. Keep only
+the last 800 retired IDs and publication dates per subscription. Returning IDs
+remain manual. After overflow or migration of a full legacy catalogue, only
+dated episodes newer than the stored cutoff can establish freshness.
+
+Playback proxies the publisher's audio on demand in bounded chunks without
+writing a local file or queuing provider work. The
 public-only DNS/redirect validation applies to streams too; only a validated
 single byte range is forwarded upstream, never browser credentials. The audio
 route preserves 200/206/416 and range headers, disables caching and closes the
@@ -1207,8 +1230,14 @@ random reference links the response/toast to its console entry. Certificate
 failures have an explicit translated message and ERROR entry. Logs retain the
 exception type and route template, never feed URLs or exception contents.
 
+Local search matches podcast and episode titles across current subscriptions.
+SQLite counts and pages one snapshot, loading full episode rows only for the
+requested page. The transcript filter checks completed, non-deleting File
+records in a read-only attachment without fetching their contents. A reserved
+attempt ID alone is insufficient. Search never consumes New markers.
+
 Episode listening state is durable in the same store. `seen_at` records that a
-visible episode list showed the episode; only feed refreshes after subscribing
+visible list showed the episode. Only feed refreshes after subscribing
 create unseen episodes, so neither the initial back catalogue nor an upgraded
 library floods the user. `read_at` is set when the transcript is opened from any
 entry point, `played_at` when its audio stream starts; a ready episode
@@ -1222,9 +1251,9 @@ WebSocket and never into logs. A failed notification never affects refresh or
 processing. The app-global `PodcastNotificationBridge` turns them into
 deduplicated toasts that open the podcast or transcript, and the Podcasts tab
 shows the deduplicated attention count with a separate new/open breakdown.
-The Podcast page places both counts above search, linking to a matching
-subscription and the ready-but-unread view. Episode rows show read and played
-markers independently; seeing a list never sets either consumption marker.
+The New count opens a matching subscription. Unread opens ready episodes
+across subscriptions. Episode rows show read and played markers independently.
+Displaying a list never sets either consumption marker.
 
 Diagnostic collection and writing have separate owners. `operation_diagnostics`
 times authenticated mutations using registered route templates, never concrete
@@ -1273,8 +1302,12 @@ startup retains the authoritative legacy rowid repair.
 Python's automatic text-insertion owner first offers an exact focused classic
 Office editor to `office_text_insert.py`. NativeOM comes from its `_WwG` HWND,
 with matching process/target checks, UTF-16-correct BSTR allocation, and bounded
-COM cancellation. A successful write leaves the clipboard untouched; an
-uncertain write never falls through to a duplicate paste. For verified standard
+COM cancellation. For a verified Chromium or Electron window, automatic Live
+Mic uses bounded character messages to the captured host. This avoids
+disclosing speech to a Chromium worker with no identifiable clipboard HWND.
+The [desktop contract](contracts/desktop-and-api.md) specifies how focus,
+line breaks and partial writes are handled. Neither direct route retries
+an uncertain write through the clipboard. For verified standard
 Edit consumers, `windows_clipboard_lease.py` owns delayed rendering and confirmed
 read completion before restoring the bounded original formats. Unknown readers
 retain the conservative fallback, and newer user copies always win.
@@ -1503,9 +1536,9 @@ tests.
 
 Key modules:
 
-- `Frontend/client/src/App.tsx`: Wouter routes. Live Mic, Meetings, YouTube,
-  File, and Settings are eager because they are primary desktop tabs; Debug
-  Console, transcript detail, and not-found remain lazy.
+- `Frontend/client/src/App.tsx` loads the primary Wouter routes for Live Mic,
+  Meetings, YouTube, File, Podcasts and Settings eagerly. Debug Console,
+  transcript detail and not-found load on demand.
 - `Frontend/client/src/pages/LiveMic.tsx`: live recording UI, canvas waveform,
   durable elapsed-time presentation, retained last-transcript preview, and
   transcript-excerpt history cards.
@@ -1517,10 +1550,31 @@ Key modules:
   active-segment, search/filter, wrap, and marker-position policy;
   `MeetingReviewToolbar` owns the matching controls without taking audio or
   persistence ownership from the page/controller boundaries.
-- `Frontend/client/src/pages/Youtube.tsx`: YouTube search, URL workflow,
-  explicit loading/empty/start states, recent videos, and thumbnail display.
-- `Frontend/client/src/pages/FileTranscribe.tsx`: file upload and drag/drop,
-  inline rejection feedback, provider-aware limits, and processing queue.
+- `Frontend/client/src/pages/Youtube.tsx` separates opening a source from
+  starting a job. The paste control reads the clipboard only on request.
+  `lib/youtube-source.ts` validates links in results, history and detail.
+- `Frontend/client/src/pages/FileTranscribe.tsx` owns file selection and drop,
+  rejection feedback and provider-aware limits. The processing queue follows
+  the unfiltered query so a history search keeps active jobs in reach.
+- `Frontend/client/src/pages/Podcasts.tsx` separates local library search and
+  its transcript and unread filters from Apple directory search. Both directory
+  and RSS entry default to manual processing in the UI. `PodcastRules` requires
+  a preview of the current draft before saving. Automation is a separate choice
+  and may send audio and text to providers and incur charges.
+- `components/podcasts/PodcastPlayback.tsx` shares one player between the
+  library and the matching reader. Filters and page changes keep it mounted.
+  Opening either view never starts a stream. Listen offers Resume or Start
+  from beginning before mounting audio when a matching bookmark exists.
+  `hooks/use-podcast-bookmark.ts` checks the media version, duration (within
+  one second) and seekable ranges. If a previously accepted target disappears
+  before playback, pause instead of starting at a different position.
+- `lib/podcast-bookmarks.ts` keeps up to 100 positions for 90 days in best-effort
+  local storage. Store only subscription and episode IDs, media version,
+  position, duration and save time. Require seekable tracks of at least one
+  minute and skip the first and last ten seconds. Checkpoint every 15 seconds
+  during playback and on pause, hide, close or track change. Completion,
+  a changed source or confirmed unsubscribe clears the affected position.
+  Only a successful `playing` event automatically marks the episode played.
 - `Frontend/client/src/components/transcription-history-toolbar.tsx`: shared
   count, search, and list/grid controls for Live Mic, YouTube, and File history.
 - `Frontend/client/src/pages/DebugConsole.tsx`: token-protected log viewer,
@@ -1573,16 +1627,17 @@ work. Installed builds check the configured Tauri updater endpoint in the
 background after startup and then about once per week, cache the result in
 local storage, and suppress update prompts while recording or transcription is
 active. Users can install, defer for a day, skip the current version, or open
-release notes from Settings. The custom tray panel mirrors actionable update
-state in a single blue update banner and exposes a direct install-and-restart
-action when an update is available. The header omits its idle status during
-updates to avoid a duplicate indicator, but still shows active recording.
-It also shows the installed app version,
-links directly to the Meeting workspace, and displays the effective registered
-Meeting shortcut, including a Windows registration fallback when necessary.
-Both entry points call the same updater guest API and acquire a native
-cross-window installation gate. Its owner is released after cancellation or
-failure; a successful installation keeps it through restart. Both checked-in
+release notes from Settings. The Windows tray opens the Updates section via
+`/settings#settings-updates`. The user chooses installation in the main window.
+The WebView fallback offers installation directly. It keeps an available update
+below the recording controls and disables it until dictation has finished.
+Both tray surfaces show the installed version, link to Meetings and display the
+registered shortcuts, including the effective Windows fallback. A selection
+in an already mounted Settings page uses the same section navigation as the
+sidebar and saves the focused field before changing sections.
+WebView installation paths share the updater guest API and the native
+cross-window installation gate. Cancellation and failure release ownership.
+A successful installation holds the gate through restart. Both checked-in
 and generated updater configurations select quiet NSIS installation.
 Unsigned/dev builds keep the updater plugin wired but are expected to report
 that release updater configuration is missing.
@@ -1654,18 +1709,16 @@ configuration.
   add only a bounded blue or red lower-right badge, generated together with
   their raw RGBA runtime pairs by `scripts/generate_tray_state_icons.py`. The
   WebView brand mark remains theme-aware and unboxed on light surfaces.
-- Render the recording overlay as a non-taskbar, non-focusable window; on
-  Windows it is shown without activation so hotkey recordings do not flash the
-  main taskbar icon while the user is working in another app. Prepare, show,
-  and hide mutations are dispatched to Tauri's UI thread through a bounded
-  result channel. Show and hide always go through Tauri's window API so its
-  deferred WebView state cannot race a raw Win32 `ShowWindow` call; Windows
-  `IsWindowVisible` remains the independent physical postcondition. The shell
-  disables cursor hit testing before hide, verifies the OS-visible state before
-  publishing the hidden renderer event, and exposes both requested and native
-  visibility through `overlayStatus`. Terminal backend WebSocket messages must
-  not independently blank the Tauri renderer before that native transition
-  completes. High-frequency audio-level updates remain off the blocking path.
+- Keep the recording overlay off the taskbar and leave the foreground
+  application focused. Windows owns a native layered window on a dedicated
+  message thread. Show it without activation, acknowledge physical visibility
+  through `IsWindowVisible` and keep level updates off the blocking path.
+  An actionable Stop press must begin and end inside the capsule in recording
+  mode. Hide and mode changes invalidate pending presses.
+- On WebView platforms the shell dispatches prepare, show and hide through
+  Tauri's window API and checks the physical state before publishing the
+  renderer event. Both paths expose requested and native visibility through
+  `overlayStatus`. Terminal WebSocket messages cannot confirm a native hide.
   Private shell IPC acknowledges every complete response before pipe
   reclamation, contains worker panics, and retains rollback semantics only for
   successful audio lifecycle starts.
@@ -2305,9 +2358,21 @@ chunk ends in the quietest 100 ms of its last 10 seconds and emits a final
 transcript frame, and the terminal frame flushes the remainder. This path does
 not rely on the removed Pipecat transport-level VAD hook and does not discard
 earlier audio from long files or dictations when the buffer limit is reached.
-A cancelled or aborted session discards its buffer without inference. Live Mic
-loads an already downloaded model while the user speaks, so the first
-dictation after startup does not pay the model load after stop.
+
+The optional `cohere-transcribe-2` entry uses its own Q4 decoder through the
+same `onnx_local` provider. `src/cohere_model.py` maintains the revision and
+digests. `src/cohere_transcribe.py` streams WAV blocks, extracts features
+with the packaged ONNX frontend and generates text locally. It splits long
+buffers again into clips up to 30 seconds. File jobs use the model recorded
+in their frozen route, so changing the live selection cannot redirect a
+pending job to a different recognizer. An unavailable local model produces a
+configuration error before recording. Local recognition cannot select a
+remote fallback through the provider circuit breaker.
+A cancelled session discards pending audio and signals a running Cohere
+decoder at its next step. Live Mic starts loading an installed model while
+the user speaks. If recording ends early, finalization waits for the remaining
+load and decoding. The local provider session retains a model reservation
+through the final flush without opening an HTTP session.
 The German Primeline Parakeet model is offered through prepared ONNX artifacts
 instead of exporting `primeline/parakeet-primeline` on user machines. The
 `fp32` option uses the prepared `geier/deskscribe-parakeet-primeline-onnx`

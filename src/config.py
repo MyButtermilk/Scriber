@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from dotenv import dotenv_values, load_dotenv
 
+from src import cohere_model as cohere
 from src.runtime.paths import env_path, migrate_legacy_runtime_data, repo_root, settings_path
 from src.soniox_region import (
     DEFAULT_SONIOX_REGION as SONIOX_DEFAULT_REGION,
@@ -728,9 +729,8 @@ ${output}"""
     )
 
     # ONNX Local STT settings
-    # Supported models include Parakeet/Canary ONNX snapshots and the fp32 DeskScribe Primeline package.
     ONNX_MODEL = os.getenv("SCRIBER_ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
-    ONNX_QUANTIZATION = os.getenv("SCRIBER_ONNX_QUANTIZATION", "int8")  # int8 | fp16 | fp32
+    ONNX_QUANTIZATION = cohere.default_quantization(ONNX_MODEL, os.getenv("SCRIBER_ONNX_QUANTIZATION"))
     ONNX_USE_GPU = os.getenv("SCRIBER_ONNX_USE_GPU", "0") in ("1", "true", "True")
 
     # Audio settings
@@ -739,9 +739,10 @@ ${output}"""
 
     # Visualizer settings (default 60 bars)
     VISUALIZER_BAR_COUNT = _env_int("SCRIBER_VISUALIZER_BAR_COUNT", 60, minimum=16, maximum=128)
+    OVERLAY_VISUALIZER_STYLES = ("bars", "energy_wave", "blue_flame", "blue_wave")
     _overlay_visualizer_style = os.getenv("SCRIBER_OVERLAY_VISUALIZER_STYLE", "bars").strip().lower()
     OVERLAY_VISUALIZER_STYLE = (
-        _overlay_visualizer_style if _overlay_visualizer_style in {"bars", "energy_wave", "blue_flame"} else "bars"
+        _overlay_visualizer_style if _overlay_visualizer_style in OVERLAY_VISUALIZER_STYLES else "bars"
     )
 
     @classmethod
@@ -1008,8 +1009,8 @@ ${output}"""
     @classmethod
     def set_overlay_visualizer_style(cls, style: str) -> None:
         normalized = str(style or "").strip().lower()
-        if normalized not in {"bars", "energy_wave", "blue_flame"}:
-            raise ValueError("Overlay visualizer style must be 'bars', 'energy_wave', or 'blue_flame'.")
+        if normalized not in cls.OVERLAY_VISUALIZER_STYLES:
+            raise ValueError(f"Overlay visualizer style must be one of {', '.join(cls.OVERLAY_VISUALIZER_STYLES)}.")
         cls.OVERLAY_VISUALIZER_STYLE = normalized
         os.environ["SCRIBER_OVERLAY_VISUALIZER_STYLE"] = normalized
 

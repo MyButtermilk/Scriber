@@ -123,6 +123,8 @@ export default defineConfig(({ mode }) => {
       },
     },
     server: {
+      // A file change must not hot-reload a measured interaction or invalidate its React providers.
+      ...(env.SCRIBER_BROWSER_TEST === "1" ? { hmr: false as const, watch: null } : {}),
       host: allowLan ? "0.0.0.0" : "127.0.0.1",
       allowedHosts: ["localhost", ...(allowLan ? explicitAllowedHosts : [])],
       fs: {

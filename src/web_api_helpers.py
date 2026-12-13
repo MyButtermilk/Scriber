@@ -16,10 +16,12 @@ from typing import Any
 
 from aiohttp import web
 
+from src import cohere_model as cohere
 from src.api.file_transcription_routes import UPLOAD_COMPRESSION_THRESHOLD_BYTES
 from src.api.meeting_artifact_routes import MeetingDocumentRenderCommand
 from src.api.transcript_routes import TranscriptDocumentRenderCommand
 from src.api.upload_policy import file_upload_limits, format_upload_limit
+from src.core.provider_errors import OnnxModelMissing
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.env_values import env_float
 from src.runtime.ffmpeg_commands import ffprobe_duration_args
@@ -539,13 +541,25 @@ def _service_label(provider: str) -> str:
     )
 
 
-def _provider_readiness_error(provider: str) -> str | None:
+def release_idle_cohere() -> None:
+    """Let cloud-only sessions keep the local recognition stack unimported."""
+    release = getattr(sys.modules.get("src.onnx_stt"), "release_idle_model", None)
+    if release is not None:
+        release(cohere.MODEL_ID)
+
+
+def _provider_readiness_error(provider: str, *, model: str | None = None) -> str | None:
     provider = (provider or "").strip().lower()
     if provider == "onnx_local":
         try:
             from src.onnx_stt import is_onnx_available
 
             if is_onnx_available():
+                if (model or _wa().Config.ONNX_MODEL) == cohere.MODEL_ID:
+                    from src.onnx_stt import is_model_downloaded
+
+                    if not is_model_downloaded(cohere.MODEL_ID):
+                        return cohere.MISSING_ERROR
                 return None
         except Exception:
             pass
@@ -557,8 +571,12 @@ def _provider_readiness_error(provider: str) -> str | None:
     return None
 
 
-def _validate_provider_ready(provider: str) -> None:
-    error = _wa()._provider_readiness_error(provider)
+def _validate_provider_ready(provider: str, *, model: str | None = None) -> None:
+    error = (
+        _wa()._provider_readiness_error(provider, model=model) if model else _wa()._provider_readiness_error(provider)
+    )
+    if error == OnnxModelMissing.message and (provider or "").strip().lower() == "onnx_local":
+        raise OnnxModelMissing()
     if error:
         raise RuntimeError(error)
 
@@ -578,11 +596,9 @@ def _meeting_llm_model_ready(model: str) -> bool:
     return "/" in normalized and bool(_wa().Config.OPENROUTER_API_KEY)
 
 
-def _validate_local_provider_ready(provider: str) -> None:
-    provider = (provider or "").strip().lower()
-    if provider != "onnx_local":
-        return
-    _wa()._validate_provider_ready(provider)
+def _validate_local_provider_ready(provider: str, *, model: str | None = None) -> None:
+    if (provider or "").strip().lower() == "onnx_local":
+        _wa()._validate_provider_ready("onnx_local", model=model)
 
 
 class _TranscriptionValidationError(ValueError):
@@ -634,10 +650,10 @@ def _validate_post_processing_fallback_model(raw_model: str) -> str:
 
 
 def _validate_onnx_selection(raw_model: str, raw_quantization: str) -> tuple[str, str]:
-    from src.onnx_stt import get_model_info
+    from src.onnx_catalog import ONNX_MODELS
 
     model = (raw_model or "").strip()
-    info = get_model_info(model)
+    info = ONNX_MODELS.get(model)
     if not info:
         raise ValueError(f"Unknown ONNX model '{raw_model}'")
     quantization = (raw_quantization or "").strip().lower()

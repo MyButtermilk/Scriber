@@ -1,7 +1,8 @@
 import { useSyncExternalStore, type ReactNode } from "react";
 import type { ToastActionElement, ToastProps } from "@/components/ui/toast";
 
-const TOAST_REMOVE_DELAY = 1_000_000;
+// Release dismissed titles, descriptions and action callbacks once the exit animation has settled.
+const TOAST_REMOVE_DELAY = 400;
 
 type Toast = Omit<ToastProps, "title"> & {
   title?: ReactNode;

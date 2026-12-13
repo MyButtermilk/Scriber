@@ -1,12 +1,14 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
-import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { queryClient } from "@/lib/queryClient";
+import { mediaProgressFor } from "@/lib/media-progress";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 
 const observed = vi.hoisted(() => ({
+  handlers: new Set<(message: ScriberWebSocketMessage) => void>(),
   pageRenders: 0,
   transportRenders: 0,
   checkNow: undefined as (() => Promise<boolean>) | undefined,
@@ -38,9 +40,12 @@ vi.mock("@/lib/frontend-performance", () => ({
 }));
 vi.mock("@/hooks/use-device-change-refresh", () => ({ useDeviceChangeRefresh: vi.fn() }));
 vi.mock("@/hooks/use-toast", () => ({ toast: observed.toast, dismiss: observed.dismiss }));
-vi.mock("@/i18n", () => ({ useI18n: () => ({ t: observed.translate }) }));
+vi.mock("@/i18n", () => ({ translateNow: observed.translate, useI18n: () => ({ t: observed.translate }) }));
 vi.mock("@/components/theme-provider", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock("@/components/layout/AppLayout", () => ({ AppLayout: ({ children }: { children: ReactNode }) => children }));
+vi.mock("@/components/layout/AppLayout", async () => {
+  const { BackendOfflineBanner } = await import("@/components/BackendOfflineBanner");
+  return { AppLayout: BackendOfflineBanner };
+});
 vi.mock("@/components/AppErrorBoundary", () => ({
   AppErrorBoundary: ({ children }: { children: ReactNode }) => children,
 }));
@@ -49,7 +54,16 @@ vi.mock("@/components/ui/toaster", () => ({ Toaster: () => null }));
 vi.mock("@/components/ui/toast", () => ({ ToastAction: () => null }));
 vi.mock("@/components/ui/wave-physics-loader", () => ({ WavePhysicsLoader: () => null }));
 vi.mock("@/contexts/WebSocketContext", () => ({
-  useSharedWebSocket: vi.fn(() => ({ isConnected: false })),
+  useSharedWebSocket(handler: (message: ScriberWebSocketMessage) => void) {
+    // Match subscriptions, including cleanup. A render is not a new subscriber.
+    useEffect(() => {
+      observed.handlers.add(handler);
+      return () => {
+        observed.handlers.delete(handler);
+      };
+    }, [handler]);
+    return { isConnected: false };
+  },
   WebSocketProvider: ({ children, enabled }: { children: ReactNode; enabled: boolean }) => {
     observed.transportRenders += 1;
     return (
@@ -62,12 +76,15 @@ vi.mock("@/contexts/WebSocketContext", () => ({
 vi.mock("@/components/BackendOfflineBanner", async () => {
   const { useBackendStatus } = await import("@/hooks/use-backend-status");
   return {
-    BackendOfflineBanner: function StatusObserver() {
+    BackendOfflineBanner: function StatusObserver({ children }: { children: ReactNode }) {
       const status = useBackendStatus();
       return (
-        <output data-testid="status">
-          {status.isChecking ? "checking" : `${status.isOnline}:${status.checkCount}`}
-        </output>
+        <>
+          <output data-testid="status">
+            {status.isChecking ? "checking" : `${status.isOnline}:${status.checkCount}`}
+          </output>
+          {children}
+        </>
       );
     },
   };
@@ -116,9 +133,128 @@ afterEach(() => {
 });
 
 function receive(message: ScriberWebSocketMessage) {
-  const handlers = new Set(vi.mocked(useSharedWebSocket).mock.calls.map(([handler]) => handler));
-  act(() => handlers.forEach((handler) => handler(message)));
+  act(() => observed.handlers.forEach((handler) => handler(message)));
 }
+
+it("does not start the transport before the initial health response", async () => {
+  let reply!: (response: Response) => void;
+  observed.fetch.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      reply = resolve;
+    }),
+  );
+  render(<App />);
+  await settle();
+  expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "false");
+  await act(async () => reply(health(true)));
+  expect(screen.getByTestId("transport")).toHaveAttribute("data-enabled", "true");
+});
+
+it("uses the current local model for unlabelled failures without fetching settings or replacing a typed error", async () => {
+  render(<App />);
+  await settle();
+  queryClient.setQueryData(["/api/settings"], { defaultSttService: "onnx_local" });
+  const calls = observed.fetch.mock.calls.length;
+  observed.toast.mockClear();
+  receive({ type: "error", apiVersion: "1", sessionId: "local-1", message: "Connection failed. secret" });
+  receive({
+    type: "session_finished",
+    apiVersion: "1",
+    sessionId: "local-1",
+    session: { id: "local-1", status: "failed", content: "spoken words" },
+  });
+  expect(observed.toast).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ title: "Check the local speech model" }),
+  );
+  receive({
+    type: "error",
+    apiVersion: "1",
+    sessionId: "cloud-2",
+    provider: "soniox",
+    category: "auth_invalid",
+    message: "secret",
+  });
+  expect(observed.toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: "Check the API key" }));
+  expect(observed.fetch).toHaveBeenCalledTimes(calls);
+  expect(JSON.stringify(observed.toast.mock.calls)).not.toMatch(/secret|spoken words/);
+});
+
+it("updates just the matching progress display without reloading history or the current page", async () => {
+  render(<App />);
+  await settle();
+  const feed = mediaProgressFor(queryClient);
+  const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+  const renders = observed.pageRenders;
+  const reader = vi.fn();
+  const remove = feed.subscribe("active", reader);
+  const start = "2026-12-10T11:00:00.000Z";
+  for (let i = 1; i <= 60; i++) {
+    receive({
+      type: "transcript_progress",
+      apiVersion: "1",
+      transcriptType: "youtube",
+      transcriptId: "active",
+      progress: {
+        phase: "download",
+        phaseStartedAt: start,
+        sampledAt: new Date(Date.parse(start) + i * 250).toISOString(),
+        completed: i,
+        total: 100,
+        unit: "bytes",
+      },
+    });
+  }
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(reader).toHaveBeenCalledTimes(60);
+  expect(feed.get("active")?.estimate.completed).toBe(60);
+  expect(invalidate).not.toHaveBeenCalled();
+  expect(observed.pageRenders).toBe(renders);
+  receive({
+    type: "history_updated",
+    apiVersion: "1",
+    transcriptType: "youtube",
+    transcriptId: "active",
+    status: "completed",
+  });
+  expect(feed.get("active")).toBeUndefined();
+  expect(reader).toHaveBeenCalledTimes(61);
+  remove();
+});
+
+it.each(["job_done", "retry_scheduled"])("keeps the retry countdown on %s while still processing", async (reason) => {
+  render(<App />);
+  await settle();
+  const identity = { apiVersion: "1", transcriptType: "youtube", transcriptId: "retrying" } as const;
+  const sampledAt = "2026-12-10T11:00:00.000Z";
+  const progress = { phase: "retrying", phaseStartedAt: sampledAt, sampledAt, etaSeconds: 5 } as const;
+  const feed = mediaProgressFor(queryClient);
+  receive({ type: "transcript_progress", ...identity, progress });
+  receive({ type: "history_updated", ...identity, reason, status: "processing" });
+  expect(feed.get(identity.transcriptId)?.estimate.phaseEndMs).toBe(Date.parse(sampledAt) + 5000);
+  receive({ type: "history_updated", ...identity, reason: "job_done", status: "failed" });
+  expect(feed.get(identity.transcriptId)).toBeUndefined();
+});
+
+it("retains a new file part that arrives before the resume notification", async () => {
+  render(<App />);
+  await settle();
+  const identity = { apiVersion: "1", transcriptType: "file", transcriptId: "resuming" } as const;
+  const updatedAt = "2026-12-10T11:00:00.000Z";
+  const progress = {
+    phase: "transcribing",
+    phaseStartedAt: "2026-12-10T11:00:00.050Z",
+    sampledAt: "2026-12-10T11:00:00.100Z",
+    completed: 4,
+    total: 10,
+    unit: "parts",
+  } as const;
+  receive({ type: "transcript_progress", ...identity, progress });
+  receive({ type: "history_updated", ...identity, reason: "resumed", status: "processing", updatedAt });
+  const feed = mediaProgressFor(queryClient);
+  expect(feed.get(identity.transcriptId)?.estimate.completed).toBe(4);
+  receive({ type: "history_updated", ...identity, reason: "cancel_requested", status: "processing" });
+  expect(feed.get(identity.transcriptId)).toBeUndefined();
+});
 
 it("invalidates a burst once, including global search but keeping unrelated tabs fresh", async () => {
   render(<App />);

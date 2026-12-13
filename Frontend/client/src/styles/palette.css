@@ -1,0 +1,143 @@
+/* Surface, text and status roles belong to the window. Source accents
+   belong to the destination, whether it is a link, a page or a reader. */
+:root {
+  --background: var(--window-light, 40 23.1% 97.5%);
+  --foreground: 213.9 23.2% 19.4%;
+  --sidebar: 45 12.5% 93.7%;
+  --card: 0 0% 100%;
+  --popover: 0 0% 100%;
+  --primary: 35.8 100% 26.3%;
+  --primary-foreground: 0 0% 100%;
+  --muted: 40 9.7% 93.9%;
+  --muted-foreground: 216 7.8% 37.8%;
+  --secondary: 36 10.2% 90.4%;
+  --accent: 38.3 100% 88.6%;
+  --accent-foreground: 34.4 100% 22.9%;
+  --destructive: 350.9 65.1% 41.6%;
+  --destructive-foreground: 0 0% 100%;
+  --success: 153.4 62.2% 24.9%;
+  --warning: 36.4 100% 25.9%;
+  --info: 204.4 59.1% 33.5%;
+  --border: 0 4.8% 87.6%;
+  --input: 30 3.7% 78.8%;
+  --ring: 24.5 91.6% 37.3%;
+  --shadow-color: 213.9 23.2% 19.4%;
+  --section-mark: #ff6d1d;
+  --action: #ffa518;
+  --action-ink: #26303d;
+  --window-frame-light: #d5d0ca;
+  --window-frame-dark: #2a3948;
+  --app-window-frame: var(--window-frame-light);
+  --app-scrollbar-thumb-opacity: 0.32;
+  --app-scrollbar-thumb-hover-opacity: 0.5;
+  --app-scrollbar-thumb-drag-opacity: 0.65;
+  --surface-shadow: 0 1px 3px hsl(var(--shadow-color) / 0.045);
+  --floating-shadow: 0 4px 8px hsl(var(--shadow-color) / 0.05), 0 14px 36px hsl(var(--shadow-color) / 0.12);
+  --button-outline: hsl(var(--input));
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --secondary-foreground: var(--foreground);
+  --tt-bg: hsl(var(--popover));
+  --tt-fg: hsl(var(--foreground));
+}
+
+.dark {
+  --background: var(--window-dark, 212.7 61.1% 7.1%);
+  --foreground: 60 10.3% 88.6%;
+  --sidebar: 211.2 55.6% 8.8%;
+  --card: 210 45.2% 12.2%;
+  --popover: 210 39.5% 14.9%;
+  --primary: 36.1 89.2% 63.5%;
+  --primary-foreground: 212.7 61.1% 7.1%;
+  --muted: 209 35.8% 15.9%;
+  --muted-foreground: 208.8 18% 72.7%;
+  --secondary: 209 29.3% 19.4%;
+  --accent: 32 35.7% 16.5%;
+  --accent-foreground: 33.4 100% 70.4%;
+  --destructive: 1.5 100% 76.7%;
+  --destructive-foreground: 350.5 64.7% 13.3%;
+  --success: 152.3 53.1% 65.7%;
+  --warning: 37.4 100% 73.9%;
+  --info: 206.8 75.8% 75.7%;
+  --border: 210 26.3% 22.4%;
+  --input: 207 14.9% 26.3%;
+  --ring: 34.7 85.6% 62%;
+  --shadow-color: 214.3 77.8% 3.5%;
+  --section-mark: #db9941;
+  --action: #db9941;
+  --action-ink: #07111d;
+  --app-window-frame: var(--window-frame-dark);
+  --app-scrollbar-thumb-opacity: 0.28;
+  --app-scrollbar-thumb-hover-opacity: 0.43;
+  --app-scrollbar-thumb-drag-opacity: 0.56;
+  color-scheme: dark;
+}
+
+[data-page-accent]:not([data-page-accent="voice"]) {
+  --accent-foreground: var(--primary);
+  --ring: var(--primary);
+  --action: hsl(var(--primary));
+  --action-ink: hsl(var(--primary-foreground));
+}
+
+[data-page-accent="meetings"] {
+  --primary: 206 62.4% 33.3%;
+  --accent: 206.7 69.2% 92.4%;
+  --section-mark: #468ecc;
+}
+
+[data-page-accent="file"] {
+  --primary: 177.3 76.3% 23.1%;
+  --accent: 167.4 38.8% 90.4%;
+  --section-mark: #229485;
+}
+
+[data-page-accent="youtube"] {
+  --primary: 4 72.1% 40.8%;
+  --accent: 10.9 100% 93.5%;
+  --section-mark: #e43b27;
+}
+
+[data-page-accent="podcasts"] {
+  --primary: 10.1 42.5% 35.5%;
+  --accent: 17.8 55.1% 90.4%;
+  --section-mark: #b86240;
+}
+
+[data-page-accent="debug"],
+[data-page-accent="settings"] {
+  --primary: 209.2 23.4% 32.7%;
+  --accent: 207.3 22.4% 90.4%;
+  --section-mark: #63788d;
+}
+
+.dark [data-page-accent="meetings"] {
+  --primary: 205.3 81% 75.3%;
+  --accent: 208.3 52.5% 19.8%;
+  --section-mark: #599bd3;
+}
+
+.dark [data-page-accent="file"] {
+  --primary: 169.1 54% 65.9%;
+  --accent: 178.4 47.5% 15.7%;
+  --section-mark: #419d96;
+}
+
+.dark [data-page-accent="youtube"] {
+  --primary: 7 100% 73.1%;
+  --accent: 353.8 28.7% 19.8%;
+  --section-mark: #ea5945;
+}
+
+.dark [data-page-accent="podcasts"] {
+  --primary: 19.8 74.5% 78.4%;
+  --accent: 12.6 19.6% 19%;
+  --section-mark: #d68c66;
+}
+
+.dark [data-page-accent="debug"],
+.dark [data-page-accent="settings"] {
+  --primary: 209.2 32.7% 77.8%;
+  --accent: 211 27.6% 20.6%;
+  --section-mark: #88a8bf;
+}

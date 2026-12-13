@@ -20,11 +20,42 @@ import threading
 import weakref
 from contextlib import suppress
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, cast
 
 from loguru import logger
 
 CLOSE_WAIT_SECONDS = 5.0
+
+
+def ensure_wal(connection: sqlite3.Connection) -> None:
+    """Configure a new connection before publishing it to any store."""
+    started = monotonic()
+    # journal_mode returns a row even when assigned. Exhaust it here: a
+    # live write statement can block this worker's next transaction.
+    if connection.execute("PRAGMA journal_mode").fetchall()[0][0] == "wal":
+        return
+
+    # Switching from a rollback journal can report BUSY immediately when
+    # another writer holds a reserved lock. Spend the connection's existing
+    # wait budget once, without starting a fresh SQLite timeout per attempt.
+    timeout_ms = int(connection.execute("PRAGMA busy_timeout").fetchall()[0][0])
+    deadline = started + timeout_ms / 1000
+    delay = 0.005
+    connection.execute("PRAGMA busy_timeout=0").fetchall()
+    try:
+        while True:
+            try:
+                connection.execute("PRAGMA journal_mode=WAL").fetchall()
+                return
+            except sqlite3.OperationalError as exc:
+                remaining = deadline - monotonic()
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or remaining <= 0:
+                    raise
+                sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.1)
+    finally:
+        connection.execute(f"PRAGMA busy_timeout={timeout_ms}").fetchall()
 
 
 class GuardedCursor(sqlite3.Cursor):
@@ -141,6 +172,9 @@ class ThreadLocalSQLiteStore:
         # A bound method would keep the store itself alive.
         weakref.finalize(self, _close_connections, self._connections)
 
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        """Apply store-specific setup once, before publishing a new worker connection."""
+
     def _connect(self) -> sqlite3.Connection:
         cached = getattr(self._local, "conn", None)
         if cached is not None:
@@ -151,11 +185,12 @@ class ThreadLocalSQLiteStore:
             if self._explicit_transactions:
                 conn.isolation_level = None
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
+            ensure_wal(conn)
             conn.execute("PRAGMA synchronous=NORMAL")
             if self._foreign_keys:
                 conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA cache_size=-512")
+            self._configure_connection(conn)
         except BaseException:
             conn.close()
             raise

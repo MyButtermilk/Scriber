@@ -1,0 +1,61 @@
+.podcast-player .podcast-reader-link {
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  gap: 0.375rem;
+  color: hsl(var(--primary));
+  background-color: hsl(var(--primary) / 0.1);
+}
+
+.podcast-player .podcast-reader-link:hover {
+  background-color: hsl(var(--primary) / 0.18);
+}
+
+.podcast-resume {
+  grid-area: player;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.podcast-resume button {
+  min-height: 2.25rem;
+  height: auto;
+  padding-block: 0.5rem;
+  gap: 0.375rem;
+  white-space: normal;
+}
+
+.podcast-resume [role="status"] {
+  color: hsl(var(--muted-foreground));
+  font-size: 0.875rem;
+}
+
+/* The choice takes only two buttons, not a full waveform's width. */
+@container playback (min-width: 53rem) {
+  .podcast-player[data-compact="false"] .podcast-player-inner:has(.podcast-resume) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "title player actions";
+    padding-block: 0.75rem;
+  }
+}
+
+@container playback (max-width: 26rem) {
+  .podcast-resume {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.125rem;
+  }
+}
+
+@container playback (max-width: 32rem) {
+  .podcast-player .podcast-reader-link {
+    width: 2.25rem;
+    padding-inline: 0;
+  }
+  .podcast-reader-link span {
+    display: none;
+  }
+}

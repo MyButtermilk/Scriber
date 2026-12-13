@@ -1,9 +1,14 @@
+import asyncio
+import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 import src.desktop_notification as desktop_notification
+from src.runtime.task_supervisor import AsyncTaskSupervisor
+from src.web_api_runtime_diagnostics import _WebApiRuntimeDiagnosticsMixin
 
 
 def test_fallback_notification_uses_bounded_shell_command(monkeypatch):
@@ -112,4 +117,91 @@ def test_live_mic_error_notification_fails_closed_without_shell(monkeypatch):
         "live-mic-error:session-2",
         "transient_network",
     )
+    call_shell.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    ["target_changed", "target_unavailable", "insertion_unconfirmed", "method_unsupported", "clipboard_changed"],
+)
+async def test_dictation_insertion_notice_sends_only_the_reason_off_loop(monkeypatch, reason):
+    controller = _WebApiRuntimeDiagnosticsMixin()
+    controller._loop = asyncio.get_running_loop()
+    controller._detached_task_supervisor = AsyncTaskSupervisor(owner="test")
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def call_shell(command, payload, *, timeout_seconds):
+        calls.append((threading.get_ident(), command, payload, timeout_seconds))
+        return {"success": True, "payload": {"accepted": True}}
+
+    monkeypatch.setattr(desktop_notification, "shell_ipc_available", lambda: True)
+    monkeypatch.setattr(desktop_notification, "call_shell_ipc", call_shell)
+
+    assert controller._notify_dictation_insertion_skipped(reason) is None
+    assert not calls
+    assert await controller._wait_for_detached_tasks() == 0
+    # A worker can report the same reason for a later dictation.
+    await asyncio.to_thread(controller._notify_dictation_insertion_skipped, reason)
+    assert await controller._wait_for_detached_tasks() == 0
+    controller._detached_task_supervisor.seal()
+    controller._notify_dictation_insertion_skipped(reason)
+    assert await controller._wait_for_detached_tasks() == 0
+    assert len(calls) == 2
+    for thread, command, payload, timeout in calls:
+        assert thread != loop_thread
+        assert command == "dictationInsertionSkippedNotify"
+        assert payload == {"reason": reason}
+        assert 0.05 <= timeout <= 0.6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    [None, 42, [], {}, "", "unknown", "TARGET_CHANGED", " target_changed", "target_changed\nPRIVATE_TEXT"],
+)
+async def test_dictation_insertion_notice_rejects_noncanonical_reasons_before_dispatch(monkeypatch, reason):
+    controller = _WebApiRuntimeDiagnosticsMixin()
+    controller._spawn_detached_threadsafe = Mock()
+    call_shell = Mock()
+    monkeypatch.setattr(desktop_notification, "shell_ipc_available", lambda: True)
+    monkeypatch.setattr(desktop_notification, "call_shell_ipc", call_shell)
+
+    controller._notify_dictation_insertion_skipped(reason)
+    controller._spawn_detached_threadsafe.assert_not_called()
+    assert not await desktop_notification.request_dictation_insertion_skipped_notification(reason)
+    call_shell.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_dictation_insertion_notice_is_optional_and_does_not_log_error_text(monkeypatch):
+    request = desktop_notification.request_dictation_insertion_skipped_notification
+    call_shell = Mock(return_value={"success": True, "payload": {"accepted": False, "delivery": "inApp"}})
+    log = Mock()
+    monkeypatch.setattr(desktop_notification, "logger", log)
+    monkeypatch.setattr(desktop_notification, "call_shell_ipc", call_shell)
+    monkeypatch.setattr(desktop_notification, "shell_ipc_available", lambda: False)
+    assert not await request("target_changed")
+    call_shell.assert_not_called()
+
+    monkeypatch.setattr(desktop_notification, "shell_ipc_available", lambda: True)
+    assert not await request("target_changed")
+    call_shell.return_value = {"success": True, "payload": {"accepted": True}}
+    assert await request("target_changed")
+    call_shell.return_value = {"success": False, "payload": {"accepted": True}}
+    assert not await request("target_changed")
+    call_shell.side_effect = TimeoutError("PRIVATE_TEXT")
+    assert not await request("target_changed")
+    assert "PRIVATE_TEXT" not in repr(log.mock_calls)
+
+
+@pytest.mark.asyncio
+async def test_dictation_insertion_notice_expires_while_queued(monkeypatch):
+    call_shell = Mock()
+    monkeypatch.setattr(desktop_notification, "shell_ipc_available", lambda: True)
+    monkeypatch.setattr(desktop_notification, "call_shell_ipc", call_shell)
+    monkeypatch.setattr(desktop_notification, "time", SimpleNamespace(monotonic=Mock(side_effect=[1.0, 1.8])))
+
+    assert not await desktop_notification.request_dictation_insertion_skipped_notification("target_unavailable")
     call_shell.assert_not_called()

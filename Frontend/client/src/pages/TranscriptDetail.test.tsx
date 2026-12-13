@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Route, Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
@@ -9,12 +9,16 @@ import type { TranscriptDetailResponse } from "@/lib/api-types";
 import TranscriptDetail from "./TranscriptDetail";
 import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext";
 import ReactMarkdown from "react-markdown";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { prepareTranscriptSearchIndex } from "@/lib/transcript-content";
+import { forgetTranscript } from "@/lib/transcript-cache";
+import { parseTranscriptContent, prepareTranscriptSearchIndex } from "@/lib/transcript-content";
 
 vi.mock("@/lib/transcript-content", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/transcript-content")>();
-  return { ...actual, prepareTranscriptSearchIndex: vi.fn(actual.prepareTranscriptSearchIndex) };
+  return {
+    ...actual,
+    parseTranscriptContent: vi.fn(actual.parseTranscriptContent),
+    prepareTranscriptSearchIndex: vi.fn(actual.prepareTranscriptSearchIndex),
+  };
 });
 
 vi.mock("react-markdown", async (importOriginal) => {
@@ -23,7 +27,10 @@ vi.mock("react-markdown", async (importOriginal) => {
 });
 
 vi.mock("@/contexts/WebSocketContext", () => ({ useWebSocketContext: () => ({ isConnected: true }) }));
-vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
+const { readerSize } = vi.hoisted(() => ({ readerSize: { mobile: false } }));
+vi.mock("@/hooks/use-media-query", () => ({
+  useMediaQuery: (query: string) => (query.includes("max-width") ? readerSize.mobile : !readerSize.mobile),
+}));
 const { markPodcastTranscriptRead } = vi.hoisted(() => ({ markPodcastTranscriptRead: vi.fn(async () => {}) }));
 vi.mock("@/lib/podcast-progress", () => ({ markPodcastTranscriptRead }));
 const { saveTranscriptExport, saveTranscriptPdfExport } = vi.hoisted(() => ({
@@ -31,15 +38,14 @@ const { saveTranscriptExport, saveTranscriptPdfExport } = vi.hoisted(() => ({
   saveTranscriptPdfExport: vi.fn(async (_request: unknown) => ({ status: "cancelled" as const })),
 }));
 vi.mock("@/lib/transcript-export", () => ({ saveTranscriptExport, saveTranscriptPdfExport }));
-const { defaultFetch } = vi.hoisted(() => ({
-  defaultFetch: async (_input: RequestInfo | URL, _init?: RequestInit, _timeoutMs?: number) =>
-    new Response(JSON.stringify({ episode: null })),
-}));
-vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn(defaultFetch) }));
-// restoreMocks does not reset vi.fn implementations; a test override must not leak.
 beforeEach(() => {
-  vi.mocked(fetchWithTimeout).mockImplementation(defaultFetch);
+  readerSize.mobile = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ episode: null })),
+  );
 });
+afterEach(() => vi.unstubAllGlobals());
 
 const rateLimitMessage =
   "Microsoft MAI Transcribe via OpenRouter is temporarily rate limited (HTTP 429). Wait briefly or switch transcription provider.";
@@ -138,6 +144,7 @@ function pressFind() {
 describe("completed transcript", () => {
   beforeEach(() => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    vi.mocked(parseTranscriptContent).mockClear();
     HTMLElement.prototype.scrollIntoView = vi.fn();
   });
 
@@ -145,9 +152,19 @@ describe("completed transcript", () => {
     const { container } = mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
     expect(await screen.findByText("Über die Brücke gehen wir.")).toBeInTheDocument();
     const headers = Array.from(container.querySelectorAll("[data-transcript-block-header]"));
-    expect(headers.map((header) => header.textContent)).toEqual(["0:00Speaker 0", "0:05Speaker 1", "2:05:04Speaker 0"]);
+    expect(headers.map((header) => Array.from(header.children, (label) => label.textContent))).toEqual([
+      ["Speaker 0", "0:00"],
+      ["Speaker 1", "0:05"],
+      ["Speaker 0", "2:05:04"],
+    ]);
+    expect(headers[2].querySelector("time")).toHaveAttribute("datetime", "PT7504S");
     expect(screen.queryByText(/\[0:00\]/)).toBeNull();
-    expect(container.querySelectorAll("[data-transcript-speaker]")[0].className).toContain("bg-blue-100");
+    const turns = container.querySelectorAll("[data-transcript-speaker-turn]");
+    const tone = (turn: Element) => turn.getAttribute("data-speaker-tone");
+    expect(tone(turns[0])).toBeTruthy();
+    expect(tone(turns[0])).toBe(tone(turns[2]));
+    expect(tone(turns[0])).not.toBe(tone(turns[1]));
+    expect(tone(container.querySelector('[data-transcript-speaker-filter="Speaker 0"]')!)).toBe(tone(turns[0]));
   });
 
   it("keeps plain transcript line breaks", async () => {
@@ -156,6 +173,85 @@ describe("completed transcript", () => {
     const paragraphs = Array.from(container.querySelectorAll(".transcript-content p"));
     expect(paragraphs.map((paragraph) => paragraph.textContent)).toEqual(["Line one\nLine two", "Next paragraph"]);
     expect(paragraphs[0].className).toContain("whitespace-pre-wrap");
+  });
+
+  it("keeps the original ready to copy without rendering or parsing it behind a saved summary", async () => {
+    const user = userEvent.setup();
+    const { container } = mountRoute(
+      { a: completed("a", canonicalContent, { summary: "## Decision" }) },
+      "/transcript/a",
+    );
+    await screen.findByRole("heading", { name: "Decision" });
+    expect(parseTranscriptContent).not.toHaveBeenCalled();
+    expect(screen.getByText("16 words")).toBeInTheDocument();
+    expect(container.querySelector("[data-transcript-block]")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Copy transcript" }));
+    expect(await navigator.clipboard.readText()).toBe(canonicalContent);
+    pressFind();
+    expect(await screen.findByRole("searchbox")).toHaveFocus();
+    expect(container.querySelectorAll("[data-transcript-block]")).toHaveLength(3);
+    expect(parseTranscriptContent).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("16 words")).toBeInTheDocument();
+  });
+
+  it("remembers a separate reading position in each document after a narrow search", async () => {
+    readerSize.mobile = true;
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Decision" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Decision" });
+    const jump = () => document.querySelector<HTMLButtonElement>(".reader-jump")!;
+    try {
+      vi.stubGlobal("scrollY", 720);
+      pressFind();
+      await screen.findByRole("searchbox");
+      vi.stubGlobal("scrollY", 1450);
+      await user.keyboard("{Escape}");
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 720 }));
+      vi.stubGlobal("scrollY", 800);
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 1450 }));
+      await user.click(jump());
+      expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ top: 800 }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies rapid previous-match keys to the new search while filtering is deferred", async () => {
+    mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    fireEvent.change(input, { target: { value: "Fluss" } });
+    await screen.findByText("1 / 1");
+    act(() => {
+      fireEvent.change(input, { target: { value: "uber" } });
+      fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    });
+    expect(await screen.findByText("3 / 3")).toBeInTheDocument();
+    expect(document.querySelector("mark[aria-current]")).toHaveTextContent("uber");
+    act(() => {
+      fireEvent.change(input, { target: { value: "Uber" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(await screen.findByText("3 / 3")).toBeInTheDocument();
+  });
+
+  it("does not react to an IME confirmation as a request for the next match", async () => {
+    const user = userEvent.setup();
+    mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    await user.type(input, "uber");
+    expect(await screen.findByText("1 / 3")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(screen.getByText("1 / 3")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(input).toHaveFocus();
   });
 
   it("opens an existing summary first and collapses the transcript when a summary arrives later", async () => {
@@ -181,6 +277,71 @@ describe("completed transcript", () => {
     expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
   });
 
+  it("preserves the active match and focus when a background summary arrives", async () => {
+    const user = userEvent.setup();
+    const record = completed("a", canonicalContent, { summaryStatus: "pending" });
+    const { client, container } = mountRoute({ a: record }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    await user.type(input, "uber{Enter}");
+    const active = () => container.querySelector('mark[data-active="true"]');
+    expect(active()).toHaveTextContent("über");
+    client.setQueryData(["/api/transcripts", "a"], {
+      ...record,
+      summary: "## Just arrived",
+      summaryStatus: "completed",
+    });
+    await screen.findByRole("button", { name: "Copy summary" });
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+    expect(active()).toHaveTextContent("über");
+    expect(input).toHaveFocus();
+  });
+
+  it("compares both documents and restores the previous panels on exit", async () => {
+    const user = userEvent.setup();
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Action points" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Action points" });
+    const compare = screen.getByRole("button", { name: "Side by side" });
+    expect(compare).toHaveAttribute("aria-pressed", "false");
+    await user.click(compare);
+    expect(compare).toHaveAttribute("aria-pressed", "true");
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "true");
+    await user.click(compare);
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+    await user.click(compare);
+    await user.click(sectionTrigger(/^Summary/));
+    expect(compare).toHaveAttribute("aria-pressed", "false");
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("switches directly between the summary and original on small screens", async () => {
+    readerSize.mobile = true;
+    const user = userEvent.setup();
+    const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    mountRoute({ a: completed("a", canonicalContent, { summary: "## Action points" }) }, "/transcript/a");
+    await screen.findByRole("heading", { name: "Action points" });
+    expect(screen.queryByRole("button", { name: "Side by side" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Transcript" }));
+    expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+    pressFind();
+    const jump = screen
+      .getAllByRole("button", { name: "Summary" })
+      .find((button) => !button.hasAttribute("aria-expanded"))!;
+    await user.click(jump);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "false");
+    expect(jump).toHaveFocus();
+    pressFind();
+    expect(sectionTrigger(/^Transcript/)).toHaveAttribute("aria-expanded", "true");
+    expect(sectionTrigger(/^Summary/)).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("resets page state when navigating to another transcript", async () => {
     const user = userEvent.setup();
     const { location } = mountRoute(
@@ -200,7 +361,7 @@ describe("completed transcript", () => {
   });
 
   it("returns from a podcast transcript to its podcast", async () => {
-    vi.mocked(fetchWithTimeout).mockImplementation(async (input) =>
+    vi.mocked(fetch).mockImplementation(async (input) =>
       String(input).includes("/api/podcasts/transcripts/")
         ? Response.json({ episode: { id: "episode-1", status: "completed", subscriptionId: "sub 1/2" } })
         : Response.json({}),
@@ -208,23 +369,50 @@ describe("completed transcript", () => {
     mountRoute({ p: completed("p", "Podcast words.") }, "/transcript/p");
     await screen.findByText("Podcast words.");
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Go back" }).closest("a")).toHaveAttribute(
+      expect(screen.getByRole("link", { name: "Go back" }).closest("[data-page-accent]")).toHaveAttribute(
+        "data-page-accent",
+        "podcasts",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute(
         "href",
         `/podcasts?subscription=${encodeURIComponent("sub 1/2")}`,
       ),
     );
-    expect(
-      vi.mocked(fetchWithTimeout).mock.calls.some(([url]) => String(url).includes("/api/podcasts/transcripts/p")),
-    ).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/api/podcasts/transcripts/p"))).toBe(true);
+  });
+
+  it("retires the open reader only when its own transcript is deleted", async () => {
+    const { client, location } = mountRoute({ a: completed("a", "Private words.") }, "/transcript/a");
+    await screen.findByText("Private words.");
+    act(() => forgetTranscript(client, "other"));
+    expect(screen.getByText("Private words.")).toBeVisible();
+    act(() => {
+      forgetTranscript(client, "a");
+      forgetTranscript(client, "a");
+    });
+    expect(screen.queryByText("Private words.")).toBeNull();
+    expect(client.getQueryData(["/api/transcripts", "a"])).toBeUndefined();
+    expect(location.history?.at(-1)).toBe("/file");
+  });
+
+  it("labels direct meeting transcript links as Meetings", async () => {
+    mountRoute({ m: completed("m", "Follow up tomorrow.", { type: "meeting" }) }, "/transcript/m");
+    await screen.findByText("Follow up tomorrow.");
+    const back = screen.getByRole("link", { name: "Go back" });
+    expect(back).toHaveAttribute("href", "/meetings");
+    expect(back).toHaveTextContent("Meetings");
+    expect(back.closest("[data-page-accent]")).toHaveAttribute("data-page-accent", "meetings");
   });
 
   it("returns from an ordinary uploaded file to File history", async () => {
     mountRoute({ f: completed("f", "Uploaded words.") }, "/transcript/f");
     await screen.findByText("Uploaded words.");
     await waitFor(() =>
-      expect(vi.mocked(fetchWithTimeout).mock.calls.some(([url]) => String(url).includes("/api/podcasts/"))).toBe(true),
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/api/podcasts/"))).toBe(true),
     );
-    expect(screen.getByRole("button", { name: "Go back" }).closest("a")).toHaveAttribute("href", "/file");
+    expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute("href", "/file");
   });
 
   it("Ctrl+F expands the transcript, focuses search, cycles matches, and Escape clears them", async () => {
@@ -342,17 +530,44 @@ describe("failed transcript", () => {
 
   it("keeps the active page when a YouTube retry returns after navigating away", async () => {
     let finish!: (response: Response) => void;
-    vi.mocked(fetchWithTimeout).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ id: "a", type: "youtube", status: "failed", resumeAvailable: false }))
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
     const { client, location } = mountRoute(
       { a: completed("a", "", { type: "youtube", status: "failed", sourceUrl: "https://youtu.be/abcdefghijk" }) },
       "/transcript/a",
     );
     const invalidate = vi.spyOn(client, "invalidateQueries");
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
     act(() => location.navigate("/podcasts"));
-    finish(Response.json({ id: "another-video" }));
-    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["/api/transcripts"] }));
+    finish(Response.json({ id: "b".repeat(32) }));
+    await waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["/api/transcripts"] })),
+    );
     expect(location.history.at(-1)).toBe("/podcasts");
+  });
+
+  it("uses the active-attempt clock while keeping a partial transcript readable", async () => {
+    const now = new Date();
+    const started = new Date(now.getTime() - 92000).toISOString();
+    mount("The original words survive.", "Transcribing...", "", "file", {
+      status: "processing",
+      createdAt: "2010-02-01T10:00:00Z",
+      duration: "01:45:00",
+      processingStartedAt: started,
+      progress: {
+        phase: "transcribing",
+        phaseStartedAt: started,
+        sampledAt: now.toISOString(),
+        estimatedRemainingSeconds: 150,
+      },
+    });
+    expect(await screen.findByText(/Transcript in about 2 min/)).toBeVisible();
+    expect(screen.getByText("01:45:00")).toBeVisible();
+    expect(screen.getByText(/Time elapsed 01:3/)).toBeVisible();
+    expect(screen.getByText("The original words survive.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Find in transcript" })).toBeEnabled();
   });
 
   it.each([true, false])("distinguishes a long summary from an interrupted one (running=%s)", async (running) => {
@@ -376,7 +591,7 @@ describe("failed transcript", () => {
     async (summaryStatus) => {
       mount("", "", "", "youtube", { status: "completed", summaryStatus });
       await screen.findByRole("heading", { name: "Live Mic" });
-      fireEvent.click(sectionTrigger(/^Summary/i));
+      expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
       expect(screen.queryAllByRole("button", { name: /^(Summarize|Retry Summary)$/ })).toHaveLength(0);
       expect(screen.queryByText(/Select “Summarize”|Use “Retry Summary”/)).toBeNull();
     },
@@ -483,12 +698,14 @@ describe("failed transcript", () => {
       status: "completed",
       summaryStatus: "completed",
     });
-    await screen.findByText("Transcript text.");
+    await screen.findByText("Saved summary.");
+    expect(screen.queryByText("Transcript text.")).toBeNull();
     await waitFor(() => expect(markPodcastTranscriptRead).toHaveBeenCalledTimes(1));
 
     firstVisit.client.setQueryData<TranscriptDetailResponse>(["/api/transcripts", "failed-mic"], (current) =>
       current ? { ...current, content: "Refreshed transcript text." } : current,
     );
+    fireEvent.click(sectionTrigger(/^Transcript/));
     await screen.findByText("Refreshed transcript text.");
     expect(markPodcastTranscriptRead).toHaveBeenCalledTimes(1);
     firstVisit.unmount();
@@ -502,17 +719,78 @@ describe("failed transcript", () => {
     expect(markPodcastTranscriptRead).toHaveBeenLastCalledWith(secondVisit.client, id);
   });
 
+  it("does not mistake quoted YouTube errors in retained speech for a sign-in request", async () => {
+    const user = userEvent.setup();
+    const speech = "[Error] Sign in to confirm your age. This is a quote.";
+    mount(speech, "Failed", "", "youtube", {
+      sourceUrl: "https://youtu.be/abcdefghijk",
+      mediaError: "YouTube download timed out.",
+    });
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Response took too long");
+    expect(notice).not.toHaveTextContent(speech);
+    expect(screen.queryByText("Connect from browser")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Copy transcript" }));
+    expect(await navigator.clipboard.readText()).toBe(speech);
+    expect(screen.getByRole("button", { name: "Export" })).toBeEnabled();
+  });
+
+  it("keeps a legacy partial transcript out of error recovery even when it mentions sign-in", async () => {
+    mount("In the training they said [Error] Sign in to confirm your age.", "Failed", "", "youtube");
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("Transcription incomplete");
+    expect(notice).not.toHaveTextContent("Sign in");
+    expect(screen.queryByText("Connect from browser")).toBeNull();
+  });
+
+  it("offers a direct, redacted fix for missing credentials", async () => {
+    mount("", "Failed", "", "file", {
+      id: "c".repeat(32),
+      mediaError: "Soniox API key is missing. token=never-display",
+    });
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent("API key missing");
+    expect(document.body).not.toHaveTextContent("never-display");
+    expect(screen.getByRole("button", { name: "Open API keys" })).toBeEnabled();
+    expect(screen.getByText("No transcript text captured.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^(Transcript|Summary)$/ })).toBeNull();
+    const reference = screen.getByText(`Reference: ${"c".repeat(32)}`);
+    expect(reference).not.toBeVisible();
+    fireEvent.click(screen.getByText("Support reference"));
+    expect(reference).toBeVisible();
+  });
+
+  it("scopes recovery to a summary when the speech is already ready", async () => {
+    mount("Keep these words", "Completed", "", "file", {
+      status: "completed",
+      summaryStatus: "failed",
+      summaryError: "HTTP 429 token=sensitive",
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests");
+    expect(document.body).not.toHaveTextContent("sensitive");
+    expect(screen.getByRole("button", { name: "Retry Summary" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Retry transcription" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy transcript" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
+  });
+
   it("does not mark failed transcripts as read", async () => {
     mount("", "Podcast processing failed.", "", "file", { id: "c".repeat(32) });
-    await screen.findByText("Podcast processing failed.");
+    await screen.findByText("Transcription incomplete");
     expect(markPodcastTranscriptRead).not.toHaveBeenCalled();
   });
 
   it("offers transcription retry beside the error for an ordinary uploaded file", async () => {
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      String(url).endsWith("?view=recovery")
+        ? Response.json({ id: "failed-mic", type: "file", status: "failed", resumeAvailable: false })
+        : Response.json({ episode: null }),
+    );
     mount("[Error] Cannot connect to host openrouter.ai:443", "Failed", "", "file");
     const button = await screen.findByRole("button", { name: "Retry transcription" });
     await waitFor(() => expect(button).toBeEnabled());
-    expect(button.closest(".space-y-2")).toHaveTextContent("Transcription failed");
+    expect(screen.getByRole("alert")).toHaveTextContent("Online service unreachable");
     fireEvent.click(button);
     expect(await screen.findByRole("dialog")).toBeVisible();
   });
@@ -569,17 +847,28 @@ describe("failed transcript", () => {
 
   it("shows the persisted failure separately from transcript text and actions", async () => {
     mount();
-    expect(await screen.findByRole("alert")).toHaveTextContent(rateLimitMessage);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests");
+    expect(screen.getByRole("alert")).toHaveTextContent("Wait a few minutes before starting another dictation.");
     expect(screen.getByText("No transcript text captured.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy transcript" })).toBeNull();
     expect(screen.getByRole("button", { name: "Export" })).toBeDisabled();
     expect(screen.queryByText(/\d+ words/)).toBeNull();
   });
 
+  it("offers a direct remedy for failed dictation without exposing raw service details", async () => {
+    mount("Keep this sentence.", "Invalid API key. model=unused token=secret");
+    const help = await screen.findByRole("alert");
+    expect(help).toHaveTextContent("Check the API key");
+    expect(help).toHaveTextContent("You can copy or export it.");
+    expect(document.body).not.toHaveTextContent("token=secret");
+    expect(screen.getByRole("link", { name: "Open API keys" })).toHaveAttribute("href", "/settings#settings-api-keys");
+    expect(screen.getByText("Keep this sentence.")).toBeVisible();
+  });
+
   it("copies and counts only retained speech when a recording fails", async () => {
     const user = userEvent.setup();
     mount("Retained speech.");
-    expect(await screen.findByRole("alert")).toHaveTextContent(rateLimitMessage);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests");
     expect(screen.getByText("2 words")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Copy transcript" }));
     expect(await navigator.clipboard.readText()).toBe("Retained speech.");
@@ -595,7 +884,7 @@ describe("failed transcript", () => {
   ] as const)("excludes legacy %s content from a %s transcript", async (prefix, type) => {
     mount(`[${prefix}] ${rateLimitMessage}`, "Transcribing...", "Earlier summary", type);
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(rateLimitMessage);
+    expect(alert).toHaveTextContent(prefix === "Storage error" ? "Transcript save not confirmed" : "Too many requests");
     expect(alert).not.toHaveTextContent(`[${prefix}]`);
     expect(screen.queryByText(/\d+ words/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Copy transcript" })).toBeNull();
@@ -603,15 +892,36 @@ describe("failed transcript", () => {
     expect(screen.getByRole("button", { name: "Export" })).toBeDisabled();
   });
 
-  it.each(["failed", "stopped"] as const)(
-    "offers resume for a %s file only when the backend confirms eligibility",
-    async (status) => {
-      mount("Retained speech.", "", "", "file", { status, resumeAvailable: true });
-      expect(await screen.findByRole("button", { name: "Resume transcription" })).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Retry transcription" })).toBeNull();
-      expect(screen.queryByRole("dialog")).toBeNull();
-    },
-  );
+  it.each([
+    ["failed", "file"],
+    ["stopped", "file"],
+    ["failed", "youtube"],
+    ["stopped", "youtube"],
+  ] as const)("offers only a saved resume for a %s %s when the backend confirms eligibility", async (status, type) => {
+    vi.mocked(fetch).mockImplementation(async (url) =>
+      String(url).endsWith("/resume-file?duplicates=check")
+        ? Response.json({ success: true, id: "failed-mic" }, { status: 202 })
+        : Response.json({ episode: null }),
+    );
+    mount("Retained speech.", "Failed", "", type, {
+      status,
+      resumeAvailable: true,
+      sourceUrl: "https://youtu.be/abcdefghijk",
+    });
+    const resume = await screen.findByRole("button", { name: "Resume transcription" });
+    expect(resume).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /^(Retry|Retry transcription|Start again…)/ })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText(/reuse the parts that are already complete/)).toBeVisible();
+    fireEvent.click(resume);
+    await screen.findByRole("button", { name: "Queued" });
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(([, init]) => init?.method === "POST")
+        .map(([url]) => String(url)),
+    ).toEqual([expect.stringMatching(/\/api\/transcripts\/failed-mic\/resume-file\?duplicates=check$/)]);
+  });
 
   it("offers a new upload retry when saved progress is explicitly unavailable", async () => {
     mount("Retained speech.", "Failed", "", "file", { resumeAvailable: false });

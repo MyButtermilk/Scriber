@@ -26,6 +26,10 @@ class ProviderRouter:
 
     def candidates(self) -> list[str]:
         primary = (self._default_provider_getter() or "").strip()
+        # A local-only selection must never turn a failed inference into
+        # an implicit audio upload, even if a cloud fallback was configured.
+        if primary.lower() == "onnx_local":
+            return ["onnx_local"]
         ordered = [primary, *self._fallbacks]
         out: list[str] = []
         seen: set[str] = set()

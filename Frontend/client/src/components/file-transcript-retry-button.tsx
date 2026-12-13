@@ -1,9 +1,9 @@
-import { useRef, useState, type ChangeEvent, type MouseEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
 import { useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
-import { FileTranscriptResumeButton } from "@/components/file-transcript-resume-button";
+import { TranscriptResumeButton } from "@/components/transcript-resume-button";
 import {
   Dialog,
   DialogContent,
@@ -15,10 +15,15 @@ import {
 import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { ApiRequestError } from "@/lib/request-errors";
+import { readMediaRetryState } from "@/lib/media-retry";
+import { mayHaveStarted, mediaRecovery, type MediaRecovery } from "@/lib/media-recovery";
+import { MediaHelp } from "@/components/media-help";
+import { onTranscriptDeleted, invalidateTranscripts } from "@/lib/transcript-cache";
 import { startFileUploadBatch } from "@/lib/file-upload-store";
-import type { TranscriptDetailResponse } from "@/lib/api-types";
+import { reviewMatch, notifyFileMatches } from "@/components/file-import-feedback";
+import { isScriberId } from "@/lib/api-types";
 
 export function FileTranscriptRetryButton({
   transcriptId,
@@ -32,144 +37,151 @@ export function FileTranscriptRetryButton({
   const { t } = useI18n();
   const client = useQueryClient();
   const [, setLocation] = useLocation();
-  const busy = useRef(false);
+  const request = useRef<AbortController | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const [chooseFileOpen, setChooseFileOpen] = useState(false);
-  const [confirmedResume, setConfirmedResume] = useState(false);
-  const [state, setState] = useState<"idle" | "pending" | "queued">("idle");
-  // History metadata does not include checkpoint eligibility. Read full detail
-  // only after explicit recovery; scrolling must retain metadata-only loading.
-  const detailQuery = useQuery<TranscriptDetailResponse>({
-    queryKey: ["/api/transcripts", transcriptId],
-    enabled: false,
-    queryFn: async () => {
-      const response = await fetchWithTimeout(apiUrl(`/api/transcripts/${encodeURIComponent(transcriptId)}`), {
-        credentials: "include",
-      });
-      if (!response.ok) throw new Error(await responseErrorMessage(response));
-      return response.json();
-    },
-    staleTime: 10_000,
-  });
-  const canResume = confirmedResume || resumeAvailable === true;
-  const podcastQuery = useQuery<{ episode: { id: string; status: string } | null }>({
-    queryKey: ["/api/podcasts/transcripts", transcriptId],
-    enabled: false,
-    queryFn: async () => {
-      const response = await fetchWithTimeout(apiUrl(`/api/podcasts/transcripts/${transcriptId}`), {
-        credentials: "include",
-      });
-      if (!response.ok) throw new Error(await responseErrorMessage(response));
-      return response.json();
-    },
-    staleTime: 10_000,
-  });
+  const [problem, setProblem] = useState<MediaRecovery | null>(null);
+  const [state, setState] = useState<"idle" | "checking" | "uploading" | "queued" | "resume">("idle");
+  const pending = state === "checking" || state === "uploading";
+  const canResume = state === "resume" || resumeAvailable === true;
 
-  const retry = async (event: MouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
-    if (busy.current || state === "queued") return;
-    busy.current = true;
-    setState("pending");
+  useEffect(() => () => request.current?.abort(), [transcriptId]);
+
+  function closePicker() {
+    // Only the preflight GETs take this signal. Once accepted, closing
+    // releases navigation ownership and lets the upload finish in the queue.
+    request.current?.abort();
+    setChooseFileOpen(false);
+  }
+
+  async function retry(file?: File) {
+    if (request.current || state !== "idle") return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    const origin = window.location.pathname;
+    const ownsNavigation = () => !signal.aborted && window.location.pathname === origin;
+    const unsubscribe = onTranscriptDeleted(client, (id) => {
+      if (id === transcriptId) closePicker();
+    });
+    const id = encodeURIComponent(transcriptId);
+    const refresh = () => invalidateTranscripts(client, new Set(["file"]), new Set([transcriptId]));
+    const changed = () => {
+      setChooseFileOpen(false);
+      refresh();
+      toast({ title: t("Transcription status changed"), description: t("Check the latest status in Recent files.") });
+    };
+    setProblem(null);
+    setState("checking");
+    let submitted = false;
     try {
-      if (resumeAvailable === undefined) {
-        const detail = await detailQuery.refetch();
-        if (detail.error || !detail.data) throw detail.error || new Error(t("Could not restart transcription."));
-        if (detail.data.resumeAvailable === true) {
-          setConfirmedResume(true);
+      // A history row has no checkpoint metadata. Use a fresh, one-shot read
+      // on activation and again after the potentially long native file picker.
+      if (file || resumeAvailable === undefined) {
+        const current = await readMediaRetryState(transcriptId, "file", signal);
+        if (!ownsNavigation()) return;
+        if (current === "resume") {
+          setChooseFileOpen(false);
+          setState("resume");
           return;
         }
+        if (current !== "failed") return changed();
       }
-      // A failed lookup must not misclassify a podcast as an uploaded file.
-      const lookup = await podcastQuery.refetch();
-      if (lookup.error || !lookup.data) throw lookup.error || new Error(t("Could not restart transcription."));
-      const episode = lookup.data.episode;
-      if (!episode) {
-        setChooseFileOpen(true);
-        return;
-      }
-      if (episode.status !== "failed") {
-        setState("queued");
-        return;
-      }
-      const response = await fetchWithTimeout(apiUrl(`/api/podcasts/episodes/${episode.id}/queue`), {
-        method: "POST",
-        credentials: "include",
-      });
-      if (!response.ok) throw new Error(await responseErrorMessage(response));
-      setState("queued");
-      toast({ title: t("Podcast retry queued"), description: t("The new attempt will appear in File history.") });
-      void client.invalidateQueries({ queryKey: ["/api/transcripts"] });
-      void client.invalidateQueries({ queryKey: ["/api/podcasts"] });
-    } catch (error) {
-      toast({
-        title: t("Retry failed"),
-        description: t(friendlyError(error, t("Could not restart transcription."))),
-        variant: "destructive",
-      });
-    } finally {
-      busy.current = false;
-      setState((current) => (current === "queued" ? current : "idle"));
-    }
-  };
-
-  const uploadFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.currentTarget.files?.[0];
-    event.currentTarget.value = "";
-    if (!file || busy.current) return;
-    const originPath = window.location.pathname;
-    let failureCorrelationId: string | undefined;
-    busy.current = true;
-    setState("pending");
-    try {
-      // The dialog can remain open while a history/detail refresh discovers
-      // retained progress. Never admit a new upload from stale eligibility.
-      const eligibility = await detailQuery.refetch();
-      if (eligibility.error || !eligibility.data) {
-        throw eligibility.error || new Error(t("Could not restart transcription."));
-      }
-      if (eligibility.data.resumeAvailable === true) {
-        setConfirmedResume(true);
-        setChooseFileOpen(false);
-        return;
-      }
-      const result = await startFileUploadBatch([file], {
-        getServerProcessingText: (selected) => ({ key: "Preparing {{file}}…", values: { file: selected.name } }),
-      });
-      if (result.failures.length) {
-        const failure = result.failures[0];
-        if (typeof failure.correlationId === "string" && /^[a-f0-9]{32}$/.test(failure.correlationId)) {
-          failureCorrelationId = failure.correlationId;
+      if (!file) {
+        const lookup = await fetchJsonWithTimeout<{ episode: { id: string; status: string } | null }>(
+          apiUrl(`/api/podcasts/transcripts/${id}`),
+          { credentials: "include", signal },
+        );
+        if (!ownsNavigation()) return;
+        // Only a confirmed null means that the user should supply a local file.
+        const episode = lookup?.episode;
+        if (episode === null) {
+          setChooseFileOpen(true);
+          return;
         }
-        throw new Error(failure.error);
+        if (!episode || !isScriberId(episode.id) || !episode.status)
+          throw new Error(t("Could not restart transcription."));
+        if (episode.status !== "failed") return changed();
+        submitted = true;
+        const response = await fetchJsonWithTimeout<{ ok: boolean }>(
+          apiUrl(`/api/podcasts/episodes/${episode.id}/queue`),
+          {
+            method: "POST",
+            credentials: "include",
+          },
+        );
+        if (response?.ok !== true) throw new Error("Missing episode confirmation");
+        setState("queued");
+        toast({ title: t("Podcast retry queued"), description: t("The new attempt will appear in File history.") });
+        refresh();
+        void client.invalidateQueries({ queryKey: ["/api/podcasts"] });
+        return;
       }
+
+      submitted = true;
+      setState("uploading");
+      const result = await startFileUploadBatch([file], {
+        getServerProcessingText: () => ({ key: "Preparing audio…" }),
+      });
+      if (result.duplicateIds?.length) {
+        setChooseFileOpen(false);
+        if (ownsNavigation()) reviewMatch(result.duplicateIds[0], setLocation);
+        else notifyFileMatches(result.duplicateIds, setLocation);
+        return;
+      }
+      const failure = result.failures[0];
+      if (failure) {
+        const help = failure.recovery;
+        if (!mayHaveStarted(help) && ownsNavigation()) {
+          setProblem(help);
+        } else {
+          setChooseFileOpen(false);
+          refresh();
+          toast({ title: t(help.title), description: t(help.guidance), duration: 8000 });
+        }
+        return;
+      }
+      setChooseFileOpen(false);
+      if (result.canceled) return;
+      refresh();
       const transcript = result.responses[0];
       if (!transcript?.id) throw new Error(t("Retry started, but no transcript ID was returned."));
-      void client.invalidateQueries({ queryKey: ["/api/transcripts"] });
       toast({ title: t("Retry started"), description: t("A new file transcription attempt has been queued.") });
-      setChooseFileOpen(false);
-      if (window.location.pathname === originPath) setLocation(`/transcript/${transcript.id}`);
+      if (ownsNavigation()) setLocation(`/transcript/${encodeURIComponent(transcript.id)}`);
     } catch (error) {
-      const description = t(friendlyError(error, t("Could not restart transcription.")));
-      toast({
-        title: t("Retry failed"),
-        description: failureCorrelationId
-          ? `${description}\n${t("Reference: {{id}}", { id: failureCorrelationId })}`
-          : description,
-        variant: "destructive",
+      if (!submitted && !ownsNavigation()) return;
+      const help = mediaRecovery({
+        source: "file",
+        stage: !submitted ? "check" : file ? "upload" : "resume",
+        error,
+        unconfirmed: submitted && !(error instanceof ApiRequestError),
       });
+      if (submitted || help.kind === "missingTranscript") refresh();
+      if (submitted && !file) void client.invalidateQueries({ queryKey: ["/api/podcasts"] });
+      if (file && ownsNavigation()) setProblem(help);
+      else
+        toast({
+          title: t("Retry failed"),
+          description: [t(help.reason), t(help.guidance)].join(" "),
+          variant: "destructive",
+          duration: 8000,
+        });
     } finally {
-      busy.current = false;
-      setState("idle");
+      unsubscribe();
+      request.current = null;
+      setState((current) => (current === "checking" || current === "uploading" ? "idle" : current));
     }
-  };
+  }
 
   if (canResume === true) {
     return (
       <div className="contents" onClick={(event) => event.stopPropagation()}>
-        <FileTranscriptResumeButton
+        <TranscriptResumeButton
+          source="file"
           key={transcriptId}
           transcriptId={transcriptId}
-          onError={() => setConfirmedResume(false)}
+          onError={() => setState("idle")}
         />
       </div>
     );
@@ -181,14 +193,11 @@ export function FileTranscriptRetryButton({
         type="button"
         variant="outline"
         size="sm"
-        className={
-          compact
-            ? "h-7 min-w-0 max-w-full gap-1 rounded-full px-2.5 text-ui-micro"
-            : "min-w-0 max-w-full gap-1.5 rounded-full"
-        }
-        onClick={retry}
+        className={compact ? "min-w-0 max-w-full gap-1 px-2.5 text-ui-micro" : "min-w-0 max-w-full gap-1.5"}
+        ref={trigger}
+        onClick={() => void retry()}
         disabled={state !== "idle"}
-        aria-busy={state === "pending"}
+        aria-busy={pending}
         aria-label={state === "queued" ? t("Queued") : t("Retry transcription")}
         data-transcript-retry={transcriptId}
       >
@@ -196,41 +205,62 @@ export function FileTranscriptRetryButton({
         <span className="min-w-0 truncate">
           {state === "queued"
             ? t("Queued")
-            : state === "pending"
+            : pending
               ? t("Retrying…")
               : compact
                 ? t("Retry")
                 : t("Retry transcription")}
         </span>
       </Button>
-      <input
-        ref={fileInput}
-        type="file"
-        className="hidden"
-        accept=".mp3,.m4a,.wav,.ogg,.flac,.aac,.mp4,.mov,.webm,.avi,.mkv,.m4v,.flv,.wmv"
-        aria-label={t("Original audio or video file")}
-        onChange={(event) => void uploadFile(event)}
-      />
-      <Dialog open={chooseFileOpen} onOpenChange={setChooseFileOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("Retry transcription")}</DialogTitle>
-            <DialogDescription>
-              {t(
-                "Choose the original audio or video file again to start a new attempt. Automatic summaries follow your settings.",
+      {chooseFileOpen && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) closePicker();
+          }}
+        >
+          <DialogContent
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              trigger.current?.focus();
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>{state === "uploading" ? t("Preparing files") : t("Retry transcription")}</DialogTitle>
+              <DialogDescription>
+                {state === "uploading"
+                  ? t("You can follow the import in Files. Closing this window lets it continue in the background.")
+                  : t(
+                      "Choose the original audio or video file again to start a new attempt. Automatic summaries follow your settings.",
+                    )}
+              </DialogDescription>
+            </DialogHeader>
+            {problem && <MediaHelp recovery={problem} variant="inline" />}
+            <input
+              ref={fileInput}
+              type="file"
+              className="hidden"
+              accept=".mp3,.m4a,.wav,.ogg,.flac,.aac,.mp4,.mov,.webm,.avi,.mkv,.m4v,.flv,.wmv"
+              aria-label={t("Original audio or video file")}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (file) void retry(file);
+              }}
+            />
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={closePicker}>
+                {state === "uploading" ? t("Continue in background") : t("Cancel")}
+              </Button>
+              {state !== "uploading" && (
+                <Button type="button" disabled={pending} onClick={() => fileInput.current?.click()}>
+                  {pending ? t("Checking saved progress…") : t("Choose file")}
+                </Button>
               )}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setChooseFileOpen(false)}>
-              {t("Cancel")}
-            </Button>
-            <Button type="button" disabled={state === "pending"} onClick={() => fileInput.current?.click()}>
-              {state === "pending" ? t("Preparing files") : t("Choose file")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
     </div>
   );
 }

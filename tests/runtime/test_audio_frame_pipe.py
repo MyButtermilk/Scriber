@@ -35,6 +35,15 @@ def test_audio_frame_header_round_trips_with_documented_layout():
     assert decode_audio_frame_header(encoded) == header
 
 
+def test_header_accepts_contiguous_or_strided_views_and_ignores_trailing_payload():
+    header = documented_header()
+    packet = bytearray(header.encode() + b"payload")
+    interleaved = bytearray(len(packet) * 2)
+    interleaved[::2] = packet
+    for data in (packet, memoryview(packet), memoryview(interleaved)[::2]):
+        assert decode_audio_frame_header(data) == header
+
+
 def test_audio_frame_round_trip_preserves_payload():
     header = documented_header()
     payload = bytes([7]) * header.payload_len

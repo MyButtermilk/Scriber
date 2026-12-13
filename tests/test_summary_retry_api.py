@@ -239,8 +239,12 @@ async def test_view_tracks_summary_without_restarting_it(summary_controller, mon
         await asyncio.wait_for(entered.wait(), 5)
         pending = await controller.transcript_view(record.id)
         assert pending.summary_running and pending.summary_status == "pending"
-        assert (await controller.get_transcript(record.id))["summaryRunning"] is True
-        assert (await controller.list_transcripts())["items"][0]["summaryRunning"] is True
+        detail = await controller.get_transcript(record.id)
+        item = (await controller.list_transcripts())["items"][0]
+        assert detail["summaryRunning"] is item["summaryRunning"] is True
+        assert detail["progress"] == item["progress"]
+        assert detail["progress"]["phase"] == "summary"
+        assert set(detail["progress"]) == {"phase", "phaseStartedAt", "sampledAt"}
     finally:
         finish.set()
         outcome = await owner
@@ -248,6 +252,7 @@ async def test_view_tracks_summary_without_restarting_it(summary_controller, mon
     failed = await controller.transcript_view(record.id)
     assert not failed.summary_running and failed.summary_status == "failed"
     assert failed.summary == record.summary and failed.content == record.content
+    assert "progress" not in await controller.get_transcript(record.id)
     assert [call.kwargs["reason"] for call in broadcast.await_args_list] == ["summary_pending", "summary_failed"]
 
 
@@ -259,10 +264,12 @@ async def test_pending_summary_after_restart_has_no_running_owner(summary_contro
     detail = await summary_controller.get_transcript(record.id)
     assert detail["summaryStatus"] == "pending"
     assert detail["summaryRunning"] is False
+    assert "progress" not in detail
     assert detail["summary"] == record.summary
     for query in ("", "Durable"):
         page = await summary_controller.list_transcripts(query=query, transcript_type="youtube")
         assert page["items"][0]["summaryRunning"] is False
+        assert "progress" not in page["items"][0]
         assert page["items"][0]["summaryStatus"] == "pending"
 
 

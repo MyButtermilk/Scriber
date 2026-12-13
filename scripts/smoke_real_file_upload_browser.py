@@ -40,6 +40,8 @@ from scripts.measure_history_scroll_baseline import (  # noqa: E402
 )
 from scripts.smoke_frontend_browser import (  # noqa: E402
     capture_page_screenshot,
+    click_visible_button,
+    click_visible_target,
     install_page_error_capture,
     set_file_input_files,
     terminate_process_tree,
@@ -49,8 +51,106 @@ from src import web_api  # noqa: E402
 from src.data.job_store import JobStore  # noqa: E402
 
 
+async def _exercise_duplicate_upload(
+    cdp: CdpClient,
+    *,
+    failed_id: str,
+    original_id: str,
+    store: JobStore,
+    duplicate: Path,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Retry a renamed copy from the reader. A second job requires explicit approval."""
+    timeout = args.page_timeout_sec
+    before = {job.id for job in store.list_pending()}
+
+    async def click(selector: str, text: str) -> None:
+        await click_visible_button(cdp, selector=selector, label=text, timeout_sec=timeout)
+
+    async def state(name: str, check: str) -> None:
+        await wait_for_interaction_state(
+            cdp, label=f"duplicate-{name}", timeout_sec=timeout, expression="({ok: " + check + "})"
+        )
+
+    await click_visible_target(
+        cdp, selector=f'[data-transcript-retry="{failed_id}"]', label="retry-copy", timeout_sec=timeout
+    )
+    await set_file_input_files(
+        cdp,
+        label="renamed-copy",
+        selector='[role=dialog] input[type="file"]',
+        files=[duplicate],
+        timeout_sec=timeout,
+    )
+    action = ".media-duplicate button"
+    await state(
+        "review",
+        """location.pathname === '/file'
+        && document.querySelector('.media-duplicate')?.innerText.includes('Wird bereits verarbeitet')
+        && document.querySelector('#file-import-list')?.innerText.includes('renamed-copy.wav')
+        && document.activeElement.matches('.media-duplicate button')""",
+    )
+    screenshots = []
+    if args.evidence_dir:
+        screenshots.append(
+            await capture_page_screenshot(
+                cdp,
+                output_dir=Path(args.evidence_dir),
+                label="duplicate-file-review",
+                reset_scroll=False,
+            )
+        )
+    await click(action, "Fortschritt ansehen")
+    await state("open", f"location.pathname === '/transcript/{original_id}'")
+    await cdp.evaluate("history.back()")
+    await state("back", "location.pathname === '/file' && !!document.querySelector('.media-duplicate')")
+    await click(action, "Neu transkribieren …")
+    await state("confirmation", "document.querySelector('[role=alertdialog]')?.innerText.includes('Kosten')")
+    if args.evidence_dir:
+        await cdp.evaluate(
+            """Promise.all(document.querySelector('[role=alertdialog]').getAnimations().map(motion => motion.finished)).then(() => true)"""
+        )
+        screenshots.append(
+            await capture_page_screenshot(
+                cdp,
+                output_dir=Path(args.evidence_dir),
+                label="duplicate-file-decision",
+                reset_scroll=False,
+            )
+        )
+    await click("[role=alertdialog] button", "Abbrechen")
+    await state("cancel", "!document.querySelector('[role=alertdialog]')")
+    unchanged = {job.id for job in store.list_pending()} == before
+    await click(action, "Neu transkribieren …")
+    await click("[role=alertdialog] button", "Weitere Transkription starten")
+    await state(
+        "confirmed",
+        """!document.querySelector('.media-duplicate')
+        && !document.querySelector('.file-import-row')
+        && !!document.querySelector('[aria-label="Transkript renamed-copy.wav anzeigen"]')""",
+    )
+    jobs = store.list_pending()
+    added = [job for job in jobs if job.id not in before]
+    same_bytes = len(added) == 1 and Path(added[0].payload["path"]).read_bytes() == duplicate.read_bytes()
+    return {
+        "ok": unchanged and same_bytes and len(jobs) == len(before) + 1,
+        "openedOriginal": True,
+        "cancelPreservedJobs": unchanged,
+        "confirmedNewJobs": len(added),
+        "renamedCopyMatched": same_bytes,
+        "screenshots": screenshots,
+    }
+
+
 async def _exercise_file_recovery(
-    cdp: CdpClient, *, frontend_url: str, store: JobStore, fixture: Path, args: argparse.Namespace
+    cdp: CdpClient,
+    *,
+    frontend_url: str,
+    store: JobStore,
+    fixture: Path,
+    args: argparse.Namespace,
+    original_id: str,
+    duplicate: Path,
 ) -> dict[str, Any]:
     failed_id = "a" * 32
     pending_title = "Die steuerliche Bewertung von Immobilien für Erbschaft- und Schenkungsteuer"
@@ -100,19 +200,33 @@ async def _exercise_file_recovery(
               const pending = cards.find(card => card.textContent.includes({json.dumps(pending_title)}));
               const failed = cards.find(card => card.textContent.includes({json.dumps(failed_title)}));
               const summary = cards.find(card => card.textContent.includes({json.dumps(summary_title)}));
-              const icon = pending?.querySelector('.file-history-icon')?.getBoundingClientRect();
-              const expectedIconSize = 3 * parseFloat(getComputedStyle(document.documentElement).fontSize);
-              const badge = pending?.querySelector('[title]')?.getBoundingClientRect();
-              const card = pending?.getBoundingClientRect();
+              const artwork = pending?.querySelector('.file-history-icon');
+              if (!artwork) return {{ok: false}};
+              const icon = artwork.getBoundingClientRect();
+              const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+              const expectedIconSize = 3 * rem;
+              const status = pending?.querySelector('.file-history-state');
+              const badge = status?.getBoundingClientRect();
+              const card = pending.getBoundingClientRect();
+              // The icon and status now share one inset on every edge. Check the
+              // nested radii against the measured gap, including the card border.
+              const radius = node => parseFloat(getComputedStyle(node).borderTopLeftRadius);
+              const radiusGap = radius(pending) - radius(artwork);
+              const insets = [icon.left - card.left, icon.top - card.top, badge?.left - card.left,
+                  card.right - badge?.right, card.bottom - badge?.bottom];
               return {{
                 ok: icon?.width === expectedIconSize && icon?.height === expectedIconSize
-                  && badge?.left >= icon?.right + 10 && badge?.right <= card?.right - 15
+                  && badge?.top >= icon.bottom + 10 && Math.abs(radiusGap - 0.75 * rem) < 0.25
+                  && insets.every(gap => Math.abs(gap - radiusGap) < 0.25)
+                  && !!status?.innerText.trim() && status.scrollWidth <= status.clientWidth + 1
                   && !!failed?.querySelector('[data-transcript-retry]:enabled')
                   && !!summary?.querySelector('button[title] .lucide-rotate-ccw')
                   && cards.every(card => card.scrollWidth <= card.clientWidth + 1)
                   && document.documentElement.scrollWidth <= innerWidth + 1,
                 width: innerWidth, iconWidth: icon?.width, iconHeight: icon?.height,
-                summaryLabel: pending?.querySelector('[title]')?.textContent?.trim(),
+                insets, radiusGap,
+                gap: badge?.top - icon?.bottom, statusOverflow: status?.scrollWidth - status?.clientWidth,
+                summaryLabel: status?.textContent?.trim(),
                 horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1
               }};
             }})()""",
@@ -126,8 +240,7 @@ async def _exercise_file_recovery(
                   pending?.scrollIntoView({{block: 'center', behavior: 'instant'}});
                 }})()"""
             )
-            # The finite history entry animation must settle before visual QA.
-            await asyncio.sleep(0.35)
+            await cdp.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
             screenshots.append(
                 await capture_page_screenshot(
                     cdp,
@@ -137,6 +250,34 @@ async def _exercise_file_recovery(
                 )
             )
 
+    partial_id = "d" * 32
+    await asyncio.to_thread(
+        web_api.db.save_transcript,
+        {
+            "id": partial_id,
+            "title": "Bauplanung im Dezember",
+            "type": "file",
+            "status": "failed",
+            "step": "Failed",
+            "mediaError": "Provider rate limit or quota reached.",
+            "content": "[Error] ist ein Zitat. Der Termin bleibt am Montag.",
+        },
+    )
+    await cdp.call("Page.navigate", {"url": f"{frontend_url}/transcript/{partial_id}"})
+    partial = await wait_for_interaction_state(
+        cdp,
+        label="file-detail-separate-hint",
+        timeout_sec=args.page_timeout_sec,
+        expression="""(() => {
+          const notice = document.querySelector('main .media-help [role=alert]')?.innerText || '';
+          const text = document.querySelector('main')?.innerText || '';
+          const retained = text.includes('Der Termin bleibt am Montag.');
+          const safe = !notice.includes('Zitat') && !text.includes('Provider rate limit');
+          const copy = !!document.querySelector('button.reader-copy[title="Transkript kopieren"]:enabled');
+          return {ok: retained && safe && copy && notice.includes('Nutzungslimit erreicht')
+            && notice.includes('kopieren oder exportieren'), safe, copy, retained};
+        })()""",
+    )
     await cdp.call("Page.navigate", {"url": f"{frontend_url}/transcript/{failed_id}"})
     await wait_for_interaction_state(
         cdp,
@@ -144,7 +285,10 @@ async def _exercise_file_recovery(
         timeout_sec=args.page_timeout_sec,
         expression=f"""(() => {{
           const button = document.querySelector('[data-transcript-retry="{failed_id}"]:enabled');
-          return {{ok: !!button && button.closest('.space-y-2')?.textContent.includes('Transkription fehlgeschlagen')}};
+          const help = button?.closest('.media-help')?.querySelector('[role=alert]')?.innerText || '';
+          return {{ok: !!button && help.includes('Onlinedienst nicht erreichbar')
+            && help.includes('Prüfe deine Internetverbindung')
+            && !document.body.innerText.includes('[Error] Connection failed')}};
         }})()""",
     )
     if args.evidence_dir:
@@ -154,6 +298,16 @@ async def _exercise_file_recovery(
                 cdp, output_dir=Path(args.evidence_dir), label="file-recovery-detail", reset_scroll=False
             )
         )
+    decision = await _exercise_duplicate_upload(
+        cdp, failed_id=failed_id, original_id=original_id, store=store, duplicate=duplicate, args=args
+    )
+    await cdp.evaluate("history.back()")
+    await wait_for_interaction_state(
+        cdp,
+        label="back-to-failed-record",
+        timeout_sec=args.page_timeout_sec,
+        expression=f"""({{ok: location.pathname === '/transcript/{failed_id}' && !!document.querySelector('[data-transcript-retry="{failed_id}"]:enabled')}})""",
+    )
     await cdp.evaluate(f"document.querySelector('[data-transcript-retry=\"{failed_id}\"]').click()")
     await wait_for_interaction_state(
         cdp,
@@ -183,9 +337,12 @@ async def _exercise_file_recovery(
     source = Path(str(retry_job.payload.get("path") or "")) if retry_job else Path()
     return {
         "ok": all(layout.get("ok") for layout in layouts)
+        and decision["ok"]
         and bool(retry_job and retry_job.transcript_id == retry_id and source.is_file())
         and bool(original and original["status"] == "failed"),
         "layouts": layouts,
+        "partialText": partial,
+        "duplicate": decision,
         "newDurableAttempt": bool(retry_job and retry_job.transcript_id == retry_id),
         "originalFailurePreserved": bool(original and original["status"] == "failed"),
         "screenshots": screenshots,
@@ -219,12 +376,12 @@ async def _start_test_browser(args: argparse.Namespace, profile_root: Path) -> t
     raise AssertionError("Browser startup attempts exhausted")
 
 
-def _write_fixture(path: Path) -> None:
+def _write_fixture(path: Path, sample: int = 0) -> None:
     with wave.open(str(path), "wb") as target:
         target.setnchannels(1)
         target.setsampwidth(2)
         target.setframerate(16_000)
-        target.writeframes(b"\x00\x00" * 1_600)
+        target.writeframes(sample.to_bytes(2, byteorder="little") * 1_600)
 
 
 async def _start_real_backend(
@@ -313,7 +470,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         profile = temp_root / "browser-profile"
         profile.mkdir()
         _write_fixture(fixture)
-        _write_fixture(second_fixture)
+        _write_fixture(second_fixture, sample=1)
+        duplicate = temp_root / "renamed-copy.wav"
+        duplicate.write_bytes(fixture.read_bytes())
+        retry_fixture = temp_root / "retry.wav"
+        _write_fixture(retry_fixture, sample=2)
 
         runner, controller, store = await _start_real_backend(port=backend_port, data_root=data_root)
         backend_url = f"http://127.0.0.1:{backend_port}"
@@ -359,7 +520,9 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     ok: window.location.pathname === '/file'
       && text.includes('real-browser.wav')
       && text.includes('second-browser.wav')
-      && text.includes('Queued'),
+      && text.includes('Queued')
+      && !!document.querySelector('[aria-label="View transcript real-browser.wav"]')
+      && !!document.querySelector('[aria-label="View transcript second-browser.wav"]'),
     route: window.location.pathname,
     hasTitle: text.includes('real-browser.wav'),
     hasQueuedState: text.includes('Queued'),
@@ -424,7 +587,13 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 "",
             )
             recovery = await _exercise_file_recovery(
-                cdp, frontend_url=frontend_url, store=store, fixture=fixture, args=args
+                cdp,
+                frontend_url=frontend_url,
+                store=store,
+                fixture=retry_fixture,
+                args=args,
+                original_id=transcript_id,
+                duplicate=duplicate,
             )
             result = {
                 "schemaVersion": 1,
@@ -504,7 +673,7 @@ def main() -> int:
     output_path = Path(args.output).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(f"{output}\n", encoding="utf-8")
-    print(output)
+    print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1
 
 

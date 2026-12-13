@@ -1,19 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useRef, useState, type MouseEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { toast } from "@/hooks/use-toast";
 import type { TranscriptHistoryViewMode } from "@/hooks/use-transcript-history-panel-state";
 import { useI18n } from "@/i18n";
-import type {
-  TranscriptDeleteResponse,
-  TranscriptDetailResponse,
-  TranscriptHistoryItem,
-  TranscriptType,
-} from "@/lib/api-types";
+import type { TranscriptDeleteResponse, TranscriptHistoryItem, TranscriptType } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { invalidateTranscripts } from "@/lib/transcript-cache";
-import { friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
+import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
+import { forgetTranscript, invalidateTranscripts } from "@/lib/transcript-cache";
+import { friendlyError } from "@/lib/request-errors";
+import { useTranscriptCopy } from "./use-transcript-copy";
 
 export interface TranscriptHistoryCardProps {
   item: TranscriptHistoryItem;
@@ -23,7 +20,7 @@ export interface TranscriptHistoryCardProps {
   copied: boolean;
   onDelete: (event: MouseEvent, id: string) => void;
   onCopy: (event: MouseEvent, id: string) => void;
-  onNavigate: (id: string) => void;
+  onNavigate: (id: string, card: HTMLElement) => void;
   onHover: (id: string) => void;
   onTranscriptChange: (id: string) => void;
 }
@@ -33,18 +30,8 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
   const client = useQueryClient();
   const { t } = useI18n();
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [isCopying, setIsCopying] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  // A second click can arrive before React commits the disabled state.
   const deletingRef = useRef<string | null>(null);
-  const copyRequestRef = useRef<AbortController | null>(null);
-
-  useEffect(() => () => copyRequestRef.current?.abort(), []);
-  useEffect(() => {
-    if (!copiedId) return;
-    const timer = window.setTimeout(() => setCopiedId(null), 1500);
-    return () => window.clearTimeout(timer);
-  }, [copiedId]);
+  const { copy, cancelCopy, copiedId, isCopying } = useTranscriptCopy(type);
 
   const refreshHistory = useCallback(
     (id?: string) => invalidateTranscripts(client, new Set([type]), id ? new Set([id]) : undefined),
@@ -55,6 +42,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
     async (event: MouseEvent, id: string) => {
       event.stopPropagation();
       if (deletingRef.current) return;
+      cancelCopy(id);
       deletingRef.current = id;
       setDeletingId(id);
       try {
@@ -67,7 +55,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
         if (!res.ok || deleted?.success === false) {
           throw new Error(deleted?.message || (!res.ok && res.statusText) || t("Delete failed"));
         }
-        client.removeQueries({ queryKey: ["/api/transcripts", id], exact: true });
+        forgetTranscript(client, id);
         refreshHistory();
         toast({ title: t("Deleted"), description: t("Transcript removed successfully."), duration: 2000 });
       } catch (error) {
@@ -77,47 +65,27 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
         setDeletingId(null);
       }
     },
-    [client, refreshHistory, t],
+    [cancelCopy, client, refreshHistory, t],
   );
 
   const copyTranscript = useCallback(
-    async (event: MouseEvent, id: string) => {
+    (event: MouseEvent, id: string) => {
       event.stopPropagation();
-      if (copyRequestRef.current) return;
-      const request = new AbortController();
-      copyRequestRef.current = request;
-      setIsCopying(true);
-      setCopiedId(null);
-      try {
-        const res = await fetchWithTimeout(
-          apiUrl(`/api/transcripts/${encodeURIComponent(id)}`),
-          { credentials: "include", signal: request.signal },
-          15_000,
-        );
-        if (!res.ok) throw new Error(res.statusText);
-        const data = (await res.json()) as TranscriptDetailResponse;
-        if (request.signal.aborted) return;
-        const content = String(data?.content || "");
-        if (!content.trim() || isFailureOnlyContent(data?.status, content)) {
-          throw new Error(t("No transcript content available"));
-        }
-        await navigator.clipboard.writeText(content);
-        if (request.signal.aborted) return;
-        setCopiedId(id);
-        toast({ title: t("Copied"), description: t("Transcript copied to clipboard."), duration: 2000 });
-      } catch (error) {
-        if (!request.signal.aborted) {
-          toast({ title: t("Copy failed"), description: t(friendlyError(error, "Copy failed")), duration: 4000 });
-        }
-      } finally {
-        copyRequestRef.current = null;
-        if (!request.signal.aborted) setIsCopying(false);
-      }
+      if (deletingRef.current !== id) void copy(id);
     },
-    [t],
+    [copy],
   );
 
-  const navigateToTranscript = useCallback((id: string) => setLocation(`/transcript/${id}`), [setLocation]);
+  const navigateToTranscript = useCallback(
+    (id: string, card?: HTMLElement) => {
+      const fromHistory = card && rememberHistoryCard(id, card);
+      setLocation(
+        `/transcript/${encodeURIComponent(id)}`,
+        fromHistory ? { state: { fromTranscriptHistory: true } } : undefined,
+      );
+    },
+    [setLocation],
+  );
   const preloadTranscript = useCallback(
     (id: string) => {
       void import("@/pages/TranscriptDetail");

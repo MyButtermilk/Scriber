@@ -201,6 +201,23 @@ class _WebApiDevicePrewarmMixin:
         except Exception as exc:
             _wa().logger.warning("Meeting audio retention warning: {}", type(exc).__name__)
 
+    def _owns_local_meeting_capture(self) -> bool:
+        # A paused Meeting also holds admission. A stale registry entry or
+        # claim alone cannot prove that this controller still owns it.
+        claim = _wa()._audio_admission_owner(self).current
+        if claim is None or claim.owner_kind != "meeting":
+            return False
+        owner = _wa()._meeting_capture_ownership_registry(self).get(claim.owner_id)
+        return (
+            owner is not None
+            and owner.meeting_id == claim.owner_id
+            and not owner.loss_requested
+            and not owner.cleanup_complete
+        )
+
+    def _local_capture_blocks_meeting_detection(self) -> bool:
+        return self._is_listening or self._is_stopping or self._owns_local_meeting_capture()
+
     async def _meeting_detection_loop(self) -> None:
         last_signature = ""
         while not self._shutting_down:
@@ -211,12 +228,17 @@ class _WebApiDevicePrewarmMixin:
                     await asyncio.wait_for(self._meeting_detection_wake.wait(), timeout=60.0)
                 continue
             try:
-                if self._is_listening or self._is_stopping or self._meeting_store.active() is not None:
-                    self._meeting_detection = None
-                else:
+                # Only consult SQLite for other controllers or processing
+                # states when no local capture already rules out detection.
+                response = None
+                if not self._local_capture_blocks_meeting_detection() and self._meeting_store.active() is None:
                     response = await asyncio.to_thread(
                         _wa().call_shell_ipc, "meetingDetectionStatus", {}, timeout_seconds=1.5
                     )
+                # Capture can start while the shell is checking the window.
+                if response is None or self._local_capture_blocks_meeting_detection():
+                    self._meeting_detection = None
+                else:
                     payload = response.get("payload") if response.get("success") else {}
                     calendar_event = self._outlook_calendar.current_event()
                     detected = isinstance(payload, dict) and (
@@ -864,6 +886,10 @@ class _WebApiDevicePrewarmMixin:
             return None
         return copy.deepcopy(self._last_mic_watchdog_warning_snapshot)
 
+    def _idle_prewarm_paused_for_meeting(self) -> bool:
+        # A pause flag can outlive a cancelled resume.
+        return getattr(self._mic_prewarm, "capture_pause_settled", False) is True and self._owns_local_meeting_capture()
+
     async def _run_mic_watchdog_check(self) -> None:
         if self._is_stopping:
             return
@@ -885,6 +911,8 @@ class _WebApiDevicePrewarmMixin:
                 )
             return
 
+        if self._idle_prewarm_paused_for_meeting():
+            return
         if not idle_mic_always_on(self._mic_prewarm) and not self._mic_prewarm.is_active:
             return
 
@@ -897,6 +925,10 @@ class _WebApiDevicePrewarmMixin:
                 reason="watchdog",
                 max_callback_gap_seconds=self._mic_watchdog_callback_gap_seconds,
             )
+            # Meeting start or a successful stop retry can settle the pause
+            # while the idle status request is in flight.
+            if not healthy and self._idle_prewarm_paused_for_meeting():
+                return
             after_diagnostics = self._prewarm_diagnostics()
             after_restart_count = self._prewarm_health_restart_count(after_diagnostics)
             if not healthy and idle_mic_always_on(self._mic_prewarm):

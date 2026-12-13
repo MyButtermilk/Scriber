@@ -16,7 +16,7 @@ from src.meeting_capture import (
     MeetingCaptureStats,
     MeetingDeviceLevelProbe,
 )
-from src.runtime.audio_frame_pipe import AudioFrameHeader, encode_audio_frame
+from src.runtime.audio_frame_pipe import AUDIO_FRAME_FLAG_END_OF_STREAM, AudioFrameHeader, encode_audio_frame
 
 
 class ReaderFactory:
@@ -164,6 +164,86 @@ def test_meeting_recorder_rotates_durable_wav_chunks(monkeypatch, tmp_path):
     database._close_all_connections()
 
 
+@pytest.mark.parametrize("fragment", [356, 7])
+def test_three_tracks_round_trip_complete_or_fragmented_packets(monkeypatch, tmp_path, fragment):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "packets.db")
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    meeting_id = store.create(MeetingCreate(title="Packets", consent_confirmed=True))["id"]
+
+    class Pipe(io.RawIOBase):
+        def __init__(self, track):
+            self.reads = 0
+            self.pcm = [((i + 1) * track).to_bytes(2, "little") * 160 for i in range(100)]
+            frames = [
+                encode_audio_frame(AudioFrameHeader(320, i, 10_000 * i, 160, 1), pcm) for i, pcm in enumerate(self.pcm)
+            ]
+            self.stream = io.BytesIO(
+                b"".join(frames) + AudioFrameHeader(0, 100, 1_000_000, 0, 1, AUDIO_FRAME_FLAG_END_OF_STREAM).encode()
+            )
+
+        def readable(self):
+            return True
+
+        def readinto(self, target):
+            self.reads += 1
+            return self.stream.readinto(memoryview(target)[:fragment])
+
+    sources = meeting_capture_sources("pipe")
+    pipes = {item["framePipe"]: Pipe(i) for i, item in enumerate(sources, 1)}
+    delivered = {item["source"]: [] for item in sources}
+
+    def open_pipe(path, _mode, *, buffering):
+        return io.BufferedReader(pipes[path], buffering) if buffering else pipes[path]
+
+    recorder = MeetingAudioRecorder(
+        meeting_id,
+        tmp_path,
+        store,
+        chunk_seconds=1,
+        reader_factory=open_pipe,
+        on_pcm=lambda source, payload, header: delivered[source].append((header.sequence, payload)),
+    )
+    try:
+        recorder.start(sources)
+        for thread in recorder._threads:
+            thread.join(3)
+        snapshot = recorder.stop()
+        for item in sources:
+            source = item["source"]
+            pipe = pipes[item["framePipe"]]
+            assert snapshot[source]["audioFrames"] == 16_000
+            assert snapshot[source]["payloadBytes"] == 32_000
+            assert snapshot[source]["errorCode"] == ""
+            assert delivered[source] == list(enumerate(pipe.pcm))
+            if fragment == 356:
+                assert pipe.reads == 101
+            (row,) = store.audio_chunks(meeting_id, source)
+            assert (row["startedAtMs"], row["endedAtMs"]) == (0, 1_000)
+            path = tmp_path / row["relativePath"]
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == row["sha256"]
+            with wave.open(str(path), "rb") as reader:
+                assert (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) == (16_000, 1, 2)
+                assert reader.readframes(16_000) == b"".join(pipe.pcm)
+        assert not list(recorder.root.glob("*.partial.wav"))
+    finally:
+        database._close_all_connections()
+
+
+def test_startup_store_error_settles_all_readers_without_opening_a_pipe(tmp_path):
+    class MissingMeeting:
+        def next_audio_chunk_sequence(self, *_):
+            raise FileNotFoundError("missing")
+
+    recorder = MeetingAudioRecorder("missing", tmp_path, MissingMeeting(), reader_open_timeout_seconds=0.1)
+    with pytest.raises(RuntimeError, match="reader startup failed"):
+        recorder.start(meeting_capture_sources("pipe"))
+    assert not recorder._threads
+    assert {row["errorCode"] for row in recorder.snapshot().values()} == {"FileNotFoundError"}
+
+
 def test_orphaned_partial_chunks_are_quarantined(tmp_path):
     partial = tmp_path / "meeting-audio" / "meeting-1" / "audio" / "system-000001.partial.wav"
     partial.parent.mkdir(parents=True)
@@ -302,7 +382,8 @@ def test_meeting_device_probe_keeps_frames_valid_when_native_pipe_closes():
     assert snapshot["microphone"]["readerAlive"] is False
 
 
-def test_meeting_recorder_surfaces_disk_full_without_persisting_incomplete_chunk(monkeypatch, tmp_path):
+@pytest.mark.parametrize("during_stop", [False, True])
+def test_meeting_recorder_surfaces_disk_full_without_persisting_incomplete_chunk(monkeypatch, tmp_path, during_stop):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "meetings.db")
     database.init_database()
@@ -332,6 +413,8 @@ def test_meeting_recorder_surfaces_disk_full_without_persisting_incomplete_chunk
             pass
 
         def writeframesraw(self, _payload):
+            if during_stop:
+                recorder.prepare_for_expected_disconnect()
             raise OSError(errno.ENOSPC, "synthetic disk full")
 
         def close(self):
