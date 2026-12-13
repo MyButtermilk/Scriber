@@ -134,7 +134,7 @@ impl Chords {
 struct HookState {
     chords: Chords,
     target: HWND,
-    presses: VecDeque<(u32, Option<crate::dictation_target::DictationTarget>)>,
+    edges: VecDeque<(u32, bool, Option<crate::dictation_target::DictationTarget>)>,
     modifiers: [bool; 8],
 }
 
@@ -200,12 +200,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         );
         if let Some((id, pressed)) = event {
             // The thread message may be processed after focus has moved.
-            // Keep the identity in this thread only, paired to the press.
-            let target = if pressed {
-                crate::dictation_target::capture(Some(state.target as usize))
-            } else {
-                None
-            };
+            // Associate the focus with the exact edge, including a PTT release.
+            // Only presses require mstsc. The user may release a held chord
+            // in a local editor after switching out of the remote desktop.
+            let target = crate::dictation_target::capture(pressed.then_some(state.target as usize));
             // Post only a shortcut identity, never a raw keystroke or text.
             if PostThreadMessageW(
                 GetCurrentThreadId(),
@@ -217,9 +215,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 state.chords.held.retain(|b| b.id != id);
                 return false;
             }
-            if pressed {
-                state.presses.push_back((id, target));
-            }
+            state.edges.push_back((id, pressed, target));
         }
         consume
     });
@@ -291,7 +287,7 @@ impl Monitor {
                             physical_down: Vec::new(),
                         },
                         target: mstsc_foreground(),
-                        presses: VecDeque::new(),
+                        edges: VecDeque::new(),
                         modifiers: MODIFIER_KEYS.map(|key| GetAsyncKeyState(key as i32) < 0),
                     })
                 });
@@ -316,16 +312,17 @@ impl Monitor {
                         if message.message == DISPATCH {
                             let id = message.wParam as u32;
                             let pressed = message.lParam != 0;
-                            let mut target = None;
+                            let Some(target) = STATE.with(|cell| {
+                                let mut state = cell.borrow_mut();
+                                state
+                                    .as_mut()?
+                                    .edges
+                                    .pop_front_if(|(key, down, _)| *key == id && *down == pressed)
+                                    .map(|(_, _, target)| target)
+                            }) else {
+                                continue;
+                            };
                             if pressed {
-                                let Some(press_target) = STATE.with(|cell| {
-                                    let mut state = cell.borrow_mut();
-                                    let presses = &mut state.as_mut()?.presses;
-                                    presses.pop_front_if(|(key, _)| *key == id).map(|(_, t)| t)
-                                }) else {
-                                    continue;
-                                };
-                                target = press_target;
                                 delivered.push(id);
                             } else {
                                 delivered.retain(|active| *active != id);

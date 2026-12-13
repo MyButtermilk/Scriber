@@ -62,19 +62,21 @@ export const transcriptionTranslations = {
   "Review dictation": "Diktat prüfen",
   "View text": "Text ansehen",
   "Insertion not confirmed": "Einfügen nicht bestätigt",
-  "The active window changed. Paste your text in the intended window.":
-    "Das aktive Fenster hat gewechselt. Füge den Text im gewünschten Fenster ein.",
+  "Focus changed after you stopped. Paste your text in the intended field.":
+    "Nach dem Stopp hat sich der Fokus geändert. Füge den Text im gewünschten Feld ein.",
   "No target window was confirmed. Paste the text where you need it.":
     "Kein eindeutiges Zielfenster. Füge den Text dort ein, wo du ihn brauchst.",
   "The clipboard changed before pasting. Copy your dictation when you're ready.":
     "Die Zwischenablage hat sich vor dem Einfügen geändert. Du kannst dein Diktat jetzt kopieren.",
   "This input method cannot check the target window. Paste your text manually.":
     "Diese Eingabemethode kann das Zielfenster nicht prüfen. Füge den Text selbst ein.",
-  "Check the original window first. It may already contain all or part of your text.":
-    "Prüfe zuerst das ursprüngliche Fenster. Der Text könnte dort schon ganz oder teilweise stehen.",
-  "In the target window": "Im Zielfenster",
-  "Start here to copy the text. To insert it directly, use the shortcut in the target window.":
-    "Starte hier zum Kopieren. Zum direkten Einfügen nutze das Tastenkürzel im Zielfenster.",
+  "Check the target window first. It may already contain all or part of your text.":
+    "Prüfe zuerst das Zielfenster. Der Text könnte dort schon ganz oder teilweise stehen.",
+  "Keyboard shortcut": "Tastenkürzel",
+  "Stop in the target window": "Im Zielfenster stoppen",
+  "Release in the target window": "Im Zielfenster loslassen",
+  "To insert the text, place the cursor in the destination field and stop dictation with the shortcut.":
+    "Setze den Cursor ins gewünschte Textfeld und beende das Diktat dort mit dem Tastenkürzel.",
   "Open the transcript and select the text to copy it manually.":
     "Öffne das Transkript und markiere den Text, um ihn selbst zu kopieren.",
   "Return to Live Mic": "Zurück zum Live-Mikrofon",

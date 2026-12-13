@@ -19,6 +19,7 @@ from src.api.live_mic_routes import (
     PushToTalkCommand,
     register_live_mic_routes,
 )
+from src.runtime.dictation_target import DictationTarget
 
 
 class _InMemoryLiveMicControl:
@@ -27,12 +28,16 @@ class _InMemoryLiveMicControl:
         self.toggle_outcome: LiveMicOutcome | None = None
         self.stop_count = 0
         self.stop_request_count = 0
+        self.stop_target: DictationTarget | None = None
 
     async def start_live_mic(self, command: LiveMicStartCommand) -> LiveMicOutcome:
         self.started.append(command)
         return LiveMicOutcome(status=200, payload={"listening": True, "apiVersion": "1"})
 
-    async def resolve_live_mic_toggle(self) -> LiveMicOutcome | None:
+    async def resolve_live_mic_toggle(
+        self, *, dictation_target: DictationTarget | None = None
+    ) -> LiveMicOutcome | None:
+        self.stop_target = dictation_target
         return self.toggle_outcome
 
     async def stop_live_mic(self) -> LiveMicOutcome:
@@ -40,8 +45,13 @@ class _InMemoryLiveMicControl:
         return LiveMicOutcome(status=200, payload={"listening": False, "apiVersion": "1"})
 
     def request_live_mic_stop(
-        self, push_to_talk: PushToTalkCommand | None = None, *, expected_session_id: str | None = None
+        self,
+        push_to_talk: PushToTalkCommand | None = None,
+        *,
+        expected_session_id: str | None = None,
+        dictation_target: DictationTarget | None = None,
     ) -> LiveMicOutcome:
+        self.stop_target = dictation_target
         self.stop_request_count += 1
         return LiveMicOutcome(status=202, payload={"stopAccepted": True, "apiVersion": "1"})
 
@@ -78,6 +88,52 @@ async def test_standard_start_routes_one_immutable_command_to_live_mic_control()
             provider_replay_activation=False,
         )
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, extra",
+    [
+        ("toggle", {}),
+        ("toggle-post-processing", {}),
+        ("stop-request", {"expectedSessionId": "c" * 32}),
+        ("stop-request", {"pushToTalk": {"gestureId": "cccccccc-cccc-cccc-cccc-cccccccccccc", "revision": 2}}),
+    ],
+)
+async def test_native_stop_preserves_focus_without_echoing_it(route, extra):
+    control = _InMemoryLiveMicControl()
+    control.toggle_outcome = LiveMicOutcome(status=202, payload={"stopAccepted": True})
+    app = web.Application()
+    register_live_mic_routes(app, control=control, replay=_InMemoryLiveMicReplay())
+    target = {
+        "processId": 721,
+        "processCreationTime100ns": 134_567_890_123_456_789,
+        "windowHandle": 12345,
+        "focusHandle": 47891,
+    }
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post(f"/api/live-mic/{route}", json={**extra, "dictationTarget": target})
+        assert response.status == 202
+        assert "47891" not in await response.text()
+        assert control.stop_target == DictationTarget(721, 134_567_890_123_456_789, 12345, 47891)
+        assert not control.started
+
+
+@pytest.mark.asyncio
+async def test_unowned_or_invalid_stop_cannot_supply_an_insertion_destination():
+    control = _InMemoryLiveMicControl()
+    app = web.Application()
+    register_live_mic_routes(app, control=control, replay=_InMemoryLiveMicReplay())
+    target = {"processId": 721, "processCreationTime100ns": 123, "windowHandle": 12345, "focusHandle": 47891}
+    async with TestClient(TestServer(app)) as client:
+        for body in (
+            {"dictationTarget": target},
+            {"expectedSessionId": "a" * 32, "dictationTarget": {**target, "focusHandle": True}},
+        ):
+            response = await client.post("/api/live-mic/stop-request", json=body)
+            assert response.status == 400
+            assert "12345" not in await response.text()
+    assert not control.stop_request_count
 
 
 def test_controller_adapter_matches_the_live_mic_port(assert_protocol_contract) -> None:

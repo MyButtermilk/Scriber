@@ -191,11 +191,21 @@ async def live(continuation, monkeypatch):
         await socket.emit({"serverContent": {key: {"text": text}}})
         await asyncio.wait_for(observations[pipeline][text, final].wait(), 3)
 
+    def stop():
+        outcome = controller.request_live_mic_stop(
+            expected_session_id=controller._session_id, dictation_target=focus.target
+        )
+        assert outcome.payload["stopScheduled"]
+        task = controller._background_stop_task
+        assert task is not None
+        continuation.stop_tasks.append(task)
+        return task
+
     harness = SimpleNamespace(
         controller=controller,
         focus=focus,
         start=start,
-        stop=continuation.stop,
+        stop=stop,
         emit=emit,
         pasted=pasted,
         paste_events=paste_events,
@@ -222,10 +232,13 @@ async def live(continuation, monkeypatch):
 async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_successor(live, focus_changed):
     first, first_record, first_socket = await live.start()
     await live.emit(first, first_socket, "Erster Absatz.")
-    await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 3)
     await live.emit(first, first_socket, "Offen A", final=False)
+    assert live.pasted == []
 
     async def ambiguous_end():
+        # A provider still resolving an interim must not hold up the text
+        # already finalized when the user chose the destination.
+        await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 3)
         await first_socket.emit(
             {
                 "serverContent": {
@@ -237,7 +250,9 @@ async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_success
         )
 
     first_socket.on_end = ambiguous_end
+    live.focus.target = DictationTarget(455, 134_567_890_123_456_799, 77242, 998)
     first_stop = live.stop()
+    assert first.injection_target_guard.target == live.focus.target
     await asyncio.wait_for(live.capture_released[first].wait(), 3)
     await asyncio.wait_for(live.paste_events["Weiterer Satz im ersten Absatz."].wait(), 3)
 
@@ -340,8 +355,9 @@ async def test_complete_text_should_not_wait_for_predecessor_persistence(live, m
 
     monkeypatch.setattr(live.controller, "_save_transcript_to_db_async", save)
     await live.emit(first, first_socket, "Erster Absatz.")
-    await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 3)
+    assert live.pasted == []
     first_stop = live.stop()
+    await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 3)
     await asyncio.wait_for(cleanup_started.wait(), 3)
     assert first_socket.closed
 

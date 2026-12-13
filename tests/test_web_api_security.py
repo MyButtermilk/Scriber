@@ -3,16 +3,24 @@ import os
 import sys
 import time
 import types
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 from aiohttp import WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 
-from src import web_api
+from src import database, web_api
 from src.api import youtube_routes
 from src.api.youtube_browser_session import browser_session_middleware
 from src.web_api import APP_SHUTDOWN_EVENT, ScriberWebController
+
+
+@pytest.fixture(autouse=True)
+def isolate_controller_database(monkeypatch, tmp_path):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    yield
+    database._close_all_connections()
 
 
 @pytest.mark.asyncio
@@ -150,13 +158,8 @@ async def test_live_mic_toggle_acknowledges_stop_without_waiting(monkeypatch, tm
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._is_listening = True
-    called = {"stop": False}
-
-    def fake_background_stop() -> bool:
-        called["stop"] = True
-        return True
-
-    ctl.request_background_stop_listening = fake_background_stop  # type: ignore[method-assign]
+    stop = create_autospec(ctl.request_background_stop_listening, return_value=True)
+    monkeypatch.setattr(ctl, "request_background_stop_listening", stop)
     app = web_api.create_app(ctl)
     server = TestServer(app)
     client = TestClient(server)
@@ -168,7 +171,7 @@ async def test_live_mic_toggle_acknowledges_stop_without_waiting(monkeypatch, tm
         await client.close()
 
     assert response.status == 202
-    assert called["stop"] is True
+    stop.assert_called_once_with(dictation_target=None)
     assert payload["stopAccepted"] is True
     assert payload["finalizing"] is True
 

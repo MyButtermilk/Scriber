@@ -163,9 +163,12 @@ pub fn set_app_handle(app: tauri::AppHandle) {
 pub fn set_app_handle(_app: tauri::AppHandle) {}
 
 #[cfg(all(not(test), windows))]
-pub(crate) fn on_win32_overlay_click_stop(owner: Option<uuid::Uuid>) -> bool {
+pub(crate) fn on_win32_overlay_click_stop(
+    owner: Option<uuid::Uuid>,
+    target: Option<crate::dictation_target::DictationTarget>,
+) -> bool {
     let sent = overlay_app_handle()
-        .is_ok_and(|app| crate::stop_live_recording_from_shell(&app, owner).is_ok());
+        .is_ok_and(|app| crate::stop_live_recording_from_shell(&app, owner, target).is_ok());
     if !sent {
         crate::write_shell_log("native overlay stop was not acknowledged");
     }

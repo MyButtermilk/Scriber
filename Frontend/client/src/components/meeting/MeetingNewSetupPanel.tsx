@@ -1,5 +1,6 @@
 import { AlertTriangle, ArrowRight, Circle, MonitorSpeaker, ShieldCheck } from "lucide-react";
 import { MeetingAudioSetup } from "./MeetingAudioSetup";
+import { MeetingSignal } from "./MeetingSignal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
@@ -22,6 +23,7 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
           <h2>{meetingDisplayTitle(activeMeeting.title, t)}</h2>
           <p>{stateLabel(activeMeeting.state, t)}</p>
         </div>
+        <MeetingSignal />
         <Button type="button" onClick={() => ctrl.setLocation(`/meetings/${encodeURIComponent(activeMeeting.id)}`)}>
           {t(["recording", "paused"].includes(activeMeeting.state) ? "Return to recording" : "Open meeting")}
           <ArrowRight aria-hidden="true" />
@@ -45,6 +47,7 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
             {ctrl.meetingStartStatus}
           </p>
         </div>
+        <MeetingSignal />
         <Button
           type="button"
           disabled={ctrl.startBlocked || startMutation.isPending}

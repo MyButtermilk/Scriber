@@ -59,6 +59,10 @@ async def test_native_target_with_ptt_keeps_integer_precision_and_never_appears_
         {**PAYLOAD, "windowHandle": 0},
         {**PAYLOAD, "processCreationTime100ns": 2**64},
         {**PAYLOAD, "processCreationTime100ns": 3.14},
+        {**PAYLOAD, "focusHandle": 0},
+        {**PAYLOAD, "focusHandle": 2**64},
+        {**PAYLOAD, "focusHandle": None},
+        {**PAYLOAD, "focusHandle": True},
         {**PAYLOAD, "title": "private"},
     ],
 )
@@ -76,7 +80,9 @@ def test_notice_is_a_closed_contract(reason):
             validate_event_payload({**event, **extra})
 
 
-@pytest.mark.parametrize("failure", ["none", "shell", "self", "denied", "times", "window", "pid"])
+@pytest.mark.parametrize(
+    "failure", ["none", "shell", "self", "denied", "times", "window", "pid", "focus", "menu", "root"]
+)
 def test_capture_rechecks_ownership_and_releases_process_without_reading_titles(monkeypatch, failure):
     monkeypatch.setattr(native.sys, "platform", "win32")
     monkeypatch.setenv("SCRIBER_RUNTIME_MODE", "tauri-supervised")
@@ -93,7 +99,14 @@ def test_capture_rechecks_ownership_and_releases_process_without_reading_titles(
         creation._obj.dwLowDateTime = TARGET.process_creation_time_100ns & 0xFFFFFFFF
         return failure != "times"
 
+    def gui(_thread, info):
+        info._obj.hwndFocus = 1200
+        info._obj.flags = 4 if failure == "menu" else 0
+        return failure != "focus"
+
     user32 = SimpleNamespace(
+        GetGUIThreadInfo=gui,
+        GetAncestor=Mock(return_value=123 if failure == "root" else 66325),
         GetForegroundWindow=Mock(side_effect=[66325, 66326 if failure == "window" else 66325]),
         GetWindowThreadProcessId=owner,
     )
@@ -103,8 +116,30 @@ def test_capture_rechecks_ownership_and_releases_process_without_reading_titles(
         CloseHandle=Mock(),
     )
     monkeypatch.setattr(native, "_windows_apis", lambda: (user32, kernel32))
-    assert native.capture_dictation_target() == (TARGET if failure == "none" else None)
-    assert kernel32.CloseHandle.call_count == int(failure not in {"self", "shell", "denied"})
+    assert native.capture_dictation_target() == (replace(TARGET, focus_handle=1200) if failure == "none" else None)
+    assert kernel32.CloseHandle.call_count == int(failure in {"none", "times", "window", "pid"})
+
+
+def test_stop_pins_current_native_control_even_within_the_same_window(monkeypatch):
+    active = replace(TARGET, focus_handle=671)
+    monkeypatch.setattr(native, "capture_dictation_target", lambda: active)
+    guard = DictationInsertion(replace(TARGET, focus_handle=100))
+    guard.bind_stop(active)
+    guard.bind_stop(TARGET)
+    assert guard.allows()
+    active = replace(TARGET, focus_handle=672)
+    assert not guard.allows()
+    assert guard.reason == "target_changed"
+    guard.bind_stop(active)
+    assert not guard.allows()
+
+
+def test_a_handoff_already_in_progress_cannot_be_redirected(monkeypatch):
+    monkeypatch.setattr(native, "capture_dictation_target", lambda: TARGET)
+    guard = DictationInsertion(TARGET)
+    assert guard.allows()
+    guard.bind_stop(replace(TARGET, window_handle=1234))
+    assert guard.target == TARGET
 
 
 @pytest.fixture

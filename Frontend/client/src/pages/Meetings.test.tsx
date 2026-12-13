@@ -614,6 +614,9 @@ it("paints only changed meter widths while both audio sources continue to report
   const writes = vi.fn();
   const bars = container.querySelectorAll<HTMLDivElement>(".meetings-level-bar");
   expect(bars).toHaveLength(2);
+  const signal = container.querySelector<HTMLElement>(".meeting-metadata .meeting-signal")!;
+  expect(signal).not.toHaveAttribute("data-microphone");
+  expect(signal).not.toHaveAttribute("data-system");
   for (const bar of bars) Object.defineProperty(bar.style, "transform", { configurable: true, set: writes });
   for (let frame = 0; frame < 100; frame++) {
     level("microphone", 0.1);
@@ -623,9 +626,21 @@ it("paints only changed meter widths while both audio sources continue to report
   expect(screen.getByText("Signal received")).toBeVisible();
   expect(screen.getByText("Quiet")).toBeVisible();
   expect(writes.mock.calls.length).toBe(1);
+  expect(signal).toHaveAttribute("data-microphone");
+  expect(signal).not.toHaveAttribute("data-system");
+  expect(signal.style.getPropertyValue("--microphone")).toBe("0.67");
   level("microphone", 1);
   act(() => vi.advanceTimersByTime(100));
   expect(writes).toHaveBeenLastCalledWith("scaleX(1)");
+  expect(signal.style.getPropertyValue("--microphone")).toBe("1");
+  level("microphone", 0);
+  level("system", 0.1);
+  act(() => vi.advanceTimersByTime(100));
+  expect(signal).not.toHaveAttribute("data-microphone");
+  expect(signal).toHaveAttribute("data-system");
+  act(() => vi.advanceTimersByTime(1_600));
+  expect(signal).not.toHaveAttribute("data-system");
+  expect(signal.style.getPropertyValue("--system")).toBe("");
 });
 
 it("keeps live clocks and meters asleep while hidden and grants both sources fresh time to report", () => {
@@ -640,6 +655,7 @@ it("keeps live clocks and meters asleep while hidden and grants both sources fre
   expect(screen.getByText("Signal received")).toBeVisible();
   expect(screen.getByText("Quiet")).toBeVisible();
   show(false);
+  expect(document.querySelector(".meeting-signal[data-microphone]")).toBeNull();
   vi.mocked(readMeetingLevel).mockClear();
   observed.i18nReads = 0;
   for (let second = 0; second < 10; second++) advance(1_000);

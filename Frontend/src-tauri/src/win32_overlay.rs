@@ -617,6 +617,8 @@ mod imp {
             };
             pending
         };
+        // The overlay does not activate. The editor still owns keyboard focus.
+        let target = crate::dictation_target::capture(None);
         refresh(rt);
         let sent = std::thread::Builder::new()
             .name("overlay-stop".into())
@@ -624,7 +626,8 @@ mod imp {
                 if rt.snapshot.lock().unwrap_or_else(|p| p.into_inner()).view != pending {
                     return;
                 }
-                let accepted = crate::native_overlay::on_win32_overlay_click_stop(pending.owner);
+                let accepted =
+                    crate::native_overlay::on_win32_overlay_click_stop(pending.owner, target);
                 finish_stop(rt, pending, accepted);
             });
         if sent.is_err() {

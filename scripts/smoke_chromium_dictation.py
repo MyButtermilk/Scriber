@@ -104,8 +104,10 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str) -> None:
     if field != "single":
         text += "\r\nZweite Zeile"
     expected = text.replace("\r\n", "\u2028")
+    guard = DictationInsertion(None)
     target = await _select(cdp, pid, field)
-    guard = DictationInsertion(target)
+    assert target.focus_handle
+    guard.bind_stop(target)
     markers: list[str] = []
     await cdp.evaluate("window.firstEdit = window.lastEdit = 0")
     ready_ms = time.time_ns() / 1e6

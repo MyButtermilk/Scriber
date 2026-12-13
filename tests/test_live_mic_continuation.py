@@ -1176,8 +1176,10 @@ async def test_push_to_talk_press_overtakes_active_gestures_release(continuation
     assert previous_stop is not None
     continuation.stop_tasks.append(previous_stop)
     await asyncio.wait_for(first.stop_started.wait(), 2)
-    assert first.injection_target_guard.target == first_target
-    late = ctl.request_live_mic_stop(PushToTalkCommand(old.gesture_id, 2))
+    # A has no accepted release. Neither its press nor B's press can
+    # substitute for the missing destination.
+    assert first.injection_target_guard.target is None
+    late = ctl.request_live_mic_stop(PushToTalkCommand(old.gesture_id, 2), dictation_target=first_target)
     assert late.payload["pushToTalkIgnored"]
     assert ctl._pending_live_mic_start == command
     release = PushToTalkCommand(new.gesture_id, 4)
@@ -1189,8 +1191,9 @@ async def test_push_to_talk_press_overtakes_active_gestures_release(continuation
         second = continuation.pipelines[-1]
         await asyncio.wait_for(second.ready.wait(), 2)
         assert second.injection_target_guard.target == next_target
-        assert first.injection_target_guard.target == first_target
-        assert ctl.request_live_mic_stop(release).payload["stopScheduled"]
+        assert first.injection_target_guard.target is None
+        assert ctl.request_live_mic_stop(release, dictation_target=first_target).payload["stopScheduled"]
+        assert second.injection_target_guard.target == first_target
         continuation.stop_tasks.append(ctl._background_stop_task)
         second.provider_gate.set()
     first.provider_gate.set()

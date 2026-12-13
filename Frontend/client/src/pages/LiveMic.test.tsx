@@ -25,7 +25,7 @@ const { start, stop, toast, socket, history, loadMore, recordingSettings } = vi.
   recordingSettings: { value: null as SettingsResponse | null },
 }));
 vi.mock("@/hooks/use-recording-settings", () => ({
-  useRecordingSettings: vi.fn(() => ({ visualizerBarCount: 32, ...recordingSettings.value })),
+  useRecordingSettings: vi.fn(() => ({ ...recordingSettings.value })),
 }));
 vi.mock("@/contexts/WebSocketContext", () => ({
   useSharedWebSocket: (listener: (message: ScriberWebSocketMessage) => void) => {
@@ -117,7 +117,6 @@ describe("Live Mic consecutive recordings", () => {
     stop.mockResolvedValue(new Response("{}"));
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   });
 
   it("takes the user to the meeting that owns the input without masking a pending mic stop", () => {
@@ -602,7 +601,6 @@ describe("Live Mic render isolation", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -639,70 +637,81 @@ describe("Live Mic render isolation", () => {
     expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
   });
 
-  it.each([32, 128])(
-    "keeps all %i bars within the measured waveform and fills once per frame",
-    (visualizerBarCount) => {
-      recordingSettings.value = { visualizerBarCount };
-      const pending = new Map<number, FrameRequestCallback>();
-      let id = 0;
-      vi.mocked(window.requestAnimationFrame).mockImplementation((callback) => {
-        pending.set(++id, callback);
-        return id;
-      });
-      vi.mocked(window.cancelAnimationFrame).mockImplementation((key) => {
-        pending.delete(key);
-      });
-      function step(time: number) {
-        const current = Array.from(pending.values());
-        pending.clear();
-        act(() => current.forEach((callback) => callback(time)));
-      }
+  it.each([false, true])("moves the same side curves only with live input (reduced motion %s)", (reduced) => {
+    const pending = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.mocked(window.requestAnimationFrame).mockImplementation((callback) => {
+      pending.set(++id, callback);
+      return id;
+    });
+    vi.mocked(window.cancelAnimationFrame).mockImplementation((key) => {
+      pending.delete(key);
+    });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: reduced && query.includes("prefers-reduced-motion"),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    function step(time: number) {
+      const current = Array.from(pending.values());
+      pending.clear();
+      act(() => current.forEach((callback) => callback(time)));
+    }
 
-      const ctx = { beginPath: vi.fn(), roundRect: vi.fn(), fill: vi.fn(), clearRect: vi.fn(), setTransform: vi.fn() };
-      vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
-      const measure = vi
-        .spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect")
-        .mockReturnValue(new DOMRect(0, 0, 224, 32));
-      const { container, unmount } = mount();
-      send({ type: "session_started", sessionId: "live", session: {} });
-      send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
-      for (let frame = 1; frame <= 60; frame++) {
-        send({ type: "audio_level", sessionId: "live", rms: 0.02 });
-        step(frame * 34);
-      }
-      expect(measure).toHaveBeenCalledTimes(1);
-      expect(ctx.roundRect).toHaveBeenCalledTimes(60 * visualizerBarCount);
-      const [x, , width] = ctx.roundRect.mock.calls[visualizerBarCount - 1];
-      expect(x + width).toBeCloseTo(224);
-      expect(ctx.fill).toHaveBeenCalledTimes(60);
-      const ring = container.querySelector(".recorder-halo") as HTMLElement;
+    const { container, unmount } = mount();
+    const ribbon = container.querySelector(".recorder-ribbon")!;
+    const curves = () => Array.from(ribbon.querySelectorAll("path"), (path) => path.getAttribute("d"));
+    const rest = curves();
+    const ring = container.querySelector(".recorder-halo") as HTMLElement;
+    expect(ribbon).toHaveAttribute("aria-hidden", "true");
+    expect(container.querySelector(".recorder-console canvas")).toBeNull();
+    send({ type: "audio_level", rms: 0.02 });
+    step(0);
+    expect(curves()).toEqual(rest);
+    expect(pending.size).toBe(0);
+
+    send({ type: "session_started", sessionId: "live", session: {} });
+    send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
+    expect(screen.getByRole("img", { name: "Recording audio level" })).toBe(ribbon);
+    const measure = vi.spyOn(ribbon, "getBoundingClientRect");
+    const sample = () => send({ type: "audio_level", sessionId: "live", rms: 0.02 });
+    sample();
+    sample();
+    expect(pending.size).toBe(1);
+    step(34);
+    const onset = curves();
+    for (let frame = 2; frame <= 60; frame++) {
+      sample();
+      step(frame * 34);
+    }
+    expect(measure).not.toHaveBeenCalled();
+    if (reduced) {
+      expect(curves()).toEqual(rest);
+      expect(ring.style.transform).toBe("");
+      expect(Number(ring.style.opacity)).toBeGreaterThan(0.9);
+    } else {
+      expect(onset).not.toEqual(rest);
+      expect(curves()).not.toEqual(onset);
       const scale = Number(ring.style.transform.slice(6, -1));
       expect(scale).toBeGreaterThan(1);
       expect(59 * scale).toBeLessThanOrEqual(43 + 24 - 2);
-      expect(container.querySelectorAll(".recorder-halo")).toHaveLength(1);
-      // Without incoming levels the meter decays, then stops scheduling work.
-      for (let frame = 61; frame <= 96; frame++) step(frame * 34);
-      expect(ring.style.transform).toEqual("scale(1)");
-      expect(pending.size).toBe(0);
-      const draws = ctx.fill.mock.calls.length;
-      send({ type: "audio_level", sessionId: "other", rms: 0.04 });
-      step(3400);
-      expect(ctx.fill).toHaveBeenCalledTimes(draws);
-      send({ type: "audio_level", sessionId: "live", rms: 0.03 });
-      step(3450);
-      expect(ctx.fill).toHaveBeenCalledTimes(draws + 1);
-
-      const canvas = screen.getByLabelText("Recording audio level") as HTMLCanvasElement;
-      const oldWidth = canvas.width;
-      measure.mockReturnValue(new DOMRect(0, 0, 448, 32));
-      window.dispatchEvent(new Event("resize"));
-      step(3500);
-      expect(canvas.width).toBe(oldWidth * 2);
-      expect(measure).toHaveBeenCalledTimes(2);
-      unmount();
-      expect(pending.size).toBe(0);
-    },
-  );
+    }
+    for (let frame = 61; frame <= 110; frame++) step(frame * 40);
+    expect(curves()).toEqual(rest);
+    expect(pending.size).toBe(0);
+    send({ type: "audio_level", sessionId: "other", rms: 0.04 });
+    send({ type: "audio_level", sessionId: "live", rms: 0.00001 });
+    expect(pending.size).toBe(0);
+    sample();
+    step(4600);
+    expect(pending.size).toBe(1);
+    send({ type: "transcribing", sessionId: "live" });
+    expect(curves()).toEqual(rest);
+    expect(ring.style.transform).toBe("");
+    expect(ribbon).toHaveAttribute("aria-hidden", "true");
+    expect(pending.size).toBe(0);
+    unmount();
+  });
 
   it("streams interim text and elapsed time without re-rendering recording history", () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
@@ -1010,9 +1019,9 @@ describe("Live Mic start hint", () => {
       "X",
     ]);
     expect(hint).toHaveTextContent(/^Ctrl\s*\+\s*Alt\s*\+\s*X$/);
-    expect(hint.parentElement).toHaveTextContent("In the target window");
+    expect(hint.parentElement).toHaveTextContent("Keyboard shortcut");
     expect(screen.getByRole("button", { name: "Start recording" })).toHaveAccessibleDescription(
-      /Start here to copy the text/,
+      /place the cursor in the destination field/,
     );
     // The start instruction appears once: it is not repeated in the transcript area.
     expect(screen.queryByText(/global hotkey/)).toBeNull();
@@ -1029,6 +1038,8 @@ describe("Live Mic start hint", () => {
     recordingSettings.value = { hotkey: "Ctrl + Space", mode: "push_to_talk" };
     mount();
     expect(screen.getByTestId("live-mic-hotkey-hint")).toHaveTextContent(/^Hold Ctrl\s*\+\s*Space$/);
+    state({ sessionId: "s1", listening: true, recordingState: "recording", status: "Listening", transcribing: false });
+    expect(screen.getByText("Release in the target window")).toBeVisible();
   });
 
   it("falls back to the microphone button hint while the hotkey is unknown", () => {
@@ -1038,13 +1049,14 @@ describe("Live Mic start hint", () => {
     expect(screen.getByRole("button", { name: "Start recording" })).toHaveTextContent("Start recording");
   });
 
-  it("hides the hotkey hint once a recording runs", () => {
+  it("replaces the start hint with the destination shortcut while recording", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     recordingSettings.value = { hotkey: "ctrl+shift+d", mode: "toggle" };
     mount();
     expect(screen.getByTestId("live-mic-hotkey-hint")).toHaveTextContent("Ctrl + Shift + D");
     state({ sessionId: "s1", listening: true, recordingState: "recording", status: "Listening", transcribing: false });
     expect(screen.queryByTestId("live-mic-hotkey-hint")).toBeNull();
+    expect(screen.getByText("Stop in the target window").parentElement).toHaveTextContent("Ctrl + Shift + D");
     expect(screen.getByRole("button", { name: "Stop recording" })).toHaveTextContent("Stop recording");
   });
 });

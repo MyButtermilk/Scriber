@@ -77,7 +77,7 @@ export function RecordingOverlaySettings({ ctrl }: { ctrl: SettingsController })
           step={1}
         />
       </div>
-      {ctrl.overlayVisualizerStyle !== "bars" && <p>{t("Controls Live Mic and the classic bar overlay.")}</p>}
+      {ctrl.overlayVisualizerStyle !== "bars" && <p>{t("Applies to the classic bar overlay.")}</p>}
     </div>
   );
 }

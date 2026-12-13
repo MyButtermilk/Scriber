@@ -1016,6 +1016,11 @@ class ScriberPipeline(
             raise RuntimeError(self._terminal_error)
 
     async def stop(self, timeout_secs: float | None = None):
+        # The accepted stop already pinned the destination. Do not wait for
+        # native capture shutdown or a slow provider drain to send ready words.
+        injector = getattr(self, "text_injector", None)
+        if isinstance(injector, TextInjector):
+            injector.release_realtime_finals()
         if self._silence_stop_observer is not None:
             self._silence_stop_observer.disarm()
         if self.task and self.task.has_finished():
