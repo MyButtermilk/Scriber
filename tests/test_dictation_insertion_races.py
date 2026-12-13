@@ -139,10 +139,17 @@ async def test_realtime_finals_stay_together_until_stop_and_never_split_between_
         await owner.process_frame(injector.TranscriptionFrame(text=text, user_id="test", timestamp="now"), None)
     assert not recorder.injected and guard.reason is None
     await ctl.resolve_live_mic_toggle(dictation_target=last)
-    pipeline.provider_gate.set()
+    # Native capture can release the controller slot before the injector
+    # finishes. Keep the finalizer that belongs to this exact recording.
+    stopped = ctl._background_stop_task
+    assert stopped is not None
+    recorder.stop_tasks.append(stopped)
+    await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+    assert ctl._background_stop_task is None
     await owner.process_frame(injector.CancelFrame(), None)
     await owner.flush_async()
-    await asyncio.wait_for(ctl._background_stop_task, 2)
+    pipeline.provider_gate.set()
+    await asyncio.wait_for(stopped, 2)
     assert recorder.injected == ["First second third."]
     assert _missed_insertions(ctl) == []
 
