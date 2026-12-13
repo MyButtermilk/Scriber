@@ -9,9 +9,12 @@ from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Literal
+from typing import Literal, get_args
 
-InsertionSkipReason = Literal["target_unavailable", "target_changed", "insertion_unconfirmed", "method_unsupported"]
+InsertionSkipReason = Literal[
+    "target_unavailable", "target_changed", "clipboard_changed", "insertion_unconfirmed", "method_unsupported"
+]
+INSERTION_SKIP_REASONS = frozenset(get_args(InsertionSkipReason))
 
 
 @dataclass(frozen=True, slots=True, repr=False)

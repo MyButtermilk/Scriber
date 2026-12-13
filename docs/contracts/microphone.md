@@ -13,8 +13,10 @@
   polishing. Recheck all three values at each actual handoff. A failed match
   seals the rest of that session, even if focus later returns. Keep all words
   in the normal transcript. Never automatically copy skipped text or retry
-  an uncertain insertion. A partially delivered dictation needs a warning
-  about possible duplication. Disabled insertion and empty sessions stay quiet.
+  an uncertain insertion. Report a clipboard owner or sequence change before
+  the first paste as `clipboard_changed`. A partially delivered dictation
+  still needs a warning about possible duplication. Disabled insertion and
+  empty sessions stay quiet.
   See [desktop insertion](desktop-and-api.md) and
   [the simulated handoff tests](../../tests/test_dictation_target.py).
 - A delete in progress or a committed deletion revokes outstanding handoffs,

@@ -67,13 +67,14 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(["target_changed", "target_unavailable", "method_unsupported"])(
+it.each(["target_changed", "target_unavailable", "method_unsupported", "clipboard_changed"])(
   "offers the exact held dictation for %s without accessing speech or clipboard until asked",
   async (reason) => {
     const { client } = mount();
     emit(reason);
     emit(reason);
     expect(bar()).toBeVisible();
+    if (reason === "clipboard_changed") expect(bar()).toHaveTextContent("The clipboard changed");
     expect(bar()).not.toHaveTextContent("PRIVATE_EVENT");
     expect(screen.getByRole("link", { name: "Open dictation" })).toHaveAttribute("href", "/transcript/" + id);
     expect(request).not.toHaveBeenCalled();

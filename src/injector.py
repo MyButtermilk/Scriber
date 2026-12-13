@@ -898,14 +898,21 @@ def _paste_dictation_locked(
         early_restore=Config.PASTE_ACKNOWLEDGED_RESTORE,
     )
     _ACTIVE_CLIPBOARD_LEASE = lease
-    if not lease.publish():
+
+    def declined_before_dispatch() -> bool:
+        # The owner thread may already have exited and cleared its guard.
+        if lease.status in {"clipboardChangedBeforePublish", "clipboardChanged"}:
+            guard.skip("clipboard_changed")
         return False
+
+    if not lease.publish():
+        return declined_before_dispatch()
     dispatched = False
 
     def before_dispatch() -> bool:
         nonlocal dispatched
         if not guard.allows() or not lease.arm_dictation_paste():
-            return False
+            return declined_before_dispatch()
         dispatched = True
         return True
 

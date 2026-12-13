@@ -20,7 +20,7 @@ import type { LocalPolishingProgressUpdate } from "@/lib/local-polishing";
 import type { MeetingNote, MeetingSegment, MeetingSummary, MeetingTranscriptCheckpoint } from "@/lib/api-types";
 
 export type DictationInsertionReason =
-  "target_unavailable" | "target_changed" | "method_unsupported" | "insertion_unconfirmed";
+  "target_unavailable" | "target_changed" | "clipboard_changed" | "method_unsupported" | "insertion_unconfirmed";
 
 type BaseWsMessage = {
   apiVersion: string;

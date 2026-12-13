@@ -66,6 +66,8 @@ export const transcriptionTranslations = {
     "Das aktive Fenster hat gewechselt. Füge den Text im gewünschten Fenster ein.",
   "No target window was confirmed. Paste the text where you need it.":
     "Kein eindeutiges Zielfenster. Füge den Text dort ein, wo du ihn brauchst.",
+  "The clipboard changed before pasting. Copy your dictation when you're ready.":
+    "Die Zwischenablage hat sich vor dem Einfügen geändert. Du kannst dein Diktat jetzt kopieren.",
   "This input method cannot check the target window. Paste your text manually.":
     "Diese Eingabemethode kann das Zielfenster nicht prüfen. Füge den Text selbst ein.",
   "Check the original window first. It may already contain all or part of your text.":

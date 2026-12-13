@@ -67,8 +67,9 @@ async def test_malformed_or_title_bearing_target_rejected_without_echo(value):
         await _start(dictationTarget=value)
 
 
-def test_notice_is_a_closed_contract():
-    event = version_event_payload(dictation_insertion_skipped_event("a" * 32, "target_changed"))
+@pytest.mark.parametrize("reason", ["target_changed", "clipboard_changed"])
+def test_notice_is_a_closed_contract(reason):
+    event = version_event_payload(dictation_insertion_skipped_event("a" * 32, reason))
     validate_event_payload(event)
     for extra in ({"processId": 1}, {"text": "words"}, {"reason": "title"}, {"transcriptId": ""}):
         with pytest.raises(WSContractError):
@@ -327,15 +328,36 @@ def test_positive_restore_delay_still_keeps_the_fallback_for_multiple_reads(desk
 
 
 @pytest.mark.parametrize("changed", ["GetClipboardOwner", "GetClipboardSequenceNumber"])
-def test_newer_user_copy_before_dispatch_is_not_pasted_even_in_the_right_window(desktop, changed):
+@pytest.mark.parametrize("partial", [False, True])
+def test_newer_user_copy_before_dispatch_is_not_pasted_even_in_the_right_window(desktop, changed, partial):
+    desktop.guard.delivered = partial
+
     def marker(name, *_):
         if name == "paste_requested":
             getattr(desktop.user32, changed).return_value = 8888
 
     assert not desktop.inject(on_injection_marker=marker)
+    assert desktop.guard.reason == ("insertion_unconfirmed" if partial else "clipboard_changed")
     desktop.user32.SendInput.assert_not_called()
     desktop.user32.SetClipboardData.assert_not_called()
     desktop.success.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["before_publish", "before_dispatch"])
+def test_lease_lost_to_a_new_copy_before_any_paste_is_a_clean_skip(desktop, monkeypatch, phase):
+    def publish(lease):
+        lease.status = "clipboardChangedBeforePublish" if phase == "before_publish" else "clipboardChanged"
+        lease._finished.set()
+        lease._dictation = None
+        return phase == "before_dispatch"
+
+    monkeypatch.setattr(WindowsClipboardLease, "publish", publish)
+    assert not desktop.inject()
+    assert desktop.guard.reason == "clipboard_changed"
+    assert not desktop.inject()  # a later final must not retry
+    desktop.snapshot.assert_called_once()
+    desktop.user32.SendInput.assert_not_called()
+    desktop.user32.SetClipboardData.assert_not_called()
 
 
 def test_focus_loss_after_sendinput_during_allocation_never_releases_bytes(desktop):

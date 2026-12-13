@@ -12,6 +12,7 @@ import { onTranscriptDeleted } from "@/lib/transcript-cache";
 const guidance = {
   target_changed: "The active window changed. Paste your text in the intended window.",
   target_unavailable: "No target window was confirmed. Paste the text where you need it.",
+  clipboard_changed: "The clipboard changed before pasting. Copy your dictation when you're ready.",
   method_unsupported: "This input method cannot check the target window. Paste your text manually.",
   insertion_unconfirmed: "Check the original window first. It may already contain all or part of your text.",
 } satisfies Record<DictationInsertionReason, string>;

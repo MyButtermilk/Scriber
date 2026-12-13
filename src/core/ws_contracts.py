@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any, get_args
 
 from src.core.media_progress import MediaPhase, MediaProgressSample
+from src.runtime.dictation_target import INSERTION_SKIP_REASONS
 
 
 class WSContractError(ValueError):
@@ -714,8 +715,7 @@ def validate_event_payload(payload: dict[str, Any]) -> None:
         if (
             payload.keys() - {"type", "apiVersion", "transcriptId", "reason"}
             or not payload["transcriptId"].strip()
-            or payload["reason"]
-            not in {"target_unavailable", "target_changed", "insertion_unconfirmed", "method_unsupported"}
+            or payload["reason"] not in INSERTION_SKIP_REASONS
         ):
             raise WSContractError("Invalid dictation insertion notice")
     elif event_type == "history_updated":

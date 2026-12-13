@@ -388,8 +388,9 @@
   WebView, transcript, diagnostics, support bundle and logs. Never inspect a
   window title for ordinary dictation. A `dictation_insertion_skipped` event
   carries only the usual version and type, `transcriptId` and a bounded reason
-  (`target_unavailable`, `target_changed`, `insertion_unconfirmed` or
-  `method_unsupported`). Send the notice after retaining the transcript.
+  (`target_unavailable`, `target_changed`, `clipboard_changed`,
+  `insertion_unconfirmed` or `method_unsupported`). Send the notice after
+  retaining the transcript.
 - Register each Live Mic timing report once on the controller event loop, even
   when the paste callback runs on an injection worker. Drain pending registrations
   before taking the shutdown snapshot. With diagnostics off, skip the pairwise

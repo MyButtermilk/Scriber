@@ -459,6 +459,14 @@ fn dictation_insertion_skipped_copy(
             "Dictation not inserted",
             "You can copy your dictation from History and paste it into the intended window.",
         )),
+        (Some("clipboard_changed"), crate::UiLocale::De) => Ok((
+            "Diktat nicht eingefügt",
+            "Die Zwischenablage hat sich geändert. Du kannst dein Diktat aus dem Verlauf kopieren.",
+        )),
+        (Some("clipboard_changed"), crate::UiLocale::En) => Ok((
+            "Dictation not inserted",
+            "The clipboard changed before pasting. You can copy your dictation from History.",
+        )),
         (Some("insertion_unconfirmed"), crate::UiLocale::De) => Ok((
             "Einfügen nicht bestätigt",
             "Prüfe zuerst das Zielfenster, damit du nichts doppelt einfügst. Fehlt der Text, kopiere ihn aus dem Verlauf.",

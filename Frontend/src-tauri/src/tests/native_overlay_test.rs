@@ -288,6 +288,7 @@ fn dictation_insertion_notices_offer_localized_recovery_from_history() {
     for reason in [
         "target_changed",
         "target_unavailable",
+        "clipboard_changed",
         "insertion_unconfirmed",
         "method_unsupported",
     ] {
@@ -299,6 +300,12 @@ fn dictation_insertion_notices_offer_localized_recovery_from_history() {
         assert!(de_body.contains("Verlauf") && de_body.to_lowercase().contains("kopier"));
         assert!(en_body.contains("History") && en_body.to_lowercase().contains("copy"));
         match reason {
+            "clipboard_changed" => {
+                assert_eq!(de_title, "Diktat nicht eingefügt");
+                assert!(de_body.contains("Zwischenablage"));
+                assert_eq!(en_title, "Dictation not inserted");
+                assert!(en_body.contains("clipboard changed"));
+            }
             "insertion_unconfirmed" => {
                 assert_eq!(de_title, "Einfügen nicht bestätigt");
                 assert!(de_body.starts_with("Prüfe zuerst das Zielfenster"));

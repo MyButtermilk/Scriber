@@ -319,12 +319,15 @@
 
 The optional private shell command `dictationInsertionSkippedNotify` accepts
 only `reason` with the exact value `target_changed`, `target_unavailable`,
-`insertion_unconfirmed` or `method_unsupported`. Reject extra payload fields.
+`clipboard_changed`, `insertion_unconfirmed` or `method_unsupported`. Reject
+extra payload fields.
 Queue it off the insertion path without transcript, target or session data.
 The foreground main window owns the in-app notice. Otherwise Windows can show
 a short localized reminder to copy the dictation from History. For uncertain
 insertion, check the target first to avoid duplicates. For an unsupported
-method, offer manual paste. Delivery never changes the clipboard or overlay.
+method, offer manual paste. A changed clipboard before dispatch means the
+user can copy the full text, unless a previous part was already inserted.
+Delivery never changes the clipboard or overlay.
 
 ## REST and WebSocket Contracts
 

@@ -122,7 +122,8 @@ def test_live_mic_error_notification_fails_closed_without_shell(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reason", ["target_changed", "target_unavailable", "insertion_unconfirmed", "method_unsupported"]
+    "reason",
+    ["target_changed", "target_unavailable", "insertion_unconfirmed", "method_unsupported", "clipboard_changed"],
 )
 async def test_dictation_insertion_notice_sends_only_the_reason_off_loop(monkeypatch, reason):
     controller = _WebApiRuntimeDiagnosticsMixin()

@@ -194,6 +194,7 @@ class WindowsClipboardLease:
             return False
         user32 = _get_win32_clipboard_apis()[0]
         if user32.GetClipboardOwner() != self._hwnd or user32.GetClipboardSequenceNumber() != self._sequence:
+            self.status = "clipboardChanged"
             return False
         self.arm_for_paste()
         return True

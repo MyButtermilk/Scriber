@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from loguru import logger
 
+from src.runtime.dictation_target import INSERTION_SKIP_REASONS
 from src.runtime.shell_ipc import available as shell_ipc_available, call_shell_ipc
 
 _FALLBACK_NOTIFICATION_TIMEOUT_SECONDS = 0.75
@@ -16,14 +17,6 @@ _FALLBACK_NOTIFICATION_SHELL_TIMEOUT_SECONDS = 0.6
 _FALLBACK_NOTIFICATION_EXECUTOR = ThreadPoolExecutor(
     max_workers=1,
     thread_name_prefix="scriber-fallback-notification",
-)
-_DICTATION_INSERTION_SKIP_REASONS = frozenset(
-    {
-        "target_changed",
-        "target_unavailable",
-        "insertion_unconfirmed",
-        "method_unsupported",
-    }
 )
 
 
@@ -182,7 +175,7 @@ async def request_live_mic_error_notification(
 
 
 def is_dictation_insertion_skip_reason(reason: object) -> bool:
-    return type(reason) is str and reason in _DICTATION_INSERTION_SKIP_REASONS
+    return type(reason) is str and reason in INSERTION_SKIP_REASONS
 
 
 async def request_dictation_insertion_skipped_notification(reason: str) -> bool:
