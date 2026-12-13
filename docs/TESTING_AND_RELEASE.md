@@ -2183,7 +2183,13 @@ Changing the endpoint or token must prevent it. The native tray tests run
 the actual updater plugin against a signed four-byte loopback fixture and a
 modified copy, with the installer replaced by an assertion. They also cover
 concurrent owners, an active meeting, a short capture between idle reads and
-retry after a failure. A real Windows upgrade is a separate acceptance check.
+retry after a failure. The MSVC shell-core test executable links Tauri's
+native menu code and needs its own Common Controls v6 manifest. Its build
+script embeds that dependency because the desktop package's resource step
+does not run for the separate test executable. Without it Windows can return
+`STATUS_ENTRYPOINT_NOT_FOUND` before the first test.
+
+A real Windows upgrade is a separate acceptance check.
 Start from an older installed build, use **Install and restart** from Settings
 or the native tray with the main window closed, and verify the restarted
 executable, registration, backend and preserved profile. A check on an
