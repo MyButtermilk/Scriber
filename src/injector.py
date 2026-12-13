@@ -1287,7 +1287,10 @@ class TextInjector(FrameProcessor):
         injection_method: str | None = None,
     ):
         super().__init__()
+        # A Live Mic destination belongs to the stop gesture. Keep finalized
+        # segments together while the user is still choosing the text field.
         self.inject_immediately = inject_immediately
+        self._holding_for_stop = inject_immediately and isinstance(target_guard, DictationInsertion)
         self.enabled = bool(enabled)
         self.on_injected = on_injected
         self.on_injection_marker = on_injection_marker
@@ -1312,7 +1315,7 @@ class TextInjector(FrameProcessor):
             if frame.text and frame.text != self._last_injected:
                 if not self.enabled:
                     pass
-                elif self.inject_immediately:
+                elif self.inject_immediately and not self._holding_for_stop:
                     self._queue_immediate(frame.text.strip() + " ")
                 else:
                     # Buffer finalized transcript segments; inject as one block at end of utterance.
@@ -1362,7 +1365,16 @@ class TextInjector(FrameProcessor):
         if text:
             self._inject_text_safely(text)
 
+    def release_realtime_finals(self) -> None:
+        """Send ready words at stop, then let late finals follow on the same worker."""
+        if not self._holding_for_stop:
+            return
+        self._holding_for_stop = False
+        if text := self._take_flush_text():
+            self._queue_immediate(text)
+
     async def flush_async(self) -> None:
+        self.release_realtime_finals()
         await self._wait_for_immediate_insertions()
         text = self._take_flush_text()
         if text:

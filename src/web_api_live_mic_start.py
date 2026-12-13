@@ -622,8 +622,8 @@ class _WebApiLiveMicStartMixin:
                     live_execution_route = freeze_provider_route(**route_kwargs).execution_route()
 
                 # Only a validated, explicitly instrumented benchmark may use
-                # its legacy title target. Ordinary starts with no native press
-                # (including the Recorder button) never adopt a later window.
+                # its legacy title target. Ordinary sessions may change
+                # destination only through an accepted stop, never on a result.
                 if provider_replay_execution is not None:
                     insertion = provider_replay_execution.injection_target_guard
                 elif tauri_hotkey_marker is not None and _wa().Config.INJECT_TARGET_TITLE:

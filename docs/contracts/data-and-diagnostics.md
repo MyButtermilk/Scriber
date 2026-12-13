@@ -382,9 +382,11 @@
   Off closes and drains diagnostic writers, including optional metric workers,
   while shell child pipes continue draining without writing files. Re-enabling
   appends to existing logs. Transcript and durable job writes are unaffected.
-- The optional `dictationTarget` on an authenticated native Live Mic start
-  or toggle carries exactly `processId`, `processCreationTime100ns` and
-  `windowHandle` as positive integers. Keep these transient values out of the
+- The optional `dictationTarget` on an authenticated native Live Mic start,
+  toggle or scoped stop request carries `processId`, `processCreationTime100ns`,
+  `windowHandle` and `focusHandle` as positive integers. Older clients may omit
+  `focusHandle`. Accept a stop-request identity only with a push-to-talk
+  gesture or an expected session ID. Keep these transient values out of the
   WebView, transcript, diagnostics, support bundle and logs. Never inspect a
   window title for ordinary dictation. A `dictation_insertion_skipped` event
   carries only the usual version and type, `transcriptId` and a bounded reason

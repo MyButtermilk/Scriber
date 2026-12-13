@@ -9,11 +9,14 @@ from collections.abc import Callable
 from ctypes import wintypes
 from enum import Enum
 from functools import cache
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from src.core.logging_setup import emit_event
-from src.runtime.dictation_target import DictationInsertion
+
+if TYPE_CHECKING:
+    from src.runtime.dictation_target import DictationInsertion
 
 _WM_CHAR = 0x0102
 _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT = 0x0001 | 0x0002 | 0x0020
@@ -76,17 +79,22 @@ def window_class(api, hwnd: int) -> str:
     return name.value
 
 
-def focused_control(api, root: int) -> tuple[int, int] | None:
-    """Return focus and host PID only while this root owns an ordinary input surface."""
-    pid = wintypes.DWORD()
-    tid = api.GetWindowThreadProcessId(root, ctypes.byref(pid))
+def thread_focus(api, root: int, tid: int) -> int | None:
+    """Return the focused HWND only while this root owns an ordinary input surface."""
     info = _GUIThreadInfo(cbSize=ctypes.sizeof(_GUIThreadInfo))
     if not tid or not api.GetGUIThreadInfo(tid, ctypes.byref(info)):
         return None
     # Moving, sizing and menu loops must not type through to a background editor.
     if info.flags & 0x1E or not info.hwndFocus or api.GetAncestor(info.hwndFocus, 2) != root:
         return None
-    return int(info.hwndFocus), int(pid.value)
+    return int(info.hwndFocus)
+
+
+def focused_control(api, root: int) -> tuple[int, int] | None:
+    pid = wintypes.DWORD()
+    tid = api.GetWindowThreadProcessId(root, ctypes.byref(pid))
+    focus = thread_focus(api, root, tid)
+    return (focus, int(pid.value)) if focus is not None else None
 
 
 def _browser_focus(api, root: int, process_id: int) -> int | None:

@@ -9,7 +9,10 @@ from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from functools import cache
+from threading import Lock
 from typing import Literal, get_args
+
+from src.runtime.windows_editor import editor_api, thread_focus
 
 InsertionSkipReason = Literal[
     "target_unavailable", "target_changed", "clipboard_changed", "insertion_unconfirmed", "method_unsupported"
@@ -22,33 +25,48 @@ class DictationTarget:
     process_id: int
     process_creation_time_100ns: int
     window_handle: int
+    focus_handle: int | None = None
 
     @classmethod
     def from_payload(cls, payload: object) -> DictationTarget:
-        if not isinstance(payload, dict) or set(payload) != {"processId", "processCreationTime100ns", "windowHandle"}:
+        if not isinstance(payload, dict) or payload.keys() - {"focusHandle"} != {
+            "processId",
+            "processCreationTime100ns",
+            "windowHandle",
+        }:
             raise ValueError("Invalid dictation target")
-        for key, bits in (("processId", 32), ("processCreationTime100ns", 64), ("windowHandle", 64)):
+        for key in payload:
+            bits = 32 if key == "processId" else 64
             if type(payload[key]) is not int or not 0 < payload[key] < 2**bits:
                 raise ValueError("Invalid dictation target")
-        return cls(payload["processId"], payload["processCreationTime100ns"], payload["windowHandle"])
+        return cls(
+            payload["processId"],
+            payload["processCreationTime100ns"],
+            payload["windowHandle"],
+            payload.get("focusHandle"),
+        )
+
+    def matches(self, current: DictationTarget | None) -> bool:
+        # Older clients have only the root identity. Never discard a known focus.
+        return current is not None and (
+            self.window_handle == current.window_handle
+            and self.process_id == current.process_id
+            and self.process_creation_time_100ns == current.process_creation_time_100ns
+            and (self.focus_handle is None or self.focus_handle == current.focus_handle)
+        )
 
 
 @cache
 def _windows_apis():
     # Private wrappers avoid changing signatures on shared ctypes.windll APIs.
-    user32 = ctypes.WinDLL("user32")
     kernel32 = ctypes.WinDLL("kernel32")
-    user32.GetForegroundWindow.argtypes = []
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
     kernel32.GetProcessTimes.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    return user32, kernel32
+    return editor_api(), kernel32
 
 
 def capture_dictation_target() -> DictationTarget | None:
@@ -59,7 +77,11 @@ def capture_dictation_target() -> DictationTarget | None:
         user32, kernel32 = _windows_apis()
         hwnd = user32.GetForegroundWindow()
         process = wintypes.DWORD()
-        if not hwnd or not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process)):
+        if not hwnd:
+            return None
+        tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process))
+        focus = thread_focus(user32, hwnd, tid)
+        if focus is None:
             return None
         pid = process.value
         if not pid or pid == os.getpid():
@@ -89,7 +111,7 @@ def capture_dictation_target() -> DictationTarget | None:
             or user32.GetForegroundWindow() != hwnd
         ):
             return None
-        return DictationTarget(pid, creation_time, int(hwnd))
+        return DictationTarget(pid, creation_time, int(hwnd), focus)
     except Exception:
         return None
 
@@ -107,12 +129,26 @@ class DictationInsertion:
     delivered: bool = False
     reason: InsertionSkipReason | None = None
     is_revoked: Callable[[], bool] | None = field(default=None, compare=False)
+    _target_fixed: bool = field(default=False, init=False)
+    _target_lock: Lock = field(default_factory=Lock, init=False, compare=False)
+
+    def bind_stop(self, target: DictationTarget | None) -> None:
+        """Only the first accepted stop can choose a destination, before any handoff."""
+        with self._target_lock:
+            if self._target_fixed or self.delivered or self.reason is not None:
+                return
+            self.target = target
+            self._target_fixed = True
 
     def skip(self, reason: InsertionSkipReason) -> None:
         if self.reason is None:
             self.reason = "insertion_unconfirmed" if self.delivered else reason
 
     def allows(self) -> bool:
+        # Emergency drains can begin on the injection worker without a stop gesture.
+        if not self._target_fixed:
+            with self._target_lock:
+                self._target_fixed = True
         if self.reason is not None:
             return False
         if self.target is None:
@@ -124,7 +160,7 @@ class DictationInsertion:
         if self.is_revoked is not None and self.is_revoked():
             self.skip("insertion_unconfirmed")
             return False
-        if current != self.target:
+        if not self.target.matches(current):
             self.skip("target_changed" if current is not None else "target_unavailable")
             return False
         return True

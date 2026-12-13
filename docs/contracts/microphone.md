@@ -1,16 +1,22 @@
 # Microphone and device handling
 
-- Bind automatic Live Mic insertion to the **foreground window at the start
-  gesture**. The Windows shortcut callback captures the foreign top-level HWND,
-  PID and process creation FILETIME before queuing work. The classic RDP hook
-  captures the local mstsc window at the accepted press, before dispatching
-  its thread message. This identifies the local RDP client only. Scriber cannot
-  identify a particular application or field inside the remote session.
-  Python-owned hotkeys and push-to-talk use the same boundary. Never sample
-  whichever app regains focus after a Recorder or tray click.
-- Carry this identity with the admitted start, including a queued successor,
-  through the individual pipeline, ordered finalization, emergency drain and
-  polishing. Recheck all three values at each actual handoff. A failed match
+- Bind automatic Live Mic insertion to the **foreground window and native
+  focus at the accepted stop**. A toggle, push-to-talk release or click on
+  the non-activating overlay captures the foreign root HWND, focused HWND,
+  PID and process creation FILETIME before dispatch. The classic RDP hook
+  requires mstsc on press and samples the actual foreground on release.
+  A missed release has no destination, even if a later press retires it.
+  Windows focus cannot identify a field inside the remote session or reliably
+  distinguish web fields sharing one native control. Use the current selection
+  in the verified editor. Never move the caret or reactivate a window.
+- Keep the initial identity for Office preloading and emergency drains.
+  A queued start carries its own identity. Only the first accepted stop
+  may replace it, including with an unavailable target. A Recorder or tray
+  stop supplies no external editor. Silence detection samples at the stop
+  only for a session that began with a valid target. Never pick an app
+  that gains focus while waiting for the transcript.
+- Keep the chosen identity through ordered finalization and polishing.
+  Recheck the window, process and known focus at every handoff. A failed match
   seals the rest of that session, even if focus later returns. Keep all words
   in the normal transcript. Never automatically copy skipped text or retry
   an uncertain insertion. Report a clipboard owner or sequence change before

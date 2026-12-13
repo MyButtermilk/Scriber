@@ -14,7 +14,7 @@ from src.core.rest_contracts import REST_API_VERSION
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import session_finished_event, status_event, transcribing_event, version_event_payload
 from src.runtime.cancellation import await_with_delayed_cancellation
-from src.runtime.dictation_target import DictationTarget, capture_dictation_target
+from src.runtime.dictation_target import DictationInsertion, DictationTarget, capture_dictation_target
 from src.runtime.env_values import env_float
 from src.runtime.provider_replay import (
     PROVIDER_REPLAY_MANUAL_STOP_VISIBLE_HOLD_SECONDS,
@@ -137,7 +137,20 @@ class _WebApiLiveMicControlMixin:
 
     def _request_live_mic_silence_stop(self, session_id: str) -> None:
         if session_id == self._session_id and self._is_listening and not self._is_stopping:
+            insertion = getattr(self._pipeline, "injection_target_guard", None)
+            if isinstance(insertion, DictationInsertion) and insertion.target is not None:
+                self._bind_dictation_stop(capture_dictation_target())
             self.request_async_stop_listening()
+
+    def _bind_dictation_stop(self, target: DictationTarget | None) -> None:
+        """Bind only the admitted capture, before provider or scheduling delays."""
+        if not self._is_listening or self._is_stopping:
+            return
+        if self._background_stop_task is not None and not self._background_stop_task.done():
+            return
+        insertion = getattr(self._pipeline, "injection_target_guard", None)
+        if isinstance(insertion, DictationInsertion):
+            insertion.bind_stop(target)
 
     async def _on_live_mic_capture_stopped(self, *, session_id: str, pipeline: Any) -> None:
         """Release only confirmed native capture; provider work keeps its own session."""
@@ -337,6 +350,7 @@ class _WebApiLiveMicControlMixin:
                 # Press B overtook release A. Retire A before waiting for
                 # admission so B cannot inherit its capture or destination.
                 # The normal continuation path rechecks B's ownership.
+                self._bind_dictation_stop(None)
                 self.request_async_stop_listening()
         return await self._execute_live_mic_start(command)
 
@@ -387,7 +401,9 @@ class _WebApiLiveMicControlMixin:
             },
         )
 
-    async def resolve_live_mic_toggle(self) -> LiveMicOutcome | None:
+    async def resolve_live_mic_toggle(
+        self, *, dictation_target: DictationTarget | None = None
+    ) -> LiveMicOutcome | None:
         """Resolve an active toggle, or return ``None`` when it should start."""
 
         if self._cancel_pending_live_mic_start():
@@ -405,7 +421,7 @@ class _WebApiLiveMicControlMixin:
             payload["finalizing"] = False
             payload["duplicateStartIgnored"] = True
             return LiveMicOutcome(status=200, payload=payload)
-        accepted = self.request_background_stop_listening()
+        accepted = self.request_background_stop_listening(dictation_target=dictation_target)
         payload = self.get_state()
         payload["stopAccepted"] = bool(accepted)
         payload["finalizing"] = True
@@ -415,6 +431,7 @@ class _WebApiLiveMicControlMixin:
         """Stop Live Mic and project its public result."""
 
         self._cancel_pending_live_mic_start()
+        self._bind_dictation_stop(None)
         stop_error = await self.stop_listening()
         if stop_error is not None:
             return LiveMicOutcome(
@@ -424,7 +441,11 @@ class _WebApiLiveMicControlMixin:
         return LiveMicOutcome(status=200, payload=self.get_state())
 
     def request_live_mic_stop(
-        self, push_to_talk: PushToTalkCommand | None = None, *, expected_session_id: str | None = None
+        self,
+        push_to_talk: PushToTalkCommand | None = None,
+        *,
+        expected_session_id: str | None = None,
+        dictation_target: DictationTarget | None = None,
     ) -> LiveMicOutcome:
         """Acknowledge one non-blocking Live Mic stop request."""
 
@@ -452,6 +473,10 @@ class _WebApiLiveMicControlMixin:
                     status=202,
                     payload={"apiVersion": REST_API_VERSION, "stopAccepted": True, "pushToTalkIgnored": True},
                 )
+            if owner.gesture_id != push_to_talk.gesture_id:
+                # A later release may retire an older capture, but its focus
+                # belongs to a different gesture.
+                dictation_target = None
             self._push_to_talk_owner = None
 
         replay_execution = self._provider_replay_execution
@@ -462,6 +487,7 @@ class _WebApiLiveMicControlMixin:
                 replay_execution.fail("manual_stop_missing")
             self.request_async_stop_listening(expected_session_id=expected_session_id)
             return LiveMicOutcome(status=409, payload={"message": str(exc)})
+        self._bind_dictation_stop(dictation_target)
         outcome = self.request_async_stop_listening(expected_session_id=expected_session_id)
         payload = {
             "apiVersion": REST_API_VERSION,
@@ -535,11 +561,12 @@ class _WebApiLiveMicControlMixin:
             "alreadyStopped": False,
         }
 
-    def request_background_stop_listening(self) -> bool:
+    def request_background_stop_listening(self, *, dictation_target: DictationTarget | None = None) -> bool:
         if self._loop.is_closed():
             return False
         self._mark_live_mic_stop_requested()
         if self._live_mic_start_in_progress_generation is not None:
+            self._bind_dictation_stop(dictation_target)
             self._cancel_live_mic_start_transition()
             if self._background_stop_task is not None and not self._background_stop_task.done():
                 return True
@@ -558,6 +585,7 @@ class _WebApiLiveMicControlMixin:
             return False
         if self._background_stop_task is not None and not self._background_stop_task.done():
             return True
+        self._bind_dictation_stop(dictation_target)
         self._background_stop_task = self._loop.create_task(
             self.stop_listening(),
             name="live_mic_background_stop",
@@ -748,7 +776,7 @@ class _WebApiLiveMicControlMixin:
         # But we've already cleared _is_listening so no new start will happen
 
         if is_realtime_service:
-            # For RT services, hide overlay immediately - text is already injected
+            # Realtime finals can be handed off as soon as the stop begins.
             self._overlay_audio_enabled = False
             self._hide_recording_overlay_async(session_id=session_id)
         elif silent_early_exit:
@@ -1121,40 +1149,28 @@ class _WebApiLiveMicControlMixin:
             await asyncio.sleep(0.05)
 
     async def _handle_hotkey_toggle(self, target: DictationTarget | None = None) -> None:
-        if self._cancel_pending_live_mic_start():
-            return
-        if self._live_mic_start_in_progress_generation is not None:
-            if self._should_ignore_duplicate_start_toggle():
-                return
-            self.request_background_stop_listening()
-            return
-        if self._is_stopping:
-            self._queue_live_mic_start(dictation_target=target)
-            return
-        if self._is_listening:
-            if self._should_ignore_duplicate_start_toggle():
-                return
-            self.request_background_stop_listening()
-            return
-        await self.start_listening(dictation_target=target)
+        await self._handle_dictation_hotkey(target, post_process=False)
 
     async def _handle_post_processing_hotkey_toggle(self, target: DictationTarget | None = None) -> None:
+        await self._handle_dictation_hotkey(target, post_process=True)
+
+    async def _handle_dictation_hotkey(self, target: DictationTarget | None, *, post_process: bool) -> None:
         if self._cancel_pending_live_mic_start():
             return
         if self._live_mic_start_in_progress_generation is not None:
             if self._should_ignore_duplicate_start_toggle():
                 return
-            self.request_background_stop_listening()
+            self.request_background_stop_listening(dictation_target=target)
             return
         if self._is_stopping:
-            self._queue_live_mic_start(post_process=True, dictation_target=target)
+            self._queue_live_mic_start(post_process=post_process, dictation_target=target)
             return
         if self._is_listening:
             if self._should_ignore_duplicate_start_toggle():
                 return
-            self.request_background_stop_listening()
+            self.request_background_stop_listening(dictation_target=target)
             return
-        await self.start_listening(post_process=True, dictation_target=target)
+        await self.start_listening(post_process=post_process, dictation_target=target)
 
     def register_hotkeys(self) -> None:
         if _wa().os.getenv(_wa()._DISABLE_HOTKEYS_ENV, "").strip().lower() in {"1", "true", "yes"}:
@@ -1249,6 +1265,7 @@ class _WebApiLiveMicControlMixin:
                     # strand the controller in ``_is_stopping`` and could lose
                     # the transcript. The tracked background task is drained
                     # during shutdown and shielded from poller cancellation.
+                    self._bind_dictation_stop(capture_dictation_target())
                     self.request_async_stop_listening()
                     stop_task = self._background_stop_task
                     if stop_task is not None:

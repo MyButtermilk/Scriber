@@ -255,10 +255,11 @@
   waits, pre-delays, Office COM, and typing fallbacks otherwise stall
   WebSocket delivery and a successor recording. Cancellation withdraws an
   insertion still queued behind another (focus may have moved) and waits for a
-  started dispatch. Immediate realtime finals are owned by `TextInjector`, not
-  by Pipecat's process task: the Soniox manual stop ends the pipeline with
-  CancelFrame, so finals that already arrived are still inserted, and
-  End/Stop/Cancel frames, flush, and cleanup wait for them. Finals arriving
+  started dispatch. During dictation, show realtime finals in Live Mic and
+  retain them until the stop pins a destination. Queue the ready text at
+  the start of pipeline stop, before waiting for provider finalization.
+  `TextInjector` owns that queue so a Soniox CancelFrame cannot withdraw
+  the text. End/Stop/Cancel frames, flush and cleanup drain it. Finals arriving
   while an insertion runs (for example behind the previous paste's clipboard
   lease) are coalesced into one insertion instead of one lease wait each.
   Emergency stops retain that session's insertion predecessor until its

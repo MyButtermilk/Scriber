@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from test_live_mic_continuation import (
@@ -16,6 +18,7 @@ from test_live_mic_continuation import (
 )
 
 from src import database, injector, web_api
+from src.api.live_mic_routes import LiveMicStartCommand, PushToTalkCommand
 from src.runtime.dictation_target import DictationTarget
 from src.runtime.office_text_insert import OfficeInsertOutcome
 
@@ -43,6 +46,105 @@ def recorder(durable_recorder, monkeypatch):
 
     monkeypatch.setattr(injector, "_paste_text", fake_paste)
     return durable_recorder
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gesture", ["toggle", "overlay", "python", "python_polish", "ptt"])
+@pytest.mark.parametrize("moved_after_stop", [False, True])
+async def test_only_the_stop_gesture_chooses_where_a_late_result_goes(recorder, monkeypatch, gesture, moved_after_stop):
+    ctl = recorder.controller
+    active = OTHER
+    monkeypatch.setattr("src.runtime.dictation_target.capture_dictation_target", lambda: active)
+    if gesture == "ptt":
+        press = PushToTalkCommand(str(uuid4()), 1)
+        await ctl.start_live_mic(LiveMicStartCommand(True, None, False, press, OTHER))
+        pipeline = recorder.pipelines[-1]
+        await asyncio.wait_for(pipeline.ready.wait(), 2)
+        pipeline.text = "Raw."
+        record = ctl._current
+    else:
+        pipeline, record = await recorder.start("Raw.", post_process=True, target=OTHER)
+    # During capture, focus moves through arbitrary windows. At stop it belongs to TARGET.
+    active = TARGET
+    if gesture == "toggle":
+        outcome = await ctl.resolve_live_mic_toggle(dictation_target=TARGET)
+        assert outcome.status == 202
+    elif gesture == "overlay":
+        refused = ctl.request_live_mic_stop(expected_session_id=uuid4().hex, dictation_target=OTHER)
+        assert refused.status == 409
+        assert ctl.request_live_mic_stop(expected_session_id=record.id, dictation_target=TARGET).status == 202
+    elif gesture == "python":
+        await ctl._handle_hotkey_toggle(TARGET)
+    elif gesture == "python_polish":
+        await ctl._handle_post_processing_hotkey_toggle(TARGET)
+    else:
+        release = PushToTalkCommand(press.gesture_id, 2)
+        assert ctl.request_live_mic_stop(release, dictation_target=TARGET).status == 202
+    assert pipeline.injection_target_guard.target == TARGET
+    task = ctl._background_stop_task
+    recorder.stop_tasks.append(task)
+    # A second click queued before the finalizer starts must not redirect this result.
+    ctl.request_live_mic_stop(expected_session_id=record.id, dictation_target=OTHER)
+    await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+    if moved_after_stop:
+        active = OTHER
+    pipeline.provider_gate.set()
+    await asyncio.wait_for(task, 2)
+    assert database.get_transcript(record.id)["content"] == "Polished."
+    assert recorder.injected == ([] if moved_after_stop else ["Polished."])
+    assert [item["reason"] for item in _missed_insertions(ctl)] == (["target_changed"] if moved_after_stop else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_target", [None, OTHER])
+async def test_missing_stop_focus_does_not_fall_back_to_an_earlier_or_later_window(recorder, start_target):
+    ctl = recorder.controller
+    pipeline, _ = await recorder.start("Raw.", target=start_target, post_process=True)
+    await ctl.resolve_live_mic_toggle(dictation_target=None)
+    pipeline.provider_gate.set()
+    await asyncio.wait_for(ctl._background_stop_task, 2)
+    assert recorder.injected == []
+    assert [item["reason"] for item in _missed_insertions(ctl)] == ["target_unavailable"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gesture", ["stop", "stop_request"])
+async def test_stop_without_an_editor_never_uses_the_start_field(recorder, gesture):
+    ctl = recorder.controller
+    pipeline, _ = await recorder.start("Raw.", target=TARGET, post_process=True)
+    pipeline.provider_gate.set()
+    if gesture == "stop":
+        await asyncio.wait_for(ctl.stop_live_mic(), 2)
+    else:
+        assert ctl.request_live_mic_stop().status == 202
+        await asyncio.wait_for(ctl._background_stop_task, 2)
+    assert recorder.injected == []
+    assert [item["reason"] for item in _missed_insertions(ctl)] == ["target_unavailable"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_finals_stay_together_until_stop_and_never_split_between_editors(recorder, monkeypatch):
+    ctl = recorder.controller
+    pipeline, _ = await recorder.start("", target=OTHER)
+    guard = pipeline.injection_target_guard
+    owner = injector.TextInjector(inject_immediately=True, target_guard=guard)
+    monkeypatch.setattr(injector.FrameProcessor, "process_frame", AsyncMock())
+    monkeypatch.setattr(owner, "push_frame", AsyncMock())
+    active = OTHER
+    monkeypatch.setattr("src.runtime.dictation_target.capture_dictation_target", lambda: active)
+    last = replace(TARGET, focus_handle=126)
+    for text, window in (("First", OTHER), ("second", None), ("third.", last)):
+        active = window
+        pipeline.callbacks["on_transcription"](text, True)
+        await owner.process_frame(injector.TranscriptionFrame(text=text, user_id="test", timestamp="now"), None)
+    assert not recorder.injected and guard.reason is None
+    await ctl.resolve_live_mic_toggle(dictation_target=last)
+    pipeline.provider_gate.set()
+    await owner.process_frame(injector.CancelFrame(), None)
+    await owner.flush_async()
+    await asyncio.wait_for(ctl._background_stop_task, 2)
+    assert recorder.injected == ["First second third."]
+    assert _missed_insertions(ctl) == []
 
 
 @pytest.mark.asyncio

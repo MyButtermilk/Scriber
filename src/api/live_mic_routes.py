@@ -69,6 +69,15 @@ async def _read_control_payload(request: web.Request) -> dict[str, Any]:
     return payload
 
 
+def _dictation_target(payload: dict[str, Any]) -> DictationTarget | None:
+    if "dictationTarget" not in payload:
+        return None
+    try:
+        return DictationTarget.from_payload(payload["dictationTarget"])
+    except ValueError as exc:
+        raise RESTContractError("Invalid dictation target") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class LiveMicStartCommand:
     """Validated immutable input for one Live Mic start."""
@@ -115,18 +124,12 @@ class LiveMicStartCommand:
                 provider_replay_activation=False,
                 push_to_talk=push_to_talk,
             )
-        target = None
-        if "dictationTarget" in payload:
-            try:
-                target = DictationTarget.from_payload(payload["dictationTarget"])
-            except ValueError as exc:
-                raise RESTContractError("Invalid dictation target") from exc
         return cls(
             post_process=post_process,
             tauri_hotkey_marker=None,
             provider_replay_activation=False,
             push_to_talk=push_to_talk,
-            dictation_target=target,
+            dictation_target=_dictation_target(payload),
         )
 
 
@@ -141,12 +144,18 @@ class LiveMicOutcome:
 class LiveMicControllerPort(Protocol):
     async def start_live_mic(self, command: LiveMicStartCommand) -> LiveMicOutcome: ...
 
-    async def resolve_live_mic_toggle(self) -> LiveMicOutcome | None: ...
+    async def resolve_live_mic_toggle(
+        self, *, dictation_target: DictationTarget | None = None
+    ) -> LiveMicOutcome | None: ...
 
     async def stop_live_mic(self) -> LiveMicOutcome: ...
 
     def request_live_mic_stop(
-        self, push_to_talk: PushToTalkCommand | None = None, *, expected_session_id: str | None = None
+        self,
+        push_to_talk: PushToTalkCommand | None = None,
+        *,
+        expected_session_id: str | None = None,
+        dictation_target: DictationTarget | None = None,
     ) -> LiveMicOutcome: ...
 
 
@@ -185,6 +194,7 @@ async def _start_live_request(
     request: web.Request,
     *,
     post_process: bool,
+    toggle: bool = False,
 ) -> web.Response:
     routes = request.app[APP_LIVE_MIC_ROUTES]
     try:
@@ -193,7 +203,17 @@ async def _start_live_request(
             post_process=post_process,
         )
     except RESTContractError as exc:
+        # A malformed start payload must not strand an active recording. Stop
+        # it without granting permission to deliver to any window.
+        if toggle:
+            outcome = await routes.control.resolve_live_mic_toggle()
+            if outcome is not None:
+                return web.json_response(dict(outcome.payload), status=outcome.status)
         return web.json_response({"message": str(exc)}, status=400)
+    if toggle:
+        outcome = await routes.control.resolve_live_mic_toggle(dictation_target=command.dictation_target)
+        if outcome is not None:
+            return web.json_response(dict(outcome.payload), status=outcome.status)
     try:
         if command.provider_replay_activation:
             if command.post_process or command.tauri_hotkey_marker is None:
@@ -250,30 +270,22 @@ async def request_stop_live(request: web.Request) -> web.Response:
         payload = await _read_control_payload(request)
         marker = PushToTalkCommand.from_payload(payload)
         session_id = _overlay_stop_target(payload)
+        target = _dictation_target(payload)
+        if target is not None and marker is None and session_id is None:
+            raise RESTContractError("A stop target requires a gesture or recording identity")
     except RESTContractError as exc:
         return web.json_response({"message": str(exc)}, status=400)
     control = request.app[APP_LIVE_MIC_ROUTES].control
-    outcome = control.request_live_mic_stop(marker, expected_session_id=session_id)
+    outcome = control.request_live_mic_stop(marker, expected_session_id=session_id, dictation_target=target)
     return web.json_response(dict(outcome.payload), status=outcome.status)
 
 
-async def _toggle_live_request(
-    request: web.Request,
-    *,
-    post_process: bool,
-) -> web.Response:
-    outcome = await request.app[APP_LIVE_MIC_ROUTES].control.resolve_live_mic_toggle()
-    if outcome is not None:
-        return web.json_response(dict(outcome.payload), status=outcome.status)
-    return await _start_live_request(request, post_process=post_process)
-
-
 async def toggle_live(request: web.Request) -> web.Response:
-    return await _toggle_live_request(request, post_process=False)
+    return await _start_live_request(request, post_process=False, toggle=True)
 
 
 async def toggle_live_post_processing(request: web.Request) -> web.Response:
-    return await _toggle_live_request(request, post_process=True)
+    return await _start_live_request(request, post_process=True, toggle=True)
 
 
 def register_live_mic_routes(

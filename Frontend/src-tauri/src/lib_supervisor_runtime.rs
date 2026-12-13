@@ -55,8 +55,9 @@ impl TrayMicCommand {
 pub(crate) fn stop_live_recording_from_shell<R: Runtime>(
     app: &AppHandle<R>,
     owner: Option<uuid::Uuid>,
+    target: Option<dictation_target::DictationTarget>,
 ) -> Result<(), String> {
-    let body = owner.map(|id| json!({"expectedSessionId": id.to_string()}));
+    let body = dictation_target::overlay_stop_body(owner, target);
     TrayMicCommand::Stop.send_with_body(app, body.as_ref())
 }
 
@@ -1219,11 +1220,6 @@ fn handle_shortcut_id_event<R: Runtime>(
     let benchmark_callback_qpc = app
         .try_state::<BenchmarkHotkeyState>()
         .and_then(|state| state.callback_qpc_snapshot());
-    let target = if matches!(event_state, ShortcutState::Pressed) {
-        capture_target()
-    } else {
-        None
-    };
     let Some(action) = app
         .try_state::<DesktopHotkeyState>()
         .and_then(|state| state.action_for_event(shortcut_id, event_state, Instant::now()))
@@ -1231,6 +1227,13 @@ fn handle_shortcut_id_event<R: Runtime>(
         return;
     };
     let path = action.path;
+    // This includes an accepted push-to-talk release. Capture synchronously,
+    // before the HTTP worker, without sampling unrelated key releases.
+    let target = if path == MEETING_HOTKEY_BACKEND_PATH {
+        None
+    } else {
+        capture_target()
+    };
     let benchmark_marker = if should_attach_benchmark_hotkey_marker(path, false) {
         match app.try_state::<BenchmarkHotkeyState>().map(|state| {
             state.capture_callback_marker(
@@ -1340,9 +1343,8 @@ fn handle_shortcut_id_event<R: Runtime>(
             None
         };
         // Explicit benchmark activations retain their own closed schema.
-        let request_body = action.request_body(
-            benchmark_body.or_else(|| dictation_target::start_body(path, target)),
-        );
+        let request_body = action
+            .request_body(benchmark_body.or_else(|| dictation_target::gesture_body(path, target)));
 
         // Fast path: when the managed backend is already healthy and alive,
         // skip the synchronous GET /api/health roundtrip and post directly.
