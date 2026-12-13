@@ -13,6 +13,7 @@ from uuid import uuid4
 from src.api.file_transcription_routes import FileUploadPlan
 from src.api.upload_policy import file_upload_limits
 from src.audio_prepare import PreparedProviderAudio
+from src.core.error_diagnostics import exception_diagnostics
 from src.core.error_taxonomy import ErrorCategory, classify_error_message
 from src.core.provider_errors import ProviderTransportError
 from src.data.job_store import JobType
@@ -1313,7 +1314,7 @@ class _WebApiFileMediaMixin:
 
         rec.status = "failed"
         rec.step = "Failed to save transcript" if storage else "Failed"
-        meta = {"error_type": type(exc).__name__}
+        meta = exception_diagnostics(exc)
         category = classify_error_message(str(exc))
         if storage:
             detail = str(exc) if youtube else "Failed to save transcript. Retry local completion."
@@ -1337,14 +1338,10 @@ class _WebApiFileMediaMixin:
             rec.append_final_text(f"[Error] {detail}")
             message = f"{label} transcription failed"
         else:
+            public_error = self._provider_user_error(exc, provider=provider)
+            detail = public_error.message
+            category = public_error.category
             message = f"{label} job failed"
-            if not youtube or isinstance(exc, ProviderTransportError):
-                public_error = self._provider_user_error(exc, provider=provider)
-                detail = public_error.message
-                category = public_error.category
-                message = f"{message}: {detail}"
-            else:
-                detail = str(exc)
             rec.append_final_text(f"[Error] {detail}")
             if isinstance(exc, ProviderTransportError):
                 meta.update(exc.diagnostic_metadata())
@@ -1361,7 +1358,7 @@ class _WebApiFileMediaMixin:
             milestone=True,
             outcome="timeout" if isinstance(exc, TimeoutError) else "failure",
             error_category=category.value,
-            meta=None if storage else meta,
+            meta=meta,
         )
 
     async def _finish_media_job(

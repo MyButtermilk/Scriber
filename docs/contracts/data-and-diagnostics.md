@@ -379,8 +379,10 @@
   completion bound to the original recording during overlapping finalization.
   The paste callback measures return from injection. A separate observer is
   required to measure when text actually appears in the target application.
-  Live Mic failures retain bounded exception types and code-only stack/cause
-  locations plus content-free native startup counters and durations. Keep this
+  Live Mic failures, terminal File and YouTube errors and unexpected Meeting
+  resume or recovery failures retain bounded exception types and code-only
+  stack/cause locations in the original failure event. Live Mic also records
+  content-free native startup counters and durations. Keep this
   metadata visible through the Debug Console projection; never include exception
   messages, frame locals, source lines, device identities, or absolute paths.
   Diagnostic collection is best effort and must not prevent failure delivery or

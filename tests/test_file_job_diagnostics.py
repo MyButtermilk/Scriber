@@ -45,9 +45,13 @@ async def test_file_failure_is_correlated_without_logging_or_publishing_raw_erro
     finally:
         logger.remove(sink)
     assert record.status == "failed"
-    failure = next(item for item in records if item["extra"].get("event") == "api.job.failed")
+    (failure,) = [item for item in records if item["extra"].get("event") == "api.job.failed"]
     assert failure["extra"]["transcript_id"] == record.id
     assert failure["extra"]["job_id"] == record.id
+    meta = failure["extra"]["meta"]
+    assert meta["error_type"] == error_type.__name__
+    assert any(frame.startswith("src.web_api_file_media:_run_file_transcription:") for frame in meta["error_stack"])
+    assert failure["exception"] is None
     public = repr([(item["message"], item["extra"], item["exception"]) for item in records]) + record.content_text()
     for private in ("PRIVATE_TRANSCRIPT", "PRIVATE_TOKEN", "SECRET", "PRIVATE_FILENAME"):
         assert private not in public
