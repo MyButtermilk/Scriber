@@ -322,10 +322,12 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
   visible,
   paused,
   sink,
+  signalRef,
 }: {
   visible: boolean;
   paused: boolean;
   sink: RefObject<MeetingLevelSink | null>;
+  signalRef: RefObject<HTMLSpanElement | null>;
 }) {
   const microphone = useRef<HTMLDivElement>(null);
   const system = useRef<HTMLDivElement>(null);
@@ -340,6 +342,7 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
       return;
     }
     const levels = createMeetingLevels();
+    const signal = signalRef.current;
     const started = performance.now();
     const track = (source: keyof typeof levels, bar: HTMLDivElement, show: (status: LevelStatus) => void) => {
       let width = 0;
@@ -347,7 +350,12 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
       return (now: number) => {
         const { status, percent } = readMeetingLevel(levels[source], now);
         const next = status === "waiting" && now - started >= LEVEL_STALE_MS ? "stale" : status;
-        if (width !== percent) bar.style.transform = `scaleX(${percent / 100})`;
+        if (width !== percent) {
+          bar.style.transform = `scaleX(${percent / 100})`;
+          if (!width || !percent) signal?.toggleAttribute(`data-${source}`, percent > 0);
+          if (percent) signal?.style.setProperty(`--${source}`, String(percent / 100));
+          else signal?.style.removeProperty(`--${source}`);
+        }
         if (previous !== next) show(next);
         width = percent;
         previous = next;
@@ -374,8 +382,12 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
     return () => {
       window.clearInterval(timer);
       sink.current = null;
+      signal?.style.removeProperty("--microphone");
+      signal?.style.removeProperty("--system");
+      signal?.removeAttribute("data-microphone");
+      signal?.removeAttribute("data-system");
     };
-  }, [paused, sink, visible]);
+  }, [paused, signalRef, sink, visible]);
   return (
     <div className="meeting-levels">
       <MeetingLevelMeter source="microphone" barRef={microphone} status={micStatus} paused={paused} />

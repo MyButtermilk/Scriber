@@ -35,7 +35,6 @@ import { isFailureOnlyContent } from "@/lib/request-errors";
 import { useOfflineHint } from "@/hooks/use-offline-hint";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import { formatDurationLikeYoutube } from "@/lib/duration";
-import { normalizeVisualizerBarCount } from "@/lib/visualizer-settings";
 import {
   serviceToTranscriptionModel,
   spokenLanguageOption,
@@ -198,10 +197,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     recordingState === "finalizing";
   const isMicCaptureActive =
     nativeCleanupPending || recordingState === "initializing" || recordingState === "recording";
-  const { updateLevel, canvasRef, haloRef } = useMicMeter(
-    isRecording,
-    normalizeVisualizerBarCount(settings?.visualizerBarCount),
-  );
+  const { updateLevel, ribbonRef, haloRef } = useMicMeter(isRecording);
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
   // Finishing, deleting or reconnecting must not let an older provider own the preview.
@@ -583,7 +579,20 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         action: t("Cancel next recording"),
         hint: t("Starts as soon as the microphone is ready"),
       };
-    if (isRecording) return { status: t("Listening"), action: t("Stop recording") };
+    const keys = hotkeyKeyLabels(settings?.hotkey || settings?.hotkeyRaw, t);
+    if (isRecording)
+      return {
+        status: t("Listening"),
+        action: t("Stop recording"),
+        hint: keys.length > 0 && (
+          <span className="recorder-shortcut">
+            <span>
+              {settings?.mode === "push_to_talk" ? t("Release in the target window") : t("Stop in the target window")}
+            </span>
+            <HotkeyKeycaps keys={keys} />
+          </span>
+        ),
+      };
     if (isPreparing)
       return {
         status: t("Preparing microphone"),
@@ -608,13 +617,12 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         hint: t("You can start your next recording now"),
       };
 
-    const keys = hotkeyKeyLabels(settings?.hotkey || settings?.hotkeyRaw, t);
     return {
       status: t("Ready"),
       action: t("Start recording"),
       hint: keys.length > 0 && (
         <span className="recorder-shortcut">
-          <span>{t("In the target window")}</span>
+          <span>{t("Keyboard shortcut")}</span>
           <span data-testid="live-mic-hotkey-hint">
             {settings?.mode === "push_to_talk" ? (
               <HotkeySentence template={t("Hold {{hotkey}}")} keys={keys} />
@@ -666,7 +674,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
             )}
           </div>
           <div className="recorder-switch">
-            <SoundRibbon />
+            <SoundRibbon ref={ribbonRef} label={isRecording ? t("Recording audio level") : undefined} />
             {meetingInUse ? (
               <Link href={meetingInUse.path} className="recorder-trigger">
                 <span className="recorder-disc">
@@ -701,21 +709,10 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           </div>
           {phase === "ready" && (
             <span id="dictation-insertion-tip" className="sr-only">
-              {t("Start here to copy the text. To insert it directly, use the shortcut in the target window.")}
+              {t("To insert the text, place the cursor in the destination field and stop dictation with the shortcut.")}
             </span>
           )}
-          <div className="recorder-hint">
-            {isRecording ? (
-              <canvas
-                ref={canvasRef}
-                className="h-8 w-full max-w-[224px]"
-                aria-label={t("Recording audio level")}
-                role="img"
-              />
-            ) : (
-              prompt.hint
-            )}
-          </div>
+          <div className="recorder-hint">{prompt.hint}</div>
         </div>
 
         <div className="recorder-document">

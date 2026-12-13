@@ -6117,11 +6117,20 @@ new Promise(resolve=>requestAnimationFrame(()=>{
     const label=disc.nextElementSibling.getBoundingClientRect();
     const centerError=Math.max(Math.abs(ring.width-ring.height), Math.abs(inner.width-inner.height),
       Math.abs(inner.x+inner.width/2-ring.x-ring.width/2), Math.abs(inner.y+inner.height/2-ring.y-ring.height/2));
-    resolve({centerError,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom});
+    const wave=document.querySelector('.recorder-ribbon[role="img"] g:last-child path');
+    const box=wave?.ownerSVGElement.getBBox();
+    resolve({centerError,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom,
+      curve:wave?.getAttribute('d'),margin:box && Math.min(box.y,160-box.y-box.height)});
 }))
 """)
             )
+        curves = {row.pop("curve", None) for row in readings}
+        if None in curves or len(curves) < 3:
+            raise RuntimeError("The Live Mic ribbon did not respond to the recording level")
+        if min(row["margin"] for row in readings) < 2:
+            raise RuntimeError("The recording ribbon extends beyond its viewBox")
         peak = max(readings, key=lambda row: row["ringRadius"])
+        peak["distinctCurves"] = len(curves)
         results[f"halo{width}"] = peak
         await picture(f"peak-{width}")
         if peak["centerError"] > 0.1 or peak["clearance"] < 2 or peak["ringRadius"] <= peak["radius"] + 16:
@@ -6149,8 +6158,15 @@ new Promise(resolve=>requestAnimationFrame(()=>{
                 && node.scrollHeight - node.clientHeight - node.scrollTop < 3};
         })()""",
         )
-        await peak_halo(390)
-        await peak_halo(1280)
+        await cdp.call(
+            "Emulation.setEmulatedMedia",
+            {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
+        )
+        try:
+            await peak_halo(390)
+            await peak_halo(1280)
+        finally:
+            await cdp.call("Emulation.setEmulatedMedia", {"features": []})
         await cdp.evaluate("document.querySelector('#live-dictation-text').scrollTop = 90")
         await check("reading", """({ok:document.body.innerText.includes('Jump to latest text')})""")
         await backend.broadcast_event(
@@ -11948,21 +11964,45 @@ async def exercise_cohere(
     }
 
 
+async def exercise_meeting_signal(cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float) -> None:
+    """Prove that the two traces in the meeting header follow their own input."""
+    for source, rms in (("microphone", 0.32), ("system", 0.08)):
+        await backend.broadcast_event(
+            {
+                "apiVersion": "1",
+                "type": "meeting_audio_level",
+                "meetingId": "example-live",
+                "source": source,
+                "rms": rms,
+            }
+        )
+    await wait_for_interaction_state(
+        cdp,
+        label="recording-signal",
+        timeout_sec=timeout_sec,
+        expression="""(() => {
+          const traces = document.querySelectorAll('.meeting-metadata .meeting-trace svg');
+          const [mic, system] = Array.from(traces, el=>el.getBoundingClientRect().height);
+          return {ok: mic > system && system > 10, mic, system};
+        })()""",
+    )
+
+
 async def inspect_layouts(
     cdp: CdpClient, args: argparse.Namespace, base_url: str, backend: FrontendSmokeBackend
 ) -> dict[str, Any]:
     """Reproduce responsive layouts with synthetic records in an isolated Chrome profile."""
     locale, theme = args.layout.split("-")
-    if args.accessibility:
-        features = [{"name": "prefers-reduced-motion", "value": "reduce"}]
-        if args.accessibility == "contrast":
-            features.extend(
-                [
-                    {"name": "forced-colors", "value": "active"},
-                    {"name": "prefers-color-scheme", "value": theme},
-                ]
-            )
-        await cdp.call("Emulation.setEmulatedMedia", {"features": features})
+    motion = "reduce" if args.accessibility else "no-preference"
+    features = [{"name": "prefers-reduced-motion", "value": motion}]
+    if args.accessibility == "contrast":
+        features.extend(
+            [
+                {"name": "forced-colors", "value": "active"},
+                {"name": "prefers-color-scheme", "value": theme},
+            ]
+        )
+    await cdp.call("Emulation.setEmulatedMedia", {"features": features})
     await cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
         {
@@ -12156,12 +12196,30 @@ async def inspect_layouts(
     matched: selected.length===1 && !!page && active.dataset.pageAccent===page.dataset.pageAccent
       && accent(page)===accent(active),
   };
+  const startPanel = document.querySelector('.recorder-console, .meeting-start-bar');
+  const panelColors = startPanel && getComputedStyle(startPanel);
+  const isLight = color => {
+    const rgb = color.match(/[\d.]+/g).map(Number);
+    return rgb[0]*0.21 + rgb[1]*0.72 + rgb[2]*0.07 > 128;
+  };
+  const startPanelTheme = panelColors && !matchMedia('(forced-colors: active)').matches && {
+    background: panelColors.backgroundColor,
+    text: panelColors.color,
+    flat: !startPanel.matches('.meeting-start-bar') || (
+      startPanel.querySelectorAll('.meeting-trace svg').length === 2 &&
+      [...startPanel.querySelectorAll('.meeting-trace svg')].every(el => el.getBoundingClientRect().height < 0.1)
+    ),
+    matched: isLight(panelColors.backgroundColor) !== root.classList.contains('dark')
+      && isLight(panelColors.color) === root.classList.contains('dark'),
+  };
   const halo = document.querySelector('.recorder-halo');
   let micRadii = null;
   if (halo && halo.getBoundingClientRect().width) {
     const ring = halo.getBoundingClientRect(), disc = halo.parentElement.getBoundingClientRect();
     const gaps = [disc.left-ring.left, disc.top-ring.top, ring.right-disc.right, ring.bottom-disc.bottom];
+    const idleLines = Array.from(document.querySelectorAll('.recorder-ribbon[aria-hidden="true"] path'));
     micRadii = {inner:disc.width/2,outer:ring.width/2,padding:gaps[0],
+      flat: idleLines.length > 0 && idleLines.every(line=>line.getBBox().height < 0.1),
       concentric: gaps.every(gap=>Math.abs(gap-gaps[0])<0.1) && ring.height===ring.width && disc.height===disc.width
         && getComputedStyle(halo).borderRadius==='50%' && getComputedStyle(halo.parentElement).borderRadius==='50%'};
   }
@@ -12240,7 +12298,7 @@ async def inspect_layouts(
     sticky: document.querySelector('[data-testid="meeting-detail-actions"]').offsetHeight,
   };
   return {
-    palette, micRadii, languageMargins, appearance, nestedCorners, cornerErrors, liveTranscript,
+    palette, micRadii, startPanelTheme, languageMargins, appearance, nestedCorners, cornerErrors, liveTranscript,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -12261,6 +12319,7 @@ async def inspect_layouts(
             state["ok"] = (
                 state["width"] == width
                 and state["theme"] == theme
+                and (not (panel := state["startPanelTheme"]) or (panel["matched"] and panel["flat"]))
                 and state["locale"] == locale
                 and state["overflow"] <= 2
                 and not state["clipped"]
@@ -12344,9 +12403,12 @@ async def inspect_layouts(
                 state["ok"] = (
                     state["ok"]
                     and radii["concentric"]
+                    and radii["flat"]
                     and radii["padding"] == 16
                     and radii["inner"] + radii["padding"] == radii["outer"]
                 )
+            if route == "/meetings/example-live" and not args.accessibility:
+                await exercise_meeting_signal(cdp, backend, args.page_timeout_sec)
             state["screenshot"] = await capture_page_screenshot(
                 cdp,
                 output_dir=output,

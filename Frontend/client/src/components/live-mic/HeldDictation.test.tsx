@@ -99,7 +99,7 @@ it.each(["target_changed", "target_unavailable", "method_unsupported", "clipboar
 it("asks to inspect an uncertain paste first and never inserts twice", () => {
   const { route } = mount();
   emit("insertion_unconfirmed");
-  expect(bar()).toHaveTextContent(/Check the original window/);
+  expect(bar()).toHaveTextContent(/Check the target window/);
   expect(screen.queryByRole("button", { name: "Copy dictation" })).toBeNull();
   fireEvent.click(screen.getByRole("link", { name: "Review dictation" }));
   expect(route.history.at(-1)).toBe("/transcript/" + id);

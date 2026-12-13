@@ -653,7 +653,7 @@ export const settingsTranslations = {
   "Energy wave": "Energiewelle",
   "Visualizer bars": "Anzahl der Balken",
   "Current count: {{count}}": "Aktuell {{count}}",
-  "Controls Live Mic and the classic bar overlay.": "Gilt für das Live-Mikrofon und die Balkenanzeige.",
+  "Applies to the classic bar overlay.": "Gilt für die klassische Balkenanzeige.",
   "Transcript context": "Transkriptkontext",
   "Give providers and summaries the domain terms and summary behavior they need.":
     "Stelle Anbietern und Zusammenfassungen die benötigten Fachbegriffe und Vorgaben bereit.",

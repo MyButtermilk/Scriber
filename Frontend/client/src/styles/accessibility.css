@@ -108,13 +108,16 @@
   .recorder-status::before {
     background: CanvasText;
   }
-  .recorder-ribbon,
-  .recorder-halo,
+  .meeting-signal,
+  .recorder-ribbon[aria-hidden="true"],
   .segmented-control::before {
     display: none;
   }
   .meetings-page .meeting-start-bar {
     background: Canvas;
     border-bottom: 1px solid CanvasText;
+  }
+  .recorder-ribbon g {
+    stroke: CanvasText;
   }
 }

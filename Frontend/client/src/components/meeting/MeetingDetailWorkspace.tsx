@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import {
   AlertTriangle,
   Check,
@@ -19,6 +20,7 @@ import { useInlineMeetingControls } from "@/contexts/MeetingControlsContext";
 import { AudioPlayer } from "@/components/audio-player";
 import { apiUrl } from "@/lib/backend";
 import { MeetingTitle } from "./MeetingTitle";
+import { MeetingSignal } from "./MeetingSignal";
 import { meetingExportFolderName } from "@/lib/meeting-export";
 import { localizeMeetingErrorMessage } from "@/lib/meeting-error-message";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
@@ -77,6 +79,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     seekCitation,
   } = ctrl;
 
+  const signalRef = useRef<HTMLSpanElement>(null);
   useInlineMeetingControls(detail && OPEN_STATES.has(detail.state) ? detail.id : undefined);
   if (!detail) return null;
   const capturing = detail.state === "recording" || detail.state === "paused";
@@ -108,6 +111,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             >
               {formatMoment(detail.startedAt || detail.createdAt, formatDate)}
             </time>
+            {capturing && <MeetingSignal ref={signalRef} />}
           </div>
         </div>
         <div
@@ -317,6 +321,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             paused={captureClock.paused}
             visible={ctrl.visible}
             sink={ctrl.levelSink}
+            signalRef={signalRef}
           />
           <MeetingCheckpointStatus
             {...captureClock}

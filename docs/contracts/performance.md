@@ -84,11 +84,11 @@ Already implemented and should not be regressed:
 - Live Mic interim text, elapsed time, status and warnings stay inside the
   memoized `LiveMicStage`; history query, search and cards stay in the page.
   The stage receives only the history refresh callback for a finished session.
-  The command palette and recorder share the settings cache. Read the meter
-  bar count from this snapshot without starting a second settings request or
-  opening an audio device. The static ribbon indicates no microphone level.
-  Only the recording canvas and halo receive live input. Coalesce samples,
-  use one canvas fill per draw, and stop scheduling frames after decay.
+  The command palette and recorder share the settings cache. Live Mic uses
+  the existing session's level events to animate the idle SVG curves and
+  halo without opening a device, measuring layout or re-rendering the page.
+  Stop scheduling frames after decay, on hide and on stop. Reduced motion
+  uses halo opacity only. The bar count belongs to the classic overlay.
   Manual transcript scrolling pauses following until the user returns to
   the bottom, jumps to the latest text, or starts a new recording.
 - The Meetings page owns each note queue, pagehide flush and autosave delay
@@ -159,7 +159,9 @@ Already implemented and should not be regressed:
   and body together. Short reads, terminal packets and partial writes must
   preserve all samples or surface a capture error.
 - Subscribe visible Meeting meters to bounded samples and the compact
-  recording indicator to activity only. Hidden pages can suspend meter
+  recording indicator to activity only. The two Meeting traces share the
+  existing microphone and system meter samples. Start flat and settle to
+  rest on pause, missing samples or silence. Hidden pages can suspend meter
   events, playback indexing and UI updates. Reconcile transcript and state
   changes on return. Never apply the UI sample rate to recorded or live PCM.
 - Long Meeting analysis is chunk-budgeted, concurrency-limited, hierarchically
