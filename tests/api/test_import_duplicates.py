@@ -727,6 +727,66 @@ async def test_enqueuing_failure_releases_the_key_and_unowned_workspace(backend,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("submit", [_upload, _video])
+@pytest.mark.parametrize("raises", [False, True])
+async def test_failed_rollback_is_reconciled_without_restart(backend, monkeypatch, submit, raises):
+    async with backend() as (client, ctl):
+        with monkeypatch.context() as failed:
+            failed.setattr(ctl._job_store, "enqueue", Mock(side_effect=OSError("queue unavailable")))
+            delete = Mock(side_effect=OSError("busy")) if raises else Mock(return_value=False)
+            failed.setattr(database, "delete_transcript", delete)
+            assert (await submit(client)).status == 500
+        assert not ctl._job_store.list_pending()
+        (orphan,) = database.load_transcript_metadata_page(include_incomplete=True)["items"]
+        assert ctl._retry_scheduler.due_monotonic is not None
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(ctl._job_store, "get_by_transcript_id", Mock(side_effect=OSError("busy")))
+            await ctl.resume_pending_jobs()
+        assert database.transcript_exists_or_raise(orphan["id"])
+        await ctl.resume_pending_jobs()
+        assert not database.transcript_exists_or_raise(orphan["id"])
+        assert (await submit(client)).status == 200
+        assert len(ctl._job_store.list_pending()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submit", [_upload, _video])
+async def test_lost_parent_write_response_is_rolled_back_before_enqueue(backend, monkeypatch, submit):
+    async with backend() as (client, ctl):
+        save = database.save_transcript
+
+        def commit_then_fail(*args, **kwargs):
+            save(*args, **kwargs)
+            raise OSError("acknowledgement lost")
+
+        with monkeypatch.context() as failed:
+            failed.setattr(database, "save_transcript", commit_then_fail)
+            failed.setattr(web_api, "_TRANSCRIPT_PERSIST_RETRY_DELAYS", (0,))
+            assert (await submit(client)).status == 500
+        assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 0
+        assert not ctl._job_store.list_pending()
+        assert (await submit(client)).status == 200
+
+
+@pytest.mark.asyncio
+async def test_deferred_rollback_keeps_a_job_found_at_reconciliation(backend, monkeypatch):
+    async with backend() as (client, ctl):
+        with monkeypatch.context() as failed:
+            failed.setattr(ctl._job_store, "enqueue", Mock(side_effect=OSError("queue unavailable")))
+            failed.setattr(database, "delete_transcript", Mock(return_value=False))
+            assert (await _video(client)).status == 500
+        (orphan,) = database.load_transcript_metadata_page(include_incomplete=True)["items"]
+        key = orphan["id"]
+        assert key in ctl._startup_orphan_admissions
+        ctl._job_store.enqueue(transcript_id=key, job_type="youtube", job_id=key, payload={"url": _URL})
+        await ctl._sweep_startup_background_admission_orphans(discover=False)
+        assert key not in ctl._startup_orphan_admissions
+        assert database.transcript_exists_or_raise(key)
+        assert (await _video(client)).status == 409
+        assert len(ctl._job_store.list_pending()) == 1
+
+
+@pytest.mark.asyncio
 async def test_terminal_failure_or_cancel_before_parent_projection_is_not_offered(backend):
     async with backend() as (client, ctl):
         first = await _video(client)

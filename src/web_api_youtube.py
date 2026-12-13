@@ -18,10 +18,10 @@ from src.core.provider_audio_formats import (
     resolve_batch_provider_audio_capabilities,
     select_audio_input_format,
 )
-from src.data.import_identity import ImportSource, youtube_key
+from src.data.import_identity import DuplicateCheckUnavailable, DuplicateImport, ImportSource, youtube_key
 from src.data.job_store import JobType
 from src.provider_transcript import azure_mai_used_text_fallback, has_speaker_evidence, normalize_provider_segments
-from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.runtime.cancellation import await_with_delayed_cancellation
 from src.speaker_diarization import DiarizationIneligibleError, format_speaker_transcript
 from src.transcript_artifacts import (
     FrozenTranscriptionRoute,
@@ -147,11 +147,11 @@ class _WebApiYoutubeMixin:
                 if source is not None
                 else self._ensure_artifact_transcript_row(rec)
             )
-            _, parent_cancel = await await_with_delayed_cancellation(parent)
-            if parent_cancel is not None:
-                await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
-                raise parent_cancel
             try:
+                # The parent write can fail after commit, before enqueue begins.
+                _, parent_cancel = await await_with_delayed_cancellation(parent)
+                if parent_cancel is not None:
+                    raise parent_cancel
                 await self._enqueue_background_job_async(
                     rec,
                     job_type=JobType.YOUTUBE,
@@ -170,6 +170,9 @@ class _WebApiYoutubeMixin:
                         ),
                     },
                 )
+            except DuplicateImport, DuplicateCheckUnavailable:
+                # The duplicate guard rejected this insert before any write.
+                raise
             except BaseException:
                 job_id = self._job_ids_by_transcript.get(rec.id)
                 commit_confirmed = bool(job_id and self._uncertain_job_commits.get(rec.id) != job_id)
@@ -179,7 +182,7 @@ class _WebApiYoutubeMixin:
                     self._add_to_history(rec)
                     request_reconciliation("uncertain enqueue commit")
                 else:
-                    await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
+                    await self._rollback_unqueued_parent(rec)
                 raise
 
             if self._uncertain_job_commits.get(rec.id) == self._job_ids_by_transcript.get(rec.id):

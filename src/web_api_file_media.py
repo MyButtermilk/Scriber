@@ -897,15 +897,8 @@ class _WebApiFileMediaMixin:
 
         async def release_unenqueued_source() -> None:
             await self._cleanup_owned_file_source(file_path, reason="enqueue_failed")
-            if rec is None:
-                return
-            try:
-                await to_thread_cancellation_barrier(_wa().db.delete_transcript, rec.id)
-            except Exception:
-                _wa().logger.exception(
-                    "Failed to remove transcript parent for unqueued file job {}",
-                    rec.id,
-                )
+            if rec is not None:
+                await self._rollback_unqueued_parent(rec)
 
         try:
             if not file_path.exists():

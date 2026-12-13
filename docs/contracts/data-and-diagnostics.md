@@ -276,6 +276,10 @@
   enqueue commit keeps the source and is adopted; a confirmed miss cleans every
   admission projection; an unreadable exact state keeps the source, parent,
   mapping, and retry marker while excluding that row from ordinary pending scans.
+  If removal of a provisional File or YouTube parent cannot be confirmed,
+  schedule the exact record for another check in the normal resume lane.
+  Retain it when the job store is unavailable. Never expire a provisional
+  row by age, since another controller may still be committing its job.
   Never reselect a provider between upload admission and execution. YouTube has
   no local source at enqueue, but the same post-commit cancellation boundary must
   finish mapping, history publication, artifact-parent persistence, and
