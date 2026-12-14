@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 RUNTIME_CONTRACT_NAME = "scriber-frozen-python-runtime"
-RUNTIME_CONTRACT_REVISION = 12
+RUNTIME_CONTRACT_REVISION = 13
 APPLICATION_LAYER_SCHEMA_VERSION = 1
 RUNTIME_LAYER_SCHEMA_VERSION = 1
 APPLICATION_ENTRY_POINT = "src.backend_worker:main"
@@ -48,6 +48,7 @@ RUNTIME_REQUIRED_IMPORTS: tuple[tuple[str, str], ...] = (
     ("pipecat.processors.frame_processor", "Pipecat frame processor runtime"),
     ("pipecat.services.ai_service", "Pipecat AI service runtime"),
     ("pipecat.services.settings", "Pipecat STT settings runtime"),
+    ("pipecat.services.stt_latency", "Pipecat STT latency defaults for Azure MAI and local ONNX"),
     ("pipecat.services.stt_service", "Pipecat STT base runtime"),
     ("pipecat.transcriptions.language", "Pipecat transcription language runtime"),
     ("pipecat.transports.base_input", "Pipecat audio input transport runtime"),

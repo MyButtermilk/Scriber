@@ -806,6 +806,9 @@ scripts\project-python.cmd scripts\smoke_diarization_worker_resource.py `
   flags. This context is local to the Podcast client, with no process-wide SSL
   monkey patch. Dependency changes must remain identical in the release and
   test constraint files so an older cached runtime cannot omit the package.
+- Runtime contract revision 13 checks the direct import of
+  `pipecat.services.stt_latency` used by Azure MAI and local ONNX in both
+  the development environment and the frozen Windows runtime.
 - Runtime contract revision 12 declares the existing pinned `soxr` dependency
   for Cohere's streaming resampler. The runtime probe converts one second of
   generated silence from 48 to 16 kHz and checks the bundled `nemo128` feature
