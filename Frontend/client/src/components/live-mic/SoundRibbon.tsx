@@ -38,7 +38,9 @@ export const SoundRibbon = memo(function SoundRibbon({ label }: { label?: string
           <stop offset="1" stopColor="var(--ribbon-edge)" />
         </linearGradient>
       </defs>
-      <path d="M0 75H400M0 80H400M0 85H400" stroke="currentColor" strokeWidth=".8" />
+      {[75, 80, 85].map((y) => (
+        <path key={y} className="recorder-guide" d={`M0 ${y}H400`} stroke="currentColor" strokeWidth=".8" />
+      ))}
       <g stroke="currentColor" strokeWidth=".8">
         {back.map((d, i) => (
           <path key={i} d={d} opacity={0.06 + i * 0.04} />

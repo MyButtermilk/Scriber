@@ -6131,7 +6131,16 @@ new Promise(resolve=>requestAnimationFrame(()=>{
     const crest=document.querySelector('.voice-contours .voice-crest');
     const box=wave?.ownerSVGElement.getBoundingClientRect();
     const fan=wave?.getBoundingClientRect();
-    resolve({centerError,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom,
+    const poses=Array.from(document.querySelectorAll('.recorder-art svg path'), path=>{
+      const {a,b,c,d,e,f}=path.getCTM();
+      return [a,b,c,d,e,f].join(',');
+    });
+    const bounds=crest.ownerSVGElement.getBoundingClientRect();
+    const outlineMargin=Math.min(...Array.from(document.querySelectorAll('.voice-outlines path'), path=>{
+      const {top,bottom}=path.getBoundingClientRect();
+      return Math.min(top-bounds.top,bounds.bottom-bottom);
+    }));
+    resolve({centerError,poses,outlineMargin,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom,
       lift:crest?.getCTM()?.b ?? 0, opacity:getComputedStyle(crest.ownerSVGElement).opacity,
       curve:wave && getComputedStyle(wave).transform,margin:box && Math.min(fan.top-box.top,box.bottom-fan.bottom)});
 }))
@@ -6140,14 +6149,22 @@ new Promise(resolve=>requestAnimationFrame(()=>{
         curves = {row.pop("curve", None) for row in readings}
         if None in curves or len(curves) < 3:
             raise RuntimeError("The Live Mic ribbon did not respond to the recording level")
+        # Inspect the actual path matrices, including inherited group transforms.
+        poses = list(zip(*(row.pop("poses") for row in readings), strict=True))
+        still = [i for i, frames in enumerate(poses) if len(set(frames)) < 3]
+        if not poses or still:
+            raise RuntimeError(f"Static paths in the Live Mic artwork at {width}px: {still}")
         if min(row["margin"] for row in readings) < 2:
             raise RuntimeError("The recording ribbon extends beyond its viewBox")
+        if min(row["outlineMargin"] for row in readings) < 1:
+            raise RuntimeError("The Live Mic outlines extend beyond the artwork")
         if not any(row["lift"] > 0 for row in readings):
             raise RuntimeError("The Live Mic illustration did not respond to speech")
         if any(row["opacity"] != "1" for row in readings):
             raise RuntimeError("The coloured Live Mic contours faded out during recording")
         peak = max(readings, key=lambda row: row["ringRadius"])
         peak["distinctCurves"] = len(curves)
+        peak["movingPaths"] = len(poses)
         results[f"halo{width}"] = peak
         await picture(f"peak-{width}")
         if peak["centerError"] > 0.1 or peak["clearance"] < 2 or peak["ringRadius"] <= peak["radius"] + 16:
@@ -10471,11 +10488,65 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             samples.append(state)
         return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
 
+    async def recorder_geometry(width: int) -> dict[str, Any]:
+        # A long provider name can add a line when the settings return after Stop.
+        session = f"geometry-{width}"
+        content = "First line\n" + "More speech. " * 90
+
+        async def measure(phase: str) -> dict[str, Any]:
+            return await wait_for_interaction_state(
+                cdp,
+                label=f"recorder-{width}-{phase}",
+                timeout_sec=args.page_timeout_sec,
+                expression=f"""(() => {{
+                    const card = document.querySelector('.recorder');
+                    const rect = card.getBoundingClientRect();
+                    const disc = card.querySelector('.recorder-disc')?.getBoundingClientRect();
+                    const model = card.querySelector('.recorder-pref-full');
+                    const preview = card.querySelector('.recorder-text');
+                    const ok = disc && card.dataset.phase === '{phase}' && (card.dataset.phase === 'recording'
+                      ? !model : model?.textContent.includes('Microsoft MAI'));
+                    return {{ok, height:rect.height, buttonY:disc?.top-rect.top,
+                      wrapped:model && model.offsetHeight > 1.5 * parseFloat(getComputedStyle(model).lineHeight),
+                      scrollable:preview.scrollHeight > preview.clientHeight, previewHeight:preview.clientHeight}};
+                }})()""",
+            )
+
+        before = await measure("ready")
+        await backend.broadcast_event(
+            dict(
+                backend.live_mic_state,
+                sessionId=session,
+                listening=True,
+                recordingState="recording",
+                status="Listening",
+                current={"id": session, "content": content},
+            )
+        )
+        active = await measure("recording")
+        await backend.broadcast_event(
+            {
+                "apiVersion": "1",
+                "type": "session_finished",
+                "sessionId": session,
+                "session": {"id": session, "status": "completed", "content": content},
+            }
+        )
+        await backend.broadcast_event(backend.live_mic_state)
+        after = await measure("ready")
+        stable = all(abs(before[k] - sample[k]) < 0.5 for k in ("height", "buttonY") for sample in (active, after))
+        wrapped = locale != "de" or width != 1160 or after["wrapped"]
+        ok = stable and wrapped and active["scrollable"] and after["scrollable"]
+        return {"ok": ok, "idle": before, "recording": active, "finished": after}
+
     # Only the desktop shell renders the draggable title bar. Its left edge
     # must follow the actual navigation rail, including when zoom hides it.
+    original_settings = backend.settings
+    backend.settings = dict(original_settings, defaultSttService="azure_mai", language="de")
     for width, route, ready in (
         (1280, "/meetings", ".meeting-start-bar"),
         (1280, "/", ".recorder-console"),
+        (1160, "/", ".recorder-console"),
         (960, "/", ".recorder-console"),
         (390, "/", ".recorder-console"),
     ):
@@ -10503,7 +10574,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
 })()
 """)
         state["ok"] = (
-            state["sidebar"] == {1280: 222, 960: 72, 390: 0}[width]
+            state["sidebar"] == {1280: 222, 1160: 222, 960: 72, 390: 0}[width]
             and state["aligned"]
             and state["draggable"]
             and state["matchesPage"]
@@ -10515,7 +10586,11 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             label=f"titlebar-{route.strip('/') or 'live'}-{width}-{args.layout}",
             reset_scroll=False,
         )
+        if route == "/":
+            state["recorder"] = await recorder_geometry(width)
+            state["ok"] = state["ok"] and state["recorder"]["ok"]
         samples.append({"route": route, "width": width, **state})
+    backend.settings = original_settings
 
     async def tray_view(name: str, count: int) -> None:
         await move_pointer(1, 1)
@@ -12066,18 +12141,46 @@ async def exercise_cohere(
 
 
 async def exercise_meeting_signal(cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float) -> None:
-    """Prove that the two traces and colored folds follow their own inputs."""
+    """Each input must move the entire weave while the traces stay independent."""
     assert backend.meeting is not None
-    for source, rms in (("microphone", 0.32), ("system", 0.08)):
+    meeting_id = backend.meeting["id"]
+
+    async def level(source: str, rms: float) -> None:
         await backend.broadcast_event(
             {
                 "apiVersion": "1",
                 "type": "meeting_audio_level",
-                "meetingId": backend.meeting["id"],
+                "meetingId": meeting_id,
                 "source": source,
                 "rms": rms,
             }
         )
+
+    # A previous viewport may still be displaying the two-channel sample.
+    await level("system", 0)
+    for source in ("microphone", "system"):
+        for active in (True, False):
+            await level(source, 0.32 if active else 0)
+            await wait_for_interaction_state(
+                cdp,
+                label=f"weave-{source}-{'active' if active else 'rest'}",
+                timeout_sec=timeout_sec,
+                expression=f"""(() => {{
+                  const weave = document.querySelector('.meetings-page .meeting-weave');
+                  const layers = weave.querySelectorAll('path[class], g[class]');
+                  const moving = Array.from(layers).filter(el => {{
+                    const transform = getComputedStyle(el).transform;
+                    return transform !== 'none' && !new DOMMatrix(transform).isIdentity;
+                  }}).length;
+                  const traces = document.querySelectorAll('.meetings-page .meeting-trace svg');
+                  const heights = Array.from(traces, el => el.getBoundingClientRect().height);
+                  const channel = {0 if source == "microphone" else 1};
+                  return {{ok: layers.length === 5 && moving === {5 if active else 0}
+                    && heights[channel] {"> 10" if active else "=== 0"} && heights[1-channel] === 0, moving, heights}};
+                }})()""",
+            )
+    await level("microphone", 0.32)
+    await level("system", 0.08)
     await wait_for_interaction_state(
         cdp,
         label="recording-signal",

@@ -50,8 +50,14 @@ export const VoiceContours = memo(function VoiceContours() {
         </linearGradient>
       </defs>
       <g stroke="currentColor" strokeWidth=".7">
-        <path d="M-15 119C44 121 51 8 104 31S125 82 176 91M-20 100C52 102 70 -13 129 30S152 82 182 92" />
-        <path d="M227 92C295 57 319 176 419 141M236 92C322 85 316 190 423 153" />
+        <g className="voice-outlines">
+          <path d="M-15 119C44 121 51 8 104 31S125 82 176 91" />
+          <path d="M-20 100C52 102 70 -13 129 30S152 82 182 92" />
+        </g>
+        <g className="voice-outlines voice-outlines--right">
+          <path d="M227 92C295 57 319 176 419 141" />
+          <path d="M236 92C322 85 316 190 423 153" />
+        </g>
       </g>
       {["", "rotate(180 200 90)"].map((transform) => (
         <g key={transform} transform={transform} color="#fff4c9">

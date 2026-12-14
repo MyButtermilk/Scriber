@@ -91,28 +91,50 @@
   height: 100%;
   transform: scaleY(var(--amplitude));
 }
-.meeting-signal:is([data-microphone], [data-system]) .meeting-trace::before {
-  opacity: 0;
-}
 @media (prefers-reduced-motion: no-preference) {
+  .meeting-weave {
+    /* A single voice moves the whole weave. The matching fold leads. */
+    --strength: max(var(--microphone, 0), var(--system, 0));
+    --blue-lift: calc((var(--strength) + var(--microphone, 0)) * 0.5);
+    --teal-lift: calc((var(--strength) + var(--system, 0)) * 0.5);
+    --sway: calc(var(--strength) * var(--meeting-drift, 0));
+  }
+  .meeting-trace::before {
+    transition: opacity 165ms ease-out;
+  }
+  .meeting-signal:is([data-microphone], [data-system]) .meeting-trace::before {
+    opacity: 0;
+  }
+  .meeting-thread--microphone,
+  .meeting-thread--system,
   .meeting-fold--microphone,
   .meeting-fold--system,
   .meeting-reply,
   .meeting-trace svg {
+    transform-origin: center;
     transition: transform var(--signal-transition, 165ms) ease-out;
+  }
+  .meeting-thread--microphone {
+    transform: translateX(calc(var(--sway) * -4%)) rotate(calc(var(--blue-lift) * -3deg + var(--sway) * 2deg));
+  }
+  .meeting-thread--system {
+    transform: translateX(calc(var(--sway) * 4%)) rotate(calc(var(--teal-lift) * 3deg - var(--sway) * 2deg));
   }
   .meeting-fold--microphone {
     transform-origin: 40% 50%;
-    transform: translateY(calc(var(--microphone, 0) * -5%)) rotate(calc(var(--microphone, 0) * -6deg));
+    transform: translateX(calc(var(--sway) * 4%)) rotate(calc(var(--blue-lift) * -5deg))
+      scaleY(calc(1 + var(--blue-lift) * 0.17));
   }
   .meeting-fold--system {
     transform-origin: 60% 50%;
-    transform: translateY(calc(var(--system, 0) * 5%)) rotate(calc(var(--system, 0) * 6deg));
+    transform: translateX(calc(var(--sway) * -4%)) rotate(calc(var(--teal-lift) * 5deg))
+      scaleY(calc(1 + var(--teal-lift) * 0.17));
   }
   .meeting-reply {
     transform-origin: 60% 50%;
-    transform: rotate(calc((var(--microphone, 0) - var(--system, 0)) * 6deg));
-    transition-duration: var(--signal-transition, 280ms);
+    transform: translateY(calc(var(--strength) * -5% + var(--sway) * 4%))
+      rotate(calc((var(--microphone, 0) - var(--system, 0)) * 5deg));
+    transition-duration: var(--signal-transition, 220ms);
   }
 }
 @media (prefers-reduced-motion: reduce) {

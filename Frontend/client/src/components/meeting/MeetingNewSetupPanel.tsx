@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef } from "react";
 import { AlertTriangle, ArrowRight, Circle, MonitorSpeaker, ShieldCheck } from "lucide-react";
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
-import { LEVEL_HOLD_MS, levelPercent, paintMeetingSignal } from "./meeting-audio";
+import { useMediaQuery } from "@/hooks/use-media-query";
+import { LEVEL_HOLD_MS, levelPercent, paintMeetingDrift, paintMeetingSignal } from "./meeting-audio";
 import { useMeetingVisibility } from "./useMeetingVisibility";
 import { MeetingAudioSetup } from "./MeetingAudioSetup";
 import { MeetingSignal } from "./MeetingSignal";
@@ -18,6 +19,7 @@ import type { MeetingsController } from "./useMeetingsController";
 function OverviewSignal({ meetingId }: { meetingId: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   const visible = useMeetingVisibility(true);
+  const reduced = useMediaQuery("(prefers-reduced-motion: reduce)");
   const expiry = useRef({ microphone: 0, system: 0 });
   useSharedWebSocket(
     (event) => {
@@ -28,6 +30,7 @@ function OverviewSignal({ meetingId }: { meetingId: string }) {
       paintMeetingSignal(ref.current, source, percent);
       window.clearTimeout(expiry.current[source]);
       if (percent) {
+        if (!reduced) paintMeetingDrift(ref.current, performance.now());
         expiry.current[source] = window.setTimeout(() => paintMeetingSignal(ref.current, source, 0), LEVEL_HOLD_MS);
       }
     },

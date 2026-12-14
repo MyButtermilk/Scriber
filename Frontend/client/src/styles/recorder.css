@@ -142,6 +142,8 @@
   .voice-crest,
   .voice-fold,
   .voice-echo,
+  .voice-outlines path,
+  .recorder-guide,
   .recorder-ribbon g,
   .recorder-halo {
     transition: transform var(--meter-response, 170ms) var(--ease-smooth-out);
@@ -159,6 +161,28 @@
   }
   .voice-echo {
     transform: rotate(calc(var(--voice-lift) * -2.5deg - var(--voice-drift) * 1.5deg));
+  }
+  /* The fine outlines pivot at the rim on their own side of the microphone. */
+  .voice-outlines path {
+    transform-origin: 169px 90px;
+    transform: rotate(calc(var(--voice-lift) * 4deg + var(--voice-drift) * 3deg));
+  }
+  .voice-outlines--right path {
+    transform-origin: 231px 90px;
+  }
+  .voice-outlines path:last-child {
+    transform: rotate(calc(var(--voice-lift) * 2deg - var(--voice-drift) * 1.6deg))
+      scaleX(calc(1 + var(--voice-lift) * 0.06));
+  }
+  .recorder-guide {
+    transform-origin: 50% 50%;
+    transform: rotate(calc(var(--voice-lift) * 3deg + var(--voice-drift) * 2deg));
+  }
+  .recorder-guide:nth-of-type(2) {
+    transform: rotate(calc(var(--voice-lift) * -1deg - var(--voice-drift) * 2deg));
+  }
+  .recorder-guide:nth-of-type(3) {
+    transform: rotate(calc(var(--voice-lift) * -4deg + var(--voice-drift) * 1.5deg));
   }
   .recorder-ribbon g {
     transform: translateX(calc(var(--voice-drift) * 10px)) scaleY(var(--voice-lift));
@@ -263,11 +287,12 @@
 
 .recorder-hint {
   display: grid;
-  min-height: 34px;
+  /* The stop hint can wrap above the keys even when the idle hint fits. */
+  min-height: 44px;
   width: 100%;
   place-items: center;
   margin-bottom: auto;
-  padding: 0 1rem 1.125rem;
+  padding: 0 1rem 0.5rem;
   box-sizing: content-box;
   max-width: calc(100% - 2rem);
   text-align: center;
@@ -281,7 +306,8 @@
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 0.375rem 0.625rem;
+  gap: 0.125rem 0.625rem;
+  line-height: 1.35;
 }
 
 .hotkey-keycaps {
@@ -317,7 +343,10 @@
 }
 
 .recorder-text {
-  min-height: 92px;
+  /* Let the console size the row. A wrapped preference takes space from the
+     scrollable preview, which always keeps at least two lines plus padding. */
+  contain: size;
+  min-height: calc(2lh + 0.5rem);
   max-height: 180px;
   width: 100%;
   min-width: 0;
@@ -594,13 +623,10 @@ body:has(.active-dictation) .toast-viewport {
   }
 
   .recorder-document {
-    min-height: 192px;
+    /* Stacked layout has no adjacent console to reserve room for settings. */
+    min-height: 14rem;
     gap: 0.375rem;
     padding: 0.75rem 1rem;
-  }
-
-  .recorder-text {
-    min-height: 66px;
   }
 }
 
@@ -620,6 +646,11 @@ body:has(.active-dictation) .toast-viewport {
 }
 
 @container document (max-width: 20rem) {
+  .recorder-document h2 {
+    font-size: 1rem;
+    line-height: 1.2;
+  }
+
   .recorder-document h2 svg {
     display: none;
   }
