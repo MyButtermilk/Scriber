@@ -2194,7 +2194,7 @@ async def test_settings_round_trip_meeting_pipeline_preferences(monkeypatch, tmp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("always_on", [True, False])
-async def test_webcam_idle_policy_releases_mic_and_allows_switch_to_headset(monkeypatch, tmp_path, always_on):
+async def test_webcam_idle_policy_follows_always_on_and_allows_switch_to_headset(monkeypatch, tmp_path, always_on):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
     monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", False)
@@ -2214,15 +2214,17 @@ async def test_webcam_idle_policy_releases_mic_and_allows_switch_to_headset(monk
     manager.update_input_devices([{"deviceId": "Mikrofon (Insta360 Link)"}, {"deviceId": "USB Headset"}])
     monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", always_on)
     try:
-        assert not await ctl._sync_idle_mic_prewarm_after_settings()
+        assert await ctl._sync_idle_mic_prewarm_after_settings() is always_on
         await ctl._pause_idle_mic_prewarm_for_capture()
         ctl._resume_idle_mic_prewarm_after_capture()
-        await ctl._run_mic_watchdog_check()
+        await _wait_for_prewarm_task(ctl)
         assert ctl._mic_post_recording_prewarm_handle is None
-        assert commands == []
+        assert manager.is_active is always_on
+        assert commands == (["audioPrewarmStart", "audioPrewarmStop", "audioPrewarmStart"] if always_on else [])
+        commands.clear()
         monkeypatch.setattr(web_api.Config, "MIC_DEVICE", "USB Headset")
         assert await ctl._sync_idle_mic_prewarm_after_settings(force_route_restart=True) is always_on
-        assert commands == (["audioPrewarmStart"] if always_on else [])
+        assert commands == (["audioPrewarmStop", "audioPrewarmStart"] if always_on else [])
     finally:
         ctl.shutdown()
 
@@ -4970,7 +4972,6 @@ async def test_cold_runtime_failure_releases_claim_and_stops_unretained_prewarm(
     ctl._mic_prewarm = manager
     manager.webcam_mic = webcam
     if webcam:
-        monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", True)
         monkeypatch.setattr(web_api.Config, "MIC_POST_RECORDING_PREWARM_SECONDS", 120)
 
     def fail_runtime_import():

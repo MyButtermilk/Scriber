@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from scripts.smoke_rust_audio_app_prewarm import validate_smoke
+from scripts.smoke_rust_audio_app_prewarm import matches_favorite_route, validate_smoke
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -61,6 +61,19 @@ def _manager_health_snapshot(
     return {
         **snapshot,
     }
+
+
+def test_favorite_route_requires_matching_label_and_selected_endpoint() -> None:
+    snapshot = {
+        "signature": {"port_audio_label": "Mic (4- Insta360 Link)", "native_endpoint_id_hash": "selected"},
+        "start": {"nativeEndpointIdHash": "selected", "endpointSelection": {"usedDefaultEndpoint": False}},
+    }
+    assert matches_favorite_route(snapshot, "Mic (Insta360 Link)")
+    assert not matches_favorite_route(snapshot, "USB Headset")
+    assert not matches_favorite_route({}, "Mic (Insta360 Link)")
+    for replacement in ({"nativeEndpointIdHash": "other"}, {"endpointSelection": {"usedDefaultEndpoint": True}}):
+        mismatched = {**snapshot, "start": {**snapshot["start"], **replacement}}
+        assert not matches_favorite_route(mismatched, "Mic (Insta360 Link)")
 
 
 def test_rust_audio_app_prewarm_smoke_plan_only_writes_artifact(tmp_path: Path) -> None:

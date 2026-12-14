@@ -87,6 +87,22 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
       ?.focus({ preventScroll: true });
   }, []);
   useLayoutEffect(() => {
+    // Narrow readers scroll the document, so their floating controls need
+    // the actual height of the sticky player, including the resume prompt.
+    const dock = panel.current;
+    const main = dock?.closest("main");
+    if (!inScope || inLibrary || !dock || !main || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      main.style.setProperty("--reader-player-height", (entry.borderBoxSize[0]?.blockSize ?? dock.offsetHeight) + "px");
+    });
+    observer.observe(dock);
+    return () => {
+      observer.disconnect();
+      main.style.removeProperty("--reader-player-height");
+    };
+  }, [inScope, inLibrary, id]);
+
+  useLayoutEffect(() => {
     if (!id) return;
     focusPlayback();
     // Opening the dock can reduce the list's viewport below the selected row.

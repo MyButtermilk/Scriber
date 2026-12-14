@@ -141,7 +141,7 @@ September runtime and workflow work:
 - Large-history writes use indexed FTS synchronization; frequent health checks
   avoid filesystem work. Reproducible measurements live in the performance guide.
 - Settings preview all four recording indicators with simulated input. Blue Wave
-  pairs an audio-responsive ribbon with a fixed recording light.
+  spans the capsule. Hover over the recording indicator to reveal Stop.
   Settings use accessible neutral tooltips for supplementary information.
 - Classic Word/Outlook insertion can leave the clipboard untouched. Verified
   standard Edit controls restore it promptly after consumption; unknown readers

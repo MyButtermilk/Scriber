@@ -61,13 +61,13 @@
   Refresh also retains starts whose native response is still pending, settles
   their cleanup within a bounded wait, and cannot override a newer refresh,
   capture, or shutdown generation.
-- Recognized webcam microphones (including Insta360 Link) are reserved for
-  explicit recordings. Use DeviceMonitor's existing list to check the available
-  favorite, selected input and default, in that order. Check the resolved
-  PortAudio label too. Skip idle and post-recording prewarm, watchdog restarts
-  and capture demotion on these routes. Preserve explicit cold-start buffering
-  and shared WASAPI capture. An unplugged favorite must not disable prewarm on
-  a different microphone. Never change the saved preference or audio route.
+- Explicit Always On includes webcam microphones such as Insta360 Link. Keep
+  their route warm across hotkeys, watchdog recovery and capture demotion.
+  With Always On off, release webcam microphones between recordings even when
+  temporary post-recording prewarm is enabled. Preserve explicit cold-start
+  buffering. Identify cameras from DeviceMonitor's available favorite, selected
+  input and default in that order, and check the resolved PortAudio label too.
+  Never change the saved preference or audio route.
 - Persisted `SCRIBER_MIC_ALWAYS_ON=1` prewarm starts only after DeviceMonitor's
   initial PortAudio refresh callback has completed. Startup keeps a bounded
   fallback when initial device discovery cannot finish; do not reintroduce a
@@ -161,7 +161,9 @@
   fail closed on timeout, and close its frame pipe without `FlushFileBuffers`.
   Python must likewise
   keep adoption provisional until its frame reader has successfully processed
-  the first non-prebuffer live frame. Prebuffer frames remain durable and are
+  the first non-prebuffer live frame. Live Mic requests a prebuffer only when
+  passing a prewarm ID. On a fresh stream the first block is already live.
+  Prebuffer frames remain durable and are
   delivered downstream, but they must not fire `on_ready` or commit the prewarm
   handoff by themselves. Early failures must
   stop the deferred session with explicit reasons such as `captureStartFailed`

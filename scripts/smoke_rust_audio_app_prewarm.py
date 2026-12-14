@@ -18,6 +18,7 @@ from scripts.smoke_rust_audio_sidecar import (  # noqa: E402
     clamp_prebuffer_ms,
     resolve_sidecar_exe,
 )
+from src.audio_devices import normalize_device_name  # noqa: E402
 from src.config import Config  # noqa: E402
 from src.mic_prewarm import RustAudioPrewarmManager  # noqa: E402
 from src.microphone import RustPrototypeFrameSource  # noqa: E402
@@ -345,6 +346,20 @@ def write_payload(payload: dict[str, Any], output: str = "") -> None:
     print(json.dumps(payload, sort_keys=True))
 
 
+def matches_favorite_route(snapshot: dict[str, Any], favorite: str) -> bool:
+    """Reject a successful fallback to another mic in a targeted WASAPI smoke."""
+    signature = snapshot.get("signature") or {}
+    start = snapshot.get("start") or {}
+    endpoint = signature.get("native_endpoint_id_hash")
+    return bool(
+        favorite
+        and normalize_device_name(signature.get("port_audio_label", "")) == normalize_device_name(favorite)
+        and endpoint
+        and endpoint == start.get("nativeEndpointIdHash")
+        and (start.get("endpointSelection") or {}).get("usedDefaultEndpoint") is False
+    )
+
+
 def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
     configure_runtime(args)
     sidecar_exe = resolve_sidecar_exe(args.sidecar_exe)
@@ -391,12 +406,27 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 if cycle_index == 1:
                     payload["managerPreAdoptionHealthReturned"] = cycle["managerPreAdoptionHealthReturned"]
                     payload["managerPreAdoptionHealth"] = cycle["managerPreAdoptionHealth"]
+                # Match Live Mic's resolved route. A connected favorite is
+                # usually leased by PortAudio index, even with MIC_DEVICE=default.
+                device = manager.leased_capture_device_preference(
+                    sample_rate=args.sample_rate,
+                    target_channels=args.channels,
+                    block_size=args.block_size,
+                )
+                if not device or (
+                    args.mode == "wasapi"
+                    and args.honor_favorite_mic
+                    and not matches_favorite_route(cycle["managerPreAdoptionHealth"], Config.FAVORITE_MIC)
+                ):
+                    payload["error"] = "Requested prewarm capture route is not available"
+                    payload["cycles"] = [*cycles, cycle]
+                    return payload
                 adopted = manager.attach_active_capture(
                     None,
                     sample_rate=args.sample_rate,
                     target_channels=args.channels,
                     block_size=args.block_size,
-                    device="default",
+                    device=device,
                 )
                 cycle["managerAdoption"] = redact_prewarm_ids(adopted or {})
                 payload["managerAdoption"] = cycle["managerAdoption"]
@@ -430,7 +460,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     sample_rate=args.sample_rate,
                     target_channels=args.channels,
                     block_size=args.block_size,
-                    device="default",
+                    device=device,
                     shell_call=adapter,
                     first_frame_timeout_seconds=max(0.25, float(args.first_frame_timeout_sec)),
                     prewarm_id=prewarm_id,

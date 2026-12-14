@@ -17,6 +17,7 @@ pub const MAX_VISUALIZER_BAR_COUNT: usize = 128;
 const OVERLAY_RMS_NOISE_FLOOR: f32 = 0.00003;
 const OVERLAY_RMS_DISPLAY_SCALE: f32 = 90.0;
 const OVERLAY_SETTLED_LEVEL: f32 = 0.002;
+const STOP_RADIUS: f32 = 15.0;
 const ENERGY_WAVE_FOCUS: f32 = 0.46;
 const ENERGY_WAVE_STRAND_COUNT: usize = 9;
 const BLUE_FLAME_STRAND_COUNT: usize = 16;
@@ -163,7 +164,17 @@ impl OverlayContent {
     }
 
     pub fn hit_stop(self, width: i32, height: i32, x: i32, y: i32) -> bool {
-        self.can_stop() && point_inside_pill(width, height, x, y)
+        match self {
+            Self::Recording => {
+                let g = PillGeometry::from_dims(width, height);
+                let dx = x as f32 + 0.5 - g.emblem_center_x();
+                let dy = y as f32 + 0.5 - g.cy;
+                dx * dx + dy * dy <= (STOP_RADIUS * g.scale).powi(2)
+            }
+            // Retry replaces the visualizer with a full-width labeled action.
+            Self::StopRetry(_) => point_inside_pill(width, height, x, y),
+            _ => false,
+        }
     }
 }
 
@@ -372,7 +383,7 @@ pub fn point_inside_pill(width: i32, height: i32, x: i32, y: i32) -> bool {
         g.half_h,
         g.radius,
     );
-    sdf <= 2.0 * g.scale
+    sdf <= 0.0
 }
 
 /// Precompute a 1-byte-per-pixel anti-aliased capsule interior mask (`0..=255`)
@@ -523,35 +534,6 @@ fn pill_color(style: VisualizerStyle, x: f32, y: f32) -> Rgb {
     }
 }
 
-// Match the lens, microphone and coral recording light in MicrophoneBlueWave.
-// These are part of the static backdrop, outside the per-frame animation.
-fn recording_light(base: Rgb, g: &PillGeometry, px: f32, py: f32) -> Rgb {
-    let x = (px - g.emblem_center_x()) / g.scale;
-    let y = (py - g.cy) / g.scale;
-    let coverage = |sdf: f32| (0.5 - sdf * g.scale).clamp(0.0, 1.0);
-    let distance = (x * x + y * y).sqrt();
-    let lens = mix(base, rgb(0x65a8d7), 0.11 * coverage(distance - 13.5));
-    let rim = coverage((distance - 13.5).abs() - 0.5);
-    let lens = mix(lens, rgb(0xa3dcfb), 0.26 * rim);
-
-    // Three rounded paths: the U-shaped pickup, its short stem and the mic.
-    let vertical = |top: f32, bottom: f32, radius: f32| {
-        let dy = y - y.clamp(top, bottom);
-        coverage((x * x + dy * dy).sqrt() - radius)
-    };
-    let arc = if y >= -1.0 {
-        ((x * x + (y + 1.0).powi(2)).sqrt() - 6.0).abs()
-    } else {
-        ((x.abs() - 6.0).powi(2) + (y + 1.0).powi(2)).sqrt()
-    };
-    let stand = coverage(arc - 0.8).max(vertical(5.0, 7.5, 0.8));
-    let mic = mix(lens, rgb(0x9fdaff), stand);
-    let mic = mix(mic, rgb(0xe1f4ff), vertical(-5.0, -1.0, 3.0));
-    let dot = ((x - 8.0).powi(2) + (y + 8.0).powi(2)).sqrt();
-    let ring = mix(mic, rgb(0x092035), coverage(dot - 4.0));
-    mix(ring, rgb(0xff736e), coverage(dot - 3.0))
-}
-
 /// Pre-render the static pill backdrop (drop shadow, style-matched gradient,
 /// and 1px specular rim) for a given style or error state.
 pub fn render_pill_background_for_style(
@@ -563,7 +545,6 @@ pub fn render_pill_background_for_style(
 ) {
     let g = PillGeometry::from_dims(width, height);
     let is_error = matches!(content, OverlayContent::Error(_));
-    let show_light = style == VisualizerStyle::BlueWave && content == OverlayContent::Recording;
     let shadow_max = 15.0 * g.scale;
     let shadow_blur = 13.0 * g.scale;
     let shadow_offset_y = 4.0 * g.scale;
@@ -616,7 +597,7 @@ pub fn render_pill_background_for_style(
                 };
                 let rim =
                     (1.0 - ((sdf + 0.75 * rim_width).abs() / rim_width)).clamp(0.0, 1.0) * fill_cov;
-                let color = if is_error {
+                let [bg_r, bg_g, bg_b] = if is_error {
                     mix(base, [248., 113., 113.], 0.38 * rim)
                 } else if style == VisualizerStyle::BlueWave {
                     let glass = mix(base, rgb(0x75b8ed), 0.15 * rim);
@@ -625,11 +606,6 @@ pub fn render_pill_background_for_style(
                     mix(glass, rgb(0xc3e2ff), (0.22 * top + 0.10 * bottom) * rim)
                 } else {
                     mix(base, [255.; 3], (0.18 - 0.09 * norm_y) * rim)
-                };
-                let [bg_r, bg_g, bg_b] = if show_light && px < g.pill_left + g.pill_h {
-                    recording_light(color, &g, px, py)
-                } else {
-                    color
                 };
 
                 let body_a = fill_cov;
@@ -1088,13 +1064,8 @@ fn render_blue_wave_field(
     g: &PillGeometry,
     frame: &RenderFrameParams,
 ) {
-    // The light and stop button share the left cap. Never move a crest when
-    // the pointer enters the pill.
-    let left = g.pill_left + g.pill_h;
-    let span = g.pill_w - g.pill_h - 12.0 * g.scale;
-    if span <= 0.0 {
-        return;
-    }
+    let left = g.pill_left;
+    let span = g.pill_w;
     let level = if frame.envelope <= OVERLAY_SETTLED_LEVEL {
         0.0
     } else {
@@ -1105,7 +1076,12 @@ fn render_blue_wave_field(
     let start = (left.floor() as i32).max(0);
     let end = ((left + span).ceil() as i32).min(width);
     for x in start..end {
-        let p = ((x as f32 + 0.5 - left) / span).clamp(0.0, 1.0);
+        let px = x as f32 + 0.5;
+        let signal = g.signal_alpha(px, frame.stop_hover_alpha);
+        if signal == 0.0 {
+            continue;
+        }
+        let p = ((px - left) / span).clamp(0.0, 1.0);
         let position = p * (BLUE_WAVE_POINTS - 1) as f32;
         let index = (position as usize).min(BLUE_WAVE_POINTS - 2);
         let a = samples[index];
@@ -1122,7 +1098,7 @@ fn render_blue_wave_field(
                 half_weight: 0.5 * g.scale * (1.0 + slope * slope).sqrt(),
             }
         };
-        let fade = (p.min(1.0 - p) / 0.13).min(1.0);
+        let fade = signal * (p.min(1.0 - p) / 0.13).min(1.0);
         let ramp = |left, center, right| {
             let t = ((p - 0.13) / 0.74).clamp(0.0, 1.0);
             gradient(t, 0.5, rgb(left), rgb(center), rgb(right))
@@ -1283,7 +1259,7 @@ fn render_left_emblem(
     } else {
         1.0
     };
-    let emblem_r = 15.0_f32 * g.scale * stop_scale;
+    let emblem_r = STOP_RADIUS * g.scale * stop_scale;
     let pad_box = 3.0 * g.scale;
     let bx0 = ((emblem_cx - emblem_r - pad_box).floor() as i32).max(0);
     let bx1 = ((emblem_cx + emblem_r + pad_box).ceil() as i32).min(width - 1);
@@ -1433,15 +1409,27 @@ mod tests {
     ];
 
     #[test]
-    fn only_a_recording_is_a_stop_target() {
+    fn only_the_recording_button_and_explicit_retry_are_stop_targets() {
         let start = OverlayContent::from_status("initializing", None, crate::UiLocale::En);
         let recording = OverlayContent::from_status("recording", None, crate::UiLocale::En);
-        assert!(!start.hit_stop(244, 72, 122, 34));
-        assert!(recording.hit_stop(244, 72, 122, 34));
-        assert!(!recording.hit_stop(244, 72, 8, 8));
-        assert!(!OverlayContent::Hidden.hit_stop(244, 72, 122, 34));
-        assert!(!OverlayContent::Error("Error").hit_stop(244, 72, 122, 34));
-        assert!(!OverlayContent::Transcribing("Wait").hit_stop(244, 72, 122, 34));
+        for content in [
+            start,
+            OverlayContent::Hidden,
+            OverlayContent::Error("Error"),
+            OverlayContent::Transcribing("Wait"),
+            OverlayContent::Stopping("Wait"),
+        ] {
+            assert!(!content.hit_stop(244, 72, 38, 34));
+        }
+        assert!(point_inside_pill(244, 72, 122, 34));
+        assert!(!recording.hit_stop(244, 72, 122, 34));
+        assert!(!recording.hit_stop(244, 72, 24, 21));
+        assert!(recording.hit_stop(244, 72, 38, 34));
+        assert!(recording.hit_stop(244, 72, 52, 34));
+        assert!(!recording.hit_stop(244, 72, 53, 34));
+        let retry = OverlayContent::StopRetry("Retry");
+        assert!(retry.hit_stop(244, 72, 122, 34));
+        assert!(!retry.hit_stop(244, 72, 15, 34));
     }
 
     #[test]
@@ -1716,7 +1704,7 @@ mod tests {
         // Where the ribbons separate, one column contains both a cyan
         // highlight and a darker blue crest, well apart from each other.
         let column = |y: usize| {
-            let at = (244 * y + 138) * 4;
+            let at = (244 * y + 122) * 4;
             &pixels[at..at + 3]
         };
         assert!((34..40).any(|y| column(y)[1] > 170 && column(y)[0] > 205));
@@ -1725,7 +1713,7 @@ mod tests {
         // must separate from the cyan by brightness, never drift into violet.
         for pixel in pixels
             .chunks_exact(244 * 4)
-            .flat_map(|row| row[60 * 4..216 * 4].chunks_exact(4))
+            .flat_map(|row| row[16 * 4..228 * 4].chunks_exact(4))
         {
             let [b, g, r] = [pixel[0] as i32, pixel[1] as i32, pixel[2] as i32];
             if b - r > 32 {
@@ -1753,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn blue_wave_light_and_stop_share_the_cap_without_shifting_the_signal() {
+    fn blue_wave_spans_both_caps_without_shifting_on_hover() {
         for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
             let width = (LOGICAL_PILL_WIDTH * scale).round() as i32;
             let height = (LOGICAL_PILL_HEIGHT * scale).round() as i32;
@@ -1774,16 +1762,39 @@ mod tests {
                 );
                 buf
             };
-            let light = render(0.0);
+            let wave = render(0.0);
             let stop = render(1.0);
+            let mut background = vec![0_u8; wave.len()];
+            render_pill_background_for_style(
+                &mut background,
+                width,
+                height,
+                VisualizerStyle::BlueWave,
+                OverlayContent::Recording,
+            );
             let center = ((34.5 * scale) as usize * width as usize + (38.0 * scale) as usize) * 4;
-            let dot = ((26.5 * scale) as usize * width as usize + (46.0 * scale) as usize) * 4;
-            assert!(light[dot + 2] > 240 && light[dot + 1] < 130);
-            assert!(light[center..center + 3].iter().all(|v| *v > 210));
+            assert!(background.chunks_exact(4).all(|pixel| pixel[2] < 128));
             assert!(stop[center..center + 3].iter().all(|v| *v > 240));
+            let hit = |x: f32| {
+                OverlayContent::Recording.hit_stop(
+                    width,
+                    height,
+                    (x * scale) as i32,
+                    (34.5 * scale) as i32,
+                )
+            };
+            assert!(hit(38.0));
+            assert!(!hit(54.0));
             let stride = width as usize * 4;
-            let signal_start = (60.0 * scale) as usize * 4;
-            for (before, after) in light.chunks_exact(stride).zip(stop.chunks_exact(stride)) {
+            for x in [24.0, 220.0] {
+                let offset = (x * scale) as usize * 4;
+                assert!(wave
+                    .chunks_exact(stride)
+                    .zip(background.chunks_exact(stride))
+                    .any(|(row, base)| row[offset..offset + 3] != base[offset..offset + 3]));
+            }
+            let signal_start = (73.0 * scale).ceil() as usize * 4;
+            for (before, after) in wave.chunks_exact(stride).zip(stop.chunks_exact(stride)) {
                 assert_eq!(&before[signal_start..], &after[signal_start..]);
             }
         }

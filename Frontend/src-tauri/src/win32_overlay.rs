@@ -7,7 +7,7 @@
 //! - Uses a DWM VSync pacer that sleeps when hidden, idle or showing static copy.
 //! - Uses per-monitor HiDPI sizing, a pre-rendered status backdrop and a
 //!   precomputed capsule alpha mask.
-//! - Explicitly handles `WM_SETCURSOR` (`IDC_HAND` on clickable recording pill,
+//! - Explicitly handles `WM_SETCURSOR` (`IDC_HAND` on the Stop control,
 //!   `IDC_ARROW` otherwise) so Windows never shows a loading-spinner cursor.
 //! - Tracks mouse hover (`WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)` +
 //!   `WM_MOUSELEAVE`) so the Stop button smoothly appears only on hover.
@@ -154,9 +154,9 @@ mod imp {
         started_at: Instant,
         last_present: Instant,
         motion: OverlayMotion,
-        hovered: bool,
+        pointer_in_pill: Option<(i32, i32)>,
         tracking_mouse: bool,
-        pressed_in_pill: bool,
+        pressed_on_stop: bool,
     }
 
     impl Surface {
@@ -209,10 +209,15 @@ mod imp {
                 started_at: now,
                 last_present: now,
                 motion: OverlayMotion::default(),
-                hovered: false,
+                pointer_in_pill: None,
                 tracking_mouse: false,
-                pressed_in_pill: false,
+                pressed_on_stop: false,
             })
+        }
+
+        fn hovering_stop(&self) -> bool {
+            self.pointer_in_pill
+                .is_some_and(|(x, y)| self.view.content.hit_stop(self.width, self.height, x, y))
         }
 
         unsafe fn prepare(&mut self, snap: Snapshot) {
@@ -228,7 +233,7 @@ mod imp {
                 return;
             }
             // Even two consecutive "recording" events may have different owners.
-            self.pressed_in_pill = false;
+            self.pressed_on_stop = false;
             if self.view.owner != snap.view.owner {
                 self.motion = OverlayMotion::default();
             }
@@ -290,7 +295,7 @@ mod imp {
             let animate = self.motion.advance(
                 self.view.content,
                 snap.level,
-                self.hovered,
+                self.pointer_in_pill.is_some(),
                 self.reduced_motion,
                 dt_ms,
             );
@@ -644,11 +649,12 @@ mod imp {
         }
     }
 
-    fn set_hovered(surface: &mut Surface, hovered: bool) {
-        if surface.hovered == hovered {
+    fn set_pointer(surface: &mut Surface, point: Option<(i32, i32)>) {
+        let hovered = surface.pointer_in_pill.is_some();
+        surface.pointer_in_pill = point;
+        if hovered == point.is_some() {
             return;
         }
-        surface.hovered = hovered;
         if surface.view.content == OverlayContent::Recording {
             if let Some(Ok(rt)) = RUNTIME.get() {
                 set_pacer_active(rt, true);
@@ -668,9 +674,7 @@ mod imp {
                 if (lparam as u32 & 0xFFFF) == HTCLIENT {
                     let clickable = THREAD_SURFACE.with(|cell| {
                         cell.try_borrow().is_ok_and(|surface| {
-                            surface
-                                .as_ref()
-                                .is_some_and(|s| s.view.content.can_stop() && s.hovered)
+                            surface.as_ref().is_some_and(Surface::hovering_stop)
                         })
                     });
                     set_overlay_cursor(clickable);
@@ -684,7 +688,7 @@ mod imp {
                 let clickable = THREAD_SURFACE.with(|cell| {
                     if let Some(surface) = cell.borrow_mut().as_mut() {
                         let inside = point_inside_pill(surface.width, surface.height, x, y);
-                        set_hovered(surface, inside);
+                        set_pointer(surface, inside.then_some((x, y)));
                         if !surface.tracking_mouse {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -696,7 +700,7 @@ mod imp {
                                 surface.tracking_mouse = true;
                             }
                         }
-                        inside && surface.view.content.can_stop()
+                        surface.hovering_stop()
                     } else {
                         false
                     }
@@ -707,9 +711,9 @@ mod imp {
             WM_MOUSELEAVE => {
                 THREAD_SURFACE.with(|cell| {
                     if let Some(surface) = cell.borrow_mut().as_mut() {
-                        set_hovered(surface, false);
+                        set_pointer(surface, None);
                         surface.tracking_mouse = false;
-                        surface.pressed_in_pill = false;
+                        surface.pressed_on_stop = false;
                     }
                 });
                 0
@@ -719,11 +723,13 @@ mod imp {
                 let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
                 THREAD_SURFACE.with(|cell| {
                     if let Some(surface) = cell.borrow_mut().as_mut() {
-                        surface.pressed_in_pill =
-                            surface
-                                .view
-                                .content
-                                .hit_stop(surface.width, surface.height, x, y);
+                        // A first tap without prior hover reveals the control.
+                        // Never treat a press on a hidden button as Stop.
+                        let inside = point_inside_pill(surface.width, surface.height, x, y);
+                        set_pointer(surface, inside.then_some((x, y)));
+                        surface.pressed_on_stop = surface.hovering_stop()
+                            && (surface.view.content != OverlayContent::Recording
+                                || surface.motion.hover > 0.005);
                     }
                 });
                 0
@@ -734,7 +740,7 @@ mod imp {
                 let displayed = THREAD_SURFACE.with(|cell| {
                     let mut surface = cell.borrow_mut();
                     let surface = surface.as_mut()?;
-                    let pressed = std::mem::take(&mut surface.pressed_in_pill);
+                    let pressed = std::mem::take(&mut surface.pressed_on_stop);
                     (pressed
                         && surface
                             .view
@@ -793,9 +799,9 @@ mod imp {
                             if let Some(surface) = cell.borrow_mut().as_mut() {
                                 surface.view = snap.view;
                                 surface.motion = OverlayMotion::default();
-                                surface.hovered = false;
+                                surface.pointer_in_pill = None;
                                 surface.tracking_mouse = false;
-                                surface.pressed_in_pill = false;
+                                surface.pressed_on_stop = false;
                             }
                             ShowWindow(hwnd, SW_HIDE);
                         }
@@ -823,8 +829,8 @@ mod imp {
                             if let Some(surface) = cell.borrow_mut().as_mut() {
                                 if msg == WM_OVERLAY_REFRESH {
                                     surface.prepare(snap);
-                                    if surface.hovered {
-                                        set_overlay_cursor(snap.view.content.can_stop());
+                                    if surface.pointer_in_pill.is_some() {
+                                        set_overlay_cursor(surface.hovering_stop());
                                     }
                                 }
                                 surface.present(hwnd, rt, snap);

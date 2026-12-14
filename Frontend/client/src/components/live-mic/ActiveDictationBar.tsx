@@ -21,14 +21,12 @@ function Controls({ phase }: { phase: Exclude<MicActivity, "idle"> }) {
   const { pending } = useLiveMicCommand();
   return (
     <div className="active-dictation" role="region" aria-label={t("Live Mic")}>
-      <div>
-        <Link href="/" title={t("Return to Live Mic")}>
-          <Mic className="size-[18px] shrink-0 text-destructive" aria-hidden="true" />
-          <span role="status">{pending === "stop" ? t("Stopping recording") : t(labels[phase])}</span>
-          <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-        </Link>
-        <DictationStop queued={phase === "queued"} />
-      </div>
+      <Link href="/" title={t("Return to Live Mic")}>
+        <Mic className="size-[18px] shrink-0 text-destructive" aria-hidden="true" />
+        <span role="status">{pending === "stop" ? t("Stopping recording") : t(labels[phase])}</span>
+        <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      </Link>
+      <DictationStop queued={phase === "queued"} />
     </div>
   );
 }

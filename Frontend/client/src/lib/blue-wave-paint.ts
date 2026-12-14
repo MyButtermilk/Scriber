@@ -8,12 +8,10 @@ const BACK = 2;
 const threadAt = (i: number) => (i * (0.6 + 0.05 * i)) / 8;
 
 export const createBlueWave: CreateRenderer = ({ ctx, width, height }) => {
-  const left = height;
-  const span = width - left - 12;
-  const step = span / (BLUE_WAVE_POINTS - 1);
+  const step = width / (BLUE_WAVE_POINTS - 1);
   const points = new Float32Array(4 * BLUE_WAVE_POINTS);
   const gradient = (start: string, middle: string, end: string) => {
-    const ramp = ctx.createLinearGradient(left, 0, left + span, 0);
+    const ramp = ctx.createLinearGradient(0, 0, width, 0);
     ramp.addColorStop(0, start + "00");
     ramp.addColorStop(0.13, start);
     ramp.addColorStop(0.5, middle);
@@ -38,11 +36,11 @@ export const createBlueWave: CreateRenderer = ({ ctx, width, height }) => {
   const y = (index: number, t: number) => points[index] + (points[index + 1] - points[index]) * t;
   const trace = (edge: number, t: number) => {
     ctx.beginPath();
-    ctx.moveTo(left, y(edge, t));
-    for (let i = 1; i < BLUE_WAVE_POINTS; i++) ctx.lineTo(left + i * step, y(i * 4 + edge, t));
+    ctx.moveTo(0, y(edge, t));
+    for (let i = 1; i < BLUE_WAVE_POINTS; i++) ctx.lineTo(i * step, y(i * 4 + edge, t));
   };
   const fill = (edge: number, t: number, color: CanvasGradient, opacity: number) => {
-    for (let i = BLUE_WAVE_POINTS - 1; i >= 0; i--) ctx.lineTo(left + i * step, y(i * 4 + edge, t));
+    for (let i = BLUE_WAVE_POINTS - 1; i >= 0; i--) ctx.lineTo(i * step, y(i * 4 + edge, t));
     ctx.fillStyle = color;
     ctx.globalAlpha = opacity;
     ctx.fill();

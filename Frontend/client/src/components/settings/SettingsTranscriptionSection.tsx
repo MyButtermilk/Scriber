@@ -703,7 +703,7 @@ function RecordingSettings({ ctrl }: PanelProps) {
               id="setting-warm"
               label={t("Mic always on")}
               description={t(
-                "Keep the microphone ready for faster dictation. Recognized webcam microphones are released between recordings.",
+                "Keep the microphone ready for faster dictation. With a webcam microphone, the camera light may stay on.",
               )}
             >
               <Switch

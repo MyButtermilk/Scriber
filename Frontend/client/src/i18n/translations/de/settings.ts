@@ -627,8 +627,8 @@ export const settingsTranslations = {
   "Favorite microphone is used automatically when connected.":
     "Das favorisierte Mikrofon wird automatisch verwendet, sobald es verbunden ist.",
   "Mic always on": "Mikrofon immer aktiv",
-  "Keep the microphone ready for faster dictation. Recognized webcam microphones are released between recordings.":
-    "Hält das Mikrofon für einen schnelleren Diktatstart bereit. Erkannte Webcam-Mikrofone gibt Scriber zwischen Aufnahmen frei.",
+  "Keep the microphone ready for faster dictation. With a webcam microphone, the camera light may stay on.":
+    "Hält das Mikrofon für einen schnelleren Diktatstart bereit. Bei Webcam-Mikrofonen kann die Kameraanzeige anbleiben.",
   "Recording control": "Aufnahmesteuerung",
   "Configure the main hotkey, trigger mode, and recording overlay.":
     "Konfiguriere den Haupt-Hotkey, den Auslösemodus und die Aufnahmeeinblendung.",

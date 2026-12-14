@@ -917,7 +917,8 @@ def test_slow_rust_capture_start_keeps_one_request_through_sidecar_deadline(monk
     assert source.diagnostic_snapshot()["captureStartTransportMs"] == 5190.0
 
 
-def test_rust_prototype_frame_source_reads_binary_frame_pipe(monkeypatch):
+@pytest.mark.parametrize(("prewarm_id", "prebuffer_ms"), [("prewarm-1", 400), ("", 0)])
+def test_rust_prototype_frame_source_reads_binary_frame_pipe(monkeypatch, prewarm_id, prebuffer_ms):
     audio = np.full((512, 1), 321, dtype=np.int16)
     frame = encode_audio_frame(
         AudioFrameHeader(
@@ -990,7 +991,7 @@ def test_rust_prototype_frame_source_reads_binary_frame_pipe(monkeypatch):
         shell_call=shell_call,
         reader_factory=reader_factory,
         first_frame_timeout_seconds=1.0,
-        prewarm_id="prewarm-1",
+        prewarm_id=prewarm_id,
     )
 
     source.open(lambda *args: calls.append(args))
@@ -1002,8 +1003,8 @@ def test_rust_prototype_frame_source_reads_binary_frame_pipe(monkeypatch):
     assert commands[0][1]["frameProtocol"]["sampleFormat"] == "pcm_i16_le"
     assert commands[0][1]["portAudioLabel"] == "Default Mic, Windows WASAPI"
     assert commands[0][1]["nativeEndpointIdHash"] == "endpoint-hash"
-    assert commands[0][1]["prebufferMs"] == 400
-    assert commands[0][1]["prewarmId"] == "prewarm-1"
+    assert commands[0][1]["prebufferMs"] == prebuffer_ms
+    assert commands[0][1]["prewarmId"] == prewarm_id
     assert commands[-1][0] == "audioCaptureStop"
     assert source.engine == "rust-wasapi"
     assert source.name == "rust-frame-pipe"
@@ -1014,8 +1015,8 @@ def test_rust_prototype_frame_source_reads_binary_frame_pipe(monkeypatch):
     assert active_snapshot["streamIdHash"]
     assert "streamId" not in active_snapshot
     snapshot = source.diagnostic_snapshot()
-    assert snapshot["requestedPrebufferMs"] == 400
-    assert snapshot["requestedPrewarmIdHash"]
+    assert snapshot["requestedPrebufferMs"] == prebuffer_ms
+    assert bool(snapshot["requestedPrewarmIdHash"]) is bool(prewarm_id)
     assert snapshot["framePipeHash"] is None
     assert snapshot["nativeEndpointIdHash"] == "endpoint-hash"
     assert snapshot["sidecarExitStatus"] == 0

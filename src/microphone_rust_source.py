@@ -593,13 +593,11 @@ class RustPrototypeFrameSource(AudioFrameSource):
             3,
         )
         self._mark_start("capture_route_ready")
-        # The deterministic replay fixture begins at byte zero. Replaying an
-        # idle prebuffer would prepend unrelated PCM and make the consumed-byte
-        # proof ambiguous, so the private benchmark path explicitly starts at
-        # the first live synthetic frame.
-        self.requested_prebuffer_ms = (
-            0 if self._provider_replay_capture_fixture is not None else _mic()._rust_audio_prebuffer_ms()
-        )
+        # Only an adopted stream has history. On a fresh stream the worker
+        # would tag newly captured audio as prebuffer, delaying readiness by
+        # the entire configured window. Replay also starts at byte zero.
+        prewarm_id = "" if provider_replay_capture else self.requested_prewarm_id
+        self.requested_prebuffer_ms = _mic()._rust_audio_prebuffer_ms() if prewarm_id else 0
         payload = {
             "sampleRate": self.sample_rate,
             "channels": self.target_channels,
@@ -608,7 +606,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
             "portAudioLabel": selection.get("portAudioLabel") or "",
             "nativeEndpointIdHash": selection.get("nativeEndpointIdHash") or None,
             "prebufferMs": self.requested_prebuffer_ms,
-            "prewarmId": "" if provider_replay_capture else self.requested_prewarm_id,
+            "prewarmId": prewarm_id,
             "frameProtocol": {
                 "magic": "SAF1",
                 "version": AUDIO_FRAME_VERSION,

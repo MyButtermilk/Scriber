@@ -3843,22 +3843,23 @@ async def test_pipeline_completion_surfaces_capture_cleanup_failure(monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("segmented", [True, False])
-async def test_webcam_stop_releases_capture_without_idle_handoff(monkeypatch, segmented):
-    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True)
+@pytest.mark.parametrize("always_on", [True, False])
+async def test_webcam_stop_obeys_always_on_for_idle_handoff(monkeypatch, segmented, always_on):
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", always_on)
     events: list[str] = []
     prewarm = _DummyPrewarmManager(events)
     prewarm.webcam_mic = True
-    prewarm.adopt_demoted_prewarm = lambda *_args, **_kwargs: pytest.fail("unexpected webcam demotion")
     pipeline = ScriberPipeline(service_name="openai", on_status_change=None, mic_prewarm_manager=prewarm)
     audio_input = _SegmentedFinalizationAudioInput(events)
-    audio_input.supports_in_place_prewarm_demotion = lambda: True
     pipeline.audio_input = audio_input
     if segmented:
         await pipeline._stop_audio_capture_for_segmented_finalization()
         assert "capture_stop" in events
     await pipeline._cleanup_audio_input()
     assert "audio_cleanup_stop" in events
-    assert prewarm.resume_calls == 0
+    assert prewarm.resume_calls == int(always_on)
+    if always_on:
+        assert events.index("prewarm_resume") < events.index("capture_stop" if segmented else "audio_cleanup_stop")
 
 
 @pytest.mark.asyncio
