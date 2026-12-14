@@ -343,7 +343,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
         <aside
           data-collapsed={collapsed}
           className={cn(
-            "hidden shrink-0 flex-col overflow-y-auto border-r border-border bg-sidebar pb-4 md:flex",
+            "workspace-sidebar hidden shrink-0 flex-col overflow-y-auto pb-4 md:flex",
             collapsed ? "w-[72px] px-3" : "w-[222px] px-3.5",
           )}
         >

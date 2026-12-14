@@ -10319,6 +10319,8 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
     async invoke(command, args) {
       switch (command) {
         case 'get_backend_access': return {baseUrl: __BACKEND__, sessionToken:''};
+        case 'ensure_backend_running': return {baseUrl: __BACKEND__, ready:true, running:true};
+        case 'navigation_listener_ready': return null;
         case 'plugin:app|version': return '0.5.156';
         case 'plugin:event|listen': listeners.set(args.event,args.handler); return args.handler;
         case 'plugin:event|unlisten': listeners.delete(args.event); return;
@@ -10468,6 +10470,52 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             )
             samples.append(state)
         return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
+
+    # Only the desktop shell renders the draggable title bar. Its left edge
+    # must follow the actual navigation rail, including when zoom hides it.
+    for width, route, ready in (
+        (1280, "/meetings", ".meeting-start-bar"),
+        (1280, "/", ".recorder-console"),
+        (960, "/", ".recorder-console"),
+        (390, "/", ".recorder-console"),
+    ):
+        await size(width, 800, 1.25)
+        await arrive(f"{route}?shellFixture=1", ready)
+        state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  const bar = document.querySelector('.desktop-titlebar');
+  const drag = bar.querySelector('[data-tauri-drag-region]');
+  const frame = bar.closest('.app-window-frame');
+  const rail = document.querySelector('.workspace-sidebar');
+  const left = getComputedStyle(rail, '::before');
+  const rect = rail.getBoundingClientRect();
+  const main = getComputedStyle(document.querySelector('#main-content .bg-background'));
+  const aligned = rect.width
+    ? left.top === '0px' && left.left === '0px' && parseFloat(left.width) === rect.right
+      && parseFloat(left.height) === frame.clientHeight && parseFloat(left.borderRightWidth) > 0
+      && left.backgroundColor !== main.backgroundColor
+    : getComputedStyle(rail).display === 'none';
+  return {sidebar:rect.width, aligned, draggable:document.elementFromPoint(16, 16) === drag,
+    matchesPage:getComputedStyle(bar).backgroundColor === 'rgba(0, 0, 0, 0)'
+      && getComputedStyle(frame).backgroundColor === main.backgroundColor,
+    controls:bar.querySelectorAll('button').length};
+})()
+""")
+        state["ok"] = (
+            state["sidebar"] == {1280: 222, 960: 72, 390: 0}[width]
+            and state["aligned"]
+            and state["draggable"]
+            and state["matchesPage"]
+            and state["controls"] == 3
+        )
+        state["screenshot"] = await capture_page_screenshot(
+            cdp,
+            output_dir=output,
+            label=f"titlebar-{route.strip('/') or 'live'}-{width}-{args.layout}",
+            reset_scroll=False,
+        )
+        samples.append({"route": route, "width": width, **state})
 
     async def tray_view(name: str, count: int) -> None:
         await move_pointer(1, 1)
@@ -13066,7 +13114,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     windows.add_argument(
         "--auxiliary-windows",
         action="store_true",
-        help="Measure WebView tray and recording overlay layouts with synthetic events. Requires --layout.",
+        help="Measure the desktop title bar, tray and recording overlay with synthetic events. Requires --layout.",
     )
     parser.add_argument(
         "--layout-end",
