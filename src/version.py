@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 
-__version__ = "0.5.162"
+__version__ = "0.5.163"
 
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
