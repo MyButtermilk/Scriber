@@ -50,7 +50,7 @@ def _install_fake_sounddevice(monkeypatch):
 
 
 @pytest.mark.parametrize("always_on", [True, False])
-def test_webcam_microphone_is_not_kept_open_between_dictations(monkeypatch, always_on):
+def test_resolved_webcam_requires_always_on_between_dictations(monkeypatch, always_on):
     webcam = "Mikrofon (Insta360 Link)"
     monkeypatch.setattr(Config, "MIC_ALWAYS_ON", always_on)
     monkeypatch.setattr(Config, "MIC_DEVICE", "default")
@@ -59,7 +59,7 @@ def test_webcam_microphone_is_not_kept_open_between_dictations(monkeypatch, alwa
 
     def shell_call(command, *_args, **_kwargs):
         commands.append(command)
-        return {"success": True, "payload": {"prewarmId": "unexpected"}}
+        return {"success": True, "payload": {"prewarmId": "webcam", "stopped": True}}
 
     manager = RustAudioPrewarmManager(shell_call=shell_call)
     monkeypatch.setattr(
@@ -67,10 +67,19 @@ def test_webcam_microphone_is_not_kept_open_between_dictations(monkeypatch, alwa
         "_device_selection_payload",
         lambda *_args, **_kwargs: {"devicePreference": "1", "portAudioLabel": webcam},
     )
-    assert not manager.resume_after_active_capture(temporary=not always_on)
-    assert not manager.is_active
+    assert manager.resume_after_active_capture(temporary=not always_on) is always_on
+    assert manager.webcam_mic
+    assert manager.is_active is always_on
+    assert commands == (["audioPrewarmStart"] if always_on else [])
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False)
+    manager.stop(reason="settings_disabled")
+    commands.clear()
+    assert not manager.resume_after_active_capture(temporary=True)
     assert not manager.ensure_healthy(reason="watchdog")
     assert commands == []
+    assert manager.resume_after_active_capture(temporary=True, prebuffer_ms=6000)
+    manager.stop(reason="live_mic_cold_start_failed")
+    assert commands == ["audioPrewarmStart", "audioPrewarmStop"]
 
 
 def test_webcam_hotplug_keeps_favorite_and_restores_non_camera_prewarm(monkeypatch):
@@ -91,16 +100,16 @@ def test_webcam_hotplug_keeps_favorite_and_restores_non_camera_prewarm(monkeypat
     assert manager.start_if_enabled()
     manager.quiesce_for_device_refresh()
     manager.update_input_devices([internal, {"deviceId": webcam, "label": webcam}])
-    assert not manager.resume_after_device_refresh()
-    assert manager.webcam_mic and not manager.is_active
-    assert not manager.restart_for_route_change()
-    assert not manager.ensure_healthy()
-    assert commands == ["audioPrewarmStart", "audioPrewarmStop"]
-    assert manager.resume_after_active_capture(temporary=True, prebuffer_ms=6000)
-    manager.stop(reason="live_mic_cold_start_failed")
-    assert not manager.resume_after_active_capture()
+    assert manager.resume_after_device_refresh()
+    assert manager.webcam_mic and manager.is_active
+    assert commands == ["audioPrewarmStart", "audioPrewarmStop", "audioPrewarmStart"]
+    manager.stop(reason="device_unavailable")
+    assert manager.ensure_healthy()
+    assert manager.webcam_mic and manager.is_active
+    manager.quiesce_for_device_refresh()
     manager.update_input_devices([internal])
-    assert manager.resume_after_active_capture()
+    assert manager.resume_after_device_refresh()
+    assert not manager.webcam_mic
     assert Config.MIC_ALWAYS_ON and Config.FAVORITE_MIC == "Mikrofon (Insta360 Link)"
     assert commands[-3:] == ["audioPrewarmStart", "audioPrewarmStop", "audioPrewarmStart"]
 
@@ -2404,14 +2413,15 @@ def test_rust_audio_prewarm_watchdog_restarts_missing_sidecar_session(monkeypatc
     assert "prewarm-new" not in str(snapshot)
 
 
-def test_rust_audio_prewarm_adopts_demoted_capture_without_restarting_sidecar(monkeypatch):
+@pytest.mark.parametrize("favorite", ["", "Mikrofon (Insta360 Link)"])
+def test_rust_audio_prewarm_adopts_demoted_capture_without_restarting_sidecar(monkeypatch, favorite):
     monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True, raising=False)
     monkeypatch.setattr(Config, "SAMPLE_RATE", 16000, raising=False)
     monkeypatch.setattr(Config, "CHANNELS", 1, raising=False)
     monkeypatch.setattr(Config, "MIC_BLOCK_SIZE", 160, raising=False)
     monkeypatch.setattr(Config, "MIC_PREBUFFER_MS", 400, raising=False)
     monkeypatch.setattr(Config, "MIC_DEVICE", "default", raising=False)
-    monkeypatch.setattr(Config, "FAVORITE_MIC", "", raising=False)
+    monkeypatch.setattr(Config, "FAVORITE_MIC", favorite, raising=False)
     commands: list[tuple[str, dict]] = []
 
     def shell_call(command, payload=None, **_kwargs):
@@ -2423,17 +2433,19 @@ def test_rust_audio_prewarm_adopts_demoted_capture_without_restarting_sidecar(mo
         raise AssertionError(command)
 
     manager = RustAudioPrewarmManager(shell_call=shell_call)
+    manager.update_input_devices([{"deviceId": favorite}])
     monkeypatch.setattr(
         manager,
         "_device_selection_payload",
         lambda *_args, **_kwargs: {
             "devicePreference": "default",
-            "portAudioLabel": "",
+            "portAudioLabel": favorite,
             "nativeEndpointIdHash": None,
         },
     )
 
     assert manager.start_if_enabled() is True
+    assert manager.webcam_mic is bool(favorite)
     adopted = manager.attach_active_capture(
         None,
         sample_rate=16000,

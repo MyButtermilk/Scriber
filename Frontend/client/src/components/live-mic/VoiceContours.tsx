@@ -1,4 +1,4 @@
-import { memo, useId, type Ref } from "react";
+import { memo, useId } from "react";
 import { ContourBand } from "@/components/ContourBand";
 import { contourBand } from "@/lib/contour-band";
 
@@ -18,11 +18,10 @@ const echo = contourBand(
   3,
 );
 
-export const VoiceContours = memo(function VoiceContours({ ref }: { ref: Ref<SVGSVGElement> }) {
+export const VoiceContours = memo(function VoiceContours() {
   const id = useId();
   return (
     <svg
-      ref={ref}
       className="voice-contours"
       aria-hidden="true"
       focusable="false"

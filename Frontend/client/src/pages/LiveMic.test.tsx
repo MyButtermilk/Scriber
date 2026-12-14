@@ -660,12 +660,16 @@ describe("Live Mic render isolation", () => {
 
     const { container, unmount } = mount();
     const ribbon = container.querySelector(".recorder-ribbon")!;
-    const artwork = container.querySelector<SVGSVGElement>(".voice-contours")!;
+    const artwork = container.querySelector<HTMLElement>(".recorder-art")!;
+    const contours = artwork.querySelector(".voice-contours")!;
     const lift = () => artwork.style.getPropertyValue("--voice-lift");
-    expect(artwork).toHaveAttribute("aria-hidden", "true");
-    expect(artwork).toHaveAttribute("focusable", "false");
-    const curves = () => Array.from(ribbon.querySelectorAll("path"), (path) => path.getAttribute("d"));
+    const drift = () => artwork.style.getPropertyValue("--voice-drift");
+    expect(contours).toHaveAttribute("aria-hidden", "true");
+    expect(contours).toHaveAttribute("focusable", "false");
+    const curves = () => Array.from(artwork.querySelectorAll("path"), (path) => path.getAttribute("d"));
     const rest = curves();
+    const crest = contours.querySelector(".voice-crest path");
+    expect(crest).not.toBeNull();
     const ring = container.querySelector(".recorder-halo") as HTMLElement;
     expect(ribbon).toHaveAttribute("aria-hidden", "true");
     expect(container.querySelector(".recorder-console canvas")).toBeNull();
@@ -678,31 +682,36 @@ describe("Live Mic render isolation", () => {
     send({ type: "session_started", sessionId: "live", session: {} });
     send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
     expect(screen.getByRole("img", { name: "Recording audio level" })).toBe(ribbon);
-    const measure = vi.spyOn(ribbon, "getBoundingClientRect");
+    expect(artwork.querySelector(".voice-crest path")).toBe(crest);
+    expect(lift()).toBe("");
+    expect(drift()).toBe("");
+    const measure = vi.spyOn(artwork, "getBoundingClientRect");
     const writes = vi.spyOn(artwork.style, "setProperty");
     const sample = () => send({ type: "audio_level", sessionId: "live", rms: 0.02 });
     sample();
     sample();
     expect(pending.size).toBe(1);
     step(34);
-    const onset = curves();
+    const onset = drift();
     const initialLift = lift();
     for (let frame = 2; frame <= 60; frame++) {
       sample();
       step(frame * 34);
     }
     expect(measure).not.toHaveBeenCalled();
+    expect(curves()).toEqual(rest);
+    expect(artwork.querySelector(".voice-crest path")).toBe(crest);
     if (reduced) {
       expect(writes).not.toHaveBeenCalled();
-      expect(curves()).toEqual(rest);
       expect(ring.style.transform).toBe("");
       expect(Number(ring.style.opacity)).toBeGreaterThan(0.9);
     } else {
       expect(Number(initialLift)).toBeGreaterThan(0);
+      expect(Number(initialLift)).toBeLessThan(0.5);
       expect(Number(lift())).toBeGreaterThan(Number(initialLift));
-      expect(writes.mock.calls.length).toBeLessThan(60);
-      expect(onset).not.toEqual(rest);
-      expect(curves()).not.toEqual(onset);
+      expect(writes.mock.calls.filter(([name]) => name === "--voice-lift").length).toBeLessThan(60);
+      expect(Number(onset)).toBeGreaterThan(0);
+      expect(drift()).not.toBe(onset);
       const scale = Number(ring.style.transform.slice(6, -1));
       expect(scale).toBeGreaterThan(1);
       expect(59 * scale).toBeLessThanOrEqual(43 + 24 - 2);
@@ -710,6 +719,7 @@ describe("Live Mic render isolation", () => {
     for (let frame = 61; frame <= 110; frame++) step(frame * 40);
     expect(curves()).toEqual(rest);
     expect(lift()).toBe("");
+    expect(drift()).toBe("");
     expect(pending.size).toBe(0);
     send({ type: "audio_level", sessionId: "other", rms: 0.04 });
     send({ type: "audio_level", sessionId: "live", rms: 0.00001 });
@@ -717,9 +727,12 @@ describe("Live Mic render isolation", () => {
     sample();
     step(4600);
     expect(pending.size).toBe(1);
+    expect(lift()).toBe(initialLift);
     send({ type: "transcribing", sessionId: "live" });
     expect(curves()).toEqual(rest);
+    expect(artwork.querySelector(".voice-crest path")).toBe(crest);
     expect(lift()).toBe("");
+    expect(drift()).toBe("");
     expect(ring.style.transform).toBe("");
     expect(ribbon).toHaveAttribute("aria-hidden", "true");
     expect(pending.size).toBe(0);

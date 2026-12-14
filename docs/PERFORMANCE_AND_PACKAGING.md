@@ -1193,7 +1193,9 @@ Live mic:
 
 - Rust/WASAPI sidecar capture is now the standard live-mic capture path.
 - Always-On-Mic uses the Rust prewarm manager and can prepend adopted sidecar
-  prebuffer frames when recording starts.
+  prebuffer frames when recording starts. The explicit setting includes
+  webcam microphones. With Always On off, webcams skip the temporary idle
+  period after recording.
 - A compatible warm lease now promotes the already-running WASAPI
   `IAudioClient` in place instead of opening a replacement client on every
   hotkey. A hardened five-cycle physical Windows smoke on 2026-07-15 measured
@@ -1367,7 +1369,7 @@ Live mic:
 - Audio-level UI work is throttled to about 60 Hz.
 - Live waveform uses Canvas/RAF instead of per-frame React state.
 - Prepare the recording overlay hidden. On Windows, the layered window caches
-  the capsule, mask, recording light and status text for the current state and
+  the capsule, mask and status text for the current state and
   DPI. Only the signal, progress arc and hover transition animate. Once quiet,
   the render thread waits for an input or state change. Reduced motion uses a
   fixed phase. Keep pixel rendering allocation-free after initialization.
@@ -1378,9 +1380,9 @@ Live mic:
   steady input in reduced motion. A device scale change also wakes the canvas.
   Cap normal drawing at 60 FPS, reduced motion at 10 FPS and DPR at 3.
 - Classic bars reuse a color table and typed buffers. Energy wave and Blue
-  flame reuse 96 samples per strand. Blue Wave evaluates three 81-point
-  curves at every DPI and draws ribbons between them. The 212 × 44 capsule
-  reserves its left cap for the recording light in this style. Keep drawing
+  flame reuse 96 samples per strand. Blue Wave evaluates 81 points per
+  contour at every DPI and draws ribbons across the 212 × 44 capsule.
+  Hovering fades the trace beneath Stop without resizing it. Keep drawing
   independent of React rendering, per-frame allocations and layout reads.
 
 Backend/WebSocket:
@@ -3785,9 +3787,10 @@ Implementation plan:
      a protocol failure. It commits an adopted prewarm session and fires
      `on_ready` only after a non-prebuffer live frame has been processed
      successfully; prebuffer-only or callback-failing starts roll back.
-   - Partly implemented: Python now sends the configured bounded
-     `MIC_PREBUFFER_MS` value as `prebufferMs` when starting the Rust WASAPI
-     frame source, and diagnostics expose the requested value.
+   - Live Mic requests the configured bounded `MIC_PREBUFFER_MS` only with
+     a prewarm ID. Fresh capture and deterministic replay request zero so
+     newly arriving audio counts as live from the first processed block.
+     Diagnostics expose the requested value.
    - Partly implemented: synthetic Rust sidecar capture emits correctly flagged
      prebuffer frames before live frames when `prebufferMs` is requested, and
      `scripts/smoke_rust_audio_sidecar.py --prebuffer-ms ...` reports

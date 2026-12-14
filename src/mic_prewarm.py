@@ -35,11 +35,6 @@ _SOUNDDEVICE_IMPORT_LOCK = threading.Lock()
 _SOUNDDEVICE_IMPORT_ATTEMPTED = False
 
 
-def idle_mic_always_on(manager: Any) -> bool:
-    """Keep the saved preference intact when a camera temporarily owns the route."""
-    return bool(Config.MIC_ALWAYS_ON) and getattr(manager, "webcam_mic", False) is not True
-
-
 def _load_sounddevice_once() -> Any | None:
     global HAS_SOUNDDEVICE, _SOUNDDEVICE_IMPORT_ATTEMPTED, sd
 
@@ -247,7 +242,7 @@ class RustAudioPrewarmManager:
 
     @property
     def webcam_mic(self) -> bool:
-        """Do not hold a combined camera/mic open between explicit captures."""
+        """Combined devices require explicit Always On for idle capture."""
         with self._lock:
             if self._resolved_webcam_route == (Config.MIC_DEVICE, Config.FAVORITE_MIC):
                 return True
@@ -436,7 +431,7 @@ class RustAudioPrewarmManager:
         with self._lock:
             if expected_generation is not None and self._start_generation != expected_generation:
                 return False
-            if not recording_start and self.webcam_mic:
+            if not recording_start and not Config.MIC_ALWAYS_ON and self.webcam_mic:
                 self._pending_active_capture_resume_attempt_at = 0.0
                 return False
             if (
@@ -484,7 +479,7 @@ class RustAudioPrewarmManager:
                 with self._lock:
                     if self._start_generation == start_generation:
                         self._resolved_webcam_route = (configured_device, favorite_mic)
-                    if not recording_start:
+                    if not recording_start and not Config.MIC_ALWAYS_ON:
                         self._pending_active_capture_resume_attempt_at = 0.0
                         return False
             shell_started = time.monotonic()
@@ -507,8 +502,7 @@ class RustAudioPrewarmManager:
             with self._lock:
                 keep_started_session = (
                     self._start_generation == start_generation
-                    and bool(Config.MIC_ALWAYS_ON or temporary)
-                    and (recording_start or not self.webcam_mic)
+                    and (Config.MIC_ALWAYS_ON or (temporary and (recording_start or not self.webcam_mic)))
                     and not (self._paused_for_active_capture or self._paused_for_device_refresh)
                 )
                 if keep_started_session:
@@ -1194,7 +1188,7 @@ class RustAudioPrewarmManager:
             temporary_idle_prewarm = bool(self._temporary_idle_prewarm)
         if pending_stop and not self._stop_owned_prewarm(pending_stop, reason="pending_stop_retry"):
             return False
-        if self.webcam_mic and not self.is_active:
+        if not Config.MIC_ALWAYS_ON and self.webcam_mic and not self.is_active:
             return False
         if not Config.MIC_ALWAYS_ON and not temporary_idle_prewarm:
             self.stop(reason=f"{reason}:disabled")

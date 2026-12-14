@@ -20,7 +20,7 @@ from src.core.provider_errors import ProviderUserError
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import session_started_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict
-from src.mic_prewarm import RustAudioPrewarmManager, idle_mic_always_on
+from src.mic_prewarm import RustAudioPrewarmManager
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.dictation_target import DictationInsertion, DictationTarget
 from src.runtime.env_values import env_int
@@ -452,7 +452,7 @@ class _WebApiLiveMicStartMixin:
             self._cancel_post_recording_mic_prewarm_timer()
             pipeline_runtime_was_cold = _wa().ScriberPipeline is None
             mic_prewarm_manager = (
-                self._mic_prewarm if idle_mic_always_on(self._mic_prewarm) or self._mic_prewarm.is_active else None
+                self._mic_prewarm if _wa().Config.MIC_ALWAYS_ON or self._mic_prewarm.is_active else None
             )
             recheck_audio_conflict = False
             try:

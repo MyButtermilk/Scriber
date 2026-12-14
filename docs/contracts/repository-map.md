@@ -423,13 +423,19 @@
 - `Frontend/client/src/contexts/WebSocketContext.tsx`: shared WebSocket.
 - `Frontend/client/src/lib/backend.ts`: backend URL and Tauri token bridge.
 - `Frontend/client/src/lib/api-types.ts`: shared REST-facing TS types.
+- Outside Live Mic, `ActiveDictationBar` floats at the lower right of the
+  workspace. Keep it outside the sticky notice stack and scrollable content
+  so a hotkey does not shift the page. Preserve access to Stop, the reader
+  toolbar and the last controls at the bottom of the document.
 - The Windows layered window in `Frontend/src-tauri/src/win32_overlay.rs`
   and the fallback in `Frontend/client/src/components/NativeRecordingOverlay.tsx`
   center a 212 × 44 capsule inside a 244 × 72 logical window. Only a recording
-  accepts Stop. The full capsule is the target. Exclude the shadow from Stop,
-  clear presses on a state change and keep the 30-pixel control concentric
-  with the left cap. Show it on hover or keyboard focus, by default for touch
-  and throughout Stop feedback. A failed Stop requires an explicit retry.
+  accepts Stop. Hover anywhere on the capsule to show the 30-pixel Stop
+  button concentric with the left cap. A press on the waveform leaves the
+  recording running. Clear presses on a state change. Keep the WebView button
+  visible on keyboard focus or without hover support. The non-activating
+  Windows window preserves editor focus. A failed Stop replaces the signal
+  with a full-width explicit retry.
 - `win32_overlay_render.rs` draws Windows frames using a cached background.
   WebView windows and settings samples share `RecordingVisualizer.tsx` and
   `OverlayCanvas.tsx`. Keep normal alpha composition, the rounded clip and
@@ -437,10 +443,10 @@
   become an opaque rectangle in WebView2. Keep the listener-before-ready
   handshake above and the fine-pointer hover rule on hybrid displays.
 - Keep existing style identifiers and the `bars` default. The classic bars,
-  `energy_wave` (9 strands) and `blue_flame` (16 strands) span the capsule,
-  fading only under the Stop control. The two strand renderers reuse
-  96 samples per strand. `blue_wave` reserves the left cap for a recording
-  light. Its three filled curves use 81 points each, with shared numerical
+  `energy_wave` (9 strands), `blue_flame` (16 strands) and `blue_wave` span
+  the capsule. Fade the signal under the Stop control without shifting
+  the peaks. The two strand renderers reuse 96 samples per strand.
+  Blue Wave uses 81 points per contour, with shared numerical
   examples in the Rust and TypeScript tests. The style selector displays
   static samples. Preview plays a finite synthetic signal locally, without
   audio capture, IPC or persistence until the user applies a selection.

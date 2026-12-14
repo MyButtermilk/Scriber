@@ -87,8 +87,10 @@ Already implemented and should not be regressed:
   The command palette and recorder share the settings cache. Live Mic uses
   the existing session's level events to animate the waveform, decorative
   contours and halo without opening a device, reading layout or re-rendering
-  the page. Build SVG contour paths once. The idle waveform stays flat and
-  the contours move by transform on the same frame as the waveform.
+  the page. Build the waveform and contour paths once. Keep the same artwork
+  and stacking order from idle through stop. Transform the coloured contours
+  and the flat-at-rest waveform together from the same level sample, allowing
+  CSS to settle both back to rest even when stopped mid-syllable.
   Stop scheduling frames after decay, on hide and on stop. Reduced motion
   uses halo opacity only. The bar count belongs to the classic overlay.
   Manual transcript scrolling pauses following until the user returns to

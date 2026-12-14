@@ -1717,8 +1717,9 @@ configuration.
   application focused. Windows owns a native layered window on a dedicated
   message thread. Show it without activation, acknowledge physical visibility
   through `IsWindowVisible` and keep level updates off the blocking path.
-  An actionable Stop press must begin and end inside the capsule in recording
-  mode. Hide and mode changes invalidate pending presses.
+  Hovering the capsule reveals Stop. The press must begin and end inside
+  the round Stop button. An explicit retry uses the entire labeled capsule.
+  Hide and mode changes invalidate pending presses.
 - On WebView platforms the shell dispatches prepare, show and hide through
   Tauri's window API and checks the physical state before publishing the
   renderer event. Both paths expose requested and native visibility through

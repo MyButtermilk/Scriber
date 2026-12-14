@@ -199,6 +199,7 @@ it("draws four static setting samples and updates only the bars when the count c
   );
   const view = render(previews(45));
   expect(view.container.querySelectorAll('canvas[data-render-profile="static-sample"]')).toHaveLength(4);
+  expect(view.container.querySelector("svg")).toBeNull();
   const strokes = vi.mocked(context.stroke).mock.calls.length;
   expect(strokes).toBeGreaterThan(0);
   vi.mocked(context.roundRect).mockClear();
@@ -284,7 +285,8 @@ it("keeps Blue Wave flat during silence, reuses its gradients and responds to sp
   frame(34);
   expect(context.clearRect).toHaveBeenCalledTimes(1);
   expect(context.fill).not.toHaveBeenCalled();
-  expect(context.lineTo).toHaveBeenLastCalledWith(200, 22);
+  expect(context.moveTo).toHaveBeenLastCalledWith(0, 22);
+  expect(context.lineTo).toHaveBeenLastCalledWith(212, 22);
   expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
   meter.setRms(0.000031);
   expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
@@ -294,6 +296,8 @@ it("keeps Blue Wave flat during silence, reuses its gradients and responds to sp
   frame(51);
   frame(68);
   expect(context.fill).toHaveBeenCalled();
+  expect(context.moveTo).toHaveBeenLastCalledWith(0, 22);
+  expect(context.lineTo).toHaveBeenLastCalledWith(212, 22);
   expect(context.createLinearGradient).toHaveBeenCalledTimes(gradients);
   view.unmount();
   expect(cancelAnimationFrame).toHaveBeenCalled();

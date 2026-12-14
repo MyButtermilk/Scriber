@@ -255,7 +255,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
 
   useLayoutEffect(() => {
     // The narrow reader scrolls the document. Its sticky toolbar must clear
-    // both capture controls, including when a meeting title wraps.
+    // meeting controls and notices, including when a meeting title wraps.
     const bars = captureBars.current;
     const frame = bars?.parentElement;
     if (!reader || !bars || !frame || typeof ResizeObserver === "undefined") return;
@@ -290,7 +290,6 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
       </a>
 
       <div ref={captureBars} className="sticky top-0 z-40 shrink-0">
-        {currentKey !== "/" && <ActiveDictationBar />}
         <ActiveMeetingPill inlineMeeting={inlineMeeting} />
         <HeldDictationBar />
         <SettingsConfirmation />
@@ -344,7 +343,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
         <aside
           data-collapsed={collapsed}
           className={cn(
-            "hidden shrink-0 flex-col overflow-y-auto border-r border-border bg-sidebar pb-4 md:flex",
+            "workspace-sidebar hidden shrink-0 flex-col overflow-y-auto pb-4 md:flex",
             collapsed ? "w-[72px] px-3" : "w-[222px] px-3.5",
           )}
         >
@@ -386,6 +385,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
                 </div>
               </div>
               <AppOverlayScrollbar scrollContainerRef={scrollContainerRef} />
+              {currentKey !== "/" && <ActiveDictationBar />}
             </div>
           </PodcastPlayback>
         </main>

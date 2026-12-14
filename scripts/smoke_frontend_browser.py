@@ -6127,11 +6127,13 @@ new Promise(resolve=>requestAnimationFrame(()=>{
     const label=disc.nextElementSibling.getBoundingClientRect();
     const centerError=Math.max(Math.abs(ring.width-ring.height), Math.abs(inner.width-inner.height),
       Math.abs(inner.x+inner.width/2-ring.x-ring.width/2), Math.abs(inner.y+inner.height/2-ring.y-ring.height/2));
-    const wave=document.querySelector('.recorder-ribbon[role="img"] g:last-child path');
+    const wave=document.querySelector('.recorder-ribbon[role="img"] g:last-child');
     const crest=document.querySelector('.voice-contours .voice-crest');
-    const box=wave?.ownerSVGElement.getBBox();
+    const box=wave?.ownerSVGElement.getBoundingClientRect();
+    const fan=wave?.getBoundingClientRect();
     resolve({centerError,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom,
-      lift:crest?.getCTM()?.b ?? 0,curve:wave?.getAttribute('d'),margin:box && Math.min(box.y,160-box.y-box.height)});
+      lift:crest?.getCTM()?.b ?? 0, opacity:getComputedStyle(crest.ownerSVGElement).opacity,
+      curve:wave && getComputedStyle(wave).transform,margin:box && Math.min(fan.top-box.top,box.bottom-fan.bottom)});
 }))
 """)
             )
@@ -6142,6 +6144,8 @@ new Promise(resolve=>requestAnimationFrame(()=>{
             raise RuntimeError("The recording ribbon extends beyond its viewBox")
         if not any(row["lift"] > 0 for row in readings):
             raise RuntimeError("The Live Mic illustration did not respond to speech")
+        if any(row["opacity"] != "1" for row in readings):
+            raise RuntimeError("The coloured Live Mic contours faded out during recording")
         peak = max(readings, key=lambda row: row["ringRadius"])
         peak["distinctCurves"] = len(curves)
         results[f"halo{width}"] = peak
@@ -6230,8 +6234,16 @@ new Promise(resolve=>requestAnimationFrame(()=>{
         await click('aside a[href="/file"]')
         await check(
             "file",
-            """({ok:!!document.querySelector('.active-dictation button:enabled')
-            && location.pathname === '/file' && !document.body.innerText.includes("Section 65.")})""",
+            """(() => {
+            const panel = document.querySelector('.active-dictation');
+            const box = panel?.getBoundingClientRect();
+            const main = document.querySelector('main').getBoundingClientRect();
+            return {ok:!!panel?.querySelector('button:enabled')
+                && location.pathname === '/file' && !document.body.innerText.includes("Section 65.")
+                && main.top === 0 && box.right < innerWidth && box.right > innerWidth - 32
+                && box.bottom < innerHeight && box.bottom > innerHeight - 32,
+                top: main.top, right: box?.right, bottom: box?.bottom};
+        })()""",
         )
         await picture("file")
         reads = backend.live_mic_state_reads
@@ -6278,9 +6290,13 @@ new Promise(resolve=>requestAnimationFrame(()=>{
                 const rect = node.getBoundingClientRect();
                 return node.contains(document.elementFromPoint(rect.x + rect.width/2,rect.y+rect.height/2));
             };
-            return {ok:scrollY > 500 && hit(stop) && hit(toolbar) &&
-                toolbar.getBoundingClientRect().top >= stop.getBoundingClientRect().bottom,
-                scrollY,stopBottom:stop.getBoundingClientRect().bottom, toolbarTop:toolbar.getBoundingClientRect().top};
+            const panel = stop.closest('.active-dictation').getBoundingClientRect();
+            const lastSection = Array.from(document.querySelectorAll('[data-transcript-section-header]')).at(-1);
+            return {ok:scrollY > 500 && hit(stop) && hit(toolbar) && panel.left >= 0
+                && panel.bottom <= innerHeight && panel.bottom > innerHeight-32
+                && lastSection && lastSection.getBoundingClientRect().bottom <= panel.top
+                && toolbar.getBoundingClientRect().bottom < panel.top,
+                scrollY, stopBottom:stop.getBoundingClientRect().bottom, toolbarTop:toolbar.getBoundingClientRect().top};
         })()""",
         )
         await picture("reader")
@@ -10303,6 +10319,8 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
     async invoke(command, args) {
       switch (command) {
         case 'get_backend_access': return {baseUrl: __BACKEND__, sessionToken:''};
+        case 'ensure_backend_running': return {baseUrl: __BACKEND__, ready:true, running:true};
+        case 'navigation_listener_ready': return null;
         case 'plugin:app|version': return '0.5.156';
         case 'plugin:event|listen': listeners.set(args.event,args.handler); return args.handler;
         case 'plugin:event|unlisten': listeners.delete(args.event); return;
@@ -10359,20 +10377,16 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   const {createBlueWave} = await import('/src/lib/blue-wave-paint.ts');
   const example = document.querySelector('.native-recording-pill').parentElement;
   const stop = example.querySelector('button');
-  const box = stop.getBoundingClientRect();
+  const pill = example.querySelector('.native-recording-pill');
+  const box = pill.getBoundingClientRect();
   const icon = stop.querySelector('.native-stop-icon').getBoundingClientRect();
-  const mic = example.querySelector('svg circle:first-child');
-  const cap = mic.getBoundingClientRect();
-  const rim = parseFloat(getComputedStyle(mic).strokeWidth)/2;
-  const outer = parseFloat(getComputedStyle(stop).borderTopLeftRadius);
-  const lensRadius = cap.width/2+rim;
-  const micGap = cap.left-box.left-rim;
+  const outer = parseFloat(getComputedStyle(pill).borderTopLeftRadius);
   const stopRadius = icon.width/2;
   const stopGap = icon.left-box.left;
-  const centered = [icon,cap].every(b=>Math.abs(b.width-b.height)<0.1
-    && Math.abs(b.x+b.width/2-box.x-outer)<0.1 && Math.abs(b.y+b.height/2-box.y-outer)<0.1);
-  const radii = {outer,lensRadius,micGap,stopRadius,stopGap};
-  const clickable = [22,106,200].every(x=>stop.contains(document.elementFromPoint(box.x+x,box.y+22)));
+  const centered = Math.abs(icon.width-icon.height)<0.1 && Math.abs(icon.x+stopRadius-box.x-outer)<0.1
+    && Math.abs(icon.y+stopRadius-box.y-outer)<0.1;
+  const radii = {outer,stopRadius,stopGap};
+  const noMic = !pill.querySelector('svg');
   const board = document.createElement('div');
   board.style.cssText = 'position:fixed;inset:0;display:grid;grid-template-columns:repeat(3,1fr);z-index:10';
   const poses = [[0.9,1370],[0.98,100],[0.92,680],[1,1900],[0.82,3400],[0.74,4100],[0.46,0],[0.24,2000],[0,3000]];
@@ -10393,17 +10407,20 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
     const draw = createBlueWave({ctx,width,height,pixelRatio:scale});
     draw(level,now,16,false);
     const {data} = ctx.getImageData(0,0,canvas.width,canvas.height);
-    let top = canvas.height, bottom = -1, outsideBlue = 0;
+    let left = canvas.width, right = -1, top = canvas.height, bottom = -1, outsideBlue = 0;
     for (let i=3;i<data.length;i+=4) {
       if (data[i]<32) continue;
       // Keep saturated blues at or below 225 degrees, even along the fading tail.
       const red=data[i-3], green=data[i-2], blue=data[i-1];
       if (data[i]>=96 && blue-red>32 && 4*(green-red)<blue-red) outsideBlue++;
       const y = Math.floor(i/4/canvas.width);
+      const x = Math.floor(i/4)%canvas.width;
+      left=Math.min(x,left);
+      right=Math.max(x,right);
       top=Math.min(y,top);
       bottom=Math.max(y,bottom);
     }
-    bounds.push({level,now,top:top/scale,bottom:(bottom+1)/scale,outsideBlue});
+    bounds.push({level,now,left:left/scale,right:(right+1)/scale,top:top/scale,bottom:(bottom+1)/scale,outsideBlue});
   }
   document.body.append(board);
   // Time the real renderer, including pixel transport. Wall-clock samples are
@@ -10426,19 +10443,23 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   }
   times.sort((a,b)=>a-b);
   const {pageErrors,unhandledRejections} = window.__scriberSmoke;
-  return {scale,bounds,radii,centered,clickable,pageErrors,unhandledRejections,medianDrawMs:times[5],slowDrawMs:times[9]};
+  return {scale,bounds,radii,centered,noMic,pageErrors,unhandledRejections,medianDrawMs:times[5],slowDrawMs:times[9]};
 })()
 """)
             quiet = state["bounds"][-1]
             state["ok"] = (
                 state["scale"] == scale
                 and state["centered"]
-                and state["radii"] == {"outer": 22, "lensRadius": 14, "micGap": 8, "stopRadius": 15, "stopGap": 7}
-                and state["clickable"]
+                and state["radii"] == {"outer": 22, "stopRadius": 15, "stopGap": 7}
+                and state["noMic"]
                 and not state["pageErrors"]
                 and not state["unhandledRejections"]
                 and all(
-                    0 < pose["top"] < 22 < pose["bottom"] < 44 and not pose["outsideBlue"] for pose in state["bounds"]
+                    0 < pose["top"] < 22 < pose["bottom"] < 44
+                    and pose["left"] < 15
+                    and pose["right"] > 197
+                    and not pose["outsideBlue"]
+                    for pose in state["bounds"]
                 )
                 and state["bounds"][0]["bottom"] - state["bounds"][0]["top"] > 25
                 and abs(quiet["top"] + quiet["bottom"] - 44) < 0.1
@@ -10449,6 +10470,52 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             )
             samples.append(state)
         return {"ok": all(sample["ok"] for sample in samples), "samples": samples}
+
+    # Only the desktop shell renders the draggable title bar. Its left edge
+    # must follow the actual navigation rail, including when zoom hides it.
+    for width, route, ready in (
+        (1280, "/meetings", ".meeting-start-bar"),
+        (1280, "/", ".recorder-console"),
+        (960, "/", ".recorder-console"),
+        (390, "/", ".recorder-console"),
+    ):
+        await size(width, 800, 1.25)
+        await arrive(f"{route}?shellFixture=1", ready)
+        state = await cdp.evaluate(r"""
+(async () => {
+  await document.fonts.ready;
+  const bar = document.querySelector('.desktop-titlebar');
+  const drag = bar.querySelector('[data-tauri-drag-region]');
+  const frame = bar.closest('.app-window-frame');
+  const rail = document.querySelector('.workspace-sidebar');
+  const left = getComputedStyle(rail, '::before');
+  const rect = rail.getBoundingClientRect();
+  const main = getComputedStyle(document.querySelector('#main-content .bg-background'));
+  const aligned = rect.width
+    ? left.top === '0px' && left.left === '0px' && parseFloat(left.width) === rect.right
+      && parseFloat(left.height) === frame.clientHeight && parseFloat(left.borderRightWidth) > 0
+      && left.backgroundColor !== main.backgroundColor
+    : getComputedStyle(rail).display === 'none';
+  return {sidebar:rect.width, aligned, draggable:document.elementFromPoint(16, 16) === drag,
+    matchesPage:getComputedStyle(bar).backgroundColor === 'rgba(0, 0, 0, 0)'
+      && getComputedStyle(frame).backgroundColor === main.backgroundColor,
+    controls:bar.querySelectorAll('button').length};
+})()
+""")
+        state["ok"] = (
+            state["sidebar"] == {1280: 222, 960: 72, 390: 0}[width]
+            and state["aligned"]
+            and state["draggable"]
+            and state["matchesPage"]
+            and state["controls"] == 3
+        )
+        state["screenshot"] = await capture_page_screenshot(
+            cdp,
+            output_dir=output,
+            label=f"titlebar-{route.strip('/') or 'live'}-{width}-{args.layout}",
+            reset_scroll=False,
+        )
+        samples.append({"route": route, "width": width, **state})
 
     async def tray_view(name: str, count: int) -> None:
         await move_pointer(1, 1)
@@ -10626,11 +10693,6 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   const sample=dialog.querySelector('.overlay-sample');
   const box=sample.getBoundingClientRect();
   const canvas=sample.querySelector('canvas');
-  const offset=pill=>{
-    const cap=pill.getBoundingClientRect(), dot=pill.querySelector('svg circle:first-child')?.getBoundingClientRect();
-    if (!dot) return null;
-    return Math.max(Math.abs(dot.x+dot.width/2-cap.x-cap.height/2),Math.abs(dot.y+dot.height/2-cap.y-cap.height/2));
-  };
   const still=document.querySelector('#setting-overlay canvas[data-visualizer-style=blue-wave]').parentElement;
   const clipped=Array.from(dialog.querySelectorAll('button')).filter(button=>{
     const b=button.getBoundingClientRect();
@@ -10641,7 +10703,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   await new Promise(resolve=>setTimeout(resolve,200));
   const {pageErrors,unhandledRejections}=window.__scriberSmoke;
   return {width:innerWidth,style:canvas.dataset.visualizerStyle,animated:image!==canvas.toDataURL(),
-    previewWidth:box.width,previewHeight:box.height,stillOffset:offset(still),demoOffset:offset(sample),
+    previewWidth:box.width,previewHeight:box.height,noMic:![still,sample].some(pill=>pill.querySelector('svg')),
     overflow:dialog.scrollWidth-dialog.clientWidth,clipped:clipped.length,pageErrors,unhandledRejections};
 })()
 """)
@@ -10661,7 +10723,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             and state["animated"]
             and abs(state["previewWidth"] - 212) < 1
             and abs(state["previewHeight"] - 44) < 1
-            and all(value is not None and value < 1 for value in (state["stillOffset"], state["demoOffset"]))
+            and state["noMic"]
             and state["overflow"] <= 1
             and not state["clipped"]
             and not state["pageErrors"]
@@ -10688,12 +10750,18 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
         sample_name = style if rms is None else f"{style}-rms-{rms}"
         await arrive(f"/?overlay=1&overlayMode={mode}&overlayStyle={style}{level_query}", ".native-recording-pill")
         idle_shot = None
+        idle_hidden = True
         if mode == "recording":
             await cdp.evaluate("document.fonts.ready.then(() => new Promise(resolve => setTimeout(resolve, 300)))")
+            idle_hidden = await cdp.evaluate("""(() => {
+              const button=document.querySelector('.native-recording-stop');
+              return getComputedStyle(button).opacity==='0' && !button.contains(document.elementFromPoint(38,36));
+            })()""")
             idle_shot = await capture_page_screenshot(
                 cdp, output_dir=output, label=f"overlay-idle-{sample_name}-{args.layout}", reset_scroll=False
             )
-        await move_pointer(47, 39)
+        # Hover the waveform, away from the button, to expose Stop.
+        await move_pointer(122, 36)
         state = await cdp.evaluate(r"""
 (async () => {
   await document.fonts.ready;
@@ -10712,7 +10780,9 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
   const hiddenAnimations=pill.getAnimations({subtree:true}).filter(animation=>animation.effect?.target?.closest('[aria-hidden=true].opacity-0'));
   const {pageErrors,unhandledRejections}=window.__scriberSmoke;
   return {left,top,width,height,locale:document.documentElement.lang,style:pill.dataset.visualizerStyle,
-    concentric,moving,stopClickable:!!stop && targets.every(target=>stop.contains(target)),stopTabbable:stop?.tabIndex===0,hiddenAnimations:hiddenAnimations.length,
+    concentric,moving,stopClickable:!!stop && getComputedStyle(stop).opacity==='1' && stop.contains(targets[0]),
+    waveClickable:!!stop && targets.slice(1).some(target=>stop.contains(target)),stopTabbable:stop?.tabIndex===0,
+    hiddenAnimations:hiddenAnimations.length,
     clipped:clipped.length,pageErrors,unhandledRejections};
 })()
 """)
@@ -10724,6 +10794,8 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
             and state["concentric"]
             and state["moving"] == (mode == "recording" and style == "blue_wave" and rms != 0)
             and state["stopClickable"] == (mode == "recording")
+            and not state["waveClickable"]
+            and idle_hidden
             and not state["hiddenAnimations"]
             and state["stopTabbable"] == (mode == "recording")
             and not state["clipped"]
@@ -10742,6 +10814,22 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
     owner = "61b1a206-56f6-456e-a709-ddbd4aacd221"
     backend.settings["overlayVisualizerStyle"] = "blue_wave"
     await arrive("/?overlay=1&shellFixture=1", ".native-recording-pill[data-visualizer-style=blue_wave] button")
+    await move_pointer(1, 1)
+    await press_key(cdp, "Tab", 9)
+    await wait_for_interaction_state(
+        cdp,
+        label="overlay-stop-keyboard",
+        timeout_sec=args.page_timeout_sec,
+        expression="""({ok:document.activeElement?.matches('.native-recording-stop') &&
+            getComputedStyle(document.activeElement).opacity==='1'})""",
+    )
+    await click_page_coordinates(cdp, x=122, y=36)
+    samples.append(
+        {
+            "route": "overlay-wave-press",
+            "ok": await cdp.evaluate("!!document.querySelector('.native-recording-stop[data-feedback=false]')"),
+        }
+    )
     await click_page_coordinates(cdp, x=38, y=36)
     await click_page_coordinates(cdp, x=38, y=36)
     await asyncio.wait_for(backend.live_mic_stop_received.wait(), timeout=args.page_timeout_sec)
@@ -12234,9 +12322,13 @@ async def inspect_layouts(
   if (halo && halo.getBoundingClientRect().width) {
     const ring = halo.getBoundingClientRect(), disc = halo.parentElement.getBoundingClientRect();
     const gaps = [disc.left-ring.left, disc.top-ring.top, ring.right-disc.right, ring.bottom-disc.bottom];
-    const idleLines = Array.from(document.querySelectorAll('.recorder-ribbon[aria-hidden="true"] path'));
+    const idleLines = Array.from(document.querySelectorAll('.recorder-ribbon[aria-hidden="true"] g'));
+    const button = getComputedStyle(halo.parentElement);
+    const dot = getComputedStyle(document.querySelector('.recorder-status'), '::before');
     micRadii = {inner:disc.width/2,outer:ring.width/2,padding:gaps[0],
-      flat: idleLines.length > 0 && idleLines.every(line=>line.getBBox().height < 0.1),
+      painted: matchMedia('(forced-colors: active)').matches || (button.backgroundImage.includes('linear-gradient')
+        && button.boxShadow !== 'none' && dot.backgroundColor !== 'rgba(0, 0, 0, 0)'),
+      flat: idleLines.length > 0 && idleLines.every(line=>line.getBoundingClientRect().height < 0.1),
       concentric: gaps.every(gap=>Math.abs(gap-gaps[0])<0.1) && ring.height===ring.width && disc.height===disc.width
         && getComputedStyle(halo).borderRadius==='50%' && getComputedStyle(halo.parentElement).borderRadius==='50%'};
   }
@@ -12422,6 +12514,7 @@ async def inspect_layouts(
                 state["ok"] = (
                     state["ok"]
                     and radii["concentric"]
+                    and radii["painted"]
                     and radii["flat"]
                     and radii["padding"] == 16
                     and radii["inner"] + radii["padding"] == radii["outer"]
@@ -13021,7 +13114,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     windows.add_argument(
         "--auxiliary-windows",
         action="store_true",
-        help="Measure WebView tray and recording overlay layouts with synthetic events. Requires --layout.",
+        help="Measure the desktop title bar, tray and recording overlay with synthetic events. Requires --layout.",
     )
     parser.add_argument(
         "--layout-end",

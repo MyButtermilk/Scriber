@@ -1,6 +1,8 @@
 /* Surface, text and status roles belong to the window. Source accents
    belong to the destination, whether it is a link, a page or a reader. */
 :root {
+  /* The production CSS transform needs an explicit scheme for both halves of light-dark(). */
+  color-scheme: light;
   --background: var(--window-light, 40 23.1% 97.5%);
   --foreground: 213.9 23.2% 19.4%;
   --sidebar: 45 12.5% 93.7%;
