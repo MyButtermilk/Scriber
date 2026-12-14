@@ -608,6 +608,61 @@ it("defers history, the import inbox and delivery records until their sections c
   expect(observed.stream).toBe("events");
 });
 
+it("moves the mounted meeting weave on either steady input and settles on silence, pause and signal loss", () => {
+  vi.useFakeTimers();
+  const live = liveMeeting();
+  const { container, rerender } = renderMeeting(live);
+  const signal = container.querySelector<HTMLElement>(".meeting-metadata .meeting-signal")!;
+  const weave = signal.querySelector(".meeting-weave")!;
+  const curves = Array.from(weave.querySelectorAll("path"));
+  const drift = () => signal.style.getPropertyValue("--meeting-drift");
+  const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+  expect(curves.length).toBeGreaterThan(0);
+  expect(drift()).toBe("");
+  for (const source of ["microphone", "system"] as const) {
+    level(source, 0.1);
+    advance(100);
+    const first = drift();
+    expect(first).not.toBe("");
+    level(source, 0.1);
+    advance(100);
+    expect(drift()).not.toBe(first);
+    level(source, 0);
+    advance(100);
+    expect(drift()).toBe("");
+  }
+  level("microphone", 0.1);
+  level("system", 0.1);
+  advance(100);
+  expect(drift()).not.toBe("");
+  const key = ["/api/meetings", live.id];
+  client.setQueryData(key, { ...live, state: "paused" });
+  rerender(workspace(live.id));
+  expect(drift()).toBe("");
+  client.setQueryData(key, live);
+  rerender(workspace(live.id));
+  advance(100);
+  expect(drift()).toBe("");
+  level("system", 0.2);
+  advance(100);
+  expect(drift()).not.toBe("");
+  advance(1_600);
+  expect(drift()).toBe("");
+  expect(signal.querySelector(".meeting-weave")).toBe(weave);
+  expect(curves.every((path) => weave.contains(path))).toBe(true);
+});
+
+it("keeps the artwork still with reduced motion while the actual meters still report", () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const { container } = renderMeeting(liveMeeting());
+  const signal = container.querySelector<HTMLElement>(".meeting-metadata .meeting-signal")!;
+  level("microphone", 0.1);
+  act(() => vi.advanceTimersByTime(200));
+  expect(signal.style.getPropertyValue("--meeting-drift")).toBe("");
+  expect(screen.getByText("Signal received")).toBeVisible();
+});
+
 it("paints only changed meter widths while both audio sources continue to report", () => {
   vi.useFakeTimers();
   const { container } = renderMeeting(liveMeeting());
@@ -694,19 +749,24 @@ it("animates the library illustration from presence samples only while the match
   client.setQueryData(key, { activeMeeting: live });
   const { container, rerender } = render(workspace(""));
   const signal = container.querySelector<HTMLElement>(".meeting-start-bar .meeting-signal")!;
+  const drift = () => signal.style.getPropertyValue("--meeting-drift");
   expect(observed.stream).toBe("meeting_audio_presence");
   level("system", 0.1, "another-meeting");
   expect(signal).not.toHaveAttribute("data-system");
+  expect(drift()).toBe("");
   level("microphone", 0.1);
   expect(signal.style.getPropertyValue("--microphone")).toBe("0.67");
+  expect(drift()).not.toBe("");
   act(() => vi.advanceTimersByTime(1_000));
   level("system", 1);
   act(() => vi.advanceTimersByTime(600));
   expect(signal).not.toHaveAttribute("data-microphone");
   expect(signal).toHaveAttribute("data-system");
+  expect(drift()).not.toBe("");
   show(false);
   expect(observed.stream).toBe("events");
   expect(signal).not.toHaveAttribute("data-system");
+  expect(drift()).toBe("");
   level("microphone", 0.1);
   expect(signal).not.toHaveAttribute("data-microphone");
   show(true);

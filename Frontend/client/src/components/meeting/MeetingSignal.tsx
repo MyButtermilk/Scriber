@@ -18,7 +18,7 @@ const reply = contourBand(
   3,
 );
 
-// Each fold and its fine trace follow the same input as the level bars.
+// The five woven layers share the movement. Each trace remains true to its own input.
 export const MeetingSignal = memo(function MeetingSignal({ ref }: { ref?: Ref<HTMLSpanElement> }) {
   const id = useId();
   return (
@@ -47,8 +47,8 @@ export const MeetingSignal = memo(function MeetingSignal({ ref }: { ref?: Ref<HT
           </linearGradient>
         </defs>
         <g stroke="currentColor" strokeWidth=".8" opacity=".8">
-          <path d="M-8 66C85 105 85 -38 197 29S266 99 372 38" />
-          <path d="M-8 61C73 125 132 -5 212 10S270 80 372 64" />
+          <path className="meeting-thread--microphone" d="M-8 66C85 105 85 -38 197 29S266 99 372 38" />
+          <path className="meeting-thread--system" d="M-8 61C73 125 132 -5 212 10S270 80 372 64" />
         </g>
         <g color="#cbf9ff">
           <ContourBand className="meeting-fold--microphone" shape={microphone} paint={id + "-blue"} />

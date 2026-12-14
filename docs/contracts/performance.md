@@ -88,11 +88,14 @@ Already implemented and should not be regressed:
   the existing session's level events to animate the waveform, decorative
   contours and halo without opening a device, reading layout or re-rendering
   the page. Build the waveform and contour paths once. Keep the same artwork
-  and stacking order from idle through stop. Transform the coloured contours
-  and the flat-at-rest waveform together from the same level sample, allowing
-  CSS to settle both back to rest even when stopped mid-syllable.
+  and stacking order from idle through stop. Transform all contours, fine
+  outlines, guide lines and the flat-at-rest waveform from the same level
+  sample. Let CSS settle them back to rest even when stopped mid-syllable.
   Stop scheduling frames after decay, on hide and on stop. Reduced motion
   uses halo opacity only. The bar count belongs to the classic overlay.
+  Keep the recorder and microphone position stable across normal start and
+  stop. A wrapped provider name takes space from the scrollable transcript
+  preview. Explicit expansion and warnings can still enlarge the card.
   Manual transcript scrolling pauses following until the user returns to
   the bottom, jumps to the latest text, or starts a new recording.
 - The Meetings page owns each note queue, pagehide flush and autosave delay
@@ -163,14 +166,16 @@ Already implemented and should not be regressed:
   and body together. Short reads, terminal packets and partial writes must
   preserve all samples or surface a capture error.
 - Subscribe visible Meeting meters to bounded samples and the compact
-  recording indicator to activity only. The two Meeting traces and colored
-  folds use the same microphone and system samples as the meters. The traces
-  start flat. The artwork stays still with reduced motion and returns to
-  rest on pause, missing samples or silence. When returning to the Meetings
-  library during a recording, reuse the status pill's 1 Hz presence samples
-  without requesting a full meter stream. Hidden pages can suspend meter
-  events, playback indexing and UI updates. Reconcile transcript and state
-  changes on return. Never apply the UI sample rate to recorded or live PCM.
+  recording indicator to activity only. Each Meeting trace starts flat and
+  follows only its own meter. Either input moves all three bands and both
+  fine lines, with the corresponding band leading. Use the existing meter
+  clock for sustained sound. The artwork stays still with reduced motion
+  and returns to rest on pause, missing samples or silence. On returning to
+  the Meetings library during a recording, reuse the status pill's 1 Hz
+  presence samples without requesting a full meter stream. Hidden pages can
+  suspend meter events, playback indexing and UI updates. Reconcile transcript
+  and state changes on return. Never apply the UI sample rate to recorded or
+  live PCM.
 - Long Meeting analysis is chunk-budgeted, concurrency-limited, hierarchically
   reduced, and persistently cached. Meeting finalization renews its durable
   lease, applies duration-scaled provider budgets, and deduplicates cross-track

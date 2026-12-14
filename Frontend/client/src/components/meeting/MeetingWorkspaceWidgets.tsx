@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   createMeetingLevels,
   LEVEL_STALE_MS,
+  paintMeetingDrift,
   paintMeetingSignal,
   readMeetingLevel,
   updateMeetingLevel,
@@ -344,6 +345,7 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
     }
     const levels = createMeetingLevels();
     const signal = signalRef.current;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const started = performance.now();
     const track = (source: keyof typeof levels, bar: HTMLDivElement, show: (status: LevelStatus) => void) => {
       let width = 0;
@@ -368,6 +370,7 @@ export const MeetingLevelMeters = memo(function MeetingLevelMeters({
       const now = performance.now();
       const mic = paintMic(now);
       const output = paintSystem(now);
+      if (!reduced?.matches) paintMeetingDrift(signal, now);
       if (mic === "stale" && output === "stale") {
         window.clearInterval(timer);
         timer = undefined;
