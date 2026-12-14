@@ -14,6 +14,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.settings import STTSettings
+from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.tests.utils import run_test
 from pipecat.transcriptions.language import Language
 
@@ -85,6 +86,10 @@ def test_onnx_services_initialize_complete_pipecat_1_5_settings(monkeypatch):
     assert segmented._settings.language is None
     assert buffered._settings.model == "test-model"
     assert buffered._settings.language == "de"
+    assert buffered._ttfs_p99_latency == DEFAULT_TTFS_P99
+    assert segmented._ttfs_p99_latency == DEFAULT_TTFS_P99
+    custom = onnx_local_service.OnnxLocalBufferedSTTService(model_name="test-model", ttfs_p99_latency=0.4)
+    assert custom.service_metadata_frame().ttfs_p99_latency == 0.4
 
 
 @pytest.mark.asyncio

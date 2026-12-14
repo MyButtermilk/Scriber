@@ -15,12 +15,24 @@
 }
 
 @media (min-width: 768px) {
+  .app-page-shell:has(> .page-intro) {
+    padding-top: 0;
+  }
+
   .page-intro {
     position: sticky;
     top: 0;
     z-index: 20;
-    margin-top: -1rem;
-    padding-top: 1rem;
+    padding-block: 0.5rem 1rem;
+  }
+
+  /* Center each group on the brand row even when the actions wrap. */
+  .page-intro > div:first-child {
+    align-items: flex-start;
+  }
+
+  .page-intro > div:first-child > div {
+    min-height: calc(var(--workspace-header-height) - 1rem);
   }
 
   .app-scroll-viewport {

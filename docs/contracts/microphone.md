@@ -121,7 +121,10 @@
   producers until its release is proven.
   Status diagnostics must keep prewarm IDs redacted and preserve
   response time, active/inactive reason, buffered-frame counters, and restart
-  counts. The prewarm diagnostics also expose a bounded redacted `recentEvents`
+  counts. When the stream is already warm on resume after in-place demotion,
+  close the attempt with zero restart gap and no detach-to-ready measurement.
+  A later device refresh must never inherit this timer.
+  The prewarm diagnostics also expose a bounded redacted `recentEvents`
   timeline for start/stop/adoption/watchdog restarts so short Windows
   privacy-indicator dropouts are visible in support bundles without increasing
   steady-state log volume. Rust app-prewarm verification must include

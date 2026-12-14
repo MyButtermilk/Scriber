@@ -40,6 +40,7 @@ CORE_RUNTIME_IMPORTS: tuple[tuple[str, str], ...] = (
     ("pipecat.processors.frame_processor", "Pipecat frame processor dependency"),
     ("pipecat.services.ai_service", "Pipecat AI service dependency"),
     ("pipecat.services.settings", "Pipecat STT settings dependency"),
+    ("pipecat.services.stt_latency", "Pipecat STT latency defaults for Azure MAI and local ONNX"),
     ("pipecat.services.stt_service", "Pipecat STT base dependency"),
     ("pipecat.transcriptions.language", "Pipecat language dependency"),
     ("pipecat.transports.base_input", "Pipecat audio input transport dependency"),

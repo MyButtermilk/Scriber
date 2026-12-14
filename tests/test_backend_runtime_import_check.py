@@ -198,6 +198,7 @@ def test_backend_runtime_import_check_covers_audio_startup_dependencies():
     assert "pipecat.pipeline.pipeline" in required_modules
     assert "pipecat.pipeline.worker" in required_modules
     assert "pipecat.workers.runner" in required_modules
+    assert "pipecat.services.stt_latency" in required_modules
     assert "pipecat.services.stt_service" in required_modules
     assert "pipecat.transcriptions.language" in required_modules
     assert "pipecat.transports.base_input" in required_modules
@@ -225,7 +226,7 @@ def test_backend_runtime_import_check_covers_audio_startup_dependencies():
 def test_frozen_runtime_contract_covers_direct_pipecat_pipeline_imports():
     frozen_modules = {module for module, _reason in RUNTIME_REQUIRED_IMPORTS}
 
-    assert RUNTIME_CONTRACT_REVISION == 12
+    assert RUNTIME_CONTRACT_REVISION == 13
     assert {
         "pipecat.pipeline.pipeline",
         "pipecat.pipeline.worker",
@@ -233,6 +234,7 @@ def test_frozen_runtime_contract_covers_direct_pipecat_pipeline_imports():
         "pipecat.processors.frame_processor",
         "pipecat.services.ai_service",
         "pipecat.services.settings",
+        "pipecat.services.stt_latency",
         "pipecat.services.stt_service",
         "pipecat.transcriptions.language",
         "pipecat.transports.base_input",

@@ -12385,6 +12385,13 @@ async def inspect_layouts(
   const links = Array.from(document.querySelectorAll('aside nav [data-page-accent]'));
   const selected = links.filter(link => link.hasAttribute('aria-current'));
   const accent = node => getComputedStyle(node).getPropertyValue('--primary').trim();
+  const railHeader = document.querySelector('.workspace-sidebar > :first-child');
+  const title = document.querySelector('.page-intro h1');
+  const centerY = node => {
+    const rect = node.getBoundingClientRect();
+    return rect.top + rect.height / 2;
+  };
+  const headingOffset = title && railHeader?.offsetWidth ? centerY(title) - centerY(railHeader) : null;
   const active = selected[0];
   const selection = active && getComputedStyle(active);
   const glyph = active?.querySelector('svg');
@@ -12510,7 +12517,7 @@ async def inspect_layouts(
     sticky: document.querySelector('[data-testid="meeting-detail-actions"]').offsetHeight,
   };
   return {
-    palette, micRadii, startPanelTheme, languageMargins, appearance, nestedCorners, cornerErrors, liveTranscript,
+    palette, headingOffset, micRadii, startPanelTheme, languageMargins, appearance, nestedCorners, cornerErrors, liveTranscript,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -12531,6 +12538,12 @@ async def inspect_layouts(
             state["ok"] = (
                 state["width"] == width
                 and state["theme"] == theme
+                and (
+                    width < 768
+                    or args.layout_end
+                    or route not in {"/", "/file", "/youtube", "/podcasts", "/meetings", "/debug", "/settings"}
+                    or (state["headingOffset"] is not None and abs(state["headingOffset"]) <= 1)
+                )
                 and (
                     not (panel := state["startPanelTheme"]) or (panel["matched"] and panel["flat"] and panel["artwork"])
                 )

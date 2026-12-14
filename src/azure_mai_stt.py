@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings
+from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
@@ -808,6 +809,9 @@ class AzureMaiTranscribeSTTService(STTService):
         selected_model = azure_mai_model(model)
         super().__init__(
             audio_passthrough=audio_passthrough,
+            # Batch REST has no measured streaming latency. Keep Pipecat's
+            # conservative metadata value without warning on each dictation.
+            ttfs_p99_latency=DEFAULT_TTFS_P99,
             settings=STTSettings(
                 model=selected_model,
                 language=language_locales[0] if language_locales else None,

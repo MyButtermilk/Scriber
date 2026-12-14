@@ -443,6 +443,14 @@ class RustAudioPrewarmManager:
                 return False
             if self._prewarm_id:
                 self._temporary_idle_prewarm = bool(temporary and not Config.MIC_ALWAYS_ON)
+                # In-place demotion already returned the live stream. Close
+                # the resume timer here so a later device refresh cannot
+                # count idle time as a capture gap.
+                if self._pending_active_capture_resume_attempt_at:
+                    self._pending_active_capture_resume_attempt_at = 0.0
+                    self._active_capture_resume_ready_count += 1
+                    self._last_active_capture_resume_gap_ms = 0.0
+                    self._last_active_capture_stop_to_ready_ms = None
                 return True
             if self._start_in_progress:
                 return False
