@@ -165,7 +165,12 @@ function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavig
 
   return (
     <>
-      <div className={cn("flex min-h-16 shrink-0 items-center", collapsed ? "justify-center" : "justify-between pl-1")}>
+      <div
+        className={cn(
+          "flex min-h-[var(--workspace-header-height)] shrink-0 items-center",
+          collapsed ? "justify-center" : "justify-between pl-1",
+        )}
+      >
         {!collapsed && <Brand />}
         {onToggle && (
           <button

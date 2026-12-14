@@ -465,6 +465,9 @@
   (with Debug Console styles lazy-loaded in `DebugConsole.tsx`). The six primary tabs
   and the lazy Debug Console share the `app-page-shell` 1320 px desktop frame and expose a
   stable `data-page-shell` hook; do not introduce per-tab maximum widths.
+  At desktop widths, center the first row of each `PageIntro` on the sidebar
+  brand using `--workspace-header-height`. Wrapped actions must not shift the
+  title. Keep mobile headers and detail readers independent.
   The main app viewport uses a document-owned, auto-hiding overlay scrollbar
   and a one-pixel inset window frame. Keep both the native DWM border and the
   undecorated-window shadow disabled; the latter otherwise reserves a

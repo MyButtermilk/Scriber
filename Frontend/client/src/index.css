@@ -71,6 +71,7 @@
 }
 
 :root {
+  --workspace-header-height: 4rem;
   /* Use the visible edge of a border when calculating an inset. */
   --radius-group: calc(var(--radius) + 2px);
   --radius-card: 1rem;

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from pipecat.frames.frames import CancelFrame
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.stt_service import STTService
 
 from src.azure_mai_stt import (
@@ -202,6 +203,8 @@ def test_azure_mai_service_initializes_complete_pipecat_1_5_settings():
 
     assert service._settings.model == "MAI-Transcribe-2.5"
     assert service._settings.language is None
+    assert service._ttfs_p99_latency == DEFAULT_TTFS_P99
+    assert service.service_metadata_frame().ttfs_p99_latency == DEFAULT_TTFS_P99
 
 
 def test_azure_mai_capture_time_candidate_defaults_off(monkeypatch):

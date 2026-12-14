@@ -22,6 +22,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings, is_given
+from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
@@ -78,6 +79,7 @@ class _OnnxRecognition(STTService):
             raise ImportError("onnx-asr library not installed. Install with: pip install onnx-asr[cpu,hub]")
 
         resolved_language = _language_to_code(language)
+        kwargs.setdefault("ttfs_p99_latency", DEFAULT_TTFS_P99)
         super().__init__(
             settings=STTSettings(
                 model=model_name,

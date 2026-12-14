@@ -2462,6 +2462,11 @@ def test_rust_audio_prewarm_adopts_demoted_capture_without_restarting_sidecar(mo
         is True
     )
     assert manager.is_active is True
+    assert manager.resume_after_active_capture() is True
+    resumed = manager.diagnostic_snapshot()
+    assert resumed["activeCaptureResumeReadyCount"] == 1
+    assert resumed["lastActiveCaptureResumeGapMs"] == 0.0
+    assert resumed["lastActiveCaptureStopToReadyMs"] is None
     assert [cmd for cmd, _ in commands] == ["audioPrewarmStart"]
 
     # The demoted prewarm is immediately adoptable by the next dictation.
@@ -2474,6 +2479,15 @@ def test_rust_audio_prewarm_adopts_demoted_capture_without_restarting_sidecar(mo
     )
     assert re_adopted is not None
     assert re_adopted["prewarmId"] == "prewarm-demoted"
+    assert manager.commit_active_capture("prewarm-demoted") is True
+    assert manager.adopt_demoted_prewarm("prewarm-second") is True
+    assert manager.resume_after_active_capture() is True
+    # A later device change must not complete the previous dictation's timer.
+    manager.quiesce_for_device_refresh()
+    assert manager.resume_after_device_refresh() is True
+    refreshed = manager.diagnostic_snapshot()
+    assert refreshed["activeCaptureResumeReadyCount"] == 2
+    assert refreshed["lastActiveCaptureResumeGapMs"] == 0.0
 
 
 def test_rust_audio_prewarm_rejects_demoted_capture_if_favorite_mic_changed(monkeypatch):

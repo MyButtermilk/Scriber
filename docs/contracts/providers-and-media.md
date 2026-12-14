@@ -148,8 +148,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   `setup()` and holds frames until `StartFrame`; tests that drive a real
   service connection must patch the connector before `setup()` or drive
   `_connect_websocket()` directly so no provider traffic leaves the test.
-  Provider factories
-  must use the Pipecat `Settings` API; do not restore deprecated
+  Azure MAI and local ONNX explicitly use Pipecat's `DEFAULT_TTFS_P99` for
+  speech-end metadata when no measured latency is supplied. Capture timing
+  and provider timeouts stay unchanged. Preserve explicit ONNX overrides.
+  Provider factories must use the Pipecat `Settings` API. Do not restore deprecated
   `InputParams`, `LiveOptions`, or pre-1.5 fallback paths. Overrides of
   `push_error` must forward Pipecat 1.14's `category` and
   `force_treat_as_permanent` keywords. Every Scriber `PipelineWorker` passes
