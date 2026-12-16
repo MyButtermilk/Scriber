@@ -579,12 +579,14 @@ class _ScriberPipelineLiveAudioMixin:
     ) -> str:
         if self._final_transcription_generation > after_generation:
             return "final"
+        if commit_results is not None and commit_results.settled > settled_before:
+            return "settled"
         self._final_transcription_received.clear()
+        if commit_results is not None:
+            commit_results._changed.clear()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout_seconds)
-        # An answered commit without text produces no final frame, so poll its
-        # counter more often than the final event.
-        poll_seconds = 0.25 if commit_results is None else 0.05
+        poll_seconds = 0.25
         while True:
             if self._final_transcription_generation > after_generation:
                 return "final"
@@ -597,13 +599,34 @@ class _ScriberPipelineLiveAudioMixin:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return "timeout"
-            try:
-                await asyncio.wait_for(
-                    self._final_transcription_received.wait(),
-                    timeout=min(poll_seconds, remaining),
-                )
-            except TimeoutError:
-                continue
+            wait_budget = min(poll_seconds, remaining)
+            if commit_results is None:
+                try:
+                    await asyncio.wait_for(
+                        self._final_transcription_received.wait(),
+                        timeout=wait_budget,
+                    )
+                except TimeoutError:
+                    continue
+            else:
+                final_wait = asyncio.create_task(self._final_transcription_received.wait())
+                settled_wait = asyncio.create_task(commit_results._changed.wait())
+                try:
+                    done, _pending = await asyncio.wait(
+                        (final_wait, settled_wait),
+                        timeout=wait_budget,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for waiter in (final_wait, settled_wait):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(final_wait, settled_wait, return_exceptions=True)
+                if not done:
+                    continue
+                if commit_results.settled > settled_before:
+                    return "settled"
+                commit_results._changed.clear()
             if self._final_transcription_generation > after_generation:
                 return "final"
             self._final_transcription_received.clear()
@@ -697,7 +720,9 @@ class _ScriberPipelineLiveAudioMixin:
     def _stt_commit_results(self) -> _ProviderCommitResults | None:
         """Result counter of a realtime service that answers each commit once."""
         for processor in self._iter_pipeline_processors():
-            if getattr(processor, "reports_commit_results", False):
+            if getattr(processor, "reports_provider_commit_results", False) or getattr(
+                processor, "reports_commit_results", False
+            ):
                 return _provider_commit_results(processor)
         return None
 

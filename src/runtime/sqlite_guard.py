@@ -61,38 +61,42 @@ def ensure_wal(connection: sqlite3.Connection) -> None:
 class GuardedCursor(sqlite3.Cursor):
     """Cursor whose native steps hold the owning connection's usage lock."""
 
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        super().__init__(connection)
+        self._usage_lock = cast(GuardedConnection, connection).usage_lock
+
     def _usage(self) -> threading.RLock:
-        return cast(GuardedConnection, self.connection).usage_lock
+        return self._usage_lock
 
     def execute(self, sql: str, parameters: Any = (), /) -> GuardedCursor:
-        with self._usage():
+        with self._usage_lock:
             super().execute(sql, parameters)
         return self
 
     def executemany(self, sql: str, seq_of_parameters: Any, /) -> GuardedCursor:
-        with self._usage():
+        with self._usage_lock:
             super().executemany(sql, seq_of_parameters)
         return self
 
     def executescript(self, sql_script: str, /) -> GuardedCursor:
-        with self._usage():
+        with self._usage_lock:
             super().executescript(sql_script)
         return self
 
     def fetchone(self) -> Any:
-        with self._usage():
+        with self._usage_lock:
             return super().fetchone()
 
     def fetchmany(self, size: int | None = None) -> list[Any]:
-        with self._usage():
+        with self._usage_lock:
             return super().fetchmany(self.arraysize if size is None else size)
 
     def fetchall(self) -> list[Any]:
-        with self._usage():
+        with self._usage_lock:
             return super().fetchall()
 
     def __next__(self) -> Any:
-        with self._usage():
+        with self._usage_lock:
             return super().__next__()
 
 

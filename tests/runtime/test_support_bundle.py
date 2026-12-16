@@ -724,3 +724,50 @@ def test_support_bundle_preserves_clear_boundary_after_rotation(monkeypatch, tmp
         active = zf.read("logs/tauri-backend.log").decode("utf-8")
     assert archived.splitlines() == ["after clear"]
     assert active.splitlines() == ["new active generation"]
+
+
+def test_redact_text_fast_screen_matches_unscreened_patterns_on_all_secret_shapes():
+    samples = [
+        "ordinary diagnostic line with no sensitive material at all",
+        '{"apiKey": "json-secret-value", "ok": true}',
+        "Authorization: Bearer super-secret-bearer-token-12345",
+        "Authorization: Token super-secret-token-value-12345",
+        "api_key=my_secret_key_value",
+        "token: abcdefgh12345678",
+        "secret_key = 'quoted-secret-value'",
+        "https://example.com/path?api_key=abc123&ok=1",
+        "sk-abcdefghijklmnop1234",
+        "gsk_abcdefghijklmnop1234567890",
+        "ck_abcdefghijklmnop1234",
+        "AIzaSyA1234567890abcdefghijklmnopq",
+        r"\\.\pipe\scriber-shell-secret-123",
+        r"SWD#MMDEVAPI#{0.0.1.00000000}.{12345678-1234-1234-1234-123456789abc}",
+        r"C:\Users\Alice\Documents\private\recording.wav",
+        "/Users/alice/Documents/recording.wav",
+        "/home/alice/recordings/meeting.wav",
+        r"\\fileserver\share\private-unc.wav",
+        "backend_pid=42421 child_process_id: 9912",
+        "null\x00byte with no secrets",
+    ]
+
+    def unscreened(value: str) -> str:
+        redacted = str(value).replace("\x00", "")
+        redacted = support_bundle._JSON_SECRET_RE.sub(r'\1"[REDACTED]"', redacted)
+        redacted = support_bundle._ASSIGNMENT_SECRET_RE.sub(r"\1=[REDACTED]", redacted)
+        redacted = support_bundle._BEARER_RE.sub("Bearer [REDACTED]", redacted)
+        redacted = support_bundle._TOKEN_AUTH_RE.sub("Token [REDACTED]", redacted)
+        redacted = support_bundle._OPENAI_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+        redacted = support_bundle._GROQ_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+        redacted = support_bundle._CELERIS_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+        redacted = support_bundle._GOOGLE_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+        redacted = support_bundle._URL_SECRET_PARAM_RE.sub(r"\1[REDACTED]", redacted)
+        redacted = support_bundle._SHELL_IPC_PIPE_RE.sub("[REDACTED_PIPE]", redacted)
+        redacted = support_bundle._NATIVE_AUDIO_ENDPOINT_RE.sub("[REDACTED_ENDPOINT_ID]", redacted)
+        redacted = support_bundle._WINDOWS_UNC_PATH_RE.sub("[REDACTED_PATH]", redacted)
+        redacted = support_bundle._WINDOWS_ABSOLUTE_PATH_RE.sub("[REDACTED_PATH]", redacted)
+        redacted = support_bundle._UNIX_ABSOLUTE_PATH_RE.sub("[REDACTED_PATH]", redacted)
+        redacted = support_bundle._PROCESS_ID_ASSIGNMENT_RE.sub(r"\1[REDACTED_PROCESS_ID]", redacted)
+        return redacted
+
+    for sample in samples:
+        assert support_bundle.redact_text(sample) == unscreened(sample), f"mismatch on: {sample!r}"

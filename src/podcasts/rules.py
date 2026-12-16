@@ -12,6 +12,9 @@ from src.podcasts.feeds import PodcastError
 
 def title_key(value: str) -> str:
     # SQLite's built-in lower() and NOCASE only fold ASCII.
+    # For pure-ASCII strings, NFC normalization is a no-op and lower() equals casefold().
+    if value.isascii():
+        return value.lower()
     return unicodedata.normalize("NFC", value).casefold()
 
 

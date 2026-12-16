@@ -21,9 +21,13 @@ _DEFAULT_DOCUMENT_LABELS = {
 }
 
 _INLINE_MARKDOWN_RE = re.compile(r"(\*\*\*(.+?)\*\*\*|\*\*(.+?)\*\*|\*(.+?)\*|`(.+?)`)")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_MD_BULLET_RE = re.compile(r"^[-*+]\s+(.+)$")
+_MD_NUMBERED_RE = re.compile(r"^\d+\.\s+(.+)$")
+_XML_INVALID_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _InlineSpan:
     text: str
     bold: bool = False
@@ -31,7 +35,7 @@ class _InlineSpan:
     code: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ExportBlock:
     kind: str
     spans: tuple[_InlineSpan, ...] = ()
@@ -59,17 +63,17 @@ def _parse_markdown_line(line: str) -> tuple[str, dict]:
     metadata = {"heading_level": 0, "is_bullet": False}
     text = line.strip()
 
-    heading_match = re.match(r"^(#{1,6})\s+(.+)$", text)
+    heading_match = _MD_HEADING_RE.match(text)
     if heading_match:
         metadata["heading_level"] = len(heading_match.group(1))
         return heading_match.group(2), metadata
 
-    bullet_match = re.match(r"^[-*+]\s+(.+)$", text)
+    bullet_match = _MD_BULLET_RE.match(text)
     if bullet_match:
         metadata["is_bullet"] = True
         text = bullet_match.group(1)
 
-    numbered_match = re.match(r"^\d+\.\s+(.+)$", text)
+    numbered_match = _MD_NUMBERED_RE.match(text)
     if numbered_match:
         metadata["is_bullet"] = True
         text = numbered_match.group(1)
@@ -79,6 +83,11 @@ def _parse_markdown_line(line: str) -> tuple[str, dict]:
 
 def _parse_inline_markdown(text: str) -> tuple[_InlineSpan, ...]:
     """Return the small inline-Markdown subset supported by both exporters."""
+
+    if not text:
+        return ()
+    if "*" not in text and "`" not in text:
+        return (_InlineSpan(text),)
 
     spans: list[_InlineSpan] = []
     last_end = 0
@@ -182,7 +191,7 @@ _SPEAKER_LABEL_PUNCTUATION_RE = re.compile(r"[.!?,;\"“”„()\[\]{}]")
 _TRANSCRIPT_BLOCK_SOFT_CHARACTERS = 700
 
 
-@dataclass
+@dataclass(slots=True)
 class TranscriptBlock:
     text: str
     start_label: str | None = None
@@ -192,7 +201,7 @@ class TranscriptBlock:
     legacy_speaker: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _TimedLine:
     start_seconds: int
     start_label: str
@@ -203,7 +212,9 @@ class _TimedLine:
 
 def _utf16_length(value: str) -> int:
     # The WebView measures paragraph size in UTF-16 units; match it exactly.
-    return len(value) + sum(1 for character in value if ord(character) > 0xFFFF)
+    if value.isascii():
+        return len(value)
+    return len(value.encode("utf-16-le")) >> 1
 
 
 def _format_start_label(total_seconds: int) -> str:
@@ -355,14 +366,10 @@ def parse_transcript_blocks(content: str) -> list[TranscriptBlock]:
 def _clean_xml_text(value: str) -> str:
     """Drop characters forbidden by XML 1.0 while preserving all normal Unicode."""
 
-    return "".join(
-        character
-        for character in str(value).replace("\r\n", "\n").replace("\r", "\n")
-        if character in "\t\n"
-        or "\x20" <= character <= "\ud7ff"
-        or "\ue000" <= character <= "\ufffd"
-        or "\U00010000" <= character <= "\U0010ffff"
-    )
+    text = value if type(value) is str else str(value)
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _XML_INVALID_CHARS_RE.sub("", text)
 
 
 def _xml(value: str) -> str:
@@ -384,7 +391,7 @@ def _docx_run(span: _InlineSpan) -> str:
         if index:
             content.append("<w:br/>")
         if part:
-            content.append(f'<w:t xml:space="preserve">{_xml(part)}</w:t>')
+            content.append(f'<w:t xml:space="preserve">{html.escape(part, quote=True)}</w:t>')
     if not content:
         content.append("<w:t/>")
     return f"<w:r>{run_properties}{''.join(content)}</w:r>"
@@ -566,15 +573,31 @@ def _pdf_font(span: _InlineSpan, style: _PdfStyle) -> str:
     return "F1"
 
 
+_PDF_TOKEN_SPLIT_RE = re.compile(r"(\n|[ ]+)")
+_PDF_NEEDS_ESCAPE_BYTES_RE = re.compile(rb"[()\\\x00-\x1f\x7f-\xff]")
+_PDF_ESCAPE_BYTES: tuple[bytes, ...] = tuple(
+    b"\\" + bytes((b,))
+    if b in (0x28, 0x29, 0x5C)
+    else (f"\\{b:03o}".encode("ascii") if b < 0x20 or b >= 0x7F else bytes((b,)))
+    for b in range(256)
+)
+
+
+def _pdf_escape_match(match: re.Match[bytes]) -> bytes:
+    return _PDF_ESCAPE_BYTES[match.group(0)[0]]
+
+
 def _pdf_clean_text(value: str) -> str:
-    return (
-        str(value)
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-        .replace("\t", "    ")
-        .replace("\u2028", "\n")
-        .replace("\u2029", "\n")
-    )
+    text = value if type(value) is str else str(value)
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\t" in text:
+        text = text.replace("\t", "    ")
+    if "\u2028" in text:
+        text = text.replace("\u2028", "\n")
+    if "\u2029" in text:
+        text = text.replace("\u2029", "\n")
+    return text
 
 
 def _pdf_standard_width_table(specification: str) -> tuple[int, ...]:
@@ -623,13 +646,16 @@ _PDF_HELVETICA_BOLD_WIDTHS = _pdf_standard_width_table(
 )
 
 
+_PDF_HELVETICA_WIDTHS_256 = (0,) * 32 + _PDF_HELVETICA_WIDTHS
+_PDF_HELVETICA_BOLD_WIDTHS_256 = (0,) * 32 + _PDF_HELVETICA_BOLD_WIDTHS
+
+
 def _pdf_width(text: str, font: str, size: float) -> float:
     encoded = text.encode("cp1252", errors="replace")
     if font == "F5":
         return len(encoded) * size * 0.60
-    widths = _PDF_HELVETICA_BOLD_WIDTHS if font in {"F2", "F4"} else _PDF_HELVETICA_WIDTHS
-    units = sum(widths[byte - 32] for byte in encoded if byte >= 32)
-    return units * size / 1000.0
+    widths = _PDF_HELVETICA_BOLD_WIDTHS_256 if font in ("F2", "F4") else _PDF_HELVETICA_WIDTHS_256
+    return sum(map(widths.__getitem__, encoded)) * size / 1000.0
 
 
 def _append_pdf_chunk(chunks: list[tuple[str, str]], text: str, font: str) -> None:
@@ -644,12 +670,16 @@ def _append_pdf_chunk(chunks: list[tuple[str, str]], text: str, font: str) -> No
 def _split_pdf_word(text: str, font: str, size: float, width: float) -> list[str]:
     pieces: list[str] = []
     current = ""
+    current_width = 0.0
     for character in text:
-        if current and _pdf_width(current + character, font, size) > width:
+        char_width = _pdf_width(character, font, size)
+        if current and current_width + char_width > width:
             pieces.append(current)
             current = character
+            current_width = char_width
         else:
             current += character
+            current_width += char_width
     if current:
         pieces.append(current)
     return pieces or [""]
@@ -660,6 +690,15 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
     line: list[tuple[str, str]] = []
     line_width = 0.0
     pending_space: tuple[str, str] | None = None
+    size = style.size
+    scale = size / 1000.0
+    space_widths = {
+        "F1": _PDF_HELVETICA_WIDTHS_256[32] * scale,
+        "F2": _PDF_HELVETICA_BOLD_WIDTHS_256[32] * scale,
+        "F3": _PDF_HELVETICA_WIDTHS_256[32] * scale,
+        "F4": _PDF_HELVETICA_BOLD_WIDTHS_256[32] * scale,
+        "F5": size * 0.60,
+    }
 
     def finish_line(*, keep_empty: bool = False) -> None:
         nonlocal line, line_width, pending_space
@@ -671,18 +710,22 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
 
     for span in spans:
         font = _pdf_font(span, style)
-        for token in re.split(r"(\n|[ ]+)", _pdf_clean_text(span.text)):
+        is_mono = font == "F5"
+        widths = _PDF_HELVETICA_BOLD_WIDTHS_256 if font in ("F2", "F4") else _PDF_HELVETICA_WIDTHS_256
+        width_lookup = widths.__getitem__
+        for token in _PDF_TOKEN_SPLIT_RE.split(_pdf_clean_text(span.text)):
             if not token:
                 continue
             if token == "\n":
                 finish_line(keep_empty=True)
                 continue
-            if token.isspace():
+            if token[0] == " " and token.isspace():
                 pending_space = (" ", font)
                 continue
 
-            space_width = _pdf_width(pending_space[0], pending_space[1], style.size) if pending_space and line else 0.0
-            token_width = _pdf_width(token, font, style.size)
+            space_width = space_widths[pending_space[1]] if pending_space and line else 0.0
+            encoded_token = token.encode("cp1252", errors="replace")
+            token_width = len(encoded_token) * size * 0.60 if is_mono else sum(map(width_lookup, encoded_token)) * scale
             if line and line_width + space_width + token_width > width:
                 finish_line()
                 space_width = 0.0
@@ -695,13 +738,15 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
                 pending_space = None
                 continue
 
-            for piece_index, piece in enumerate(_split_pdf_word(token, font, style.size, width)):
-                piece_width = _pdf_width(piece, font, style.size)
+            pieces = _split_pdf_word(token, font, size, width)
+            last_piece_index = len(pieces) - 1
+            for piece_index, piece in enumerate(pieces):
+                piece_width = _pdf_width(piece, font, size)
                 if line:
                     finish_line()
                 _append_pdf_chunk(line, piece, font)
                 line_width = piece_width
-                if piece_index < len(_split_pdf_word(token, font, style.size, width)) - 1:
+                if piece_index < last_piece_index:
                     finish_line()
             pending_space = None
 
@@ -711,16 +756,9 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
 
 def _pdf_literal(value: str) -> bytes:
     encoded = _pdf_clean_text(value).encode("cp1252", errors="replace")
-    escaped = bytearray(b"(")
-    for byte in encoded:
-        if byte in (0x28, 0x29, 0x5C):
-            escaped.extend(b"\\" + bytes((byte,)))
-        elif byte < 0x20 or byte >= 0x7F:
-            escaped.extend(f"\\{byte:03o}".encode("ascii"))
-        else:
-            escaped.append(byte)
-    escaped.append(0x29)
-    return bytes(escaped)
+    if _PDF_NEEDS_ESCAPE_BYTES_RE.search(encoded) is None:
+        return b"(" + encoded + b")"
+    return b"(" + _PDF_NEEDS_ESCAPE_BYTES_RE.sub(_pdf_escape_match, encoded) + b")"
 
 
 def _pdf_number(value: float) -> str:
@@ -743,10 +781,17 @@ def _draw_pdf_line(
 ) -> None:
     if not line:
         return
-    line_width = _pdf_line_width(line, style.size)
-    cursor_x = x + max(0.0, (available_width - line_width) / 2) if style.alignment == "center" else x
-    spaces = sum(text.count(" ") for text, _font in line)
-    extra_space = max(0.0, available_width - line_width) / spaces if justify and spaces else 0.0
+    is_center = style.alignment == "center"
+    cursor_x = x
+    extra_space = 0.0
+    if is_center or justify:
+        line_width = _pdf_line_width(line, style.size)
+        if is_center:
+            cursor_x = x + max(0.0, (available_width - line_width) / 2)
+        if justify:
+            spaces = sum(text.count(" ") for text, _font in line)
+            if spaces:
+                extra_space = max(0.0, available_width - line_width) / spaces
     gray = _pdf_number(style.gray)
     command = [
         b"BT ",

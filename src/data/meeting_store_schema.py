@@ -99,17 +99,18 @@ class _MeetingStoreSchemaMixin:
 
         segment_count = int(conn.execute("SELECT COUNT(*) FROM meeting_segments").fetchone()[0])
         fts_count = int(conn.execute("SELECT COUNT(*) FROM meeting_segments_fts").fetchone()[0])
-        missing = conn.execute(
-            """SELECT 1 FROM meeting_segments s
-               LEFT JOIN meeting_segments_fts f ON f.rowid=s.rowid
-               WHERE f.rowid IS NULL LIMIT 1"""
-        ).fetchone()
-        orphaned = conn.execute(
-            """SELECT 1 FROM meeting_segments_fts f
-               LEFT JOIN meeting_segments s ON s.rowid=f.rowid
-               WHERE s.rowid IS NULL LIMIT 1"""
-        ).fetchone()
-        if segment_count != fts_count or missing is not None or orphaned is not None:
+        needs_rebuild = segment_count != fts_count
+        if not needs_rebuild:
+            missing = conn.execute(
+                """SELECT 1 FROM meeting_segments s
+                   LEFT JOIN meeting_segments_fts f ON f.rowid=s.rowid
+                   WHERE f.rowid IS NULL LIMIT 1"""
+            ).fetchone()
+            # Both tables have unique integer primary keys (rowid). When counts
+            # match and every base rowid exists in FTS, no orphaned FTS rowid can
+            # exist, so the reverse join is mathematically unnecessary.
+            needs_rebuild = missing is not None
+        if needs_rebuild:
             conn.execute("DELETE FROM meeting_segments_fts")
             conn.execute(
                 """INSERT INTO meeting_segments_fts
@@ -407,6 +408,10 @@ class _MeetingStoreSchemaMixin:
                     created_at TEXT NOT NULL,
                     UNIQUE(meeting_id, source, sequence)
                 );
+                CREATE INDEX IF NOT EXISTS idx_meeting_audio_chunks_frontier
+                    ON meeting_audio_chunks(meeting_id, state, source, ended_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_meeting_audio_chunks_sequence
+                    ON meeting_audio_chunks(meeting_id, sequence, state, source);
                 CREATE TABLE IF NOT EXISTS meeting_audio_gaps (
                     id TEXT PRIMARY KEY,
                     meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
@@ -459,6 +464,11 @@ class _MeetingStoreSchemaMixin:
                 );
                 CREATE INDEX IF NOT EXISTS idx_meeting_segments_timeline
                     ON meeting_segments(meeting_id, revision, start_ms, sequence);
+                CREATE INDEX IF NOT EXISTS idx_meeting_segments_unlabeled_canonical_system
+                    ON meeting_segments(meeting_id)
+                    WHERE revision='canonical' AND source='system'
+                      AND trim(speaker_label)=''
+                      AND (speaker_id IS NULL OR trim(speaker_id)='');
                 CREATE TABLE IF NOT EXISTS meeting_segment_edits (
                     id TEXT PRIMARY KEY,
                     meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
@@ -489,6 +499,8 @@ class _MeetingStoreSchemaMixin:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_meeting_speakers_meeting
+                    ON meeting_speakers(meeting_id, created_at, id);
                 CREATE TABLE IF NOT EXISTS speaker_profiles (
                     id TEXT PRIMARY KEY,
                     display_name TEXT NOT NULL,
@@ -514,6 +526,10 @@ class _MeetingStoreSchemaMixin:
                     quality REAL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_speaker_profile_observations_lookup
+                    ON speaker_profile_observations(meeting_id, profile_id, similarity, segment_id);
+                CREATE INDEX IF NOT EXISTS idx_speaker_profile_observations_profile
+                    ON speaker_profile_observations(profile_id);
                 CREATE TABLE IF NOT EXISTS speaker_profile_previews (
                     profile_id TEXT PRIMARY KEY REFERENCES speaker_profiles(id) ON DELETE CASCADE,
                     audio_blob BLOB NOT NULL,
@@ -647,6 +663,8 @@ class _MeetingStoreSchemaMixin:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_meeting_deliveries_meeting
+                    ON meeting_deliveries(meeting_id, created_at DESC);
                 CREATE TABLE IF NOT EXISTS meeting_delivery_confirmations (
                     confirmation_token TEXT PRIMARY KEY,
                     meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,

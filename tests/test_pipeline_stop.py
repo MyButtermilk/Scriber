@@ -3573,6 +3573,56 @@ async def test_live_stop_accepts_a_commit_answered_without_new_text(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_async_vad_commit_recognizes_production_reports_provider_commit_results(monkeypatch):
+    # Production realtime adapters (Deepgram, ElevenLabs, OpenAI) declare
+    # reports_provider_commit_results = True. An empty Finalize answer must
+    # wake immediately instead of stalling until the 5-second timeout.
+    monkeypatch.setenv("SCRIBER_LIVE_STT_FINAL_FAILURE_TIMEOUT_SECONDS", "5")
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False, raising=False)
+    events: list[str] = []
+    pipeline = ScriberPipeline(service_name="deepgram", on_status_change=None)
+    pipeline.is_active = True
+    pipeline._start_done.clear()
+    pipeline.task = _RecordingStopTask(pipeline._start_done, events)
+    pipeline.audio_input = _SegmentedFinalizationAudioInput(events)
+
+    class _ProductionAnsweringService:
+        reports_provider_commit_results = True
+
+    service = _ProductionAnsweringService()
+
+    class _CommittingGate(SegmentedSTTRecordingGate):
+        async def flush_segment(self, *, direction=FrameDirection.DOWNSTREAM) -> bool:
+            events.append("gate_commit")
+
+            async def _answer():
+                await asyncio.sleep(0.01)
+                events.append("empty_answer")
+                pipeline_module._provider_commit_results(service).settle()
+
+            self._answer_task = asyncio.create_task(_answer())
+            return True
+
+    pipeline.pipeline = _DummyRuntimePipelineGraph(
+        [
+            _CommittingGate(vad_segmentation_enabled=False, stop_strategy=LIVE_STT_STOP_VAD_FLUSH_BEFORE_END),
+            service,
+        ]
+    )
+    pipeline_module._provider_commit_results(service).settle()
+    pipeline._mark_final_transcription_received()
+
+    started = asyncio.get_running_loop().time()
+    await pipeline.stop(timeout_secs=1.0)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert pipeline._terminal_error is None
+    assert elapsed < 0.5, f"empty provider commit stalled for {elapsed:.3f}s"
+    assert events.index("gate_commit") < events.index("empty_answer")
+    assert events.index("empty_answer") < events.index("task_stop_when_done")
+
+
+@pytest.mark.asyncio
 async def test_async_vad_commit_timeout_is_a_provider_failure(monkeypatch):
     monkeypatch.setenv("SCRIBER_LIVE_STT_FINAL_FAILURE_TIMEOUT_SECONDS", "1")
     pipeline = ScriberPipeline(service_name="openai", on_status_change=None)

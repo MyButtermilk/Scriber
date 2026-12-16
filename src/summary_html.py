@@ -65,6 +65,21 @@ _SUPPORTED_HTML_RE = re.compile(
 )
 _ANY_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _FENCED_BLOCK_RE = re.compile(r"```(?:html)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_INLINE_STRONG_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+_INLINE_EM_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_MD_UNICODE_BULLET_RE = re.compile(r"(?m)^(?P<indent>[ \t]*)[•●◦▪▫‣⁃]\s+")
+_MD_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
+_MD_BULLET_RE = re.compile(r"^[-*+]\s+(.+)$")
+_MD_NUMBERED_RE = re.compile(r"^\d+[.)]\s+(.+)$")
+_MD_HR_RE = re.compile(r"-{3,}")
+_HEADING_TAG_RE = re.compile(r"h[1-4]")
+_TRAILING_SPACE_NL_RE = re.compile(r"[ \t]+\n")
+_TRIPLE_NL_RE = re.compile(r"\n{3,}")
+_HSPACE_RE = re.compile(r"[ \t\f\v]+")
+_NL_SPACE_RE = re.compile(r" *\n *")
+_MULTI_NL_RE = re.compile(r"\n{2,}")
+_FIRST_SECTION_RE = re.compile(r"<section>", re.IGNORECASE)
 
 
 class _SummaryHtmlSanitizer(HTMLParser):
@@ -123,15 +138,17 @@ class _SummaryHtmlSanitizer(HTMLParser):
 
 def _inline_markdown_to_html(value: str) -> str:
     safe = escape(value.strip(), quote=False)
-    safe = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", safe)
-    safe = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", safe)
-    safe = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", safe)
+    if "`" in safe:
+        safe = _INLINE_CODE_RE.sub(r"<code>\1</code>", safe)
+    if "*" in safe:
+        safe = _INLINE_STRONG_RE.sub(r"<strong>\1</strong>", safe)
+        safe = _INLINE_EM_RE.sub(r"<em>\1</em>", safe)
     return safe
 
 
 def _markdown_to_html_fragment(value: str) -> str:
     normalized = value.replace("\r\n", "\n").replace("\r", "\n")
-    normalized = re.sub(r"(?m)^(?P<indent>[ \t]*)[•●◦▪▫‣⁃]\s+", r"\g<indent>- ", normalized)
+    normalized = _MD_UNICODE_BULLET_RE.sub(r"\g<indent>- ", normalized)
     parts: list[str] = []
     paragraph: list[str] = []
     list_tag = ""
@@ -153,9 +170,9 @@ def _markdown_to_html_fragment(value: str) -> str:
             flush_paragraph()
             close_list()
             continue
-        heading = re.match(r"^(#{1,4})\s+(.+)$", line)
-        bullet = re.match(r"^[-*+]\s+(.+)$", line)
-        numbered = re.match(r"^\d+[.)]\s+(.+)$", line)
+        heading = _MD_HEADING_RE.match(line)
+        bullet = _MD_BULLET_RE.match(line)
+        numbered = _MD_NUMBERED_RE.match(line)
         if heading:
             flush_paragraph()
             close_list()
@@ -174,7 +191,7 @@ def _markdown_to_html_fragment(value: str) -> str:
             flush_paragraph()
             close_list()
             parts.append(f"<blockquote>{_inline_markdown_to_html(line[1:])}</blockquote>")
-        elif re.fullmatch(r"-{3,}", line):
+        elif _MD_HR_RE.fullmatch(line):
             flush_paragraph()
             close_list()
             parts.append("<hr>")
@@ -187,24 +204,29 @@ def _markdown_to_html_fragment(value: str) -> str:
     return "".join(parts)
 
 
+def _unwrap_summary_html_source(value: str) -> str:
+    raw = (value or "").replace("\u00a0", " ").replace("\u200b", "").strip()
+    if "```" in raw:
+        fenced = _FENCED_BLOCK_RE.fullmatch(raw)
+        if fenced:
+            raw = fenced.group(1).strip()
+        else:
+            # Less capable models sometimes add a short prose preface around one
+            # otherwise valid fenced fragment. Accept exactly one HTML-bearing
+            # fence; ambiguous multi-block output still goes through validation
+            # and is rejected instead of guessing which block is authoritative.
+            fenced_blocks = _FENCED_BLOCK_RE.findall(raw)
+            html_fences = [block.strip() for block in fenced_blocks if _SUPPORTED_HTML_RE.search(block)]
+            if len(html_fences) == 1:
+                raw = html_fences[0]
+    if "<" not in raw or (not _SUPPORTED_HTML_RE.search(raw) and not _ANY_HTML_TAG_RE.search(raw)):
+        raw = _markdown_to_html_fragment(raw)
+    return raw
+
+
 def normalize_summary_html(value: str) -> str:
     """Return a safe static HTML fragment, tolerating common model drift."""
-    raw = (value or "").replace("\u00a0", " ").replace("\u200b", "").strip()
-    fenced = _FENCED_BLOCK_RE.fullmatch(raw)
-    if fenced:
-        raw = fenced.group(1).strip()
-    else:
-        # Less capable models sometimes add a short prose preface around one
-        # otherwise valid fenced fragment. Accept exactly one HTML-bearing
-        # fence; ambiguous multi-block output still goes through validation
-        # and is rejected instead of guessing which block is authoritative.
-        fenced_blocks = _FENCED_BLOCK_RE.findall(raw)
-        html_fences = [block.strip() for block in fenced_blocks if _SUPPORTED_HTML_RE.search(block)]
-        if len(html_fences) == 1:
-            raw = html_fences[0]
-    if not _SUPPORTED_HTML_RE.search(raw) and not _ANY_HTML_TAG_RE.search(raw):
-        raw = _markdown_to_html_fragment(raw)
-
+    raw = _unwrap_summary_html_source(value)
     sanitizer = _SummaryHtmlSanitizer()
     sanitizer.feed(raw)
     sanitizer.close()
@@ -242,7 +264,7 @@ class _HtmlToMarkdown(HTMLParser):
         elif tag == "dd":
             self._rstrip_parts()
             self.parts.append(" ")
-        elif re.fullmatch(r"h[1-4]", tag):
+        elif _HEADING_TAG_RE.fullmatch(tag):
             self.parts.append(f"\n{'#' * int(tag[1])} ")
         elif tag in {"ul", "ol"}:
             self.lists.append(tag)
@@ -284,7 +306,7 @@ class _HtmlToMarkdown(HTMLParser):
         elif tag == "dl":
             self.parts.append("\n")
             self.definition_item_count = None
-        elif tag in {"section", "p", "blockquote", "pre", "tr"} or re.fullmatch(r"h[1-4]", tag):
+        elif tag in {"section", "p", "blockquote", "pre", "tr"} or _HEADING_TAG_RE.fullmatch(tag):
             self.parts.append("\n")
         elif tag in {"ul", "ol"}:
             if self.lists:
@@ -301,8 +323,8 @@ def summary_html_to_markdown(value: str) -> str:
     parser.feed(normalize_summary_html(value))
     parser.close()
     markdown = "".join(parser.parts)
-    markdown = re.sub(r"[ \t]+\n", "\n", markdown)
-    markdown = re.sub(r"\n{3,}", "\n\n", markdown)
+    markdown = _TRAILING_SPACE_NL_RE.sub("\n", markdown)
+    markdown = _TRIPLE_NL_RE.sub("\n\n", markdown)
     return markdown.strip()
 
 
@@ -328,36 +350,82 @@ class _VisibleTextExtractor(HTMLParser):
         }
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, drop_blocked: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self._drop_blocked = drop_blocked
+        self._blocked_stack: list[str] = []
 
     def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in self._BLOCK_TAGS:
+        tag = tag.lower()
+        if self._drop_blocked:
+            if self._blocked_stack:
+                if tag in _DROP_WITH_CONTENT_TAGS:
+                    self._blocked_stack.append(tag)
+                return
+            if tag in _DROP_WITH_CONTENT_TAGS:
+                self._blocked_stack.append(tag)
+                return
+            if tag == "h1":
+                tag = "h2"
+            if tag not in SUMMARY_HTML_TAGS:
+                return
+        if tag in self._BLOCK_TAGS:
             self.parts.append("\n")
 
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in self._BLOCK_TAGS:
+        tag = tag.lower()
+        if self._drop_blocked:
+            if self._blocked_stack:
+                if tag in self._blocked_stack:
+                    while self._blocked_stack:
+                        blocked = self._blocked_stack.pop()
+                        if blocked == tag:
+                            break
+                return
+            if tag == "h1":
+                tag = "h2"
+            if tag not in SUMMARY_HTML_TAGS or tag in _VOID_TAGS:
+                return
+        if tag in self._BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        self.parts.append(data)
+        if not self._blocked_stack:
+            self.parts.append(data)
 
 
 def summary_visible_text(value: str, summary_format: str = "markdown") -> str:
     """Return only human-visible text for search indexing and previews."""
-    raw = value or ""
-    if (summary_format or "").strip().lower() == "html":
-        raw = normalize_summary_html(raw)
+    if not value:
+        return ""
+    is_html = (summary_format or "").strip().lower() == "html"
+    if is_html:
+        raw = _unwrap_summary_html_source(value)
+        if not raw:
+            return ""
+        # Single-pass sanitize + visible-text extraction matches
+        # normalize_summary_html followed by _VisibleTextExtractor without
+        # constructing or re-parsing an intermediate HTML string.
+        parser = _VisibleTextExtractor(drop_blocked=True)
     else:
-        raw = _markdown_to_html_fragment(raw)
-    parser = _VisibleTextExtractor()
+        raw = _markdown_to_html_fragment(value)
+        if not raw:
+            return ""
+        parser = _VisibleTextExtractor(drop_blocked=False)
     parser.feed(raw)
     parser.close()
-    text = "".join(parser.parts).replace("\u00a0", " ").replace("\u200b", "")
-    text = re.sub(r"[ \t\f\v]+", " ", text)
-    text = re.sub(r" *\n *", "\n", text)
-    text = re.sub(r"\n{2,}", "\n", text)
+    text = "".join(parser.parts)
+    if "\u00a0" in text:
+        text = text.replace("\u00a0", " ")
+    if "\u200b" in text:
+        text = text.replace("\u200b", "")
+    text = _HSPACE_RE.sub(" ", text)
+    text = _NL_SPACE_RE.sub("\n", text)
+    text = _MULTI_NL_RE.sub("\n", text)
     return text.strip()
 
 
@@ -441,7 +509,7 @@ def normalize_summary_document_html(value: str) -> str:
     # document contract. Keep strict rejection when that prefix itself contains
     # supported structure, but safely discard plain chatter before a complete
     # section tree.
-    first_section = re.search(r"<section>", normalized, flags=re.IGNORECASE)
+    first_section = _FIRST_SECTION_RE.search(normalized)
     if first_section is not None and first_section.start() > 0:
         prefix = normalized[: first_section.start()]
         if not _SUPPORTED_HTML_RE.search(prefix):

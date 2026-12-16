@@ -8,6 +8,7 @@ import zipfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -103,31 +104,45 @@ _SENSITIVE_PATH_KEY_RE = re.compile(
     r"(?:^|[_-])(?:data|executable|install|log|output|parent|root|temp|work)?(?:dir|directory|path)$",
     re.IGNORECASE,
 )
+_COMPACT_KEY_RE = re.compile(r"[^a-z0-9]+")
+_PID_SUFFIX_FOLDED_RE = re.compile(r"(?:^|[_-])(?:pid|process[_-]?id)$")
+_PID_SUFFIX_CAMEL_RE = re.compile(r"(?:Pid|PID|ProcessId|ProcessID)$")
+_SENSITIVE_EXACT_KEYS = frozenset(
+    {
+        "endpointid",
+        "prewarmid",
+        "prewarm_id",
+        *_SENSITIVE_DIAGNOSTIC_KEYS,
+    }
+)
+# Necessary-condition screen covering all 15 redaction regexes below. If this
+# single scan finds no match, none of the 15 patterns can match the string.
+_REDACT_FAST_SCREEN_RE = re.compile(r"[:=/\\]|sk-|gsk_|ck_|AIza|(?i:bearer|token|mmdevapi)")
 _MAX_LOG_BYTES = 750_000
 _MAX_LOG_FILES = 32
 _MAX_SUPPORT_BUNDLES = 20
 _MAX_SETTINGS_BYTES = 1024 * 1024
 
 
-def is_sensitive_key(key: str) -> bool:
-    key_str = str(key)
+@lru_cache(maxsize=1024)
+def _is_sensitive_key_str(key_str: str) -> bool:
     folded_key = key_str.casefold()
-    compact_key = re.sub(r"[^a-z0-9]+", "", folded_key)
-    pid_suffix = bool(
-        re.search(r"(?:^|[_-])(?:pid|process[_-]?id)$", folded_key)
-        or re.search(r"(?:Pid|PID|ProcessId|ProcessID)$", key_str)
-        or compact_key == "pid"
+    if folded_key in _SENSITIVE_EXACT_KEYS:
+        return True
+    compact_key = _COMPACT_KEY_RE.sub("", folded_key)
+    if (
+        compact_key == "pid"
         or compact_key.endswith("processid")
         or (len(compact_key) > 3 and compact_key.endswith("pid"))
-    )
-    if pid_suffix or folded_key in {
-        "endpointid",
-        "prewarmid",
-        "prewarm_id",
-        *_SENSITIVE_DIAGNOSTIC_KEYS,
-    }:
+        or _PID_SUFFIX_FOLDED_RE.search(folded_key) is not None
+        or _PID_SUFFIX_CAMEL_RE.search(key_str) is not None
+    ):
         return True
     return bool(_SENSITIVE_KEY_RE.search(key_str) or _SENSITIVE_PATH_KEY_RE.search(key_str))
+
+
+def is_sensitive_key(key: str) -> bool:
+    return _is_sensitive_key_str(key if type(key) is str else str(key))
 
 
 def redact_value(value: Any) -> Any:
@@ -155,25 +170,49 @@ def redact_mapping(mapping: dict[str, Any]) -> dict[str, Any]:
 
 
 def redact_text(text: str) -> str:
-    redacted = str(text).replace("\x00", "")
-    redacted = _JSON_SECRET_RE.sub(r'\1"[REDACTED]"', redacted)
-    redacted = _ASSIGNMENT_SECRET_RE.sub(r"\1=[REDACTED]", redacted)
-    redacted = _BEARER_RE.sub("Bearer [REDACTED]", redacted)
-    redacted = _TOKEN_AUTH_RE.sub("Token [REDACTED]", redacted)
-    redacted = _OPENAI_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
-    redacted = _GROQ_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
-    redacted = _CELERIS_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
-    redacted = _GOOGLE_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
-    redacted = _URL_SECRET_PARAM_RE.sub(r"\1[REDACTED]", redacted)
-    redacted = _SHELL_IPC_PIPE_RE.sub("[REDACTED_PIPE]", redacted)
-    redacted = _NATIVE_AUDIO_ENDPOINT_RE.sub("[REDACTED_ENDPOINT_ID]", redacted)
-    redacted = _WINDOWS_UNC_PATH_RE.sub("[REDACTED_PATH]", redacted)
-    redacted = _WINDOWS_ABSOLUTE_PATH_RE.sub("[REDACTED_PATH]", redacted)
-    redacted = _UNIX_ABSOLUTE_PATH_RE.sub("[REDACTED_PATH]", redacted)
-    redacted = _PROCESS_ID_ASSIGNMENT_RE.sub(
-        r"\1[REDACTED_PROCESS_ID]",
-        redacted,
-    )
+    redacted = text if type(text) is str else str(text)
+    if "\x00" in redacted:
+        redacted = redacted.replace("\x00", "")
+    if not redacted or _REDACT_FAST_SCREEN_RE.search(redacted) is None:
+        return redacted
+    has_colon = ":" in redacted
+    has_equals = "=" in redacted
+    if has_colon and '"' in redacted:
+        redacted = _JSON_SECRET_RE.sub(r'\1"[REDACTED]"', redacted)
+    if has_colon or has_equals:
+        redacted = _ASSIGNMENT_SECRET_RE.sub(r"\1=[REDACTED]", redacted)
+    lowered = redacted.lower()
+    if "bearer" in lowered:
+        redacted = _BEARER_RE.sub("Bearer [REDACTED]", redacted)
+    if "token" in lowered:
+        redacted = _TOKEN_AUTH_RE.sub("Token [REDACTED]", redacted)
+    if "sk-" in redacted:
+        redacted = _OPENAI_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+    if "gsk_" in redacted:
+        redacted = _GROQ_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+    if "ck_" in redacted:
+        redacted = _CELERIS_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+    if "AIza" in redacted:
+        redacted = _GOOGLE_STYLE_SECRET_RE.sub("[REDACTED]", redacted)
+    if has_equals and ("?" in redacted or "&" in redacted):
+        redacted = _URL_SECRET_PARAM_RE.sub(r"\1[REDACTED]", redacted)
+    has_backslash = "\\" in redacted
+    has_slash = "/" in redacted
+    if has_backslash:
+        redacted = _SHELL_IPC_PIPE_RE.sub("[REDACTED_PIPE]", redacted)
+    if "mmdevapi" in lowered:
+        redacted = _NATIVE_AUDIO_ENDPOINT_RE.sub("[REDACTED_ENDPOINT_ID]", redacted)
+    if "\\\\" in redacted:
+        redacted = _WINDOWS_UNC_PATH_RE.sub("[REDACTED_PATH]", redacted)
+    if has_colon and (has_backslash or has_slash):
+        redacted = _WINDOWS_ABSOLUTE_PATH_RE.sub("[REDACTED_PATH]", redacted)
+    if has_slash:
+        redacted = _UNIX_ABSOLUTE_PATH_RE.sub("[REDACTED_PATH]", redacted)
+    if has_colon or has_equals:
+        redacted = _PROCESS_ID_ASSIGNMENT_RE.sub(
+            r"\1[REDACTED_PROCESS_ID]",
+            redacted,
+        )
     return redacted
 
 

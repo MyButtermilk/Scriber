@@ -6,8 +6,10 @@ import copy
 import re
 import threading
 import time
-from http.cookiejar import Cookie
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from http.cookiejar import Cookie
 
 MAX_COOKIE_BYTES = 64 * 1024
 AUTH_COOKIE_NAMES = frozenset(
@@ -22,6 +24,8 @@ class YouTubeSessionError(ValueError):
 
 
 def _parse(content: str) -> tuple[Cookie, ...]:
+    from http.cookiejar import Cookie
+
     invalid = "The YouTube sign-in file is invalid or contains no usable YouTube session."
     if len(content.encode("utf-8")) > MAX_COOKIE_BYTES:
         raise YouTubeSessionError(invalid)

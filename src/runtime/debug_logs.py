@@ -6,9 +6,9 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -104,10 +104,20 @@ _MAX_PUBLIC_META_STRING_CHARS = 640
 # times, size, clear boundary and requested limit all participate in freshness.
 # No raw log content or unbounded per-request cache keys survive a collection.
 _CACHE_LOCK = threading.Lock()
-_FILE_CACHE: OrderedDict[Path, tuple[tuple[int, ...], tuple[DebugLogEntry, ...], bool]] = OrderedDict()
+_FILE_CACHE: OrderedDict[Path, tuple[tuple[int, ...], tuple[DebugLogEntry, ...], tuple[float, ...], bool]] = (
+    OrderedDict()
+)
 
 
-@dataclass(frozen=True)
+def _clone_public_value(value: Any) -> Any:
+    if type(value) is dict:
+        return {k: (v if type(v) not in (dict, list) else _clone_public_value(v)) for k, v in value.items()}
+    if type(value) is list:
+        return [item if type(item) not in (dict, list) else _clone_public_value(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True, slots=True)
 class DebugLogEntry:
     source: str
     line: int
@@ -129,13 +139,13 @@ class DebugLogEntry:
             "component": self.component,
         }
         if self.context:
-            payload["context"] = deepcopy(self.context)
+            payload["context"] = _clone_public_value(self.context)
         return payload
 
 
 def collect_debug_logs(*, limit: int = _DEFAULT_LIMIT) -> dict[str, Any]:
     limit = _clamp_limit(limit)
-    ranked_entries: list[tuple[float, int, DebugLogEntry]] = []
+    ranked_entries: list[tuple[float, int, int, DebugLogEntry]] = []
     sources: list[str] = []
     truncated = False
     clear_offsets = load_clear_offsets()
@@ -145,31 +155,22 @@ def collect_debug_logs(*, limit: int = _DEFAULT_LIMIT) -> dict[str, Any]:
         sources.append(source)
         try:
             stat = path.stat()
-            fallback_timestamp_ms = stat.st_mtime * 1000.0
-            entries, file_truncated = _read_entries(
+            entries, sort_values, file_truncated = _read_entries_with_sort_values(
                 path, stat=stat, start_offset=clear_offset_for_path(path, clear_offsets), limit=limit
             )
         except OSError:
             continue
         truncated = truncated or file_truncated
-        for entry in entries:
-            ranked_entries.append(
-                (
-                    _entry_sort_value(entry, fallback_timestamp_ms),
-                    source_index,
-                    entry,
-                )
-            )
+        for entry, sort_value in zip(entries, sort_values, strict=True):
+            ranked_entries.append((sort_value, source_index, entry.line, entry))
 
     if len(ranked_entries) > limit:
         truncated = True
-        ranked_entries = sorted(
-            ranked_entries,
-            key=lambda item: (item[0], item[1], item[2].line),
-        )[-limit:]
+        ranked_entries.sort(key=lambda item: (item[0], item[1], item[2]))
+        ranked_entries = ranked_entries[-limit:]
     else:
-        ranked_entries.sort(key=lambda item: (item[0], item[1], item[2].line))
-    final_entries = [entry for _, _, entry in ranked_entries]
+        ranked_entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    final_entries = [entry for _, _, _, entry in ranked_entries]
 
     return {
         "apiVersion": REST_API_VERSION,
@@ -182,12 +183,19 @@ def collect_debug_logs(*, limit: int = _DEFAULT_LIMIT) -> dict[str, Any]:
 
 
 def _read_entries(path: Path, *, stat: Any, start_offset: int, limit: int) -> tuple[tuple[DebugLogEntry, ...], bool]:
+    entries, _, truncated = _read_entries_with_sort_values(path, stat=stat, start_offset=start_offset, limit=limit)
+    return entries, truncated
+
+
+def _read_entries_with_sort_values(
+    path: Path, *, stat: Any, start_offset: int, limit: int
+) -> tuple[tuple[DebugLogEntry, ...], tuple[float, ...], bool]:
     key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, start_offset, limit)
     with _CACHE_LOCK:
         cached = _FILE_CACHE.get(path)
         if cached is not None and cached[0] == key:
             _FILE_CACHE.move_to_end(path)
-            return cached[1], cached[2]
+            return cached[1], cached[2], cached[3]
 
     text, truncated = _read_tail(path, start_offset=start_offset)
     # JSON strings can contain literal Unicode line separators. Only LF
@@ -202,20 +210,22 @@ def _read_entries(path: Path, *, stat: Any, start_offset: int, limit: int) -> tu
         if len(recent) == limit:
             truncated = truncated or index > 0
             break
+    fallback_timestamp_ms = stat.st_mtime * 1000.0
     entries = _resolve_time_only_timestamps(
         tuple(reversed(recent)),
-        fallback_timestamp_ms=stat.st_mtime * 1000.0,
+        fallback_timestamp_ms=fallback_timestamp_ms,
     )
+    sort_values = tuple(_entry_sort_value(entry, fallback_timestamp_ms) for entry in entries)
     # If a writer changed the file while it was read, return this bounded view
     # but do not label it a reusable snapshot of either generation.
     after = path.stat()
     if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == key[:5]:
         with _CACHE_LOCK:
-            _FILE_CACHE[path] = (key, entries, truncated)
+            _FILE_CACHE[path] = (key, entries, sort_values, truncated)
             _FILE_CACHE.move_to_end(path)
             while len(_FILE_CACHE) > _MAX_FILES:
                 _FILE_CACHE.popitem(last=False)
-    return entries, truncated
+    return entries, sort_values, truncated
 
 
 def clear_debug_logs() -> dict[str, Any]:
@@ -240,8 +250,18 @@ def _clamp_limit(limit: int) -> int:
     return min(limit, _MAX_LIMIT)
 
 
+def _matches_log_filename(name: str) -> bool:
+    lowered = name.lower()
+    if lowered.endswith((".log", ".jsonl")):
+        return True
+    if "crash" in lowered and lowered.endswith(".json"):
+        return True
+    return any(fnmatchcase(lowered, pattern) for pattern in _LOG_PATTERNS)
+
+
 def _candidate_log_files(*, limit: int | None = _MAX_FILES) -> list[Path]:
-    candidates: list[Path] = []
+    seen_dirs: set[Path] = set()
+    by_path: dict[Path, int] = {}
     for directory in (logs_dir(), data_dir() / "logs", repo_root()):
         if not directory.exists():
             continue
@@ -249,36 +269,35 @@ def _candidate_log_files(*, limit: int | None = _MAX_FILES) -> list[Path]:
             directory_root = directory.resolve()
         except OSError:
             continue
-        for pattern in _LOG_PATTERNS:
-            for candidate in directory.glob(pattern):
-                try:
-                    candidate_path = candidate.resolve()
-                except OSError:
-                    continue
-                if candidate_path.is_file() and candidate_path.is_relative_to(directory_root):
-                    candidates.append(candidate_path)
-
-    resolved: list[Path] = []
-    seen: set[Path] = set()
-
-    def newest_first(path: Path) -> tuple[int, str]:
+        if directory_root in seen_dirs:
+            continue
+        seen_dirs.add(directory_root)
         try:
-            return (-path.stat().st_mtime_ns, str(path))
-        except OSError:
-            return (0, str(path))
-
-    for path in sorted(candidates, key=newest_first):
-        try:
-            resolved_path = path.resolve()
+            with os.scandir(directory_root) as it:
+                for entry in it:
+                    if not _matches_log_filename(entry.name):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        candidate_path = Path(entry.path).resolve()
+                        if not candidate_path.is_relative_to(directory_root):
+                            continue
+                        if candidate_path in by_path:
+                            continue
+                        by_path[candidate_path] = entry.stat().st_mtime_ns
+                    except OSError:
+                        continue
         except OSError:
             continue
-        if resolved_path in seen or not resolved_path.is_file():
-            continue
-        seen.add(resolved_path)
-        resolved.append(resolved_path)
-        if limit is not None and len(resolved) >= limit:
-            break
-    return resolved
+
+    ordered = sorted(
+        by_path.items(),
+        key=lambda item: (-item[1], str(item[0])),
+    )
+    if limit is not None and len(ordered) > limit:
+        ordered = ordered[:limit]
+    return [path for path, _ in ordered]
 
 
 def _read_tail(path: Path, *, start_offset: int = 0) -> tuple[str, bool]:

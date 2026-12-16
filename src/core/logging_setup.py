@@ -95,10 +95,17 @@ class _BoundedDiagnosticSink:
                 path.unlink()
 
     def _append(self, data: bytes, *, limit: int) -> bool:
-        with self.path.open("ab") as stream:
+        with self.path.open("ab", buffering=0) as stream:
             if stream.tell() + len(data) > limit:
                 return False
-            stream.write(data)
+            view = memoryview(data)
+            written = 0
+            total = len(data)
+            while written < total:
+                step = stream.write(view[written:])
+                if not step:
+                    raise OSError("Short diagnostic log write")
+                written += step
         return True
 
     def _health_line(self, *, recovered: bool) -> bytes:
@@ -159,6 +166,10 @@ class _BoundedDiagnosticSink:
                 self._blocked_notice()
             return
         try:
+            # Fast path: when healthy, open once for append and check the file
+            # size via tell() instead of paying a separate stat() syscall per line.
+            if not self._blocked and self._append(data, limit=self.limit):
+                return
             try:
                 size = self.path.stat().st_size
             except FileNotFoundError:
