@@ -209,43 +209,37 @@ def init_database() -> None:
             )
             """
         )
-        # Keep FTS in sync if needed.
+        # Keep FTS in sync if needed. Short-circuit once a mismatch is found;
+        # when row counts match and every base (rowid, id) exists in FTS, the
+        # unique rowid mapping is a bijection so no orphan FTS row can exist.
         total_rows = conn.execute("SELECT COUNT(*) AS c FROM transcripts").fetchone()["c"]
         total_fts = conn.execute("SELECT COUNT(*) AS c FROM transcripts_fts").fetchone()["c"]
-        fts_missing_row = conn.execute(
-            """
-            SELECT 1
-            FROM transcripts t
-            LEFT JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id
-            WHERE f.rowid IS NULL
-            LIMIT 1
-            """
-        ).fetchone()
-        fts_orphan_row = conn.execute(
-            """
-            SELECT 1
-            FROM transcripts_fts f
-            LEFT JOIN transcripts t ON t.rowid = f.rowid AND t.id = f.id
-            WHERE t.rowid IS NULL
-            LIMIT 1
-            """
-        ).fetchone()
-        fts_content_mismatch = conn.execute(
-            """
-            SELECT 1
-            FROM transcripts t
-            JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id
-            WHERE COALESCE(f.summary, '') <>
-                  scriber_summary_text(t.summary, t.summary_format)
-            LIMIT 1
-            """
-        ).fetchone()
-        if (
-            total_rows != total_fts
-            or fts_missing_row is not None
-            or fts_orphan_row is not None
-            or fts_content_mismatch is not None
-        ):
+        needs_fts_rebuild = total_rows != total_fts
+        if not needs_fts_rebuild:
+            fts_missing_row = conn.execute(
+                """
+                SELECT 1
+                FROM transcripts t
+                LEFT JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id
+                WHERE f.rowid IS NULL
+                LIMIT 1
+                """
+            ).fetchone()
+            needs_fts_rebuild = fts_missing_row is not None
+        if not needs_fts_rebuild:
+            fts_content_mismatch = conn.execute(
+                """
+                SELECT 1
+                FROM transcripts t
+                JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id
+                WHERE (COALESCE(t.summary, '') <> '' OR COALESCE(f.summary, '') <> '')
+                  AND COALESCE(f.summary, '') <>
+                      scriber_summary_text(t.summary, t.summary_format)
+                LIMIT 1
+                """
+            ).fetchone()
+            needs_fts_rebuild = fts_content_mismatch is not None
+        if needs_fts_rebuild:
             conn.execute("DELETE FROM transcripts_fts")
             conn.execute(
                 """
@@ -642,6 +636,31 @@ def get_transcript_state(transcript_id: str) -> tuple[str, str] | None:
             (transcript_id,),
         ).fetchone()
         return (row["type"], row["status"]) if row is not None else None
+
+
+def get_transcript_status(transcript_id: str) -> dict[str, Any] | None:
+    """Read compact transcript status metadata without loading full text or summary bodies."""
+    with _get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                type,
+                status,
+                COALESCE(step, '') AS step,
+                COALESCE(updated_at, '') AS updatedAt,
+                COALESCE(NULLIF(summary_format, ''), 'markdown') AS summaryFormat,
+                COALESCE(NULLIF(summary_status, ''), 'idle') AS summaryStatus,
+                COALESCE(summary_error, '') AS summaryError,
+                COALESCE(summary_updated_at, '') AS summaryUpdatedAt,
+                LENGTH(COALESCE(content, '')) AS contentLength,
+                LENGTH(COALESCE(summary, '')) AS summaryLength
+            FROM transcripts
+            WHERE id = ? AND step IS NOT 'Deleting'
+            """,
+            (transcript_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
 
 def transcript_exists_or_raise(transcript_id: str) -> bool:

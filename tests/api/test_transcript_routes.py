@@ -66,6 +66,24 @@ class _StubController:
     async def get_transcript(self, transcript_id: str) -> dict[str, Any] | None:
         return self.stored
 
+    async def transcript_status(self, transcript_id: str) -> dict[str, Any] | None:
+        if self.stored is None:
+            return None
+        return {
+            "id": transcript_id,
+            "type": self.stored.get("type", "file"),
+            "status": self.stored.get("status", "completed"),
+            "step": self.stored.get("step", ""),
+            "updatedAt": self.stored.get("updatedAt", ""),
+            "summaryFormat": self.stored.get("summaryFormat", "markdown"),
+            "summaryStatus": self.stored.get("summaryStatus", "idle"),
+            "summaryError": self.stored.get("summaryError", ""),
+            "summaryUpdatedAt": self.stored.get("summaryUpdatedAt", ""),
+            "summaryRunning": bool(self.stored.get("summaryRunning", False)),
+            "contentLength": len(str(self.stored.get("content") or "")),
+            "summaryLength": len(str(self.stored.get("summary") or "")),
+        }
+
     async def transcript_recovery(self, transcript_id: str) -> TranscriptRecovery | None:
         if self.recovery_error:
             raise self.recovery_error
@@ -449,6 +467,40 @@ async def test_export_reports_an_unknown_transcript():
         await client.close()
 
 
+@pytest.mark.asyncio
+async def test_transcript_status_view_returns_compact_metadata():
+    controller = _StubController()
+    controller.stored = {
+        "id": "t-1",
+        "type": "file",
+        "status": "completed",
+        "step": "Summarizing",
+        "updatedAt": "2026-08-14T10:00:00Z",
+        "summaryFormat": "html",
+        "summaryStatus": "pending",
+        "summaryError": "",
+        "summaryUpdatedAt": "",
+        "summaryRunning": True,
+        "content": "word " * 1000,
+        "summary": "",
+    }
+    client = await _client(controller)
+    try:
+        resp = await client.get("/api/transcripts/t-1?view=status")
+        assert resp.status == 200
+        assert resp.headers.get("Cache-Control") == "no-store"
+        payload = await resp.json()
+        assert payload["status"] == "completed"
+        assert payload["summaryStatus"] == "pending"
+        assert payload["summaryRunning"] is True
+        assert payload["contentLength"] == 5000
+        assert payload["summaryLength"] == 0
+        assert "content" not in payload
+        assert "summary" not in payload
+    finally:
+        await client.close()
+
+
 def test_controller_adapter_matches_the_transcript_port(assert_protocol_contract):
     from src.web_api import ScriberWebController
 
@@ -458,6 +510,7 @@ def test_controller_adapter_matches_the_transcript_port(assert_protocol_contract
         methods={
             "list_transcripts",
             "get_transcript",
+            "transcript_status",
             "transcript_recovery",
             "recent_transcripts_for_tray",
             "transcript_for_tray_copy",

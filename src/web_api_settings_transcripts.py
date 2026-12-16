@@ -1125,6 +1125,39 @@ class _WebApiSettingsTranscriptsMixin:
         fields["chunkBoundaryWarnings"] = warnings
         return fields
 
+    async def transcript_status(self, transcript_id: str) -> dict[str, Any] | None:
+        """Return compact revision/progress fields without reading full transcript bodies."""
+        if self.transcript_was_deleted(transcript_id):
+            return None
+        record = self._get_history_record(transcript_id)
+        if record is not None:
+            if record.step == "Deleting":
+                return None
+            if record._content_loaded and record._summary_loaded:
+                result: dict[str, Any] = {
+                    "id": record.id,
+                    "type": record.type,
+                    "status": record.status,
+                    "step": record.step or "",
+                    "updatedAt": record.updated_at or "",
+                    "summaryFormat": record.summary_format or "markdown",
+                    "summaryStatus": record.summary_status or "idle",
+                    "summaryError": record.summary_error or "",
+                    "summaryUpdatedAt": record.summary_updated_at or "",
+                    "contentLength": len(record.content or ""),
+                    "summaryLength": len(record.summary or ""),
+                }
+                self._include_transcript_activity(result)
+                return result
+        stored = await asyncio.to_thread(_wa().db.get_transcript_status, transcript_id)
+        if stored is None or self.transcript_was_deleted(transcript_id):
+            return None
+        current = self._get_history_record(transcript_id)
+        if current is not None and current.step == "Deleting":
+            return None
+        self._include_transcript_activity(stored)
+        return stored
+
     async def get_transcript(self, transcript_id: str) -> dict[str, Any] | None:
         """Return full content with current checkpoint availability and public processing notices."""
         source = await self._read_transcript_source(transcript_id)
