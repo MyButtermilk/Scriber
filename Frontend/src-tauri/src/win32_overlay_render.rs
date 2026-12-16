@@ -867,21 +867,21 @@ fn render_energy_wave_field(
 
         // Exact boundary subpixels (where p is clamped to 0.0 or 1.0).
         if interior_start < interior_end {
-            for i in 0..interior_start {
+            for (i, y_out) in ys.iter_mut().enumerate().take(interior_start) {
                 let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
                 let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-                ys[i] = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+                *y_out = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
             }
-            for i in interior_end..total_sub {
+            for (i, y_out) in ys.iter_mut().enumerate().take(total_sub).skip(interior_end) {
                 let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
                 let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-                ys[i] = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+                *y_out = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
             }
         } else {
-            for i in 0..total_sub {
+            for (i, y_out) in ys.iter_mut().enumerate().take(total_sub) {
                 let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
                 let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-                ys[i] = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+                *y_out = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
             }
         }
 
@@ -1103,7 +1103,7 @@ fn render_blue_flame_field(
     let mut interior_start = total_sub;
     let mut interior_end = 0usize;
     let disp_scale = energy * g.pill_h * 0.43;
-    for i in 0..total_sub {
+    for (i, cs_out) in crest_scale.iter_mut().enumerate().take(total_sub) {
         let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
         let raw_p = (px - g.pill_left) * inv_w;
         if raw_p > 0.0 && raw_p < 1.0 {
@@ -1114,7 +1114,7 @@ fn render_blue_flame_field(
         }
         let p = raw_p.clamp(0.0, 1.0);
         let crest_s = (PI * (p * 0.85 + 0.08)).sin();
-        crest_scale[i] = disp_scale * (0.6 + 0.4 * crest_s * crest_s);
+        *cs_out = disp_scale * (0.6 + 0.4 * crest_s * crest_s);
     }
     for col in 0..col_count {
         let px = (x0 + col as i32) as f32 + 0.5;
@@ -1147,21 +1147,21 @@ fn render_blue_flame_field(
         let y_margin = (halo_r + 1.5).ceil() as i32;
 
         if interior_start < interior_end {
-            for i in 0..interior_start {
+            for (i, y_out) in ys.iter_mut().enumerate().take(interior_start) {
                 let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
                 let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-                ys[i] = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+                *y_out = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
             }
-            for i in interior_end..total_sub {
+            for (i, y_out) in ys.iter_mut().enumerate().take(total_sub).skip(interior_end) {
                 let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
                 let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-                ys[i] = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+                *y_out = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
             }
         } else {
-            for i in 0..total_sub {
+            for (i, y_out) in ys.iter_mut().enumerate().take(total_sub) {
                 let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
                 let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-                ys[i] = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+                *y_out = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
             }
         }
 
