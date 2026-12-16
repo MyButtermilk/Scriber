@@ -690,8 +690,10 @@ def test_meeting_workspace_guards_async_state_and_touch_delete_controls() -> Non
 
     # Deletion is now directly reachable by touch, keyboard and mouse at every width.
     assert 'className="meeting-delete h-11 w-11 ' in meetings
-    assert "disabled={OPEN_STATES.has(meeting.state)}" in meetings
-    assert "onClick={() => ctrl.setMeetingPendingDelete(meeting)}" in meetings
+    assert "const openState = OPEN_STATES.has(meeting.state);" in meetings
+    assert "disabled={openState}" in meetings
+    assert "ctrlRef.current.setMeetingPendingDelete(meeting);" in meetings
+    assert "onClick={() => onDelete(meeting)}" in meetings
     assert 'aria-label={t("Delete {{title}}", { title: displayTitle })}' in meetings
     assert 'scope: { id: "meeting-action-item-updates" }' in meetings
     assert "<div key={item.id}" in meetings
