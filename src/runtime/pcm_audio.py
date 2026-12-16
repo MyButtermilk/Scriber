@@ -18,11 +18,18 @@ class Pcm16Metrics:
     peak: int
 
 
-def _whole_pcm16_frames(pcm: PcmBuffer) -> memoryview:
+def _whole_pcm16_frames(pcm: PcmBuffer) -> PcmBuffer:
     """Return complete signed-16 frames, ignoring one trailing partial byte."""
 
+    pcm_type = type(pcm)
+    if pcm_type is bytes or pcm_type is bytearray:
+        n = len(pcm)
+        if n & 1 == 0:
+            return pcm
+        return memoryview(pcm)[: n - 1]
     view = memoryview(pcm).cast("B")
-    return view[: len(view) - (len(view) % 2)]
+    n = len(view)
+    return view if n & 1 == 0 else view[: n - 1]
 
 
 def pcm16le_metrics(pcm: PcmBuffer) -> Pcm16Metrics:
@@ -33,10 +40,11 @@ def pcm16le_metrics(pcm: PcmBuffer) -> Pcm16Metrics:
     """
 
     complete_frames = _whole_pcm16_frames(pcm)
-    if len(complete_frames) < 2:
+    n = len(complete_frames)
+    if n < 2:
         return Pcm16Metrics(sample_count=0, rms=0, peak=0)
     return Pcm16Metrics(
-        sample_count=len(complete_frames) // 2,
+        sample_count=n >> 1,
         rms=audioop.rms(complete_frames, 2),
         peak=audioop.max(complete_frames, 2),
     )

@@ -57,67 +57,47 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: path.resolve(import.meta.dirname, "dist/public"),
       emptyOutDir: true,
-      rollupOptions: {
+      rolldownOptions: {
         output: {
-          manualChunks(id) {
-            const normalizedId = id.replace(/\\/g, "/");
-            if (!normalizedId.includes("/node_modules/")) {
-              return undefined;
-            }
-            if (
-              normalizedId.includes("/node_modules/react/") ||
-              normalizedId.includes("/node_modules/react-dom/") ||
-              normalizedId.includes("/node_modules/scheduler/")
-            ) {
-              return "vendor-react";
-            }
-            if (normalizedId.includes("/node_modules/@tanstack/")) {
-              return "vendor-query";
-            }
-            if (
-              normalizedId.includes("/node_modules/react-markdown/") ||
-              normalizedId.includes("/node_modules/remark-") ||
-              normalizedId.includes("/node_modules/mdast-") ||
-              normalizedId.includes("/node_modules/micromark") ||
-              normalizedId.includes("/node_modules/unist-") ||
-              normalizedId.includes("/node_modules/hast-") ||
-              normalizedId.includes("/node_modules/vfile") ||
-              normalizedId.includes("/node_modules/property-information/") ||
-              normalizedId.includes("/node_modules/comma-separated-tokens/") ||
-              normalizedId.includes("/node_modules/space-separated-tokens/") ||
-              normalizedId.includes("/node_modules/decode-named-character-reference/") ||
-              normalizedId.includes("/node_modules/trim-lines/") ||
-              normalizedId.includes("/node_modules/trough/") ||
-              normalizedId.includes("/node_modules/zwitch/")
-            ) {
-              return "vendor-markdown";
-            }
-            if (normalizedId.includes("/node_modules/lucide-react/")) {
-              return "vendor-icons";
-            }
-            if (
-              normalizedId.includes("/node_modules/@radix-ui/") ||
-              normalizedId.includes("/node_modules/@floating-ui/") ||
-              normalizedId.includes("/node_modules/react-remove-scroll") ||
-              normalizedId.includes("/node_modules/react-style-singleton/") ||
-              normalizedId.includes("/node_modules/use-callback-ref/") ||
-              normalizedId.includes("/node_modules/use-sidecar/") ||
-              normalizedId.includes("/node_modules/aria-hidden/") ||
-              normalizedId.includes("/node_modules/cmdk/")
-            ) {
-              return "vendor-ui";
-            }
-            if (normalizedId.includes("/node_modules/@tauri-apps/")) {
-              return "vendor-tauri";
-            }
-            if (
-              normalizedId.includes("/node_modules/react-dropzone/") ||
-              normalizedId.includes("/node_modules/file-selector/") ||
-              normalizedId.includes("/node_modules/attr-accept/")
-            ) {
-              return "vendor-upload";
-            }
-            return "vendor";
+          codeSplitting: {
+            includeDependenciesRecursively: false,
+            groups: [
+              {
+                name: "vendor-react",
+                priority: 50,
+                test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+              },
+              {
+                name: "vendor-query",
+                priority: 40,
+                test: /[\\/]node_modules[\\/]@tanstack[\\/]/,
+              },
+              {
+                name: "vendor-markdown",
+                priority: 35,
+                test: /[\\/]node_modules[\\/](?:react-markdown|remark-|mdast-|micromark|unist-|hast-|vfile|property-information|comma-separated-tokens|space-separated-tokens|decode-named-character-reference|trim-lines|trough|zwitch|unified|bail|is-plain-obj|devlop|ccount|character-entities|html-url-attributes|longest-streak|markdown-table|stringify-entities|escape-string-regexp)/,
+              },
+              {
+                name: "vendor-icons",
+                priority: 30,
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              },
+              {
+                name: "vendor-ui",
+                priority: 25,
+                test: /[\\/]node_modules[\\/](?:@radix-ui|@floating-ui|react-remove-scroll|react-style-singleton|use-callback-ref|use-sidecar|aria-hidden|cmdk)[\\/]/,
+              },
+              {
+                name: "vendor-tauri",
+                priority: 20,
+                test: /[\\/]node_modules[\\/]@tauri-apps[\\/]/,
+              },
+              {
+                name: "vendor-upload",
+                priority: 15,
+                test: /[\\/]node_modules[\\/](?:react-dropzone|file-selector|attr-accept)[\\/]/,
+              },
+            ],
           },
         },
       },

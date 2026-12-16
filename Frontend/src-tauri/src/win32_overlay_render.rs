@@ -418,7 +418,12 @@ fn fast_sdf_rounded_box(
     let dy = (py - cy).abs() - (half_h - radius);
     let ox = dx.max(0.0);
     let oy = dy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - radius
+    let outside = if ox > 0.0 && oy > 0.0 {
+        (ox * ox + oy * oy).sqrt()
+    } else {
+        ox + oy
+    };
+    outside + dx.max(dy).min(0.0) - radius
 }
 
 #[inline]
@@ -714,38 +719,52 @@ fn energy_wave_color(progress: f32) -> (f32, f32, f32, f32) {
     }
 }
 
-/// Evaluate 2x-supersampled subpixel coverage for a single 1D strand curve
-/// stored at half-pixel horizontal steps (`ys[2*i]` at `x + 0.25`, `ys[2*i+1]` at `x + 0.75`).
-#[inline]
-fn subpixel_curve_metrics(
-    ys: &[f32],
-    sub_idx: usize,
-    total_sub: usize,
-    py: f32,
+#[derive(Clone, Copy)]
+struct CurveSample {
+    y0: f32,
+    y1: f32,
+    inv_len0: f32,
+    inv_len1: f32,
+}
+
+#[derive(Clone, Copy)]
+struct CurveProfile {
     halo_r: f32,
-    core_half_w: f32,
-) -> (f32, f32) {
+    inv_halo_r: f32,
+    core_edge: f32,
+}
+
+/// Evaluate 2x-supersampled subpixel coverage for a single 1D strand curve
+/// using per-column precomputed inverse arc-length norms (`inv_len0`, `inv_len1`)
+/// and `inv_halo_r` so the inner vertical pixel loop avoids redundant `sqrt`/div.
+#[inline]
+fn subpixel_curve_metrics(sample: CurveSample, py: f32, profile: CurveProfile) -> (f32, f32) {
     let mut halo_sum = 0.0_f32;
     let mut core_sum = 0.0_f32;
-    for s in 0..2 {
-        let idx = sub_idx + s;
-        let yc = ys[idx];
-        let y_prev = ys[idx.saturating_sub(1)];
-        let y_next = ys[(idx + 1).min(total_sub - 1)];
-        // Step between adjacent subpixel samples is 0.5 px, so dy/dx = (y_next - y_prev) / 1.0
-        let slope = y_next - y_prev;
-        let dist = (py - yc).abs() / (1.0 + slope * slope).sqrt();
-        if dist < halo_r {
-            let h = 1.0 - dist / halo_r;
-            halo_sum += h * h;
-        }
-        // Smooth Hermite falloff around a crisp 1-physical-pixel retina core
-        let edge = (core_half_w + 0.55 - dist) / 0.95;
-        if edge > 0.0 {
-            let c = edge.min(1.0);
-            core_sum += c * c * (3.0 - 2.0 * c);
-        }
+    let inv_core_fade = 1.0 / 0.95;
+
+    let dist0 = (py - sample.y0).abs() * sample.inv_len0;
+    if dist0 < profile.halo_r {
+        let h = 1.0 - dist0 * profile.inv_halo_r;
+        halo_sum += h * h;
     }
+    let edge0 = (profile.core_edge - dist0) * inv_core_fade;
+    if edge0 > 0.0 {
+        let c = edge0.min(1.0);
+        core_sum += c * c * (3.0 - 2.0 * c);
+    }
+
+    let dist1 = (py - sample.y1).abs() * sample.inv_len1;
+    if dist1 < profile.halo_r {
+        let h = 1.0 - dist1 * profile.inv_halo_r;
+        halo_sum += h * h;
+    }
+    let edge1 = (profile.core_edge - dist1) * inv_core_fade;
+    if edge1 > 0.0 {
+        let c = edge1.min(1.0);
+        core_sum += c * c * (3.0 - 2.0 * c);
+    }
+
     (halo_sum * 0.5, core_sum * 0.5)
 }
 
@@ -770,13 +789,67 @@ fn render_energy_wave_field(
     }
     let total_sub = col_count * 2;
     let mut ys = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
+    let mut base_amp = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
+    let mut base_spread = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
+    let mut col_signal = [0.0_f32; MAX_SUBPIXEL_SAMPLES / 2];
+    let mut col_rgba = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); MAX_SUBPIXEL_SAMPLES / 2];
 
     // Match MicrophoneEnergyField: crisp 1-physical-pixel core (unscaled!) + soft golden halo
     let halo_r = 1.65 * g.scale;
-    let core_half_w = 0.36_f32;
+    let inv_halo_r = 1.0 / halo_r;
+    let core_edge = 0.36_f32 + 0.55;
     let y_margin = (halo_r + 1.5).ceil() as i32;
     let inv_w = 1.0 / g.pill_w.max(1.0);
     let center_strand = (ENERGY_WAVE_STRAND_COUNT - 1) as f32 * 0.5;
+
+    // Precompute strand-independent spatial envelopes once for all 9 strands.
+    let mut interior_start = total_sub;
+    let mut interior_end = 0usize;
+    let mut focus_split = total_sub;
+    for i in 0..total_sub {
+        let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+        let raw_p = (px - g.pill_left) * inv_w;
+        if raw_p > 0.0 && raw_p < 1.0 {
+            if interior_start == total_sub {
+                interior_start = i;
+            }
+            interior_end = i + 1;
+        }
+        let p = raw_p.clamp(0.0, 1.0);
+        if p <= ENERGY_WAVE_FOCUS {
+            let approach = p / ENERGY_WAVE_FOCUS;
+            let entrance = smoothstep(0.0, 0.10, approach);
+            let convergence = 1.0 - smoothstep(0.70, 1.0, approach);
+            base_amp[i] = entrance * convergence;
+            base_spread[i] = (PI * approach).sin().max(0.0).powf(1.25);
+        } else {
+            if focus_split == total_sub {
+                focus_split = i;
+            }
+            let release = (p - ENERGY_WAVE_FOCUS) / (1.0 - ENERGY_WAVE_FOCUS);
+            base_spread[i] = (PI * release).sin().max(0.0).powf(1.3);
+        }
+    }
+    for col in 0..col_count {
+        let px = (x0 + col as i32) as f32 + 0.5;
+        let sig = g.signal_alpha(px, frame.stop_hover_alpha);
+        col_signal[col] = sig;
+        if sig > 0.0 {
+            let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+            col_rgba[col] = energy_wave_color(p);
+        }
+    }
+
+    let mid_y = plot_y + plot_h * 0.5;
+    let amp_scale = 0.7 + energy * plot_h * 0.17;
+    let helix_scale_base = energy * plot_h * 0.045;
+    let fan_scale_base = 0.8 + energy * plot_h * 0.34;
+    let ripple_amp = 0.28 + energy * 0.90;
+    let dp_f64 = 0.5_f64 * (inv_w as f64);
+    let approach_step_f64 = dp_f64 / (ENERGY_WAVE_FOCUS as f64);
+    let release_step_f64 = dp_f64 / ((1.0 - ENERGY_WAVE_FOCUS) as f64);
+    let approach_freq_f64 = (TAU as f64) * (2.15 + (energy as f64) * 0.55);
+    let release_freq_f64 = (TAU as f64) * (1.15 + (energy as f64) * 0.30);
 
     for strand in 0..ENERGY_WAVE_STRAND_COUNT {
         let visibility = energy_wave_strand_visibility(strand, energy);
@@ -784,50 +857,122 @@ fn render_energy_wave_field(
             continue;
         }
         let strand_offset = (strand as f32 - center_strand) / center_strand;
+        let strand_phase = strand_offset * 0.78;
         let is_core = strand == ENERGY_WAVE_STRAND_COUNT / 2;
         let halo_base_a = visibility * 0.085 * (0.44 + energy * 0.56);
         let core_base_a =
             visibility * 0.88 * (0.50 + energy * 0.50) * if is_core { 1.0 } else { 0.92 };
+        let helix_scale = strand_offset * helix_scale_base;
+        let fan_scale = strand_offset * fan_scale_base;
 
-        for (i, slot) in ys.iter_mut().take(total_sub).enumerate() {
-            let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
-            let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-            *slot = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+        // Exact boundary subpixels (where p is clamped to 0.0 or 1.0).
+        if interior_start < interior_end {
+            for i in 0..interior_start {
+                let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+                let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+                ys[i] = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+            }
+            for i in interior_end..total_sub {
+                let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+                let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+                ys[i] = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+            }
+        } else {
+            for i in 0..total_sub {
+                let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+                let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+                ys[i] = plot_y + energy_wave_y_at(p, plot_h, energy, wave_phase, strand_offset);
+            }
+        }
+
+        // Unclamped approaching segment: constant-step linear phase rotation in f64.
+        let app_start = interior_start;
+        let app_end = focus_split.min(interior_end);
+        if app_start < app_end {
+            let px0 = x0 as f32 + (app_start as f32) * 0.5 + 0.25;
+            let p0 = ((px0 - g.pill_left) * inv_w) as f64;
+            let a0 = p0 / (ENERGY_WAVE_FOCUS as f64);
+            let sp = strand_phase as f64;
+            let angle0 = a0 * approach_freq_f64 - (wave_phase as f64) + sp * (1.0 - a0 * 0.65);
+            let delta = approach_step_f64 * (approach_freq_f64 - sp * 0.65);
+            let (mut s, mut c) = angle0.sin_cos();
+            let (sd, cd) = delta.sin_cos();
+            for i in app_start..app_end {
+                ys[i] =
+                    mid_y + (s as f32) * (amp_scale * base_amp[i]) + helix_scale * base_spread[i];
+                let ns = s * cd + c * sd;
+                c = c * cd - s * sd;
+                s = ns;
+            }
+        }
+
+        // Unclamped release segment: constant-step linear phase rotation in f64.
+        let rel_start = focus_split.max(interior_start);
+        let rel_end = interior_end;
+        if rel_start < rel_end {
+            let px0 = x0 as f32 + (rel_start as f32) * 0.5 + 0.25;
+            let p0 = ((px0 - g.pill_left) * inv_w) as f64;
+            let r0 = (p0 - (ENERGY_WAVE_FOCUS as f64)) / ((1.0 - ENERGY_WAVE_FOCUS) as f64);
+            let angle0 = r0 * release_freq_f64 - (wave_phase as f64) * 0.55 + (strand_phase as f64);
+            let delta = release_step_f64 * release_freq_f64;
+            let (mut s, mut c) = angle0.sin_cos();
+            let (sd, cd) = delta.sin_cos();
+            for i in rel_start..rel_end {
+                let sp = base_spread[i];
+                ys[i] = mid_y + sp * (fan_scale + (s as f32) * ripple_amp);
+                let ns = s * cd + c * sd;
+                c = c * cd - s * sd;
+                s = ns;
+            }
         }
 
         for col in 0..col_count {
-            let x = x0 + col as i32;
-            let sub_idx = col * 2;
-            let y_min_f = ys[sub_idx].min(ys[sub_idx + 1]);
-            let y_max_f = ys[sub_idx].max(ys[sub_idx + 1]);
-            let y_start = (y_min_f.floor() as i32 - y_margin).max(0);
-            let y_end = (y_max_f.ceil() as i32 + y_margin).min(height - 1);
-
-            let px = x as f32 + 0.5;
-            let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-            let signal = g.signal_alpha(px, frame.stop_hover_alpha);
+            let signal = col_signal[col];
             if signal == 0.0 {
                 continue;
             }
-            let (cr, cg, cb, ca) = energy_wave_color(p);
+            let x = x0 + col as i32;
+            let sub_idx = col * 2;
+            let y0 = ys[sub_idx];
+            let y1 = ys[sub_idx + 1];
+            let y_min_f = y0.min(y1);
+            let y_max_f = y0.max(y1);
+            let y_start = (y_min_f.floor() as i32 - y_margin).max(0);
+            let y_end = (y_max_f.ceil() as i32 + y_margin).min(height - 1);
+
+            let slope0 = y1 - ys[sub_idx.saturating_sub(1)];
+            let slope1 = ys[(sub_idx + 2).min(total_sub - 1)] - y0;
+            let sample = CurveSample {
+                y0,
+                y1,
+                inv_len0: (1.0 + slope0 * slope0).sqrt().recip(),
+                inv_len1: (1.0 + slope1 * slope1).sqrt().recip(),
+            };
+            let profile = CurveProfile {
+                halo_r,
+                inv_halo_r,
+                core_edge,
+            };
+            let (cr, cg, cb, ca) = col_rgba[col];
+            let halo_scale = halo_base_a * ca * signal;
+            let core_scale = core_base_a * ca * signal;
 
             for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y) * signal;
-                if m <= 0.002 {
+                let m = mask_at(mask, g, width, x, y);
+                if m * signal <= 0.002 {
                     continue;
                 }
                 let py = y as f32 + 0.5;
-                let (halo_cov, core_cov) =
-                    subpixel_curve_metrics(&ys, sub_idx, total_sub, py, halo_r, core_half_w);
+                let (halo_cov, core_cov) = subpixel_curve_metrics(sample, py, profile);
                 if halo_cov <= 0.002 && core_cov <= 0.002 {
                     continue;
                 }
                 let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
                 if halo_cov > 0.002 {
-                    blend_add_premul(buf, offset, cr, cg, cb, halo_cov * halo_base_a * ca * m);
+                    blend_add_premul(buf, offset, cr, cg, cb, halo_cov * halo_scale * m);
                 }
                 if core_cov > 0.002 {
-                    blend_over_premul(buf, offset, cr, cg, cb, core_cov * core_base_a * ca * m);
+                    blend_over_premul(buf, offset, cr, cg, cb, core_cov * core_scale * m);
                 }
             }
         }
@@ -948,62 +1093,169 @@ fn render_blue_flame_field(
     }
     let total_sub = col_count * 2;
     let mut ys = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
+    let mut crest_scale = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
+    let mut col_signal = [0.0_f32; MAX_SUBPIXEL_SAMPLES / 2];
+    let mut col_blue = [(0.0_f32, 0.0_f32, 0.0_f32); MAX_SUBPIXEL_SAMPLES / 2];
+    let mut col_cyan = [(0.0_f32, 0.0_f32, 0.0_f32); MAX_SUBPIXEL_SAMPLES / 2];
     let inv_w = 1.0 / g.pill_w.max(1.0);
+
+    // Precompute strand-independent spatial envelope and column colors once for all 16 strands.
+    let mut interior_start = total_sub;
+    let mut interior_end = 0usize;
+    let disp_scale = energy * g.pill_h * 0.43;
+    for i in 0..total_sub {
+        let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+        let raw_p = (px - g.pill_left) * inv_w;
+        if raw_p > 0.0 && raw_p < 1.0 {
+            if interior_start == total_sub {
+                interior_start = i;
+            }
+            interior_end = i + 1;
+        }
+        let p = raw_p.clamp(0.0, 1.0);
+        let crest_s = (PI * (p * 0.85 + 0.08)).sin();
+        crest_scale[i] = disp_scale * (0.6 + 0.4 * crest_s * crest_s);
+    }
+    for col in 0..col_count {
+        let px = (x0 + col as i32) as f32 + 0.5;
+        let sig = g.signal_alpha(px, frame.stop_hover_alpha);
+        col_signal[col] = sig;
+        if sig > 0.0 {
+            let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+            col_blue[col] = blue_flame_blue_color(p);
+            col_cyan[col] = blue_flame_cyan_color(p);
+        }
+    }
+
+    let dp_f64 = 0.5_f64 * (inv_w as f64);
+    let (sd83, cd83) = (dp_f64 * 8.3).sin_cos();
+    let (sd177, cd177) = (dp_f64 * 17.7).sin_cos();
+    let (sd579, cd579) = (dp_f64 * 57.9).sin_cos();
+    let (sd112, cd112) = (dp_f64 * 11.2).sin_cos();
+    let half_pill_h = g.pill_h * 0.5;
+    let max_local_y = (g.pill_h - 1.5).max(1.5);
 
     for strand in 0..BLUE_FLAME_STRAND_COUNT {
         let depth = strand as f32 / (BLUE_FLAME_STRAND_COUNT - 1) as f32;
         let is_cyan = strand % 3 == 0;
         // Crisp 1-physical-pixel retina filament cores + lush additive plasma halo
         let halo_r = (2.1 + depth * 1.6) * 0.65 * g.scale;
-        let core_half_w = if is_cyan { 0.48_f32 } else { 0.34_f32 };
+        let inv_halo_r = 1.0 / halo_r;
+        let core_edge = if is_cyan { 0.48_f32 } else { 0.34_f32 } + 0.55;
         let halo_a = energy * (0.040 + depth * 0.022);
         let core_a = energy * (0.26 + depth * 0.42);
         let y_margin = (halo_r + 1.5).ceil() as i32;
 
-        for (i, slot) in ys.iter_mut().take(total_sub).enumerate() {
-            let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
-            let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-            *slot = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+        if interior_start < interior_end {
+            for i in 0..interior_start {
+                let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+                let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+                ys[i] = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+            }
+            for i in interior_end..total_sub {
+                let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+                let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+                ys[i] = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+            }
+        } else {
+            for i in 0..total_sub {
+                let px = x0 as f32 + (i as f32) * 0.5 + 0.25;
+                let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
+                ys[i] = g.pill_top + blue_flame_y_at(p, g.pill_h, energy, flame_phase, depth);
+            }
+        }
+
+        if interior_start < interior_end {
+            let px0 = x0 as f32 + (interior_start as f32) * 0.5 + 0.25;
+            let p0 = ((px0 - g.pill_left) * inv_w) as f64;
+            let drift = (flame_phase as f64) + (depth as f64) * 1.65;
+            let (mut s83, mut c83) = (p0 * 8.3 - drift).sin_cos();
+            let (mut s177, mut c177) = (p0 * 17.7 + drift * 0.64).sin_cos();
+            let (mut s579, mut c579) = (p0 * 57.9 + drift * 0.71 + (depth as f64) * 3.4).sin_cos();
+            let (mut s112, mut c112) = (p0 * 11.2 - drift * 0.4).sin_cos();
+            let mut turb_base = (p0 * 34.1 - drift * 1.23) as f32;
+            let turb_step = (dp_f64 * 34.1) as f32;
+            let depth_off = depth - 0.5;
+            let spread_base = depth_off * 0.34;
+            let spread_amp = depth_off * 0.14;
+
+            for i in interior_start..interior_end {
+                let plume = (s83 as f32) * 0.48 + (s177 as f32) * 0.24;
+                let turbulence = (turb_base + plume * 2.3).sin() * 0.13;
+                let filament = (s579 as f32) * 0.05;
+                let spread = spread_base + spread_amp * (s112 as f32);
+                let displacement = (plume + turbulence + filament + spread) * crest_scale[i];
+                ys[i] = g.pill_top + (half_pill_h + displacement).clamp(1.5, max_local_y);
+
+                let ns83 = s83 * cd83 + c83 * sd83;
+                c83 = c83 * cd83 - s83 * sd83;
+                s83 = ns83;
+
+                let ns177 = s177 * cd177 + c177 * sd177;
+                c177 = c177 * cd177 - s177 * sd177;
+                s177 = ns177;
+
+                let ns579 = s579 * cd579 + c579 * sd579;
+                c579 = c579 * cd579 - s579 * sd579;
+                s579 = ns579;
+
+                let ns112 = s112 * cd112 + c112 * sd112;
+                c112 = c112 * cd112 - s112 * sd112;
+                s112 = ns112;
+
+                turb_base += turb_step;
+            }
         }
 
         for col in 0..col_count {
-            let x = x0 + col as i32;
-            let sub_idx = col * 2;
-            let y_min_f = ys[sub_idx].min(ys[sub_idx + 1]);
-            let y_max_f = ys[sub_idx].max(ys[sub_idx + 1]);
-            let y_start = (y_min_f.floor() as i32 - y_margin).max(0);
-            let y_end = (y_max_f.ceil() as i32 + y_margin).min(height - 1);
-
-            let px = x as f32 + 0.5;
-            let p = ((px - g.pill_left) * inv_w).clamp(0.0, 1.0);
-            let signal = g.signal_alpha(px, frame.stop_hover_alpha);
+            let signal = col_signal[col];
             if signal == 0.0 {
                 continue;
             }
-            let (br, bg, bb) = blue_flame_blue_color(p);
-            let (cr, cg, cb) = if is_cyan {
-                blue_flame_cyan_color(p)
-            } else {
-                (br, bg, bb)
+            let x = x0 + col as i32;
+            let sub_idx = col * 2;
+            let y0 = ys[sub_idx];
+            let y1 = ys[sub_idx + 1];
+            let y_min_f = y0.min(y1);
+            let y_max_f = y0.max(y1);
+            let y_start = (y_min_f.floor() as i32 - y_margin).max(0);
+            let y_end = (y_max_f.ceil() as i32 + y_margin).min(height - 1);
+
+            let slope0 = y1 - ys[sub_idx.saturating_sub(1)];
+            let slope1 = ys[(sub_idx + 2).min(total_sub - 1)] - y0;
+            let sample = CurveSample {
+                y0,
+                y1,
+                inv_len0: (1.0 + slope0 * slope0).sqrt().recip(),
+                inv_len1: (1.0 + slope1 * slope1).sqrt().recip(),
+            };
+            let profile = CurveProfile {
+                halo_r,
+                inv_halo_r,
+                core_edge,
             };
 
+            let (br, bg, bb) = col_blue[col];
+            let (cr, cg, cb) = if is_cyan { col_cyan[col] } else { (br, bg, bb) };
+            let halo_scale = halo_a * signal;
+            let core_scale = core_a * signal;
+
             for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y) * signal;
-                if m <= 0.002 {
+                let m = mask_at(mask, g, width, x, y);
+                if m * signal <= 0.002 {
                     continue;
                 }
                 let py = y as f32 + 0.5;
-                let (halo_cov, core_cov) =
-                    subpixel_curve_metrics(&ys, sub_idx, total_sub, py, halo_r, core_half_w);
+                let (halo_cov, core_cov) = subpixel_curve_metrics(sample, py, profile);
                 if halo_cov <= 0.002 && core_cov <= 0.002 {
                     continue;
                 }
                 let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
                 if halo_cov > 0.002 {
-                    blend_add_premul(buf, offset, br, bg, bb, halo_cov * halo_a * m);
+                    blend_add_premul(buf, offset, br, bg, bb, halo_cov * halo_scale * m);
                 }
                 if core_cov > 0.002 {
-                    blend_add_premul(buf, offset, cr, cg, cb, core_cov * core_a * m);
+                    blend_add_premul(buf, offset, cr, cg, cb, core_cov * core_scale * m);
                 }
             }
         }
@@ -1051,8 +1303,12 @@ impl WaveEdge {
         (self.y - radius, self.y + radius)
     }
 
+    fn to_y(self, other_y: f32) -> (f32, f32) {
+        (self.y.min(other_y), self.y.max(other_y))
+    }
+
     fn to(self, other: Self) -> (f32, f32) {
-        (self.y.min(other.y), self.y.max(other.y))
+        self.to_y(other.y)
     }
 }
 
@@ -1089,6 +1345,11 @@ fn render_blue_wave_field(
         // Rasterize the same strokes as blue-wave-paint.ts. The slope correction
         // keeps the apparent weight constant on both a bend and a horizontal tip.
         let fraction = position - index as f32;
+        let edge_y = |layer: usize, t: f32| {
+            let from = lerp_f32(a[layer], a[layer + 1], t);
+            let to = lerp_f32(b[layer], b[layer + 1], t);
+            g.pill_top + lerp_f32(from, to, fraction)
+        };
         let edge = |layer: usize, t: f32| {
             let from = lerp_f32(a[layer], a[layer + 1], t);
             let to = lerp_f32(b[layer], b[layer + 1], t);
@@ -1104,9 +1365,13 @@ fn render_blue_wave_field(
             gradient(t, 0.5, rgb(left), rgb(center), rgb(right))
         };
         let mut paint = |(top, bottom): (f32, f32), [r, green, blue]: Rgb, alpha: f32| {
+            let alpha_fade = alpha * fade;
+            if alpha_fade <= 0.001 {
+                return;
+            }
             for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(height) {
                 let coverage = bottom.min(y as f32 + 1.0) - top.max(y as f32);
-                let opacity = alpha * fade * coverage * mask_at(mask, g, width, x, y);
+                let opacity = alpha_fade * coverage * mask_at(mask, g, width, x, y);
                 let offset = ((y * width + x) * 4) as usize;
                 blend_over_premul(buf, offset, r, green, blue, opacity);
             }
@@ -1132,8 +1397,8 @@ fn render_blue_wave_field(
         paint(back.stroke(8.0), depth, 0.09 * level);
         paint(back.stroke(4.2), depth, 0.28 * level);
         paint(back.stroke(2.5), rear, 0.18 * level);
-        paint(back.to(edge(2, 1.0)), depth, 0.44 * level);
-        paint(back.to(edge(2, 0.23)), rear, 0.21 * level);
+        paint(back.to_y(edge_y(2, 1.0)), depth, 0.44 * level);
+        paint(back.to_y(edge_y(2, 0.23)), rear, 0.21 * level);
         for i in 1..=8 {
             let t = i as f32;
             paint(
@@ -1151,9 +1416,9 @@ fn render_blue_wave_field(
         let seam = edge(0, 1.0);
         paint(seam.stroke(0.85), aqua, 0.88 * level);
         paint(front.to(seam), water, 0.59 * level);
-        paint(edge(0, 0.84).to(seam), blue, 0.29 * level);
-        paint(front.to(edge(0, 0.38)), blue, 0.26 * level);
-        paint(front.to(edge(0, 0.17)), aqua, 0.33 * level);
+        paint(seam.to_y(edge_y(0, 0.84)), blue, 0.29 * level);
+        paint(front.to_y(edge_y(0, 0.38)), blue, 0.26 * level);
+        paint(front.to_y(edge_y(0, 0.17)), aqua, 0.33 * level);
         for i in 1..8 {
             let t = i as f32;
             paint(

@@ -366,6 +366,7 @@ fn request_backend_shutdown(access: &BackendAccess) -> Result<(), String> {
     let addr = SocketAddr::from((host, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
         .map_err(|err| format!("could not connect for backend shutdown: {err}"))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let request = build_backend_http_request(
@@ -410,6 +411,7 @@ fn request_backend_json_with_body(
     let addr = SocketAddr::from((host, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
         .map_err(|err| format!("could not connect to backend: {err}"))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(backend_read_timeout(method, path)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
@@ -802,6 +804,7 @@ fn authenticated_backend_ready(access: &BackendAccess) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return false;
     };
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
     let request =
@@ -834,6 +837,7 @@ fn health_ready(port: u16) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return false;
     };
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
     let request = format!(

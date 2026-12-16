@@ -2,19 +2,8 @@
 @import "tw-animate-css";
 @import "./components/ui/info-tooltip.css";
 @import "./styles/palette.css";
-@import "./styles/page-intro.css";
 @import "./styles/workspace-state.css";
-@import "./styles/recorder.css";
-@import "./styles/history.css";
-@import "./styles/videos.css";
-@import "./styles/media-progress.css";
-@import "./styles/media-help.css";
-@import "./styles/audio-player.css";
 @import "./styles/controls.css";
-@import "./styles/appearance-controls.css";
-@import "./styles/dropdowns.css";
-@import "./styles/summary-document.css";
-@import "./styles/transcript-reader.css";
 @import "./styles/transitions.css";
 @import "./styles/accessibility.css";
 

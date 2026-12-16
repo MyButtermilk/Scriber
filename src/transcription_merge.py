@@ -18,11 +18,13 @@ from itertools import pairwise
 from typing import Any
 
 _EDGE_PUNCTUATION = " \t\r\n.,!?;:…\"'“”‘’„«»‹›()[]{}"
+_EDGE_PUNCTUATION_NO_NUM = _EDGE_PUNCTUATION.replace(".", "").replace(",", "")
+_JOIN_PUNCT_RE = re.compile(r"\s+([,.;:!?])(?=\s|$)")
 _CLIPPED_EDGE_MS = 120
 _BOUNDARY_WARNING_PROXIMITY_MS = 250
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TranscriptWord:
     text: str
     start_ms: int
@@ -31,17 +33,17 @@ class TranscriptWord:
     confidence: float | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.text, str) or not self.text.strip():
+        if type(self.text) is not str and not isinstance(self.text, str):
             raise ValueError("A transcript word must contain recognized text")
-        if any(type(value) is not int for value in (self.start_ms, self.end_ms)):
+        if not self.text.strip():
+            raise ValueError("A transcript word must contain recognized text")
+        if type(self.start_ms) is not int or type(self.end_ms) is not int:
             raise ValueError("Word timestamps must be integer milliseconds")
         if self.start_ms < 0 or self.end_ms < self.start_ms:
             raise ValueError("Invalid word interval")
-        if self.confidence is not None and (
-            isinstance(self.confidence, bool)
-            or not isinstance(self.confidence, (int, float))
-            or not math.isfinite(self.confidence)
-            or not 0 <= self.confidence <= 1
+        conf = self.confidence
+        if conf is not None and (
+            type(conf) is bool or not isinstance(conf, (int, float)) or not math.isfinite(conf) or not 0 <= conf <= 1
         ):
             raise ValueError("Invalid word confidence")
 
@@ -122,14 +124,28 @@ class MergedTranscript:
         }
 
 
+def _word_with_speaker(word: TranscriptWord, speaker: str | None) -> TranscriptWord:
+    """Fast copy of an already-validated TranscriptWord with a new speaker label."""
+    if word.speaker == speaker:
+        return word
+    clone = object.__new__(TranscriptWord)
+    object.__setattr__(clone, "text", word.text)
+    object.__setattr__(clone, "start_ms", word.start_ms)
+    object.__setattr__(clone, "end_ms", word.end_ms)
+    object.__setattr__(clone, "speaker", speaker)
+    object.__setattr__(clone, "confidence", word.confidence)
+    return clone
+
+
 def _key(text: str) -> str:
     # lower(), rather than casefold(), deliberately distinguishes Masse/Maße.
     # Internal apostrophes, hyphens and decimal separators are meaningful.
-    normalized = unicodedata.normalize("NFC", text).lower()
-    numeric_prefix = normalized.lstrip(_EDGE_PUNCTUATION.replace(".", "").replace(",", ""))
+    normalized = text.lower() if text.isascii() else unicodedata.normalize("NFC", text).lower()
     key = normalized.strip(_EDGE_PUNCTUATION)
-    if len(numeric_prefix) > 1 and numeric_prefix[0] in ".," and numeric_prefix[1].isdigit():
-        return numeric_prefix[0] + key
+    if normalized and normalized[0] in _EDGE_PUNCTUATION:
+        numeric_prefix = normalized.lstrip(_EDGE_PUNCTUATION_NO_NUM)
+        if len(numeric_prefix) > 1 and numeric_prefix[0] in ".," and numeric_prefix[1].isdigit():
+            return numeric_prefix[0] + key
     return key
 
 
@@ -167,23 +183,32 @@ def _same_interval(left: TranscriptWord, right: TranscriptWord) -> bool:
     )
 
 
-def _uncertain_same_event(left: TranscriptWord, right: TranscriptWord) -> bool:
+def _uncertain_same_event(
+    left: TranscriptWord,
+    right: TranscriptWord,
+    *,
+    left_key: str | None = None,
+    right_key: str | None = None,
+) -> bool:
     if min(left.end_ms, right.end_ms) > max(left.start_ms, right.start_ms):
         return True
     # Packet rebasing and provider word times can place the same short word
     # in nearby disjoint intervals. Preserve BOTH, but make the unresolved
     # boundary visible. This proximity never authorizes deduplication.
-    return (
-        bool(_key(left.text))
-        and _key(left.text) == _key(right.text)
-        and abs(left.start_ms + left.end_ms - right.start_ms - right.end_ms) <= 2 * _BOUNDARY_WARNING_PROXIMITY_MS
-    )
+    if abs(left.start_ms + left.end_ms - right.start_ms - right.end_ms) > 2 * _BOUNDARY_WARNING_PROXIMITY_MS:
+        return False
+    lk = _key(left.text) if left_key is None else left_key
+    if not lk:
+        return False
+    rk = _key(right.text) if right_key is None else right_key
+    return lk == rk
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Evidence:
     word: TranscriptWord
     part: PartTranscript
+    key: str = ""
 
 
 def _word_quality(item: _Evidence) -> tuple[int, float, int]:
@@ -198,26 +223,39 @@ def _alignment(left: Sequence[_Evidence], right: Sequence[_Evidence]) -> list[tu
     rows, columns = len(left), len(right)
     if not rows or not columns:
         return []
-    left_keys = [_key(item.word.text) for item in left]
-    right_keys = [_key(item.word.text) for item in right]
+    left_keys = [item.key or _key(item.word.text) for item in left]
+    right_keys = [item.key or _key(item.word.text) for item in right]
+    right_words = [item.word for item in right]
     # Scores only depend on the previous row. Traceback needs one small move
     # code per cell, not a matrix of Python score tuples and integer lists.
     scores = [(0, 0)] * (columns + 1)
     moves = [bytearray(columns + 1) for _ in range(rows + 1)]
+    same_interval = _same_interval
     for i in range(1, rows + 1):
         previous_scores = scores
         scores = [(0, 0)] * (columns + 1)
+        row_moves = moves[i]
+        old = left[i - 1].word
+        old_key = left_keys[i - 1]
+        old_mid2 = old.start_ms + old.end_ms
+        prev_score = (0, 0)
         for j in range(1, columns + 1):
-            score, move = previous_scores[j], 1
-            if scores[j - 1] > score:
-                score, move = scores[j - 1], 2
-            old, new = left[i - 1].word, right[j - 1].word
-            if left_keys[i - 1] and left_keys[i - 1] == right_keys[j - 1] and _same_interval(old, new):
-                count, distance = previous_scores[j - 1]
-                candidate = (count + 1, distance - abs(old.start_ms + old.end_ms - new.start_ms - new.end_ms))
-                if candidate > score:
-                    score, move = candidate, 3
-            scores[j], moves[i][j] = score, move
+            score = previous_scores[j]
+            move = 1
+            if prev_score > score:
+                score = prev_score
+                move = 2
+            if old_key and old_key == right_keys[j - 1]:
+                new = right_words[j - 1]
+                if same_interval(old, new):
+                    count, distance = previous_scores[j - 1]
+                    candidate = (count + 1, distance - abs(old_mid2 - new.start_ms - new.end_ms))
+                    if candidate > score:
+                        score = candidate
+                        move = 3
+            scores[j] = score
+            prev_score = score
+            row_moves[j] = move
     result: list[tuple[int, int]] = []
     i, j = rows, columns
     while i and j:
@@ -229,7 +267,8 @@ def _alignment(left: Sequence[_Evidence], right: Sequence[_Evidence]) -> list[tu
             i -= 1
         else:
             j -= 1
-    return list(reversed(result))
+    result.reverse()
+    return result
 
 
 def _clipped_variant(short: _Evidence, full: _Evidence) -> bool:
@@ -237,10 +276,11 @@ def _clipped_variant(short: _Evidence, full: _Evidence) -> bool:
 
     A shorter unmarked word can be a real word/name and is never discarded.
     """
-    short_key, full_key = _key(short.word.text), _key(full.word.text)
-    if not short_key.endswith("-") or not short_key[:-1].isalpha() or len(short_key) < 5:
+    short_key = short.key or _key(short.word.text)
+    if not short_key.endswith("-") or len(short_key) < 5 or not short_key[:-1].isalpha():
         return False
-    if not full_key.isalpha() or not full_key.startswith(short_key[:-1]) or len(full_key) <= len(short_key):
+    full_key = full.key or _key(full.word.text)
+    if len(full_key) <= len(short_key) or not full_key.isalpha() or not full_key.startswith(short_key[:-1]):
         return False
     return (
         short.part.end_ms - short.word.end_ms <= _CLIPPED_EDGE_MS
@@ -251,7 +291,7 @@ def _clipped_variant(short: _Evidence, full: _Evidence) -> bool:
 
 def _join_words(words: Sequence[TranscriptWord]) -> str:
     text = " ".join(word.text.strip() for word in words)
-    return re.sub(r"\s+([,.;:!?])(?=\s|$)", r"\1", text).strip()
+    return _JOIN_PUNCT_RE.sub(r"\1", text).strip()
 
 
 def _warning(code: str, left: PartTranscript, right: PartTranscript) -> BoundaryWarning:
@@ -281,12 +321,14 @@ def _merge_timed(parts: Sequence[PartTranscript]) -> tuple[list[TranscriptWord],
     retained: list[_Evidence] = []
     warnings: list[BoundaryWarning] = []
     for part_index, part in enumerate(parts):
+        prefix = f"part-{part.index}:"
         new = [
             _Evidence(
                 word
                 if word.speaker is None
-                else replace(word, speaker=f"part-{part.index}:{word.speaker}" if word.speaker else None),
+                else _word_with_speaker(word, f"{prefix}{word.speaker}" if word.speaker else None),
                 part,
+                _key(word.text),
             )
             for word in part.words
         ]
@@ -318,7 +360,7 @@ def _merge_timed(parts: Sequence[PartTranscript]) -> tuple[list[TranscriptWord],
         speaker_map = _speaker_mapping(old_overlap, new_overlap, matches)
         if speaker_map:
             new = [
-                replace(item, word=replace(item.word, speaker=speaker_map[item.word.speaker]))
+                _Evidence(_word_with_speaker(item.word, speaker_map[item.word.speaker]), item.part, item.key)
                 if item.word.speaker is not None and item.word.speaker in speaker_map
                 else item
                 for item in new
@@ -346,7 +388,12 @@ def _merge_timed(parts: Sequence[PartTranscript]) -> tuple[list[TranscriptWord],
                     skipped.add(new_index)
                     repaired_new.add(new_index)
         conflict = any(
-            _uncertain_same_event(retained[old_index].word, new[new_index].word)
+            _uncertain_same_event(
+                retained[old_index].word,
+                new[new_index].word,
+                left_key=retained[old_index].key,
+                right_key=new[new_index].key,
+            )
             for old_index in old_indices
             if old_index not in removed
             for new_index in new_indices

@@ -31,7 +31,7 @@ export function useTranscriptFind(blocks: TranscriptBlock[], enabled: boolean, r
   const index = useMemo(() => (searching ? prepareTranscriptSearchIndex(blocks) : []), [searching, blocks]);
   const matches = useMemo(() => findPreparedTranscriptMatches(index, query), [index, query]);
   const current = pending ? -1 : wrappedMatchIndex(request.steps, matches.length);
-  const native = useTranscriptHighlights(contentRef, matches, current);
+  const native = useTranscriptHighlights(contentRef, matches, current, blocks.length);
   const skipMarks = native && !selectedSpeaker;
   const matchesByBlock = useMemo(() => {
     if (skipMarks || !matches.length) return NO_MARKS;

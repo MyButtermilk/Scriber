@@ -26,7 +26,10 @@ vi.mock("react-markdown", async (importOriginal) => {
   return { ...actual, default: vi.fn(actual.default) };
 });
 
-vi.mock("@/contexts/WebSocketContext", () => ({ useWebSocketContext: () => ({ isConnected: true }) }));
+vi.mock("@/contexts/WebSocketContext", () => ({
+  useSocketConnected: () => true,
+  useWebSocketContext: () => ({ isConnected: true }),
+}));
 const { readerSize } = vi.hoisted(() => ({ readerSize: { mobile: false } }));
 vi.mock("@/hooks/use-media-query", () => ({
   useMediaQuery: (query: string) => (query.includes("max-width") ? readerSize.mobile : !readerSize.mobile),
@@ -627,14 +630,43 @@ describe("failed transcript", () => {
   it.each([true, false])("polls an old pending summary only while it has a worker (running=%s)", async (running) => {
     vi.useFakeTimers();
     try {
-      const { client } = mount("Saved content", "Completed", "Previous summary", "file", {
+      const statusResponses = {
+        status: "completed",
+        step: "Completed",
+        updatedAt: "2020-01-01T10:00:00Z",
+        summaryStatus: "pending",
+        summaryRunning: running,
+        contentLength: "Saved content".length,
+        summaryLength: "Previous summary".length,
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("view=status")) return Response.json({ ...statusResponses });
+          return Response.json({ episode: null });
+        }),
+      );
+      const { client, unmount } = mount("Saved content", "Completed", "Previous summary", "file", {
         status: "completed",
         updatedAt: "2020-01-01T10:00:00Z",
         summaryStatus: "pending",
         summaryRunning: running,
       });
       await act(() => vi.advanceTimersByTimeAsync(5500));
-      expect(client.getQueryState(["/api/transcripts", "failed-mic"])?.dataUpdateCount).toBe(running ? 3 : 1);
+      // Compact status polling checks progress without refetching the full transcript body while unchanged.
+      expect(client.getQueryState(["/api/transcripts", "failed-mic"])?.dataUpdateCount).toBe(1);
+      expect(client.getQueryState(["/api/transcripts", "failed-mic", "status"])?.dataUpdateCount ?? 0).toBe(
+        running ? 3 : 0,
+      );
+      if (running) {
+        statusResponses.summaryStatus = "completed";
+        statusResponses.summaryRunning = false;
+        statusResponses.summaryLength = 42;
+        await act(() => vi.advanceTimersByTimeAsync(2600));
+        expect(client.getQueryState(["/api/transcripts", "failed-mic"])?.dataUpdateCount).toBe(2);
+      }
+      unmount();
     } finally {
       vi.useRealTimers();
     }

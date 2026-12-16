@@ -6,15 +6,9 @@ import "@fontsource/inter/latin-600.css";
 import "@carrot-kpi/switzer-font/latin-400.css";
 import "@carrot-kpi/switzer-font/latin-600.css";
 import "./index.css";
-import "./interface-polish.css";
-import "./styles/capture-polish.css";
-import "./styles/meetings-polish.css";
-import "./styles/podcasts-polish.css";
-import "./styles/settings-polish.css";
 import { loadInitialBackendAccess } from "./lib/initial-backend-access";
 import { startFrontendLongTaskObserver } from "./lib/frontend-performance";
 import { initializeLocaleCatalog, LocaleProvider } from "./i18n";
-import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { ThemeProvider } from "./components/theme-provider";
 
 // Ignore ResizeObserver loop error - this is a known harmless error that occurs
@@ -41,7 +35,8 @@ if (isOverlayWindow) {
 }
 
 async function renderApplication(): Promise<void> {
-  const localeReady = initializeLocaleCatalog().catch((error) => {
+  const localeScope = isTrayWindow || isOverlayWindow ? "shell" : "full";
+  const localeReady = initializeLocaleCatalog(localeScope).catch((error) => {
     console.debug("Initial interface translation catalog could not be loaded.", error);
   });
   if (!isOverlayWindow) void loadInitialBackendAccess();
@@ -57,9 +52,10 @@ async function renderApplication(): Promise<void> {
     : isOverlayWindow
       ? import("./components/NativeRecordingOverlay")
       : import("./App");
+  const errorBoundaryModule = !isTrayWindow && !isOverlayWindow ? import("./components/AppErrorBoundary") : null;
   // Observe an early module rejection immediately. MainApp's lazy boundary
   // below remains responsible for displaying the existing load-error UI.
-  await Promise.all([localeReady, windowModule.catch(() => undefined)]);
+  await Promise.all([localeReady, windowModule.catch(() => undefined), errorBoundaryModule?.catch(() => undefined)]);
 
   const root = createRoot(document.getElementById("root")!);
   if (isTrayWindow) {
@@ -84,6 +80,7 @@ async function renderApplication(): Promise<void> {
     return;
   }
 
+  const { AppErrorBoundary } = await errorBoundaryModule!;
   const MainApp = lazy(() => windowModule);
   root.render(
     <LocaleProvider>

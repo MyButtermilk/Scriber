@@ -94,6 +94,8 @@ class TranscriptsControllerPort(Protocol):
 
     async def get_transcript(self, transcript_id: str) -> dict[str, Any] | None: ...
 
+    async def transcript_status(self, transcript_id: str) -> dict[str, Any] | None: ...
+
     async def transcript_recovery(self, transcript_id: str) -> TranscriptRecovery | None: ...
 
     async def recent_transcripts_for_tray(self) -> dict[str, Any]: ...
@@ -216,7 +218,8 @@ async def list_transcripts(request: web.Request) -> web.Response:
 
 
 async def transcript_detail(request: web.Request) -> web.Response:
-    if request.query.get("view") == "recovery":
+    view = request.query.get("view")
+    if view == "recovery":
         headers = {"Cache-Control": "no-store"}
         try:
             state = await _controller(request).transcript_recovery(_transcript_id(request))
@@ -231,6 +234,18 @@ async def transcript_detail(request: web.Request) -> web.Response:
             {"id": state.id, "type": state.type, "status": state.status, "resumeAvailable": state.resume_available},
             headers=headers,
         )
+    if view == "status":
+        headers = {"Cache-Control": "no-store"}
+        try:
+            status_payload = await _controller(request).transcript_status(_transcript_id(request))
+        except Exception as exc:
+            logger.bind(event="transcript_status_failed", error_type=type(exc).__name__).error(
+                "Could not check transcript status"
+            )
+            return web.json_response({"message": "Could not check transcript status."}, status=503, headers=headers)
+        if status_payload is None:
+            return web.json_response({"message": "Not found"}, status=404, headers=headers)
+        return web.json_response(status_payload, headers=headers)
     record = await _controller(request).get_transcript(request.match_info["id"])
     if not record:
         return web.json_response({"message": "Not found"}, status=404)

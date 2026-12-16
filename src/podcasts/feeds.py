@@ -9,7 +9,6 @@ import re
 import socket
 import ssl
 import time
-import xml.etree.ElementTree as ET
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC
@@ -17,8 +16,11 @@ from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from html import unescape
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit
+
+if TYPE_CHECKING:
+    import xml.etree.ElementTree as ET
 
 import aiohttp
 from aiohttp.abc import AbstractResolver
@@ -208,17 +210,29 @@ def unsigned_enclosure(url: str) -> str:
     return base + ("?" + "&".join(kept) if kept else "")
 
 
-class _NoDTD(ET.TreeBuilder):
-    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
-        raise PodcastError("Podcast feeds with document type declarations are unsupported.")
+_ET_RUNTIME: tuple[Any, type] | None = None
+
+
+def _xml_et_runtime() -> tuple[Any, type]:
+    global _ET_RUNTIME
+    if _ET_RUNTIME is None:
+        import xml.etree.ElementTree as et
+
+        class _NoDTD(et.TreeBuilder):
+            def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+                raise PodcastError("Podcast feeds with document type declarations are unsupported.")
+
+        _ET_RUNTIME = (et, _NoDTD)
+    return _ET_RUNTIME
 
 
 def parse_feed(payload: bytes) -> PodcastFeed:
     if not payload or len(payload) > MAX_FEED_BYTES:
         raise PodcastError("The podcast feed is empty or too large.")
+    et, no_dtd_cls = _xml_et_runtime()
     try:
-        root = ET.fromstring(payload, parser=ET.XMLParser(target=_NoDTD()))
-    except (ET.ParseError, LookupError) as exc:
+        root = et.fromstring(payload, parser=et.XMLParser(target=no_dtd_cls()))
+    except (et.ParseError, LookupError) as exc:
         raise PodcastError("This address did not return a valid RSS podcast feed.") from exc
     channel = root.find("channel")
     if channel is None:

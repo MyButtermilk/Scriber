@@ -9,7 +9,7 @@ import { OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } from "@/lib/queryClient";
 import type { MeetingExportResult } from "@/lib/meeting-export";
 import type { MeetingEmailDraftAttachment } from "@/lib/meeting-export-utils";
 import { meetingAnalysisFailurePresentation } from "@/lib/meeting-error-message";
-import { useSharedWebSocket, useWebSocketContext, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import { useSharedWebSocket, useSocketConnected, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import {
@@ -88,7 +88,7 @@ export function useMeetingsState(selectedId: string) {
   const newMeetingSetupEnabled = isNewMeetingSetupEnabled(selectedId);
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
-  const { isConnected: meetingWsConnected } = useWebSocketContext();
+  const meetingWsConnected = useSocketConnected();
   const [title, setTitle] = useState("");
   const [selectedCalendarEventId, setSelectedCalendarEventId] = useState("");
   const [calendarSelectionNeedsReview, setCalendarSelectionNeedsReview] = useState(false);

@@ -290,8 +290,10 @@ class _MeetingStoreSegmentsMixin:
         return self._delivery(row)
 
     def deliveries(self, meeting_id: str) -> builtins.list[dict[str, Any]]:
-        rows = self._connect(meeting_id).execute(
-            "SELECT * FROM meeting_deliveries WHERE meeting_id=? ORDER BY created_at DESC", (meeting_id,)
+        rows = (
+            self._connect(meeting_id)
+            .execute("SELECT * FROM meeting_deliveries WHERE meeting_id=? ORDER BY created_at DESC", (meeting_id,))
+            .fetchall()
         )
         return [self._delivery(row) for row in rows]
 
@@ -369,6 +371,9 @@ class _MeetingStoreSegmentsMixin:
                 conn.execute(
                     "DELETE FROM meeting_segments WHERE meeting_id=? AND revision=?", (meeting_id, replace_revision)
                 )
+            prepared_rows: builtins.list[tuple[Any, ...]] = []
+            seen_keys: set[tuple[str, str, int]] = set()
+            has_duplicate_keys = False
             for index, item in enumerate(items):
                 revision = str(item.get("revision", replace_revision or "live"))
                 source = str(item.get("source", "mixed"))
@@ -388,6 +393,11 @@ class _MeetingStoreSegmentsMixin:
                 if speaker_id and speaker_id not in speakers:
                     _ensure_speaker(conn, meeting_id, speaker_id, speaker_label, source, now)
                     speakers.add(speaker_id)
+                key = (revision, source, sequence)
+                if key in seen_keys:
+                    has_duplicate_keys = True
+                else:
+                    seen_keys.add(key)
                 values = (
                     segment_id,
                     meeting_id,
@@ -405,20 +415,9 @@ class _MeetingStoreSegmentsMixin:
                     sequence,
                     now,
                 )
-                stored = conn.execute(
-                    """INSERT INTO meeting_segments (
-                       id,meeting_id,revision,source,provider_segment_id,speaker_id,speaker_label,
-                       start_ms,end_ms,text,confidence,alignment_quality,is_final,sequence,created_at
-                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(meeting_id,revision,source,sequence) DO UPDATE SET
-                       provider_segment_id=excluded.provider_segment_id,speaker_id=excluded.speaker_id,
-                       speaker_label=excluded.speaker_label,start_ms=excluded.start_ms,end_ms=excluded.end_ms,
-                       text=excluded.text,confidence=excluded.confidence,
-                       alignment_quality=excluded.alignment_quality,is_final=excluded.is_final RETURNING id""",
-                    values,
-                ).fetchone()
+                prepared_rows.append(values)
                 item.update(
-                    id=stored["id"],
+                    id=segment_id,
                     meetingId=meeting_id,
                     revision=revision,
                     source=source,
@@ -427,6 +426,33 @@ class _MeetingStoreSegmentsMixin:
                     alignmentQuality=alignment_quality,
                     sequence=sequence,
                 )
+            if replace_revision is not None and not has_duplicate_keys:
+                if prepared_rows:
+                    conn.executemany(
+                        """INSERT INTO meeting_segments (
+                           id,meeting_id,revision,source,provider_segment_id,speaker_id,speaker_label,
+                           start_ms,end_ms,text,confidence,alignment_quality,is_final,sequence,created_at
+                           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        prepared_rows,
+                    )
+            else:
+                upsert_sql = """INSERT INTO meeting_segments (
+                       id,meeting_id,revision,source,provider_segment_id,speaker_id,speaker_label,
+                       start_ms,end_ms,text,confidence,alignment_quality,is_final,sequence,created_at
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(meeting_id,revision,source,sequence) DO UPDATE SET
+                       provider_segment_id=excluded.provider_segment_id,speaker_id=excluded.speaker_id,
+                       speaker_label=excluded.speaker_label,start_ms=excluded.start_ms,end_ms=excluded.end_ms,
+                       text=excluded.text,confidence=excluded.confidence,
+                       alignment_quality=excluded.alignment_quality,is_final=excluded.is_final RETURNING id"""
+                cur = conn.cursor()
+                try:
+                    for item, values in zip(items, prepared_rows, strict=True):
+                        stored = cur.execute(upsert_sql, values).fetchone()
+                        if stored is not None:
+                            item["id"] = stored[0]
+                finally:
+                    cur.close()
             if advance_transcript_version_on_change and _canonical_snapshot(conn, meeting_id) != prior_snapshot:
                 if reset_speaker_identity_on_change:
                     affected_profile_ids = {
@@ -774,17 +800,19 @@ class _MeetingStoreSegmentsMixin:
             meeting_row = conn.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
             if meeting_row is None:
                 raise MeetingNotFound(meeting_id)
-            rows = conn.execute(
-                """SELECT * FROM meeting_segments WHERE meeting_id = ? AND revision = ?
-                   ORDER BY start_ms, sequence""",
-                (meeting_id, revision),
-            ).fetchall()
-            if not rows and revision == "canonical":
-                rows = conn.execute(
-                    """SELECT * FROM meeting_segments WHERE meeting_id = ? AND revision = 'live'
-                       ORDER BY start_ms, sequence""",
-                    (meeting_id,),
-                ).fetchall()
+            seg_cursor = conn.cursor()
+            seg_cursor.row_factory = None
+            try:
+                seg_sql = """SELECT id,meeting_id,revision,source,provider_segment_id,speaker_id,
+                                    speaker_label,start_ms,end_ms,text,confidence,alignment_quality,
+                                    is_final,sequence,created_at,edit_version,edited_at
+                             FROM meeting_segments WHERE meeting_id = ? AND revision = ?
+                             ORDER BY start_ms, sequence"""
+                rows = seg_cursor.execute(seg_sql, (meeting_id, revision)).fetchall()
+                if not rows and revision == "canonical":
+                    rows = seg_cursor.execute(seg_sql, (meeting_id, "live")).fetchall()
+            finally:
+                seg_cursor.close()
             outputs = conn.execute(
                 "SELECT * FROM meeting_outputs WHERE meeting_id = ? ORDER BY created_at",
                 (meeting_id,),
@@ -797,26 +825,30 @@ class _MeetingStoreSegmentsMixin:
             # The revision's exact speaker IDs are already in this snapshot.
             # Bind them once, without another segment scan or a host parameter
             # per speaker. Anonymous previews have no profile evidence to count.
-            visible_speakers = {row["speaker_id"] for row in rows}
+            visible_speakers = {row[5] for row in rows}
             visible_speakers.discard(None)
-            speaker_rows = conn.execute(
-                """SELECT s.*,p.display_name AS profile_display_name,
-                          p.is_named AS profile_is_named,
-                          CASE WHEN s.profile_id IS NULL THEN 0 ELSE (
-                           SELECT COUNT(DISTINCT o.segment_id)
-                           FROM speaker_profile_observations o
-                           JOIN meeting_segments observed ON observed.id=o.segment_id
-                           WHERE o.profile_id=s.profile_id
-                             AND o.meeting_id=s.meeting_id
-                             AND observed.speaker_id=s.id
-                             AND o.similarity>=?) END AS profile_evidence_count
-                   FROM meeting_speakers s
-                   LEFT JOIN speaker_profiles p ON p.id=s.profile_id
-                   WHERE s.meeting_id=?
-                     AND s.id IN (SELECT value FROM json_each(?))
-                   ORDER BY s.created_at,s.id""",
-                (VOICE_PROFILE_MATCH_THRESHOLD, meeting_id, _json(list(visible_speakers))),
-            ).fetchall()
+            speaker_rows = (
+                conn.execute(
+                    """SELECT s.*,p.display_name AS profile_display_name,
+                              p.is_named AS profile_is_named,
+                              CASE WHEN s.profile_id IS NULL THEN 0 ELSE (
+                               SELECT COUNT(DISTINCT o.segment_id)
+                               FROM speaker_profile_observations o
+                               JOIN meeting_segments observed ON observed.id=o.segment_id
+                               WHERE o.profile_id=s.profile_id
+                                 AND o.meeting_id=s.meeting_id
+                                 AND observed.speaker_id=s.id
+                                 AND o.similarity>=?) END AS profile_evidence_count
+                       FROM meeting_speakers s
+                       LEFT JOIN speaker_profiles p ON p.id=s.profile_id
+                       WHERE s.meeting_id=?
+                         AND s.id IN (SELECT value FROM json_each(?))
+                       ORDER BY s.created_at,s.id""",
+                    (VOICE_PROFILE_MATCH_THRESHOLD, meeting_id, _json(list(visible_speakers))),
+                ).fetchall()
+                if visible_speakers
+                else []
+            )
             note_rows = _note_rows(conn, meeting_id)
             action_item_rows = _action_item_rows(conn, meeting_id)
             audio_gap_rows = _audio_gap_rows(conn, meeting_id)
@@ -829,7 +861,47 @@ class _MeetingStoreSegmentsMixin:
             raise
 
         meeting = self._meeting(meeting_row)
-        meeting["segments"] = [self._segment(row) for row in rows]
+        meeting["segments"] = [
+            {
+                "id": seg_id,
+                "meetingId": seg_meeting_id,
+                "revision": seg_revision,
+                "source": seg_source,
+                "providerSegmentId": provider_segment_id,
+                "speakerId": speaker_id,
+                "speakerLabel": speaker_label,
+                "startMs": start_ms,
+                "endMs": end_ms,
+                "durationMs": end_ms - start_ms if end_ms > start_ms else 0,
+                "text": text,
+                "confidence": confidence,
+                "alignmentQuality": alignment_quality,
+                "isFinal": bool(is_final),
+                "sequence": sequence,
+                "createdAt": created_at,
+                "editVersion": int(edit_version or 0),
+                "editedAt": edited_at,
+            }
+            for (
+                seg_id,
+                seg_meeting_id,
+                seg_revision,
+                seg_source,
+                provider_segment_id,
+                speaker_id,
+                speaker_label,
+                start_ms,
+                end_ms,
+                text,
+                confidence,
+                alignment_quality,
+                is_final,
+                sequence,
+                created_at,
+                edit_version,
+                edited_at,
+            ) in rows
+        ]
         meeting["speakers"] = []
         for row in speaker_rows:
             confidence = row["confidence"]

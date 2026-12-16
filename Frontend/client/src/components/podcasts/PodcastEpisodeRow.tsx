@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Link } from "wouter";
 import {
   AlertCircle,
@@ -29,21 +29,25 @@ import { podcastFailureKind, podcastFailureLabels } from "./episode-failure";
 
 interface RowProps {
   episode: PodcastEpisode;
+  owner: string;
+  index: number;
   showTitle?: string;
   hasSavedTranscript?: boolean;
   isNew: boolean;
   active: boolean;
   pending: boolean;
   marking: boolean;
-  onListen: () => void;
-  onOpen: React.MouseEventHandler<HTMLAnchorElement>;
-  onQueue: () => void;
-  onMark: () => void;
-  onRemove: () => void;
+  onListen: (episode: PodcastEpisode, owner: string, index: number) => void;
+  onOpen: (event: React.MouseEvent<HTMLAnchorElement>, episodeId: string, owner: string) => void;
+  onQueue: (episodeId: string) => void;
+  onMark: (episode: PodcastEpisode) => void;
+  onRemove: (episodeId: string) => void;
 }
 
-export function PodcastEpisodeRow({
+export const PodcastEpisodeRow = memo(function PodcastEpisodeRow({
   episode,
+  owner,
+  index,
   showTitle,
   hasSavedTranscript,
   isNew,
@@ -89,7 +93,7 @@ export function PodcastEpisodeRow({
         title={listen}
         aria-label={listen}
         aria-describedby={`episode-title-${episode.id}`}
-        onClick={onListen}
+        onClick={() => onListen(episode, owner, index)}
       >
         {active ? <AudioLines aria-hidden="true" /> : <Play aria-hidden="true" fill="currentColor" />}
       </button>
@@ -164,7 +168,7 @@ export function PodcastEpisodeRow({
             <Link
               href={`/transcript/${encodeURIComponent(episode.transcriptId)}`}
               state={{ fromTranscriptHistory: true }}
-              onClick={onOpen}
+              onClick={(event) => onOpen(event, episode.id, owner)}
               data-episode-link={episode.id}
             >
               <Captions aria-hidden="true" />
@@ -173,7 +177,7 @@ export function PodcastEpisodeRow({
           </Button>
         )}
         {(episode.status === "available" || episode.status === "failed") && (
-          <Button variant="outline" type="button" size="sm" disabled={pending} onClick={onQueue}>
+          <Button variant="outline" type="button" size="sm" disabled={pending} onClick={() => onQueue(episode.id)}>
             {episode.status === "failed" ? <RefreshCw aria-hidden="true" /> : <Captions aria-hidden="true" />}
             {t(episode.status === "failed" ? "Retry episode" : "Download & transcribe")}
           </Button>
@@ -195,14 +199,14 @@ export function PodcastEpisodeRow({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {canMarkRead && (
-                <DropdownMenuItem disabled={marking} onClick={onMark}>
+                <DropdownMenuItem disabled={marking} onClick={() => onMark(episode)}>
                   <CheckCheck aria-hidden="true" />
                   {t(episode.isUnread ? "Mark as read" : "Mark as unread")}
                 </DropdownMenuItem>
               )}
               {canMarkRead && episode.downloadedBytes > 0 && <DropdownMenuSeparator />}
               {episode.downloadedBytes > 0 && (
-                <DropdownMenuItem disabled={pending} onClick={onRemove}>
+                <DropdownMenuItem disabled={pending} onClick={() => onRemove(episode.id)}>
                   <Trash2 aria-hidden="true" />
                   {t("Remove download")}
                 </DropdownMenuItem>
@@ -213,4 +217,4 @@ export function PodcastEpisodeRow({
       </div>
     </article>
   );
-}
+});

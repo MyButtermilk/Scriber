@@ -46,7 +46,7 @@ import { SummaryTableOfContents, TranscriptSummaryDocument } from "@/components/
 import { TranscriptStopButton } from "@/components/transcript-stop-button";
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
 import { useAppScrollContainerRef } from "@/contexts/AppScrollContainerContext";
-import { useWebSocketContext } from "@/contexts/WebSocketContext";
+import { useSocketConnected } from "@/contexts/WebSocketContext";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
 import { prepareSummaryHtml } from "@/lib/summary-html";
@@ -112,6 +112,72 @@ function useCopyFeedback(content: string, description: string) {
   return { copy, copied };
 }
 
+interface TranscriptStatusSnapshot {
+  id?: string;
+  status?: string;
+  step?: string;
+  updatedAt?: string;
+  summaryFormat?: string;
+  summaryStatus?: string;
+  summaryError?: string;
+  summaryUpdatedAt?: string;
+  summaryRunning?: boolean;
+  contentLength?: number;
+  summaryLength?: number;
+}
+
+function transcriptStatusPollInterval(
+  data: TranscriptDetailResponse | undefined,
+  isWsConnected: boolean,
+  settings: SettingsResponse | undefined,
+): number | false {
+  if (!data) return false;
+  const status = data.status;
+  const step = String(data.step || "").toLowerCase();
+  const summary = String(data.summary || "").trim();
+  const summaryStatus = String(data.summaryStatus || "").toLowerCase();
+  const type = String(data.type || "");
+  const isActive = status === "processing" || status === "recording";
+  if (isActive) {
+    // Keep a light polling fallback even with WS connected in case
+    // a WS event is missed or delayed.
+    return isWsConnected ? 3000 : 1000;
+  }
+  if (status === "completed" && !data.content?.trim()) return false;
+  if (status === "completed" && summaryStatus === "pending" && data.summaryRunning !== undefined) {
+    return data.summaryRunning ? (isWsConnected ? 2500 : 1200) : false;
+  }
+  const updatedAtMs = Date.parse(String(data.updatedAt || ""));
+  const isRecentlyUpdated = Number.isFinite(updatedAtMs) ? Date.now() - updatedAtMs < 5 * 60 * 1000 : true;
+  const mayAutoSummarize = type !== "mic" && settings?.autoSummarize !== false;
+  const isSummaryPending =
+    status === "completed" &&
+    !summary &&
+    summaryStatus !== "failed" &&
+    (summaryStatus === "pending" || step.includes("summariz") || mayAutoSummarize) &&
+    isRecentlyUpdated;
+  if (isSummaryPending) {
+    // Completed transcripts can still be in summarization.
+    // Poll lightly so summary appears even if a WS update was missed.
+    return isWsConnected ? 2500 : 1200;
+  }
+  return false;
+}
+
+function transcriptStatusChanged(data: TranscriptDetailResponse, snapshot: TranscriptStatusSnapshot): boolean {
+  if (!snapshot || typeof snapshot.status !== "string") return false;
+  if (snapshot.status !== data.status) return true;
+  if ((snapshot.step ?? "") !== (data.step ?? "")) return true;
+  if ((snapshot.updatedAt ?? "") !== (data.updatedAt ?? "")) return true;
+  if ((snapshot.summaryStatus ?? "idle") !== (data.summaryStatus ?? "idle")) return true;
+  if ((snapshot.summaryError ?? "") !== (data.summaryError ?? "")) return true;
+  if ((snapshot.summaryUpdatedAt ?? "") !== (data.summaryUpdatedAt ?? "")) return true;
+  if (snapshot.summaryRunning !== undefined && snapshot.summaryRunning !== Boolean(data.summaryRunning)) return true;
+  if (typeof snapshot.contentLength === "number" && snapshot.contentLength !== (data.content?.length ?? 0)) return true;
+  if (typeof snapshot.summaryLength === "number" && snapshot.summaryLength !== (data.summary?.length ?? 0)) return true;
+  return false;
+}
+
 export default function TranscriptDetail() {
   const { id } = useParams();
   const [, setLocation] = useLocation();
@@ -124,7 +190,7 @@ export default function TranscriptDetail() {
   const exportPending = useRef(false);
   const [isExporting, setIsExporting] = useState(false);
   const queryClient = useQueryClient();
-  const { isConnected: isWsConnected } = useWebSocketContext();
+  const isWsConnected = useSocketConnected();
 
   const transcriptQuery = useQuery<TranscriptDetailResponse>({
     queryKey: ["/api/transcripts", id],
@@ -132,45 +198,48 @@ export default function TranscriptDetail() {
     staleTime: 0,
     refetchIntervalInBackground: true,
     refetchInterval: (query) => {
-      const data = query.state.data;
-      const status = data?.status;
-      const step = String(data?.step || "").toLowerCase();
-      const summary = String(data?.summary || "").trim();
-      const summaryStatus = String(data?.summaryStatus || "").toLowerCase();
-      const type = String(data?.type || "");
-      const isActive = status === "processing" || status === "recording";
-      if (isActive) {
-        // Keep a light polling fallback even with WS connected in case
-        // a WS event is missed or delayed.
-        return isWsConnected ? 3000 : 1000;
-      }
-      if (status === "completed" && !data?.content?.trim()) return false;
-      if (status === "completed" && summaryStatus === "pending" && data?.summaryRunning !== undefined) {
-        return data.summaryRunning ? (isWsConnected ? 2500 : 1200) : false;
-      }
-      const updatedAtMs = Date.parse(String(data?.updatedAt || ""));
-      const isRecentlyUpdated = Number.isFinite(updatedAtMs) ? Date.now() - updatedAtMs < 5 * 60 * 1000 : true;
-      const settings = queryClient.getQueryData<SettingsResponse>(["/api/settings"]);
-      const mayAutoSummarize = type !== "mic" && settings?.autoSummarize !== false;
-      const isSummaryPending =
-        status === "completed" &&
-        !summary &&
-        summaryStatus !== "failed" &&
-        (summaryStatus === "pending" || step.includes("summariz") || mayAutoSummarize) &&
-        isRecentlyUpdated;
-      if (isSummaryPending) {
-        // Completed transcripts can still be in summarization.
-        // Poll lightly so summary appears even if a WS update was missed.
-        return isWsConnected ? 2500 : 1200;
-      }
       // Bound the automatic retries for missing or deleted transcripts.
-      if (!data && query.state.status === "error") {
+      // Once loaded, lightweight status polling below detects changes without
+      // transferring the full transcript body on every tick.
+      if (!query.state.data && query.state.status === "error") {
         return query.state.errorUpdateCount < 3 ? 1500 : false;
       }
       return false;
     },
   });
   const transcriptData = transcriptQuery.data;
+  const statusPollInterval = transcriptStatusPollInterval(
+    transcriptData,
+    isWsConnected,
+    queryClient.getQueryData<SettingsResponse>(["/api/settings"]),
+  );
+  const transcriptStatusQuery = useQuery<TranscriptStatusSnapshot | null>({
+    queryKey: ["/api/transcripts", id, "status"],
+    enabled: Boolean(id) && Boolean(transcriptData) && statusPollInterval !== false,
+    staleTime: 0,
+    refetchIntervalInBackground: true,
+    refetchInterval: statusPollInterval,
+    queryFn: async ({ signal }) => {
+      try {
+        return await fetchJsonWithTimeout<TranscriptStatusSnapshot>(
+          apiUrl(`/api/transcripts/${encodeURIComponent(id || "")}?view=status`),
+          { credentials: "include", signal },
+          8000,
+        );
+      } catch {
+        return null;
+      }
+    },
+  });
+  const lastHandledStatusPollRef = useRef(0);
+  useEffect(() => {
+    if (!transcriptData || !transcriptStatusQuery.data || transcriptQuery.isFetching) return;
+    if (transcriptStatusQuery.dataUpdatedAt <= lastHandledStatusPollRef.current) return;
+    if (transcriptStatusChanged(transcriptData, transcriptStatusQuery.data)) {
+      lastHandledStatusPollRef.current = transcriptStatusQuery.dataUpdatedAt;
+      void transcriptQuery.refetch();
+    }
+  }, [transcriptData, transcriptStatusQuery.data, transcriptStatusQuery.dataUpdatedAt, transcriptQuery]);
   const readableFileTranscriptId =
     transcriptData?.type === "file" && transcriptData.status === "completed" ? transcriptData.id : "";
   useEffect(() => {

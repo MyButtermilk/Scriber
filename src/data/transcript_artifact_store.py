@@ -351,27 +351,22 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
                     )
                 segment_count = int(conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments").fetchone()[0])
                 fts_count = int(conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments_fts").fetchone()[0])
-                missing_fts = conn.execute(
-                    """
-                    SELECT 1
-                    FROM canonical_transcript_segments s
-                    LEFT JOIN canonical_transcript_segments_fts f
-                      ON f.rowid = s.rowid
-                    WHERE f.rowid IS NULL
-                    LIMIT 1
-                    """
-                ).fetchone()
-                orphaned_fts = conn.execute(
-                    """
-                    SELECT 1
-                    FROM canonical_transcript_segments_fts f
-                    LEFT JOIN canonical_transcript_segments s
-                      ON s.rowid = f.rowid
-                    WHERE s.rowid IS NULL
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if segment_count != fts_count or missing_fts is not None or orphaned_fts is not None:
+                needs_fts_rebuild = segment_count != fts_count
+                if not needs_fts_rebuild:
+                    missing_fts = conn.execute(
+                        """
+                        SELECT 1
+                        FROM canonical_transcript_segments s
+                        LEFT JOIN canonical_transcript_segments_fts f
+                          ON f.rowid = s.rowid
+                        WHERE f.rowid IS NULL
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                    # Unique integer rowid bijection: equal counts and zero
+                    # missing base rowids imply zero orphaned FTS rowids.
+                    needs_fts_rebuild = missing_fts is not None
+                if needs_fts_rebuild:
                     conn.execute("DELETE FROM canonical_transcript_segments_fts")
                     conn.execute(
                         """

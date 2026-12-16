@@ -9,12 +9,13 @@ import shutil
 import sqlite3
 import sys
 import wave
-from collections import deque
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
+from operator import itemgetter
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -40,6 +41,23 @@ class _CheckpointBase:
     segment_count: int
     commit_ordinal: int
     watermarks: dict[str, int]
+
+
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+_SHA256_LOWER_RE = re.compile(r"[0-9a-f]{64}")
+_CHECKPOINT_ROW_SORT_KEY = itemgetter(4, 9, 0)
+_PRUNED_CHECKPOINT_JSON = _json(
+    {
+        "schemaVersion": TRANSCRIPT_CHECKPOINT_SCHEMA_VERSION,
+        "kind": "pruned",
+    }
+)
+_PRUNED_CHECKPOINT_SHA256 = hashlib.sha256(_PRUNED_CHECKPOINT_JSON.encode("utf-8")).hexdigest()
+_CHECKPOINT_SEGMENT_COLUMNS = (
+    "SELECT id,source,speaker_id,speaker_label,start_ms,end_ms,text,confidence,"
+    "alignment_quality,sequence "
+    "FROM meeting_segments WHERE meeting_id=? AND revision='live' AND is_final=1"
+)
 
 
 def _utc_now() -> str:
@@ -101,7 +119,7 @@ class _MeetingStoreAudioMixin:
         # recovery never use this sentinel; their prepared rows require the
         # checksum calculated from the fsynced file.
         sha256 = sha256 or ("0" * 64)
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256):
+        if not _SHA256_HEX_RE.fullmatch(sha256):
             sha256 = hashlib.sha256(str(sha256).encode("utf-8")).hexdigest()
         prepared = self.prepare_audio_chunk(
             meeting_id,
@@ -146,11 +164,12 @@ class _MeetingStoreAudioMixin:
         if ended_at_ms <= started_at_ms:
             raise ValueError("Meeting audio chunk must have a positive duration.")
         relative_path = str(relative_path).replace("\\", "/").strip("/")
-        expected_relative_path = (Path(meeting_id) / "audio" / f"{source}-{sequence:06d}.wav").as_posix()
-        if not _allow_legacy_path and relative_path != expected_relative_path:
-            raise ValueError("Meeting audio chunk path is not canonical.")
+        if not _allow_legacy_path:
+            expected_relative_path = (Path(meeting_id) / "audio" / f"{source}-{sequence:06d}.wav").as_posix()
+            if relative_path != expected_relative_path:
+                raise ValueError("Meeting audio chunk path is not canonical.")
         sha256 = str(sha256).lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        if not _SHA256_LOWER_RE.fullmatch(sha256):
             raise ValueError("Meeting audio chunk requires a SHA-256 digest.")
         now = _utc_now()
         chunk_id = uuid4().hex
@@ -173,9 +192,7 @@ class _MeetingStoreAudioMixin:
                         now,
                     ),
                 )
-                conn.commit()
             except sqlite3.IntegrityError as exc:
-                conn.rollback()
                 raise MeetingConflict(f"Meeting audio sequence {source}:{sequence} is already reserved.") from exc
         return {
             "id": chunk_id,
@@ -212,9 +229,9 @@ class _MeetingStoreAudioMixin:
         return physical, logical, cutoff_ms
 
     @cached_property
-    def _verified_bases(self) -> deque[tuple[str, int, str]]:
+    def _verified_bases(self) -> OrderedDict[tuple[str, int, str], dict[str, int]]:
         # Keep only verified metadata, never a transcript or a SQLite cursor.
-        return deque(maxlen=4)
+        return OrderedDict()
 
     def _checkpoint_bases(
         self, conn: sqlite3.Connection, meeting_id: str, sequence: int, limit: int
@@ -229,38 +246,48 @@ class _MeetingStoreAudioMixin:
                ORDER BY commit_ordinal DESC,updated_at DESC""",
             (meeting_id, sequence),
         )
+        verified = self._verified_bases
         with closing(cursor):
-            for row in cursor:
-                # The index is only a hint. Rehash the bytes on every use, even
-                # on a cache hit, before trusting a base or pruning an older one.
-                raw = row["snapshot"]
-                digest = hashlib.sha256(raw).hexdigest()
-                if digest != row["snapshot_sha256"]:
-                    continue
-                count = int(row["segment_count"])
-                frontiers_json = str(row["frontiers_json"])
-                key = (digest, count, frontiers_json)
-                if key not in self._verified_bases:
-                    try:
-                        payload = _loads(raw.decode("utf-8"), None)
-                    except UnicodeDecodeError:
-                        continue
-                    if not (
-                        isinstance(payload, dict)
-                        and payload.get("schemaVersion") == TRANSCRIPT_CHECKPOINT_SCHEMA_VERSION
-                        and payload.get("kind") == "full"
-                        and isinstance(payload.get("segments"), list)
-                        and len(payload["segments"]) == count
-                        and _json(payload.get("frontiers")) == frontiers_json
-                    ):
-                        continue
-                    self._verified_bases.append(key)
-                frontiers = _loads(frontiers_json, {})
-                segments = frontiers.get("segments", {}) if isinstance(frontiers, dict) else {}
-                watermarks = {source: int(segments.get(source, -1)) for source in ("microphone", "system", "mixed")}
-                bases.append(_CheckpointBase(int(row["sequence"]), count, int(row["commit_ordinal"]), watermarks))
-                if len(bases) == limit:
+            while len(bases) < limit:
+                batch = cursor.fetchmany(limit - len(bases))
+                if not batch:
                     break
+                for row in batch:
+                    # The index is only a hint. Rehash the bytes on every use, even
+                    # on a cache hit, before trusting a base or pruning an older one.
+                    row_seq, raw_count, raw_frontiers_json, raw_commit_ordinal, expected_sha256, raw = row
+                    digest = hashlib.sha256(raw).hexdigest()
+                    if digest != expected_sha256:
+                        continue
+                    count = int(raw_count)
+                    frontiers_json = str(raw_frontiers_json)
+                    key = (digest, count, frontiers_json)
+                    watermarks = verified.get(key)
+                    if watermarks is None:
+                        try:
+                            payload = _loads(raw.decode("utf-8"), None)
+                        except UnicodeDecodeError:
+                            continue
+                        if not (
+                            isinstance(payload, dict)
+                            and payload.get("schemaVersion") == TRANSCRIPT_CHECKPOINT_SCHEMA_VERSION
+                            and payload.get("kind") == "full"
+                            and isinstance(payload.get("segments"), list)
+                            and len(payload["segments"]) == count
+                            and _json(payload.get("frontiers")) == frontiers_json
+                        ):
+                            continue
+                        frontiers = payload.get("frontiers")
+                        segments = frontiers.get("segments", {}) if isinstance(frontiers, dict) else {}
+                        watermarks = {
+                            source: int(segments.get(source, -1)) for source in ("microphone", "system", "mixed")
+                        }
+                        verified[key] = watermarks
+                        if len(verified) > 4:
+                            verified.popitem(last=False)
+                    bases.append(_CheckpointBase(int(row_seq), count, int(raw_commit_ordinal), watermarks))
+                    if len(bases) == limit:
+                        break
         return bases
 
     @staticmethod
@@ -271,13 +298,11 @@ class _MeetingStoreAudioMixin:
         frontiers: dict[str, int],
     ) -> Iterable[sqlite3.Row]:
         """Read the union of both tails once. Each source advances independently."""
-        columns = """SELECT id,source,speaker_id,speaker_label,start_ms,end_ms,text,confidence,
-                            alignment_quality,sequence
-                     FROM meeting_segments WHERE meeting_id=? AND revision='live' AND is_final=1"""
         if not bases:
-            with closing(conn.execute(columns + " ORDER BY start_ms,sequence,id", (meeting_id,))) as cursor:
-                yield from cursor
-            return
+            return conn.execute(
+                _CHECKPOINT_SEGMENT_COLUMNS + " ORDER BY start_ms,sequence,id",
+                (meeting_id,),
+            ).fetchall()
         selected: builtins.list[sqlite3.Row] = []
         for source, frontier in frontiers.items():
             if frontier <= 0:
@@ -285,12 +310,12 @@ class _MeetingStoreAudioMixin:
             watermark = min(base.watermarks[source] for base in bases)
             selected.extend(
                 conn.execute(
-                    columns + " AND source=? AND sequence>? AND end_ms<=?",
+                    _CHECKPOINT_SEGMENT_COLUMNS + " AND source=? AND sequence>? AND end_ms<=?",
                     (meeting_id, source, watermark, frontier),
-                )
+                ).fetchall()
             )
-        selected.sort(key=lambda row: (row["start_ms"], row["sequence"], row["id"]))
-        yield from selected
+        selected.sort(key=_CHECKPOINT_ROW_SORT_KEY)
+        return selected
 
     def _write_transcript_checkpoint_conn(
         self,
@@ -298,7 +323,7 @@ class _MeetingStoreAudioMixin:
         meeting_id: str,
         sequence: int,
         now: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         physical, logical, cutoff_ms = self._checkpoint_frontiers_conn(conn, meeting_id)
         commit_ordinal = int(
             conn.execute(
@@ -319,33 +344,51 @@ class _MeetingStoreAudioMixin:
         checkpoint_kind = "delta" if primary else "full"
         base_sequence = primary.sequence if primary else None
         segment_frontiers = primary.watermarks.copy() if primary else {"microphone": -1, "system": -1, "mixed": -1}
+        primary_watermarks = primary.watermarks if primary is not None else None
+        fallback_watermarks = fallback.watermarks if fallback is not None else None
         snapshot: builtins.list[dict[str, Any]] = []
         fallback_snapshot: builtins.list[dict[str, Any]] = []
         limits = {**logical, "mixed": cutoff_ms}
-        for row in self._checkpoint_segment_rows(conn, meeting_id, bases, limits):
-            source = row["source"]
-            end_ms = max(0, int(row["end_ms"]))
+        for (
+            seg_id,
+            source,
+            speaker_id,
+            speaker_label,
+            start_ms,
+            raw_end_ms,
+            text,
+            confidence,
+            alignment_quality,
+            raw_sequence,
+        ) in self._checkpoint_segment_rows(conn, meeting_id, bases, limits):
+            end_ms = int(raw_end_ms)
+            if end_ms < 0:
+                end_ms = 0
             frontier = limits.get(source, 0)
             if frontier <= 0 or end_ms > frontier:
                 continue
+            duration_ms = end_ms - int(start_ms)
+            if duration_ms < 0:
+                duration_ms = 0
             item = {
-                "id": row["id"],
+                "id": seg_id,
                 "source": source,
-                "speakerId": row["speaker_id"],
-                "speakerLabel": row["speaker_label"],
-                "startMs": row["start_ms"],
-                "endMs": row["end_ms"],
-                "durationMs": max(0, end_ms - int(row["start_ms"])),
-                "text": row["text"],
-                "confidence": row["confidence"],
-                "alignmentQuality": row["alignment_quality"],
-                "sequence": row["sequence"],
+                "speakerId": speaker_id,
+                "speakerLabel": speaker_label,
+                "startMs": start_ms,
+                "endMs": raw_end_ms,
+                "durationMs": duration_ms,
+                "text": text,
+                "confidence": confidence,
+                "alignmentQuality": alignment_quality,
+                "sequence": raw_sequence,
             }
-            ordinal = int(row["sequence"])
-            if primary is None or ordinal > primary.watermarks[source]:
+            ordinal = int(raw_sequence)
+            if primary_watermarks is None or ordinal > primary_watermarks[source]:
                 snapshot.append(item)
-                segment_frontiers[source] = max(segment_frontiers[source], ordinal)
-            if fallback is not None and ordinal > fallback.watermarks[source]:
+                if ordinal > segment_frontiers[source]:
+                    segment_frontiers[source] = ordinal
+            if fallback_watermarks is not None and ordinal > fallback_watermarks[source]:
                 fallback_snapshot.append(item)
 
         total_segment_count = len(snapshot) + (primary.segment_count if primary else 0)
@@ -378,8 +421,9 @@ class _MeetingStoreAudioMixin:
                WHERE meeting_id=? AND sequence=? AND state='complete' ORDER BY source""",
             (meeting_id, sequence),
         ).fetchall()
+        sources = [row[0] for row in source_rows]
         checkpoint_id = hashlib.sha256(f"{meeting_id}\0{sequence}".encode()).hexdigest()[:32]
-        conn.execute(
+        created_at_row = conn.execute(
             """INSERT INTO meeting_transcript_checkpoints
                (id,meeting_id,sequence,cutoff_ms,segment_count,sources_json,
                 frontiers_json,commit_ordinal,snapshot_kind,snapshot_json,snapshot_sha256,created_at,updated_at)
@@ -390,14 +434,15 @@ class _MeetingStoreAudioMixin:
                commit_ordinal=excluded.commit_ordinal,
                snapshot_kind=excluded.snapshot_kind,
                snapshot_json=excluded.snapshot_json,
-               snapshot_sha256=excluded.snapshot_sha256,updated_at=excluded.updated_at""",
+               snapshot_sha256=excluded.snapshot_sha256,updated_at=excluded.updated_at
+               RETURNING created_at""",
             (
                 checkpoint_id,
                 meeting_id,
                 sequence,
                 cutoff_ms,
                 total_segment_count,
-                _json([row["source"] for row in source_rows]),
+                _json(sources),
                 _json(frontiers),
                 commit_ordinal,
                 checkpoint_kind,
@@ -406,24 +451,31 @@ class _MeetingStoreAudioMixin:
                 now,
                 now,
             ),
-        )
+        ).fetchone()
+        created_at = created_at_row[0] if created_at_row is not None else now
         # The just-written full is known valid. Keep its predecessor, or both
         # verified bases of a delta. Never prune on the basis of an invalid row.
         if len(previous) == bases_needed:
             oldest_retained_commit = previous[-1].commit_ordinal
-            tombstone = _json(
-                {
-                    "schemaVersion": TRANSCRIPT_CHECKPOINT_SCHEMA_VERSION,
-                    "kind": "pruned",
-                }
-            )
-            tombstone_sha256 = hashlib.sha256(tombstone.encode("utf-8")).hexdigest()
             conn.execute(
                 """UPDATE meeting_transcript_checkpoints
                    SET snapshot_kind='pruned',snapshot_json=?,snapshot_sha256=?
                    WHERE meeting_id=? AND commit_ordinal<? AND snapshot_kind <> 'pruned'""",
-                (tombstone, tombstone_sha256, meeting_id, oldest_retained_commit),
+                (_PRUNED_CHECKPOINT_JSON, _PRUNED_CHECKPOINT_SHA256, meeting_id, oldest_retained_commit),
             )
+        return {
+            "id": checkpoint_id,
+            "meetingId": meeting_id,
+            "sequence": sequence,
+            "cutoffMs": cutoff_ms,
+            "segmentCount": total_segment_count,
+            "sources": sources,
+            "frontiers": frontiers,
+            "commitOrdinal": commit_ordinal,
+            "snapshotSha256": snapshot_sha256,
+            "createdAt": created_at,
+            "updatedAt": now,
+        }
 
     def complete_audio_chunk(
         self,
@@ -436,11 +488,12 @@ class _MeetingStoreAudioMixin:
         """Atomically complete a prepared row and its transcript checkpoint."""
         conn = self._connect(meeting_id)
         now = _utc_now()
+        seq = int(sequence)
         with conn:
             row = conn.execute(
                 """SELECT * FROM meeting_audio_chunks
                    WHERE meeting_id=? AND source=? AND sequence=?""",
-                (meeting_id, source, int(sequence)),
+                (meeting_id, source, seq),
             ).fetchone()
             if row is None:
                 raise MeetingNotFound("Prepared meeting audio chunk not found.")
@@ -455,21 +508,11 @@ class _MeetingStoreAudioMixin:
                 (row["id"],),
             )
             if cursor.rowcount != 1:
-                conn.rollback()
                 raise MeetingConflict("Prepared meeting audio chunk changed concurrently.")
-            self._write_transcript_checkpoint_conn(conn, meeting_id, int(sequence), now)
-            conn.commit()
-            completed = conn.execute("SELECT * FROM meeting_audio_chunks WHERE id=?", (row["id"],)).fetchone()
-            checkpoint = conn.execute(
-                """SELECT id,meeting_id,sequence,cutoff_ms,segment_count,sources_json,
-                          frontiers_json,commit_ordinal,snapshot_sha256,created_at,updated_at
-                   FROM meeting_transcript_checkpoints
-                   WHERE meeting_id=? AND sequence=?""",
-                (meeting_id, int(sequence)),
-            ).fetchone()
-        result = self._audio_chunk_dict(completed)
-        if checkpoint is not None:
-            result["transcriptCheckpoint"] = self._checkpoint_dict(checkpoint)
+            checkpoint = self._write_transcript_checkpoint_conn(conn, meeting_id, seq, now)
+        result = self._audio_chunk_dict(row)
+        result["state"] = "complete"
+        result["transcriptCheckpoint"] = checkpoint
         return result
 
     @staticmethod

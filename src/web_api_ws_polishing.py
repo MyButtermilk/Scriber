@@ -38,6 +38,9 @@ if TYPE_CHECKING:
     from src.injector import InjectionTargetGuard
 
 
+_WS_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False)
+
+
 def _wa() -> Any:
     return sys.modules["src.web_api"]
 
@@ -289,13 +292,17 @@ class _WebApiWsPolishingMixin:
             return False
         try:
             async with send_lock:
-                await asyncio.wait_for(
-                    ws.send_str(message),
-                    timeout=_wa()._WS_SEND_TIMEOUT_SECONDS,
-                )
+                async with asyncio.timeout(_wa()._WS_SEND_TIMEOUT_SECONDS):
+                    await ws.send_str(message)
             return True
         except TimeoutError, ConnectionError, RuntimeError:
             return False
+
+    async def _send_broadcast_client(self, ws: web.WebSocketResponse, message: str) -> web.WebSocketResponse | None:
+        try:
+            return None if await self.send_client_text(ws, message) else ws
+        except Exception:
+            return ws
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         payload_to_send = payload
@@ -311,20 +318,16 @@ class _WebApiWsPolishingMixin:
 
         if payload_to_send is payload:
             payload_to_send = version_event_payload(payload)
-        msg = json.dumps(payload_to_send, ensure_ascii=False)
-
-        async def send_safe(ws: web.WebSocketResponse):
-            """Send message to client, return ws if failed or closed."""
-            try:
-                return None if await self.send_client_text(ws, msg) else ws
-            except Exception:
-                return ws
+        msg = _WS_JSON_ENCODER.encode(payload_to_send)
 
         if len(clients) == 1:
-            if await send_safe(clients[0]) is not None:
+            if await self._send_broadcast_client(clients[0], msg) is not None:
                 await self.remove_client(clients[0])
             return
-        results = await asyncio.gather(*(send_safe(ws) for ws in clients), return_exceptions=True)
+        results = await asyncio.gather(
+            *(self._send_broadcast_client(ws, msg) for ws in clients),
+            return_exceptions=True,
+        )
         for result in results:
             if isinstance(result, web.WebSocketResponse):
                 await self.remove_client(result)

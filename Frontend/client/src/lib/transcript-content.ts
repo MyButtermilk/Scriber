@@ -430,14 +430,44 @@ function parseTimedLine(line: string): TimedLine | null {
   };
 }
 
+const CLOSING_PUNCT_RE = /["'”’»)\]]/;
+const ELLIPSIS_START_RE = /[A-ZÄÖÜ"“„«'(]/;
+const SENTENCE_START_RE = /[A-ZÄÖÜ0-9"“„«'(—–-]/;
+const ABBREV_CHAR_RE = /[A-Za-zÄÖÜäöüß0-9.]/;
+const DIGITS_DOTS_RE = /^\d+(?:\.\d+)*$/;
+
 function extractContentStems(text: string): Set<string> {
   const stems = new Set<string>();
   const folded = foldSearchText(text);
-  const tokens = folded.match(/[a-z0-9]{4,}/g);
-  if (!tokens) return stems;
-  for (const token of tokens) {
-    if (/^\d+$/.test(token) || STOPWORDS.has(token)) continue;
-    stems.add(token.length >= 6 ? token.slice(0, 6) : token);
+  const len = folded.length;
+  let i = 0;
+  while (i < len) {
+    const code = folded.charCodeAt(i);
+    if ((code >= 0x61 && code <= 0x7a) || (code >= 0x30 && code <= 0x39)) {
+      const start = i;
+      let hasLetter = code >= 0x61;
+      i += 1;
+      while (i < len) {
+        const c = folded.charCodeAt(i);
+        if (c >= 0x61 && c <= 0x7a) {
+          hasLetter = true;
+          i += 1;
+        } else if (c >= 0x30 && c <= 0x39) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      const tokenLen = i - start;
+      if (tokenLen >= 4 && hasLetter) {
+        const token = folded.slice(start, i);
+        if (!STOPWORDS.has(token)) {
+          stems.add(tokenLen >= 6 ? token.slice(0, 6) : token);
+        }
+      }
+    } else {
+      i += 1;
+    }
   }
   return stems;
 }
@@ -445,26 +475,31 @@ function extractContentStems(text: string): Set<string> {
 function jaccardSimilarity(left: Set<string>, right: Set<string>): number {
   if (left.size === 0 || right.size === 0) return 0.5;
   let intersection = 0;
-  for (const stem of left) {
-    if (right.has(stem)) intersection += 1;
+  const smaller = left.size <= right.size ? left : right;
+  const larger = left.size <= right.size ? right : left;
+  for (const stem of smaller) {
+    if (larger.has(stem)) intersection += 1;
   }
   const union = left.size + right.size - intersection;
   return union > 0 ? intersection / union : 0.5;
 }
 
 function isSentenceStartChar(character: string): boolean {
-  return /[A-ZÄÖÜ0-9"“„«'(—–-]/.test(character);
+  const code = character.charCodeAt(0);
+  if ((code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39)) return true;
+  if (code < 0x80) return character === '"' || character === "'" || character === "(" || character === "-";
+  return SENTENCE_START_RE.test(character);
 }
 
 function isWordBeforePeriodAbbreviation(text: string, periodIndex: number): boolean {
   let start = periodIndex - 1;
-  while (start >= 0 && /[A-Za-zÄÖÜäöüß0-9.]/.test(text[start])) {
+  while (start >= 0 && ABBREV_CHAR_RE.test(text[start])) {
     start -= 1;
   }
   const token = text.slice(start + 1, periodIndex);
   if (!token) return true;
   // Numbers like "1.", "26." (German ordinals/dates) or decimals ("3.5")
-  if (/^\d+(?:\.\d+)*$/.test(token)) {
+  if (DIGITS_DOTS_RE.test(token)) {
     // Only treat bare digits as non-sentence-ending when short (e.g. "26. November", "1. Punkt")
     // unless followed by a clear sentence-starting pronoun/word; keep dates/ordinals intact.
     return token.length <= 2 || token.includes(".");
@@ -568,7 +603,7 @@ function splitIntoSentenceSpans(text: string): Array<{ text: string; offset: num
 
     // Skip closing quotes/brackets attached to the sentence ending.
     let closeEnd = punctEnd;
-    while (closeEnd + 1 < text.length && /["'”’»)\]]/.test(text[closeEnd + 1])) {
+    while (closeEnd + 1 < text.length && CLOSING_PUNCT_RE.test(text[closeEnd + 1])) {
       closeEnd += 1;
     }
 
@@ -578,14 +613,28 @@ function splitIntoSentenceSpans(text: string): Array<{ text: string; offset: num
     }
 
     // Must have whitespace after the sentence boundary.
-    if (!/\s/.test(text[nextIndex])) {
+    const nextCode = text.charCodeAt(nextIndex);
+    if (
+      nextCode !== 0x20 &&
+      nextCode !== 0x09 &&
+      nextCode !== 0x0a &&
+      nextCode !== 0x0d &&
+      !/\s/.test(text[nextIndex])
+    ) {
       index = nextIndex;
       continue;
     }
 
-    let nextWordStart = nextIndex;
-    while (nextWordStart < text.length && /\s/.test(text[nextWordStart])) {
-      nextWordStart += 1;
+    let nextWordStart = nextIndex + 1;
+    while (nextWordStart < text.length) {
+      const wsCode = text.charCodeAt(nextWordStart);
+      if (wsCode === 0x20 || wsCode === 0x09 || wsCode === 0x0a || wsCode === 0x0d) {
+        nextWordStart += 1;
+      } else if (wsCode > 0x7f && /\s/.test(text[nextWordStart])) {
+        nextWordStart += 1;
+      } else {
+        break;
+      }
     }
     if (nextWordStart >= text.length) {
       break;
@@ -593,7 +642,7 @@ function splitIntoSentenceSpans(text: string): Array<{ text: string; offset: num
 
     const nextChar = text[nextWordStart];
     // Mid-sentence ellipsis followed by lowercase ("is... pretty insane") stays inside the sentence.
-    if (isEllipsis && !/[A-ZÄÖÜ"“„«'(]/.test(nextChar)) {
+    if (isEllipsis && !ELLIPSIS_START_RE.test(nextChar)) {
       index = nextWordStart;
       continue;
     }
@@ -690,6 +739,31 @@ function segmentRunIntoBlocks(
   }
 
   const rawSentences = splitIntoSentenceSpans(joined);
+  // Short turns stay as a single clean block unless there is a very large time jump.
+  // Check this before running lexical stem extraction across every sentence.
+  let maxPauseSec = 0;
+  for (let segIdx = 0; segIdx < segmentSpans.length; segIdx += 1) {
+    if (segmentSpans[segIdx].pauseBeforeSec > maxPauseSec) {
+      maxPauseSec = segmentSpans[segIdx].pauseBeforeSec;
+    }
+  }
+
+  if (
+    rawSentences.length <= 1 ||
+    (joined.length <= 320 && maxPauseSec < 35) ||
+    (rawSentences.length <= 2 && joined.length <= 420 && maxPauseSec < 25)
+  ) {
+    const firstTiming = lookupSegmentForOffset(segmentSpans, rawSentences[0].offset);
+    const block: TranscriptBlock = {
+      startLabel: firstTiming.startLabel,
+      startSeconds: firstTiming.startSeconds,
+      text: joined,
+    };
+    if (speaker !== undefined) block.speaker = speaker;
+    if (continuedTurn) block.continued = true;
+    return [block];
+  }
+
   const sentences: SentenceUnit[] = rawSentences.map((span) => {
     const timing = lookupSegmentForOffset(segmentSpans, span.offset);
     return {
@@ -710,29 +784,22 @@ function segmentRunIntoBlocks(
     return maxGap;
   };
 
-  // Short turns stay as a single clean block unless there is a very large time jump.
-  const maxPauseSec = segmentSpans.reduce((maxGap, span) => Math.max(maxGap, span.pauseBeforeSec), 0);
-
-  if (
-    sentences.length <= 1 ||
-    (joined.length <= 320 && maxPauseSec < 35) ||
-    (sentences.length <= 2 && joined.length <= 420 && maxPauseSec < 25)
-  ) {
-    const block: TranscriptBlock = {
-      startLabel: sentences[0].startLabel,
-      startSeconds: sentences[0].startSeconds,
-      text: joined,
-    };
-    if (speaker !== undefined) block.speaker = speaker;
-    if (continuedTurn) block.continued = true;
-    return [block];
+  // Precompute 2-sentence window stem sets once and reuse them for both
+  // left and right sides as well as window size checks (4x fewer Set builds).
+  const sentenceCount = sentences.length;
+  const pairWindows: Array<Set<string>> = new Array(sentenceCount);
+  for (let i = 0; i < sentenceCount; i += 1) {
+    pairWindows[i] = i + 1 < sentenceCount ? unionStems(sentences, i, i + 2) : sentences[i].contentStems;
   }
-
-  // Precompute TextTiling lexical similarity across adjacent 2-sentence windows.
-  const similarities: number[] = new Array(sentences.length).fill(0.5);
-  for (let i = 1; i < sentences.length; i += 1) {
-    const left = unionStems(sentences, i - 2, i);
-    const right = unionStems(sentences, i, i + 2);
+  const similarities = new Float64Array(sentenceCount);
+  const leftStemSizes = new Uint32Array(sentenceCount);
+  const rightStemSizes = new Uint32Array(sentenceCount);
+  similarities[0] = 0.5;
+  for (let i = 1; i < sentenceCount; i += 1) {
+    const left = i === 1 ? sentences[0].contentStems : pairWindows[i - 2];
+    const right = pairWindows[i];
+    leftStemSizes[i] = left.size;
+    rightStemSizes[i] = right.size;
     similarities[i] = jaccardSimilarity(left, right);
   }
 
@@ -748,7 +815,7 @@ function segmentRunIntoBlocks(
   let pendingSectionBreak = false;
   let charsSinceSection = 0;
 
-  for (let i = 1; i < sentences.length; i += 1) {
+  for (let i = 1; i < sentenceCount; i += 1) {
     const prev = sentences[i - 1];
     const next = sentences[i];
 
@@ -765,15 +832,15 @@ function segmentRunIntoBlocks(
     // 2. Mini-TextTiling lexical cohesion valley.
     const sim = similarities[i];
     const leftSim = i > 1 ? similarities[i - 1] : sim;
-    const rightSim = i + 1 < sentences.length ? similarities[i + 1] : sim;
+    const rightSim = i + 1 < sentenceCount ? similarities[i + 1] : sim;
     const valleyDepth = Math.max(0, leftSim - sim) + Math.max(0, rightSim - sim);
-    const leftStems = unionStems(sentences, i - 2, i);
-    const rightStems = unionStems(sentences, i, i + 2);
-    if (leftStems.size >= 4 && rightStems.size >= 4) {
+    const leftSize = leftStemSizes[i];
+    const rightSize = rightStemSizes[i];
+    if (leftSize >= 4 && rightSize >= 4) {
       if (sim === 0) {
         if (valleyDepth >= 0.12) {
           semanticScore += 3.2;
-        } else if (leftStems.size >= 7 && rightStems.size >= 7 && currentChars >= 220) {
+        } else if (leftSize >= 7 && rightSize >= 7 && currentChars >= 220) {
           semanticScore += 2.7;
         } else {
           semanticScore += 1.9;
@@ -1043,9 +1110,45 @@ export function speakerColorIndex(speaker: string | number | undefined | null, c
   return ((key % size) + size) % size;
 }
 
+const NON_ASCII_RE = /[\u0080-\uffff]/;
+const NON_LATIN1_RE = /[\u0100-\uffff]/;
+const COMBINING_MARK_RE = /\p{M}/gu;
+const COMBINING_OR_SURROGATE_RE = /\p{M}|[\u{10000}-\u{10ffff}]/u;
+
+// Precomputed 1-to-1 (or ß → "ss") folding table for all 256 Latin-1 code
+// points. Characters 0x00..0xFF contain no combining marks or surrogate pairs,
+// so Latin-1 blocks can fold without NFD normalization or Unicode regex scans.
+const LATIN1_FOLD: readonly string[] = Array.from({ length: 256 }, (_, code) =>
+  String.fromCharCode(code).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replaceAll("ß", "ss"),
+);
+
+function foldLatin1(value: string): string {
+  let out = "";
+  let runStart = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x41 && code <= 0x5a) {
+      if (i > runStart) out += value.slice(runStart, i);
+      out += LATIN1_FOLD[code];
+      runStart = i + 1;
+    } else if (code >= 0x80) {
+      if (i > runStart) out += value.slice(runStart, i);
+      out += LATIN1_FOLD[code];
+      runStart = i + 1;
+    }
+  }
+  return runStart === 0 ? value : runStart < value.length ? out + value.slice(runStart) : out;
+}
+
 /** Fold in bulk, preserving the per-character sigma used by the search index. */
 export function foldSearchText(value: string): string {
-  return value.normalize("NFD").replace(/\p{M}/gu, "").replaceAll("Σ", "σ").toLowerCase().replaceAll("ß", "ss");
+  if (!NON_ASCII_RE.test(value)) return value.toLowerCase();
+  if (!NON_LATIN1_RE.test(value)) return foldLatin1(value);
+  let folded = value.normalize("NFD").replace(COMBINING_MARK_RE, "");
+  if (folded.includes("Σ")) folded = folded.replaceAll("Σ", "σ");
+  folded = folded.toLowerCase();
+  if (folded.includes("ß")) folded = folded.replaceAll("ß", "ss");
+  return folded;
 }
 
 export interface FoldedText {
@@ -1053,58 +1156,131 @@ export interface FoldedText {
   /** Only needed if a match cannot use the original UTF-16 offsets directly. */
   starts?: Uint32Array;
   ends?: Uint32Array;
+  /** Original text retained only when offset tables are deferred until first match. */
+  source?: string;
+}
+
+function populateOffsets(entry: FoldedText): void {
+  const value = entry.source;
+  if (value === undefined) return;
+  const folded = entry.folded;
+  const starts = new Uint32Array(folded.length);
+  const ends = new Uint32Array(folded.length);
+  if (!NON_LATIN1_RE.test(value)) {
+    // Only 'ß' (0xDF -> "ss") changes length inside Latin-1.
+    let position = 0;
+    for (let offset = 0; offset < value.length; offset += 1) {
+      const end = offset + 1;
+      starts[position] = offset;
+      ends[position] = end;
+      position += 1;
+      if (value.charCodeAt(offset) === 0xdf) {
+        starts[position] = offset;
+        ends[position] = end;
+        position += 1;
+      }
+    }
+  } else {
+    let offset = 0;
+    let position = 0;
+    const len = value.length;
+    while (offset < len) {
+      const code = value.charCodeAt(offset);
+      let end = offset + 1;
+      let width: number;
+      if (code < 0x80) {
+        width = 1;
+      } else if (code <= 0xff) {
+        width = code === 0xdf ? 2 : 1;
+      } else {
+        if (code >= 0xd800 && code <= 0xdbff && end < len) {
+          const next = value.charCodeAt(end);
+          if (next >= 0xdc00 && next <= 0xdfff) end += 1;
+        }
+        width = foldSearchText(value.slice(offset, end)).length;
+      }
+      if (width === 1) {
+        starts[position] = offset;
+        ends[position] = end;
+        position += 1;
+      } else if (width === 0) {
+        if (position > 0) ends[position - 1] = end; // Attach a combining mark to the preceding character.
+      } else {
+        for (let index = 0; index < width; index += 1) {
+          starts[position] = offset;
+          ends[position] = end;
+          position += 1;
+        }
+      }
+      offset = end;
+    }
+  }
+  entry.starts = starts;
+  entry.ends = ends;
+  entry.source = undefined;
 }
 
 function foldWithOffsets(value: string): FoldedText {
+  if (!NON_ASCII_RE.test(value)) {
+    return { folded: value.toLowerCase() };
+  }
+  if (!NON_LATIN1_RE.test(value)) {
+    const folded = foldLatin1(value);
+    if (folded.length === value.length) return { folded };
+    return { folded, source: value };
+  }
+
   const folded = foldSearchText(value);
   // Expansions and combining marks can cancel out in the total length.
   // Supplementary characters must stay intact even for a partial match.
-  if (folded.length === value.length && !/\p{M}|[\u{10000}-\u{10ffff}]/u.test(value)) return { folded };
-
-  const starts = new Uint32Array(folded.length);
-  const ends = new Uint32Array(folded.length);
-  let offset = 0;
-  let position = 0;
-  for (const character of value) {
-    const end = offset + character.length;
-    const width = character.charCodeAt(0) < 128 ? 1 : foldSearchText(character).length;
-    if (!width && position) ends[position - 1] = end; // Attach a combining mark to the preceding character.
-    for (let index = 0; index < width; index++) {
-      starts[position] = offset;
-      ends[position] = end;
-      position++;
-    }
-    offset = end;
-  }
-  return { folded, starts, ends };
+  if (folded.length === value.length && !COMBINING_OR_SURROGATE_RE.test(value)) return { folded };
+  return { folded, source: value };
 }
 
 /** Fold each block once so repeated query keystrokes only scan folded text. */
 export function prepareTranscriptSearchIndex(blocks: readonly TranscriptBlock[]): readonly FoldedText[] {
-  return blocks.map((block) => foldWithOffsets(block.text));
+  const len = blocks.length;
+  const index = new Array<FoldedText>(len);
+  for (let i = 0; i < len; i += 1) {
+    index[i] = foldWithOffsets(blocks[i].text);
+  }
+  return index;
 }
 
 /** Non-overlapping matches of `query` in reading order against a prepared search index. */
 export function findPreparedTranscriptMatches(index: readonly FoldedText[], query: string): TranscriptMatch[] {
   const needle = foldSearchText(String(query ?? "").trim());
   if (!needle) return [];
+  const needleLen = needle.length;
   const matches: TranscriptMatch[] = [];
-  index.forEach(({ folded, starts, ends }, blockIndex) => {
-    let from = 0;
-    let lastEnd = 0;
-    while (from <= folded.length - needle.length) {
-      const position = folded.indexOf(needle, from);
-      if (position < 0) break;
-      const start = starts?.[position] ?? position;
-      const end = ends?.[position + needle.length - 1] ?? position + needle.length;
-      // One original character can fold to several units (ß → ss).
-      if (start >= lastEnd) {
-        matches.push({ blockIndex, start, end });
-        lastEnd = end;
+  for (let blockIndex = 0; blockIndex < index.length; blockIndex += 1) {
+    const entry = index[blockIndex];
+    const folded = entry.folded;
+    let position = folded.indexOf(needle);
+    if (position < 0) continue;
+    if (entry.source !== undefined) populateOffsets(entry);
+    const starts = entry.starts;
+    const ends = entry.ends;
+    if (starts === undefined || ends === undefined) {
+      while (position >= 0) {
+        const end = position + needleLen;
+        matches.push({ blockIndex, start: position, end });
+        position = folded.indexOf(needle, end);
       }
-      from = position + needle.length;
+    } else {
+      let lastEnd = 0;
+      while (position >= 0) {
+        const start = starts[position];
+        const end = ends[position + needleLen - 1];
+        // One original character can fold to several units (ß → ss).
+        if (start >= lastEnd) {
+          matches.push({ blockIndex, start, end });
+          lastEnd = end;
+        }
+        position = folded.indexOf(needle, position + needleLen);
+      }
     }
-  });
+  }
   return matches;
 }
 

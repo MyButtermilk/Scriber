@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { CalendarDays, FileAudio, Radio, Trash2 } from "lucide-react";
 import { EmptyState } from "@/components/ui/empty-state";
 import { TranscriptHistorySearch } from "@/components/transcript-history-search";
@@ -10,6 +10,105 @@ import { MeetingImportInbox } from "./MeetingImportInbox";
 import { OPEN_STATES, meetingDisplayTitle, meetingRowStateTone, stateLabel } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
 
+type MeetingRow = MeetingsController["meetings"][number];
+
+interface MeetingHistoryRowProps {
+  meeting: MeetingRow;
+  displayTitle: string;
+  untitled: boolean;
+  selected: boolean;
+  t: MeetingsController["t"];
+  formatRelativeDate: MeetingsController["formatRelativeDate"];
+  formatFullDateTime: MeetingsController["formatFullDateTime"];
+  onOpen: (meetingId: string) => void;
+  onPrefetchEnter: (meetingId: string, source: "pointer" | "focus") => void;
+  onPrefetchLeave: (meetingId: string, source: "pointer" | "focus") => void;
+  onDelete: (meeting: MeetingRow) => void;
+}
+
+const MeetingHistoryRow = memo(function MeetingHistoryRow({
+  meeting,
+  displayTitle,
+  untitled,
+  selected,
+  t,
+  formatRelativeDate,
+  formatFullDateTime,
+  onOpen,
+  onPrefetchEnter,
+  onPrefetchLeave,
+  onDelete,
+}: MeetingHistoryRowProps) {
+  const createdLabel = meeting.createdAt ? formatRelativeDate(meeting.createdAt) : "";
+  const Icon = meeting.state === "recording" ? Radio : meeting.origin === "imported" ? FileAudio : CalendarDays;
+  const openState = OPEN_STATES.has(meeting.state);
+  return (
+    <div
+      className="meetings-history-item"
+      data-testid={`meeting-catalog-item-${meeting.id}`}
+      data-state={meeting.state}
+    >
+      <button
+        type="button"
+        aria-current={selected ? "page" : undefined}
+        onClick={() => onOpen(meeting.id)}
+        onPointerEnter={() => onPrefetchEnter(meeting.id, "pointer")}
+        onPointerLeave={() => onPrefetchLeave(meeting.id, "pointer")}
+        onFocus={() => onPrefetchEnter(meeting.id, "focus")}
+        onBlur={() => onPrefetchLeave(meeting.id, "focus")}
+        className="meeting-open"
+        title={displayTitle}
+      >
+        <Icon className="meeting-catalog-icon" aria-hidden="true" />
+        <span className="min-w-0">
+          <span
+            className={`line-clamp-2 text-sm font-semibold ${untitled ? "text-muted-foreground" : "text-foreground"}`}
+            data-untitled={untitled ? "true" : undefined}
+            data-testid={`meeting-catalog-title-${meeting.id}`}
+          >
+            {displayTitle}
+          </span>
+          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-ui-micro text-muted-foreground">
+            {createdLabel ? (
+              <time
+                className="truncate tabular-nums"
+                dateTime={meeting.createdAt}
+                title={formatFullDateTime(meeting.createdAt)}
+              >
+                {createdLabel}
+              </time>
+            ) : (
+              <span>-</span>
+            )}
+            {meeting.state === "ready" ? (
+              // Ready is the normal resting state; keep it for screen readers only.
+              <span className="sr-only">{stateLabel(meeting.state, t)}</span>
+            ) : (
+              <span
+                className={`font-medium ${meetingRowStateTone(meeting.state)}`}
+                data-testid={`meeting-catalog-state-${meeting.id}`}
+              >
+                {stateLabel(meeting.state, t)}
+              </span>
+            )}
+          </span>
+        </span>
+      </button>
+      <button
+        type="button"
+        data-testid={`meeting-catalog-discard-${meeting.id}`}
+        aria-label={t("Delete {{title}}", { title: displayTitle })}
+        title={openState ? t("Stop this meeting before deleting it") : t("Delete meeting")}
+        disabled={openState}
+        onClick={() => onDelete(meeting)}
+        className="meeting-delete h-11 w-11 rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+});
+
 export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
   const {
     selectedId,
@@ -20,15 +119,50 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
     setLocation,
     meetingsQuery,
     meetingImportsQuery,
-    meetingDetailPrefetch,
     meetings,
   } = ctrl;
+  const ctrlRef = useRef(ctrl);
+  ctrlRef.current = ctrl;
+
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
   const filter = query.trim().toLocaleLowerCase();
-  const results = !filter
-    ? meetings
-    : meetings.filter((item) => meetingDisplayTitle(item.title, t).toLocaleLowerCase().includes(filter));
+
+  const indexedMeetings = useMemo(
+    () =>
+      meetings.map((meeting) => {
+        const displayTitle = meetingDisplayTitle(meeting.title, t);
+        return {
+          meeting,
+          displayTitle,
+          untitled: isAutoMeetingTitle(meeting.title),
+          normalizedTitle: displayTitle.toLocaleLowerCase(),
+        };
+      }),
+    [meetings, t],
+  );
+
+  const results = useMemo(
+    () => (!filter ? indexedMeetings : indexedMeetings.filter((entry) => entry.normalizedTitle.includes(filter))),
+    [indexedMeetings, filter],
+  );
+
+  const handleOpenMeeting = useCallback((meetingId: string) => {
+    ctrlRef.current.meetingDetailPrefetch.forget(meetingId, true);
+    ctrlRef.current.setLocation(`/meetings/${encodeURIComponent(meetingId)}`);
+  }, []);
+
+  const handlePrefetchEnter = useCallback((meetingId: string, source: "pointer" | "focus") => {
+    ctrlRef.current.prefetchMeetingDetail(meetingId, source);
+  }, []);
+
+  const handlePrefetchLeave = useCallback((meetingId: string, source: "pointer" | "focus") => {
+    ctrlRef.current.meetingDetailPrefetch.leave(meetingId, source);
+  }, []);
+
+  const handleDeleteMeeting = useCallback((meeting: MeetingRow) => {
+    ctrlRef.current.setMeetingPendingDelete(meeting);
+  }, []);
 
   return (
     <aside
@@ -112,81 +246,22 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
               description={t("Record a meeting or import existing audio to review it here.")}
             />
           ))}
-        {results.map((meeting) => {
-          const untitled = isAutoMeetingTitle(meeting.title);
-          const displayTitle = meetingDisplayTitle(meeting.title, t);
-          const createdLabel = meeting.createdAt ? formatRelativeDate(meeting.createdAt) : "";
-          const Icon = meeting.state === "recording" ? Radio : meeting.origin === "imported" ? FileAudio : CalendarDays;
-          return (
-            <div
-              key={meeting.id}
-              className="meetings-history-item"
-              data-testid={`meeting-catalog-item-${meeting.id}`}
-              data-state={meeting.state}
-            >
-              <button
-                type="button"
-                aria-current={selectedId === meeting.id ? "page" : undefined}
-                onClick={() => {
-                  meetingDetailPrefetch.forget(meeting.id, true);
-                  setLocation(`/meetings/${encodeURIComponent(meeting.id)}`);
-                }}
-                onPointerEnter={() => ctrl.prefetchMeetingDetail(meeting.id, "pointer")}
-                onPointerLeave={() => meetingDetailPrefetch.leave(meeting.id, "pointer")}
-                onFocus={() => ctrl.prefetchMeetingDetail(meeting.id, "focus")}
-                onBlur={() => meetingDetailPrefetch.leave(meeting.id, "focus")}
-                className="meeting-open"
-                title={displayTitle}
-              >
-                <Icon className="meeting-catalog-icon" aria-hidden="true" />
-                <span className="min-w-0">
-                  <span
-                    className={`line-clamp-2 text-sm font-semibold ${untitled ? "text-muted-foreground" : "text-foreground"}`}
-                    data-untitled={untitled ? "true" : undefined}
-                    data-testid={`meeting-catalog-title-${meeting.id}`}
-                  >
-                    {displayTitle}
-                  </span>
-                  <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-ui-micro text-muted-foreground">
-                    {createdLabel ? (
-                      <time
-                        className="truncate tabular-nums"
-                        dateTime={meeting.createdAt}
-                        title={formatFullDateTime(meeting.createdAt)}
-                      >
-                        {createdLabel}
-                      </time>
-                    ) : (
-                      <span>-</span>
-                    )}
-                    {meeting.state === "ready" ? (
-                      // Ready is the normal resting state; keep it for screen readers only.
-                      <span className="sr-only">{stateLabel(meeting.state, t)}</span>
-                    ) : (
-                      <span
-                        className={`font-medium ${meetingRowStateTone(meeting.state)}`}
-                        data-testid={`meeting-catalog-state-${meeting.id}`}
-                      >
-                        {stateLabel(meeting.state, t)}
-                      </span>
-                    )}
-                  </span>
-                </span>
-              </button>
-              <button
-                type="button"
-                data-testid={`meeting-catalog-discard-${meeting.id}`}
-                aria-label={t("Delete {{title}}", { title: displayTitle })}
-                title={OPEN_STATES.has(meeting.state) ? t("Stop this meeting before deleting it") : t("Delete meeting")}
-                disabled={OPEN_STATES.has(meeting.state)}
-                onClick={() => ctrl.setMeetingPendingDelete(meeting)}
-                className="meeting-delete h-11 w-11 rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          );
-        })}
+        {results.map(({ meeting, displayTitle, untitled }) => (
+          <MeetingHistoryRow
+            key={meeting.id}
+            meeting={meeting}
+            displayTitle={displayTitle}
+            untitled={untitled}
+            selected={selectedId === meeting.id}
+            t={t}
+            formatRelativeDate={formatRelativeDate}
+            formatFullDateTime={formatFullDateTime}
+            onOpen={handleOpenMeeting}
+            onPrefetchEnter={handlePrefetchEnter}
+            onPrefetchLeave={handlePrefetchLeave}
+            onDelete={handleDeleteMeeting}
+          />
+        ))}
         {meetingsQuery.hasNextPage && (
           <Button
             type="button"

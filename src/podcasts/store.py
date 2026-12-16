@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -22,7 +22,7 @@ from src.podcasts.feeds import (
     unsigned_enclosure,
 )
 from src.podcasts.rules import PodcastRules, title_key
-from src.runtime.sqlite_guard import ensure_wal
+from src.runtime.sqlite_guard import GuardedConnection, ensure_wal
 
 # A ready episode is unread until its transcript is opened or its audio played.
 _UNREAD = "status='completed' AND read_at='' AND played_at=''"
@@ -52,19 +52,60 @@ class PodcastStore:
     def __init__(self, path: Path, *, keep_writer_open: bool = False) -> None:
         self.path = path
         self._write_lock = threading.Lock()
+        self._read_lock = threading.Lock()
         self._keep_writer_open = keep_writer_open
         self._writer: sqlite3.Connection | None = None
+        self._read_local = threading.local()
+        self._read_connections: list[sqlite3.Connection] = []
+        self._read_generation = 0
 
     def _open(self, *, shared: bool = False) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10, check_same_thread=not shared)
+        connection = sqlite3.connect(self.path, timeout=10, check_same_thread=not shared, factory=GuardedConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
+    def _open_readonly(self) -> sqlite3.Connection:
+        uri = self.path.absolute().as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=10, check_same_thread=False, factory=GuardedConnection)
+        connection.row_factory = sqlite3.Row
+        return connection
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(self._open()) as con, con:
+        if not self._keep_writer_open:
+            with closing(self._open()) as con, con:
+                yield con
+            return
+        con = getattr(self._read_local, "rw_conn", None)
+        if con is None or getattr(self._read_local, "rw_gen", -1) != self._read_generation:
+            con = self._open(shared=True)
+            with self._read_lock:
+                self._read_connections.append(con)
+                self._read_local.rw_conn = con
+                self._read_local.rw_gen = self._read_generation
+        with con:
             yield con
+
+    @contextmanager
+    def _connect_readonly(self) -> Iterator[sqlite3.Connection]:
+        if not self._keep_writer_open:
+            with closing(self._open_readonly()) as con:
+                yield con
+            return
+        con = getattr(self._read_local, "ro_conn", None)
+        if con is None or getattr(self._read_local, "ro_gen", -1) != self._read_generation:
+            con = self._open_readonly()
+            with self._read_lock:
+                self._read_connections.append(con)
+                self._read_local.ro_conn = con
+                self._read_local.ro_gen = self._read_generation
+                self._read_local.attached_history = None
+        try:
+            yield con
+        finally:
+            if con.in_transaction:
+                con.rollback()
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -87,6 +128,15 @@ class PodcastStore:
             if self._writer is not None:
                 self._writer.close()
                 self._writer = None
+        with self._read_lock:
+            for con in self._read_connections:
+                with suppress(Exception):
+                    con.close()
+            self._read_connections.clear()
+            self._read_generation += 1
+        self._read_local.rw_conn = None
+        self._read_local.ro_conn = None
+        self._read_local.attached_history = None
 
     @staticmethod
     def _ensure_subscription_columns(con: sqlite3.Connection) -> None:
@@ -184,6 +234,9 @@ class PodcastStore:
                             WHERE {_UNREAD}""")
             con.execute(f"""CREATE INDEX IF NOT EXISTS podcast_episode_retained_audio
                             ON episodes(id) WHERE {_RETAINED_AUDIO}""")
+            con.execute("""CREATE INDEX IF NOT EXISTS podcast_episode_with_transcript
+                           ON episodes(published_at DESC, discovered_at DESC, id DESC, subscription_id, transcript_id)
+                           WHERE transcript_id<>''""")
             # Playback now streams. Retire old audio-only requests without
             # turning them into new transcription/provider attempts.
             con.execute("UPDATE episodes SET status='completed',download_only=0,error='' WHERE download_only=1")
@@ -630,9 +683,7 @@ class PodcastStore:
     ) -> dict[str, Any]:
         if not self.path.is_file():
             return {"items": [], "total": 0}
-        uri = self.path.absolute().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as con:
-            con.row_factory = sqlite3.Row
+        with self._connect_readonly() as con:
             conditions = []
             params: dict[str, Any] = {"limit": limit, "offset": offset}
             if subscription_id is not None:
@@ -645,9 +696,18 @@ class PodcastStore:
                 # Return one boolean per title instead of re-encoding each folded
                 # title for SQLite. The search string never enters SQL or a log.
                 needle = title_key(query)
-                con.create_function(
-                    "podcast_title_matches", 1, lambda title: needle in title_key(title), deterministic=True
-                )
+                if needle.isascii():
+
+                    def _match_title(title: str) -> bool:
+                        if title.isascii():
+                            return needle in title.lower()
+                        return needle in title_key(title)
+                else:
+
+                    def _match_title(title: str) -> bool:
+                        return needle in title_key(title)
+
+                con.create_function("podcast_title_matches", 1, _match_title, deterministic=True)
                 conditions.append("""(e.subscription_id IN (
                     SELECT id FROM subscriptions WHERE podcast_title_matches(title)
                 ) OR podcast_title_matches(e.title))""")
@@ -659,7 +719,16 @@ class PodcastStore:
                 history = database._DB_PATH
                 if not history.is_file():
                     return {"items": [], "total": 0}
-                con.execute("ATTACH DATABASE ? AS history", (history.absolute().as_uri() + "?mode=ro",))
+                history_uri = history.absolute().as_uri() + "?mode=ro"
+                if self._keep_writer_open:
+                    attached = getattr(self._read_local, "attached_history", None)
+                    if attached != history_uri:
+                        if attached is not None:
+                            con.execute("DETACH DATABASE history")
+                        con.execute("ATTACH DATABASE ? AS history", (history_uri,))
+                        self._read_local.attached_history = history_uri
+                else:
+                    con.execute("ATTACH DATABASE ? AS history", (history_uri,))
                 conditions.append("""e.transcript_id<>'' AND EXISTS (
                     SELECT 1 FROM history.transcripts t WHERE t.id=e.transcript_id
                     AND t.type='file' AND t.status='completed' AND t.step IS NOT 'Deleting'
