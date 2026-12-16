@@ -6,10 +6,15 @@ export type { AppLocale, TranslationValues } from "@/i18n/types";
 
 export const LANGUAGE_STORAGE_KEY = "scriber-ui-locale";
 
+export type LocaleCatalogScope = "full" | "shell";
+
 type TranslationCatalog = Readonly<Record<string, string>>;
 
 let germanTranslations: TranslationCatalog | undefined;
+let loadedGermanCatalogScope: LocaleCatalogScope | null = null;
 let germanTranslationsPromise: Promise<void> | null = null;
+let germanTranslationsPromiseScope: LocaleCatalogScope | null = null;
+let preferredCatalogScope: LocaleCatalogScope = "full";
 
 const LOCALE_TAGS: Record<AppLocale, string> = {
   de: "de-DE",
@@ -78,24 +83,50 @@ function preferredLocale(): AppLocale {
 
 let currentLocale: AppLocale = preferredLocale();
 
-function loadLocaleCatalog(locale: AppLocale): Promise<void> {
-  if (locale !== "de" || germanTranslations) return Promise.resolve();
-  germanTranslationsPromise ??= import("@/i18n/translations/de")
-    .then((module) => {
-      germanTranslations = module.germanTranslations;
-    })
-    .finally(() => {
+function hasGermanCatalog(scope: LocaleCatalogScope): boolean {
+  if (!germanTranslations) return false;
+  return scope === "shell" || loadedGermanCatalogScope === "full";
+}
+
+function loadLocaleCatalog(locale: AppLocale, scope: LocaleCatalogScope = preferredCatalogScope): Promise<void> {
+  if (locale !== "de" || hasGermanCatalog(scope)) return Promise.resolve();
+  if (
+    germanTranslationsPromise &&
+    (germanTranslationsPromiseScope === "full" || germanTranslationsPromiseScope === scope)
+  ) {
+    return germanTranslationsPromise;
+  }
+  const importPromise =
+    scope === "shell"
+      ? import("@/i18n/translations/de/shell").then((module) => {
+          if (loadedGermanCatalogScope !== "full") {
+            germanTranslations = module.shellGermanTranslations;
+            loadedGermanCatalogScope = "shell";
+          }
+        })
+      : import("@/i18n/translations/de").then((module) => {
+          germanTranslations = module.germanTranslations;
+          loadedGermanCatalogScope = "full";
+        });
+  germanTranslationsPromiseScope = scope;
+  const wrapped = importPromise.finally(() => {
+    if (germanTranslationsPromise === wrapped) {
       germanTranslationsPromise = null;
-    });
-  return germanTranslationsPromise;
+      germanTranslationsPromiseScope = null;
+    }
+  });
+  germanTranslationsPromise = wrapped;
+  return wrapped;
 }
 
 // The app bootstrap awaits this for the initial locale. English starts
 // immediately; German keeps the static boot shell visible until its local
 // dictionary chunk is ready, avoiding both an English flash and a permanent
-// dictionary cost on the English startup path.
-export function initializeLocaleCatalog(): Promise<void> {
-  return loadLocaleCatalog(currentLocale);
+// dictionary cost on the English startup path. Auxiliary shell windows (tray
+// and overlay) pass scope="shell" to avoid loading the full main-app catalog.
+export function initializeLocaleCatalog(scope: LocaleCatalogScope = "full"): Promise<void> {
+  preferredCatalogScope = scope;
+  return loadLocaleCatalog(currentLocale, scope);
 }
 
 function interpolate(template: string, values?: TranslationValues): string {

@@ -16,6 +16,7 @@ import {
 import { componentTranslations } from "@/i18n/translations/de/components";
 import { coreTranslations } from "@/i18n/translations/de/core";
 import { germanTranslations } from "@/i18n/translations/de";
+import { shellGermanTranslations } from "@/i18n/translations/de/shell";
 import { meetingsTranslations } from "@/i18n/translations/de/meetings";
 import { settingsTranslations } from "@/i18n/translations/de/settings";
 import { transcriptionTranslations } from "@/i18n/translations/de/transcription";
@@ -216,6 +217,35 @@ test("all literal t calls have a German catalog entry", () => {
     }
   }
   assert.deepEqual(Array.from(missing).sort(), []);
+});
+
+test("shell German catalog covers overlay and tray surfaces without conflicting with full catalog", () => {
+  const sourceRoot = path.resolve(import.meta.dirname, "..");
+  const shellFiles = [
+    path.join(sourceRoot, "components/NativeRecordingOverlay.tsx"),
+    path.join(sourceRoot, "components/TrayPanel.tsx"),
+    path.join(sourceRoot, "components/RecordingVisualizer.tsx"),
+    path.join(sourceRoot, "components/ui/wave-physics-loader.tsx"),
+    path.join(sourceRoot, "lib/desktop-updates.ts"),
+    path.join(sourceRoot, "lib/live-mic-control.ts"),
+  ];
+  const missing = new Set<string>();
+  for (const file of shellFiles) {
+    const source = readFileSync(file, "utf8");
+    for (const key of literalTranslationKeys(source, file)) {
+      if (!Object.prototype.hasOwnProperty.call(shellGermanTranslations, key)) {
+        missing.add(key);
+      }
+    }
+  }
+  assert.deepEqual(Array.from(missing).sort(), []);
+  for (const [source, translated] of Object.entries(shellGermanTranslations)) {
+    assert.equal(
+      germanTranslations[source],
+      translated,
+      `Shell German translation disagrees with full catalog for ${source}`,
+    );
+  }
 });
 
 test("boot locale and runtime locale use the same storage key", () => {

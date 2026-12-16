@@ -5,31 +5,70 @@ const MAX_FORMATTERS = 32;
 const numbers = new Map<string, Intl.NumberFormat>();
 const dates = new Map<string, Intl.DateTimeFormat>();
 
+function encodeOptionValue(value: unknown): string | null {
+  if (value === undefined) return "";
+  const kind = typeof value;
+  if (kind === "string") return `s${(value as string).length}:${value as string}`;
+  if (kind === "boolean") return value ? "b1" : "b0";
+  if (kind === "number" && Number.isFinite(value as number)) return `n${String(value)}`;
+  return null;
+}
+
 function optionsKey(locale: string, options?: object): string | null {
-  if (options === undefined) return JSON.stringify([locale, {}]);
-  if (
-    options === null ||
-    (Object.getPrototypeOf(options) !== Object.prototype && Object.getPrototypeOf(options) !== null)
-  )
-    return null;
-  const entries = Object.entries(Object.getOwnPropertyDescriptors(options));
-  if (
-    entries.some(
-      ([, descriptor]) =>
-        !("value" in descriptor) ||
-        (descriptor.value !== undefined &&
-          typeof descriptor.value !== "string" &&
-          typeof descriptor.value !== "boolean" &&
-          !(typeof descriptor.value === "number" && Number.isFinite(descriptor.value))),
-    )
-  )
-    return null;
-  return JSON.stringify([
-    locale,
-    Object.fromEntries(
-      entries.sort(([a], [b]) => a.localeCompare(b)).map(([key, descriptor]) => [key, descriptor.value]),
-    ),
-  ]);
+  if (options === undefined) return `${locale.length}:${locale}`;
+  if (options === null) return null;
+  const proto = Object.getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) return null;
+
+  const keys = Object.getOwnPropertyNames(options);
+  const len = keys.length;
+  if (len === 0) return `${locale.length}:${locale}`;
+
+  if (len === 1) {
+    const k0 = keys[0];
+    const d0 = Object.getOwnPropertyDescriptor(options, k0);
+    if (!d0 || !("value" in d0)) return null;
+    const encoded = encodeOptionValue(d0.value);
+    if (encoded === null) return null;
+    return encoded === "" ? `${locale.length}:${locale}` : `${locale.length}:${locale}|${k0.length}:${k0}=${encoded}`;
+  }
+
+  if (len === 2) {
+    if (keys[0] > keys[1]) {
+      const tmp = keys[0];
+      keys[0] = keys[1];
+      keys[1] = tmp;
+    }
+  } else if (len === 3) {
+    if (keys[0] > keys[1]) {
+      const tmp = keys[0];
+      keys[0] = keys[1];
+      keys[1] = tmp;
+    }
+    if (keys[1] > keys[2]) {
+      const tmp = keys[1];
+      keys[1] = keys[2];
+      keys[2] = tmp;
+    }
+    if (keys[0] > keys[1]) {
+      const tmp = keys[0];
+      keys[0] = keys[1];
+      keys[1] = tmp;
+    }
+  } else {
+    keys.sort();
+  }
+
+  let out = `${locale.length}:${locale}`;
+  for (let i = 0; i < len; i += 1) {
+    const k = keys[i];
+    const descriptor = Object.getOwnPropertyDescriptor(options, k);
+    if (!descriptor || !("value" in descriptor)) return null;
+    const encoded = encodeOptionValue(descriptor.value);
+    if (encoded === null) return null;
+    if (encoded !== "") out += `|${k.length}:${k}=${encoded}`;
+  }
+  return out;
 }
 
 function cached<T>(cache: Map<string, T>, key: string | null, create: () => T): T {

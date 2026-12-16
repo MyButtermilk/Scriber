@@ -23,10 +23,12 @@ export function useTranscriptHighlights(
   root: RefObject<HTMLDivElement | null>,
   matches: readonly TranscriptMatch[],
   current: number,
+  blockCount = 0,
 ) {
   const paint = useRef<{ ranges: StaticRange[]; cursor: Range } | null>(null);
   const native =
-    matches.length > 320 &&
+    matches.length > 0 &&
+    (matches.length > 320 || blockCount >= 1000) &&
     typeof CSS !== "undefined" &&
     !!CSS.highlights &&
     typeof Highlight === "function" &&

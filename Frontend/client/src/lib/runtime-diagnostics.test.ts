@@ -83,3 +83,20 @@ test("the latest button activation replaces stale hotkey timings and valid hotke
   logs.push(entry({ meta: { activation_received_to_mic_ready_ms: 15, hotkey_received_to_mic_ready_ms: -1 } }));
   assert.equal(runtimeLatencySamples(logs)[0].durationMs, 15);
 });
+
+test("search text is computed lazily on first read and cached across repeated lookups", () => {
+  let metaReads = 0;
+  const context = {
+    workflow: "meetings",
+    get detail() {
+      metaReads += 1;
+      return "LazySecretDetail";
+    },
+  } as unknown as RuntimeLogEntry["context"];
+  const [indexed] = indexRuntimeLogs([entry(context, "meetings")]);
+  assert.equal(metaReads, 0, "indexing must not eagerly serialize context when search is unused");
+  assert.equal(indexed.search.includes("lazysecretdetail"), true);
+  assert.equal(metaReads, 1);
+  assert.equal(indexed.search.includes("lazysecretdetail"), true);
+  assert.equal(metaReads, 1, "cached search string must not re-serialize context");
+});

@@ -113,7 +113,18 @@ function logEntryKey(entry: RuntimeLogEntry, level: string) {
   ].join("\u001f");
 }
 
-export function indexRuntimeLogs(logs: readonly RuntimeLogEntry[]) {
+export interface IndexedLog {
+  readonly entry: RuntimeLogEntry;
+  readonly key: string;
+  readonly level: string;
+  readonly date: string;
+  readonly timestamp: number | null;
+  readonly sequence: number;
+  readonly workflow: DiagnosticWorkflow;
+  readonly search: string;
+}
+
+export function indexRuntimeLogs(logs: readonly RuntimeLogEntry[]): IndexedLog[] {
   // Occasional duplicate log lines need distinct keys. Keep other rows stable
   // when a refresh prepends items, a search filters the list or order changes.
   const occurrences = new Map<string, number>();
@@ -123,6 +134,7 @@ export function indexRuntimeLogs(logs: readonly RuntimeLogEntry[]) {
     const identity = logEntryKey(entry, level);
     const occurrence = occurrences.get(identity) || 0;
     occurrences.set(identity, occurrence + 1);
+    let cachedSearch: string | null = null;
     return {
       entry,
       key: occurrence ? identity + "\u001f" + occurrence : identity,
@@ -131,23 +143,28 @@ export function indexRuntimeLogs(logs: readonly RuntimeLogEntry[]) {
       timestamp: time?.getTime() ?? null,
       sequence: index,
       workflow: diagnosticWorkflow(entry),
-      search: [
-        entry.message,
-        entry.source,
-        entry.component,
-        entry.level,
-        level === entry.level ? "" : level,
-        entry.timestamp,
-        entry.timestampMs,
-        entry.context ? JSON.stringify(entry.context) : "",
-      ]
-        .join(" ")
-        .toLowerCase(),
+      // Compute and cache the normalized search text (including structured
+      // context JSON) only when an active search query inspects this row.
+      get search() {
+        if (cachedSearch === null) {
+          cachedSearch = [
+            entry.message,
+            entry.source,
+            entry.component,
+            entry.level,
+            level === entry.level ? "" : level,
+            entry.timestamp,
+            entry.timestampMs,
+            entry.context ? JSON.stringify(entry.context) : "",
+          ]
+            .join(" ")
+            .toLowerCase();
+        }
+        return cachedSearch;
+      },
     };
   });
 }
-
-export type IndexedLog = ReturnType<typeof indexRuntimeLogs>[number];
 
 export function workflowCounts(logs: readonly IndexedLog[]): Partial<Record<DiagnosticWorkflow, number>> {
   const counts: Partial<Record<DiagnosticWorkflow, number>> = { all: logs.length };

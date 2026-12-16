@@ -158,12 +158,12 @@ export default function DebugConsole() {
     const matchingLevels = new Set<string>(
       needle ? LEVELS.filter((level) => debugLevelLabel(level, t).toLowerCase().includes(needle)) : [],
     );
-    return orderedLogs.filter(({ key, workflow, entry, date, search, level }) => {
-      if (clearedLogKeys.has(key)) return false;
-      if (selectedWorkflow !== "all" && selectedWorkflow !== workflow) return false;
-      if (selectedSource !== "all" && selectedSource !== entry.source) return false;
-      if (dateFilter !== ALL_DATES_VALUE && (date || defaultDateFilter) !== dateFilter) return false;
-      return !needle || search.includes(needle) || matchingLevels.has(level);
+    return orderedLogs.filter((item) => {
+      if (clearedLogKeys.has(item.key)) return false;
+      if (selectedWorkflow !== "all" && selectedWorkflow !== item.workflow) return false;
+      if (selectedSource !== "all" && selectedSource !== item.entry.source) return false;
+      if (dateFilter !== ALL_DATES_VALUE && (item.date || defaultDateFilter) !== dateFilter) return false;
+      return !needle || matchingLevels.has(item.level) || item.search.includes(needle);
     });
   }, [orderedLogs, deferredQuery, selectedWorkflow, selectedSource, clearedLogKeys, dateFilter, defaultDateFilter, t]);
 

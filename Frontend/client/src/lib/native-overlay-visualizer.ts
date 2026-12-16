@@ -74,17 +74,43 @@ function smoothstep(start: number, end: number, value: number): number {
 }
 
 // The shape of the approach and release is fixed across all strands and frames.
-function waveSamples(count: number) {
-  return Array.from({ length: count }, (_, index) => {
+interface WaveSampleTable {
+  approachCount: number;
+  approachStep: number;
+  recedeStep: number;
+  recedeStartPosition: number;
+  amplitude: Float64Array;
+  spread: Float64Array;
+}
+
+function waveSamples(count: number): WaveSampleTable {
+  const amplitude = new Float64Array(count);
+  const spread = new Float64Array(count);
+  let approachCount = 0;
+  let recedeStartPosition = 0;
+  for (let index = 0; index < count; index++) {
     const progress = index / (count - 1);
     const approaching = progress <= ENERGY_WAVE_FOCUS;
     const position = approaching
       ? progress / ENERGY_WAVE_FOCUS
       : (progress - ENERGY_WAVE_FOCUS) / (1 - ENERGY_WAVE_FOCUS);
-    const spread = Math.pow(Math.max(0, Math.sin(Math.PI * position)), approaching ? 1.25 : 1.3);
-    const amplitude = approaching ? smoothstep(0, 0.1, position) * (1 - smoothstep(0.7, 1, position)) : spread;
-    return { approaching, position, amplitude, spread };
-  });
+    if (approaching) {
+      approachCount = index + 1;
+    } else if (index === approachCount) {
+      recedeStartPosition = position;
+    }
+    const s = Math.pow(Math.max(0, Math.sin(Math.PI * position)), approaching ? 1.25 : 1.3);
+    spread[index] = s;
+    amplitude[index] = approaching ? smoothstep(0, 0.1, position) * (1 - smoothstep(0.7, 1, position)) : s;
+  }
+  return {
+    approachCount,
+    approachStep: 1 / ((count - 1) * ENERGY_WAVE_FOCUS),
+    recedeStep: 1 / ((count - 1) * (1 - ENERGY_WAVE_FOCUS)),
+    recedeStartPosition,
+    amplitude,
+    spread,
+  };
 }
 const standardSamples = waveSamples(ENERGY_WAVE_SAMPLE_COUNT);
 
@@ -120,20 +146,45 @@ export function fillEnergyWaveYCoordinates(
   const strandPhase = strandOffset * 0.78;
   const amplitude = 0.7 + safeEnergy * safeHeight * 0.17;
   const fanScale = 0.8 + safeEnergy * safeHeight * 0.34;
-  for (let index = 0; index < safeSamples; index++) {
-    const sample = samples[index];
-    const x = sample.position;
-    let offset: number;
-    if (sample.approaching) {
-      const carrier = Math.sin(x * TAU * (2.15 + safeEnergy * 0.55) - safePhase + strandPhase * (1 - x * 0.65));
-      const helix = strandOffset * sample.spread * safeEnergy * safeHeight * 0.045;
-      offset = carrier * (amplitude * sample.amplitude) + helix;
-    } else {
-      const fan = strandOffset * sample.spread * fanScale;
-      const ripple = Math.sin(x * TAU * (1.15 + safeEnergy * 0.3) - safePhase * 0.55 + strandPhase);
-      offset = fan + ripple * sample.spread * (0.28 + safeEnergy * 0.9);
+  const halfHeight = safeHeight * 0.5;
+  const approachCount = samples.approachCount;
+  const sampleAmplitude = samples.amplitude;
+  const sampleSpread = samples.spread;
+
+  if (approachCount > 0) {
+    const helixScale = strandOffset * safeEnergy * safeHeight * 0.045;
+    const approachStartAngle = -safePhase + strandPhase;
+    const approachDelta = samples.approachStep * (TAU * (2.15 + safeEnergy * 0.55) - strandPhase * 0.65);
+    let sinAngle = Math.sin(approachStartAngle);
+    let cosAngle = Math.cos(approachStartAngle);
+    const sinStep = Math.sin(approachDelta);
+    const cosStep = Math.cos(approachDelta);
+    for (let index = 0; index < approachCount; index++) {
+      target[safeOffset + index] =
+        halfHeight + sinAngle * (amplitude * sampleAmplitude[index]) + sampleSpread[index] * helixScale;
+      const nextSin = sinAngle * cosStep + cosAngle * sinStep;
+      cosAngle = cosAngle * cosStep - sinAngle * sinStep;
+      sinAngle = nextSin;
     }
-    target[safeOffset + index] = safeHeight / 2 + offset;
+  }
+
+  if (approachCount < safeSamples) {
+    const fanBase = strandOffset * fanScale;
+    const rippleAmp = 0.28 + safeEnergy * 0.9;
+    const recedeFreq = TAU * (1.15 + safeEnergy * 0.3);
+    const recedeStartAngle = samples.recedeStartPosition * recedeFreq - safePhase * 0.55 + strandPhase;
+    const recedeDelta = samples.recedeStep * recedeFreq;
+    let sinAngle = Math.sin(recedeStartAngle);
+    let cosAngle = Math.cos(recedeStartAngle);
+    const sinStep = Math.sin(recedeDelta);
+    const cosStep = Math.cos(recedeDelta);
+    for (let index = approachCount; index < safeSamples; index++) {
+      const s = sampleSpread[index];
+      target[safeOffset + index] = halfHeight + s * (fanBase + sinAngle * rippleAmp);
+      const nextSin = sinAngle * cosStep + cosAngle * sinStep;
+      cosAngle = cosAngle * cosStep - sinAngle * sinStep;
+      sinAngle = nextSin;
+    }
   }
 }
 

@@ -2,7 +2,7 @@ import { act, render, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useSharedWebSocket, useWebSocketContext, WebSocketProvider } from "./WebSocketContext";
+import { useSharedWebSocket, useSocketConnected, useWebSocketContext, WebSocketProvider } from "./WebSocketContext";
 
 const backend = vi.hoisted(() => ({ token: "", required: false, ready: vi.fn(async () => {}) }));
 vi.mock("@/lib/backend", () => ({
@@ -236,5 +236,34 @@ describe("shared backend connection", () => {
     unmount();
     act(() => vi.advanceTimersByTime(60000));
     expect(Socket.instances).toHaveLength(4);
+  });
+
+  it("useSocketConnected ignores reconnectCount retries and only rerenders when connectivity flips", () => {
+    const renders = vi.fn();
+    function ConnectionBadge() {
+      const connected = useSocketConnected();
+      renders(connected);
+      return null;
+    }
+    const view = render(
+      <WebSocketProvider>
+        <ConnectionBadge />
+      </WebSocketProvider>,
+    );
+    expect(renders.mock.calls).toEqual([[false]]);
+    act(() => Socket.instances[0].open());
+    expect(renders.mock.calls).toEqual([[false], [true]]);
+    act(() => Socket.instances[0].close());
+    expect(renders.mock.calls).toEqual([[false], [true], [false]]);
+    renders.mockClear();
+    for (let attempt = 1; attempt <= 20; attempt++) {
+      act(() => vi.advanceTimersByTime(30_000));
+      act(() => Socket.instances[attempt].close());
+    }
+    expect(renders).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(30_000));
+    act(() => Socket.instances[21].open());
+    expect(renders.mock.calls).toEqual([[true]]);
+    view.unmount();
   });
 });

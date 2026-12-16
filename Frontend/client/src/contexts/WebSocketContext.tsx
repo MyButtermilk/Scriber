@@ -454,6 +454,10 @@ function useSocketConnection() {
   return context;
 }
 
+export function useSocketConnected(): boolean {
+  return useSocketConnection().isConnected;
+}
+
 export function useWebSocketContext(): WebSocketContextValue {
   const connection = useSocketConnection();
   const reconnectCount = useContext(ReconnectCountContext);

@@ -43,6 +43,7 @@ import {
   PODCAST_EPISODES_KEY,
   PODCAST_LIBRARY_KEY,
   isPodcastIdentifier,
+  type PodcastEpisode,
   type PodcastEpisodePage,
   type PodcastEpisodeView,
   type PodcastLibrary,
@@ -311,6 +312,65 @@ export default function Podcasts() {
     // returning to this page while the first request is still in flight.
     if (!queryClient.isMutating(podcastChanges)) mutation.mutate(input, options);
   }
+  const rowContextRef = useRef({ offset, view, search, playingId, change });
+  rowContextRef.current = { offset, view, search, playingId, change };
+
+  const handleEpisodeListen = useCallback(
+    (episode: PodcastEpisode, owner: string, index: number) => {
+      selectionRevision.current++;
+      setSelectedId(owner);
+      const { offset: currentOffset, view: currentView, search: currentSearch } = rowContextRef.current;
+      listen({
+        episode,
+        subscription: owner,
+        page: { offset: currentOffset, view: currentView, search: currentSearch },
+        index,
+      });
+    },
+    [listen],
+  );
+
+  const handleEpisodeOpen = useCallback(
+    (event: React.MouseEvent<HTMLAnchorElement>, episodeId: string, owner: string) => {
+      const { offset: currentOffset, view: currentView, search: currentSearch } = rowContextRef.current;
+      rememberEpisodeLink(event, queryClient, {
+        subscription: owner,
+        offset: currentOffset,
+        view: currentView,
+        search: currentSearch,
+        id: episodeId,
+      });
+    },
+    [queryClient],
+  );
+
+  const handleEpisodeQueue = useCallback((episodeId: string) => {
+    rowContextRef.current.change({
+      method: "POST",
+      path: `/api/podcasts/episodes/${episodeId}/queue`,
+      action: "queue",
+      episodeId,
+    });
+  }, []);
+
+  const handleEpisodeRemove = useCallback(
+    (episodeId: string) => {
+      if (rowContextRef.current.playingId === episodeId) setPlayer(null);
+      rowContextRef.current.change({ method: "DELETE", path: `/api/podcasts/episodes/${episodeId}/audio` });
+    },
+    [setPlayer],
+  );
+
+  const handleEpisodeMark = useCallback(
+    (episode: PodcastEpisode) => {
+      mark({
+        id: episode.id,
+        body: episode.isUnread ? { read: true } : { read: false, played: false },
+      });
+    },
+    [mark],
+  );
+
   function subscribe(
     feedUrl: string,
     autoProcess: boolean,
@@ -535,44 +595,19 @@ export default function Podcasts() {
                   <Fragment key={episode.id}>
                     <PodcastEpisodeRow
                       episode={episode}
+                      owner={owner}
+                      index={index}
                       showTitle={search ? subscriptionsById.get(owner)?.title : undefined}
                       hasSavedTranscript={search?.filter === "transcript"}
                       isNew={episode.isNew || newThisVisit.has(episode.id)}
                       active={playingId === episode.id}
                       pending={pending}
                       marking={marking}
-                      onListen={() => {
-                        selectionRevision.current++;
-                        setSelectedId(owner);
-                        listen({ episode, subscription: owner, page: { offset, view, search }, index });
-                      }}
-                      onOpen={(event) =>
-                        rememberEpisodeLink(event, queryClient, {
-                          subscription: owner,
-                          offset,
-                          view,
-                          search,
-                          id: episode.id,
-                        })
-                      }
-                      onQueue={() =>
-                        change({
-                          method: "POST",
-                          path: `/api/podcasts/episodes/${episode.id}/queue`,
-                          action: "queue",
-                          episodeId: episode.id,
-                        })
-                      }
-                      onRemove={() => {
-                        if (playingId === episode.id) setPlayer(null);
-                        change({ method: "DELETE", path: `/api/podcasts/episodes/${episode.id}/audio` });
-                      }}
-                      onMark={() =>
-                        mark({
-                          id: episode.id,
-                          body: episode.isUnread ? { read: true } : { read: false, played: false },
-                        })
-                      }
+                      onListen={handleEpisodeListen}
+                      onOpen={handleEpisodeOpen}
+                      onQueue={handleEpisodeQueue}
+                      onRemove={handleEpisodeRemove}
+                      onMark={handleEpisodeMark}
                     />
                     {mutation.error &&
                       mutation.variables?.episodeId === episode.id &&

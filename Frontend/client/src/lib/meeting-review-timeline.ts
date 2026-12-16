@@ -63,13 +63,14 @@ interface PlaybackInterval {
  * Original order breaks exact ties, just like the one-shot linear lookup.
  */
 export function createReviewPlaybackLookup(segments: readonly PlaybackSegment[]): (atMs: number) => string | null {
-  const ordered = segments
-    .map((segment, order) => ({ segment, order }))
-    .filter(
-      ({ segment }) =>
-        Number.isFinite(segment.startMs) && Number.isFinite(segment.endMs) && segment.endMs > segment.startMs,
-    )
-    .sort((a, b) => a.segment.startMs - b.segment.startMs || a.order - b.order);
+  const ordered: Array<{ segment: PlaybackSegment; order: number }> = [];
+  for (let order = 0; order < segments.length; order += 1) {
+    const segment = segments[order];
+    if (Number.isFinite(segment.startMs) && Number.isFinite(segment.endMs) && segment.endMs > segment.startMs) {
+      ordered.push({ segment, order });
+    }
+  }
+  ordered.sort((a, b) => a.segment.startMs - b.segment.startMs || a.order - b.order);
 
   function build(low: number, high: number): PlaybackInterval | null {
     if (low >= high) return null;
@@ -77,11 +78,17 @@ export function createReviewPlaybackLookup(segments: readonly PlaybackSegment[])
     const left = build(low, middle);
     const right = build(middle + 1, high);
     const entry = ordered[middle];
+    const leftMax = left !== null ? left.maxEndMs : -Infinity;
+    const rightMax = right !== null ? right.maxEndMs : -Infinity;
+    let maxEndMs = entry.segment.endMs;
+    if (leftMax > maxEndMs) maxEndMs = leftMax;
+    if (rightMax > maxEndMs) maxEndMs = rightMax;
     return {
-      ...entry,
+      segment: entry.segment,
+      order: entry.order,
       left,
       right,
-      maxEndMs: Math.max(entry.segment.endMs, left?.maxEndMs ?? -Infinity, right?.maxEndMs ?? -Infinity),
+      maxEndMs,
     };
   }
   const root = build(0, ordered.length);
@@ -111,26 +118,48 @@ export function createReviewPlaybackLookup(segments: readonly PlaybackSegment[])
   };
 }
 
+// Only Turkic (tr, az) and Lithuanian (lt) locales diverge from Unicode's
+// default toLowerCase() mapping in SpecialCasing.txt. For all other locales
+// (including de-DE and en-US), toLowerCase() is identical and avoids per-string
+// ICU locale dispatch.
+const LOCALE_SENSITIVE_LOWER_RE = /^(?:tr|az|lt)(?:[-_]|$)/i;
+
 /** Query snapshots are immutable. Reuse casing work until a segment or the locale changes. */
 export function createReviewFilter(locale: string) {
   const values = new WeakMap<ReviewTimelineSegment, { text: string; label: string }>();
+  const localeSensitive = LOCALE_SENSITIVE_LOWER_RE.test(locale);
+  const toLower = localeSensitive
+    ? (value: string) => value.toLocaleLowerCase(locale)
+    : (value: string) => value.toLowerCase();
   return <T extends ReviewTimelineSegment>(segments: T[], search: ReviewSearch): T[] => {
-    const query = search.query.trim().toLocaleLowerCase(locale);
+    const trimmed = search.query.trim();
+    const query = trimmed ? toLower(trimmed) : "";
     const { speakerId, fromMs, toMs } = search;
     if (!query && !speakerId && fromMs == null && toMs == null) return segments;
 
-    return segments.filter((segment) => {
-      if (speakerId && segment.speakerId !== speakerId) return false;
-      if (fromMs != null && !(segment.endMs > fromMs)) return false;
-      if (toMs != null && !(segment.startMs < toMs)) return false;
-      if (!query) return true;
+    const result: T[] = [];
+    const hasSpeaker = Boolean(speakerId);
+    const hasFrom = fromMs != null;
+    const hasTo = toMs != null;
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i];
+      if (hasSpeaker && segment.speakerId !== speakerId) continue;
+      if (hasFrom && !(segment.endMs > fromMs!)) continue;
+      if (hasTo && !(segment.startMs < toMs!)) continue;
+      if (!query) {
+        result.push(segment);
+        continue;
+      }
       let value = values.get(segment);
-      if (!value) {
-        value = { text: segment.text.toLocaleLowerCase(locale), label: segment.label.toLocaleLowerCase(locale) };
+      if (value === undefined) {
+        value = { text: toLower(segment.text), label: toLower(segment.label) };
         values.set(segment, value);
       }
-      return value.text.includes(query) || value.label.includes(query);
-    });
+      if (value.text.includes(query) || value.label.includes(query)) {
+        result.push(segment);
+      }
+    }
+    return result;
   };
 }
 
