@@ -119,11 +119,20 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str, *, fast: bool) -> 
     injector.Config.FAST_CLIPBOARD_PASTE = fast
     before = _seed_clipboard() if fast else {}
     guard = DictationInsertion(None)
+    # Each delivery must change the field. Reusing the previous pass's text
+    # could satisfy the value check before the browser applied the paste.
+    await cdp.evaluate(
+        f"""(() => {{
+          const el = document.getElementById('{field}');
+          if (el.isContentEditable) el.textContent = 'replace';
+          else el.value = 'replace';
+        }})()"""
+    )
     target = await _select(cdp, pid, field)
     assert target.focus_handle
     guard.bind_stop(target)
     markers: list[str] = []
-    await cdp.evaluate("window.firstEdit = window.lastEdit = window.pastes = 0")
+    await cdp.evaluate("window.firstEdit = window.lastEdit = window.pastes = window.edits = 0")
     ready_ms = time.time_ns() / 1e6
     delivered = await injector.inject_text_once_async(
         text, target_guard=guard, injection_method="auto", on_injection_marker=markers.append
@@ -156,9 +165,15 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str, *, fast: bool) -> 
             break
         await asyncio.sleep(0.05)
     else:
-        raise AssertionError(f"Native delivery did not replace the selection in {field}")
+        counts = await cdp.evaluate("[window.pastes, window.edits, window.submits]")
+        raise AssertionError(
+            f"Native delivery failed in {field} ({fast=}, length={len(value)}, "
+            f"unchanged={value == 'replace'}, stale={value == 'Earlier copy'}, paste/input/submit={counts})"
+        )
     assert await cdp.evaluate("window.submits === 0")
     assert await cdp.evaluate("window.pastes") == int(fast)
+    if fast:
+        assert await cdp.evaluate("window.edits") == 1
     first, last = await cdp.evaluate("[window.firstEdit, window.lastEdit]")
     assert 0 < first <= last
     print("Verified exact editor text without submit:", field, "single paste" if fast else "direct")
@@ -192,6 +207,7 @@ async def main() -> None:
             await cdp.evaluate(
                 """window.pastes = 0; window.submits = 0;
                    document.addEventListener('input', () => {
+                     window.edits++;
                      window.lastEdit = performance.timeOrigin + performance.now();
                      if (!window.firstEdit) window.firstEdit = window.lastEdit;
                    }, true);

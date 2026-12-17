@@ -97,8 +97,11 @@ Source tests do not establish an installed-app target matrix by themselves.
 
 The Windows real-browser job runs `scripts/smoke_chromium_dictation.py` in
 its own disposable profile. It checks delayed clipboard access with synthetic
-text, then verifies the resulting text inside a real input, textarea and
-editable chat surface. It reports the time from ready text to first and last
+text, then verifies both direct insertion and the opt-in paste inside a real
+input, textarea and editable chat surface. Each paste must replace a fresh
+selection with one paste and one input event, without pressing Enter. Read
+back the original Unicode text and DIB from Windows after clearing the local
+snapshot cache. It reports the time from ready text to first and last
 DOM input events separately from dispatcher completion. These measurements
 exclude the provider and do not measure screen paint. The command refuses to
 run on a personal workstation.
