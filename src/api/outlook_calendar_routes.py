@@ -27,6 +27,7 @@ from loguru import logger
 
 from src.api.app_keys import APP_HTTP_SESSION
 from src.core.rest_contracts import REST_API_VERSION
+from src.runtime.cancellation import to_thread_cancellation_barrier
 
 _CONNECTED_PAGE = "<h1>Outlook connected</h1><p>You can close this window and return to Scriber.</p>"
 _CONNECTED_WITH_SYNC_WARNING_PAGE = (
@@ -128,7 +129,7 @@ async def callback(request: web.Request) -> web.Response:
 
     calendar = _calendar(request)
     if request.query.get("error"):
-        calendar.cancel_connect(request.query.get("state", ""))
+        await to_thread_cancellation_barrier(calendar.cancel_connect, request.query.get("state", ""))
         return _html(_CANCELED_PAGE, status=400)
 
     try:
@@ -142,7 +143,7 @@ async def callback(request: web.Request) -> web.Response:
     try:
         await calendar.sync(request.app[APP_HTTP_SESSION])
     except Exception as sync_exc:
-        calendar.record_sync_error(type(sync_exc).__name__)
+        await to_thread_cancellation_barrier(calendar.record_sync_error, type(sync_exc).__name__)
         logger.warning(
             "Initial Outlook calendar sync failed after successful authorization: {}",
             type(sync_exc).__name__,
@@ -158,14 +159,14 @@ async def sync(request: web.Request) -> web.Response:
         current = await calendar.status()
         return web.json_response({"apiVersion": REST_API_VERSION, "changed": changed, **current})
     except ValueError as exc:
-        calendar.record_sync_error(type(exc).__name__)
+        await to_thread_cancellation_barrier(calendar.record_sync_error, type(exc).__name__)
         return web.json_response({"message": str(exc)}, status=409)
     except TimeoutError:
-        calendar.record_sync_error("TimeoutError")
+        await to_thread_cancellation_barrier(calendar.record_sync_error, "TimeoutError")
         return web.json_response({"message": _SYNC_TIMEOUT_MESSAGE}, status=504)
     except Exception as exc:
         error_type = type(exc).__name__
-        calendar.record_sync_error(error_type)
+        await to_thread_cancellation_barrier(calendar.record_sync_error, error_type)
         logger.warning("Manual Outlook calendar sync failed: {}", error_type)
         return web.json_response({"message": _SYNC_FAILED_MESSAGE}, status=502)
 

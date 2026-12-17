@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from aiohttp import ClientSession
 
 from src import database as db
+from src.runtime.cancellation import to_thread_cancellation_barrier
 
 AUTHORITY = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 GRAPH_DELTA = "https://graph.microsoft.com/v1.0/me/calendarView/delta"
@@ -365,16 +366,7 @@ class OutlookCalendarService:
                 # commits, so event reads cannot expose old attendees under the
                 # newly stored Windows credential.
                 try:
-                    with db._get_connection() as conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        conn.execute("DELETE FROM outlook_calendar_events")
-                        conn.execute(
-                            """UPDATE outlook_calendar_state SET delta_link='',window_start='',
-                               window_end='',last_sync_at='',last_error='',account_json='{}',
-                               calendars_json='[]',selected_calendar_id=''
-                               WHERE id=1"""
-                        )
-                        conn.commit()
+                    await to_thread_cancellation_barrier(self._reset_local_calendar_state)
                 except Exception:
                     self._access_token = ""
                     self._access_token_expires_at = 0.0
@@ -387,6 +379,19 @@ class OutlookCalendarService:
                     raise
         finally:
             self._remove_pending_state(state, force=True)
+
+    @staticmethod
+    def _reset_local_calendar_state() -> None:
+        with db._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM outlook_calendar_events")
+            conn.execute(
+                """UPDATE outlook_calendar_state SET delta_link='',window_start='',
+                   window_end='',last_sync_at='',last_error='',account_json='{}',
+                   calendars_json='[]',selected_calendar_id=''
+                   WHERE id=1"""
+            )
+            conn.commit()
 
     def cancel_connect(self, state: str) -> None:
         if state and self._remove_pending_state(state):
@@ -427,10 +432,10 @@ class OutlookCalendarService:
             )
         )
 
-    def _reauthorization_required(self) -> OutlookReauthorizationRequired:
+    async def _reauthorization_required(self) -> OutlookReauthorizationRequired:
         self._access_token = ""
         self._access_token_expires_at = 0.0
-        self.record_sync_error(REAUTHORIZATION_REQUIRED_ERROR)
+        await to_thread_cancellation_barrier(self.record_sync_error, REAUTHORIZATION_REQUIRED_ERROR)
         return OutlookReauthorizationRequired()
 
     async def acquire_access_token(self) -> str:
@@ -444,7 +449,7 @@ class OutlookCalendarService:
         )
         if not response.get("success"):
             if self._token_failure_requires_reauthorization(response):
-                raise self._reauthorization_required()
+                raise await self._reauthorization_required()
             raise ValueError(str(response.get("fallbackReason") or "Outlook token refresh failed."))
         return self._remember_access_token(response.get("payload", {}))
 
@@ -604,77 +609,37 @@ class OutlookCalendarService:
                 url = str(payload.get("@odata.nextLink") or "")
         return changes, snapshots, calendar_catalog
 
-    async def _sync_with_token(
-        self,
-        session: ClientSession,
-        token: str,
+    @staticmethod
+    def _read_sync_state() -> tuple[str, str, str]:
+        row = (
+            db._get_connection()
+            .execute("SELECT window_end, delta_link, selected_calendar_id FROM outlook_calendar_state WHERE id=1")
+            .fetchone()
+        )
+        if row is None:
+            return "", "", ""
+        return (
+            str(row["window_end"] or ""),
+            str(row["delta_link"] or ""),
+            str(row["selected_calendar_id"] or ""),
+        )
+
+    @staticmethod
+    def _commit_sync_changes(
         *,
-        force_reseed: bool = False,
+        changes: list[tuple[str, str, dict[str, Any]]],
+        reseeding: bool,
+        snapshot_ids: set[str],
+        additional_snapshots: dict[str, set[str]],
+        delta_link: str,
+        start: datetime,
+        end: datetime,
+        now: datetime,
+        account: dict[str, Any] | None,
+        calendar_catalog: list[dict[str, Any]],
+        selected_calendar_id: str,
     ) -> int:
-        row = db._get_connection().execute("SELECT * FROM outlook_calendar_state WHERE id=1").fetchone()
-        now = datetime.now(UTC)
-        start, end = now - timedelta(days=1), now + timedelta(days=30)
-        reseeding = force_reseed or _delta_window_needs_reseed(str(row["window_end"] or ""), now)
-        url = "" if reseeding else str(row["delta_link"] or "")
-        if not url:
-            url = (
-                GRAPH_DELTA
-                + "?"
-                + urlencode(
-                    {
-                        "startDateTime": start.isoformat(),
-                        "endDateTime": end.isoformat(),
-                    }
-                )
-            )
-
-        account_response = await self._graph_json(
-            session,
-            GRAPH_ME + "?" + urlencode({"$select": "id,displayName,mail,userPrincipalName"}),
-            token,
-        )
-        account = self._account_payload(account_response)
-
-        # Stage every page before mutating SQLite. A timeout on page N must not
-        # leave a partly refreshed attendee list or advance the delta cursor.
         changed = 0
-        delta_link = ""
-        snapshot_ids: set[str] = set()
-        changes: list[tuple[str, str, dict[str, Any]]] = []
-        visited_urls: set[str] = set()
-        while url:
-            if url in visited_urls or len(visited_urls) >= 100:
-                raise ValueError("Microsoft Graph calendar pagination did not terminate.")
-            visited_urls.add(url)
-            payload = await self._graph_json(session, url, token, delta_request=True)
-            values = payload.get("value", [])
-            if not isinstance(values, list):
-                raise ValueError("Microsoft Graph calendar payload is invalid.")
-            for event in values:
-                if isinstance(event, dict) and event.get("id"):
-                    changes.append((str(event["id"]), "", event))
-                    if "@removed" not in event:
-                        snapshot_ids.add(str(event["id"]))
-            url = str(payload.get("@odata.nextLink") or "")
-            delta_link = str(payload.get("@odata.deltaLink") or delta_link)
-
-        if not delta_link or len(delta_link) > 16_384:
-            raise ValueError("Microsoft Graph calendar sync did not return a delta cursor.")
-        self._validate_graph_url(delta_link)
-
-        additional_changes, additional_snapshots, calendar_catalog = await self._additional_calendar_events(
-            session, token, start, end
-        )
-        changes.extend(additional_changes)
-
-        selected_calendar_id = str(row["selected_calendar_id"] or "")
-        available_calendar_ids = {calendar["id"] for calendar in calendar_catalog}
-        if selected_calendar_id not in available_calendar_ids:
-            selected_calendar_id = next(
-                (calendar["id"] for calendar in calendar_catalog if calendar["isDefault"]),
-                calendar_catalog[0]["id"] if calendar_catalog else "",
-            )
-
         with db._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for event_id, calendar_id, event in changes:
@@ -767,6 +732,93 @@ class OutlookCalendarService:
             conn.commit()
         return changed
 
+    async def _sync_with_token(
+        self,
+        session: ClientSession,
+        token: str,
+        *,
+        force_reseed: bool = False,
+    ) -> int:
+        window_end, saved_delta_link, saved_selected_calendar_id = await asyncio.to_thread(self._read_sync_state)
+        now = datetime.now(UTC)
+        start, end = now - timedelta(days=1), now + timedelta(days=30)
+        reseeding = force_reseed or _delta_window_needs_reseed(window_end, now)
+        url = "" if reseeding else saved_delta_link
+        if not url:
+            url = (
+                GRAPH_DELTA
+                + "?"
+                + urlencode(
+                    {
+                        "startDateTime": start.isoformat(),
+                        "endDateTime": end.isoformat(),
+                    }
+                )
+            )
+
+        account_response = await self._graph_json(
+            session,
+            GRAPH_ME + "?" + urlencode({"$select": "id,displayName,mail,userPrincipalName"}),
+            token,
+        )
+        account = self._account_payload(account_response)
+
+        # Stage every page before mutating SQLite. A timeout on page N must not
+        # leave a partly refreshed attendee list or advance the delta cursor.
+        delta_link = ""
+        snapshot_ids: set[str] = set()
+        changes: list[tuple[str, str, dict[str, Any]]] = []
+        visited_urls: set[str] = set()
+        while url:
+            if url in visited_urls or len(visited_urls) >= 100:
+                raise ValueError("Microsoft Graph calendar pagination did not terminate.")
+            visited_urls.add(url)
+            payload = await self._graph_json(session, url, token, delta_request=True)
+            values = payload.get("value", [])
+            if not isinstance(values, list):
+                raise ValueError("Microsoft Graph calendar payload is invalid.")
+            for event in values:
+                if isinstance(event, dict) and event.get("id"):
+                    changes.append((str(event["id"]), "", event))
+                    if "@removed" not in event:
+                        snapshot_ids.add(str(event["id"]))
+            url = str(payload.get("@odata.nextLink") or "")
+            delta_link = str(payload.get("@odata.deltaLink") or delta_link)
+
+        if not delta_link or len(delta_link) > 16_384:
+            raise ValueError("Microsoft Graph calendar sync did not return a delta cursor.")
+        self._validate_graph_url(delta_link)
+
+        additional_changes, additional_snapshots, calendar_catalog = await self._additional_calendar_events(
+            session, token, start, end
+        )
+        changes.extend(additional_changes)
+
+        selected_calendar_id = saved_selected_calendar_id
+        available_calendar_ids = {calendar["id"] for calendar in calendar_catalog}
+        if selected_calendar_id not in available_calendar_ids:
+            selected_calendar_id = next(
+                (calendar["id"] for calendar in calendar_catalog if calendar["isDefault"]),
+                calendar_catalog[0]["id"] if calendar_catalog else "",
+            )
+
+        return int(
+            await to_thread_cancellation_barrier(
+                self._commit_sync_changes,
+                changes=changes,
+                reseeding=reseeding,
+                snapshot_ids=snapshot_ids,
+                additional_snapshots=additional_snapshots,
+                delta_link=delta_link,
+                start=start,
+                end=end,
+                now=now,
+                account=account,
+                calendar_catalog=calendar_catalog,
+                selected_calendar_id=selected_calendar_id,
+            )
+        )
+
     async def sync(self, session: ClientSession) -> int:
         # Bound the entire operation as well as each aiohttp request. A long
         # pagination chain must not monopolize the mutation lane indefinitely
@@ -782,7 +834,7 @@ class OutlookCalendarService:
                         return await self._sync_with_token(session, token, force_reseed=force_reseed)
                     except _GraphUnauthorized as exc:
                         if retried_unauthorized:
-                            raise self._reauthorization_required() from exc
+                            raise await self._reauthorization_required() from exc
                         retried_unauthorized = True
                         self._access_token = ""
                         self._access_token_expires_at = 0.0
@@ -805,34 +857,29 @@ class OutlookCalendarService:
             with self._pending_lock:
                 self._pending.clear()
                 self._claimed_pending.clear()
-            with db._get_connection() as conn:
-                conn.execute("DELETE FROM outlook_calendar_events")
-                conn.execute(
-                    """UPDATE outlook_calendar_state SET delta_link='',window_start='',
-                       window_end='',last_sync_at='',last_error='',account_json='{}',
-                       calendars_json='[]',selected_calendar_id=''
-                       WHERE id=1"""
-                )
-                conn.commit()
+            await to_thread_cancellation_barrier(self._reset_local_calendar_state)
+
+    @classmethod
+    def _select_calendar_in_db(cls, normalized_id: str) -> None:
+        with db._get_connection() as conn:
+            state = conn.execute("SELECT calendars_json FROM outlook_calendar_state WHERE id=1").fetchone()
+            calendars = cls._load_json(state["calendars_json"], []) if state else []
+            if not isinstance(calendars, list) or not any(
+                isinstance(calendar, dict) and str(calendar.get("id") or "") == normalized_id for calendar in calendars
+            ):
+                raise ValueError("Choose an available Outlook calendar.")
+            conn.execute(
+                "UPDATE outlook_calendar_state SET selected_calendar_id=? WHERE id=1",
+                (normalized_id,),
+            )
+            conn.commit()
 
     async def select_calendar(self, calendar_id: str) -> None:
         normalized_id = str(calendar_id or "").strip()
         if not normalized_id or len(normalized_id) > 2048:
             raise ValueError("Choose an available Outlook calendar.")
         async with self._mutation_lock:
-            with db._get_connection() as conn:
-                state = conn.execute("SELECT calendars_json FROM outlook_calendar_state WHERE id=1").fetchone()
-                calendars = self._load_json(state["calendars_json"], []) if state else []
-                if not isinstance(calendars, list) or not any(
-                    isinstance(calendar, dict) and str(calendar.get("id") or "") == normalized_id
-                    for calendar in calendars
-                ):
-                    raise ValueError("Choose an available Outlook calendar.")
-                conn.execute(
-                    "UPDATE outlook_calendar_state SET selected_calendar_id=? WHERE id=1",
-                    (normalized_id,),
-                )
-                conn.commit()
+            await to_thread_cancellation_barrier(self._select_calendar_in_db, normalized_id)
 
     def record_sync_error(self, error_type: str) -> None:
         """Persist only a bounded error class; Graph/token details stay out of SQLite."""
@@ -844,16 +891,7 @@ class OutlookCalendarService:
             )
             conn.commit()
 
-    async def status(self) -> dict[str, Any]:
-        credential_status_available = True
-        try:
-            shell = await asyncio.to_thread(self.shell_call, "outlookCredentialStatus", {}, timeout_seconds=2.0)
-        except Exception:
-            shell = {}
-            credential_status_available = False
-        credential_stored = bool(
-            shell.get("success") and isinstance(shell.get("payload"), dict) and shell["payload"].get("credentialStored")
-        )
+    def _read_status_snapshot(self) -> dict[str, Any]:
         with self._pending_lock:
             self._prune_pending_locked()
             authorization_pending = bool(self._pending)
@@ -883,21 +921,44 @@ class OutlookCalendarService:
                     )
         reauthorization_required = str(state["last_error"] or "") == REAUTHORIZATION_REQUIRED_ERROR
         return {
+            "authorization_pending": authorization_pending,
+            "reauthorization_required": reauthorization_required,
+            "last_sync_at": "" if authorization_pending else state["last_sync_at"],
+            "last_error": state["last_error"],
+            "account": account,
+            "calendars": self._load_json(state["calendars_json"], []),
+            "selected_calendar_id": str(state["selected_calendar_id"] or ""),
+            "next_event": self._calendar_event_payload(next_event, account=account) if next_event else None,
+        }
+
+    async def status(self) -> dict[str, Any]:
+        credential_status_available = True
+        try:
+            shell = await asyncio.to_thread(self.shell_call, "outlookCredentialStatus", {}, timeout_seconds=2.0)
+        except Exception:
+            shell = {}
+            credential_status_available = False
+        credential_stored = bool(
+            shell.get("success") and isinstance(shell.get("payload"), dict) and shell["payload"].get("credentialStored")
+        )
+        snapshot = await asyncio.to_thread(self._read_status_snapshot)
+        reauthorization_required = snapshot["reauthorization_required"]
+        return {
             "configured": self.configured,
             # Credential Manager only proves that a refresh token exists. A
             # rejected token must not keep presenting a misleading Connected
             # state while the last good local calendar snapshot remains usable.
             "connected": credential_stored and not reauthorization_required,
             "credentialStatusAvailable": credential_status_available,
-            "authorizationPending": authorization_pending,
+            "authorizationPending": snapshot["authorization_pending"],
             "reauthRequired": reauthorization_required,
             "scopes": SCOPES.split(),
-            "lastSyncAt": "" if authorization_pending else state["last_sync_at"],
-            "lastError": state["last_error"],
-            "account": account,
-            "calendars": self._load_json(state["calendars_json"], []),
-            "selectedCalendarId": str(state["selected_calendar_id"] or ""),
-            "nextEvent": (self._calendar_event_payload(next_event, account=account) if next_event else None),
+            "lastSyncAt": snapshot["last_sync_at"],
+            "lastError": snapshot["last_error"],
+            "account": snapshot["account"],
+            "calendars": snapshot["calendars"],
+            "selectedCalendarId": snapshot["selected_calendar_id"],
+            "nextEvent": snapshot["next_event"],
         }
 
     def current_event(self) -> dict[str, Any] | None:

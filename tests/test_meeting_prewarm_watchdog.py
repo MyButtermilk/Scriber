@@ -255,3 +255,32 @@ async def test_detection_wakes_for_reconnected_client_after_failed_meeting_clean
     controller._meeting_store.active.assert_called_once()
     probe.assert_called_once()
     controller.broadcast.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_detection_queries_outlook_current_event_off_event_loop_thread(meeting_detection, monkeypatch):
+    import threading
+
+    controller, probe = meeting_detection
+    controller._persistent_audio_claim = None
+    controller._meeting_capture_ownerships.clear()
+    loop_thread_id = threading.get_ident()
+    current_event_threads: list[int] = []
+
+    def tracked_current_event():
+        current_event_threads.append(threading.get_ident())
+        return {"id": "evt-detect", "subject": "Daily Standup"}
+
+    controller._outlook_calendar.current_event.side_effect = tracked_current_event
+
+    async def finish_poll(seconds):
+        assert seconds == 10.0
+        controller._shutting_down = True
+
+    monkeypatch.setattr(web_api.asyncio, "sleep", finish_poll)
+    await controller._meeting_detection_loop()
+    probe.assert_called_once()
+    assert len(current_event_threads) == 1
+    assert current_event_threads[0] != loop_thread_id
+    assert controller._meeting_detection is not None
+    assert controller._meeting_detection["calendarEvent"]["id"] == "evt-detect"

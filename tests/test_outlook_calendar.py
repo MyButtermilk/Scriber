@@ -983,3 +983,160 @@ async def test_absence_notices_are_not_current_next_or_selectable_events(service
     assert calendar.current_event()["id"] == "real-meeting"
     assert (await calendar.status())["nextEvent"]["id"] == "real-meeting"
     assert calendar.event_snapshot("absence") is None
+
+
+@pytest.mark.asyncio
+async def test_async_outlook_methods_execute_sqlite_off_event_loop_thread(service, monkeypatch):
+    from datetime import datetime, timedelta
+
+    calendar, _calls = service
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+    real_get_connection = database._get_connection
+
+    def tracked_get_connection():
+        observed_threads.append(threading.get_ident())
+        return real_get_connection()
+
+    monkeypatch.setattr(database, "_get_connection", tracked_get_connection)
+
+    now = datetime.now(UTC)
+
+    async def fake_graph_json(_session, url, _token, *, delta_request=False):
+        if "/me?" in url:
+            return {"displayName": "Alex", "mail": "alex@example.com"}
+        if delta_request:
+            return {
+                "value": [
+                    {
+                        "id": "evt-offloop",
+                        "subject": "Worker Thread Sync",
+                        "start": {"dateTime": (now + timedelta(minutes=10)).isoformat(), "timeZone": "UTC"},
+                        "end": {"dateTime": (now + timedelta(minutes=40)).isoformat(), "timeZone": "UTC"},
+                    }
+                ],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=offloop",
+            }
+        if "/me/calendars?" in url:
+            return {
+                "value": [
+                    {"id": "primary-cal", "name": "Calendar", "isDefaultCalendar": True},
+                    {"id": "team-cal", "name": "Team", "isDefaultCalendar": False},
+                ]
+            }
+        return {"value": []}
+
+    monkeypatch.setattr(calendar, "_graph_json", fake_graph_json)
+
+    # 1. complete_connect
+    started = calendar.begin_connect(open_browser=False)
+    state = parse_qs(urlparse(started["authorizationUrl"]).query)["state"][0]
+    observed_threads.clear()
+    await calendar.complete_connect(state, "auth-code")
+    assert observed_threads and loop_thread_id not in observed_threads
+
+    # 2. sync (both state read and transactional write)
+    observed_threads.clear()
+    assert await calendar.sync(object()) == 1
+    assert len(observed_threads) >= 2 and loop_thread_id not in observed_threads
+
+    # 3. status
+    observed_threads.clear()
+    status = await calendar.status()
+    assert status["nextEvent"]["id"] == "evt-offloop"
+    assert observed_threads and loop_thread_id not in observed_threads
+
+    # 4. select_calendar
+    observed_threads.clear()
+    await calendar.select_calendar("team-cal")
+    assert observed_threads and loop_thread_id not in observed_threads
+
+    # 5. _reauthorization_required via acquire_access_token
+    calendar._access_token = ""
+    calendar._access_token_expires_at = 0.0
+    original_shell_call = calendar.shell_call
+
+    def revoked_shell_call(command, payload, **kwargs):
+        if command == "outlookTokenAcquire":
+            return {"success": False, "fallbackReason": "rejected (invalid_grant)"}
+        return original_shell_call(command, payload, **kwargs)
+
+    monkeypatch.setattr(calendar, "shell_call", revoked_shell_call)
+    observed_threads.clear()
+    with pytest.raises(OutlookReauthorizationRequired):
+        await calendar.acquire_access_token()
+    assert observed_threads and loop_thread_id not in observed_threads
+
+    # 6. disconnect
+    monkeypatch.setattr(calendar, "shell_call", original_shell_call)
+    observed_threads.clear()
+    await calendar.disconnect()
+    assert observed_threads and loop_thread_id not in observed_threads
+
+
+@pytest.mark.asyncio
+async def test_sync_commit_cancellation_barrier_waits_before_releasing_mutation_lock(service, monkeypatch):
+    from datetime import datetime, timedelta
+
+    calendar, _calls = service
+    loop = asyncio.get_running_loop()
+    commit_entered = asyncio.Event()
+    release_commit = threading.Event()
+    commit_finished = threading.Event()
+    real_commit = calendar._commit_sync_changes
+    now = datetime.now(UTC)
+
+    async def fake_graph_json(_session, url, _token, *, delta_request=False):
+        if "/me?" in url:
+            return {"displayName": "Alex", "mail": "alex@example.com"}
+        if delta_request:
+            return {
+                "value": [
+                    {
+                        "id": "evt-barrier",
+                        "subject": "Barrier Sync",
+                        "start": {"dateTime": (now + timedelta(minutes=10)).isoformat(), "timeZone": "UTC"},
+                        "end": {"dateTime": (now + timedelta(minutes=40)).isoformat(), "timeZone": "UTC"},
+                    }
+                ],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=barrier",
+            }
+        if "/me/calendars?" in url:
+            return {"value": [{"id": "primary-cal", "name": "Calendar", "isDefaultCalendar": True}]}
+        return {"value": []}
+
+    def blocked_commit(**kwargs):
+        loop.call_soon_threadsafe(commit_entered.set)
+        assert release_commit.wait(5), "Test must release blocked sync commit"
+        try:
+            return real_commit(**kwargs)
+        finally:
+            commit_finished.set()
+
+    monkeypatch.setattr(calendar, "_graph_json", fake_graph_json)
+    monkeypatch.setattr(calendar, "_commit_sync_changes", blocked_commit)
+
+    sync_task = asyncio.create_task(calendar.sync(object()))
+    try:
+        await asyncio.wait_for(commit_entered.wait(), timeout=2)
+        sync_task.cancel()
+        await asyncio.sleep(0)
+        assert not sync_task.done()
+        assert calendar._mutation_lock.locked()
+        assert not commit_finished.is_set()
+
+        release_commit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(sync_task, timeout=2)
+
+        assert commit_finished.is_set()
+        assert not calendar._mutation_lock.locked()
+        row = (
+            database._get_connection()
+            .execute("SELECT id FROM outlook_calendar_events WHERE id='evt-barrier'")
+            .fetchone()
+        )
+        assert row is not None
+    finally:
+        release_commit.set()
+        await asyncio.gather(sync_task, return_exceptions=True)
