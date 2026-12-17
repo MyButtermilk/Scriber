@@ -689,6 +689,13 @@ mod tests {
     }
 
     #[test]
+    fn production_timeout_contract_is_not_shortened_by_the_self_test() {
+        assert_eq!(ENGINE_TIMEOUT, Duration::from_secs(45));
+        assert_eq!(TEST_ENGINE_TIMEOUT, Duration::from_millis(250));
+        assert!(TEST_ENGINE_TIMEOUT < ENGINE_TIMEOUT);
+    }
+
+    #[test]
     fn try_wait_error_reaps_and_closes_process_and_job_before_reader_join() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let child = FaultInjectedChild {
