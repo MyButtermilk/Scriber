@@ -39,14 +39,10 @@ def test_hybrid_pr_checks_cover_python_frontend_and_rust_gates() -> None:
         "workflow-lint",
     }.issubset(jobs)
     assert jobs["quality-gates"]["uses"] == "./.github/workflows/quality-gates.yml"
-    assert "tests\\test_tauri_security_gates.py" in workflow
-    assert "tests\\test_validate_hybrid_release_readiness.py" in workflow
-    assert "tests\\test_hybrid_release_readiness_runner.py" in workflow
-    assert "tests\\test_verify_tauri_updater_publication.py" in workflow
-    assert "tests\\test_windows_authenticode_gate.py" in workflow
-    assert "tests\\test_tauri_stability_smoke_gates.py" in workflow
-    assert "tests\\perf\\test_media_preparation_smoke_script.py" in workflow
-    assert "tests\\perf\\test_frontend_browser_smoke_script.py" in workflow
+    commands = [step["run"] for step in jobs["python-gates"]["steps"] if "run" in step]
+    invocations = [line for command in commands for line in command.splitlines() if "-m pytest" in line]
+    assert len(invocations) == 1 and "--collect-only" in invocations[0].split()
+    assert any("verify_quickjs_wrapper_cache_asset.ps1" in command for command in commands)
     assert "npm run lint" not in workflow
     assert "cargo clippy" not in workflow
 

@@ -619,7 +619,7 @@ def test_final_one_runs_the_exact_retained_full_suite_contract() -> None:
     retained = _function_source("Write-FullSuiteGateArtifact")
     assert "InstallerResearchFullSuiteGateArtifactV1" in retained
     assert 'Join-Path $EvidenceRoot "full-suite\\$Gate.json"' in retained
-    assert "& $Python -m pytest -q" in body
+    assert "& $Python -m scripts.run_python_tests -q" in body
     assert "& $node $npm run check" in body
     assert '& $node $npm run "test:i18n"' in body
     assert "& $node $npm run build" in body

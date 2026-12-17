@@ -151,7 +151,7 @@ def collect(
     with tempfile.TemporaryDirectory(prefix="scriber-regression-evidence-") as temp_dir:
         junit = Path(temp_dir) / "pytest.xml"
         _run(
-            [str(python_executable), "-m", "pytest", "-q", f"--junitxml={junit}"],
+            [str(python_executable), "-m", "scripts.run_python_tests", "-q", f"--junitxml={junit}"],
             cwd=REPO_ROOT,
             timeout=900,
         )

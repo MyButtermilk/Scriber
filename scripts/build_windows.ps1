@@ -1042,7 +1042,7 @@ if (-not $SkipChecks -and -not $SkipPythonTests) {
     Invoke-Checked -Label "Python tests" -Command {
         Push-Location $RepoRoot
         try {
-            & $releasePython -m pytest -q
+            & $releasePython -m scripts.run_python_tests -q
         } finally {
             Pop-Location
         }

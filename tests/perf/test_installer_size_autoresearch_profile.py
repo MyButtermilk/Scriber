@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import FrozenInstanceError
@@ -17,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.installer_research.comparator import accept_baseline  # noqa: E402
 from scripts.perf.autoresearch_profiles import (  # noqa: E402
+    ProfileContext,
     ProfileError,
     resolve_profile_context,
 )
@@ -339,12 +341,18 @@ def profile_config() -> dict:
     }
 
 
-def make_repo(tmp_path: Path):
-    repo_root = tmp_path / "repo"
+def _write_profile(repo_root: Path) -> Path:
     profile_root = repo_root / "scripts" / "perf" / "profiles" / "installer-size"
-    profile_root.mkdir(parents=True)
     write_json(profile_root / "config.json", profile_config())
     (profile_root / "GOAL.md").write_text("test installer goal\n", encoding="utf-8")
+    return profile_root
+
+
+@pytest.fixture(scope="module")
+def _repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Create the initial commit once per worker. Only copies are used by tests."""
+    repo_root = tmp_path_factory.mktemp("installer-profile")
+    profile_root = _write_profile(repo_root)
     holdouts = json.loads(
         (REPO_ROOT / "scripts" / "perf" / "profiles" / "installer-size" / "youtube-holdouts.json").read_text(
             encoding="utf-8"
@@ -355,7 +363,7 @@ def make_repo(tmp_path: Path):
     (repo_root / "requirements-base.txt").write_text("runtime-fixture==1\n", encoding="utf-8")
     (repo_root / "requirements-build.txt").write_text("build-fixture==1\n", encoding="utf-8")
     (repo_root / ".gitignore").write_text("/autoresearch-results/\n", encoding="utf-8")
-    git(repo_root, "init")
+    git(repo_root, "init", "--template=")
     git(repo_root, "add", ".")
     git(
         repo_root,
@@ -367,17 +375,25 @@ def make_repo(tmp_path: Path):
         "-m",
         "fixture",
     )
-    context = resolve_profile_context(
+    return repo_root
+
+
+@pytest.fixture
+def context(tmp_path: Path, _repo_template: Path) -> ProfileContext:
+    # Copy the worktree and all Git state. Commits, reverts and failed writes
+    # must never share objects, refs or an index with another test.
+    repo_root = shutil.copytree(_repo_template, tmp_path / "repo", copy_function=shutil.copyfile)
+    return resolve_profile_context(
         repo_root,
         profile="installer-size",
         run_id=RUN_ID,
         require_run_id=True,
     )
-    return repo_root, context
 
 
 def test_profile_context_is_immutable_and_namespaced(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+    _write_profile(tmp_path)
+    context = resolve_profile_context(tmp_path, profile="installer-size", run_id=RUN_ID, require_run_id=True)
 
     assert context.run_id == RUN_ID
     assert context.duration_seconds == 43200
@@ -387,7 +403,8 @@ def test_profile_context_is_immutable_and_namespaced(tmp_path: Path) -> None:
 
 
 def test_single_baseline_count_rejects_boolean_config(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+    _write_profile(tmp_path)
+    context = resolve_profile_context(tmp_path, profile="installer-size", run_id=RUN_ID, require_run_id=True)
     config = profile_config()
     config["baselineReplicas"] = True
     write_json(context.config_path, config)
@@ -409,10 +426,10 @@ def test_profile_rejects_noncanonical_or_non_rfc4122_run_ids(
     tmp_path: Path,
     run_id: str,
 ) -> None:
-    repo_root, _context = make_repo(tmp_path)
+    _write_profile(tmp_path)
     with pytest.raises(ProfileError):
         resolve_profile_context(
-            repo_root,
+            tmp_path,
             profile="installer-size",
             run_id=run_id,
             require_run_id=True,
@@ -426,8 +443,7 @@ def test_ux_profile_rejects_installer_only_arguments(tmp_path: Path) -> None:
         resolve_profile_context(tmp_path, profile="ux", duration_seconds=43200)
 
 
-def test_session_init_does_not_claim_a_research_start_or_manifest(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_session_init_does_not_claim_a_research_start_or_manifest(context: ProfileContext) -> None:
     paths, session_init = state.initialize_run(context, resume=False, now=FIXED_NOW)
 
     assert paths.session_init.is_file()
@@ -466,10 +482,9 @@ def test_session_init_does_not_claim_a_research_start_or_manifest(tmp_path: Path
 )
 def test_fresh_init_process_abort_leaves_only_ignorable_staging(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
     failure_boundary: str,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     final_paths = state.paths_for(context)
     staging_parent = context.state_root / ".initializing"
 
@@ -550,10 +565,8 @@ def test_fresh_init_process_abort_leaves_only_ignorable_staging(
 
 def test_fresh_init_abort_after_atomic_promotion_is_resumable(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
-
     class SimulatedProcessAbort(BaseException):
         pass
 
@@ -584,8 +597,9 @@ def test_fresh_init_abort_after_atomic_promotion_is_resumable(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reparse-point behavior")
-def test_fresh_init_rejects_initializing_junction_before_writing(tmp_path: Path, create_directory_link) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_fresh_init_rejects_initializing_junction_before_writing(
+    context: ProfileContext, tmp_path: Path, create_directory_link
+) -> None:
     external = tmp_path / "external-initialization-target"
     external.mkdir()
     context.state_root.mkdir(parents=True)
@@ -598,9 +612,7 @@ def test_fresh_init_rejects_initializing_junction_before_writing(tmp_path: Path,
     assert list(external.iterdir()) == []
 
 
-def test_next_before_start_does_not_poison_fresh_run(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
-
+def test_next_before_start_does_not_poison_fresh_run(context: ProfileContext) -> None:
     with pytest.raises(state.StateError, match="pending-packet"):
         runner.dispatch_next(context, now=FIXED_NOW)
 
@@ -617,9 +629,8 @@ def test_next_before_start_does_not_poison_fresh_run(tmp_path: Path) -> None:
 
 
 def test_resume_rehashes_immutable_baseline_requirement_snapshots(
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     paths, _session = state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths.baseline_requirements_base.write_text("tampered==1\n", encoding="utf-8")
 
@@ -633,9 +644,8 @@ def test_resume_rehashes_immutable_baseline_requirement_snapshots(
 
 def test_start_state_and_recommend_work_before_run_manifest(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     monkeypatch.setattr(
         runner,
         "run_doctor",
@@ -658,8 +668,8 @@ def test_start_state_and_recommend_work_before_run_manifest(
     assert runner.recommend_next(context, now=FIXED_NOW)["safeNextStep"] == "complete-preflight"
 
 
-def test_new_run_requires_resume_and_resume_cannot_change_duration(tmp_path: Path) -> None:
-    repo_root, context = make_repo(tmp_path)
+def test_new_run_requires_resume_and_resume_cannot_change_duration(context: ProfileContext) -> None:
+    repo_root = context.repo_root
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     with pytest.raises(state.StateError, match="use -Resume"):
         state.initialize_run(context, resume=False, now=FIXED_NOW)
@@ -676,8 +686,7 @@ def test_new_run_requires_resume_and_resume_cannot_change_duration(tmp_path: Pat
         )
 
 
-def test_resume_recovers_interrupted_dispatch_without_replaying_it(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_resume_recovers_interrupted_dispatch_without_replaying_it(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     packet = {
@@ -751,9 +760,8 @@ def test_resume_recovers_interrupted_dispatch_without_replaying_it(tmp_path: Pat
 
 
 def test_resume_reconciles_completed_packet_commit_tail_idempotently(
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
 
@@ -869,8 +877,7 @@ def test_resume_reconciles_completed_packet_commit_tail_idempotently(
     assert len(first_events_after_second_resume) == 1
 
 
-def test_single_baseline_protocol_rejects_baseline_2_packet(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_single_baseline_protocol_rejects_baseline_2_packet(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
 
     with pytest.raises(state.StateError, match="single-baseline protocol"):
@@ -880,8 +887,7 @@ def test_single_baseline_protocol_rejects_baseline_2_packet(tmp_path: Path) -> N
         )
 
 
-def test_resume_commits_no_result_crash_tail_without_replay(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_resume_commits_no_result_crash_tail_without_replay(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     packet = _payload_packet(context, packet_id="no-result-crash")
@@ -943,8 +949,7 @@ def test_resume_commits_no_result_crash_tail_without_replay(tmp_path: Path) -> N
     assert completed[0]["payload"]["decision"] == "crash"
 
 
-def test_resume_finishes_second_keep_over_prior_champion(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_resume_finishes_second_keep_over_prior_champion(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     old_champion = {
@@ -1021,8 +1026,7 @@ def test_resume_finishes_second_keep_over_prior_champion(tmp_path: Path) -> None
     assert not paths.pending_packet.exists()
 
 
-def test_recommendation_requires_resume_for_completion_tail(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_recommendation_requires_resume_for_completion_tail(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     packet = _payload_packet(context, packet_id="completion-tail-recommendation")
@@ -1061,9 +1065,8 @@ def test_recommendation_requires_resume_for_completion_tail(tmp_path: Path) -> N
 
 def test_recommendation_requires_resume_for_interruption_tail(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     packet = _payload_packet(context, packet_id="interruption-tail-recommendation")
@@ -1101,9 +1104,8 @@ def test_recommendation_requires_resume_for_interruption_tail(
 
 def test_recommendation_requires_resume_for_abandonment_tail(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     packet = _payload_packet(context, packet_id="abandonment-tail-recommendation")
@@ -1124,8 +1126,7 @@ def test_recommendation_requires_resume_for_abandonment_tail(
     assert runner.recommend_next(context, now=FIXED_NOW)["safeNextStep"] == ("resume-run-to-reconcile-pending-tail")
 
 
-def test_ledger_is_append_only_and_hash_chained(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_ledger_is_append_only_and_hash_chained(context: ProfileContext) -> None:
     paths, _ = state.initialize_run(context, resume=False, now=FIXED_NOW)
     state.append_ledger(
         paths.ledger,
@@ -1217,7 +1218,7 @@ def _write_arm_inputs(context) -> tuple[state.RunPaths, dict, dict]:
         "baselineInventoryCount": 1,
         "accepted": True,
         "runId": RUN_ID,
-        "sourceCommit": git(context.repo_root, "rev-parse", "HEAD"),
+        "sourceCommit": source_commit,
         "evaluatorHash": "c" * 64,
         "toolchainHash": "d" * 64,
         "componentMapSha256": "e" * 64,
@@ -1243,21 +1244,17 @@ def _payload_packet(
     source_commit: str | None = None,
     parent_tree_oid: str | None = None,
 ) -> dict:
-    source = source_commit or git(context.repo_root, "rev-parse", "HEAD")
-    parent_tree = parent_tree_oid or git(
-        context.repo_root,
-        "rev-parse",
-        "HEAD^{tree}",
-    )
+    if source_commit is None and parent_tree_oid is None:
+        source_commit, parent_tree_oid = git(context.repo_root, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
     return {
         "packetContract": "InstallerResearchPacketV1",
         "schemaVersion": 1,
         "runId": RUN_ID,
         "packetId": packet_id,
         "lane": "fixture-lane",
-        "sourceCommit": source,
+        "sourceCommit": source_commit or git(context.repo_root, "rev-parse", "HEAD"),
         "parentChampionId": "baseline",
-        "parentSourceTreeOid": parent_tree,
+        "parentSourceTreeOid": parent_tree_oid or git(context.repo_root, "rev-parse", "HEAD^{tree}"),
         "hypothesis": {
             "statement": f"Measure {packet_id}.",
             "mechanism": "Evaluate one bounded payload change.",
@@ -1311,9 +1308,8 @@ def _baseline_packet(context, *, packet_id: str, replica: int) -> dict:
 
 
 def test_arm_writes_one_immutable_manifest_and_resume_preserves_deadline(
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, baseline, doctor_report = _write_arm_inputs(context)
 
@@ -1352,9 +1348,8 @@ def test_arm_writes_one_immutable_manifest_and_resume_preserves_deadline(
 
 
 def test_resume_repairs_progress_clock_only_from_immutable_manifest(
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, baseline, doctor_report = _write_arm_inputs(context)
     armed = state.arm_research_clock(
@@ -1384,9 +1379,8 @@ def test_resume_repairs_progress_clock_only_from_immutable_manifest(
 
 
 def test_resume_heals_interrupted_manifest_arm_without_extending_deadline(
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, baseline, doctor_report = _write_arm_inputs(context)
     armed = state.arm_research_clock(
@@ -1422,8 +1416,8 @@ def test_resume_heals_interrupted_manifest_arm_without_extending_deadline(
     assert clock_events[0]["payload"]["recoveredAfterInterruptedArm"] is True
 
 
-def test_manifest_cannot_rebind_a_changed_protected_input(tmp_path: Path) -> None:
-    repo_root, context = make_repo(tmp_path)
+def test_manifest_cannot_rebind_a_changed_protected_input(context: ProfileContext) -> None:
+    repo_root = context.repo_root
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
@@ -1448,8 +1442,7 @@ def test_manifest_cannot_rebind_a_changed_protected_input(tmp_path: Path) -> Non
         state.load_manifest(context)
 
 
-def test_holdout_contract_never_treats_route_rewrite_as_proof(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_holdout_contract_never_treats_route_rewrite_as_proof(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
 
@@ -1531,9 +1524,8 @@ def test_holdout_contract_never_treats_route_rewrite_as_proof(tmp_path: Path) ->
 
 def test_environment_manifest_binds_run_and_baseline_name(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     monkeypatch.setattr(doctor, "_active_environment_verification", lambda _context: [])
@@ -1597,9 +1589,9 @@ def test_environment_manifest_binds_run_and_baseline_name(
 
 def test_environment_doctor_runs_exact_baseline_verifier(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    repo_root, context = make_repo(tmp_path)
+    repo_root = context.repo_root
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     python_executable = paths.environment_manifest.parent / ".venv" / "Scripts" / "python.exe"
@@ -1640,9 +1632,10 @@ def test_environment_doctor_runs_exact_baseline_verifier(
 
 def test_toolchain_doctor_rehashes_and_executes_every_pinned_tool(
     monkeypatch: pytest.MonkeyPatch,
+    context: ProfileContext,
     tmp_path: Path,
 ) -> None:
-    repo_root, context = make_repo(tmp_path)
+    repo_root = context.repo_root
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     toolchain_root = paths.toolchain_manifest.parent
@@ -1779,9 +1772,9 @@ def test_toolchain_doctor_rehashes_and_executes_every_pinned_tool(
 
 def test_baseline_doctor_recomputes_authoritative_acceptance(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    repo_root, context = make_repo(tmp_path)
+    repo_root = context.repo_root
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     first = {"inventoryContract": "InstallerResearchInventoryV1", "ordinal": 1}
@@ -1816,9 +1809,9 @@ def test_baseline_doctor_recomputes_authoritative_acceptance(
 
 def test_next_dispatches_exactly_one_existing_packet(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    repo_root, context = make_repo(tmp_path)
+    repo_root = context.repo_root
     component_map = repo_root / "packaging" / "installer-component-map-v1.json"
     write_json(component_map, {"mapId": "test"})
     git(repo_root, "add", "packaging/installer-component-map-v1.json")
@@ -1986,9 +1979,8 @@ def test_next_dispatches_exactly_one_existing_packet(
 
 def test_failed_baseline_output_is_quarantined_and_never_arms(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     state.write_preflight(
@@ -2038,8 +2030,7 @@ def test_failed_baseline_output_is_quarantined_and_never_arms(
     assert not paths.manifest.exists()
 
 
-def test_rejected_single_baseline_is_run_id_fatal(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_rejected_single_baseline_is_run_id_fatal(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     state.write_preflight(
@@ -2125,9 +2116,8 @@ def test_rejected_single_baseline_is_run_id_fatal(tmp_path: Path) -> None:
 
 def test_missing_single_baseline_artifact_is_retryable(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     state.write_preflight(
@@ -2204,9 +2194,8 @@ def test_missing_single_baseline_artifact_is_retryable(
 
 def test_baseline_acceptance_uses_attested_run_interpreter(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     captured: dict[str, object] = {}
@@ -2231,9 +2220,8 @@ def test_baseline_acceptance_uses_attested_run_interpreter(
 
 def test_clock_arms_after_pre_arm_doctor_finishes(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     captured: dict[str, datetime] = {}
@@ -2260,9 +2248,8 @@ def test_clock_arms_after_pre_arm_doctor_finishes(
 
 def test_every_packet_dispatch_runs_a_fresh_fail_closed_doctor(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     state.write_preflight(
@@ -2321,9 +2308,8 @@ def test_every_packet_dispatch_runs_a_fresh_fail_closed_doctor(
 
 def test_prepare_doctor_revalidates_an_existing_preflight_record(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     state.write_preflight(
         context,
@@ -2344,8 +2330,7 @@ def test_prepare_doctor_revalidates_an_existing_preflight_record(
     assert any(item["code"] == "preflight_evidence_drift" for item in report["findings"])
 
 
-def test_packet_timeout_and_dispatch_driver_are_fail_closed(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_packet_timeout_and_dispatch_driver_are_fail_closed(context: ProfileContext) -> None:
     source_commit = git(context.repo_root, "rev-parse", "HEAD")
     packet = {
         "packetContract": "InstallerResearchPacketV1",
@@ -2400,8 +2385,7 @@ def test_packet_timeout_and_dispatch_driver_are_fail_closed(tmp_path: Path) -> N
         )
 
 
-def test_candidate_timeout_cannot_consume_finalization_reserve(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_candidate_timeout_cannot_consume_finalization_reserve(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
@@ -2449,9 +2433,9 @@ def test_candidate_timeout_cannot_consume_finalization_reserve(tmp_path: Path) -
 
 
 def test_payload_candidate_must_start_from_current_champion_tree(
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    repo_root, context = make_repo(tmp_path)
+    repo_root = context.repo_root
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
@@ -2549,8 +2533,7 @@ def test_payload_candidate_must_start_from_current_champion_tree(
     )
 
 
-def test_abandon_pending_is_immutable_and_resume_idempotent(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_abandon_pending_is_immutable_and_resume_idempotent(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
@@ -2619,8 +2602,7 @@ def test_abandon_pending_is_immutable_and_resume_idempotent(tmp_path: Path) -> N
     ]
 
 
-def test_packet_started_hash_blocks_immutable_packet_rewrite(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_packet_started_hash_blocks_immutable_packet_rewrite(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     packet = {
@@ -2665,9 +2647,9 @@ def test_packet_started_hash_blocks_immutable_packet_rewrite(tmp_path: Path) -> 
 
 
 def test_final_packet_allows_revert_commit_only_when_git_tree_matches_champion(
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    repo_root, context = make_repo(tmp_path)
+    repo_root = context.repo_root
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
@@ -2781,8 +2763,7 @@ def test_final_packet_allows_revert_commit_only_when_git_tree_matches_champion(
         )
 
 
-def test_keep_gate_hashes_must_rehash_retained_packet_artifacts(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_keep_gate_hashes_must_rehash_retained_packet_artifacts(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     packet = {
         "packetId": "candidate-retained-gates",
@@ -2910,20 +2891,17 @@ def test_candidate_youtube_v2_reader_enforces_policy_and_global_recovery() -> No
     assert runner._candidate_youtube_v2_contract_valid(cap_regression_confirmation) is False
 
 
-def test_final_full_suite_rehashes_every_retained_gate_artifact(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_final_full_suite_rehashes_every_retained_gate_artifact(context: ProfileContext) -> None:
+    source_commit = git(context.repo_root, "rev-parse", "HEAD")
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     packet = {
         "packetId": "final-retained-suite",
-        "sourceCommit": git(context.repo_root, "rev-parse", "HEAD"),
+        "sourceCommit": source_commit,
         "action": {
             "kind": "final-replica",
             "replica": 1,
             "championSha256": "a" * 64,
-            "championSourceTreeOid": state.git_tree_oid(
-                context.repo_root,
-                git(context.repo_root, "rev-parse", "HEAD"),
-            ),
+            "championSourceTreeOid": state.git_tree_oid(context.repo_root, source_commit),
         },
     }
     evidence_root = state.paths_for(context).root / "packet-evidence" / packet["packetId"]
@@ -3071,8 +3049,7 @@ def test_dispatch_output_redaction_tolerates_failed_reader_value(tmp_path: Path)
     assert runner._redact_output(None, tmp_path) == ""
 
 
-def test_lane_learning_locks_plateaus_and_expands_final_reserve(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_lane_learning_locks_plateaus_and_expands_final_reserve(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     progress = state.load_progress(context)
     result = {
@@ -3108,8 +3085,7 @@ def test_lane_learning_locks_plateaus_and_expands_final_reserve(tmp_path: Path) 
     assert state.effective_finalization_reserve(context, progress=progress) == 6250
 
 
-def test_recommendation_exposes_exploration_lock_and_dynamic_reserve(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_recommendation_exposes_exploration_lock_and_dynamic_reserve(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
@@ -3188,8 +3164,7 @@ def test_result_validator_matches_authoritative_comparator_shape() -> None:
     assert not hasattr(evaluator, "create_baseline")
 
 
-def test_runner_rejects_forged_keep_without_mandatory_evidence(tmp_path: Path) -> None:
-    _repo_root, context = make_repo(tmp_path)
+def test_runner_rejects_forged_keep_without_mandatory_evidence(context: ProfileContext) -> None:
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
@@ -3247,9 +3222,8 @@ def test_runner_rejects_forged_keep_without_mandatory_evidence(tmp_path: Path) -
 
 def test_finalize_preview_never_claims_release_readiness(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     monkeypatch.setattr(
         runner,
@@ -3270,9 +3244,8 @@ def test_finalize_preview_never_claims_release_readiness(
 
 def test_arbitrary_final_pass_cannot_promote_a_champion(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     progress = state.load_progress(context)
@@ -3295,9 +3268,8 @@ def test_arbitrary_final_pass_cannot_promote_a_champion(
 
 def test_complete_final_evidence_cannot_end_the_fixed_clock_early(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    context: ProfileContext,
 ) -> None:
-    _repo_root, context = make_repo(tmp_path)
     state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, baseline, doctor_report = _write_arm_inputs(context)
     armed = state.arm_research_clock(

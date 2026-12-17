@@ -124,12 +124,22 @@ scripts\project-python.cmd -m pip install ruff==0.15.22
 ```
 
 ```powershell
-scripts\project-python.cmd -m pytest -n 4 --dist loadfile -ra
+scripts\project-python.cmd -m scripts.run_python_tests
 scripts\project-python.cmd -m ruff check src tests scripts
 scripts\project-python.cmd -m ruff format --check src tests scripts
 # Focused directory check. For the full CI scope, see the python-typecheck job.
 scripts\project-python.cmd -m mypy src\api src\core src\runtime src\data
 ```
+
+The local suite launcher also runs the full Python checks in the Windows build,
+installer-size packet and meeting evidence scripts. With pytest-xdist installed
+it uses `-n 4 --dist loadfile` for the whole suite or at least four paths.
+Use `--serial` to opt out. Smaller selections, explicitly enabled Windows
+hardware probes and environments without xdist default to a single process.
+The launcher respects custom `PYTEST_ADDOPTS` except when serial execution
+is requested or a hardware probe is enabled. For individual tests and
+other pytest options use `scripts\project-python.cmd -m pytest <path>`.
+CI specifies its own worker count. Worker processes never invoke the launcher.
 
 Install the CI test tools from `requirements-test.txt` and resolve the complete
 Windows CPython 3.14.9 graph through `requirements-test-constraints.txt`. The
@@ -1744,8 +1754,9 @@ Other available installed smokes include:
 
 `.github/workflows/hybrid-pr-checks.yml` is the PR and `main` gate.
 
-It keeps the focused hybrid Python gates as a fast independent signal and also
-calls `.github/workflows/python-full-suite.yml` for all Python tests. Frontend
+The Python hybrid job checks imports and collection with minimal dependencies
+and verifies the QuickJS asset. The reusable `python-full-suite.yml` workflow
+executes the tests once with the complete dependency set. Frontend
 tests are typechecked with their own TypeScript project and executed in
 addition to the application typecheck/build. Tauri Rust tests and a
 commit-pinned `actionlint` workflow check run independently. It intentionally

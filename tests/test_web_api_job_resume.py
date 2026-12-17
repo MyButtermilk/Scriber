@@ -922,13 +922,14 @@ async def test_completed_duration_promotion_observes_cancellation_before_project
     )
     bundle.stage_result.evidence = {"sourceMediaDurationMs": 5000}
     artifact = MagicMock(id="artifact-duration-promotion-cancel")
-    started = threading.Event()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def promote(*_args, **_kwargs):
-        started.set()
-        assert release.wait(timeout=2.0)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=15.0)
         finished.set()
         return True
 
@@ -939,7 +940,9 @@ async def test_completed_duration_promotion_observes_cancellation_before_project
     )
     task = asyncio.create_task(ctl._promote_completed_artifact_duration(rec, bundle, artifact))
     try:
-        assert await asyncio.to_thread(started.wait, 1.0)
+        # A blocking wait in the same executor can occupy its last free
+        # worker. The event establishes ordering, the timeout only bounds hangs.
+        await asyncio.wait_for(started.wait(), timeout=10.0)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()

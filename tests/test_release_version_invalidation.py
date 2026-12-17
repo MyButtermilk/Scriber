@@ -14,7 +14,10 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 import yaml
@@ -35,12 +38,34 @@ KEY_NAMES = {
     "backend-sidecar.txt",
 }
 VERSIONED_APPLICATION_PRODUCTS = {"tauri-app-binary.txt", "backend-sidecar.txt"}
+VERSION_INPUTS = (
+    "src/version.py",
+    "Frontend/package.json",
+    "Frontend/package-lock.json",
+    "Frontend/src-tauri/tauri.conf.json",
+)
+AUDIO_INPUTS = (
+    "native/scriber-audio-sidecar/Cargo.toml",
+    "native/scriber-audio-sidecar/build.rs",
+    "native/scriber-localvqe/inputs.json",
+    "native/scriber-localvqe/bridge.cpp",
+    "native/scriber-localvqe/src/lib.rs",
+    "Frontend/src-tauri/src/audio_sidecar.rs",
+)
 
 
-@pytest.fixture
-def isolated_release_source(tmp_path: Path) -> Path:
+@dataclass(frozen=True)
+class ReleaseBaseline:
+    root: Path
+    keys: Mapping[str, bytes]
+    originals: Mapping[Path, bytes]
+
+
+@pytest.fixture(scope="module")
+def release_baseline(tmp_path_factory: pytest.TempPathFactory) -> ReleaseBaseline:
     if shutil.which("pwsh") is None:
         pytest.skip("PowerShell 7 is required for release cache-key execution")
+    tmp_path = tmp_path_factory.mktemp("release-source")
     # Copy only tracked source/tool inputs, including the locked 6 MB product
     # wheel. No model download, node_modules, venv, target or build tree enters
     # this fixture. Git's index is needed by the backend application enumerator.
@@ -92,33 +117,36 @@ def isolated_release_source(tmp_path: Path) -> Path:
         shutil.copyfile(source, target)
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True, capture_output=True)
     subprocess.run(["git", "add", "--", "src"], cwd=tmp_path, check=True, capture_output=True)
-    return tmp_path
+    keys = _run_keys(tmp_path, "1" * 40)
+    assert keys.keys() == KEY_NAMES
+    originals = {tmp_path / path: (tmp_path / path).read_bytes() for path in (*VERSION_INPUTS, *AUDIO_INPUTS)}
+    originals.update({tmp_path / "build/cache-keys" / name: value for name, value in keys.items()})
+    return ReleaseBaseline(tmp_path, MappingProxyType(keys), MappingProxyType(originals))
+
+
+@pytest.fixture
+def isolated_release_source(release_baseline: ReleaseBaseline) -> Iterator[ReleaseBaseline]:
+    # Each worker owns a separate tree. Keep the same checkout path for both
+    # key calculations, even when running an individual parameter in isolation.
+    try:
+        yield release_baseline
+    finally:
+        # sync_version also writes package metadata. Restore those inputs and
+        # the generated manifests read by hashFiles, even if a writer failed.
+        for path, original in release_baseline.originals.items():
+            if not path.is_file() or path.read_bytes() != original:
+                path.write_bytes(original)
 
 
 def _run_keys(root: Path, commit: str) -> dict[str, bytes]:
-    for script, arguments in (
-        ("write_release_cache_keys.ps1", []),
-        (
-            "finalize_release_cache_keys.ps1",
-            [
-                "-SourceCommit",
-                commit,
-                "-UpdaterPublicKey",
-                "fixed-test-public-key",
-                "-OutlookClientId",
-                "fixed-test-client",
-            ],
-        ),
-    ):
-        subprocess.run(
-            ["pwsh", "-NoProfile", "-File", str(root / "scripts/ci" / script), *arguments],
-            cwd=root,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env={key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"},
-        )
+    script = ROOT / "tests/fixtures/write_release_test_keys.ps1"
+    subprocess.run(
+        ["pwsh", "-NoProfile", "-File", str(script), "-SourceCommit", commit],
+        cwd=root,
+        check=True,
+        timeout=120,
+        env={key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"},
+    )
     return {path.name: path.read_bytes() for path in (root / "build/cache-keys").glob("*.txt")}
 
 
@@ -166,10 +194,10 @@ def _cache_hash_inputs(root: Path) -> dict[str, tuple[tuple[str, str], ...]]:
 
 
 def test_version_bump_only_invalidates_application_products_and_keeps_all_dependency_families(
-    isolated_release_source: Path,
+    isolated_release_source: ReleaseBaseline,
 ) -> None:
-    root = isolated_release_source
-    before = _run_keys(root, "1" * 40)
+    root = isolated_release_source.root
+    before = isolated_release_source.keys
     before_quality = quality.cache_key(quality.environment_identity(root))
     before_actions = _cache_hash_inputs(root)
     _version_bump(root)
@@ -198,23 +226,13 @@ def test_version_bump_only_invalidates_application_products_and_keeps_all_depend
             assert f"file\tFrontend/src-tauri/crates/scriber-shell-core/{leaf}\t".encode() in after[key]
 
 
-@pytest.mark.parametrize(
-    "changed_path",
-    [
-        "native/scriber-audio-sidecar/Cargo.toml",
-        "native/scriber-audio-sidecar/build.rs",
-        "native/scriber-localvqe/inputs.json",
-        "native/scriber-localvqe/bridge.cpp",
-        "native/scriber-localvqe/src/lib.rs",
-        "Frontend/src-tauri/src/audio_sidecar.rs",
-    ],
-)
+@pytest.mark.parametrize("changed_path", AUDIO_INPUTS)
 def test_audio_finished_product_invalidates_when_its_own_inputs_change(
-    isolated_release_source: Path,
+    isolated_release_source: ReleaseBaseline,
     changed_path: str,
 ) -> None:
-    root = isolated_release_source
-    before = _run_keys(root, "1" * 40)
+    root = isolated_release_source.root
+    before = isolated_release_source.keys
     changed = root / changed_path
     source = changed.read_text(encoding="utf-8")
     if changed.suffix == ".toml":
@@ -224,4 +242,9 @@ def test_audio_finished_product_invalidates_when_its_own_inputs_change(
         source += "\n// Regression: changed worker build/source input.\n"
     changed.write_text(source, encoding="utf-8")
     after = _run_keys(root, "1" * 40)
-    assert before["rust-audio-sidecar.txt"] != after["rust-audio-sidecar.txt"]
+    # A stale mutation from another case must never satisfy this assertion.
+    old_rows = set(before["rust-audio-sidecar.txt"].splitlines())
+    new_rows = set(after["rust-audio-sidecar.txt"].splitlines())
+    assert len(old_rows - new_rows) == len(new_rows - old_rows) == 1
+    prefix = f"file\t{changed_path}\t".encode()
+    assert all(row.startswith(prefix) for row in old_rows ^ new_rows)

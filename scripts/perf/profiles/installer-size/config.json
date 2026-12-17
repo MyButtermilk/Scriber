@@ -51,6 +51,7 @@
     "scripts/installer_research/inventory.py",
     "scripts/installer_research/comparator.py",
     "scripts/project-python.cmd",
+    "scripts/run_python_tests.py",
     "scripts/prepare_installer_research_environment.ps1",
     "scripts/prepare_installer_research_toolchain.ps1",
     "scripts/run_installer_size_packet.ps1",

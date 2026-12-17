@@ -76,6 +76,10 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.14.9"
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements-test-constraints.txt
 
       - name: Install Python gate dependencies
         shell: pwsh
@@ -87,10 +91,12 @@ jobs:
             aiohttp
           python -m pip check
 
-      - name: Run focused Python gates
+      # Full execution belongs to python-full-suite.yml. Here we only need
+      # to prove these release tools still import with minimal dependencies.
+      - name: Check minimal Python gate dependencies
         shell: pwsh
         run: |
-          python -m pytest `
+          python -m pytest --collect-only -qq `
             tests\test_tauri_security_gates.py `
             tests\perf\test_frontend_browser_smoke_script.py `
             tests\test_validate_hybrid_release_readiness.py `

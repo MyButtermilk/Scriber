@@ -2828,7 +2828,7 @@ function Invoke-FinalFullSuite {
     try {
         $commands = [ordered]@{
             pythonPytest = {
-                & $Python -m pytest -q
+                & $Python -m scripts.run_python_tests -q
             }
             frontendCheck = {
                 Push-Location (Join-Path $RepoRoot "Frontend")

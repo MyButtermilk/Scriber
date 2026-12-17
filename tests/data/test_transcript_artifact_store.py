@@ -26,7 +26,7 @@ SHA_B = "b" * 64
 
 
 def _create_legacy_database(db_path: Path, *transcript_ids: str) -> None:
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             """
             CREATE TABLE transcripts (
@@ -47,15 +47,23 @@ def _create_legacy_database(db_path: Path, *transcript_ids: str) -> None:
         )
 
 
-@pytest.fixture
-def artifact_store(tmp_path):
-    db_path = tmp_path / "artifacts.db"
+@pytest.fixture(scope="module")
+def seeded_artifact_db(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    """Snapshot the two synthetic transcripts and their initialized schema."""
+    db_path = tmp_path_factory.mktemp("artifact-schema") / "template.db"
     _create_legacy_database(db_path, "transcript-1", "transcript-2")
-    store = TranscriptArtifactStore(db_path)
-    try:
+    with closing(TranscriptArtifactStore(db_path)) as store:
+        busy, _, _ = store._connect().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        assert not busy
+    return db_path.read_bytes()
+
+
+@pytest.fixture
+def artifact_store(tmp_path, seeded_artifact_db):
+    db_path = tmp_path / "artifacts.db"
+    db_path.write_bytes(seeded_artifact_db)
+    with closing(TranscriptArtifactStore(db_path)) as store:
         yield store
-    finally:
-        store.close()
 
 
 def _route(workload: str = "file") -> RouteSnapshotDraft:
