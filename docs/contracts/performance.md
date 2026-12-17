@@ -308,9 +308,12 @@ Already implemented and should not be regressed:
   resource `build.rs` inside `scriber-desktop`. Both `scriber-desktop` and
   `scriber-shell-core` compile at `opt-level = 2` via package profile overrides
   so external dependencies retain Cargo's default release `-O3` and build
-  scripts / proc-macros stay at `-O0`, while UI/version-only changes reuse the
-  compiled `scriber-shell-core` artifact from the Rust dependency cache without
-  recompiling the full shell. Audio DSP and diarization remain in standalone
+  scripts / proc-macros stay at `-O0`. Keep the shell's incremental compiler
+  sessions separate from the large, dependency-keyed Cargo cache. A new
+  checkout can make Cargo invoke rustc again even on a version-only change.
+  Let rustc validate and reuse individual work products. Never backdate
+  sources, rewrite Cargo fingerprints or skip relinking the versioned app.
+  Audio DSP and diarization remain in standalone
   crates with their own `Cargo.toml`.
   Do not restore Tauri mobile `staticlib`/`cdylib` outputs unless mobile targets
   are introduced; they create extra release library artifacts that do not help

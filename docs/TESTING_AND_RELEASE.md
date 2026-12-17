@@ -1898,6 +1898,15 @@ It:
   feature-branch diagnostics cannot replace shared caches. A normal release still compiles, packages,
   signs, verifies, and publishes exactly one installer in one tag-triggered
   workflow run,
+- refreshes `scriber_shell_core-*` compiler sessions independently of the
+  Cargo dependency cache. Both desktop build paths clear old sessions before
+  restoring the separate layer. The fallback skips that download if the
+  attested binary pair is usable. A prefix hit must match the pinned toolchain
+  and dependency hash. Cargo checks the inputs again. Only an exact match
+  on the additional Rust source key suppresses exporting a new session.
+  The producer uploads any new state after binary handoff. Maintenance checks
+  the original release, both keys and the bounded archive before saving on
+  `main`. Cleanup waits for both publishers and rechecks the latest release,
 - publishes and verifies the signed app/updater before bounded cache
   maintenance. Missing FFmpeg, backend, audio, and diarization cache products
   are then uploaded concurrently by

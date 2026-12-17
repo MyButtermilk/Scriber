@@ -102,6 +102,7 @@ def test_shell_state_roundtrips_independently_and_alongside_rust_dependencies(tm
     dependency = f"{INCREMENTAL}/serde-123/s-abc/dep-graph.bin"
     wrapper = f"{INCREMENTAL}/scriber_desktop_lib-123/s-abc/dep-graph.bin"
     write(source, shell, b"shell")
+    write(source, f"{INCREMENTAL}/scriber_shell_core-123/s-abc/unexpected.exe")
     write(source, dependency, b"dependency")
     write(source, wrapper, b"never reuse")
     write(source, DEPENDENCY)

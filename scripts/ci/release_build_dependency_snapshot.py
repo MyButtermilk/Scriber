@@ -18,6 +18,7 @@ import stat
 import tarfile
 import tempfile
 import time
+from compression.zstd import CompressionParameter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -99,8 +100,12 @@ def _safe_member(name: str, kind: str) -> bool:
     if kind == "shell":
         # Only rustc session data. Never copy Cargo freshness stamps, linkable
         # libraries, the versioned wrapper, or the compiler's other workspaces.
-        parts = path.relative_to(INCREMENTAL).parts
-        return len(parts) >= 2 and SHELL_CRATE.fullmatch(parts[0]) is not None
+        session = path.relative_to(INCREMENTAL).parts
+        return (
+            len(session) >= 2
+            and SHELL_CRATE.fullmatch(session[0]) is not None
+            and path.suffix in {".lock", ".bin", ".o", ".obj", ".bc"}
+        )
     if kind == "rust":
         prefix = "Frontend/src-tauri/target/release/"
         if name.startswith(prefix):
@@ -150,7 +155,8 @@ def _export_component(repo_root: Path, output: Path, kind: str, key: str) -> dic
     total = 0
     roots = []
     max_files, max_bytes = _limits(kind)
-    with tarfile.open(archive_path, "w:zst", level=1, dereference=True) as archive:
+    options: dict[int, int] = {CompressionParameter.compression_level: 1}
+    with tarfile.open(archive_path, "w:zst", options=options, dereference=True) as archive:
         for root in ROOTS[kind]:
             source = repo_root / root
             if not source.exists():
@@ -164,7 +170,7 @@ def _export_component(repo_root: Path, output: Path, kind: str, key: str) -> dic
                     _regular_path(path, directory=True)
                     # Prune app-specific trees without copying or deleting the
                     # compiler output used to produce the shipping binary.
-                    probe = path.relative_to(repo_root).as_posix() + "/probe"
+                    probe = path.relative_to(repo_root).as_posix() + "/probe.bin"
                     if not _safe_member(probe, kind):
                         directories.remove(child)
                 for child in sorted(files):
