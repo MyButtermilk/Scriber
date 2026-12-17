@@ -1857,6 +1857,29 @@ Packaging/build:
   second hot run proves a net win. Advance the explicit pin only together with
   a deliberate cache rebuild and a measured hot follow-up.
 
+### Windows Python setup and frozen runtime reuse, 2026-12-17
+
+Two paired runs used fresh Windows runners at the same revision. The baseline
+used setup-python with the exact 3.14.9 pin and forced a frozen runtime cache
+miss to exercise the internal ZIP. The candidate restored both exact caches
+from an isolated branch. Each runner verified the same runtime fingerprint.
+The restored interpreter also created a new virtual environment and ran pip.
+
+| Timed steps | [First pair](https://github.com/MyButtermilk/Scriber/actions/runs/50163917033/attempts/1) | [Second pair](https://github.com/MyButtermilk/Scriber/actions/runs/50163917033/attempts/2) |
+|---|---:|---:|
+| Standard Python setup | 51 s | 32 s |
+| Restored Python including file checks and setup-python | 12 s | 11 s |
+| Runtime lookup, ZIP and validation | 13 s | 6 s |
+| Runtime cache restore and validation | 2 s | 3 s |
+| Combined baseline | 64 s | 38 s |
+| Combined with both caches warm | 14 s | 14 s |
+
+These are sums of the two setup operations at GitHub's one-second step
+resolution. They exclude checkout, key generation, smoke tests and packaging.
+End-to-end savings depend on parallel jobs and cache availability. The
+[initial interpreter seed](https://github.com/MyButtermilk/Scriber/actions/runs/50163644631)
+spent another second sealing the tree and three seconds saving it.
+
 ### Desktop incremental build measurements, 2026-12-17
 
 The large Cargo cache stayed on its December 13 dependency key across shell

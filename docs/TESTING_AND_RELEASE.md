@@ -158,6 +158,16 @@ adds individual modules to the four directories above and defines the full scope
 also pins the pip resolver version and validates the complete test environment
 with `pip check`.
 
+The [Windows setup action](../.github/actions/setup-windows-python/action.yml)
+reports `image`, `cache` or `install`. A missing or damaged restore falls back
+to the official pinned installer. Only the full pytest job on a push to
+`main` seeds `scriber-cpython-v1`. Its first run can still pay the installation
+cost. After a successful release the detached maintenance job fills a missing
+`scriber-backend-runtime-v1` entry for future tags. A first miss can still use
+the exact internal ZIP. If a damaged immutable entry repeatedly fails
+validation, verify its exact key and ref in the logs and evict just that
+`main` entry before the next trusted producer runs.
+
 Use `pytestmark = pytest.mark.usefixtures("controller_database")` in Web API
 modules that start real controllers. The [fixture](../tests/conftest.py)
 copies a checkpointed empty schema to a fresh file for each test, binds

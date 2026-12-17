@@ -278,9 +278,15 @@ Already implemented and should not be regressed:
   maintenance retains exactly one active
   `node-cache-Windows-x64-npm-*` generation on `main` for the two Quality
   Gates; do not classify that live setup-node family as obsolete.
-- Python dependency reuse in GitHub release builds is layered: prebuilt backend
-  sidecar first, `.venv`/wheelhouse next, and an explicitly keyed pip package
-  store only as a final fallback when every stronger product misses.
+- The Windows quality and release jobs share the exact official interpreter
+  under its original runner tool path. Only the full pytest lane on a canonical
+  `main` push can populate this cache, before installing project packages.
+  Bind it to the Windows image family, tool path and CPython input lock.
+  Check the file inventory and the three pinned binaries before setup-python
+  can run a restored interpreter. Preserve setup-python as the normal installer.
+- For Python dependencies, prefer the finished backend sidecar, then the
+  frozen runtime, then the virtual environment and wheelhouse. Use the pip
+  package store only when all stronger products miss.
 - GitHub Actions cache restore steps remain sequential within the release job.
   Only the disjoint Rust-audio, Rust-diarization, and FFmpeg internal-artifact
   fallbacks may overlap through
@@ -387,7 +393,12 @@ Already implemented and should not be regressed:
   installer workflow. Cold Tauri producers export current missing Rust/frontend
   dependency snapshots after product readiness; a detached main-branch job
   verifies canonical publication/source provenance and passively seeds caches
-  visible to future tags. Large durable Cargo/venv/wheelhouse snapshots still
+  visible to future tags. The same maintenance workflow fills a missing
+  `scriber-backend-runtime-v1` Actions entry from the validated cold transfer
+  even when the durable ZIP already existed. For an embedded handoff without
+  a new runtime, recover the exact ZIP only on a miss. Always check the
+  recomputed fingerprint before saving and never bind an older restore to a
+  new fingerprint. Large durable Cargo/venv/wheelhouse snapshots still
   use the explicit `refresh_release_cache_artifacts=true` maintenance path. Tag releases do,
   however, self-heal a missing bounded exact backend, FFmpeg, audio, or
   diarization finished-product artifact after a successful rebuild. Manual
