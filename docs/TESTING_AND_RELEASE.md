@@ -2159,6 +2159,27 @@ sidecar-builder behavior changes output without changing the hashed
 source/spec/requirements/media-tool/flag inputs; do not bump it for diagnostic,
 timing, or parallel orchestration edits.
 
+To diagnose a complete-sidecar miss after successful cold product imports,
+run `scripts/build_tauri_backend_sidecar.ps1` with `-NoProfile -File` under
+both `pwsh` and `powershell.exe`. Pass `-InspectSidecarKeyForRuntime` with
+the recorded inner `inputManifest.runtimeCacheKey` from `cache-manifest.json`,
+the same media flags and an explicit `-MediaToolsDir`. This read-only comparison
+returns the application and full sidecar keys without provisioning Python or
+staging files. Confirm actual reuse in `build-timing.json` via
+`sidecar.cache.hit` or `sidecar.targetCurrent`. Normal builds always verify
+the pinned interpreter and compute the runtime key from source.
+
+On 2026-12-17, a local Windows comparison using the 0.5.167 sources, official
+CPython 3.14.9 and the same validated frozen runtime measured 38.693 s for the
+original packaging step (runtime hit, complete sidecar miss) and 17.857 s for
+the corrected step (complete sidecar hit). The PowerShell 7 producer ran
+separately. Each Windows PowerShell 5.1 run used a fresh output directory and
+included frozen import and application validation. Of 567 output files, 565
+were byte-identical across those two runs. Only build metadata and the FFmpeg
+profile's timestamp and paths differed. A second restore with only the complete
+sidecar cache available also hit (19.127 s). These timings cover backend
+preparation only, excluding Tauri staging, signing and publication.
+
 For build-time triage, use the GitHub Step Summary and
 `release-metadata\build-timing.json` before removing checks. The v0.4.15 GitHub
 release build showed that media-preparation smoke and runtime dependency

@@ -172,6 +172,61 @@ def _version_bump(root: Path) -> None:
     assert json.loads((root / "Frontend/package.json").read_text(encoding="utf-8"))["version"] == "99.88.77"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="The installer uses Windows PowerShell 5.1")
+def test_backend_producer_and_packager_share_the_inner_sidecar_key(tmp_path: Path) -> None:
+    # The outer workflow fingerprints already agreed in v0.5.167. Exercise
+    # the builder itself with names that collate differently on .NET and .NET Framework.
+    (tmp_path / "packaging").mkdir()
+    for name in ("backend-sidecar-output-contract.json", "quickjs-youtube-runtime-lock-v1.json"):
+        shutil.copyfile(ROOT / "packaging" / name, tmp_path / "packaging" / name)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "meeting_store.py").touch()
+    (src / "meeting_store_audio.py").touch()
+    version = src / "version.py"
+    version.write_bytes(b'__version__ = "1.0.0"\n')
+    marker = src / ".gitkeep"
+    marker.write_bytes(b" \r\n")
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "--", "src"], cwd=tmp_path, check=True, capture_output=True)
+    media = tmp_path / "media"
+    media.mkdir()
+    for name in ("codec.dll", "codec_extra.dll", "ffmpeg.exe", "ffprobe.exe"):
+        (media / name).write_bytes(b"fixture")
+
+    def keys(shell: str) -> dict[str, str]:
+        output = subprocess.check_output(
+            [
+                shell,
+                "-NoProfile",
+                "-File",
+                str(ROOT / "scripts/build_tauri_backend_sidecar.ps1"),
+                "-RepoRoot",
+                str(tmp_path),
+                "-InspectSidecarKeyForRuntime",
+                "a" * 64,
+                "-BundleMediaTools",
+                "-MediaToolsDir",
+                str(media),
+            ],
+            cwd=tmp_path,
+            timeout=30,
+        )
+        return json.loads(output)
+
+    producer = keys("pwsh")
+    marker.write_bytes(b" \n")
+    assert keys("powershell.exe") == producer
+    version.write_bytes(b'__version__ = "1.0.1"\n')
+    updated = keys("pwsh")
+    assert updated["applicationLayerKey"] != producer["applicationLayerKey"]
+    assert updated["cacheKey"] != producer["cacheKey"]
+    (media / "codec.dll").write_bytes(b"changed")
+    new_media = keys("pwsh")
+    assert new_media["applicationLayerKey"] == updated["applicationLayerKey"]
+    assert new_media["cacheKey"] != updated["cacheKey"]
+
+
 def _cache_hash_inputs(root: Path) -> dict[str, tuple[tuple[str, str], ...]]:
     """Read every explicit Actions cache's actual hashFiles input closure."""
     result = {}

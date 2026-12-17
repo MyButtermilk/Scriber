@@ -7,6 +7,10 @@ The generated sidecar can be launched by the Rust supervisor through
 SCRIBER_BACKEND_EXE or by copying it next to the Tauri release executable under
 target\release\backend.
 
+Use -InspectSidecarKeyForRuntime with a recorded runtime SHA-256 to compare
+application and media inputs across hosts. This read-only operation returns
+before the build. A real build always derives and validates its own runtime.
+
 Typical flow:
   powershell -ExecutionPolicy Bypass -File scripts\build_tauri_backend_sidecar.ps1 -InstallPyInstaller -CopyToTauriRelease
   powershell -ExecutionPolicy Bypass -File scripts\build_tauri_backend_sidecar.ps1 -BundleMediaTools -CopyToTauriRelease
@@ -62,7 +66,9 @@ param(
     [string]$PythonRuntimeLockPath = "packaging\cpython-windows-runtime-input-lock-v1.json",
     [string]$AuthenticodeCertificateThumbprint = "",
     [string]$AuthenticodeTimestampUrl = "",
-    [switch]$CopyToTauriRelease
+    [switch]$CopyToTauriRelease,
+    [ValidatePattern('^[0-9a-f]{64}$')]
+    [string]$InspectSidecarKeyForRuntime
 )
 
 $ErrorActionPreference = "Stop"
@@ -498,7 +504,7 @@ function Get-FileHashEntry {
     )
     $isText = (
         $item.Extension -in $textExtensions -or
-        $item.Name -in @("Cargo.lock", "Dockerfile", "LICENSE", "Makefile", ".node-version")
+        $item.Name -in @("Cargo.lock", "Dockerfile", "LICENSE", "Makefile", ".gitkeep", ".node-version")
     )
     if ($isText) {
         return Get-ContentHashEntry -Root $Root -Path $item.FullName -Content ([System.IO.File]::ReadAllText($item.FullName))
@@ -553,6 +559,16 @@ function Get-InputFileEntries {
     return $entries
 }
 
+function Get-OrdinalPaths {
+    param([string[]]$Paths)
+
+    # pwsh (producer) and Windows PowerShell (packager) collate dots and
+    # underscores differently. Manifest arrays must have the same byte order.
+    if ($Paths.Count) {
+        return [System.Collections.Generic.SortedSet[string]]::new($Paths, [StringComparer]::Ordinal)
+    }
+}
+
 function Get-GitTrackedFileEntries {
     param(
         [string]$Root,
@@ -564,7 +580,7 @@ function Get-GitTrackedFileEntries {
         throw "Could not enumerate tracked backend application files."
     }
     $entries = @()
-    foreach ($relativePath in @($trackedPaths | Where-Object { $_ } | Sort-Object -Unique)) {
+    foreach ($relativePath in Get-OrdinalPaths -Paths $trackedPaths) {
         $candidate = Join-Path $Root ($relativePath -replace '/', '\')
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
             throw "Tracked backend application file is missing: $relativePath"
@@ -589,11 +605,12 @@ function Get-PythonFileEntries {
         if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
             throw "Required Python source directory is missing: $relativeDirectory"
         }
-        foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File -Filter "*.py" | Sort-Object FullName) {
-            if ($file.FullName -match "\\__pycache__\\") {
-                throw "Python source enumeration encountered bytecode cache content: $($file.FullName)"
+        $paths = Get-ChildItem -LiteralPath $directory -Recurse -File -Filter "*.py" | Select-Object -ExpandProperty FullName
+        foreach ($path in Get-OrdinalPaths -Paths $paths) {
+            if ($path -match "\\__pycache__\\") {
+                throw "Python source enumeration encountered bytecode cache content: $path"
             }
-            $entries += Get-FileHashEntry -Root $Root -Path $file.FullName
+            $entries += Get-FileHashEntry -Root $Root -Path $path
         }
     }
     return @($entries)
@@ -926,6 +943,7 @@ function Get-SidecarInputManifest {
     param(
         [string]$Root,
         [string]$RuntimeCacheKey,
+        [object]$ApplicationManifest,
         [string]$SearchDir,
         [bool]$BundleTools,
         [bool]$UseProfileB,
@@ -938,8 +956,9 @@ function Get-SidecarInputManifest {
     $tools = @()
     if ($BundleTools -or $SearchDir) {
         if ($SearchDir) {
-            foreach ($dll in Get-ChildItem -LiteralPath $SearchDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | Sort-Object Name) {
-                $tools += Get-ToolMetadataEntry -Path $dll.FullName -Name ("dll:{0}" -f $dll.Name)
+            $dlls = Get-ChildItem -LiteralPath $SearchDir -Filter "*.dll" -File | Select-Object -ExpandProperty FullName
+            foreach ($dll in Get-OrdinalPaths -Paths $dlls) {
+                $tools += Get-ToolMetadataEntry -Path $dll -Name ("dll:{0}" -f [System.IO.Path]::GetFileName($dll))
             }
         }
         $tools += Get-ToolMetadataEntry -Path (Resolve-MediaTool -Names @("ffmpeg.exe", "ffmpeg") -SearchDir $SearchDir) -Name "ffmpeg"
@@ -956,7 +975,7 @@ function Get-SidecarInputManifest {
         apiVersion = "3"
         outputContract = Get-BackendSidecarOutputContract -Root $Root
         runtimeCacheKey = $RuntimeCacheKey
-        application = Get-BackendApplicationInputManifest -Root $Root
+        application = $ApplicationManifest
         flags = [ordered]@{
             bundleMediaTools = $BundleTools
             useProfileBFfmpeg = $UseProfileB
@@ -966,6 +985,26 @@ function Get-SidecarInputManifest {
             pyInstallerClean = $PyInstallerClean
         }
         tools = $tools
+    }
+}
+
+function Get-SidecarCacheIdentity {
+    param([string]$RuntimeKey, [object]$ApplicationManifest)
+
+    $manifest = Get-SidecarInputManifest `
+        -Root $RepoRoot `
+        -RuntimeCacheKey $RuntimeKey `
+        -ApplicationManifest $ApplicationManifest `
+        -SearchDir $MediaToolsDir `
+        -BundleTools ([bool]$BundleMediaTools) `
+        -UseProfileB ([bool]$UseProfileBFfmpeg) `
+        -UseGyanEssentials ([bool]$UseGyanFfmpegEssentials) `
+        -SkipFfprobe ([bool]$SkipBundledFfprobe) `
+        -ValidateSlimBundle ([bool]$ValidateSlimMediaTools) `
+        -PyInstallerClean (-not [bool]$LocalPyInstallerNoClean)
+    return [ordered]@{
+        cacheKey = Get-StringSha256 -Value ($manifest | ConvertTo-Json -Depth 8 -Compress)
+        inputManifest = $manifest
     }
 }
 
@@ -3483,6 +3522,27 @@ function Copy-MediaTools {
 }
 
 $RepoRoot = (Resolve-Path $RepoRoot).Path
+if ($UseProfileBFfmpeg -and $UseGyanFfmpegEssentials) {
+    throw "Use either -UseProfileBFfmpeg or -UseGyanFfmpegEssentials, not both."
+}
+if ($UseProfileBFfmpeg -and $MediaToolsDir) {
+    $ValidateSlimMediaTools = $true
+}
+if ($PSBoundParameters.ContainsKey("InspectSidecarKeyForRuntime")) {
+    if (($BundleMediaTools -or $UseProfileBFfmpeg -or $UseGyanFfmpegEssentials) -and -not $MediaToolsDir) {
+        throw "Backend key inspection requires an explicit MediaToolsDir for media builds."
+    }
+    if ($MediaToolsDir) {
+        $MediaToolsDir = (Resolve-Path -LiteralPath $MediaToolsDir).Path
+    }
+    $application = Get-BackendApplicationInputManifest -Root $RepoRoot
+    $identity = Get-SidecarCacheIdentity -RuntimeKey $InspectSidecarKeyForRuntime -ApplicationManifest $application
+    [ordered]@{
+        applicationLayerKey = Get-StringSha256 -Value ($application | ConvertTo-Json -Depth 10 -Compress)
+        cacheKey = $identity.cacheKey
+    } | ConvertTo-Json -Compress
+    return
+}
 $script:BackendRuntimeContractRevision = Get-BackendRuntimeContractRevisionFromSource -Root $RepoRoot
 $PythonPath = Resolve-PythonPath -Root $RepoRoot -Requested $PythonPath
 if (-not $DistRoot) {
@@ -3668,10 +3728,6 @@ if (-not (Test-Path $SpecPath)) {
     throw "Missing PyInstaller spec: $SpecPath"
 }
 
-if ($UseProfileBFfmpeg -and $UseGyanFfmpegEssentials) {
-    throw "Use either -UseProfileBFfmpeg or -UseGyanFfmpegEssentials, not both."
-}
-
 $preparedMediaTools = $null
 if ($UseProfileBFfmpeg -and -not $MediaToolsDir) {
     Invoke-TimedStep -Label "prepare-profile-b-ffmpeg" -Command {
@@ -3742,7 +3798,6 @@ if ($UseProfileBFfmpeg -and -not $MediaToolsDir) {
     $ValidateSlimMediaTools = $true
 } elseif ($UseProfileBFfmpeg -and $MediaToolsDir) {
     Write-Host "Using explicit MediaToolsDir; skipping Profile B FFmpeg preparation."
-    $ValidateSlimMediaTools = $true
 } elseif ($UseGyanFfmpegEssentials -and -not $MediaToolsDir) {
     Invoke-TimedStep -Label "prepare-gyan-ffmpeg-essentials" -Command {
         $prepareScript = Join-Path $RepoRoot "scripts\prepare_gyan_ffmpeg_essentials.ps1"
@@ -3812,20 +3867,9 @@ $applicationLayerKey = $script:BackendApplicationLayerKey
 
 if ($cacheEnabled) {
     Invoke-TimedStep -Label "sidecar-cache-key" -Command {
-        $inputManifest = Get-SidecarInputManifest `
-            -Root $RepoRoot `
-            -RuntimeCacheKey $runtimeCacheKey `
-            -SearchDir $MediaToolsDir `
-            -BundleTools ([bool]$BundleMediaTools) `
-            -UseProfileB ([bool]$UseProfileBFfmpeg) `
-            -UseGyanEssentials ([bool]$UseGyanFfmpegEssentials) `
-            -SkipFfprobe ([bool]$SkipBundledFfprobe) `
-            -ValidateSlimBundle ([bool]$ValidateSlimMediaTools) `
-            -PyInstallerClean (-not [bool]$LocalPyInstallerNoClean)
-        $inputManifestJson = $inputManifest | ConvertTo-Json -Depth 8 -Compress
-        $script:SidecarInputManifest = $inputManifest
-        $script:SidecarInputManifestJson = $inputManifestJson
-        $script:SidecarCacheKey = Get-StringSha256 -Value $inputManifestJson
+        $identity = Get-SidecarCacheIdentity -RuntimeKey $runtimeCacheKey -ApplicationManifest $script:BackendApplicationInputManifest
+        $script:SidecarInputManifest = $identity.inputManifest
+        $script:SidecarCacheKey = $identity.cacheKey
     }
     $cacheKey = $script:SidecarCacheKey
     # Keep the on-disk entry short enough for Windows PowerShell 5.1/.NET

@@ -246,6 +246,11 @@ Already implemented and should not be regressed:
   concrete version. The outer GitHub workflow fingerprint is an additional
   cache-source binding and must never be treated as the builder's inner runtime
   key or retroactively attached while validating a restored cache.
+- Use ordinal path order for the backend's tracked application files, runtime
+  Python files and media DLLs. PowerShell 7 and Windows PowerShell 5.1 collate
+  punctuation differently. Hash one application manifest per build and reuse
+  it for the complete sidecar key. Normalize line endings for text inputs,
+  including `.gitkeep`, while preserving byte-level checks on staged files.
 - Target-current sidecar metadata that skips restoring/copying the backend tree
   when `target\release\backend` already matches the current cache key and
   release resource flags.
