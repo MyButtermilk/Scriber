@@ -104,7 +104,7 @@ def _safe_member(name: str, kind: str) -> bool:
         return (
             len(session) >= 2
             and SHELL_CRATE.fullmatch(session[0]) is not None
-            and path.suffix in {".lock", ".bin", ".o", ".obj", ".bc"}
+            and (path.name == "metadata.rmeta" or path.suffix in {".lock", ".bin", ".o", ".obj", ".bc"})
         )
     if kind == "rust":
         prefix = "Frontend/src-tauri/target/release/"

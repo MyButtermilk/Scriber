@@ -98,11 +98,19 @@ def test_only_missed_components_are_exported(tmp_path: Path) -> None:
 
 def test_shell_state_roundtrips_independently_and_alongside_rust_dependencies(tmp_path: Path) -> None:
     source = tmp_path / "source"
-    shell = f"{INCREMENTAL}/scriber_shell_core-123/s-abc/dep-graph.bin"
+    session = f"{INCREMENTAL}/scriber_shell_core-123"
+    shell_files = {
+        f"{session}/s-abc.lock": b"",
+        f"{session}/s-abc/metadata.rmeta": b"metadata",
+        f"{session}/s-abc/dep-graph.bin": b"graph",
+        f"{session}/s-abc/unit.o": b"object",
+        f"{session}/s-abc/unit.pre-lto.bc": b"bitcode",
+    }
     dependency = f"{INCREMENTAL}/serde-123/s-abc/dep-graph.bin"
     wrapper = f"{INCREMENTAL}/scriber_desktop_lib-123/s-abc/dep-graph.bin"
-    write(source, shell, b"shell")
-    write(source, f"{INCREMENTAL}/scriber_shell_core-123/s-abc/unexpected.exe")
+    for path, data in shell_files.items():
+        write(source, path, data)
+    write(source, f"{session}/s-abc/unexpected.exe")
     write(source, dependency, b"dependency")
     write(source, wrapper, b"never reuse")
     write(source, DEPENDENCY)
@@ -116,9 +124,7 @@ def test_shell_state_roundtrips_independently_and_alongside_rust_dependencies(tm
         target.mkdir()
         export_snapshot(repo_root=source, output=output, identity=IDENTITY, keys=keys)
         import_snapshot(repo_root=target, snapshot=output, identity=IDENTITY, expected_keys=keys)
-        expected = {}
-        if "shell" in keys:
-            expected[shell] = b"shell"
+        expected = shell_files.copy() if "shell" in keys else {}
         if "rust" in keys:
             expected.update({dependency: b"dependency", DEPENDENCY: b"dependency"})
         assert {
