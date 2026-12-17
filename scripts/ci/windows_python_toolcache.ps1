@@ -53,7 +53,15 @@ function Get-InterpreterTreeHash {
         while ($dirs.Count) {
             foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($dirs.Pop())) {
                 $attributes = [IO.File]::GetAttributes($path)
-                if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link in Python cache." }
+                if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    # The official Windows installer adds exactly this alias.
+                    # Check its immediate target, never traverse arbitrary links.
+                    if ($path -ne (Join-Path $python "python3.exe") -or
+                        ($attributes -band [IO.FileAttributes]::Directory) -or
+                        [IO.File]::ResolveLinkTarget($path, $false).FullName -ne (Join-Path $python "python.exe")) {
+                        throw "Unexpected link in Python cache."
+                    }
+                }
                 if ($attributes -band [IO.FileAttributes]::Directory) { $dirs.Push($path) }
                 elseif ($path -cne $stamp) { $files.Add($path) }
             }
