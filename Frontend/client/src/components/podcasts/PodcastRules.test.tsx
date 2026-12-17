@@ -135,7 +135,7 @@ it("explains incomplete feeds without blocking a valid draft", async () => {
     }),
   );
   mount(request);
-  const minutes = screen.getByRole("textbox", { name: "Maximum duration" });
+  const minutes = screen.getByRole("textbox", { name: "Maximum duration in minutes" });
   fireEvent.change(minutes, { target: { value: "90" } });
   expect(await screen.findByText("Title missing or cut short · Manual only")).toBeVisible();
   expect(screen.getByText("May be an older episode · Manual only")).toBeVisible();
