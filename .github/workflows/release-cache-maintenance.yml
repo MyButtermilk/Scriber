@@ -489,6 +489,8 @@ jobs:
       # the durable ZIP. An embedded handoff only carries newly built layers.
       - name: Recover missing embedded runtime from its exact release artifact
         id: runtime-fallback
+        # A bad optional archive must not block other component publications.
+        continue-on-error: true
         if: >-
           steps.handoff.outputs.current == 'true' &&
           steps.runtime-lookup.outputs.cache-hit != 'true' &&
@@ -503,6 +505,8 @@ jobs:
             -Tag $env:SCRIBER_BACKEND_RUNTIME_ARTIFACT_TAG `
             -AssetName "scriber-backend-runtime-Windows-python-$($env:SCRIBER_RELEASE_PYTHON_VERSION)-${{ hashFiles('build/cache-keys/backend-runtime.txt') }}.zip" `
             -DestinationPath build\tauri-sidecar-runtime-cache
+          & .\scripts\ci\validate_backend_runtime_cache.ps1 `
+            -ExpectedWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}"
 
       - name: Validate imported cache payload without executing it
         id: validated-products
@@ -518,8 +522,7 @@ jobs:
           if (
             "${{ steps.handoff.outputs.publish-backend-runtime }}" -eq "true" -or
             ("${{ steps.runtime-lookup.outputs.cache-hit }}" -ne "true" -and
-              ("${{ steps.cold-import.outputs.usable }}" -eq "true" -or
-               "${{ steps.runtime-fallback.outputs.restored }}" -eq "true"))
+             "${{ steps.cold-import.outputs.usable }}" -eq "true")
           ) {
             & .\scripts\ci\validate_backend_runtime_cache.ps1 `
               -ExpectedWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}" `
@@ -560,10 +563,14 @@ jobs:
           }
 
       - name: Save validated frozen runtime on the default branch
+        continue-on-error: true
         if: >-
           steps.mutation-guard.outputs.current == 'true' &&
-          steps.validated-products.outputs.runtime-ready == 'true' &&
-          steps.runtime-lookup.outputs.cache-hit != 'true'
+          steps.runtime-lookup.outputs.cache-hit != 'true' &&
+          (steps.validated-products.outputs.runtime-ready == 'true' ||
+           (steps.runtime-fallback.outcome == 'success' &&
+            steps.runtime-fallback.outputs.restored == 'true' &&
+            steps.runtime-fallback.outputs.usable == 'true'))
         uses: actions/cache/save@v6
         with:
           path: build/tauri-sidecar-runtime-cache
