@@ -12,7 +12,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts.ci import release_build_dependency_snapshot as snapshot_tool
 from scripts.ci.release_build_dependency_snapshot import (
+    INCREMENTAL,
     MANIFEST,
     _identity,
     export_snapshot,
@@ -25,6 +27,7 @@ KEYS = {
     "frontend": "scriber-frontend-node-modules-Windows-node-" + "c" * 64 + "-" + "d" * 64,
 }
 DEPENDENCY = "Frontend/src-tauri/target/release/deps/libserde-123.rlib"
+SHELL_KEY = "scriber-shell-incremental-v1-Windows-" + "b" * 64 + "-" + "e" * 64
 
 
 def write(root: Path, name: str, value: bytes = b"dependency") -> Path:
@@ -91,6 +94,74 @@ def test_only_missed_components_are_exported(tmp_path: Path) -> None:
     )
     assert set(result["components"]) == {"frontend"}
     assert not (tmp_path / "snapshot/rust-dependencies.tar.zst").exists()
+
+
+def test_shell_state_roundtrips_independently_and_alongside_rust_dependencies(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    shell = f"{INCREMENTAL}/scriber_shell_core-123/s-abc/dep-graph.bin"
+    dependency = f"{INCREMENTAL}/serde-123/s-abc/dep-graph.bin"
+    wrapper = f"{INCREMENTAL}/scriber_desktop_lib-123/s-abc/dep-graph.bin"
+    write(source, shell, b"shell")
+    write(source, dependency, b"dependency")
+    write(source, wrapper, b"never reuse")
+    write(source, DEPENDENCY)
+    for label, keys in (
+        ("shell", {"shell": SHELL_KEY}),
+        ("rust", {"rust": KEYS["rust"]}),
+        ("both", {"shell": SHELL_KEY, "rust": KEYS["rust"]}),
+    ):
+        output = tmp_path / f"snapshot-{label}"
+        target = tmp_path / label
+        target.mkdir()
+        export_snapshot(repo_root=source, output=output, identity=IDENTITY, keys=keys)
+        import_snapshot(repo_root=target, snapshot=output, identity=IDENTITY, expected_keys=keys)
+        expected = {}
+        if "shell" in keys:
+            expected[shell] = b"shell"
+        if "rust" in keys:
+            expected.update({dependency: b"dependency", DEPENDENCY: b"dependency"})
+        assert {
+            path.relative_to(target).as_posix(): path.read_bytes() for path in target.rglob("*") if path.is_file()
+        } == expected, label
+
+
+def test_shell_cache_rejects_wrong_source_key_and_non_shell_payload(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    root = tmp_path / "source"
+    write(root, f"{INCREMENTAL}/scriber_shell_core-123/s-abc/dep-graph.bin")
+    output = tmp_path / "snapshot"
+    keys = {"shell": SHELL_KEY}
+    manifest = export_snapshot(repo_root=root, output=output, identity=IDENTITY, keys=keys)
+    with pytest.raises(ValueError, match="cache identity"):
+        import_snapshot(
+            repo_root=target, snapshot=output, identity=IDENTITY, expected_keys={"shell": SHELL_KEY[:-1] + "a"}
+        )
+    entry = manifest["components"]["shell"]
+    archive = output / entry["archive"]
+    with tarfile.open(archive, "w:zst") as stream:
+        stream.addfile(tarfile.TarInfo(f"{INCREMENTAL}/scriber_desktop-123/dep-graph.bin"))
+    entry.update(sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), length=archive.stat().st_size)
+    (output / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsafe"):
+        import_snapshot(repo_root=target, snapshot=output, identity=IDENTITY, expected_keys=keys)
+    assert not list(target.iterdir())
+
+
+def test_oversized_shell_does_not_discard_dependency_refresh(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    write(source, DEPENDENCY)
+    write(source, f"{INCREMENTAL}/scriber_shell_core-123/s-abc/dep-graph.bin")
+    monkeypatch.setattr(snapshot_tool, "SHELL_LIMITS", (10, 4))
+    snapshot_dir = tmp_path / "snapshot"
+    keys = {"shell": SHELL_KEY, "rust": KEYS["rust"]}
+    export_snapshot(repo_root=source, output=snapshot_dir, identity=IDENTITY, keys=keys)
+    target = tmp_path / "target"
+    target.mkdir()
+    result = import_snapshot(repo_root=target, snapshot=snapshot_dir, identity=IDENTITY, expected_keys=keys)
+    assert set(result["components"]) == {"rust"}
+    assert (target / DEPENDENCY).is_file()
+    assert not (target / INCREMENTAL).exists()
 
 
 def test_no_full_tree_copy_or_source_mutation(snapshot) -> None:
@@ -265,6 +336,10 @@ def test_maintenance_publishes_only_source_bound_passive_dependencies_on_default
     workflow = yaml.safe_load((root / ".github/workflows/release-cache-maintenance.yml").read_text(encoding="utf-8"))
     job = workflow["jobs"]["publish-build-dependencies"]
     assert "needs" not in job
+    assert set(workflow["jobs"]["prune-release-caches"]["needs"]) == {
+        "publish-build-dependencies",
+        "publish-finished-caches",
+    }
     assert "github.event.workflow_run.conclusion == 'success'" in job["if"]
     steps = job["steps"]
     guard = steps[0]
@@ -294,7 +369,21 @@ def test_maintenance_publishes_only_source_bound_passive_dependencies_on_default
     assert "release_build_dependency_snapshot.py import" in reader["run"]
     assert "--source-run-attempt" in reader["run"]
     caches = [step for step in steps if step.get("uses") == "actions/cache/save@v6"]
-    assert len(caches) == 2
+    release = yaml.safe_load((root / ".github/workflows/release-windows.yml").read_text(encoding="utf-8"))
+    producer = release["jobs"]["prepare-tauri-cold"]["steps"]
+    restore = next(step for step in producer if step.get("id") == "cold-shell")
+    fallback = next(step for step in release["jobs"]["build-windows"]["steps"] if step["name"] == restore["name"])
+    assert fallback["with"] == restore["with"]
+    assert "steps.cold-products.outputs.usable != 'true'" in fallback["if"]
+    assert "steps.tauri-app-binary-import.outputs.usable != 'true'" in fallback["if"]
+    lookup = next(step for step in steps if step.get("id") == "dependency-shell-cache")
+    shell_save = next(step for step in caches if "shell-ready" in step["if"])
+    for field in ("path", "key"):
+        assert restore["with"][field] == lookup["with"][field] == shell_save["with"][field]
+    assert restore["with"]["path"] == f"{INCREMENTAL}/scriber_shell_core-*"
+    assert "rust-dependencies.txt" in restore["with"]["restore-keys"]
+    assert "rust-release.txt" in restore["with"]["key"]
+    assert len(caches) == 3
     for step in caches:
         assert steps.index(step) > steps.index(reader)
         assert "steps.dependency-import.outputs." in step["if"]

@@ -1094,7 +1094,16 @@ jobs:
         if: steps.cold-products.outputs.usable != 'true'
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\prune_rust_dependency_cache.ps1
+          & .\scripts\ci\prune_rust_dependency_cache.ps1 -ResetShellIncremental
+
+      - name: Restore shell compiler state
+        if: steps.cold-products.outputs.usable != 'true' && steps.tauri-app-binary-import.outputs.usable != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: Frontend/src-tauri/target/release/incremental/scriber_shell_core-*
+          key: scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-${{ hashFiles('build/cache-keys/rust-release.txt') }}
+          restore-keys: |
+            scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-
 
       - name: Restore Rust audio sidecar cache
         id: rust-audio-sidecar-cache
@@ -2298,7 +2307,7 @@ jobs:
         if: env.SCRIBER_SAVE_ACTIONS_CACHES == 'true' && steps.rust-build-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\prune_rust_dependency_cache.ps1
+          & .\scripts\ci\prune_rust_dependency_cache.ps1 -ResetShellIncremental
 
       - name: Save Rust build cache
         if: env.SCRIBER_SAVE_ACTIONS_CACHES == 'true' && steps.rust-build-cache.outputs.cache-hit != 'true'

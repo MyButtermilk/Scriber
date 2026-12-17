@@ -138,6 +138,10 @@ def _validate_keys(keys: dict[str, str]) -> None:
             raise ValueError("Invalid dependency cache key")
 
 
+class _OptionalShellMiss(Exception):
+    """The compiler produced no reusable session or exceeded the size budget."""
+
+
 def _export_component(repo_root: Path, output: Path, kind: str, key: str) -> dict[str, Any]:
     started = time.monotonic()
     name = f"{kind}-dependencies.tar.zst"
@@ -173,8 +177,12 @@ def _export_component(repo_root: Path, output: Path, kind: str, key: str) -> dic
                     count += 1
                     total += size
                     if count > max_files or total > max_bytes:
+                        if kind == "shell":
+                            raise _OptionalShellMiss("Shell compiler state exceeds its size budget")
                         raise ValueError("Dependency snapshot exceeds its bounded inventory")
                     archive.add(path, arcname=relative, recursive=False)
+    if kind == "shell" and count == 0:
+        raise _OptionalShellMiss("No shell compiler state was produced")
     if count == 0 or (kind == "rust" and not any(root.endswith("/deps") for root in roots)):
         raise ValueError("Required compiled dependencies are missing")
     if kind == "frontend" and not (repo_root / "Frontend/node_modules/.package-lock.json").is_file():
@@ -197,7 +205,17 @@ def export_snapshot(*, repo_root: Path, output: Path, identity: dict[str, Any], 
     output.mkdir(parents=True, exist_ok=False)
     with ThreadPoolExecutor(max_workers=len(keys)) as executor:
         futures = {kind: executor.submit(_export_component, repo_root, output, kind, key) for kind, key in keys.items()}
-        components = {kind: future.result() for kind, future in futures.items()}
+        components = {}
+        for kind, future in futures.items():
+            try:
+                components[kind] = future.result()
+            except _OptionalShellMiss as exc:
+                # Never discard a freshly warmed Rust or npm dependency cache
+                # just because the optional incremental layer is unavailable.
+                (output / "shell-dependencies.tar.zst").unlink(missing_ok=True)
+                print(f"Skipping optional shell cache: {exc}")
+    if not components:
+        raise ValueError("No reusable dependency state to publish")
     manifest = {"apiVersion": 1, **identity, "components": components}
     (output / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest

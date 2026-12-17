@@ -240,6 +240,11 @@ jobs:
 
   publish-finished-caches:
     name: Publish finished release caches
+    outputs:
+      ready-for-pruning: >-
+        ${{ steps.mutation-guard.outputs.current == 'true' &&
+            (steps.publish-finished-caches.outcome == 'skipped' ||
+             steps.publish-finished-caches.outputs.failed-count == '0') }}
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -555,15 +560,30 @@ jobs:
             throw "One or more requested cache publications failed; superseded-cache pruning is blocked."
           }
 
+  # Both publishers run in parallel. Wait for the new dependency generation
+  # before taking the cache inventory, including on a shell-only refresh.
+  prune-release-caches:
+    needs: [publish-build-dependencies, publish-finished-caches]
+    if: needs.publish-finished-caches.outputs.ready-for-pruning == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
       - name: Prune superseded release-cache generations
-        if: >-
-          steps.mutation-guard.outputs.current == 'true' &&
-          (steps.publish-finished-caches.outcome == 'skipped' ||
-           steps.publish-finished-caches.outputs.failed-count == '0')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
+          $latest = & gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/release-windows.yml/runs?event=push&status=success&per_page=100" --jq '[.workflow_runs[] | select(.head_branch | startswith("v")) | .id] | max'
+          if ($LASTEXITCODE -ne 0) { throw "Could not verify the current release before cache pruning." }
+          if ($latest -ne $env:SOURCE_RUN_ID) {
+            Write-Warning "Release superseded or unconfirmed. Skipping cache pruning."
+            return
+          }
           & .\scripts\ci\prune_obsolete_release_caches.ps1 `
             -Repo "${{ github.repository }}" `
             -Apply
