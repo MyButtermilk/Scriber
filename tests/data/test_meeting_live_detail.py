@@ -1,7 +1,7 @@
 """Database work budgets for loading an active Meeting's live transcript."""
 
 import pytest
-from test_meeting_store import create_request, store as store
+from test_meeting_store import create_request
 
 from src import database
 from src.data.meeting_store import MeetingStore
