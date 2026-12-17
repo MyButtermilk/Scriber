@@ -10,10 +10,13 @@ identity is logged, and the temporary text is excluded from Windows history.
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from ctypes import wintypes
 from typing import Any
 
@@ -25,12 +28,16 @@ from src.runtime.dictation_target import DictationInsertion
 _WM_RENDERFORMAT = 0x0305
 _WM_RENDERALLFORMATS = 0x0306
 _WM_DESTROYCLIPBOARD = 0x0307
+_WM_SCRIBER_WAKE = 0x8000
+_INFINITE = 0xFFFFFFFF
 _CF_UNICODETEXT = 13
 _SINGLE_READ_CONTROL_CLASSES = {"edit"}
 _HANDOFF_GRACE_SECONDS = 0.1
 
 _WIN32_LOCK = threading.Lock()
 _WIN32_APIS: tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]] | None = None
+_HOST_LOCK = threading.Lock()
+_CLIPBOARD_LEASE_HOST: _ClipboardLeaseHost | None = None
 
 
 def _get_win32_clipboard_apis() -> tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]]:
@@ -101,6 +108,7 @@ def _get_win32_clipboard_apis() -> tuple[Any, Any, type[ctypes.Structure], Any, 
             ),
             "TranslateMessage": ([ctypes.POINTER(wintypes.MSG)], wintypes.BOOL),
             "DispatchMessageW": ([ctypes.POINTER(wintypes.MSG)], pointer),
+            "PostMessageW": ([wintypes.HWND, wintypes.UINT, ctypes.c_size_t, pointer], wintypes.BOOL),
             "MsgWaitForMultipleObjectsEx": (
                 [wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD],
                 wintypes.DWORD,
@@ -131,6 +139,229 @@ def _get_win32_clipboard_apis() -> tuple[Any, Any, type[ctypes.Structure], Any, 
         return _WIN32_APIS
 
 
+class _ClipboardLeaseHost:
+    """Persistent Win32 message-only window and daemon thread for clipboard leases."""
+
+    def __init__(self, apis: tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]]) -> None:
+        self._apis = apis
+        self._user32 = apis[0]
+        self._state_lock = threading.Lock()
+        self._pending: deque[WindowsClipboardLease] = deque()
+        self._active_lease: WindowsClipboardLease | None = None
+        self._hwnd: Any = None
+        self._ready = threading.Event()
+        self._started = False
+        self._closed = False
+        self._start_error: str | None = None
+        self._thread = threading.Thread(target=self._run, name="scriber-clipboard-lease-host", daemon=True)
+
+    @property
+    def user32(self) -> Any:
+        return self._user32
+
+    @property
+    def start_error(self) -> str | None:
+        return self._start_error
+
+    def start(self) -> bool:
+        if not self._thread.is_alive() and not self._ready.is_set():
+            self._thread.start()
+        if not self._ready.wait(2):
+            self._closed = True
+            self._start_error = "ownerStartTimeout"
+            return False
+        return self._started and not self._closed and self._thread.is_alive() and bool(self._hwnd)
+
+    def is_alive(self) -> bool:
+        return self._started and not self._closed and self._thread.is_alive() and bool(self._hwnd)
+
+    def submit(self, lease: WindowsClipboardLease) -> bool:
+        with self._state_lock:
+            if not self.is_alive():
+                return False
+            lease._host = self
+            self._pending.append(lease)
+        self.wake()
+        return True
+
+    def wake(self) -> None:
+        hwnd = self._hwnd
+        user32 = self._user32
+        if hwnd and user32 is not None:
+            with suppress(Exception):
+                user32.PostMessageW(hwnd, _WM_SCRIBER_WAKE, 0, 0)
+
+    def shutdown(self, timeout: float = 1.0) -> None:
+        with self._state_lock:
+            self._closed = True
+        self.wake()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout)
+
+    def _run(self) -> None:
+        user32, kernel32, WNDCLASS, wndproc_type, exclusion_formats = self._apis
+
+        def allocate(data: bytes):
+            handle = kernel32.GlobalAlloc(0x0002, max(1, len(data)))
+            if not handle:
+                raise OSError("clipboardAllocationFailed")
+            address = kernel32.GlobalLock(handle)
+            if not address:
+                kernel32.GlobalFree(handle)
+                raise OSError("clipboardAllocationLockFailed")
+            ctypes.memmove(address, data, len(data))
+            kernel32.GlobalUnlock(handle)
+            return handle
+
+        def put(format_id: int, data: bytes) -> None:
+            handle = allocate(data)
+            if not user32.SetClipboardData(format_id, handle):
+                kernel32.GlobalFree(handle)
+                raise OSError("clipboardSetFailed")
+
+        @wndproc_type
+        def window_proc(hwnd, message, wparam, lparam):
+            if message == _WM_SCRIBER_WAKE:
+                return 0
+            lease = self._active_lease
+            try:
+                if message == _WM_RENDERFORMAT and wparam == _CF_UNICODETEXT:
+                    if lease is None:
+                        return 0
+                    lease._handle_render_format(user32, kernel32, allocate)
+                    return 0
+                if message == _WM_RENDERALLFORMATS:
+                    if lease is None:
+                        return 0
+                    lease._handle_render_all_formats(user32, kernel32, allocate, hwnd)
+                    return 0
+                if message == _WM_DESTROYCLIPBOARD:
+                    return 0
+            except Exception:
+                if lease is not None:
+                    lease.status = "clipboardRenderFailed"
+                logger.warning("Clipboard delayed rendering failed")
+                return 0
+            return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+        class_name = f"ScriberClipboardLeaseHost_{id(self):x}"
+        instance = kernel32.GetModuleHandleW(None)
+        registered = False
+        try:
+            definition = WNDCLASS(lpfnWndProc=window_proc, hInstance=instance, lpszClassName=class_name)
+            if not user32.RegisterClassW(ctypes.byref(definition)):
+                raise OSError("clipboardOwnerRegistrationFailed")
+            registered = True
+            hwnd = user32.CreateWindowExW(0, class_name, None, 0, 0, 0, 0, 0, -3, None, instance, None)
+            if not hwnd:
+                raise OSError("clipboardOwnerCreationFailed")
+            self._hwnd = hwnd
+            self._started = True
+            self._ready.set()
+
+            message = wintypes.MSG()
+            while not self._closed:
+                while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
+                    user32.TranslateMessage(ctypes.byref(message))
+                    user32.DispatchMessageW(ctypes.byref(message))
+
+                lease: WindowsClipboardLease | None = None
+                with self._state_lock:
+                    if self._closed:
+                        break
+                    if self._pending:
+                        lease = self._pending.popleft()
+                        self._active_lease = lease
+
+                if lease is None:
+                    user32.MsgWaitForMultipleObjectsEx(0, None, _INFINITE, 0x04FF, 4)
+                    continue
+
+                try:
+                    lease._run_on_host(
+                        hwnd=hwnd,
+                        user32=user32,
+                        kernel32=kernel32,
+                        exclusion_formats=exclusion_formats,
+                        allocate=allocate,
+                        put=put,
+                    )
+                finally:
+                    with self._state_lock:
+                        self._active_lease = None
+                    lease._host = None
+        except Exception as exc:
+            self._start_error = str(exc) if isinstance(exc, OSError) else "clipboardOwnerFailed"
+            logger.warning("Clipboard lease host exited unexpectedly")
+        finally:
+            pending_leases: list[WindowsClipboardLease] = []
+            with self._state_lock:
+                self._closed = True
+                self._active_lease = None
+                while self._pending:
+                    pending_leases.append(self._pending.popleft())
+            hwnd = self._hwnd
+            self._hwnd = None
+            if hwnd:
+                with suppress(Exception):
+                    user32.DestroyWindow(hwnd)
+            if registered:
+                with suppress(Exception):
+                    user32.UnregisterClassW(class_name, instance)
+            for pending in pending_leases:
+                pending._host = None
+                if pending.status == "starting":
+                    pending.status = self._start_error or "clipboardOwnerFailed"
+                pending._ready.set()
+                pending._handoff.set()
+                pending._finished.set()
+            self._ready.set()
+
+
+def _reset_clipboard_lease_host() -> None:
+    """Shut down and clear the persistent clipboard lease host (used by tests)."""
+    global _CLIPBOARD_LEASE_HOST
+    with _HOST_LOCK:
+        host = _CLIPBOARD_LEASE_HOST
+        _CLIPBOARD_LEASE_HOST = None
+    if host is not None:
+        host.shutdown()
+
+
+def _submit_lease_to_host(lease: WindowsClipboardLease) -> bool:
+    """Submit a lease to the persistent host, lazily creating or recovering it."""
+    global _CLIPBOARD_LEASE_HOST
+    apis = _get_win32_clipboard_apis()
+    current_user32 = apis[0]
+    for _ in range(2):
+        stale_host: _ClipboardLeaseHost | None = None
+        with _HOST_LOCK:
+            host = _CLIPBOARD_LEASE_HOST
+            if host is not None and (not host.is_alive() or host.user32 is not current_user32):
+                stale_host = host
+                _CLIPBOARD_LEASE_HOST = None
+                host = None
+            if host is None:
+                host = _ClipboardLeaseHost(apis)
+                _CLIPBOARD_LEASE_HOST = host
+        if stale_host is not None:
+            stale_host.shutdown()
+        if not host.start():
+            with _HOST_LOCK:
+                if _CLIPBOARD_LEASE_HOST is host:
+                    _CLIPBOARD_LEASE_HOST = None
+            if host.start_error and lease.status == "starting":
+                lease.status = host.start_error
+            return False
+        if host.submit(lease):
+            return True
+        with _HOST_LOCK:
+            if _CLIPBOARD_LEASE_HOST is host:
+                _CLIPBOARD_LEASE_HOST = None
+        host.shutdown()
+    return False
+
+
 class WindowsClipboardLease:
     """Own one temporary clipboard publication until consumed or timed out."""
 
@@ -144,12 +375,14 @@ class WindowsClipboardLease:
         expected_sequence: int | None = None,
         dictation: DictationInsertion | None = None,
         early_restore: bool = True,
+        on_restored: Callable[[int], None] | None = None,
     ) -> None:
         self._text_bytes = text.encode("utf-16-le") + b"\0\0"
         self._snapshot = tuple(snapshot)
         self._target_process_id = target_process_id
         self._dictation = dictation
         self._early_restore = early_restore
+        self._on_restored = on_restored
         self._handoff = threading.Event()
         self._delivered = False
         self._restore_delay = max(0, restore_delay_ms) / 1000
@@ -165,17 +398,31 @@ class WindowsClipboardLease:
         self._mutated = False
         self._sequence = 0
         self._hwnd = None
+        self._host: _ClipboardLeaseHost | None = None
         self._created_at = time.perf_counter()
+        self.restored_sequence: int | None = None
         self.status = "starting"
 
     @property
     def mutated(self) -> bool:
         return self._mutated
 
+    def _wake_host(self) -> None:
+        host = self._host
+        if host is not None:
+            host.wake()
+
     def publish(self) -> bool:
         if sys.platform != "win32":
             return False
-        threading.Thread(target=self._run, name="scriber-clipboard-lease", daemon=True).start()
+        if not _submit_lease_to_host(self):
+            self._cancelled.set()
+            self._handoff.set()
+            self._finished.set()
+            self._ready.set()
+            if self.status == "starting":
+                self.status = "clipboardOwnerCreationFailed"
+            return False
         if not self._ready.wait(2):
             self._cancelled.set()
             # A late owner must observe cancellation before publication. If it
@@ -206,6 +453,7 @@ class WindowsClipboardLease:
             # only the existing handoff budget for its first verified read.
             delay = _HANDOFF_GRACE_SECONDS
         self._restore_at = time.perf_counter() + delay
+        self._wake_host()
 
     def _restore_due(self) -> bool:
         # With a zero delay, restore as soon as the reader releases the
@@ -221,6 +469,7 @@ class WindowsClipboardLease:
         """Wait for the requested bytes, not for the restore-delay timer."""
         if not self._handoff.wait(min(self._restore_delay + _HANDOFF_GRACE_SECONDS, 2.0)):
             self._cancelled.set()
+            self._wake_host()
         return self._delivered
 
     def _may_render(self, user32, reader, reader_pid: int) -> bool:
@@ -242,6 +491,7 @@ class WindowsClipboardLease:
         if not guard.allows():
             self._cancelled.set()
             self._handoff.set()
+            self._wake_host()
             return False
         # Native foreground queries can outlast the caller's handoff wait.
         return intended_reader and not self._cancelled.is_set() and not self._restore_due()
@@ -267,78 +517,67 @@ class WindowsClipboardLease:
             if handle:
                 kernel32.GlobalFree(handle)
 
-    def _run(self) -> None:
-        user32, kernel32, WNDCLASS, wndproc_type, exclusion_formats = _get_win32_clipboard_apis()
+    def _handle_render_format(self, user32: Any, kernel32: Any, allocate: Callable) -> None:
+        reader = user32.GetOpenClipboardWindow()
+        reader_pid = wintypes.DWORD()
+        if reader:
+            user32.GetWindowThreadProcessId(reader, ctypes.byref(reader_pid))
+        reader_class = ctypes.create_unicode_buffer(128)
+        if reader:
+            user32.GetClassNameW(reader, reader_class, len(reader_class))
+        if not self._render(user32, kernel32, allocate, reader, reader_pid.value):
+            return
+        self._consumed = bool(
+            self._early_restore
+            and self._dispatch_at is not None
+            and reader_pid.value
+            and reader_pid.value == self._target_process_id
+            and reader_class.value.casefold() in _SINGLE_READ_CONTROL_CLASSES
+        )
 
-        def allocate(data: bytes):
-            handle = kernel32.GlobalAlloc(0x0002, max(1, len(data)))
-            if not handle:
-                raise OSError("clipboardAllocationFailed")
-            address = kernel32.GlobalLock(handle)
-            if not address:
-                kernel32.GlobalFree(handle)
-                raise OSError("clipboardAllocationLockFailed")
-            ctypes.memmove(address, data, len(data))
-            kernel32.GlobalUnlock(handle)
-            return handle
-
-        def put(format_id: int, data: bytes) -> None:
-            handle = allocate(data)
-            if not user32.SetClipboardData(format_id, handle):
-                kernel32.GlobalFree(handle)
-                raise OSError("clipboardSetFailed")
-
-        @wndproc_type
-        def window_proc(hwnd, message, wparam, lparam):
+    def _handle_render_all_formats(self, user32: Any, kernel32: Any, allocate: Callable, hwnd: Any) -> None:
+        if self._dictation is not None:
+            # Destruction has no authenticated paste reader.
+            return
+        if user32.OpenClipboard(hwnd):
             try:
-                if message == _WM_RENDERFORMAT and wparam == _CF_UNICODETEXT:
-                    reader = user32.GetOpenClipboardWindow()
-                    reader_pid = wintypes.DWORD()
-                    if reader:
-                        user32.GetWindowThreadProcessId(reader, ctypes.byref(reader_pid))
-                    reader_class = ctypes.create_unicode_buffer(128)
-                    if reader:
-                        user32.GetClassNameW(reader, reader_class, len(reader_class))
-                    if not self._render(user32, kernel32, allocate, reader, reader_pid.value):
-                        return 0
-                    self._consumed = bool(
-                        self._early_restore
-                        and self._dispatch_at is not None
-                        and reader_pid.value
-                        and reader_pid.value == self._target_process_id
-                        and reader_class.value.casefold() in _SINGLE_READ_CONTROL_CLASSES
-                    )
-                    return 0
-                if message == _WM_RENDERALLFORMATS:
-                    if self._dictation is not None:
-                        # Destruction has no authenticated paste reader.
-                        return 0
-                    if user32.OpenClipboard(hwnd):
-                        try:
-                            if user32.GetClipboardOwner() == hwnd:
-                                self._render(user32, kernel32, allocate)
-                        finally:
-                            user32.CloseClipboard()
-                    return 0
-                if message == _WM_DESTROYCLIPBOARD:
-                    return 0
-            except Exception:
-                self.status = "clipboardRenderFailed"
-                logger.warning("Clipboard delayed rendering failed")
-                return 0
-            return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+                if user32.GetClipboardOwner() == hwnd:
+                    self._render(user32, kernel32, allocate)
+            finally:
+                user32.CloseClipboard()
 
-        class_name = f"ScriberPasteLease_{id(self):x}"
-        instance = kernel32.GetModuleHandleW(None)
-        registered = False
+    def _record_restored_sequence(self, seq_before_close: int, seq_after_close: int) -> None:
+        if seq_before_close > 0 and seq_after_close == seq_before_close:
+            self.restored_sequence = seq_after_close
+            callback = self._on_restored
+            if callback is not None:
+                with suppress(Exception):
+                    callback(seq_after_close)
+
+    def _compute_wait_timeout_ms(self, *, now: float, hard_deadline: float, open_clipboard_busy: bool) -> int | None:
+        remaining_secs = hard_deadline - now
+        if remaining_secs <= 0:
+            return None
+        if open_clipboard_busy:
+            return min(2, max(1, math.ceil(remaining_secs * 1000)))
+        target = min(self._restore_at, hard_deadline) if self._restore_at is not None else hard_deadline
+        wait_secs = target - now
+        if wait_secs <= 0:
+            return 0
+        return max(1, math.ceil(wait_secs * 1000))
+
+    def _run_on_host(
+        self,
+        *,
+        hwnd: Any,
+        user32: Any,
+        kernel32: Any,
+        exclusion_formats: tuple[int, ...],
+        allocate: Callable,
+        put: Callable[[int, bytes], None],
+    ) -> None:
+        self._hwnd = hwnd
         try:
-            definition = WNDCLASS(lpfnWndProc=window_proc, hInstance=instance, lpszClassName=class_name)
-            if not user32.RegisterClassW(ctypes.byref(definition)):
-                raise OSError("clipboardOwnerRegistrationFailed")
-            registered = True
-            self._hwnd = user32.CreateWindowExW(0, class_name, None, 0, 0, 0, 0, 0, -3, None, instance, None)
-            if not self._hwnd:
-                raise OSError("clipboardOwnerCreationFailed")
             if self._cancelled.is_set():
                 return
             for _ in range(5):
@@ -379,7 +618,7 @@ class WindowsClipboardLease:
             message = wintypes.MSG()
             # A missing finish call cannot leave an owner thread alive forever.
             hard_deadline = time.perf_counter() + self._restore_delay + 5
-            while time.perf_counter() < hard_deadline:
+            while True:
                 while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
                     user32.TranslateMessage(ctypes.byref(message))
                     user32.DispatchMessageW(ctypes.byref(message))
@@ -388,27 +627,46 @@ class WindowsClipboardLease:
                     break
                 restore_due = self._restore_due()
                 acknowledged = self._consumed and self._restore_at is not None
-                if (acknowledged or restore_due or self._cancelled.is_set()) and user32.OpenClipboard(self._hwnd):
-                    try:
-                        # Both checks run under the same clipboard lock as
-                        # EmptyClipboard. A newer user copy always wins.
-                        if (
-                            user32.GetClipboardOwner() != self._hwnd
-                            or not self._sequence
-                            or int(user32.GetClipboardSequenceNumber()) != self._sequence
-                        ):
-                            self.status = "clipboardChanged"
-                            break
-                        self._restore_snapshot(user32, kernel32, allocate)
-                        self.status = "consumerAcknowledged" if self._consumed else "fallbackDelay"
-                    finally:
-                        user32.CloseClipboard()
+                want_restore = acknowledged or restore_due or self._cancelled.is_set()
+                open_clipboard_busy = False
+                if want_restore:
+                    if user32.OpenClipboard(self._hwnd):
+                        restored = False
+                        seq_before_close = 0
+                        try:
+                            # Both checks run under the same clipboard lock as
+                            # EmptyClipboard. A newer user copy always wins.
+                            if (
+                                user32.GetClipboardOwner() != self._hwnd
+                                or not self._sequence
+                                or int(user32.GetClipboardSequenceNumber()) != self._sequence
+                            ):
+                                self.status = "clipboardChanged"
+                                break
+                            self._restore_snapshot(user32, kernel32, allocate)
+                            seq_before_close = int(user32.GetClipboardSequenceNumber())
+                            self.status = "consumerAcknowledged" if self._consumed else "fallbackDelay"
+                            restored = True
+                        finally:
+                            user32.CloseClipboard()
+                        if restored:
+                            seq_after_close = int(user32.GetClipboardSequenceNumber())
+                            self._record_restored_sequence(seq_before_close, seq_after_close)
+                        break
+                    open_clipboard_busy = True
+
+                timeout_ms = self._compute_wait_timeout_ms(
+                    now=time.perf_counter(),
+                    hard_deadline=hard_deadline,
+                    open_clipboard_busy=open_clipboard_busy,
+                )
+                if timeout_ms is None:
+                    self.status = "clipboardBusyTimeout"
+                    # Preserve readable text when a stuck consumer prevents restore.
                     break
-                prompt_restore = self._consumed or (self._delivered and not self._restore_delay)
-                user32.MsgWaitForMultipleObjectsEx(0, None, 2 if prompt_restore else 10, 0x04FF, 4)
-            else:
-                self.status = "clipboardBusyTimeout"
-                # Preserve readable text when a stuck consumer prevents restore.
+                if timeout_ms == 0:
+                    continue
+                user32.MsgWaitForMultipleObjectsEx(0, None, timeout_ms, 0x04FF, 4)
         except Exception as exc:
             self.status = str(exc) if isinstance(exc, OSError) else "clipboardOwnerFailed"
             if self._mutated and self._hwnd and user32.OpenClipboard(self._hwnd):
@@ -431,14 +689,12 @@ class WindowsClipboardLease:
             )
         finally:
             self._ready.set()
-            if self._hwnd:
-                user32.DestroyWindow(self._hwnd)
-            if registered:
-                user32.UnregisterClassW(class_name, instance)
+            self._hwnd = None
             self._snapshot = ()
             self._text_bytes = b""
             self._target_process_id = 0
             self._dictation = None
+            self._on_restored = None
             self._handoff.set()
             self._finished.set()
             if self._published:

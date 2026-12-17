@@ -532,3 +532,137 @@ async def test_auto_injection_uses_one_clipboard_paste_with_registered_only_clip
     mock_keyboard.write.assert_not_called()
     send_input.assert_not_called()
     restore_clipboard.assert_called_once_with(registered_snapshot, expected_sequence=100)
+
+
+def _make_snapshot_windll(payload: bytes, *, sequence: int = 500):
+    class _Callable:
+        def __init__(self, func):
+            self.func = func
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.func(*args)
+
+    buf = ctypes.create_string_buffer(payload)
+    state = {"sequence": sequence, "open_calls": 0}
+
+    class _User32:
+        def __init__(self):
+            self.OpenClipboard = _Callable(self._open)
+            self.CloseClipboard = _Callable(lambda: True)
+            self.EnumClipboardFormats = _Callable(lambda prev: 13 if prev == 0 else 0)
+            self.GetClipboardData = _Callable(lambda _fmt: 42)
+            self.GetClipboardSequenceNumber = _Callable(lambda: state["sequence"])
+
+        def _open(self, _owner):
+            state["open_calls"] += 1
+            return True
+
+    class _Kernel32:
+        def __init__(self):
+            self.GlobalSize = _Callable(lambda _handle: len(payload))
+            self.GlobalLock = _Callable(lambda _handle: ctypes.addressof(buf))
+            self.GlobalUnlock = _Callable(lambda _handle: True)
+
+    windll = type("_Windll", (), {"user32": _User32(), "kernel32": _Kernel32()})()
+    return windll, state, buf
+
+
+def test_windows_clipboard_snapshot_caches_by_sequence_and_invalidates_on_change_or_ttl():
+    from src import injector as injector_mod
+
+    injector_mod._clear_clipboard_snapshot_cache()
+    windll, state, _buf = _make_snapshot_windll(b"hello\x00", sequence=701)
+    clock = [100.0]
+    try:
+        with (
+            patch("src.injector.sys.platform", "win32"),
+            patch("src.injector.ctypes.windll", windll, create=True),
+            patch("src.injector.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            first = _windows_clipboard_snapshot()
+            second = _windows_clipboard_snapshot()
+            assert isinstance(first, _ClipboardSnapshot)
+            assert isinstance(second, _ClipboardSnapshot)
+            assert state["open_calls"] == 1
+            assert second.sequence_number == 701
+            assert [(f.format_id, f.data) for f in second.formats] == [(13, b"hello\x00")]
+            assert windll.user32.OpenClipboard.argtypes is not None
+
+            # Sequence change invalidates cache and triggers a full read.
+            state["sequence"] = 702
+            third = _windows_clipboard_snapshot()
+            assert isinstance(third, _ClipboardSnapshot)
+            assert state["open_calls"] == 2
+            assert third.sequence_number == 702
+
+            # TTL expiry invalidates cache even if sequence is unchanged.
+            clock[0] += injector_mod._CLIPBOARD_SNAPSHOT_CACHE_TTL_SECONDS + 1.0
+            fourth = _windows_clipboard_snapshot()
+            assert isinstance(fourth, _ClipboardSnapshot)
+            assert state["open_calls"] == 3
+    finally:
+        injector_mod._clear_clipboard_snapshot_cache()
+
+
+def test_windows_clipboard_snapshot_skips_cache_above_size_cap_and_rebinds_new_api_doubles():
+    from src import injector as injector_mod
+
+    injector_mod._clear_clipboard_snapshot_cache()
+    small_windll, small_state, _buf1 = _make_snapshot_windll(b"small\x00", sequence=801)
+    large_payload = b"x" * (injector_mod._CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES + 1)
+    large_windll, large_state, _buf2 = _make_snapshot_windll(large_payload, sequence=802)
+    try:
+        with (
+            patch("src.injector.sys.platform", "win32"),
+            patch("src.injector.ctypes.windll", small_windll, create=True),
+        ):
+            snap1 = _windows_clipboard_snapshot()
+            assert isinstance(snap1, _ClipboardSnapshot)
+            assert small_state["open_calls"] == 1
+            assert injector_mod._CLIPBOARD_SNAPSHOT_CACHE is not None
+            assert small_windll.user32.OpenClipboard.argtypes is not None
+
+        with (
+            patch("src.injector.sys.platform", "win32"),
+            patch("src.injector.ctypes.windll", large_windll, create=True),
+        ):
+            snap2 = _windows_clipboard_snapshot()
+            assert isinstance(snap2, _ClipboardSnapshot)
+            assert large_state["open_calls"] == 1
+            assert large_windll.user32.OpenClipboard.argtypes is not None
+            # Oversized snapshot must clear cache and not be cached.
+            assert injector_mod._CLIPBOARD_SNAPSHOT_CACHE is None
+            snap3 = _windows_clipboard_snapshot()
+            assert isinstance(snap3, _ClipboardSnapshot)
+            assert large_state["open_calls"] == 2
+    finally:
+        injector_mod._clear_clipboard_snapshot_cache()
+
+
+def test_windows_clipboard_snapshot_cache_reused_after_post_restore_sequence_update():
+    from src import injector as injector_mod
+
+    injector_mod._clear_clipboard_snapshot_cache()
+    windll, state, _buf = _make_snapshot_windll(b"user-copy\x00", sequence=900)
+    try:
+        with (
+            patch("src.injector.sys.platform", "win32"),
+            patch("src.injector.ctypes.windll", windll, create=True),
+        ):
+            snap = _windows_clipboard_snapshot()
+            assert isinstance(snap, _ClipboardSnapshot)
+            assert state["open_calls"] == 1
+
+            # Simulate WindowsClipboardLease restoring the snapshot and advancing sequence to 903.
+            state["sequence"] = 903
+            injector_mod._store_clipboard_snapshot_cache(snap, sequence_number=903, unsupported_format_count=0)
+
+            next_snap = _windows_clipboard_snapshot()
+            assert isinstance(next_snap, _ClipboardSnapshot)
+            assert state["open_calls"] == 1  # Skipped OpenClipboard!
+            assert next_snap.sequence_number == 903
+            assert [(f.format_id, f.data) for f in next_snap.formats] == [(13, b"user-copy\x00")]
+    finally:
+        injector_mod._clear_clipboard_snapshot_cache()

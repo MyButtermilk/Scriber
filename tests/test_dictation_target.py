@@ -432,3 +432,376 @@ def test_outsiders_early_reads_and_destroy_never_receive_the_delayed_format(desk
     api.GetAncestor.return_value = TARGET.window_handle
     assert lease._render(api, desktop.kernel32, lambda _: 7, 123, 321)
     api.SetClipboardData.assert_called_once_with(13, 7)
+
+
+class _FakeWin32ClipboardEnv:
+    """Deterministic Win32 clipboard + message-queue double for host lifecycle tests."""
+
+    def __init__(self, *, fail_create_window_times: int = 0, mutate_seq_on_restore_close: bool = False) -> None:
+        import ctypes
+        import threading
+        from collections import deque
+
+        self._ctypes = ctypes
+        self._cond = threading.Condition()
+        self._queue: deque[tuple[int, int, int, int]] = deque()
+        self._wndprocs: dict[str, object] = {}
+        self._hwnd_class: dict[int, str] = {}
+        self._next_hwnd = 4000
+        self._fail_create_window_times = fail_create_window_times
+        self._mutate_seq_on_restore_close = mutate_seq_on_restore_close
+
+        self.register_calls = 0
+        self.unregister_calls = 0
+        self.create_window_calls: list[int] = []
+        self.destroy_window_calls = 0
+        self.post_messages: list[tuple[int, int, int, int]] = []
+        self.wait_timeouts: list[int] = []
+        self.host_thread_ids: list[int] = []
+        self.host_thread_names: list[str] = []
+
+        self.owner_hwnd = 0
+        self.open_hwnd: int | None = None
+        self.sequence = 100
+        self._pending_delayed_close_bump = False
+        self._restoring_eager = False
+        self.formats: dict[int, bytes | None] = {}
+        self._allocs: dict[int, bytearray] = {}
+        self._next_handle = 1
+        self._buffers: dict[int, object] = {}
+
+        class _WNDCLASS:
+            def __init__(self, lpfnWndProc=None, hInstance=None, lpszClassName=None):
+                self.lpfnWndProc = lpfnWndProc
+                self.hInstance = hInstance
+                self.lpszClassName = lpszClassName
+
+        self.WNDCLASS = _WNDCLASS
+        self.wndproc_type = lambda fn: fn
+
+        env = self
+
+        class _User32:
+            def RegisterClassW(self, def_ptr):
+                defn = def_ptr._obj
+                env.register_calls += 1
+                env._wndprocs[defn.lpszClassName] = defn.lpfnWndProc
+                return env.register_calls
+
+            def UnregisterClassW(self, class_name, _instance):
+                env.unregister_calls += 1
+                env._wndprocs.pop(class_name, None)
+                return True
+
+            def CreateWindowExW(self, _ex, class_name, _title, _style, _x, _y, _w, _h, parent, _menu, _inst, _param):
+                env.create_window_calls.append(parent)
+                if env._fail_create_window_times > 0:
+                    env._fail_create_window_times -= 1
+                    return 0
+                hwnd = env._next_hwnd
+                env._next_hwnd += 1
+                env._hwnd_class[hwnd] = class_name
+                return hwnd
+
+            def DestroyWindow(self, hwnd):
+                env.destroy_window_calls += 1
+                env._hwnd_class.pop(hwnd, None)
+                return True
+
+            def OpenClipboard(self, hwnd):
+                with env._cond:
+                    if env.open_hwnd is not None:
+                        return False
+                    env.open_hwnd = hwnd
+                    return True
+
+            def CloseClipboard(self):
+                with env._cond:
+                    env.open_hwnd = None
+                    if env._pending_delayed_close_bump:
+                        env._pending_delayed_close_bump = False
+                        env.sequence += 1
+                    elif env._restoring_eager:
+                        env._restoring_eager = False
+                        if env._mutate_seq_on_restore_close:
+                            env.sequence += 1
+                    return True
+
+            def EmptyClipboard(self):
+                with env._cond:
+                    env.owner_hwnd = env.open_hwnd or 0
+                    env.formats.clear()
+                    env.sequence += 1
+                    env.host_thread_ids.append(threading.get_ident())
+                    env.host_thread_names.append(threading.current_thread().name)
+                    return True
+
+            def SetClipboardData(self, fmt, handle):
+                with env._cond:
+                    if handle is None:
+                        env.formats[fmt] = None
+                        env._pending_delayed_close_bump = True
+                        env.sequence += 1
+                        return 1
+                    buf = env._buffers.get(handle)
+                    env.formats[fmt] = bytes(buf.raw) if buf is not None else b""
+                    env._restoring_eager = True
+                    env.sequence += 1
+                    return handle
+
+            def IsClipboardFormatAvailable(self, fmt):
+                return fmt in env.formats
+
+            def GetClipboardOwner(self):
+                return env.owner_hwnd
+
+            def GetOpenClipboardWindow(self):
+                return env.open_hwnd or 0
+
+            def GetClipboardSequenceNumber(self):
+                return env.sequence
+
+            def GetWindowThreadProcessId(self, _hwnd, pid_ptr):
+                pid_ptr._obj.value = 321
+                return 1
+
+            def GetClassNameW(self, _hwnd, buf, _size):
+                buf.value = "Edit"
+                return 4
+
+            def GetAncestor(self, _hwnd, _flags):
+                return TARGET.window_handle
+
+            def IsWindowVisible(self, _hwnd):
+                return True
+
+            def PostMessageW(self, hwnd, msg, wparam, lparam):
+                with env._cond:
+                    env.post_messages.append((hwnd, msg, wparam, lparam))
+                    env._queue.append((hwnd, msg, wparam, lparam))
+                    env._cond.notify_all()
+                return True
+
+            def PeekMessageW(self, msg_ptr, _hwnd, _fmin, _fmax, _remove):
+                with env._cond:
+                    if not env._queue:
+                        return False
+                    hwnd, message, wparam, lparam = env._queue.popleft()
+                msg = msg_ptr._obj
+                msg.hWnd = hwnd
+                msg.message = message
+                msg.wParam = wparam
+                msg.lParam = lparam
+                return True
+
+            def TranslateMessage(self, _msg_ptr):
+                return True
+
+            def DispatchMessageW(self, msg_ptr):
+                msg = msg_ptr._obj
+                class_name = env._hwnd_class.get(msg.hWnd)
+                wndproc = env._wndprocs.get(class_name) if class_name else None
+                if wndproc is not None:
+                    return wndproc(msg.hWnd, msg.message, msg.wParam, msg.lParam)
+                return 0
+
+            def DefWindowProcW(self, _hwnd, _msg, _wparam, _lparam):
+                return 0
+
+            def MsgWaitForMultipleObjectsEx(self, _count, _handles, timeout_ms, _mask, _flags):
+                with env._cond:
+                    env.wait_timeouts.append(timeout_ms)
+                    if not env._queue:
+                        wait_secs = None if timeout_ms == clipboard._INFINITE else min(timeout_ms / 1000.0, 0.25)
+                        env._cond.wait(timeout=wait_secs)
+                return 0
+
+        class _Kernel32:
+            def GetModuleHandleW(self, _name):
+                return 1
+
+            def GlobalAlloc(self, _flags, size):
+                handle = env._next_handle
+                env._next_handle += 1
+                env._buffers[handle] = env._ctypes.create_string_buffer(size)
+                return handle
+
+            def GlobalLock(self, handle):
+                buf = env._buffers.get(handle)
+                return env._ctypes.addressof(buf) if buf is not None else 0
+
+            def GlobalUnlock(self, _handle):
+                return True
+
+            def GlobalFree(self, handle):
+                env._buffers.pop(handle, None)
+                return 0
+
+        self.user32 = _User32()
+        self.kernel32 = _Kernel32()
+
+    def apis(self):
+        return (self.user32, self.kernel32, self.WNDCLASS, self.wndproc_type, ())
+
+
+def test_persistent_clipboard_host_reuses_thread_and_window_and_wakes_on_finish(monkeypatch):
+    import ctypes as real_ctypes
+    import time as real_time
+
+    env = _FakeWin32ClipboardEnv()
+    monkeypatch.setattr(clipboard.sys, "platform", "win32")
+    monkeypatch.setattr(clipboard, "_get_win32_clipboard_apis", env.apis)
+    monkeypatch.setattr(clipboard.ctypes, "byref", lambda obj: SimpleNamespace(_obj=obj))
+    try:
+        restored_sequences: list[int] = []
+        for idx in range(3):
+            lease = WindowsClipboardLease(
+                f"utterance-{idx}",
+                [(13, b"o\x00l\x00d\x00\x00\x00")],
+                target_process_id=321,
+                restore_delay_ms=1500,
+                expected_sequence=env.sequence,
+                on_restored=restored_sequences.append,
+            )
+            assert lease.publish()
+            started_finish = real_time.perf_counter()
+            lease.finish(dispatched=False)
+            assert lease.wait(1.0)
+            assert (real_time.perf_counter() - started_finish) < 0.25
+            assert lease.status == "fallbackDelay"
+            assert lease.restored_sequence == env.sequence
+
+        assert env.register_calls == 1
+        assert env.create_window_calls == [-3]
+        assert env.destroy_window_calls == 0
+        assert len(set(env.host_thread_ids)) == 1
+        assert set(env.host_thread_names) == {"scriber-clipboard-lease-host"}
+        assert len(restored_sequences) == 3
+        assert any(msg == clipboard._WM_SCRIBER_WAKE for _, msg, _, _ in env.post_messages)
+        # Allow the host loop to return to idle and verify INFINITE wait.
+        deadline = real_time.perf_counter() + 0.5
+        while clipboard._INFINITE not in env.wait_timeouts and real_time.perf_counter() < deadline:
+            real_time.sleep(0.005)
+        assert clipboard._INFINITE in env.wait_timeouts
+    finally:
+        clipboard._reset_clipboard_lease_host()
+        monkeypatch.setattr(clipboard.ctypes, "byref", real_ctypes.byref)
+
+
+def test_post_restore_sequence_not_recorded_when_clipboard_changes_across_close(monkeypatch):
+    env = _FakeWin32ClipboardEnv(mutate_seq_on_restore_close=True)
+    monkeypatch.setattr(clipboard.sys, "platform", "win32")
+    monkeypatch.setattr(clipboard, "_get_win32_clipboard_apis", env.apis)
+    monkeypatch.setattr(clipboard.ctypes, "byref", lambda obj: SimpleNamespace(_obj=obj))
+    try:
+        recorded: list[int] = []
+        lease = WindowsClipboardLease(
+            "utterance",
+            [(13, b"o\x00l\x00d\x00\x00\x00")],
+            target_process_id=321,
+            restore_delay_ms=1500,
+            expected_sequence=env.sequence,
+            on_restored=recorded.append,
+        )
+        assert lease.publish()
+        lease.finish(dispatched=False)
+        assert lease.wait(1.0)
+        assert lease.status == "fallbackDelay"
+        assert lease.restored_sequence is None
+        assert recorded == []
+    finally:
+        clipboard._reset_clipboard_lease_host()
+
+
+def test_persistent_host_serializes_concurrent_leases_and_recovers_from_creation_failure(monkeypatch):
+    import threading
+
+    env = _FakeWin32ClipboardEnv(fail_create_window_times=1)
+    monkeypatch.setattr(clipboard.sys, "platform", "win32")
+    monkeypatch.setattr(clipboard, "_get_win32_clipboard_apis", env.apis)
+    monkeypatch.setattr(clipboard.ctypes, "byref", lambda obj: SimpleNamespace(_obj=obj))
+    try:
+        # First publish fails CreateWindowExW and fails closed without breaking future publishes.
+        failed = WindowsClipboardLease("first", [], target_process_id=321, restore_delay_ms=100)
+        assert not failed.publish()
+        assert failed.status == "clipboardOwnerCreationFailed"
+
+        # Next publish lazily recreates the host and succeeds.
+        lease1 = WindowsClipboardLease("second", [(13, b"a\x00\x00\x00")], target_process_id=321, restore_delay_ms=1500)
+        lease2 = WindowsClipboardLease("third", [(13, b"b\x00\x00\x00")], target_process_id=321, restore_delay_ms=1500)
+        assert lease1.publish()
+
+        lease2_published = threading.Event()
+
+        def publish_second():
+            if lease2.publish():
+                lease2_published.set()
+
+        t = threading.Thread(target=publish_second, daemon=True)
+        t.start()
+        # Lease 2 must wait until lease 1 finishes before owning the window.
+        assert not lease2_published.wait(0.03)
+        lease1.finish(dispatched=False)
+        assert lease1.wait(1.0)
+        assert lease2_published.wait(1.0)
+        lease2.finish(dispatched=False)
+        assert lease2.wait(1.0)
+        t.join(1.0)
+        assert env.register_calls == 2  # 1 failed creation + 1 recovered host
+        assert len(set(env.host_thread_ids)) == 1
+    finally:
+        clipboard._reset_clipboard_lease_host()
+
+
+def test_persistent_host_routes_render_format_retries_busy_restore_and_recovers_after_exit(monkeypatch):
+    import time as real_time
+
+    env = _FakeWin32ClipboardEnv()
+    monkeypatch.setattr(clipboard.sys, "platform", "win32")
+    monkeypatch.setattr(clipboard, "_get_win32_clipboard_apis", env.apis)
+    monkeypatch.setattr(clipboard.ctypes, "byref", lambda obj: SimpleNamespace(_obj=obj))
+    try:
+        lease = WindowsClipboardLease(
+            "dictated",
+            [(13, b"p\x00r\x00e\x00v\x00\x00\x00")],
+            target_process_id=321,
+            restore_delay_ms=1500,
+            expected_sequence=env.sequence,
+        )
+        assert lease.publish()
+        lease.arm_for_paste()
+        # Simulate target Edit control opening the clipboard and requesting delayed CF_UNICODETEXT.
+        env.open_hwnd = 999
+        env.user32.PostMessageW(lease._hwnd, clipboard._WM_RENDERFORMAT, clipboard._CF_UNICODETEXT, 0)
+        assert lease.wait_for_handoff()
+        # While consumer holds the clipboard open, finish() triggers a 2 ms busy retry instead of blocking.
+        lease.finish(dispatched=True)
+        deadline = real_time.perf_counter() + 0.5
+        while 2 not in env.wait_timeouts and real_time.perf_counter() < deadline:
+            real_time.sleep(0.002)
+        assert 2 in env.wait_timeouts
+        # Releasing the clipboard lets the host restore immediately.
+        env.open_hwnd = None
+        assert lease.wait(1.0)
+        assert lease.status == "consumerAcknowledged"
+
+        # Simulate unexpected host thread exit; next publish must lazily recreate the host.
+        host = clipboard._CLIPBOARD_LEASE_HOST
+        assert host is not None
+        host.shutdown()
+        assert not host.is_alive()
+
+        lease2 = WindowsClipboardLease(
+            "recovered",
+            [(13, b"p\x00r\x00e\x00v\x00\x00\x00")],
+            target_process_id=321,
+            restore_delay_ms=1500,
+            expected_sequence=env.sequence,
+        )
+        assert lease2.publish()
+        lease2.finish(dispatched=False)
+        assert lease2.wait(1.0)
+        assert lease2.status == "fallbackDelay"
+        assert env.register_calls == 2
+    finally:
+        clipboard._reset_clipboard_lease_host()

@@ -106,6 +106,13 @@ class _ClipboardAccessFailed:
 _CLIPBOARD_ACCESS_FAILED = _ClipboardAccessFailed()
 
 
+_CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_CLIPBOARD_SNAPSHOT_CACHE_TTL_SECONDS = 30.0
+_CLIPBOARD_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_CLIPBOARD_SNAPSHOT_CACHE_TIMER: threading.Timer | None = None
+_SNAPSHOT_API_SIGNATURE_KEY: tuple[int, int] | None = None
+
+
 @dataclass
 class _ClipboardFormatSnapshot:
     format_id: int
@@ -118,6 +125,134 @@ class _ClipboardSnapshot:
     unsupported_format_count: int = 0
     total_bytes: int = 0
     sequence_number: int | None = None
+
+
+@dataclass(frozen=True)
+class _CachedClipboardSnapshot:
+    sequence_number: int
+    api_id: int
+    formats: tuple[_ClipboardFormatSnapshot, ...]
+    unsupported_format_count: int
+    total_bytes: int
+    expires_at: float
+
+
+_CLIPBOARD_SNAPSHOT_CACHE: _CachedClipboardSnapshot | None = None
+
+
+def _current_clipboard_api_id() -> int:
+    windll = getattr(ctypes, "windll", None)
+    user32 = getattr(windll, "user32", None) if windll is not None else None
+    return id(user32) if user32 is not None else 0
+
+
+def _clear_clipboard_snapshot_cache() -> None:
+    global _CLIPBOARD_SNAPSHOT_CACHE, _CLIPBOARD_SNAPSHOT_CACHE_TIMER
+    with _CLIPBOARD_SNAPSHOT_CACHE_LOCK:
+        _CLIPBOARD_SNAPSHOT_CACHE = None
+        timer = _CLIPBOARD_SNAPSHOT_CACHE_TIMER
+        _CLIPBOARD_SNAPSHOT_CACHE_TIMER = None
+    if timer is not None:
+        timer.cancel()
+
+
+def _expire_clipboard_snapshot_cache(expected: _CachedClipboardSnapshot) -> None:
+    global _CLIPBOARD_SNAPSHOT_CACHE, _CLIPBOARD_SNAPSHOT_CACHE_TIMER
+    with _CLIPBOARD_SNAPSHOT_CACHE_LOCK:
+        if _CLIPBOARD_SNAPSHOT_CACHE is expected:
+            _CLIPBOARD_SNAPSHOT_CACHE = None
+            _CLIPBOARD_SNAPSHOT_CACHE_TIMER = None
+
+
+def _get_cached_clipboard_snapshot(sequence_number: int | None) -> _ClipboardSnapshot | None:
+    global _CLIPBOARD_SNAPSHOT_CACHE, _CLIPBOARD_SNAPSHOT_CACHE_TIMER
+    if sequence_number is None or sequence_number <= 0:
+        return None
+    api_id = _current_clipboard_api_id()
+    now = time.monotonic()
+    stale_timer: threading.Timer | None = None
+    with _CLIPBOARD_SNAPSHOT_CACHE_LOCK:
+        cached = _CLIPBOARD_SNAPSHOT_CACHE
+        if cached is None:
+            return None
+        if now >= cached.expires_at:
+            _CLIPBOARD_SNAPSHOT_CACHE = None
+            stale_timer = _CLIPBOARD_SNAPSHOT_CACHE_TIMER
+            _CLIPBOARD_SNAPSHOT_CACHE_TIMER = None
+            cached = None
+        elif cached.sequence_number != sequence_number or cached.api_id != api_id:
+            return None
+    if stale_timer is not None:
+        stale_timer.cancel()
+    if cached is None:
+        return None
+    return _ClipboardSnapshot(
+        formats=list(cached.formats),
+        unsupported_format_count=cached.unsupported_format_count,
+        total_bytes=cached.total_bytes,
+        sequence_number=cached.sequence_number,
+    )
+
+
+def _store_clipboard_snapshot_cache(
+    snapshot: _ClipboardSnapshot,
+    *,
+    sequence_number: int | None = None,
+    unsupported_format_count: int | None = None,
+) -> None:
+    global _CLIPBOARD_SNAPSHOT_CACHE, _CLIPBOARD_SNAPSHOT_CACHE_TIMER
+    seq = snapshot.sequence_number if sequence_number is None else sequence_number
+    total_bytes = snapshot.total_bytes or sum(len(item.data) for item in snapshot.formats)
+    if seq is None or seq <= 0 or total_bytes > _CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES:
+        _clear_clipboard_snapshot_cache()
+        return
+    entry = _CachedClipboardSnapshot(
+        sequence_number=seq,
+        api_id=_current_clipboard_api_id(),
+        formats=tuple(snapshot.formats),
+        unsupported_format_count=(
+            snapshot.unsupported_format_count if unsupported_format_count is None else unsupported_format_count
+        ),
+        total_bytes=total_bytes,
+        expires_at=time.monotonic() + _CLIPBOARD_SNAPSHOT_CACHE_TTL_SECONDS,
+    )
+    timer: threading.Timer | None = None
+    if total_bytes > 0:
+        timer = threading.Timer(
+            _CLIPBOARD_SNAPSHOT_CACHE_TTL_SECONDS,
+            _expire_clipboard_snapshot_cache,
+            args=(entry,),
+        )
+        timer.daemon = True
+    with _CLIPBOARD_SNAPSHOT_CACHE_LOCK:
+        previous_timer = _CLIPBOARD_SNAPSHOT_CACHE_TIMER
+        _CLIPBOARD_SNAPSHOT_CACHE = entry
+        _CLIPBOARD_SNAPSHOT_CACHE_TIMER = timer
+    if previous_timer is not None:
+        previous_timer.cancel()
+    if timer is not None:
+        timer.start()
+
+
+def _configure_windows_clipboard_snapshot_api(user32: Any, kernel32: Any) -> None:
+    global _SNAPSHOT_API_SIGNATURE_KEY
+    key = (id(user32), id(kernel32))
+    if _SNAPSHOT_API_SIGNATURE_KEY == key and getattr(user32.OpenClipboard, "argtypes", None) is not None:
+        return
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
+    user32.EnumClipboardFormats.restype = wintypes.UINT
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    _SNAPSHOT_API_SIGNATURE_KEY = key
 
 
 @dataclass(frozen=True)
@@ -654,6 +789,7 @@ def _windows_clipboard_set_text(text: str, *, retries: int = 5, delay_secs: floa
         try:
             if not user32.EmptyClipboard():
                 return False
+            _clear_clipboard_snapshot_cache()
 
             kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
             hglobal = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
@@ -704,21 +840,13 @@ def _windows_clipboard_snapshot(
     if sys.platform != "win32":
         return _CLIPBOARD_ACCESS_FAILED
 
+    cached = _get_cached_clipboard_snapshot(_windows_clipboard_sequence_number())
+    if cached is not None:
+        return cached
+
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
-    user32.OpenClipboard.argtypes = [wintypes.HWND]
-    user32.OpenClipboard.restype = wintypes.BOOL
-    user32.CloseClipboard.restype = wintypes.BOOL
-    user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
-    user32.EnumClipboardFormats.restype = wintypes.UINT
-    user32.GetClipboardData.argtypes = [wintypes.UINT]
-    user32.GetClipboardData.restype = wintypes.HANDLE
-    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalSize.restype = ctypes.c_size_t
-    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalLock.restype = wintypes.LPVOID
-    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    _configure_windows_clipboard_snapshot_api(user32, kernel32)
 
     for _ in range(retries):
         if not user32.OpenClipboard(None):
@@ -774,6 +902,7 @@ def _windows_clipboard_snapshot(
                 logger.warning("Clipboard contains only unsupported formats; refusing to overwrite clipboard")
                 return _CLIPBOARD_ACCESS_FAILED
             snapshot.sequence_number = _windows_clipboard_sequence_number()
+            _store_clipboard_snapshot_cache(snapshot)
             return snapshot
         finally:
             user32.CloseClipboard()
@@ -898,6 +1027,9 @@ def _paste_dictation_locked(
         expected_sequence=snapshot.sequence_number,
         dictation=guard,
         early_restore=Config.PASTE_ACKNOWLEDGED_RESTORE,
+        on_restored=lambda restored_seq, snap=snapshot: _store_clipboard_snapshot_cache(
+            snap, sequence_number=restored_seq, unsupported_format_count=0
+        ),
     )
     _ACTIVE_CLIPBOARD_LEASE = lease
 
@@ -993,6 +1125,9 @@ def _paste_text_locked(
                 target_process_id=foreground.process_id,
                 restore_delay_ms=Config.PASTE_RESTORE_DELAY_MS,
                 expected_sequence=previous_clipboard.sequence_number,
+                on_restored=lambda restored_seq, snap=previous_clipboard: _store_clipboard_snapshot_cache(
+                    snap, sequence_number=restored_seq, unsupported_format_count=0
+                ),
             )
             if not lease.publish():
                 # Publication failed before input dispatch. The lease owns
