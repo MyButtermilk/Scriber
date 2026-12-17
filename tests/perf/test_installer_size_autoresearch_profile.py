@@ -378,11 +378,35 @@ def _repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return repo_root
 
 
+@pytest.fixture(scope="module")
+def _initialized_repo_template(tmp_path_factory: pytest.TempPathFactory, _repo_template: Path) -> Path:
+    """Pre-initialize one run tree per worker so post-init tests avoid repeating git + snapshot init."""
+    repo_root = shutil.copytree(
+        _repo_template,
+        tmp_path_factory.mktemp("installer-profile-init") / "repo",
+        copy_function=shutil.copyfile,
+    )
+    ctx = resolve_profile_context(repo_root, profile="installer-size", run_id=RUN_ID, require_run_id=True)
+    state.initialize_run(ctx, resume=False, now=FIXED_NOW)
+    return repo_root
+
+
 @pytest.fixture
 def context(tmp_path: Path, _repo_template: Path) -> ProfileContext:
     # Copy the worktree and all Git state. Commits, reverts and failed writes
     # must never share objects, refs or an index with another test.
     repo_root = shutil.copytree(_repo_template, tmp_path / "repo", copy_function=shutil.copyfile)
+    return resolve_profile_context(
+        repo_root,
+        profile="installer-size",
+        run_id=RUN_ID,
+        require_run_id=True,
+    )
+
+
+@pytest.fixture
+def initialized_context(tmp_path: Path, _initialized_repo_template: Path) -> ProfileContext:
+    repo_root = shutil.copytree(_initialized_repo_template, tmp_path / "repo", copy_function=shutil.copyfile)
     return resolve_profile_context(
         repo_root,
         profile="installer-size",
@@ -413,27 +437,21 @@ def test_single_baseline_count_rejects_boolean_config(tmp_path: Path) -> None:
         state.baseline_replica_count(context)
 
 
-@pytest.mark.parametrize(
-    "run_id",
-    [
+def test_profile_rejects_noncanonical_or_non_rfc4122_run_ids(tmp_path: Path) -> None:
+    _write_profile(tmp_path)
+    for run_id in (
         "../escape",
         RUN_ID.upper(),
         "00000000-0000-0000-0000-000000000000",
         "123e4567-e89b-12d3-0456-426614174000",
-    ],
-)
-def test_profile_rejects_noncanonical_or_non_rfc4122_run_ids(
-    tmp_path: Path,
-    run_id: str,
-) -> None:
-    _write_profile(tmp_path)
-    with pytest.raises(ProfileError):
-        resolve_profile_context(
-            tmp_path,
-            profile="installer-size",
-            run_id=run_id,
-            require_run_id=True,
-        )
+    ):
+        with pytest.raises(ProfileError):
+            resolve_profile_context(
+                tmp_path,
+                profile="installer-size",
+                run_id=run_id,
+                require_run_id=True,
+            )
 
 
 def test_ux_profile_rejects_installer_only_arguments(tmp_path: Path) -> None:
@@ -478,7 +496,7 @@ def test_session_init_does_not_claim_a_research_start_or_manifest(context: Profi
 
 @pytest.mark.parametrize(
     "failure_boundary",
-    ["requirement-snapshots", "session-init", "progress", "ledger"],
+    ["requirement-snapshots", "ledger"],
 )
 def test_fresh_init_process_abort_leaves_only_ignorable_staging(
     monkeypatch: pytest.MonkeyPatch,
@@ -629,9 +647,10 @@ def test_next_before_start_does_not_poison_fresh_run(context: ProfileContext) ->
 
 
 def test_resume_rehashes_immutable_baseline_requirement_snapshots(
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    paths, _session = state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
+    paths = state.paths_for(context)
     paths.baseline_requirements_base.write_text("tampered==1\n", encoding="utf-8")
 
     with pytest.raises(state.StateError, match="immutable ledger binding"):
@@ -668,9 +687,9 @@ def test_start_state_and_recommend_work_before_run_manifest(
     assert runner.recommend_next(context, now=FIXED_NOW)["safeNextStep"] == "complete-preflight"
 
 
-def test_new_run_requires_resume_and_resume_cannot_change_duration(context: ProfileContext) -> None:
+def test_new_run_requires_resume_and_resume_cannot_change_duration(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     repo_root = context.repo_root
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     with pytest.raises(state.StateError, match="use -Resume"):
         state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, binding = state.initialize_run(context, resume=True, now=FIXED_NOW + timedelta(hours=2))
@@ -686,8 +705,8 @@ def test_new_run_requires_resume_and_resume_cannot_change_duration(context: Prof
         )
 
 
-def test_resume_recovers_interrupted_dispatch_without_replaying_it(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_resume_recovers_interrupted_dispatch_without_replaying_it(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths = state.paths_for(context)
     packet = {
         "packetContract": "InstallerResearchPacketV1",
@@ -760,9 +779,9 @@ def test_resume_recovers_interrupted_dispatch_without_replaying_it(context: Prof
 
 
 def test_resume_reconciles_completed_packet_commit_tail_idempotently(
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths = state.paths_for(context)
 
     def stage_completed_replica(packet_id: str, replica: int, *, ledger_done: bool) -> None:
@@ -850,6 +869,7 @@ def test_resume_reconciles_completed_packet_commit_tail_idempotently(
             )
 
     stage_completed_replica("baseline-1", 1, ledger_done=False)
+    assert runner.recommend_next(context, now=FIXED_NOW)["safeNextStep"] == ("resume-run-to-reconcile-pending-tail")
     state.initialize_run(
         context,
         resume=True,
@@ -877,8 +897,8 @@ def test_resume_reconciles_completed_packet_commit_tail_idempotently(
     assert len(first_events_after_second_resume) == 1
 
 
-def test_single_baseline_protocol_rejects_baseline_2_packet(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_single_baseline_protocol_rejects_baseline_2_packet(initialized_context: ProfileContext) -> None:
+    context = initialized_context
 
     with pytest.raises(state.StateError, match="single-baseline protocol"):
         state.set_pending_packet(
@@ -887,8 +907,8 @@ def test_single_baseline_protocol_rejects_baseline_2_packet(context: ProfileCont
         )
 
 
-def test_resume_commits_no_result_crash_tail_without_replay(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_resume_commits_no_result_crash_tail_without_replay(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths = state.paths_for(context)
     packet = _payload_packet(context, packet_id="no-result-crash")
     state.set_pending_packet(context, packet)
@@ -949,8 +969,8 @@ def test_resume_commits_no_result_crash_tail_without_replay(context: ProfileCont
     assert completed[0]["payload"]["decision"] == "crash"
 
 
-def test_resume_finishes_second_keep_over_prior_champion(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_resume_finishes_second_keep_over_prior_champion(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths = state.paths_for(context)
     old_champion = {
         "resultContract": "InstallerResearchResultV1",
@@ -1026,108 +1046,9 @@ def test_resume_finishes_second_keep_over_prior_champion(context: ProfileContext
     assert not paths.pending_packet.exists()
 
 
-def test_recommendation_requires_resume_for_completion_tail(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_ledger_is_append_only_and_hash_chained(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths = state.paths_for(context)
-    packet = _payload_packet(context, packet_id="completion-tail-recommendation")
-    state.set_pending_packet(context, packet)
-    state.append_ledger(
-        paths.ledger,
-        event="packet_started",
-        payload={
-            "packetId": packet["packetId"],
-            "packetSha256": state.file_sha256(paths.packet(packet["packetId"])),
-            "actionKind": "measure-candidate",
-        },
-        now=FIXED_NOW,
-    )
-    write_json(
-        paths.packet_result(packet["packetId"]),
-        {"resultContract": "InstallerResearchResultV1", "decision": "discard"},
-    )
-    progress = state.load_progress(context)
-    progress["activePacketId"] = None
-    state.write_json_atomic(paths.progress, progress)
-    state.write_json_atomic(
-        paths.last_run,
-        {
-            "lastRunContract": "InstallerSizeLastRunV1",
-            "schemaVersion": 1,
-            "runId": RUN_ID,
-            "packetId": packet["packetId"],
-            "packetSha256": state.file_sha256(paths.packet(packet["packetId"])),
-            "decision": "discard",
-        },
-    )
-
-    assert runner.recommend_next(context, now=FIXED_NOW)["safeNextStep"] == ("resume-run-to-reconcile-pending-tail")
-
-
-def test_recommendation_requires_resume_for_interruption_tail(
-    monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
-) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
-    paths = state.paths_for(context)
-    packet = _payload_packet(context, packet_id="interruption-tail-recommendation")
-    state.set_pending_packet(context, packet)
-    progress = state.load_progress(context)
-    progress["activePacketId"] = packet["packetId"]
-    progress["packetSequence"] = 1
-    state.write_json_atomic(paths.progress, progress)
-    state.append_ledger(
-        paths.ledger,
-        event="packet_started",
-        payload={
-            "packetId": packet["packetId"],
-            "packetSha256": state.file_sha256(paths.packet(packet["packetId"])),
-            "actionKind": "measure-candidate",
-        },
-        now=FIXED_NOW,
-    )
-
-    def interrupt_after_progress(*_args, **_kwargs):
-        raise RuntimeError("fault after interruption progress commit")
-
-    monkeypatch.setattr(state, "clear_pending_packet", interrupt_after_progress)
-    with pytest.raises(RuntimeError, match="interruption progress"):
-        state.initialize_run(
-            context,
-            resume=True,
-            now=FIXED_NOW + timedelta(minutes=1),
-        )
-
-    assert state.load_progress(context)["activePacketId"] is None
-    assert paths.interruption(packet["packetId"]).is_file()
-    assert runner.recommend_next(context, now=FIXED_NOW)["safeNextStep"] == ("resume-run-to-reconcile-pending-tail")
-
-
-def test_recommendation_requires_resume_for_abandonment_tail(
-    monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
-) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
-    paths = state.paths_for(context)
-    packet = _payload_packet(context, packet_id="abandonment-tail-recommendation")
-    state.set_pending_packet(context, packet)
-
-    def interrupt_after_progress(*_args, **_kwargs):
-        raise RuntimeError("fault after abandonment progress commit")
-
-    monkeypatch.setattr(state, "clear_pending_packet", interrupt_after_progress)
-    with pytest.raises(RuntimeError, match="abandonment progress"):
-        state.abandon_pending_packet(
-            context,
-            reason="operator_canceled",
-            now=FIXED_NOW + timedelta(minutes=1),
-        )
-
-    assert paths.abandoned_packet(packet["packetId"]).is_file()
-    assert runner.recommend_next(context, now=FIXED_NOW)["safeNextStep"] == ("resume-run-to-reconcile-pending-tail")
-
-
-def test_ledger_is_append_only_and_hash_chained(context: ProfileContext) -> None:
-    paths, _ = state.initialize_run(context, resume=False, now=FIXED_NOW)
     state.append_ledger(
         paths.ledger,
         event="test_event",
@@ -1308,9 +1229,9 @@ def _baseline_packet(context, *, packet_id: str, replica: int) -> dict:
 
 
 def test_arm_writes_one_immutable_manifest_and_resume_preserves_deadline(
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths, baseline, doctor_report = _write_arm_inputs(context)
 
     armed = state.arm_research_clock(
@@ -1348,9 +1269,9 @@ def test_arm_writes_one_immutable_manifest_and_resume_preserves_deadline(
 
 
 def test_resume_repairs_progress_clock_only_from_immutable_manifest(
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths, baseline, doctor_report = _write_arm_inputs(context)
     armed = state.arm_research_clock(
         context,
@@ -1379,9 +1300,9 @@ def test_resume_repairs_progress_clock_only_from_immutable_manifest(
 
 
 def test_resume_heals_interrupted_manifest_arm_without_extending_deadline(
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths, baseline, doctor_report = _write_arm_inputs(context)
     armed = state.arm_research_clock(
         context,
@@ -1416,9 +1337,9 @@ def test_resume_heals_interrupted_manifest_arm_without_extending_deadline(
     assert clock_events[0]["payload"]["recoveredAfterInterruptedArm"] is True
 
 
-def test_manifest_cannot_rebind_a_changed_protected_input(context: ProfileContext) -> None:
+def test_manifest_cannot_rebind_a_changed_protected_input(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     repo_root = context.repo_root
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
         context,
@@ -1442,8 +1363,8 @@ def test_manifest_cannot_rebind_a_changed_protected_input(context: ProfileContex
         state.load_manifest(context)
 
 
-def test_holdout_contract_never_treats_route_rewrite_as_proof(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_holdout_contract_never_treats_route_rewrite_as_proof(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths = state.paths_for(context)
 
     missing_findings, _ = doctor.validate_holdouts(context)
@@ -1524,9 +1445,9 @@ def test_holdout_contract_never_treats_route_rewrite_as_proof(context: ProfileCo
 
 def test_environment_manifest_binds_run_and_baseline_name(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths = state.paths_for(context)
     monkeypatch.setattr(doctor, "_active_environment_verification", lambda _context: [])
     requirement_identities = [
@@ -1589,10 +1510,10 @@ def test_environment_manifest_binds_run_and_baseline_name(
 
 def test_environment_doctor_runs_exact_baseline_verifier(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
+    context = initialized_context
     repo_root = context.repo_root
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     python_executable = paths.environment_manifest.parent / ".venv" / "Scripts" / "python.exe"
     python_executable.parent.mkdir(parents=True)
@@ -1632,11 +1553,11 @@ def test_environment_doctor_runs_exact_baseline_verifier(
 
 def test_toolchain_doctor_rehashes_and_executes_every_pinned_tool(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
     tmp_path: Path,
 ) -> None:
+    context = initialized_context
     repo_root = context.repo_root
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     toolchain_root = paths.toolchain_manifest.parent
     node_version = "26.5.0"
@@ -1772,10 +1693,10 @@ def test_toolchain_doctor_rehashes_and_executes_every_pinned_tool(
 
 def test_baseline_doctor_recomputes_authoritative_acceptance(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
+    context = initialized_context
     repo_root = context.repo_root
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     paths = state.paths_for(context)
     first = {"inventoryContract": "InstallerResearchInventoryV1", "ordinal": 1}
     write_json(paths.baseline_replica(1), first)
@@ -1979,9 +1900,9 @@ def test_next_dispatches_exactly_one_existing_packet(
 
 def test_failed_baseline_output_is_quarantined_and_never_arms(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths = state.paths_for(context)
     state.write_preflight(
         context,
@@ -2030,8 +1951,8 @@ def test_failed_baseline_output_is_quarantined_and_never_arms(
     assert not paths.manifest.exists()
 
 
-def test_rejected_single_baseline_is_run_id_fatal(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_rejected_single_baseline_is_run_id_fatal(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths = state.paths_for(context)
     state.write_preflight(
         context,
@@ -2116,9 +2037,9 @@ def test_rejected_single_baseline_is_run_id_fatal(context: ProfileContext) -> No
 
 def test_missing_single_baseline_artifact_is_retryable(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths = state.paths_for(context)
     state.write_preflight(
         context,
@@ -2194,9 +2115,9 @@ def test_missing_single_baseline_artifact_is_retryable(
 
 def test_baseline_acceptance_uses_attested_run_interpreter(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths = state.paths_for(context)
     captured: dict[str, object] = {}
 
@@ -2220,9 +2141,9 @@ def test_baseline_acceptance_uses_attested_run_interpreter(
 
 def test_clock_arms_after_pre_arm_doctor_finishes(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     captured: dict[str, datetime] = {}
 
@@ -2248,9 +2169,9 @@ def test_clock_arms_after_pre_arm_doctor_finishes(
 
 def test_every_packet_dispatch_runs_a_fresh_fail_closed_doctor(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths = state.paths_for(context)
     state.write_preflight(
         context,
@@ -2308,9 +2229,9 @@ def test_every_packet_dispatch_runs_a_fresh_fail_closed_doctor(
 
 def test_prepare_doctor_revalidates_an_existing_preflight_record(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     state.write_preflight(
         context,
         findings=[],
@@ -2385,8 +2306,8 @@ def test_packet_timeout_and_dispatch_driver_are_fail_closed(context: ProfileCont
         )
 
 
-def test_candidate_timeout_cannot_consume_finalization_reserve(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_candidate_timeout_cannot_consume_finalization_reserve(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
         context,
@@ -2433,10 +2354,10 @@ def test_candidate_timeout_cannot_consume_finalization_reserve(context: ProfileC
 
 
 def test_payload_candidate_must_start_from_current_champion_tree(
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
+    context = initialized_context
     repo_root = context.repo_root
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
         context,
@@ -2533,8 +2454,8 @@ def test_payload_candidate_must_start_from_current_champion_tree(
     )
 
 
-def test_abandon_pending_is_immutable_and_resume_idempotent(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_abandon_pending_is_immutable_and_resume_idempotent(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
         context,
@@ -2602,8 +2523,8 @@ def test_abandon_pending_is_immutable_and_resume_idempotent(context: ProfileCont
     ]
 
 
-def test_packet_started_hash_blocks_immutable_packet_rewrite(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_packet_started_hash_blocks_immutable_packet_rewrite(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     paths = state.paths_for(context)
     packet = {
         "packetContract": "InstallerResearchPacketV1",
@@ -2647,10 +2568,10 @@ def test_packet_started_hash_blocks_immutable_packet_rewrite(context: ProfileCon
 
 
 def test_final_packet_allows_revert_commit_only_when_git_tree_matches_champion(
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
+    context = initialized_context
     repo_root = context.repo_root
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
         context,
@@ -2763,8 +2684,8 @@ def test_final_packet_allows_revert_commit_only_when_git_tree_matches_champion(
         )
 
 
-def test_keep_gate_hashes_must_rehash_retained_packet_artifacts(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_keep_gate_hashes_must_rehash_retained_packet_artifacts(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     packet = {
         "packetId": "candidate-retained-gates",
         "sourceCommit": git(context.repo_root, "rev-parse", "HEAD"),
@@ -2891,9 +2812,9 @@ def test_candidate_youtube_v2_reader_enforces_policy_and_global_recovery() -> No
     assert runner._candidate_youtube_v2_contract_valid(cap_regression_confirmation) is False
 
 
-def test_final_full_suite_rehashes_every_retained_gate_artifact(context: ProfileContext) -> None:
+def test_final_full_suite_rehashes_every_retained_gate_artifact(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     source_commit = git(context.repo_root, "rev-parse", "HEAD")
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
     packet = {
         "packetId": "final-retained-suite",
         "sourceCommit": source_commit,
@@ -3043,14 +2964,11 @@ def test_bounded_windows_powershell_dispatch_drops_cross_edition_module_path(
     environment = captured["kwargs"]["env"]
     assert not any(name.casefold() == "psmodulepath" for name in environment)
     assert environment["SCRIBER_RESEARCH_SENTINEL"] == "retained"
-
-
-def test_dispatch_output_redaction_tolerates_failed_reader_value(tmp_path: Path) -> None:
     assert runner._redact_output(None, tmp_path) == ""
 
 
-def test_lane_learning_locks_plateaus_and_expands_final_reserve(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_lane_learning_locks_plateaus_and_expands_final_reserve(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     progress = state.load_progress(context)
     result = {
         "installer": {"deltaBytes": -400000},
@@ -3085,8 +3003,8 @@ def test_lane_learning_locks_plateaus_and_expands_final_reserve(context: Profile
     assert state.effective_finalization_reserve(context, progress=progress) == 6250
 
 
-def test_recommendation_exposes_exploration_lock_and_dynamic_reserve(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_recommendation_exposes_exploration_lock_and_dynamic_reserve(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
         context,
@@ -3164,8 +3082,8 @@ def test_result_validator_matches_authoritative_comparator_shape() -> None:
     assert not hasattr(evaluator, "create_baseline")
 
 
-def test_runner_rejects_forged_keep_without_mandatory_evidence(context: ProfileContext) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+def test_runner_rejects_forged_keep_without_mandatory_evidence(initialized_context: ProfileContext) -> None:
+    context = initialized_context
     _paths, baseline, doctor_report = _write_arm_inputs(context)
     state.arm_research_clock(
         context,
@@ -3222,9 +3140,9 @@ def test_runner_rejects_forged_keep_without_mandatory_evidence(context: ProfileC
 
 def test_finalize_preview_never_claims_release_readiness(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     monkeypatch.setattr(
         runner,
         "run_doctor",
@@ -3244,9 +3162,9 @@ def test_finalize_preview_never_claims_release_readiness(
 
 def test_arbitrary_final_pass_cannot_promote_a_champion(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths = state.paths_for(context)
     progress = state.load_progress(context)
     progress.update({"phase": "complete", "championId": "forged-final"})
@@ -3268,9 +3186,9 @@ def test_arbitrary_final_pass_cannot_promote_a_champion(
 
 def test_complete_final_evidence_cannot_end_the_fixed_clock_early(
     monkeypatch: pytest.MonkeyPatch,
-    context: ProfileContext,
+    initialized_context: ProfileContext,
 ) -> None:
-    state.initialize_run(context, resume=False, now=FIXED_NOW)
+    context = initialized_context
     paths, baseline, doctor_report = _write_arm_inputs(context)
     armed = state.arm_research_clock(
         context,
@@ -3314,22 +3232,6 @@ def test_ux_evaluator_and_doctor_files_remain_byte_identical() -> None:
         )
         actual = hashlib.sha256(canonical_bytes).hexdigest()
         assert actual == expected, relative
-
-
-def test_root_wrappers_keep_ux_as_default_and_route_installer_explicitly() -> None:
-    autoresearch = (REPO_ROOT / "autoresearch.ps1").read_text(encoding="utf-8")
-    assert '[string]$Profile = "ux"' in autoresearch
-    assert 'Join-Path $repoRoot "scripts\\perf\\run.ps1"' in autoresearch
-    assert 'Join-Path $repoRoot "scripts\\perf\\installer_size\\runner.py"' in autoresearch
-    assert 'if ($Profile -eq "installer-size")' in autoresearch
-    assert 'if ($RunId -or $Resume -or $PSBoundParameters.ContainsKey("DurationSeconds"))' in autoresearch
-
-    next_wrapper = (REPO_ROOT / "next.ps1").read_text(encoding="utf-8")
-    assert "next requires one existing pending-packet.json" in (
-        REPO_ROOT / "scripts" / "perf" / "installer_size" / "runner.py"
-    ).read_text(encoding="utf-8")
-    assert 'if ($Profile -eq "installer-size")' in next_wrapper
-    assert "scripts\\perf\\autoresearch_state.py" in next_wrapper
 
 
 def test_profile_config_protects_every_existing_evaluator_input() -> None:

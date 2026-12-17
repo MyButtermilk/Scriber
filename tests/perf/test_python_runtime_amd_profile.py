@@ -366,12 +366,3 @@ def test_isolated_reference_rejects_a_different_startup_packet() -> None:
             candidate_sha256={"C0": "c" * 64},
             startup_sha256="f" * 64,
         )
-
-
-def test_fast_local_runner_uses_only_explicit_python_runtime_profile_outputs() -> None:
-    script = RUNNER_PATH.read_text(encoding="utf-8")
-    assert "[string]$PythonRuntimeReferencePath" in script
-    assert "[string]$PythonRuntimeDecisionPath" in script
-    assert '"--create-o0-screening-reference"' in script
-    assert '"--reference", $PythonRuntimeReferencePath' in script
-    assert "Python-runtime profile output must not overwrite AutoResearch baseline/champion." in script

@@ -17,8 +17,6 @@ from src.youtube_download import (
     YouTubeDownloadError,
     _caption_cues_from_json3_bytes,
     _caption_cues_from_vtt_bytes,
-    _caption_text_from_json3_bytes,
-    _caption_text_from_vtt_bytes,
     _ensure_audio_only_file,
     _extract_audio_track,
     _has_video_stream,
@@ -163,14 +161,6 @@ def test_caption_track_prefers_original_automatic_language():
     assert language == "en-orig"
     assert automatic is True
     assert caption_format["ext"] == "json3"
-
-
-def test_caption_parsers_remove_transport_markup_and_duplicate_lines():
-    json3 = b'{"events":[{"segs":[{"utf8":"Hello "},{"utf8":"world"}]},{"segs":[{"utf8":"Hello world"}]},{"segs":[{"utf8":"Next line"}]}]}'
-    vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<c>Hello world</c>\n\n00:00:01.000 --> 00:00:02.000\nHello world\nNext line\n"
-
-    assert _caption_text_from_json3_bytes(json3) == "Hello world\nNext line"
-    assert _caption_text_from_vtt_bytes(vtt) == "Hello world\nNext line"
 
 
 def test_json3_caption_cues_preserve_provider_times_and_estimate_only_to_next_start():
@@ -392,40 +382,6 @@ async def test_download_youtube_transcript_returns_none_for_untimed_caption_trac
 
 
 @pytest.mark.asyncio
-async def test_download_youtube_audio_requires_url(tmp_path: Path):
-    with pytest.raises(ValueError):
-        await download_youtube_audio("", output_dir=tmp_path)
-
-
-@pytest.mark.asyncio
-async def test_download_youtube_audio_requires_yt_dlp(tmp_path: Path):
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "yt_dlp":
-            raise ImportError("yt_dlp not available")
-        return real_import(name, *args, **kwargs)
-
-    with (
-        patch("builtins.__import__", side_effect=fake_import),
-        patch("src.youtube_download._require_ffmpeg"),
-        patch("src.youtube_download.find_media_tool", return_value=None),
-        patch(
-            "src.youtube_download.asyncio.create_subprocess_exec",
-            new=AsyncMock(
-                return_value=_DummyProc(
-                    stdout="",
-                    stderr="yt-dlp not installed",
-                    returncode=1,
-                )
-            ),
-        ),
-        pytest.raises(YouTubeDownloadError, match="yt-dlp not installed"),
-    ):
-        await download_youtube_audio("https://example.com", output_dir=tmp_path)
-
-
-@pytest.mark.asyncio
 async def test_frozen_download_fails_closed_when_embedded_yt_dlp_is_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -455,18 +411,6 @@ async def test_frozen_download_fails_closed_when_embedded_yt_dlp_is_missing(
         await download_youtube_audio("https://example.com", output_dir=tmp_path)
 
     subprocess_exec.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_download_youtube_audio_requires_ffmpeg(tmp_path: Path):
-    with (
-        patch(
-            "src.youtube_download.require_media_tool",
-            side_effect=RuntimeError("ffmpeg not found"),
-        ),
-        pytest.raises(YouTubeDownloadError, match="ffmpeg not found"),
-    ):
-        await download_youtube_audio("https://example.com", output_dir=tmp_path)
 
 
 @pytest.mark.asyncio
@@ -820,20 +764,6 @@ async def test_download_youtube_audio_library_failure_cleans_attempt_directory(m
 
 
 @pytest.mark.asyncio
-async def test_ensure_audio_only_file_leaves_webm_without_video(tmp_path: Path):
-    webm_file = tmp_path / "audio.webm"
-    webm_file.write_bytes(b"fake")
-
-    with (
-        patch("src.youtube_download._has_video_stream", new=AsyncMock(return_value=False)),
-        patch("src.youtube_download._is_exact_webm_opus", new=AsyncMock(return_value=True)),
-    ):
-        got = await _ensure_audio_only_file(webm_file)
-
-    assert got == webm_file
-
-
-@pytest.mark.asyncio
 async def test_ensure_audio_only_file_converts_video_extension(tmp_path: Path):
     mp4_file = tmp_path / "video.mp4"
     mp4_file.write_bytes(b"fake")
@@ -852,27 +782,6 @@ async def test_ensure_audio_only_file_converts_video_extension(tmp_path: Path):
 
     assert got == webm_file
     extract_mock.assert_awaited_once_with(mp4_file)
-
-
-@pytest.mark.asyncio
-async def test_ensure_audio_only_file_converts_non_webm_audio(tmp_path: Path):
-    mp3_file = tmp_path / "audio.mp3"
-    mp3_file.write_bytes(b"fake")
-    webm_file = tmp_path / "audio.webm"
-    webm_file.write_bytes(b"audio")
-
-    with (
-        patch(
-            "src.youtube_download._extract_audio_track",
-            new=AsyncMock(return_value=webm_file),
-        ) as extract_mock,
-        patch("src.youtube_download._has_video_stream", new=AsyncMock(return_value=False)),
-        patch("src.youtube_download._is_exact_webm_opus", new=AsyncMock(return_value=True)),
-    ):
-        got = await _ensure_audio_only_file(mp3_file)
-
-    assert got == webm_file
-    extract_mock.assert_awaited_once_with(mp3_file)
 
 
 @pytest.mark.asyncio

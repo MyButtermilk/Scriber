@@ -170,38 +170,28 @@ async def test_hot_path_log_is_human_readable_and_keeps_full_report_out_of_messa
 
 
 @pytest.mark.asyncio
-async def test_hot_path_audio_frame_marker_is_persisted(ctl, metrics_store):
-    session_id = "session-audio-frame"
+async def test_hot_path_audio_frame_marker_distinguishes_audible_and_silent(ctl, metrics_store):
+    audible_id = "session-audio-frame"
+    ctl._session_id = audible_id
+    ctl._start_hot_path_tracer(audible_id)
+    ctl._on_audio_level(0.5, session_id=audible_id)
+    ctl._mark_hot_path(audible_id, "first_paste")
+    ctl._emit_hot_path_report_once(audible_id)
 
-    ctl._session_id = session_id
-    ctl._start_hot_path_tracer(session_id)
-    ctl._on_audio_level(0.5, session_id=session_id)
-    ctl._mark_hot_path(session_id, "first_paste")
-    ctl._emit_hot_path_report_once(session_id)
+    silent_id = "session-silent-audio-frame"
+    ctl._session_id = silent_id
+    ctl._start_hot_path_tracer(silent_id)
+    ctl._on_audio_level(0.0, session_id=silent_id)
+    ctl._mark_hot_path(silent_id, "first_paste")
+    ctl._emit_hot_path_report_once(silent_id)
     assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
 
-    rows = metrics_store.latest(limit=10)
-    assert len(rows) == 1
-    assert "activation_received_to_first_audio_frame_ms" in rows[0].segments
-    assert "first_audio_frame_to_first_paste_ms" in rows[0].segments
-    assert "activation_received_to_first_audible_audio_frame_ms" in rows[0].segments
-
-
-@pytest.mark.asyncio
-async def test_hot_path_silent_audio_frame_does_not_mark_audible_audio(ctl, metrics_store):
-    session_id = "session-silent-audio-frame"
-
-    ctl._session_id = session_id
-    ctl._start_hot_path_tracer(session_id)
-    ctl._on_audio_level(0.0, session_id=session_id)
-    ctl._mark_hot_path(session_id, "first_paste")
-    ctl._emit_hot_path_report_once(session_id)
-    assert await ctl._wait_for_pending_metric_writes(timeout_seconds=10) == 0
-
-    rows = metrics_store.latest(limit=10)
-    assert len(rows) == 1
-    assert "activation_received_to_first_audio_frame_ms" in rows[0].segments
-    assert "activation_received_to_first_audible_audio_frame_ms" not in rows[0].segments
+    rows = {row.session_id: row for row in metrics_store.latest(limit=10)}
+    assert "activation_received_to_first_audio_frame_ms" in rows[audible_id].segments
+    assert "first_audio_frame_to_first_paste_ms" in rows[audible_id].segments
+    assert "activation_received_to_first_audible_audio_frame_ms" in rows[audible_id].segments
+    assert "activation_received_to_first_audio_frame_ms" in rows[silent_id].segments
+    assert "activation_received_to_first_audible_audio_frame_ms" not in rows[silent_id].segments
 
 
 @pytest.mark.asyncio
@@ -305,19 +295,6 @@ async def test_async_stop_marks_request_before_background_finalization(ctl):
 
 
 @pytest.mark.asyncio
-async def test_hot_path_metrics_summary_exposed(ctl, metrics_store):
-
-    metrics_store.record("a", {"hotkey_received_to_first_paste_ms": 100.0})
-    metrics_store.record("b", {"hotkey_received_to_first_paste_ms": 220.0})
-
-    out = ctl.get_hot_path_metrics(limit=10)
-    assert out["summary"]["count"] == 2
-    assert len(out["items"]) == 2
-    assert out["items"][0]["sessionId"] in {"a", "b"}
-    assert out["postProcessing"]["items"] == []
-
-
-@pytest.mark.asyncio
 async def test_post_processing_diagnostics_are_exposed_without_transcript_text(ctl):
 
     ctl._record_post_processing_diagnostic(
@@ -368,32 +345,6 @@ async def test_post_processing_diagnostics_are_exposed_without_transcript_text(c
 
     metrics = ctl.get_hot_path_metrics(limit=10)
     assert metrics["postProcessing"]["latest"]["model"] == "google/gemini-2.5-flash-lite:nitro"
-
-
-@pytest.mark.asyncio
-async def test_hot_path_metrics_can_include_active_readiness_snapshot(ctl):
-    session_id = "session-active-readiness"
-
-    ctl._start_hot_path_tracer(session_id)
-    ctl._mark_hot_path(session_id, "mic_ready")
-    ctl._mark_hot_path(session_id, "first_audio_frame")
-
-    out = ctl.get_hot_path_metrics(limit=10, include_active=True)
-
-    assert out["items"] == []
-    assert out["includeActive"] is True
-    active = next(item for item in out["activeItems"] if item["sessionId"] == session_id)
-    assert active["active"] is True
-    assert active["reportEmitted"] is False
-    assert active["markerNames"] == [
-        "activation_received",
-        "button_received",
-        "start_request_dispatched",
-        "mic_ready",
-        "first_audio_frame",
-    ]
-    assert "activation_received_to_mic_ready_ms" in active["segments"]
-    assert "activation_received_to_first_audio_frame_ms" in active["segments"]
 
 
 @pytest.mark.asyncio

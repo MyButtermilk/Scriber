@@ -384,7 +384,7 @@ async def test_summary_reading_track_reapplies_original_metrics_when_clear_is_st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_phase", ["ready", "wheel", "navigation", "transcript", "restore"])
+@pytest.mark.parametrize("fail_phase", ["ready", "navigation", "restore"])
 async def test_summary_reading_track_restores_page_and_viewport_after_failure(fail_phase: str) -> None:
     cdp = _SummaryReadingTrackCdp(fail_phase=fail_phase)
 

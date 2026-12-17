@@ -123,9 +123,8 @@ def test_batch_and_realtime_formats_are_route_scoped_and_separate():
     assert AudioInputFormat.WAV_PCM16 in groq_segmented.batch_formats
 
 
-@pytest.mark.parametrize(
-    ("provider", "route", "model"),
-    (
+def test_streaming_only_routes_have_exact_raw_pcm16_implementation():
+    for provider, route, model in (
         ("assemblyai_realtime", "streaming", "assemblyai-stt-3-7-realtime-agent"),
         ("assemblyai_realtime", "streaming", "assemblyai-stt-3-7-realtime"),
         ("assemblyai_realtime", "streaming", "universal-3-6-pro"),
@@ -138,18 +137,12 @@ def test_batch_and_realtime_formats_are_route_scoped_and_separate():
         ("elevenlabs", "scribe_v2_realtime", "scribe_v2_realtime"),
         ("speechmatics", "agent_v2", "linden-1"),
         ("gemini_realtime", "live_transcription", "gemini-3.5-transcribe-live"),
-    ),
-)
-def test_streaming_only_routes_have_exact_raw_pcm16_implementation(
-    provider,
-    route,
-    model,
-):
-    capability = resolve_provider_audio_capabilities(provider, route, model)
-
-    assert capability.route_kind == ProviderAudioRouteKind.REALTIME
-    assert AudioInputFormat.RAW_PCM16 in capability.realtime_formats
-    assert realtime_pcm_preparation_implementation(provider)
+    ):
+        capability = resolve_provider_audio_capabilities(provider, route, model)
+        ctx = f"{provider}/{route}/{model}"
+        assert capability.route_kind == ProviderAudioRouteKind.REALTIME, ctx
+        assert AudioInputFormat.RAW_PCM16 in capability.realtime_formats, ctx
+        assert realtime_pcm_preparation_implementation(provider), ctx
 
 
 def test_speechmatics_realtime_endpoint_matches_pipecat_1_5_default():
@@ -187,31 +180,25 @@ def test_unknown_model_and_custom_endpoint_fail_closed():
         resolve_batch_provider_audio_capabilities("unknown", "default")
 
 
-@pytest.mark.parametrize(
-    "model", ["microsoft/mai-transcribe-2.5", "microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"]
-)
-def test_openrouter_mai_is_active_with_exact_formats_and_never_inherits_generic_opus(model):
-    capability = resolve_provider_audio_capabilities(
-        "openrouter_stt",
-        "audio_transcriptions",
-        model,
-    )
-    assert capability.active is True
-    assert capability.batch_formats == {
-        AudioInputFormat.WAV_PCM16,
-        AudioInputFormat.MP3,
-        AudioInputFormat.FLAC,
-    }
-    assert capability.direct_passthrough_formats == {AudioInputFormat.MP3}
-    assert AudioInputFormat.OGG_OPUS not in capability.batch_formats
-    assert AudioInputFormat.WEBM_OPUS not in capability.batch_formats
-    selection = select_audio_input_format(
-        capability,
-        route_kind=ProviderAudioRouteKind.BATCH,
-        original_format=AudioInputFormat.MP3,
-    )
-    assert selection.audio_format is AudioInputFormat.MP3
-    assert selection.mode is AudioSelectionMode.ORIGINAL_PASSTHROUGH
+def test_openrouter_mai_is_active_with_exact_formats_and_never_inherits_generic_opus():
+    for model in ("microsoft/mai-transcribe-2.5", "microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"):
+        capability = resolve_provider_audio_capabilities("openrouter_stt", "audio_transcriptions", model)
+        assert capability.active is True, f"{model=}"
+        assert capability.batch_formats == {
+            AudioInputFormat.WAV_PCM16,
+            AudioInputFormat.MP3,
+            AudioInputFormat.FLAC,
+        }, f"{model=}"
+        assert capability.direct_passthrough_formats == {AudioInputFormat.MP3}, f"{model=}"
+        assert AudioInputFormat.OGG_OPUS not in capability.batch_formats, f"{model=}"
+        assert AudioInputFormat.WEBM_OPUS not in capability.batch_formats, f"{model=}"
+        selection = select_audio_input_format(
+            capability,
+            route_kind=ProviderAudioRouteKind.BATCH,
+            original_format=AudioInputFormat.MP3,
+        )
+        assert selection.audio_format is AudioInputFormat.MP3, f"{model=}"
+        assert selection.mode is AudioSelectionMode.ORIGINAL_PASSTHROUGH, f"{model=}"
 
 
 def test_legacy_azure_override_retains_exact_capability_and_mp3_control():

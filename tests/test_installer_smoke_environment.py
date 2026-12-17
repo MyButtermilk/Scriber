@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import itertools
 import json
 import subprocess
@@ -17,27 +18,25 @@ from scripts.ci import reuse_installer_smoke_environment as smoke
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize(
-    ("official", "refresh", "cold_product", "backend_sidecar", "backend_runtime", "quality_usable"),
-    itertools.product((False, True), repeat=6),
-)
-def test_selection_preserves_full_fallback_and_never_uses_quality_to_build_a_missing_runtime(
-    official, refresh, cold_product, backend_sidecar, backend_runtime, quality_usable
-) -> None:
-    selected = smoke.select_environment(
-        official=official,
-        refresh=refresh,
-        cold_product=cold_product,
-        backend_sidecar=backend_sidecar,
-        backend_runtime=backend_runtime,
-        quality_usable=quality_usable,
-    )
-    if refresh or not (cold_product or backend_sidecar or backend_runtime) or (official and not quality_usable):
-        assert selected == "release"
-    elif official:
-        assert selected == "quality"
-    else:
-        assert selected == "base"
+def test_selection_preserves_full_fallback_and_never_uses_quality_to_build_a_missing_runtime() -> None:
+    for official, refresh, cold_product, backend_sidecar, backend_runtime, quality_usable in itertools.product(
+        (False, True), repeat=6
+    ):
+        selected = smoke.select_environment(
+            official=official,
+            refresh=refresh,
+            cold_product=cold_product,
+            backend_sidecar=backend_sidecar,
+            backend_runtime=backend_runtime,
+            quality_usable=quality_usable,
+        )
+        usable = not refresh and (cold_product or backend_sidecar or backend_runtime)
+        expected = "release"
+        if usable and not official:
+            expected = "base"
+        elif usable and quality_usable:
+            expected = "quality"
+        assert selected == expected, (official, refresh, cold_product, backend_sidecar, backend_runtime, quality_usable)
 
 
 def test_media_smoke_production_imports_remain_in_the_validated_closure() -> None:
@@ -125,6 +124,7 @@ def test_failed_smoke_import_selects_existing_release_environment_fallback(tmp_p
     )
 
 
+@functools.lru_cache(maxsize=1)
 def _steps() -> dict:
     workflow = yaml.safe_load((ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8"))
     return {step["name"]: step for step in workflow["jobs"]["build-windows"]["steps"]}
@@ -143,51 +143,50 @@ def test_reuse_restore_is_exact_read_only_and_runs_before_cold_product_join() ->
     )
 
 
-@pytest.mark.parametrize("quality_usable", ("true", "false", ""))
-@pytest.mark.parametrize(
-    "attested", ("cold-products", "backend-sidecar-validation", "backend-runtime-validation", "none")
-)
-@pytest.mark.parametrize("refresh", ("true", "false"))
-def test_full_environment_gate_preserves_every_cache_miss_and_explicit_refresh(
-    quality_usable, attested, refresh
-) -> None:
+def test_full_environment_gate_preserves_every_cache_miss_and_explicit_refresh() -> None:
     steps = _steps()
-    values = {
-        "needs.release-plan.outputs.official-release": "true",
-        "env.SCRIBER_REFRESH_RELEASE_CACHE_ARTIFACTS": refresh,
-        "steps.smoke-environment.outputs.usable": quality_usable,
-        "steps.cold-products.outputs.usable": "false",
-        "steps.backend-sidecar-validation.outputs.usable": "false",
-        "steps.backend-runtime-validation.outputs.usable": "false",
-        "steps.python-venv-cache.outputs.cache-hit": "false",
-        "steps.python-venv-validation.outputs.usable": "false",
-        "steps.python-wheelhouse-cache.outputs.cache-hit": "false",
-        "steps.python-wheelhouse-artifact.outputs.restored": "false",
-    }
-    if attested != "none":
-        values[f"steps.{attested}.outputs.usable"] = "true"
-    expected = refresh == "true" or quality_usable != "true" or attested == "none"
-    for name in (
-        "Restore Python dependency cache",
-        "Restore Python venv release artifact",
-        "Validate restored Python environment",
-        "Restore Python wheelhouse cache",
-        "Restore Python wheelhouse release artifact",
-        "Restore pip package store",
-        "Install Python dependencies",
+    for quality_usable, attested, refresh in itertools.product(
+        ("true", "false", ""),
+        ("cold-products", "backend-sidecar-validation", "backend-runtime-validation", "none"),
+        ("true", "false"),
     ):
-        expression = steps[name]["if"]
-        for variable, value in values.items():
-            expression = expression.replace(variable, json.dumps(value))
-        expression = " ".join(expression.replace("&&", "and").replace("||", "or").split())
-        tree = ast.parse(expression, mode="eval")
-        assert all(
-            isinstance(
-                node, (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare, ast.Eq, ast.NotEq, ast.Constant)
-            )
-            for node in ast.walk(tree)
-        ), expression
-        assert eval(compile(tree, "<workflow condition>", "eval"), {"__builtins__": {}}) == expected, name
+        values = {
+            "needs.release-plan.outputs.official-release": "true",
+            "env.SCRIBER_REFRESH_RELEASE_CACHE_ARTIFACTS": refresh,
+            "steps.smoke-environment.outputs.usable": quality_usable,
+            "steps.cold-products.outputs.usable": "false",
+            "steps.backend-sidecar-validation.outputs.usable": "false",
+            "steps.backend-runtime-validation.outputs.usable": "false",
+            "steps.python-venv-cache.outputs.cache-hit": "false",
+            "steps.python-venv-validation.outputs.usable": "false",
+            "steps.python-wheelhouse-cache.outputs.cache-hit": "false",
+            "steps.python-wheelhouse-artifact.outputs.restored": "false",
+        }
+        if attested != "none":
+            values[f"steps.{attested}.outputs.usable"] = "true"
+        expected = refresh == "true" or quality_usable != "true" or attested == "none"
+        for name in (
+            "Restore Python dependency cache",
+            "Restore Python venv release artifact",
+            "Validate restored Python environment",
+            "Restore Python wheelhouse cache",
+            "Restore Python wheelhouse release artifact",
+            "Restore pip package store",
+            "Install Python dependencies",
+        ):
+            expression = steps[name]["if"]
+            for variable, value in values.items():
+                expression = expression.replace(variable, json.dumps(value))
+            expression = " ".join(expression.replace("&&", "and").replace("||", "or").split())
+            tree = ast.parse(expression, mode="eval")
+            assert all(
+                isinstance(
+                    node, (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare, ast.Eq, ast.NotEq, ast.Constant)
+                )
+                for node in ast.walk(tree)
+            ), expression
+            actual = eval(compile(tree, "<workflow condition>", "eval"), {"__builtins__": {}})
+            assert actual == expected, (name, quality_usable, attested, refresh)
 
 
 def test_both_build_and_downloaded_installer_smoke_use_selected_python_and_keep_media_checks() -> None:

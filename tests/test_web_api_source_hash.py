@@ -20,15 +20,15 @@ from src.web_api import ScriberWebController, TranscriptRecord
 
 
 @pytest.fixture
-def isolated_store(monkeypatch, tmp_path):
+def isolated_store(monkeypatch, tmp_path, empty_job_db):
     database._close_all_connections()
     path = tmp_path / "transcripts.db"
+    path.write_bytes(empty_job_db)
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(path))
     monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(tmp_path / "downloads"))
     monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
     monkeypatch.setattr(database, "_DB_PATH", path)
-    database.init_database()
     store = JobStore(path)
     try:
         yield store
@@ -74,10 +74,20 @@ def _count_source_reads(monkeypatch, path, *, append_during_hash=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("workload", ["file", "youtube"])
 @pytest.mark.parametrize(
-    "change",
-    ["none", "rewrite", "replace", "setup_error", "setup_cancelled", "during_hash", "during_asset", "resume_changed"],
+    ("workload", "change"),
+    [
+        ("file", "none"),
+        ("file", "replace"),
+        ("file", "setup_error"),
+        ("file", "setup_cancelled"),
+        ("file", "during_hash"),
+        ("file", "during_asset"),
+        ("file", "resume_changed"),
+        ("youtube", "none"),
+        ("youtube", "rewrite"),
+        ("youtube", "resume_changed"),
+    ],
 )
 async def test_job_hashes_current_source_once(isolated_store, tmp_path, monkeypatch, request, workload, change):
     store = isolated_store

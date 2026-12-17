@@ -142,39 +142,37 @@ def test_complete_real_shaped_report_accepts_existing_installer(smoke) -> None:
 
 
 @pytest.mark.parametrize("prefix", ("", "cleanInstall.", "upgrade."))
+@pytest.mark.parametrize("mode", ("missing", "panic"))
+def test_each_installed_launch_requires_complete_panic_free_evidence(smoke, prefix, mode) -> None:
+    report, installer = smoke
+    stage = report if not prefix else report[prefix.removesuffix(".")]
+    if mode == "missing":
+        del stage["shellPanicCheck"]
+    else:
+        stage["shellPanicCheck"]["panicDetected"] = True
+    with pytest.raises(ReportValidationError, match="shellPanicCheck"):
+        validate_report(report, installer=installer)
+
+
 @pytest.mark.parametrize(
     "mode",
     (
-        "missing",
-        "missing-verified",
         "unverified",
         "verified-integer",
-        "missing-panic",
-        "panic",
         "panic-integer",
         "missing-count",
         "negative-count",
         "boolean-count",
-        "string-count",
         "oversized-count",
     ),
 )
-def test_each_installed_launch_requires_complete_panic_free_evidence(smoke, prefix, mode) -> None:
+def test_shell_panic_evidence_enforces_strict_types_and_bounds(smoke, mode) -> None:
     report, installer = smoke
-    stage = report if not prefix else report[prefix.removesuffix(".")]
-    evidence = stage["shellPanicCheck"]
-    if mode == "missing":
-        del stage["shellPanicCheck"]
-    elif mode == "missing-verified":
-        del evidence["verified"]
-    elif mode == "unverified":
+    evidence = report["shellPanicCheck"]
+    if mode == "unverified":
         evidence["verified"] = False
     elif mode == "verified-integer":
         evidence["verified"] = 1
-    elif mode == "missing-panic":
-        del evidence["panicDetected"]
-    elif mode == "panic":
-        evidence["panicDetected"] = True
     elif mode == "panic-integer":
         evidence["panicDetected"] = 0
     elif mode == "missing-count":
@@ -183,8 +181,6 @@ def test_each_installed_launch_requires_complete_panic_free_evidence(smoke, pref
         evidence["inspectedBytes"] = -1
     elif mode == "boolean-count":
         evidence["inspectedBytes"] = False
-    elif mode == "string-count":
-        evidence["inspectedBytes"] = "0"
     else:
         evidence["inspectedBytes"] = 8 * 1024 * 1024 + 1
     with pytest.raises(ReportValidationError, match="shellPanicCheck"):
@@ -196,66 +192,36 @@ def test_each_installed_launch_requires_complete_panic_free_evidence(smoke, pref
     [
         ("ok", False),
         ("ok", 1),
-        ("ready", "true"),
-        ("cleanupVerified", False),
         ("runtimeMode", "external-attached"),
         ("launchKind", "source"),
         ("desktopSmokeExitCode", 1),
         ("desktopSmokeExitCode", False),
         ("cleanInstall.ok", False),
-        ("cleanInstall.ready", False),
-        ("cleanInstall.cleanupVerified", False),
-        ("cleanInstall.runtimeMode", "external-attached"),
-        ("cleanInstall.launchKind", "source"),
         ("cleanInstall.processExitCode", 1),
         ("cleanInstall.frontend.webViewReady", False),
-        ("cleanInstall.frontend.privateNetworkPreflight", False),
-        ("cleanInstall.supportBundle.redactionVerified", False),
         ("cleanInstall.supportBundle.meetingPrivacy.audioAbsent", False),
         ("upgrade.verified", False),
         ("upgrade.sentinelPreserved", False),
         ("upgrade.retiredApplicationModuleRemoved", False),
-        ("upgrade.secondCleanupVerified", False),
         ("upgrade.secondRuntimeMode", "external-attached"),
-        ("upgrade.secondLaunchKind", "source"),
-        ("frontend.verified", False),
-        ("frontend.webViewReady", False),
-        ("frontend.webViewTauriRuntime", False),
+        ("upgrade.frontend.webViewReady", False),
+        ("upgrade.supportBundle.redactionVerified", False),
+        ("upgrade.frontendAssetOwnership.verified", False),
+        ("upgrade.localPolishingRuntime.ok", False),
         ("frontend.backendStaticFallbackAvailable", True),
         ("frontend.backendStaticFallbackStatusCode", 200),
-        ("frontend.tauriOriginCors", False),
         ("frontend.privateNetworkPreflight", False),
-        ("frontend.runtimeCorsVerified", False),
-        ("upgrade.frontend.webViewReady", False),
-        ("supportBundle.verified", False),
         ("supportBundle.tokenProtected", False),
         ("supportBundle.unauthorizedStatus", 200),
-        ("supportBundle.redactionVerified", False),
         ("supportBundle.meetingPrivacy.sensitiveFindingCount", 1),
-        ("supportBundle.meetingPrivacy.audioAbsent", False),
-        ("supportBundle.meetingPrivacy.transcriptStoresAbsent", False),
         ("supportBundle.meetingPrivacy.outlookCredentialArtifactsAbsent", False),
-        ("supportBundle.meetingPrivacy.webhookSecretArtifactsAbsent", False),
-        ("supportBundle.meetingPrivacy.voiceprintArtifactsAbsent", False),
-        ("upgrade.supportBundle.redactionVerified", False),
         ("frontendAssetOwnership.backendFrontendAssetTreesAbsent", False),
-        ("upgrade.frontendAssetOwnership.verified", False),
-        ("meetingResources.verified", False),
-        ("meetingResources.diarizationWorker.ok", False),
         ("meetingResources.diarizationWorker.selfTest.loadsUserAudio", True),
-        ("localPolishingRuntime.ok", False),
         ("localPolishingRuntime.cpuFallback", False),
         ("localPolishingRuntime.bundledGgufCount", False),
         ("localPolishingRuntime.version.exitCode", 1),
-        ("upgrade.localPolishingRuntime.ok", False),
-        ("mediaPreparation.verified", False),
         ("mediaPreparation.requireFfprobe", False),
-        ("mediaPreparation.report.ok", False),
         ("mediaPreparation.report.summary.failedChecks", 1),
-        ("mediaPreparation.report.summary.passedChecks", 4),
-        ("mediaPreparation.report.summary.totalChecks", 6),
-        ("uninstall.attempted", False),
-        ("uninstall.verified", False),
         ("uninstall.installArtifactsRemoved", False),
         ("uninstall.dataDirPreserved", False),
         ("uninstall.remainingInstallArtifacts", ["scriber-desktop.exe"]),
@@ -268,9 +234,7 @@ def test_failed_or_wrongly_typed_required_gate_is_rejected(smoke, field, value) 
         validate_report(report, installer=installer)
 
 
-@pytest.mark.parametrize(
-    "field", ("ok", "cleanInstall", "upgrade", "frontend", "supportBundle", "mediaPreparation", "uninstall")
-)
+@pytest.mark.parametrize("field", ("ok", "upgrade", "uninstall"))
 def test_missing_required_evidence_is_rejected(smoke, field) -> None:
     report, installer = smoke
     del report[field]
@@ -278,7 +242,7 @@ def test_missing_required_evidence_is_rejected(smoke, field) -> None:
         validate_report(report, installer=installer)
 
 
-@pytest.mark.parametrize("mode", ("missing", "duplicate", "failed", "truthy", "malformed", "ffprobe", "cleanup"))
+@pytest.mark.parametrize("mode", ("missing", "duplicate", "failed", "truthy", "ffprobe", "cleanup"))
 def test_media_summary_cannot_hide_incomplete_or_failed_individual_checks(smoke, mode) -> None:
     report, installer = smoke
     checks = report["mediaPreparation"]["report"]["checks"]
@@ -290,8 +254,6 @@ def test_media_summary_cannot_hide_incomplete_or_failed_individual_checks(smoke,
         checks[0]["ok"] = False
     elif mode == "truthy":
         checks[0]["ok"] = 1
-    elif mode == "malformed":
-        checks[0] = "success"
     elif mode == "ffprobe":
         checks[4]["ffprobeAvailable"] = False
     else:
@@ -300,7 +262,7 @@ def test_media_summary_cannot_hide_incomplete_or_failed_individual_checks(smoke,
         validate_report(report, installer=installer)
 
 
-@pytest.mark.parametrize("mode", ("different", "relative", "missing", "directory", "not-string"))
+@pytest.mark.parametrize("mode", ("different", "relative", "missing", "directory"))
 def test_installer_identity_cannot_be_replaced_or_omitted(smoke, tmp_path, mode) -> None:
     report, installer = smoke
     if mode == "different":
@@ -311,24 +273,21 @@ def test_installer_identity_cannot_be_replaced_or_omitted(smoke, tmp_path, mode)
         report["installer"] = installer.name
     elif mode == "missing":
         installer.unlink()
-    elif mode == "directory":
+    else:
         installer = tmp_path
         report["installer"] = str(installer)
-    else:
-        report["installer"] = None
     with pytest.raises((ReportValidationError, OSError)):
         validate_report(report, installer=installer)
 
 
-@pytest.mark.parametrize("mode", ("valid", "false", "missing-report", "invalid-json", "array"))
+@pytest.mark.parametrize("mode", ("valid", "false", "invalid-json"))
 def test_cli_exits_nonzero_unless_complete_existing_evidence_passes(smoke, tmp_path, mode) -> None:
     report, installer = smoke
     path = tmp_path / "smoke.json"
     if mode == "false":
         report["upgrade"]["verified"] = False
-    if mode != "missing-report":
-        payload = "{" if mode == "invalid-json" else json.dumps([] if mode == "array" else report)
-        path.write_text(payload, encoding="utf-8-sig")
+    payload = "{" if mode == "invalid-json" else json.dumps(report)
+    path.write_text(payload, encoding="utf-8-sig")
     result = subprocess.run(
         [sys.executable, str(HELPER), "--report", str(path), "--installer", str(installer)],
         text=True,

@@ -43,6 +43,35 @@ for provider_key in (
     os.environ[provider_key] = "scriber-test-placeholder-never-send"
 
 
+@pytest.fixture(scope="session")
+def empty_transcript_db(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    """Prepare an immutable schema for controller tests that use fresh files."""
+    from src import database
+
+    path = tmp_path_factory.mktemp("transcript-schema") / "transcripts.db"
+    database._close_all_connections()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(database, "_DB_PATH", path)
+        try:
+            database.init_database()
+            busy, _, _ = database._get_connection().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert not busy
+        finally:
+            database._close_all_connections()
+    return path.read_bytes()
+
+
+@pytest.fixture(scope="session")
+def empty_job_db(tmp_path_factory: pytest.TempPathFactory, empty_transcript_db: bytes) -> bytes:
+    from src.data.job_store import JobStore
+
+    path = tmp_path_factory.mktemp("job-schema") / "transcripts.db"
+    path.write_bytes(empty_transcript_db)
+    JobStore(path).close()
+    assert not path.with_suffix(".db-wal").exists()
+    return path.read_bytes()
+
+
 @pytest.fixture
 def create_directory_link() -> Callable[[Path, Path], None]:
     """Use a junction when Windows denies symlinks to an unprivileged user."""

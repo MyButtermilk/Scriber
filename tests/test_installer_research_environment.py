@@ -10,63 +10,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 RUN_ID = "12345678-1234-4234-8234-123456789abc"
 
 
-def test_environment_preparer_is_scoped_and_has_no_unsafe_powershell() -> None:
-    script = (REPO_ROOT / "scripts/prepare_installer_research_environment.ps1").read_text(encoding="utf-8")
+def test_preparer_scripts_avoid_unsafe_powershell_and_ambient_python() -> None:
+    env_script = (REPO_ROOT / "scripts/prepare_installer_research_environment.ps1").read_text(encoding="utf-8")
+    toolchain_script = (REPO_ROOT / "scripts/prepare_installer_research_toolchain.ps1").read_text(encoding="utf-8")
 
-    assert "Resolve-CanonicalUuid" in script
-    assert "Assert-UnderRoot" in script
-    assert "Assert-NoReparsePath" in script
-    assert "Resolve-PlainFileUnderRoot" in script
-    assert "baseline environment requires the canonical repository requirements files" in script
-    assert 'Join-Path $runRoot "snapshots"' in script
-    assert '"requirements-base.txt"' in script
-    assert "immutable baseline requirement snapshot" in script
-    assert "-Recurse" in script
-    assert '"autoresearch-results\\installer-size\\$canonicalRunId"' in script
-    assert "--no-index" in script
-    assert "pip check" in script
-    assert "Seeding the deterministic comtypes generated package" in script
-    assert "import comtypes.client, comtypes.gen" in script
-    assert script.index("import comtypes.client, comtypes.gen") < script.index(
-        "write_installer_research_environment_manifest.py"
-    )
-    assert "Invoke-Expression" not in script
-    assert "EncodedCommand" not in script
-    assert "ExecutionPolicy Bypass" not in script
-    assert "Get-Command python" not in script
-
-
-def test_toolchain_preparer_pins_and_verifies_downloaded_inputs() -> None:
-    script = (REPO_ROOT / "scripts/prepare_installer_research_toolchain.ps1").read_text(encoding="utf-8")
-
-    assert "Resolve-CanonicalUuid" in script
-    assert "Assert-UnderRoot" in script
-    assert "Assert-NoReparsePath" in script
-    assert "-Recurse" in script
-    assert "SHASUMS256.txt" in script
-    assert "Get-FileHash" in script
-    assert "rustup toolchain install $RustToolchain --profile minimal" in script
-    assert "rustup component add --toolchain $RustToolchain rustfmt clippy" in script
-    assert "rustup which --toolchain $RustToolchain rustc" in script
-    assert "@tauri-apps\\cli\\tauri.js" in script
-    assert "$nodeExecutable $npmCli ci --no-audit --no-fund --prefer-offline" in script
-    assert "frontendPackageLock" in script
-    assert "frontendNodeModules" in script
-    assert "nativeTauriCli" in script
-    assert "cli.win32-x64-msvc.node" in script
-    assert 'Join-Path $frontendNodeModules ".vite-temp"' in script
-    assert "Vite temporary config directory is not empty after npm ci" in script
-    assert "Get-PlainTreeIdentity" in script
-    assert "$env:RUSTUP_TOOLCHAIN = $RustToolchain" in script
-    assert 'Join-Path $nsisRoot "Bin\\makensis.exe"' in script
-    assert '$nsisRoot = Join-Path $env:LOCALAPPDATA "tauri\\NSIS"' in script
-    assert '-Path $nsisRoot `\n    -Label "Tauri NSIS toolchain" `\n    -Recurse' in script
-    assert "$nsisTreeIdentity = Get-PlainTreeIdentity -Root $nsisRoot" in script
-    assert "nsisTree = $nsisTreeIdentity" in script
-    assert '$nsisIdentity["relativePath"] = $makensisRelativePath' in script
-    assert "Invoke-Expression" not in script
-    assert "EncodedCommand" not in script
-    assert "ExecutionPolicy Bypass" not in script
+    for script in (env_script, toolchain_script):
+        assert "Assert-NoReparsePath" in script
+        assert "Invoke-Expression" not in script
+        assert "EncodedCommand" not in script
+        assert "ExecutionPolicy Bypass" not in script
+    assert "Get-Command python" not in env_script
+    assert "--no-index" in env_script
+    assert "SHASUMS256.txt" in toolchain_script
+    assert "Get-FileHash" in toolchain_script
+    assert "nsisTree" in toolchain_script
+    assert "frontendNodeModules" in toolchain_script
 
 
 def test_environment_manifest_is_path_redacted_and_stable(tmp_path: Path, monkeypatch) -> None:

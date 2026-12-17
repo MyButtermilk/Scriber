@@ -159,26 +159,20 @@ async def test_analyze_reserves_processing_through_the_public_control() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "payload"),
-    [
-        ("/api/meetings/meeting-1/reprocess", {"mode": ["full_transcript"]}),
-        ("/api/meetings/meeting-1/retry", {"finalProvider": 7}),
-        ("/api/meetings/meeting-1/finalize", {"analysisModel": {"name": "gpt-5-mini"}}),
-    ],
-)
-async def test_processing_commands_reject_non_string_fields_before_admission(
-    path: str,
-    payload: object,
-) -> None:
+async def test_processing_commands_reject_non_string_fields_before_admission() -> None:
     control = _InMemoryMeetingProcessingControl()
     app = web.Application()
     register_meeting_processing_routes(app, control=control)
     client = TestClient(TestServer(app))
     await client.start_server()
     try:
-        response = await client.post(path, json=payload)
-        assert response.status == 400
+        for path, payload in (
+            ("/api/meetings/meeting-1/reprocess", {"mode": ["full_transcript"]}),
+            ("/api/meetings/meeting-1/retry", {"finalProvider": 7}),
+            ("/api/meetings/meeting-1/finalize", {"analysisModel": {"name": "gpt-5-mini"}}),
+        ):
+            response = await client.post(path, json=payload)
+            assert response.status == 400, f"{path=} {payload=}"
     finally:
         await client.close()
 

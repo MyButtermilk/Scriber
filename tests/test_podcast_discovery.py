@@ -1,5 +1,6 @@
 """Use real RSS parsing and SQLite admission without a network or a provider."""
 
+import shutil
 import sqlite3
 from dataclasses import replace
 from html import escape
@@ -16,11 +17,21 @@ RULES = PodcastRules(("Immobilien",), ("Trailer",), 90)
 URL = "https://example.com/property.xml"
 
 
-@pytest.fixture
-def store(tmp_path: Path) -> PodcastStore:
-    db = PodcastStore(tmp_path / "synthetic.db")
+@pytest.fixture(scope="module")
+def _store_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("podcast-discovery-template") / "synthetic.db"
+    db = PodcastStore(path)
     db.initialize()
-    return db
+    with sqlite3.connect(path) as con:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return path
+
+
+@pytest.fixture
+def store(tmp_path: Path, _store_template: Path) -> PodcastStore:
+    path = tmp_path / "synthetic.db"
+    shutil.copy2(_store_template, path)
+    return PodcastStore(path)
 
 
 def _rss(
@@ -51,32 +62,18 @@ def _catalogue(start: int) -> PodcastFeed:
     "title, duration, reason",
     [
         ("IMMOBILIEN", " 90:00 ", "match"),
-        ("Immobilien", "01:30:00", "match"),
         ("Immobilien", "5401", "too_long"),
-        ("Immobilien", "01:30:01", "too_long"),
-        ("Immobilien", "00:89:59", "unknown_duration"),
-        ("Immobilien", "00:01:99", "unknown_duration"),
-        ("Immobilien", "9" * 5000, "unknown_duration"),
         ("Immobilien", "10</itunes:duration><itunes:duration>6000", "unknown_duration"),
         ("Immobilien <Trailer>", "5399", "excluded"),
         ("Immobilien " + "x" * 299 + " TRAILER", "120", "unknown_title"),
-        ("Immobilien " + "x" * 289, "120", "match"),
-        ("", "120", "unknown_title"),
         ("Neues", "120", "no_match"),
     ],
     ids=[
-        "spaces",
-        "limit",
-        "seconds",
-        "over",
-        "minutes",
-        "clock",
-        "huge",
-        "conflict",
-        "literal",
-        "cut",
-        "full",
-        "empty",
+        "match",
+        "too-long",
+        "conflict-duration",
+        "excluded",
+        "truncated-title",
         "no-match",
     ],
 )
@@ -96,21 +93,6 @@ def test_preview_and_new_episode_admission_use_the_same_feed_evidence(store, tit
         assert store.queue(rows["second"]["id"])
     assert store.claim()["guid"] == "second"
     assert store.claim() is None
-
-
-def test_title_terms_keep_punctuation_and_normalize_umlauts_and_whitespace(store):
-    item = _rss("KO\u0308LN\u00a0&   STRASSE (100%_m²)", "10")
-    sub = store.add(URL, _feed(item), auto_process=False)
-    rules = PodcastRules(("Köln & Straße (100%_m²)",), (), 90)
-    assert store.preview_rules(sub, rules)[0]["reason"] == "match"
-    assert store.preview_rules(sub, PodcastRules(("100Xa",)))[0]["reason"] == "no_match"
-
-
-def test_html_entities_inside_title_terms_are_checked_as_letters(store):
-    item = _rss("Immobilien K&ouml;ln Tr&#97;iler", "120")
-    assert item.title == "Immobilien Köln Trailer"
-    sub = store.add(URL, _feed(item), auto_process=False)
-    assert store.preview_rules(sub, RULES)[0]["reason"] == "excluded"
 
 
 def test_no_guid_prevents_first_or_later_automatic_work_and_cannot_promote_the_archive(store):

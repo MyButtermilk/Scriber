@@ -96,21 +96,14 @@ def test_nonuniform_scenarios_use_the_goal_geometric_weights() -> None:
     assert compute_local_wux(candidate, baseline) == round(math.exp(expected_log_sum), 6)
 
 
-@pytest.mark.parametrize(
-    "invalid_value",
-    [None, "unknown", "", 0, -1, float("nan"), float("inf"), True],
-)
-@pytest.mark.parametrize("invalid_side", ["candidate", "baseline"])
-def test_missing_nonpositive_and_nonfinite_values_fail_closed(
-    invalid_value: object,
-    invalid_side: str,
-) -> None:
-    baseline: dict[str, object] = complete_metrics()
-    candidate: dict[str, object] = complete_metrics()
-    target = candidate if invalid_side == "candidate" else baseline
-    target["soniox_local_60s_activation_received_to_final_text_observed_p50_ms"] = invalid_value
-
-    assert compute_local_wux(candidate, baseline) == "unknown"
+def test_missing_nonpositive_and_nonfinite_values_fail_closed() -> None:
+    for invalid_side in ("candidate", "baseline"):
+        for invalid_value in (None, "unknown", "", 0, -1, float("nan"), float("inf"), True):
+            baseline: dict[str, object] = complete_metrics()
+            candidate: dict[str, object] = complete_metrics()
+            target = candidate if invalid_side == "candidate" else baseline
+            target["soniox_local_60s_activation_received_to_final_text_observed_p50_ms"] = invalid_value
+            assert compute_local_wux(candidate, baseline) == "unknown", (invalid_side, invalid_value)
 
 
 def test_missing_any_required_percentile_fails_closed() -> None:
@@ -183,9 +176,13 @@ def test_promotion_rejects_better_legacy_tail_when_activation_kpi_regresses() ->
     assert canonical_provider_replay_promotion_eligible(candidate, baseline) is False
 
 
-@pytest.mark.parametrize(
-    ("field_suffix", "value"),
-    [
+def test_canonical_evidence_fails_closed_on_invalid_series_values() -> None:
+    scenario = provider_replay_scenario_name(
+        "soniox_local",
+        15,
+        "stop_requested_to_final_text_observed",
+    )
+    for field_suffix, value in (
         ("p50_ms", -1.0),
         ("p95_ms", float("nan")),
         ("failure_rate", -0.1),
@@ -194,21 +191,10 @@ def test_promotion_rejects_better_legacy_tail_when_activation_kpi_regresses() ->
         ("sample_count", True),
         ("capture_attested", 0),
         ("capture_attested", True),
-    ],
-)
-def test_canonical_evidence_fails_closed_on_invalid_series_values(
-    field_suffix: str,
-    value: object,
-) -> None:
-    metrics: dict[str, object] = complete_metrics()
-    scenario = provider_replay_scenario_name(
-        "soniox_local",
-        15,
-        "stop_requested_to_final_text_observed",
-    )
-    metrics[f"{scenario}_{field_suffix}"] = value
-
-    assert canonical_provider_replay_evidence_valid(metrics) is False
+    ):
+        metrics: dict[str, object] = complete_metrics()
+        metrics[f"{scenario}_{field_suffix}"] = value
+        assert canonical_provider_replay_evidence_valid(metrics) is False, (field_suffix, value)
 
 
 def test_unknown_scenario_name_fails_closed() -> None:

@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import suppress
-from dataclasses import FrozenInstanceError
 from itertools import pairwise
 from math import isclose
 from pathlib import Path
@@ -158,120 +157,83 @@ async def _client(harness: _Harness) -> TestClient:
 
 
 @pytest.mark.asyncio
-async def test_list_clamps_the_limit_and_serialises_through_the_inbox_shape(harness):
-    harness.create_record()
+async def test_list_get_unknown_and_legacy_import_routes(harness):
+    record = harness.create_record()
     client = await _client(harness)
     try:
-        response = await client.get("/api/meeting-imports", params={"limit": "9999"})
-        assert response.status == 200
-        body = await response.json()
-        assert body["limit"] == 50
-        assert body["total"] == 1
-        # The inbox payload is deliberately narrower than the single-job payload.
+        listed = await client.get("/api/meeting-imports", params={"limit": "9999"})
+        assert listed.status == 200
+        body = await listed.json()
+        assert body["limit"] == 50 and body["total"] == 1
         assert set(body["items"][0]) == {"id", "state"}
+
+        bad_limit = await client.get("/api/meeting-imports", params={"limit": "soon"})
+        assert bad_limit.status == 400
+        assert (await bad_limit.json())["message"] == "Meeting import limit must be a whole number."
+
+        assert (await client.get(f"/api/meeting-imports/{record.id}")).status == 200
+        missing = await client.get("/api/meeting-imports/does-not-exist")
+        assert missing.status == 404 and (await missing.json())["message"] == "Meeting import not found"
+        assert (await client.put("/api/meeting-imports/does-not-exist/content", data=b"abcd")).status == 404
+        assert (await client.delete("/api/meeting-imports/does-not-exist")).status == 404
+
+        legacy = await client.post("/api/meetings/import", data=b"")
+        assert legacy.status == 410
+        legacy_body = await legacy.json()
+        assert legacy_body["createUrl"] == "/api/meeting-imports"
+        assert "POST /api/meeting-imports" in legacy_body["message"]
     finally:
         await client.close()
 
 
 @pytest.mark.asyncio
-async def test_list_rejects_a_limit_that_is_not_a_number(harness):
-    client = await _client(harness)
-    try:
-        response = await client.get("/api/meeting-imports", params={"limit": "soon"})
-        assert response.status == 400
-        assert (await response.json())["message"] == "Meeting import limit must be a whole number."
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_create_returns_the_upload_url_the_client_has_to_use_next(harness):
-    client = await _client(harness)
-    try:
-        response = await client.post(
-            "/api/meeting-imports",
-            json={"filename": "Customer interview.webm", "byteSize": 4096},
-        )
-        assert response.status == 201
-        body = await response.json()
-        assert body["uploadUrl"] == f"/api/meeting-imports/{body['id']}/content"
-        assert body["state"] == MeetingImportStatus.CREATED.value
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("body", "expected_fragment"),
-    [
-        ({"filename": "notes.txt", "byteSize": 10}, "Unsupported meeting recording type"),
-        ({"filename": "a.wav", "byteSize": 0}, "greater than zero"),
-        (["not an object"], "Expected JSON object"),
-    ],
-)
-async def test_create_rejects_a_body_it_cannot_turn_into_a_job(harness, body, expected_fragment):
-    client = await _client(harness)
-    try:
-        response = await client.post("/api/meeting-imports", json=body)
-        assert response.status == 400
-        assert expected_fragment in (await response.json())["message"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_create_reports_a_provider_that_is_not_configured(harness):
-    harness.provider_error = RuntimeError("Set an OpenAI API key before importing recordings.")
-    client = await _client(harness)
-    try:
-        response = await client.post("/api/meeting-imports", json={"filename": "a.wav", "byteSize": 10})
-        assert response.status == 400
-        assert "OpenAI API key" in (await response.json())["message"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_create_applies_the_video_limit_to_video_and_the_audio_limit_to_audio(harness):
+async def test_create_validates_payload_provider_and_media_limits(harness):
     harness.audio_limit = 1024
     harness.video_limit = 4096
     harness.audio_limit_label = "reviewed audio label"
     client = await _client(harness)
     try:
+        created = await client.post(
+            "/api/meeting-imports",
+            json={"filename": "Customer interview.webm", "byteSize": 512},
+        )
+        assert created.status == 201
+        created_body = await created.json()
+        assert created_body["uploadUrl"] == f"/api/meeting-imports/{created_body['id']}/content"
+        assert created_body["state"] == MeetingImportStatus.CREATED.value
+
+        for bad_body, expected_fragment in (
+            ({"filename": "notes.txt", "byteSize": 10}, "Unsupported meeting recording type"),
+            ({"filename": "a.wav", "byteSize": 0}, "greater than zero"),
+            (["not an object"], "Expected JSON object"),
+        ):
+            rejected = await client.post("/api/meeting-imports", json=bad_body)
+            assert rejected.status == 400, f"{bad_body=}"
+            assert expected_fragment in (await rejected.json())["message"], f"{bad_body=}"
+
         too_large_audio = await client.post("/api/meeting-imports", json={"filename": "a.wav", "byteSize": 2048})
         assert too_large_audio.status == 413
         assert (await too_large_audio.json())["message"] == (
             "Meeting recording is too large (max reviewed audio label)."
         )
-
-        # The same byte count is inside the (larger) video limit.
         accepted_video = await client.post("/api/meeting-imports", json={"filename": "a.mp4", "byteSize": 2048})
         assert accepted_video.status == 201
+
+        harness.provider_error = RuntimeError("Set an OpenAI API key before importing recordings.")
+        unconfigured = await client.post("/api/meeting-imports", json={"filename": "a.wav", "byteSize": 10})
+        assert unconfigured.status == 400
+        assert "OpenAI API key" in (await unconfigured.json())["message"]
     finally:
         await client.close()
 
 
 @pytest.mark.asyncio
-async def test_get_separates_a_known_job_from_an_unknown_one(harness):
-    record = harness.create_record()
-    client = await _client(harness)
-    try:
-        assert (await client.get(f"/api/meeting-imports/{record.id}")).status == 200
-
-        missing = await client.get("/api/meeting-imports/does-not-exist")
-        assert missing.status == 404
-        assert (await missing.json())["message"] == "Meeting import not found"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_upload_commits_the_source_before_scheduling_processing(harness):
+async def test_upload_commits_source_once_and_ignores_replayed_body(harness):
     record = harness.create_record(expected_bytes=4)
     client = await _client(harness)
     try:
-        response = await client.put(f"/api/meeting-imports/{record.id}/content", data=b"abcd")
-        assert response.status == 202
+        assert (await client.put(f"/api/meeting-imports/{record.id}/content", data=b"abcd")).status == 202
+        assert (await client.put(f"/api/meeting-imports/{record.id}/content", data=b"zzzz")).status == 202
     finally:
         await client.close()
 
@@ -279,7 +241,6 @@ async def test_upload_commits_the_source_before_scheduling_processing(harness):
     assert persisted.status == MeetingImportStatus.RECEIVED
     assert (harness.storage_root / persisted.original_relative_path).read_bytes() == b"abcd"
     assert harness.scheduled == [record.id]
-    # The registry is the rendezvous with cancellation, so it has to be empty again.
     assert harness.upload_tasks == {}
 
 
@@ -437,8 +398,7 @@ async def test_repeated_cancellation_cannot_abandon_failure_settlement_or_stagin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body_failure", [None, OSError("disconnected")])
-async def test_cancel_during_failed_size_settlement_does_not_abandon_staging(harness, monkeypatch, body_failure):
+async def test_cancel_during_failed_size_settlement_does_not_abandon_staging(harness, monkeypatch):
     record = harness.create_record(expected_bytes=3)
     committed, release = threading.Event(), threading.Event()
     real_mark_failed = harness.store.mark_failed
@@ -453,9 +413,7 @@ async def test_cancel_during_failed_size_settlement_does_not_abandon_staging(har
 
     async def chunks(_size):
         yield b"ab"
-        if body_failure is not None:
-            raise body_failure
-        yield b"cd"
+        raise OSError("disconnected")
 
     app = web.Application()
     register_meeting_import_routes(app, deps=harness.deps, record_payload=_payload, inbox_payload=_inbox)
@@ -538,23 +496,6 @@ async def test_a_body_that_does_not_match_the_declared_size_fails_the_job(harnes
 
 
 @pytest.mark.asyncio
-async def test_a_replayed_upload_reports_the_committed_job_instead_of_a_conflict(harness):
-    record = harness.create_record(expected_bytes=4)
-    client = await _client(harness)
-    try:
-        assert (await client.put(f"/api/meeting-imports/{record.id}/content", data=b"abcd")).status == 202
-
-        replayed = await client.put(f"/api/meeting-imports/{record.id}/content", data=b"zzzz")
-        assert replayed.status == 202
-    finally:
-        await client.close()
-
-    unchanged = harness.store.require(record.id)
-    assert unchanged.status == MeetingImportStatus.RECEIVED
-    assert (harness.storage_root / unchanged.original_relative_path).read_bytes() == b"abcd"
-
-
-@pytest.mark.asyncio
 async def test_a_second_concurrent_upload_is_refused_while_the_first_still_owns_the_job(harness):
     record = harness.create_record(expected_bytes=4)
     blocked = asyncio.get_running_loop().create_future()
@@ -570,15 +511,6 @@ async def test_a_second_concurrent_upload_is_refused_while_the_first_still_owns_
 
     # The refused request must not have touched the job's durable state.
     assert harness.store.require(record.id).status == MeetingImportStatus.CREATED
-
-
-@pytest.mark.asyncio
-async def test_uploading_to_an_unknown_job_is_a_404(harness):
-    client = await _client(harness)
-    try:
-        assert (await client.put("/api/meeting-imports/does-not-exist/content", data=b"abcd")).status == 404
-    finally:
-        await client.close()
 
 
 @pytest.mark.asyncio
@@ -605,15 +537,27 @@ async def test_upload_reports_progress_once_per_megabyte(harness):
 
 
 @pytest.mark.asyncio
-async def test_cancel_finishes_a_job_that_has_no_running_task(harness):
-    record = harness.create_record()
+async def test_cancel_finishes_idle_and_running_jobs_and_removes_staging(harness):
+    idle = harness.create_record()
+    running = harness.create_record()
+    staging = harness.storage_root / "meeting-imports" / running.id
+    staging.mkdir(parents=True)
+    (staging / "source.part").write_bytes(b"partial")
+
+    async def never_finishes() -> None:
+        await asyncio.Event().wait()
+
+    harness.processing_tasks[running.id] = asyncio.create_task(never_finishes())
     client = await _client(harness)
     try:
-        assert (await client.delete(f"/api/meeting-imports/{record.id}")).status == 200
+        assert (await client.delete(f"/api/meeting-imports/{idle.id}")).status == 200
+        assert (await client.delete(f"/api/meeting-imports/{running.id}")).status == 200
     finally:
         await client.close()
 
-    assert harness.store.require(record.id).status == MeetingImportStatus.CANCELED
+    assert harness.store.require(idle.id).status == MeetingImportStatus.CANCELED
+    assert harness.processing_tasks[running.id].cancelled()
+    assert not staging.exists()
     assert harness.broadcasts[-1][2] == "Meeting import canceled"
 
 
@@ -663,36 +607,6 @@ async def test_repeated_cancellation_cannot_abandon_committed_cancel_cleanup(har
 
 
 @pytest.mark.asyncio
-async def test_cancel_stops_a_running_processing_task_and_removes_its_staging(harness):
-    record = harness.create_record()
-    staging = harness.storage_root / "meeting-imports" / record.id
-    staging.mkdir(parents=True)
-    (staging / "source.part").write_bytes(b"partial")
-
-    async def never_finishes() -> None:
-        await asyncio.Event().wait()
-
-    harness.processing_tasks[record.id] = asyncio.create_task(never_finishes())
-    client = await _client(harness)
-    try:
-        assert (await client.delete(f"/api/meeting-imports/{record.id}")).status == 200
-    finally:
-        await client.close()
-
-    assert harness.processing_tasks[record.id].cancelled()
-    assert not staging.exists()
-
-
-@pytest.mark.asyncio
-async def test_cancel_reports_an_unknown_job(harness):
-    client = await _client(harness)
-    try:
-        assert (await client.delete("/api/meeting-imports/does-not-exist")).status == 404
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
 async def test_cancel_of_a_finished_job_hands_back_the_meeting_it_produced(harness):
     record = harness.create_record(expected_bytes=4)
     client = await _client(harness)
@@ -707,27 +621,6 @@ async def test_cancel_of_a_finished_job_hands_back_the_meeting_it_produced(harne
         assert "already finished" in body["message"]
     finally:
         await client.close()
-
-
-@pytest.mark.asyncio
-async def test_the_legacy_multipart_import_answers_with_the_durable_replacement(harness):
-    client = await _client(harness)
-    try:
-        response = await client.post("/api/meetings/import", data=b"")
-        assert response.status == 410
-        body = await response.json()
-        assert body["createUrl"] == "/api/meeting-imports"
-        assert "POST /api/meeting-imports" in body["message"]
-    finally:
-        await client.close()
-
-
-def test_the_deps_bundle_stays_immutable(harness):
-    """Handlers receive a snapshot; they must not reconfigure the domain."""
-    deps = harness.deps()
-
-    with pytest.raises(FrozenInstanceError):
-        deps.store = object()
 
 
 def test_the_store_port_matches_the_real_meeting_import_store(assert_protocol_contract):

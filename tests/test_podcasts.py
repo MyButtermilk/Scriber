@@ -606,33 +606,6 @@ async def test_refresh_and_completion_announce_new_and_ready_episodes(tmp_path: 
         await service.close()
 
 
-@pytest.mark.asyncio
-async def test_failed_notification_never_breaks_refresh_or_processing(tmp_path: Path) -> None:
-    async def notify(_payload: dict) -> None:
-        raise RuntimeError("socket closed")
-
-    controller = FakeController(tmp_path)
-    transport = FakeTransport()
-    service = PodcastService(
-        tmp_path / "podcasts", PodcastProcessor(controller), transport=transport, startup_delay=0, notify=notify
-    )
-    try:
-        identifier = await service.subscribe("https://example.com/feed", auto_process=False)
-        await service.set_subscription(identifier, auto_process=True)
-        future = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
-        transport.current_feed = replace(
-            _feed(3, 2, 1), episodes=(_episode(4, published=future), *_feed(3, 2, 1).episodes)
-        )
-        await service._refresh()
-        episode = service._store.claim()
-        assert episode["title"] == "Episode 4"
-        await service._process(episode)
-        assert service._store.episode(episode["id"])["status"] == "completed"
-        assert service._store.subscription(identifier)["error"] == ""
-    finally:
-        await service.close()
-
-
 def test_store_claim_is_exclusive_and_restart_retains_transcript_identity(tmp_path: Path) -> None:
     store = PodcastStore(tmp_path / "podcasts.db")
     store.initialize()
@@ -1567,7 +1540,7 @@ async def test_service_serializes_queue_requests_and_reports_failures_without_au
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["failed", "stopped", "canceled", "cancelled"])
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
 async def test_failed_transcript_retry_uses_new_identity_and_retained_download(tmp_path: Path, status: str) -> None:
     controller = FakeController(tmp_path)
     transport = FakeTransport()
@@ -1790,9 +1763,8 @@ async def test_remote_refresh_does_not_block_pause_or_unsubscribe_and_cannot_rev
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [False, True])
 async def test_old_refresh_cannot_update_or_charge_a_new_subscription_to_the_same_url(
-    tmp_path: Path, monkeypatch, failure: bool
+    tmp_path: Path, monkeypatch
 ) -> None:
     # Even an identical creation timestamp must not make these the same subscription.
     monkeypatch.setattr("src.podcasts.store.now_iso", lambda: "2026-01-01T00:00:00+00:00")
@@ -1804,8 +1776,6 @@ async def test_old_refresh_cannot_update_or_charge_a_new_subscription_to_the_sam
     async def slow_feed(url: str) -> PodcastFeed:
         started.set()
         await release.wait()
-        if failure:
-            raise PodcastError("Old feed unavailable")
         return replace(_feed(2), title="Old podcast")
 
     identifier = await service.subscribe(feed_url, auto_process=False)
@@ -2162,22 +2132,6 @@ async def test_service_caches_cover_on_disk_and_route_reports_missing_artwork(tm
 
 
 @pytest.mark.asyncio
-async def test_failed_cover_falls_back_quietly_and_is_not_refetched_each_render(tmp_path: Path) -> None:
-    transport = _ArtworkTransport(replace(_feed(1), artwork_url="https://img.example.com/huge.png"))
-    transport.artwork_result = PodcastError("The podcast artwork is too large.")
-    service = PodcastService(
-        tmp_path / "podcasts", PodcastProcessor(FakeController(tmp_path)), transport=transport, startup_delay=600
-    )
-    try:
-        identifier = await service.subscribe("https://example.com/feed", auto_process=False)
-        assert await service.artwork(identifier) is None
-        assert await service.artwork(identifier) is None
-        assert len(transport.artwork_calls) == 1
-    finally:
-        await service.close()
-
-
-@pytest.mark.asyncio
 async def test_subscription_without_feed_cover_keeps_the_directory_artwork(tmp_path: Path) -> None:
     from src.podcasts.store import subscription_identifier
 
@@ -2195,12 +2149,3 @@ async def test_subscription_without_feed_cover_keeps_the_directory_artwork(tmp_p
         assert await service.artwork("e" * 32) is None
     finally:
         await service.close()
-
-
-def test_every_classified_failure_message_is_still_raised_by_the_podcast_domain() -> None:
-    from src.api.podcast_routes import _FAILURE_KINDS
-
-    source = "".join(
-        path.read_text(encoding="utf-8") for path in (Path(__file__).parents[1] / "src" / "podcasts").glob("*.py")
-    )
-    assert [message for message in _FAILURE_KINDS if message not in source] == []

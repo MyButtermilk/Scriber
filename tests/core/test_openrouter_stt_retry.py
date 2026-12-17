@@ -4,6 +4,7 @@ import io
 import threading
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from unittest.mock import AsyncMock, Mock, call
 
 import aiohttp
 import pytest
@@ -22,13 +23,11 @@ class ReplySession:
         self.message = message
         self.stalled = stalled
         self.bodies = []
-        self.request_times = []
         self.timeouts = []
         self.closed_responses = 0
 
     def post(self, _url, **kwargs):
         self.bodies.append(kwargs["data"])
-        self.request_times.append(datetime.now(UTC))
         self.timeouts.append(kwargs["timeout"].total)
         session = self
 
@@ -114,14 +113,14 @@ async def test_openrouter_retries_confirmed_429_with_identical_audio_over_real_h
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [400, 401, 402, 403, 408, 413, 500, 503])
-async def test_openrouter_does_not_replay_other_http_failures(status):
-    session = ReplySession(status)
-    with pytest.raises(ProviderTransportError) as caught:
-        await transcribe(session)
-    assert caught.value.status == status
-    assert len(session.bodies) == session.closed_responses == 1
-    assert session.bodies[0].closed
+async def test_openrouter_does_not_replay_other_http_failures():
+    for status in (400, 401, 402, 403, 408, 413, 500, 503):
+        session = ReplySession(status)
+        with pytest.raises(ProviderTransportError) as caught:
+            await transcribe(session)
+        assert caught.value.status == status, f"{status=}"
+        assert len(session.bodies) == session.closed_responses == 1, f"{status=}"
+        assert session.bodies[0].closed, f"{status=}"
 
 
 @pytest.mark.asyncio
@@ -133,13 +132,13 @@ async def test_openrouter_does_not_retry_an_explicit_credit_failure_returned_as_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hint", ["60", "9999999999999999999999"])
-async def test_openrouter_never_shortens_server_wait_to_fit_retry_budget(hint):
-    session = ReplySession(headers={"Retry-After": hint})
-    with pytest.raises(ProviderTransportError) as caught:
-        await transcribe(session)
-    assert caught.value.status == 429
-    assert len(session.bodies) == session.closed_responses == 1
+async def test_openrouter_never_shortens_server_wait_to_fit_retry_budget():
+    for hint in ("60", "9999999999999999999999"):
+        session = ReplySession(headers={"Retry-After": hint})
+        with pytest.raises(ProviderTransportError) as caught:
+            await transcribe(session)
+        assert caught.value.status == 429, f"{hint=}"
+        assert len(session.bodies) == session.closed_responses == 1, f"{hint=}"
 
 
 @pytest.mark.asyncio
@@ -155,23 +154,32 @@ async def test_openrouter_repeated_429_is_bounded_to_three_attempts():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hint", [None, "not a date"])
-async def test_openrouter_missing_or_invalid_hint_uses_backoff(hint):
+async def test_openrouter_missing_or_invalid_hint_uses_backoff(hint, monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(cloud_async_stt, "asyncio", Mock(wraps=asyncio, sleep=sleep))
     session = ReplySession(headers={"Retry-After": hint})
     with pytest.raises(ProviderTransportError):
         await transcribe(session)
-    assert len(session.request_times) == 3
-    assert (session.request_times[1] - session.request_times[0]).total_seconds() >= 0.5
-    assert (session.request_times[2] - session.request_times[1]).total_seconds() >= 1.0
+    assert len(session.bodies) == 3
+    first, second = sleep.await_args_list
+    assert 0.5 <= first.args[0] <= 0.75
+    assert 1.0 <= second.args[0] <= 1.25
 
 
 @pytest.mark.asyncio
-async def test_openrouter_honors_http_date_retry_after():
-    retry_at = (datetime.now(UTC) + timedelta(seconds=2)).replace(microsecond=0)
+async def test_openrouter_honors_http_date_retry_after(monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    monkeypatch.setattr(cloud_async_stt, "datetime", clock)
+    sleep = AsyncMock()
+    monkeypatch.setattr(cloud_async_stt, "asyncio", Mock(wraps=asyncio, sleep=sleep))
+    retry_at = now + timedelta(seconds=2)
     session = ReplySession(headers={"Retry-After": format_datetime(retry_at, usegmt=True)})
     with pytest.raises(ProviderTransportError):
         await transcribe(session)
-    assert len(session.request_times) == 3
-    assert session.request_times[1] >= retry_at
+    assert len(session.bodies) == 3
+    assert sleep.await_args_list == [call(2.0), call(2.0)]
 
 
 @pytest.mark.asyncio

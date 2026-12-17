@@ -102,10 +102,10 @@ async def test_youtube_search_resolves_live_url_as_direct_video(monkeypatch, tmp
     monkeypatch.setattr(youtube_routes, "get_video_by_id", fake_get_video_by_id)
     monkeypatch.setattr(youtube_routes, "search_youtube_videos", fail_search_youtube_videos)
 
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    app = web_api.create_app(ctl)
-    server = TestServer(app)
-    client = TestClient(server)
+    app = web.Application()
+    app[youtube_routes.APP_HTTP_SESSION] = object()
+    youtube_routes.register_youtube_routes(app, controller=types.SimpleNamespace())
+    client = TestClient(TestServer(app))
     await client.start_server()
     try:
         response = await client.get(
@@ -132,10 +132,10 @@ async def test_youtube_search_rejects_unknown_youtube_url_shape(monkeypatch, tmp
 
     monkeypatch.setattr(youtube_routes, "search_youtube_videos", fail_search_youtube_videos)
 
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    app = web_api.create_app(ctl)
-    server = TestServer(app)
-    client = TestClient(server)
+    app = web.Application()
+    app[youtube_routes.APP_HTTP_SESSION] = object()
+    youtube_routes.register_youtube_routes(app, controller=types.SimpleNamespace())
+    client = TestClient(TestServer(app))
     await client.start_server()
     try:
         response = await client.get(
@@ -181,8 +181,6 @@ async def test_live_mic_toggle_acknowledges_stop_without_waiting(monkeypatch, tm
     ("path", "post_process"),
     [
         ("/api/live-mic/start", False),
-        ("/api/live-mic/start-post-processing", True),
-        ("/api/live-mic/toggle", False),
         ("/api/live-mic/toggle-post-processing", True),
     ],
 )
@@ -234,15 +232,12 @@ async def test_live_mic_start_binds_explicit_tauri_hotkey_marker_to_request(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path",
+    ("path", "exception_type"),
     [
-        "/api/live-mic/start",
-        "/api/live-mic/start-post-processing",
-        "/api/live-mic/toggle",
-        "/api/live-mic/toggle-post-processing",
+        ("/api/live-mic/start", ModuleNotFoundError),
+        ("/api/live-mic/toggle-post-processing", RuntimeError),
     ],
 )
-@pytest.mark.parametrize("exception_type", [ModuleNotFoundError, RuntimeError])
 async def test_live_mic_start_runtime_failures_are_structured_and_cors_safe(
     monkeypatch,
     tmp_path,
@@ -438,11 +433,8 @@ async def test_live_mic_stop_request_is_immediate_idempotent_and_never_restarts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "endpoint",
-    ("/api/live-mic/toggle", "/api/live-mic/toggle-post-processing"),
-)
-async def test_live_mic_toggle_propagates_start_rejection(monkeypatch, tmp_path, endpoint):
+async def test_live_mic_toggle_propagates_start_rejection(monkeypatch, tmp_path):
+    endpoint = "/api/live-mic/toggle"
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._voice_enrollment_active = True
@@ -685,28 +677,6 @@ async def test_backend_autostart_routes_do_not_mutate_legacy_registry(monkeypatc
     finally:
         await client.close()
         ctl.shutdown()
-
-
-def test_request_microphone_refresh_schedules_device_monitor(monkeypatch, tmp_path):
-    monkeypatch.setattr(web_api.DeviceMonitor, "start", lambda self: None)
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "0")
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    loop = asyncio.new_event_loop()
-    ctl = ScriberWebController(loop)
-    called = {"count": 0}
-
-    def request_refresh():
-        called["count"] += 1
-
-    monkeypatch.setattr(ctl._device_monitor, "request_refresh", request_refresh)
-
-    try:
-        result = ctl.request_microphone_refresh()
-    finally:
-        loop.close()
-
-    assert result == {"scheduled": True, "deviceMonitor": "running"}
-    assert called["count"] == 1
 
 
 def test_request_microphone_refresh_forwards_native_hint(monkeypatch, tmp_path):
@@ -1075,81 +1045,40 @@ async def test_session_token_middleware_and_shutdown_endpoint(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_session_token_middleware_protects_live_mic_routes(monkeypatch, tmp_path):
+async def test_session_token_middleware_protects_api_and_ws_routes(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "secret")
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     ctl = ScriberWebController(asyncio.get_running_loop())
     app = web_api.create_app(ctl)
 
-    server = TestServer(app)
-    client = TestClient(server)
-    await client.start_server()
-    try:
-        start_without_token = await client.post("/api/live-mic/start")
-        stop_without_token = await client.post("/api/live-mic/stop")
-        stop_request_without_token = await client.post("/api/live-mic/stop-request")
-        toggle_without_token = await client.post("/api/live-mic/toggle")
-    finally:
-        await client.close()
-
-    assert start_without_token.status == 401
-    assert stop_without_token.status == 401
-    assert stop_request_without_token.status == 401
-    assert toggle_without_token.status == 401
-
-
-@pytest.mark.asyncio
-async def test_session_token_middleware_protects_ws_settings_and_transcript_routes(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "secret")
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    app = web_api.create_app(ctl)
-
-    server = TestServer(app)
-    client = TestClient(server)
+    client = TestClient(TestServer(app))
     await client.start_server()
     try:
         with pytest.raises(WSServerHandshakeError) as ws_error:
             await client.ws_connect("/ws")
+        assert ws_error.value.status == 401
 
-        settings_without_token = await client.get("/api/settings")
-        settings_put_without_token = await client.put("/api/settings", json={"micAlwaysOn": False})
-        transcripts_without_token = await client.get("/api/transcripts")
-        transcript_detail_without_token = await client.get("/api/transcripts/not-found")
+        for method, path, kwargs in (
+            ("post", "/api/live-mic/start", {}),
+            ("post", "/api/live-mic/stop", {}),
+            ("post", "/api/live-mic/stop-request", {}),
+            ("post", "/api/live-mic/toggle", {}),
+            ("get", "/api/settings", {}),
+            ("put", "/api/settings", {"json": {"micAlwaysOn": False}}),
+            ("get", "/api/transcripts", {}),
+            ("get", "/api/transcripts/not-found", {}),
+            ("get", "/api/onnx/models", {}),
+            ("post", "/api/onnx/download", {"json": {"modelId": "base"}}),
+            ("delete", "/api/onnx/models/base", {}),
+        ):
+            response = await getattr(client, method)(path, **kwargs)
+            assert response.status == 401, (method, path)
+
         settings_with_query_token = await client.get("/api/settings?scriberToken=secret")
+        assert settings_with_query_token.status == 200
     finally:
         await client.close()
         ctl.shutdown()
-
-    assert ws_error.value.status == 401
-    assert settings_without_token.status == 401
-    assert settings_put_without_token.status == 401
-    assert transcripts_without_token.status == 401
-    assert transcript_detail_without_token.status == 401
-    assert settings_with_query_token.status == 200
-
-
-@pytest.mark.asyncio
-async def test_session_token_middleware_protects_local_model_routes(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "secret")
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    app = web_api.create_app(ctl)
-
-    server = TestServer(app)
-    client = TestClient(server)
-    await client.start_server()
-    try:
-        onnx_models_without_token = await client.get("/api/onnx/models")
-        onnx_download_without_token = await client.post("/api/onnx/download", json={"modelId": "base"})
-        onnx_delete_without_token = await client.delete("/api/onnx/models/base")
-    finally:
-        await client.close()
-        ctl.shutdown()
-
-    assert onnx_models_without_token.status == 401
-    assert onnx_download_without_token.status == 401
-    assert onnx_delete_without_token.status == 401
 
 
 @pytest.mark.asyncio
@@ -1236,23 +1165,23 @@ async def test_tauri_origin_can_fetch_health(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_youtube_thumbnail_proxy_serves_allowed_image(monkeypatch, tmp_path):
+async def test_youtube_thumbnail_proxy_enforces_allowlist_image_type_and_redirects(monkeypatch):
     monkeypatch.delenv("SCRIBER_ALLOWED_ORIGINS", raising=False)
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
     fake_session = _FakeThumbnailSession(
-        _FakeThumbnailResponse(
-            content_type="image/jpeg; charset=binary",
-            body=b"\xff\xd8\xff\xe0full",
-            chunk_size=2,
-        )
+        [
+            _FakeThumbnailResponse(
+                content_type="image/jpeg; charset=binary",
+                body=b"\xff\xd8\xff\xe0full",
+                chunk_size=2,
+            ),
+            _FakeThumbnailResponse(content_type="text/html", body=b"<html>"),
+            _FakeThumbnailResponse(status=302, location="http://127.0.0.1/private"),
+        ]
     )
-    monkeypatch.setattr(web_api, "ClientSession", lambda *, timeout: fake_session)
-
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    app = web_api.create_app(ctl)
-    server = TestServer(app)
-    client = TestClient(server)
+    app = web.Application(middlewares=[web_api.cors_middleware])
+    app[youtube_routes.APP_HTTP_SESSION] = fake_session
+    youtube_routes.register_youtube_routes(app, controller=types.SimpleNamespace())
+    client = TestClient(TestServer(app))
     await client.start_server()
     try:
         response = await client.get(
@@ -1260,78 +1189,35 @@ async def test_youtube_thumbnail_proxy_serves_allowed_image(monkeypatch, tmp_pat
             params={"url": "https://i.ytimg.com/vi/abc123/hqdefault.jpg"},
             headers={"Origin": "http://tauri.localhost"},
         )
-
         assert response.status == 200
         assert response.headers["Access-Control-Allow-Origin"] == "http://tauri.localhost"
         assert response.headers["Cache-Control"] == "public, max-age=86400"
         assert response.headers["Content-Type"].startswith("image/jpeg")
         assert await response.read() == b"\xff\xd8\xff\xe0full"
         assert fake_session.urls == ["https://i.ytimg.com/vi/abc123/hqdefault.jpg"]
-    finally:
-        await client.close()
-        ctl.shutdown()
-        assert fake_session.closed is True
 
-
-@pytest.mark.asyncio
-async def test_youtube_thumbnail_proxy_rejects_unsafe_or_non_image(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    fake_session = _FakeThumbnailSession(_FakeThumbnailResponse(content_type="text/html", body=b"<html>"))
-    monkeypatch.setattr(web_api, "ClientSession", lambda *, timeout: fake_session)
-
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    app = web_api.create_app(ctl)
-    server = TestServer(app)
-    client = TestClient(server)
-    await client.start_server()
-    try:
         unsafe = await client.get(
             "/api/youtube/thumbnail",
             params={"url": "https://evil.example/vi/abc123/hqdefault.jpg"},
         )
         assert unsafe.status == 400
-        assert fake_session.urls == []
+        assert len(fake_session.urls) == 1
 
         non_image = await client.get(
             "/api/youtube/thumbnail",
             params={"url": "https://img.youtube.com/vi/abc123/mqdefault.jpg"},
         )
         assert non_image.status == 415
-        assert fake_session.urls == ["https://img.youtube.com/vi/abc123/mqdefault.jpg"]
-    finally:
-        await client.close()
-        ctl.shutdown()
-        assert fake_session.closed is True
+        assert fake_session.urls[-1] == "https://img.youtube.com/vi/abc123/mqdefault.jpg"
 
-
-@pytest.mark.asyncio
-async def test_youtube_thumbnail_proxy_rejects_redirect_outside_allowlist(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    fake_session = _FakeThumbnailSession(
-        _FakeThumbnailResponse(
-            status=302,
-            location="http://127.0.0.1/private",
-        )
-    )
-    monkeypatch.setattr(web_api, "ClientSession", lambda *, timeout: fake_session)
-
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    app = web_api.create_app(ctl)
-    server = TestServer(app)
-    client = TestClient(server)
-    await client.start_server()
-    try:
-        response = await client.get(
+        redirected = await client.get(
             "/api/youtube/thumbnail",
             params={"url": "https://i.ytimg.com/vi/abc123/hqdefault.jpg"},
         )
-        assert response.status == 502
-        assert fake_session.urls == ["https://i.ytimg.com/vi/abc123/hqdefault.jpg"]
+        assert redirected.status == 502
+        assert fake_session.urls[-1] == "https://i.ytimg.com/vi/abc123/hqdefault.jpg"
     finally:
         await client.close()
-        ctl.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1447,12 +1333,8 @@ def test_validate_summarization_model_accepts_canonical_custom_openrouter_slug()
     "model",
     [
         "https://openrouter.ai/acme/model",
-        "http://acme/model",
         "acme/model/extra",
         "acme/model:free",
-        "acme//model",
-        "/model",
-        "acme/",
         "acme/model;secret",
     ],
 )

@@ -77,9 +77,8 @@ async def test_polls_and_diagnostics_ingestion_do_not_log_themselves(monkeypatch
     assert events == []
 
 
-@pytest.mark.parametrize(
-    ("route", "workflow"),
-    [
+def test_workflow_ownership():
+    for route, workflow in (
         ("/api/meetings/speaker-profiles/enroll", "voice"),
         ("/api/meeting-imports/{importId}/content", "meeting_import"),
         ("/api/local-polishing/models/{variant}/install", "local_polishing"),
@@ -88,10 +87,8 @@ async def test_polls_and_diagnostics_ingestion_do_not_log_themselves(monkeypatch
         ("/api/live-mic/stop", "live_mic"),
         ("/api/podcasts/subscriptions", "podcasts"),
         ("/api/meetings-unknown", None),
-    ],
-)
-def test_workflow_ownership(route, workflow):
-    assert diagnostics.operation_workflow(route) == workflow
+    ):
+        assert diagnostics.operation_workflow(route) == workflow, f"{route=}"
 
 
 @pytest.mark.asyncio

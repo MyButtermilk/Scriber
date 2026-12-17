@@ -79,28 +79,25 @@ async def test_install_and_cancel_are_accepted_asynchronously():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("code", "expected"),
-    [
-        ("unknown_operation", 404),
-        ("unknown_variant", 400),
-        ("selected_model", 409),
-        ("model_busy", 409),
-        ("model_in_use", 409),
-        ("closed", 503),
-    ],
-)
-async def test_every_typed_failure_code_maps_onto_its_status(code, expected):
+async def test_every_typed_failure_code_maps_onto_its_status():
     controller = _StubController()
-    controller.error = LocalPolishingError(code, code)
     client = await _client(controller)
     try:
-        response = await client.post("/api/local-polishing/models/small/install")
-        assert response.status == expected
-        payload = await response.json()
-        assert payload["success"] is False
-        assert payload["code"] == code
-        assert payload["message"]
+        for code, expected in (
+            ("unknown_operation", 404),
+            ("unknown_variant", 400),
+            ("selected_model", 409),
+            ("model_busy", 409),
+            ("model_in_use", 409),
+            ("closed", 503),
+        ):
+            controller.error = LocalPolishingError(code, code)
+            response = await client.post("/api/local-polishing/models/small/install")
+            assert response.status == expected, f"{code=}"
+            payload = await response.json()
+            assert payload["success"] is False, f"{code=}"
+            assert payload["code"] == code, f"{code=}"
+            assert payload["message"], f"{code=}"
     finally:
         await client.close()
 

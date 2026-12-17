@@ -20,29 +20,35 @@ AMBIGUOUS = f"{WATCH}#/watch?v={OTHER}"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "query",
-    [
+async def test_conflicting_video_details_are_rejected_before_api_access(monkeypatch):
+    key = Mock(side_effect=AssertionError("Must not start a metadata request"))
+    monkeypatch.setattr(youtube_routes, "_configured_api_key", key)
+    for query in (
         [("url", WATCH), ("id", OTHER)],
         [("url", AMBIGUOUS), ("id", VIDEO)],
         [("id", VIDEO), ("id", OTHER)],
         [("url", WATCH), ("url", f"https://youtu.be/{OTHER}")],
-    ],
-)
-async def test_conflicting_video_details_are_rejected_before_api_access(query, monkeypatch):
-    key = Mock(side_effect=AssertionError("Must not start a metadata request"))
-    monkeypatch.setattr(youtube_routes, "_configured_api_key", key)
-    response = await youtube_routes.video(SimpleNamespace(query=MultiDict(query)))
-    assert response.status == 400
-    assert json.loads(response.text) == {"code": "unsupported_youtube_url", "message": UNSUPPORTED_YOUTUBE_URL_MESSAGE}
+    ):
+        response = await youtube_routes.video(SimpleNamespace(query=MultiDict(query)))
+        assert response.status == 400, f"{query=}"
+        assert json.loads(response.text) == {
+            "code": "unsupported_youtube_url",
+            "message": UNSUPPORTED_YOUTUBE_URL_MESSAGE,
+        }, f"{query=}"
     key.assert_not_called()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("policy", ["", "check", "allow"])
-@pytest.mark.parametrize(
-    "payload",
-    [
+async def test_invalid_source_fails_before_duplicate_lookup_and_provider_planning(policy):
+    controller = SimpleNamespace(
+        check_import_duplicate=AsyncMock(),
+        _provider_candidates=Mock(side_effect=AssertionError("Must not start provider planning")),
+    )
+    controller.start_youtube_transcription = partial(
+        web_api.ScriberWebController.start_youtube_transcription, controller
+    )
+    invalid_payloads = (
         {"url": AMBIGUOUS},
         {"url": f"{WATCH}X"},
         {"url": f"https://www.youtube.com/e/{OTHER}?v={VIDEO}&secret=hidden"},
@@ -51,24 +57,16 @@ async def test_conflicting_video_details_are_rejected_before_api_access(query, m
         {"url": f"https://youtu.be/abc?v={VIDEO}"},
         {"url": WATCH, "videoId": OTHER},
         {"url": f"https://www.youtube.com/shorts/{VIDEO}?v={OTHER}", "videoId": OTHER},
-    ],
-)
-async def test_invalid_source_fails_before_duplicate_lookup_and_provider_planning(policy, payload):
-    controller = SimpleNamespace(
-        check_import_duplicate=AsyncMock(),
-        _provider_candidates=Mock(side_effect=AssertionError("Must not start provider planning")),
     )
-    controller.start_youtube_transcription = partial(
-        web_api.ScriberWebController.start_youtube_transcription, controller
-    )
-    request = SimpleNamespace(
-        app={youtube_routes.APP_YOUTUBE_SERVICE: SimpleNamespace(controller=controller)},
-        query=MultiDict({"duplicates": policy} if policy else {}),
-        json=AsyncMock(return_value=dict(payload)),
-    )
-    response = await youtube_routes.transcribe(request)
-    assert response.status == 400
-    assert json.loads(response.text) == {"message": UNSUPPORTED_YOUTUBE_URL_MESSAGE}
+    for payload in invalid_payloads:
+        request = SimpleNamespace(
+            app={youtube_routes.APP_YOUTUBE_SERVICE: SimpleNamespace(controller=controller)},
+            query=MultiDict({"duplicates": policy} if policy else {}),
+            json=AsyncMock(return_value=dict(payload)),
+        )
+        response = await youtube_routes.transcribe(request)
+        assert response.status == 400, f"{policy=} {payload=}"
+        assert json.loads(response.text) == {"message": UNSUPPORTED_YOUTUBE_URL_MESSAGE}, f"{policy=} {payload=}"
     controller.check_import_duplicate.assert_not_awaited()
     controller._provider_candidates.assert_not_called()
 

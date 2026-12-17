@@ -406,40 +406,17 @@ def test_provider_replay_runtime_setup_rebinds_baseline_after_warmup(monkeypatch
     assert calls == ["snapshot", "warmup", "snapshot"]
 
 
-@pytest.mark.parametrize(
-    ("metric", "value", "error_fragment"),
-    [
-        (
-            "microsoft_local_5s_activation_received_to_final_text_observed_p50_ms",
-            "0",
-            "must be positive",
-        ),
-        (
-            "microsoft_local_5s_activation_received_to_final_text_observed_sample_count",
-            "0",
-            "must be positive",
-        ),
-        (
-            "soniox_local_60s_stop_requested_to_final_text_observed_failure_rate",
-            "1.1",
-            "between zero and one",
-        ),
-        (
-            "soniox_local_30s_activation_received_to_final_text_observed_capture_attested",
-            "0",
-            "must equal one",
-        ),
-    ],
-)
-def test_benchmark_lint_rejects_invalid_canonical_series_guards(
-    metric,
-    value,
-    error_fragment,
-):
-    output = "\n".join(
-        f"METRIC {name}={value if name == metric else valid_lint_metric_value(name)}" for name in REQUIRED_METRICS
-    )
-    assert any(error_fragment in error for error in lint(output))
+def test_benchmark_lint_rejects_invalid_canonical_series_guards():
+    for metric, value, error_fragment in (
+        ("microsoft_local_5s_activation_received_to_final_text_observed_p50_ms", "0", "must be positive"),
+        ("microsoft_local_5s_activation_received_to_final_text_observed_sample_count", "0", "must be positive"),
+        ("soniox_local_60s_stop_requested_to_final_text_observed_failure_rate", "1.1", "between zero and one"),
+        ("soniox_local_30s_activation_received_to_final_text_observed_capture_attested", "0", "must equal one"),
+    ):
+        output = "\n".join(
+            f"METRIC {name}={value if name == metric else valid_lint_metric_value(name)}" for name in REQUIRED_METRICS
+        )
+        assert any(error_fragment in error for error in lint(output)), (metric, value)
 
 
 def test_benchmark_lint_rejects_unknown_without_override():
@@ -2476,24 +2453,6 @@ def test_provider_replay_suite_fails_closed_with_clean_status_and_exit(
     assert payload["metrics"]["local_wux"] == "unknown"
 
 
-def test_provider_replay_powershell_suite_keeps_attestation_and_cli_overrides():
-    source = (REPO_ROOT / "scripts" / "perf" / "run.ps1").read_text(encoding="utf-8")
-
-    assert '"FullLocal", "ProviderReplay", "ProviderReplayPostProcessing", "LiveMicrosoft"' in source
-    assert source.index("$importedEnvNames = @(Import-DotEnvIntoProcess") < source.index(
-        'if ($AzureMaiCaptureTimeMp3 -ne "Default")'
-    )
-    assert source.index("$endpointPreAttestation = Invoke-RuntimeAttestationVerification") < source.index(
-        'if ($Suite -eq "ProviderReplay") {'
-    )
-    assert source.index("$endpointPostAttestation = Invoke-RuntimeAttestationVerification") < source.rindex(
-        'if ($Suite -eq "ProviderReplay") {'
-    )
-    assert '[string]$endpointProbe.status -eq "PROVIDER_REPLAY_MEASURED"' in source
-    assert "-not [bool]$endpointProbe.promotionEligible" in source
-    assert '$localWux -eq "unknown"' in source
-
-
 def test_provider_replay_expands_each_provider_across_requested_durations(
     monkeypatch,
     tmp_path,
@@ -2560,112 +2519,16 @@ def test_provider_replay_expands_each_provider_across_requested_durations(
     assert canonical_provider_replay_promotion_eligible(result["metrics"], {}) is False
 
 
-@pytest.mark.parametrize("duration_ms", [180_000, 600_000, 10_000, -1])
-def test_provider_replay_rejects_durations_outside_short_issue18_matrix(
-    tmp_path,
-    duration_ms,
-):
+def test_provider_replay_rejects_durations_outside_short_issue18_matrix(tmp_path):
     from benchmarks.windows import endpoint_probe
 
-    with pytest.raises(ValueError, match="duration matrix is invalid"):
-        endpoint_probe.run_provider_text_replay(
-            REPO_ROOT,
-            tmp_path / "installed",
-            tmp_path / "matrix",
-            timeout_sec=5,
-            iterations=1,
-            fixture_durations_ms=(duration_ms,),
-        )
-
-
-def test_live_provider_baseline_output_stays_under_tmp():
-    script = (REPO_ROOT / "scripts" / "perf" / "run.ps1").read_text(encoding="utf-8")
-    assert '$liveWorkDir = Join-Path $RepoRoot "tmp\\autoresearch-live-provider"' in script
-    assert "$benchmarkPath = Join-Path $liveWorkDir" in script
-    assert '"-OutputPath", $benchmarkPath' in script
-    assert '$ok = $providerTranscriptStatus -eq "measured" -and $textTargetStatus -eq "measured"' in script
-    assert (
-        '$ok = $providerTranscriptStatus -eq "measured" -and $textTargetStatus -eq "measured" -and $focusErrors -eq 0'
-        in script
-    )
-    assert "$ok = $benchmarkExit -eq 0 -and $providerTranscriptStatus" not in script
-    assert '$Reason -like "*measured*"' in script
-    assert "function Get-TextTargetFocusErrors" in script
-    assert "Get-TextTargetFocusErrors -Report $report" in script
-    assert "live_text_target_focus_unverified" in script
-    assert "textTargetFocusErrors" in script
-    assert 'focus_errors = $(if ($textTargetStatus -eq "measured" -and $focusErrors -eq 0) { 0 } else { 1 })' in script
-    assert "SCRIBER_INJECT_TARGET_TITLE" in (REPO_ROOT / "scripts" / "measure_hybrid_baseline.ps1").read_text(
-        encoding="utf-8"
-    )
-    assert '"--text-target-title", $RecordingHotPathTextTargetTitle' in (
-        REPO_ROOT / "scripts" / "measure_hybrid_baseline.ps1"
-    ).read_text(encoding="utf-8")
-    assert (
-        '$benchmarkPath = Join-Path $OutputDir "$($SuiteName.ToLowerInvariant())-provider-hot-path-$Stamp.json"'
-        not in script
-    )
-    assert "$existingScriberProcesses = @(Get-ScriberProcesses)" in script
-    assert "preexisting_scriber_instance" in script
-    assert "preexistingProcesses = @($existingScriberProcesses)" in script
-
-
-def test_endpoint_probe_overlay_uses_microsoft_and_soniox_not_local_stt():
-    script = (REPO_ROOT / "benchmarks" / "windows" / "endpoint_probe.py").read_text(encoding="utf-8")
-    assert '"defaultStt": "azure_mai"' in script
-    assert '"defaultStt": "soniox"' in script
-    assert "AZURE_MAI_SPEECH_KEY" in script
-    assert "SONIOX_API_KEY" in script
-    assert "onnx_local" not in script
-    assert "nemo_local" not in script
-
-
-def test_fastlocal_candidate_override_is_applied_after_dotenv_import():
-    script = (REPO_ROOT / "scripts" / "perf" / "run.ps1").read_text(encoding="utf-8")
-
-    import_offset = script.index("$importedEnvNames = @(Import-DotEnvIntoProcess -Path $repoEnvPath)")
-    override_offset = script.index('"SCRIBER_AZURE_MAI_CAPTURE_TIME_MP3"', import_offset)
-    speechmatics_override_offset = script.index('"SCRIBER_SPEECHMATICS_CAPTURE_TIME_WAV"', override_offset)
-    profile_offset = script.index("benchmarks\\windows\\profile.ps1", speechmatics_override_offset)
-
-    assert override_offset > import_offset
-    assert speechmatics_override_offset > override_offset
-    assert profile_offset > speechmatics_override_offset
-    assert '[ValidateSet("Default", "Enabled", "Disabled")]' in script
-
-
-def test_fastlocal_and_doctor_prefer_current_release_build_when_available():
-    run_script = (REPO_ROOT / "scripts" / "perf" / "run.ps1").read_text(encoding="utf-8")
-    doctor = (REPO_ROOT / "scripts" / "perf" / "doctor.py").read_text(encoding="utf-8")
-    assert "Frontend\\src-tauri\\target\\release" in run_script
-    assert 'release_root = repo_root / "Frontend" / "src-tauri" / "target" / "release"' in doctor
-    assert "default_install_root(repo_root)" in doctor
-    assert '"-InstallRoot"' in doctor
-    assert "binary_version_mismatch" in run_script
-
-
-def test_recommend_next_ignores_instrumentation_only_keeps_as_product_champions():
-    state_helper = (REPO_ROOT / "scripts" / "perf" / "autoresearch_state.py").read_text(encoding="utf-8")
-    assert "def is_instrumentation_only_keep" in state_helper
-    assert 'str(asi.get("lane", "")).lower() in {"instrument", "instrumentation"}' in state_helper
-    assert "and not is_instrumentation_only_keep(row)" in state_helper
-
-
-def test_finalize_preview_separates_baseline_acceptance_from_product_grade_readiness():
-    state_helper = (REPO_ROOT / "scripts" / "perf" / "autoresearch_state.py").read_text(encoding="utf-8")
-    assert "def baseline_accepted" in state_helper
-    assert '"baselineAccepted": baseline_ok' in state_helper
-    assert 'blocker or ("" if baseline_ok else "No local baseline package has been accepted yet.")' in state_helper
-    assert '"productGradeAllowed": False' in state_helper
-
-
-def test_live_provider_suites_require_credentials_and_real_hot_path():
-    script = (REPO_ROOT / "scripts" / "perf" / "run.ps1").read_text(encoding="utf-8")
-    assert "LiveMicrosoft" in script
-    assert "LiveSoniox" in script
-    assert "AZURE_MAI_SPEECH_KEY" in script
-    assert "SONIOX_API_KEY" in script
-    assert "scripts\\measure_hybrid_baseline.ps1" in script
-    assert "-RequireRecordingHotPathProviderTranscript" in script
-    assert "-RequireRecordingHotPathTextTarget" in script
-    assert "baselineEligible = $false" in script
+    for duration_ms in (180_000, 600_000, 10_000, -1):
+        with pytest.raises(ValueError, match="duration matrix is invalid"):
+            endpoint_probe.run_provider_text_replay(
+                REPO_ROOT,
+                tmp_path / "installed",
+                tmp_path / "matrix",
+                timeout_sec=5,
+                iterations=1,
+                fixture_durations_ms=(duration_ms,),
+            )

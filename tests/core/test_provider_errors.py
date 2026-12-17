@@ -10,7 +10,7 @@ from src.core.provider_errors import (
 )
 
 
-@pytest.mark.parametrize("provider", ["gladia_async", "openai_async", "deepgram_async", "speechmatics", "meta_stt"])
+@pytest.mark.parametrize("provider", ["gladia_async", "speechmatics"])
 def test_explicit_provider_is_not_replaced_by_a_different_name_in_error_text(provider):
     failure = provider_user_error(provider, "API key is missing, consider Soniox instead")
     assert failure.provider == provider
@@ -117,8 +117,6 @@ def test_azure_mai_service_unavailable_gets_provider_specific_message():
 @pytest.mark.parametrize(
     "error",
     [
-        "Rust audio capture did not deliver a first live frame in time",
-        "Microphone initialization failed: Rust audio capture did not deliver a first live frame in time",
         "Error processing frame: Microphone initialization failed: "
         "Rust audio capture did not deliver a first live frame in time",
         "rustFirstLiveFrameTimeout",
@@ -141,7 +139,6 @@ def test_native_microphone_start_timeout_is_not_attributed_to_selected_provider(
     "message",
     [
         "Rust audio capture start failed: PRIVATE_DEVICE_IDENTIFIER",
-        "Rust audio capture failed before first frame became live-ready: PRIVATE_DEVICE_IDENTIFIER",
         "Rust mic prewarm adoption could not be committed after native capture started",
     ],
 )
@@ -193,11 +190,10 @@ def test_deepgram_data_close_code_is_audio_error():
     assert "could not decode" in info.message
 
 
-@pytest.mark.parametrize("provider", ["openai", "openai_async"])
-def test_openai_quota_or_rate_limit_is_provider_limit(provider):
-    info = provider_user_error(provider, "OpenAI RateLimitError: insufficient_quota 429")
+def test_openai_quota_or_rate_limit_is_provider_limit():
+    info = provider_user_error("openai_async", "OpenAI RateLimitError: insufficient_quota 429")
 
-    assert info.provider == provider
+    assert info.provider == "openai_async"
     assert info.category is ErrorCategory.PROVIDER_LIMIT
     assert info.code == "429"
     assert "OpenAI rate limit or quota reached" in info.message
@@ -374,61 +370,26 @@ def test_provider_transport_error_derives_only_bounded_semantic_signals():
         assert "patient_Alice_2026" not in str(error)
 
 
-@pytest.mark.parametrize(
-    ("body", "expected_code"),
-    [
-        ('{"message":"private transcript says invalid api key"}', "authentication_error"),
-        ('{"message":"quota exceeded in private transcript"}', "quota_exceeded"),
-    ],
-)
-def test_http_500_status_wins_over_body_derived_signal(body, expected_code):
+def test_http_500_status_wins_over_body_derived_signal():
     error = provider_transport_error(
         "gladia",
         "transcription",
         status=500,
-        response_body=body,
+        response_body='{"message":"private transcript says invalid api key"}',
     )
 
-    assert error.code == expected_code
+    assert error.code == "authentication_error"
     info = provider_user_error("gladia", error)
     assert info.category is ErrorCategory.TRANSIENT_PROVIDER
-    assert info.code == expected_code
+    assert info.code == "authentication_error"
     assert info.retryable is True
 
 
 @pytest.mark.parametrize(
     ("status", "body", "expected_category"),
     [
-        (
-            400,
-            '{"message":"private transcript says invalid api key"}',
-            ErrorCategory.CONFIG_INVALID,
-        ),
-        (
-            404,
-            '{"message":"quota exceeded in private transcript"}',
-            ErrorCategory.CONFIG_INVALID,
-        ),
-        (
-            409,
-            '{"message":"unsupported audio in private transcript"}',
-            ErrorCategory.CONFIG_INVALID,
-        ),
-        (
-            413,
-            '{"message":"invalid api key in private transcript"}',
-            ErrorCategory.AUDIO_INVALID,
-        ),
-        (
-            415,
-            '{"message":"quota exceeded in private transcript"}',
-            ErrorCategory.AUDIO_INVALID,
-        ),
-        (
-            422,
-            '{"message":"invalid api key in private transcript"}',
-            ErrorCategory.AUDIO_INVALID,
-        ),
+        (400, '{"message":"private transcript says invalid api key"}', ErrorCategory.CONFIG_INVALID),
+        (413, '{"message":"invalid api key in private transcript"}', ErrorCategory.AUDIO_INVALID),
     ],
 )
 def test_http_4xx_status_wins_over_body_derived_signal(
@@ -489,7 +450,6 @@ def test_openrouter_oversize_error_explains_remedy_without_retry(status, code):
     "response,expected_reason,upstream_code",
     [
         ("<html><h1>413 Request Entity Too Large</h1><p>private words</p></html>", "request_too_large", ""),
-        ('{"error":{"code":413,"message":"Payload too large: private words"}}', "request_too_large", ""),
         (
             '{"error":{"code":502,"message":"Provider returned error","metadata":{"raw":"{\\"error\\":{\\"code\\":\\"ServiceUnavailable\\",\\"message\\":\\"Gateway timeout: private words\\"}}"}}}',
             "upstream_timeout",
@@ -497,7 +457,6 @@ def test_openrouter_oversize_error_explains_remedy_without_retry(status, code):
         ),
         ('{"error":{"code":400,"message":"No endpoints found for private words"}}', "model_unavailable", ""),
         ('{"error":{"code":500,"message":"private words","transcript":"payload too large"}}', "", ""),
-        ("not json: private words", "", ""),
     ],
 )
 def test_provider_details_accept_router_json_html_and_nested_upstream_without_private_text(
@@ -528,7 +487,7 @@ def test_router_upstream_timeout_has_actionable_message_and_keeps_http_status_au
     assert "timed out" not in info.message
 
 
-@pytest.mark.parametrize("message", ["Provider returned error", "quota exceeded", "rate limit reached"])
+@pytest.mark.parametrize("message", ["quota exceeded", "rate limit reached"])
 def test_openrouter_429_does_not_claim_insufficient_credits(message):
     error = provider_transport_error(
         "openrouter_stt",

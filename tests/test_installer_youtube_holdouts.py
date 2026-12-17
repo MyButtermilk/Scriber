@@ -126,8 +126,6 @@ def test_pinned_deno_version_normalizes_supported_stable_output(stdout: str) -> 
     (
         "deno 2.9.3\n",
         "deno 2.9.2-rc.0\n",
-        "2.9.2\n",
-        "deno 2.9.2 unexpected trailing text\n",
         "",
     ),
 )

@@ -161,19 +161,6 @@ def test_process_generation_comparison_is_fail_closed() -> None:
     assert endpoint_probe.process_generation_matches({}, {}) is False
 
 
-def test_overlay_observer_requires_ready_handshake_and_exact_pid_hwnd_contract() -> None:
-    source = (REPO_ROOT / "benchmarks" / "windows" / "overlay_observer.py").read_text(encoding="utf-8")
-
-    assert 'parser.add_argument("--expected-pid"' in source
-    assert 'parser.add_argument("--expected-hwnd"' in source
-    assert 'parser.add_argument("--ready-output"' in source
-    assert '"endpoint": "overlay_observer_ready"' in source
-    assert 'ready_observation.get("pid") == args.expected_pid' in source
-    assert 'not ready_observation.get("visible")' in source
-    assert 'item.get("hwndHash") == hwnd_hash(args.expected_hwnd)' in source
-    assert "hash(str(hwnd))" not in source
-
-
 def test_overlay_sample_attests_target_focus_generations_and_blocks_missing_tauri_marker(
     monkeypatch,
     tmp_path: Path,

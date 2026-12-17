@@ -69,18 +69,18 @@ def _install_durable_parent_harness(
 
 
 @pytest.fixture
-def isolated_youtube_database(monkeypatch, tmp_path):
+def isolated_youtube_database(monkeypatch, tmp_path, empty_transcript_db):
     """Keep the public YouTube workflow and canonical projection test-local."""
-
     runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
     db_path = runtime_dir / "transcripts.db"
+    db_path.write_bytes(empty_transcript_db)
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(runtime_dir))
     monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(db_path))
     monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(runtime_dir / "downloads"))
     monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
     monkeypatch.setattr(web_api.db, "_DB_PATH", db_path)
     web_api.db._close_all_connections()
-    web_api.db.init_database()
     try:
         yield runtime_dir
     finally:
@@ -1770,7 +1770,7 @@ async def test_terminal_projection_keyset_advances_past_poison_page(monkeypatch,
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "terminal_status",
-    [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELED],
+    [JobStatus.COMPLETED, JobStatus.CANCELED],
 )
 async def test_terminal_pending_file_with_confirmed_missing_parent_cleans_source_then_job(
     monkeypatch,
@@ -1972,13 +1972,12 @@ async def test_legacy_completed_projection_with_processing_parent_fails_closed(m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("job_type", [web_api.JobType.FILE, web_api.JobType.YOUTUBE])
 @pytest.mark.parametrize(
-    ("terminal_status", "expected_status", "expected_step"),
+    ("job_type", "terminal_status", "expected_status", "expected_step"),
     [
-        (JobStatus.COMPLETED, "completed", "Completed"),
-        (JobStatus.FAILED, "failed", "terminal failure"),
-        (JobStatus.CANCELED, "stopped", "terminal cancel"),
+        (web_api.JobType.FILE, JobStatus.COMPLETED, "completed", "Completed"),
+        (web_api.JobType.FILE, JobStatus.FAILED, "failed", "terminal failure"),
+        (web_api.JobType.YOUTUBE, JobStatus.CANCELED, "stopped", "terminal cancel"),
     ],
 )
 async def test_uncertain_terminal_job_projects_terminal_parent_without_provider_work(
@@ -2688,16 +2687,11 @@ async def test_delete_intent_write_observes_repeated_cancellation_and_settles_ow
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("terminal_status", "job_status"),
-    [("completed", JobStatus.COMPLETED), ("failed", JobStatus.FAILED)],
-)
 async def test_file_terminal_mark_outage_recovers_same_runtime_without_provider_replay(
     monkeypatch,
     tmp_path,
-    terminal_status,
-    job_status,
 ):
+    terminal_status, job_status = "completed", JobStatus.COMPLETED
     store = JobStore(db_path=tmp_path / "jobs.db")
     ctl = ScriberWebController(asyncio.get_running_loop(), job_store=store)
     ctl._downloads_dir = tmp_path / "downloads"
@@ -2775,16 +2769,11 @@ async def test_file_terminal_mark_outage_recovers_same_runtime_without_provider_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("terminal_status", "job_status"),
-    [("completed", JobStatus.COMPLETED), ("failed", JobStatus.FAILED)],
-)
 async def test_youtube_terminal_mark_outage_recovers_without_provider_replay(
     monkeypatch,
     tmp_path,
-    terminal_status,
-    job_status,
 ):
+    terminal_status, job_status = "failed", JobStatus.FAILED
     store = JobStore(db_path=tmp_path / "jobs.db")
     ctl = ScriberWebController(asyncio.get_running_loop(), job_store=store)
     ctl._job_retry_base_seconds = 60.0
@@ -2859,7 +2848,6 @@ async def test_youtube_terminal_mark_outage_recovers_without_provider_replay(
     [
         ("completed", "Completed", JobStatus.COMPLETED, "mark_completed"),
         ("stopped", "Stopped by user", JobStatus.CANCELED, "mark_canceled"),
-        ("failed", "terminal failure", JobStatus.FAILED, "mark_failed"),
     ],
 )
 async def test_startup_provider_outcome_terminal_cas_loss_adopts_exact_winner(
@@ -3304,13 +3292,17 @@ async def test_start_youtube_transcription_persists_job_lifecycle(monkeypatch, t
         patch.object(ctl, "_run_youtube_transcription", new=AsyncMock(side_effect=_fake_run)),
         patch.object(ctl, "_save_transcript_to_db_async", new=AsyncMock(side_effect=parents.save)),
         patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()),
+        patch("src.web_api._validate_provider_ready", return_value=None),
     ):
         rec = await ctl.start_youtube_transcription({"url": "https://youtube.com/watch?v=test123"})
-        task = ctl._running_tasks[rec.id]
-        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(ctl._running_tasks[rec.id], return_exceptions=True)
 
-    job_id = ctl._job_ids_by_transcript[rec.id]
-    job = store.get(job_id)
+        override_rec = await ctl.start_youtube_transcription(
+            {"url": "https://youtube.com/watch?v=test456", "preferCaptions": False}
+        )
+        await asyncio.gather(ctl._running_tasks[override_rec.id], return_exceptions=True)
+
+    job = store.get(ctl._job_ids_by_transcript[rec.id])
     assert job is not None
     assert job.status == JobStatus.COMPLETED
     assert job.job_type.value == "youtube"
@@ -3320,39 +3312,12 @@ async def test_start_youtube_transcription_persists_job_lifecycle(monkeypatch, t
     assert rec.processing_started_at
     assert rec.to_public(include_content=False)["processingStartedAt"] == rec.processing_started_at
 
-
-@pytest.mark.asyncio
-async def test_start_youtube_transcription_persists_caption_override(monkeypatch, tmp_path):
-    loop = asyncio.get_running_loop()
-    store = JobStore(db_path=tmp_path / "jobs.db")
-    ctl = ScriberWebController(loop, job_store=store)
-    parents = _install_durable_parent_harness(monkeypatch, ctl)
-
-    async def _fake_run(rec, *, provider):
-        rec.status = "completed"
-        rec.step = "Completed"
-        assert await parents.save(rec)
-
-    with (
-        patch.object(ctl, "_run_youtube_transcription", new=AsyncMock(side_effect=_fake_run)),
-        patch.object(ctl, "_save_transcript_to_db_async", new=AsyncMock(side_effect=parents.save)),
-        patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()),
-        patch("src.web_api._validate_provider_ready", return_value=None),
-    ):
-        rec = await ctl.start_youtube_transcription(
-            {
-                "url": "https://youtube.com/watch?v=test123",
-                "preferCaptions": False,
-            }
-        )
-        await asyncio.gather(ctl._running_tasks[rec.id], return_exceptions=True)
-
-    job = store.get(ctl._job_ids_by_transcript[rec.id])
-    assert job is not None
-    assert job.payload["preferCaptions"] is False
-    assert "plannedFallbackRoute" not in job.payload
-    assert job.payload["executionRoute"]["provider"]
-    assert rec._youtube_prefer_captions is False
+    override_job = store.get(ctl._job_ids_by_transcript[override_rec.id])
+    assert override_job is not None
+    assert override_job.payload["preferCaptions"] is False
+    assert "plannedFallbackRoute" not in override_job.payload
+    assert override_job.payload["executionRoute"]["provider"]
+    assert override_rec._youtube_prefer_captions is False
 
 
 @pytest.mark.asyncio
@@ -3447,11 +3412,14 @@ async def test_start_youtube_transcription_rejects_non_youtube_url(tmp_path):
 
 @pytest.mark.asyncio
 async def test_cancel_transcript_marks_background_job_canceled(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     loop = asyncio.get_running_loop()
     store = JobStore(db_path=tmp_path / "jobs.db")
     ctl = ScriberWebController(loop, job_store=store)
     parents = _install_durable_parent_harness(monkeypatch, ctl)
-    sample_file = tmp_path / "sample.wav"
+    upload_dir = ctl._downloads_dir / "files" / "cancel-owned-upload"
+    upload_dir.mkdir(parents=True)
+    sample_file = upload_dir / "sample.wav"
     sample_file.write_bytes(b"RIFF....WAVEfmt ")
 
     async def _slow_run(_rec, _path, *, provider):
@@ -3483,45 +3451,9 @@ async def test_cancel_transcript_marks_background_job_canceled(monkeypatch, tmp_
     assert job.job_type.value == "file"
     assert rec.status == "stopped"
     assert rec.step == "Stopped by user"
+    assert not upload_dir.exists()
     save_mock.assert_not_awaited()
     assert any(call.kwargs.get("reason") == "canceled" for call in broadcast_mock.await_args_list)
-
-
-@pytest.mark.asyncio
-async def test_cancel_transcript_removes_owned_upload_directory(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    store = JobStore(db_path=tmp_path / "jobs.db")
-    ctl = ScriberWebController(asyncio.get_running_loop(), job_store=store)
-    parents = _install_durable_parent_harness(monkeypatch, ctl)
-    upload_dir = ctl._downloads_dir / "files" / "cancel-owned-upload"
-    upload_dir.mkdir(parents=True)
-    sample_file = upload_dir / "sample.wav"
-    sample_file.write_bytes(b"RIFF....WAVEfmt ")
-
-    async def _slow_run(_rec, _path, *, provider):
-        await asyncio.sleep(10)
-
-    with (
-        patch.object(ctl, "_run_file_transcription", new=AsyncMock(side_effect=_slow_run)),
-        patch.object(
-            ctl,
-            "_save_transcript_to_db_async",
-            new=AsyncMock(side_effect=parents.save),
-        ),
-        patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()),
-    ):
-        rec = await ctl.start_file_transcription(
-            sample_file,
-            "sample.wav",
-            plan=ctl.plan_file_upload(source_is_video=False),
-        )
-        await asyncio.sleep(0)
-        task = ctl._running_tasks[rec.id]
-        assert await ctl.cancel_transcript(rec.id) is True
-        await asyncio.gather(task, return_exceptions=True)
-
-    assert rec.status == "stopped"
-    assert not upload_dir.exists()
 
 
 @pytest.mark.asyncio

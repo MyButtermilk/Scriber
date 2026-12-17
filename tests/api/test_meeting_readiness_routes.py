@@ -140,19 +140,8 @@ async def test_audio_devices_route_uses_the_readiness_control() -> None:
     assert control.audio_devices_requested == 1
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"durationMs": True},
-        {"durationMs": "900"},
-        {"microphoneNativeEndpointIdHash": ["microphone"]},
-        {"renderNativeEndpointIdHash": {"hash": "render"}},
-        {"aecEnabled": 1},
-        {"playTestTone": "yes"},
-    ],
-)
 @pytest.mark.asyncio
-async def test_device_test_rejects_non_strict_fields_before_control(payload) -> None:
+async def test_device_test_rejects_non_strict_fields_before_control() -> None:
     control = _InMemoryMeetingReadinessControl()
     app = web.Application()
     register_meeting_readiness_routes(
@@ -163,8 +152,16 @@ async def test_device_test_rejects_non_strict_fields_before_control(payload) -> 
     client = TestClient(TestServer(app))
     await client.start_server()
     try:
-        response = await client.post("/api/meetings/device-test", json=payload)
-        assert response.status == 400
+        for payload in (
+            {"durationMs": True},
+            {"durationMs": "900"},
+            {"microphoneNativeEndpointIdHash": ["microphone"]},
+            {"renderNativeEndpointIdHash": {"hash": "render"}},
+            {"aecEnabled": 1},
+            {"playTestTone": "yes"},
+        ):
+            response = await client.post("/api/meetings/device-test", json=payload)
+            assert response.status == 400, f"{payload=}"
     finally:
         await client.close()
 

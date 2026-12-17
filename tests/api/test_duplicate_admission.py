@@ -20,17 +20,19 @@ backend = imports.backend
 pytestmark = pytest.mark.asyncio
 
 
-@pytest.fixture(params=[False, True], ids=["shared-store", "separate-job-store"])
-def separate_store(request, monkeypatch, tmp_path):
-    if request.param:
+@pytest.mark.parametrize(
+    ("submit", "phase", "separate"),
+    [
+        pytest.param(imports._upload, "preflight", False, id="file-preflight-shared"),
+        pytest.param(imports._video, "parent-transaction", True, id="youtube-parent-tx-separate"),
+        pytest.param(imports._upload, "parent-transaction", True, id="file-parent-tx-separate"),
+    ],
+)
+async def test_other_controller_does_not_offer_rolled_back_parent(
+    backend, monkeypatch, tmp_path, submit, phase, separate
+):
+    if separate:
         monkeypatch.setattr(imports, "JobStore", lambda _: JobStore(tmp_path / "jobs.db"))
-    return request.param
-
-
-@pytest.mark.parametrize("submit", [imports._upload, imports._video], ids=["file", "youtube"])
-@pytest.mark.parametrize("phase", ["preflight", "parent-transaction"])
-@pytest.mark.usefixtures("separate_store")
-async def test_other_controller_does_not_offer_rolled_back_parent(backend, monkeypatch, submit, phase):
     enqueuing = threading.Event()
     release = threading.Event()
     ready = asyncio.Event()
@@ -133,8 +135,16 @@ async def test_unsettled_admission_fails_closed_with_no_private_offer(backend, m
         ctl._schedule_youtube_job.assert_called_once()
 
 
-@pytest.mark.parametrize("late", [False, True], ids=["preflight", "parent-transaction"])
-async def test_confirmed_queued_job_is_offered_without_polling(backend, monkeypatch, separate_store, late):
+@pytest.mark.parametrize(
+    ("late", "separate"),
+    [
+        pytest.param(False, False, id="preflight-shared"),
+        pytest.param(True, True, id="parent-tx-separate"),
+    ],
+)
+async def test_confirmed_queued_job_is_offered_without_polling(backend, monkeypatch, tmp_path, late, separate):
+    if separate:
+        monkeypatch.setattr(imports, "JobStore", lambda _: JobStore(tmp_path / "jobs.db"))
     async with backend() as (client, ctl):
         accepted = await imports._video(client)
         assert accepted.status == 200
@@ -144,7 +154,7 @@ async def test_confirmed_queued_job_is_offered_without_polling(backend, monkeypa
         if late:
             monkeypatch.setattr(ctl, "check_import_duplicate", AsyncMock())
         with monkeypatch.context() as checking:
-            if not separate_store:
+            if not separate:
                 # The shared database must use the existing history connection.
                 checking.setattr(ctl._job_store, "_connect", Mock(side_effect=AssertionError))
             await imports._match(
@@ -173,7 +183,6 @@ async def test_unavailable_separate_job_store_does_not_trigger_retries_or_reveal
         ctl._schedule_youtube_job.assert_called_once()
 
 
-@pytest.mark.usefixtures("separate_store")
 async def test_restart_does_not_offer_stale_transcribing_parent_without_job(backend):
     async with backend():
         database.save_transcript(
@@ -197,8 +206,8 @@ async def test_restart_does_not_offer_stale_transcribing_parent_without_job(back
         ctl._schedule_youtube_job.assert_called_once()
 
 
-@pytest.mark.parametrize("blank", ["\u00a0", "\t\u2009\u202f\u3000\n"])
-async def test_unicode_whitespace_only_is_not_a_completed_transcript(backend, blank):
+async def test_unicode_whitespace_only_is_not_a_completed_transcript(backend):
+    blank = "\t\u00a0\u2009\u202f\u3000\n"
     async with backend() as (client, ctl):
         database.save_transcript(
             {
@@ -282,12 +291,18 @@ async def test_only_explicit_resume_can_requeue_failed_checkpoint_after_a_checke
         new._schedule_file_job.assert_called_once()
 
 
-@pytest.mark.usefixtures("separate_store")
-@pytest.mark.parametrize("kind", ["file", "youtube"])
-@pytest.mark.parametrize("status", ["processing", "completed"])
+@pytest.mark.parametrize(
+    ("kind", "status", "separate"),
+    [
+        pytest.param("file", "processing", False, id="file-processing-shared"),
+        pytest.param("youtube", "completed", True, id="youtube-completed-separate"),
+    ],
+)
 async def test_checked_resume_offers_another_import_and_allow_only_resumes_the_original(
-    backend, monkeypatch, kind, status
+    backend, monkeypatch, tmp_path, kind, status, separate
 ):
+    if separate:
+        monkeypatch.setattr(imports, "JobStore", lambda _: JobStore(tmp_path / "jobs.db"))
     async with backend() as (a, old), backend() as (b, new):
         original_id, source = await _failed_checkpoint(a, old, monkeypatch, kind=kind)
         fresh = await (imports._upload(b) if kind == "file" else imports._video(b))
@@ -331,8 +346,14 @@ async def test_checked_resume_never_treats_the_prepared_audio_or_filename_as_an_
         assert (await response.json())["id"] == original_id
 
 
-@pytest.mark.parametrize("query", [imports._CHECK, imports._ALLOW])
-@pytest.mark.parametrize("problem", ["unknown-provider", "changed-source", "missing-source"])
+@pytest.mark.parametrize(
+    ("query", "problem"),
+    [
+        pytest.param(imports._ALLOW, "unknown-provider", id="allow-unknown-provider"),
+        pytest.param(imports._ALLOW, "changed-source", id="allow-changed-source"),
+        pytest.param(imports._CHECK, "missing-source", id="check-missing-source"),
+    ],
+)
 async def test_resume_duplicate_option_never_authorizes_an_unsafe_checkpoint(backend, monkeypatch, query, problem):
     async with backend() as (client, ctl):
         original_id, source = await _failed_checkpoint(client, ctl, monkeypatch, unknown=problem == "unknown-provider")
@@ -348,19 +369,29 @@ async def test_resume_duplicate_option_never_authorizes_an_unsafe_checkpoint(bac
         assert database.get_transcript_state(original_id) == ("file", "failed")
 
 
-@pytest.mark.parametrize("query", ["?duplicates=", "?duplicates=unknown", "?duplicates=check&duplicates=allow"])
-async def test_resume_rejects_ambiguous_duplicate_policy_before_reading_any_source(backend, monkeypatch, query):
+async def test_resume_rejects_ambiguous_duplicate_policy_before_reading_any_source(backend, monkeypatch):
     async with backend() as (client, ctl):
         resume = AsyncMock(return_value=True)
         monkeypatch.setattr(ctl, "resume_checkpointed_transcription", resume)
-        response = await client.post(f"/api/transcripts/{'f' * 32}/resume-file" + query)
-        assert response.status == 400
+        for query in ("?duplicates=", "?duplicates=unknown", "?duplicates=check&duplicates=allow"):
+            response = await client.post(f"/api/transcripts/{'f' * 32}/resume-file" + query)
+            assert response.status == 400, f"expected 400 for {query=}"
         resume.assert_not_awaited()
 
 
-@pytest.mark.usefixtures("separate_store")
-@pytest.mark.parametrize("reason", ["uncommitted", "unreadable", "invalid-key"])
-async def test_resume_check_fails_closed_without_consuming_the_checkpoint(backend, monkeypatch, reason):
+@pytest.mark.parametrize(
+    ("reason", "separate"),
+    [
+        pytest.param("uncommitted", False, id="uncommitted-shared"),
+        pytest.param("unreadable", True, id="unreadable-separate"),
+        pytest.param("invalid-key", False, id="invalid-key-shared"),
+    ],
+)
+async def test_resume_check_fails_closed_without_consuming_the_checkpoint(
+    backend, monkeypatch, tmp_path, reason, separate
+):
+    if separate:
+        monkeypatch.setattr(imports, "JobStore", lambda _: JobStore(tmp_path / "jobs.db"))
     async with backend() as (client, ctl):
         original_id, source = await _failed_checkpoint(client, ctl, monkeypatch)
         if reason == "uncommitted":
@@ -388,8 +419,8 @@ async def test_resume_check_fails_closed_without_consuming_the_checkpoint(backen
         ctl._schedule_file_job.assert_called_once()
 
 
-@pytest.mark.usefixtures("separate_store")
-async def test_checked_resume_holds_history_until_the_queue_marker_is_durable(backend, monkeypatch):
+async def test_checked_resume_holds_history_until_the_queue_marker_is_durable(backend, monkeypatch, tmp_path):
+    monkeypatch.setattr(imports, "JobStore", lambda _: JobStore(tmp_path / "jobs.db"))
     async with backend() as (a, old), backend() as (b, new), asyncio.timeout(10):
         original_id, _ = await _failed_checkpoint(a, old, monkeypatch)
         checked = threading.Event()

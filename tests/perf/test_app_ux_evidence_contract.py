@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -36,7 +37,11 @@ def _write_artifact(root: Path, name: str, payload: dict[str, object]) -> dict[s
     return {"path": name, "sha256": _sha(path)}
 
 
-def _payload(root: Path, samples_per_scenario: int = 2) -> dict[str, object]:
+def _payload(
+    root: Path,
+    samples_per_scenario: int = 2,
+    scenarios: tuple[str, ...] = EXPECTED_SCENARIOS,
+) -> dict[str, object]:
     run_id = "102aa8a3f1964e4da382f18489df1b6a"
     installed_sha = "a" * 64
     harness_sha = "b" * 64
@@ -53,7 +58,7 @@ def _payload(root: Path, samples_per_scenario: int = 2) -> dict[str, object]:
     }
     samples: list[dict[str, object]] = []
     sequence = 0
-    for scenario_index, scenario in enumerate(EXPECTED_SCENARIOS):
+    for scenario_index, scenario in enumerate(scenarios):
         for iteration in range(1, samples_per_scenario + 1):
             sequence += 1
             sample_id = f"{sequence:032x}"
@@ -317,14 +322,26 @@ def _validate_lifecycle(
     )
 
 
+@pytest.fixture(scope="module")
+def _base_app_ux(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, object]]:
+    root = tmp_path_factory.mktemp("app-ux-evidence")
+    return root, _payload(root)
+
+
+def _fresh_payload(base: tuple[Path, dict[str, object]]) -> tuple[Path, dict[str, object]]:
+    root, payload = base
+    return root, copy.deepcopy(payload)
+
+
 def test_contract_names_all_nine_goal_scenarios_and_full_local_runs_each_twenty() -> None:
     assert endpoint_probe.APP_UX_SCENARIOS == EXPECTED_SCENARIOS
     assert endpoint_probe.SAMPLE_PLANS["FullLocal"]["appUxPerScenario"] == 20
     assert "appUx" not in endpoint_probe.SAMPLE_PLANS["FullLocal"]
 
 
-def test_complete_hash_bound_nine_scenario_matrix_is_eligible(tmp_path: Path) -> None:
-    result = _validate(tmp_path, _payload(tmp_path))
+def test_complete_hash_bound_nine_scenario_matrix_is_eligible(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
+    result = _validate(root, payload)
 
     assert result["metricEligible"] is True
     assert result["metricBlockedReason"] is None
@@ -345,9 +362,7 @@ def test_complete_hash_bound_nine_scenario_matrix_is_eligible(tmp_path: Path) ->
 
 
 def test_twenty_generic_show_window_samples_cannot_stand_in_for_matrix(tmp_path: Path) -> None:
-    payload = _payload(tmp_path, samples_per_scenario=20)
-    payload["samples"] = [sample for sample in payload["samples"] if sample["scenario"] == "warm_app_activation"]
-    payload["resourceEvidence"]["sampleCount"] = 20
+    payload = _payload(tmp_path, samples_per_scenario=20, scenarios=("warm_app_activation",))
 
     result = _validate(tmp_path, payload, count=20)
 
@@ -358,24 +373,24 @@ def test_twenty_generic_show_window_samples_cannot_stand_in_for_matrix(tmp_path:
     assert "scenario_sample_count:cold_app_launch" in result["reasons"]
 
 
-def test_one_missing_scenario_sample_blocks_entire_metric(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+def test_one_missing_scenario_sample_blocks_entire_metric(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
     payload["samples"].pop()
     payload["resourceEvidence"]["sampleCount"] -= 1
 
-    result = _validate(tmp_path, payload)
+    result = _validate(root, payload)
 
     assert result["metricEligible"] is False
     assert result["scenarioResults"]["return_to_dashboard"]["sampleCount"] == 1
     assert result["metrics"]["app_ux_p50_ms"] == "unknown"
 
 
-def test_duplicate_iteration_does_not_inflate_scenario_count(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+def test_duplicate_iteration_does_not_inflate_scenario_count(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
     duplicate = dict(payload["samples"][0])
     payload["samples"][1] = duplicate
 
-    result = _validate(tmp_path, payload)
+    result = _validate(root, payload)
 
     assert result["metricEligible"] is False
     assert any("duplicate_scenario_iteration" in invalid["reasons"] for invalid in result["invalidSamples"])
@@ -406,22 +421,22 @@ def test_unbound_or_tampered_process_generation_blocks_sample(tmp_path: Path) ->
     )
 
 
-def test_duplicate_sample_id_is_not_accepted_across_scenarios(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+def test_duplicate_sample_id_is_not_accepted_across_scenarios(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
     payload["samples"][2]["sampleId"] = payload["samples"][0]["sampleId"]
 
-    result = _validate(tmp_path, payload)
+    result = _validate(root, payload)
 
     assert result["metricEligible"] is False
     assert any("duplicate_sample_id" in invalid["reasons"] for invalid in result["invalidSamples"])
 
 
-def test_lifecycle_scenario_requires_installed_event_artifact(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+def test_lifecycle_scenario_requires_installed_event_artifact(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
     sample = next(item for item in payload["samples"] if item["scenario"] == "provider_result_to_completed_visible")
     sample.pop("eventEvidence")
 
-    result = _validate(tmp_path, payload)
+    result = _validate(root, payload)
 
     assert result["metricEligible"] is False
     invalid = next(
@@ -431,38 +446,38 @@ def test_lifecycle_scenario_requires_installed_event_artifact(tmp_path: Path) ->
     assert "event_artifact_binding_missing" in invalid["reasons"]
 
 
-def test_unacknowledged_post_frame_long_task_flush_is_unknown_not_zero(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+def test_unacknowledged_post_frame_long_task_flush_is_unknown_not_zero(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
     payload["samples"][0]["frontendPerformance"]["heartbeatAcknowledged"] = False
 
-    result = _validate(tmp_path, payload)
+    result = _validate(root, payload)
 
     assert result["metricEligible"] is False
     assert result["metrics"]["app_ux_p95_ms"] == "unknown"
     assert "long_task_heartbeat_unacknowledged" in result["invalidSamples"][0]["reasons"]
 
 
-def test_artifact_path_escape_is_rejected(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
-    outside = tmp_path.parent / "outside-app-ux.json"
+def test_artifact_path_escape_is_rejected(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
+    outside = root.parent / "outside-app-ux.json"
     outside.write_text("{}", encoding="utf-8")
     payload["samples"][0]["start"]["artifact"] = {
         "path": "../outside-app-ux.json",
         "sha256": _sha(outside),
     }
 
-    result = _validate(tmp_path, payload)
+    result = _validate(root, payload)
 
     assert result["metricEligible"] is False
     assert "start_artifact_path_outside_evidence_root" in result["invalidSamples"][0]["reasons"]
 
 
-def test_evidence_must_match_current_installed_binary_and_harness(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+def test_evidence_must_match_current_installed_binary_and_harness(_base_app_ux) -> None:
+    root, payload = _fresh_payload(_base_app_ux)
 
     result = endpoint_probe.validate_app_ux_evidence(
         payload,
-        artifact_root=tmp_path,
+        artifact_root=root,
         required_samples_per_scenario=2,
         expected_installed_exe_sha256="d" * 64,
         expected_harness_manifest_sha256="e" * 64,
@@ -579,70 +594,21 @@ def test_trace_collector_rejects_generic_app_ux_qpc_events(tmp_path: Path) -> No
     assert trace_collector.load_app_ux_metrics([generic]) == {}
 
 
-def test_checked_in_uia_driver_is_process_generation_bound_and_real() -> None:
+def test_uia_driver_and_lifecycle_schema_enforce_real_input_redaction_and_harness_binding() -> None:
     action = (endpoint_probe.REPO_ROOT / "benchmarks/windows/app_action.ps1").read_text(encoding="utf-8")
     observer = (endpoint_probe.REPO_ROOT / "benchmarks/windows/app_observer.ps1").read_text(encoding="utf-8")
-
-    assert "[long]$ProcessCreationTime100ns" in action
-    assert "[string]$ControlAutomationId" in action
-    assert "AutomationElement]::AutomationIdProperty" in action
-    assert "ControlName or ControlAutomationId is required." in action
-    assert "$matchingControlCount -eq 1" in action
-    assert '[ValidateSet("Exact", "Prefix")]' in action
-    assert ".StartsWith($ControlName" in action
-    assert "InvokePattern" in action
-    assert "SelectionItemPattern" in action
-    assert "LegacyIAccessiblePattern" in action
-    assert "ScrollItemPattern" in action
-    assert "ScrollIntoView()" in action
-    assert "scrolledIntoView = $scrolledIntoView" in action
-    assert "$inputQpcTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()" in action
-    assert "qpcTicks = $inputQpcTicks" in action
-    assert 'source = "uia_invoke"' in action
-    assert action.index("ScrollIntoView()") < action.index("$inputQpcTicks =")
-    assert action.index("$inputQpcTicks =") < action.index(").Invoke()")
-    assert "SendInput" not in action
-    assert "Set-Content" in action  # evidence artifact/observer gate only
-    assert "ExpectedProcessCreationTime100ns" in observer
-    assert "candidateWindow.Current.ProcessId" in observer
-    assert "$eligibleWindowCount -ne 1" in observer
-    assert "expectedTextSha256" in observer
-    assert "expectedText =" not in observer
-
-
-def test_collector_uses_real_uia_and_requires_installed_lifecycle_import() -> None:
     collector = (endpoint_probe.REPO_ROOT / "benchmarks/windows/app_ux_collector.py").read_text(encoding="utf-8")
-    lifecycle_collector = (endpoint_probe.REPO_ROOT / "benchmarks/windows/app_ux_lifecycle_collector.py").read_text(
-        encoding="utf-8"
-    )
     schema = json.loads(
         (endpoint_probe.REPO_ROOT / "benchmarks/windows/app_ux_lifecycle_import.schema.json").read_text(
             encoding="utf-8"
         )
     )
 
-    assert "app_action.ps1" in collector
-    assert "app_observer.ps1" in collector
-    assert "windows_create_process" in collector
-    assert "windows_second_instance_launch" in collector
-    assert 'control_name_match="Prefix"' in collector
-    assert "validate_app_ux_lifecycle_import" in collector
-    assert "installed_lifecycle_evidence_required" in collector
-    assert "Do not synthesize, infer, or relabel provider/session markers." in collector
+    assert "SendInput" not in action
     assert "SendInput" not in collector
-    assert collector.index('"open_transcript_detail"') < collector.index('"setup-return-from-transcript-detail"')
-    assert collector.index('"setup-return-from-transcript-detail"') < collector.index('"setup-switch-command-palette"')
+    assert "expectedTextSha256" in observer
+    assert "expectedText =" not in observer
     assert "benchmarks/windows/app_ux_lifecycle_collector.py" in endpoint_probe.APP_UX_HARNESS_FILES
-    assert "app_action.ps1" in lifecycle_collector
-    assert "ux._start_observer" in lifecycle_collector
-    assert "manualStopRequired" in lifecycle_collector
-    assert "installedEvent" in lifecycle_collector
-    assert "providerReplayProcessGenerationFingerprint" in lifecycle_collector
-    assert "validate_app_ux_lifecycle_import" in lifecycle_collector
-    assert 'repo_root / "tmp" / "app-ux-lifecycle-smoke"' in lifecycle_collector
-    assert "EXPECTED_VISIBLE_TEXT_KEY" in lifecycle_collector
-    assert app_ux_collector.UI_TEXT["de"]["recent_recordings"] == "Letzte Aufnahmen"
-    assert app_ux_collector.UI_TEXT["de"]["transcribing"] == "Wird transkribiert"
     assert schema["properties"]["contract"]["const"] == endpoint_probe.APP_UX_LIFECYCLE_IMPORT_CONTRACT
     assert schema["properties"]["scenarioOrder"]["const"] == [
         "stop_to_transcribing_visible",

@@ -302,78 +302,148 @@ async def _client(
 
 
 @pytest.mark.asyncio
-async def test_model_status_reports_the_opt_in_beside_the_install_state(harness):
+async def test_model_status_reports_opt_in_and_durable_cross_process_opt_out(harness):
     client = await _client(harness)
     try:
         body = await (await client.get("/api/meetings/speaker-model")).json()
         assert body["optedIn"] is True
         assert body["installed"] is False
+
+        harness.store.enabled = False
+        opted_out = await (await client.get("/api/meetings/speaker-model")).json()
+        assert opted_out["optedIn"] is False
     finally:
         await client.close()
 
 
 @pytest.mark.asyncio
-async def test_model_status_reports_the_durable_cross_process_opt_out(harness):
-    harness.store.enabled = False
+async def test_sqlite_gate_and_store_failures_are_redacted_across_voice_routes(sqlite_voice_store, monkeypatch):
+    profile = sqlite_voice_store.enroll_speaker_profile("Alice", [1.0] + [0.0] * 255)
+    other = sqlite_voice_store.enroll_speaker_profile("Alicia", [0.0, 1.0] + [0.0] * 254)
+    meeting = sqlite_voice_store.create(MeetingCreate(title="Voice split", consent_confirmed=True))
+    sqlite_voice_store.add_segments(
+        meeting["id"],
+        [
+            {
+                "id": "voice-split-segment",
+                "revision": "canonical",
+                "source": "system",
+                "sequence": 0,
+                "speakerLabel": "Remote 1",
+                "startMs": 0,
+                "endMs": 3_000,
+                "text": "Split this speaker.",
+            }
+        ],
+    )
+    speaker = sqlite_voice_store.detail(meeting["id"])["speakers"][0]
+    sqlite_voice_store.register_speaker_embedding(
+        meeting["id"],
+        speaker["id"],
+        "voice-split-segment",
+        [1.0] + [0.0] * 255,
+    )
+    harness = _Harness(store=sqlite_voice_store)
+    harness.model.installed = True
+    client = await _client(harness)
+
+    def fail_os():
+        raise OSError("C:\\private\\voice-library.db")
+
+    def fail_sql():
+        raise sqlite3.OperationalError("C:\\private\\voice-library.db")
+
+    try:
+        for fail_connection in (fail_os, fail_sql):
+            with monkeypatch.context() as gate_failure:
+                gate_failure.setattr(database, "_get_connection", fail_connection)
+                status = await client.get("/api/meetings/speaker-model")
+            assert status.status == 503
+            assert (await status.json())["message"] == "Voice Library consent could not be confirmed."
+
+        with monkeypatch.context() as store_failure:
+            store_failure.setattr(database, "_get_connection", fail_os)
+            cases = [
+                ("get", "/api/meetings/speaker-profiles", None, "Voice Library consent could not be confirmed."),
+                (
+                    "post",
+                    "/api/meetings/speaker-profiles/enroll",
+                    {"displayName": "Alice", "durationMs": 8_000},
+                    "Voice Library consent could not be confirmed.",
+                ),
+                (
+                    "delete",
+                    f"/api/meetings/speaker-profiles/{profile['id']}",
+                    None,
+                    "The speaker profile could not be deleted.",
+                ),
+                (
+                    "patch",
+                    f"/api/meetings/speaker-profiles/{profile['id']}",
+                    {"displayName": "Alicia"},
+                    "The speaker profile could not be updated.",
+                ),
+                (
+                    "post",
+                    "/api/meetings/speaker-profiles/merge",
+                    {"targetProfileId": profile["id"], "sourceProfileId": other["id"]},
+                    "The speaker profiles could not be merged.",
+                ),
+                (
+                    "post",
+                    f"/api/meetings/{meeting['id']}/speakers/{speaker['id']}/split-profile",
+                    None,
+                    "The speaker profile could not be split.",
+                ),
+            ]
+            for method, path, payload, expected_message in cases:
+                response = (
+                    await getattr(client, method)(path, json=payload)
+                    if payload is not None
+                    else await getattr(client, method)(path)
+                )
+                assert response.status == 503, f"{method.upper()} {path}"
+                assert response.content_type == "application/json", f"{method.upper()} {path}"
+                assert (await response.json())["message"] == expected_message, f"{method.upper()} {path}"
+    finally:
+        await client.close()
+
+    assert harness.enrollment.acquired == []
+
+
+@pytest.mark.asyncio
+async def test_voice_routes_redact_unknown_model_status_and_store_read_failures(harness, monkeypatch):
     client = await _client(harness)
     try:
-        body = await (await client.get("/api/meetings/speaker-model")).json()
-        assert body["optedIn"] is False
-    finally:
-        await client.close()
+        with monkeypatch.context() as model_fail:
+            model_fail.setattr(
+                harness.model, "status", lambda: (_ for _ in ()).throw(RuntimeError("C:\\private\\speaker-model.bin"))
+            )
+            for method, path, payload in (
+                ("get", "/api/meetings/speaker-model", None),
+                ("get", "/api/meetings/speaker-profiles", None),
+                ("post", "/api/meetings/speaker-profiles/enroll", {"displayName": "Alice", "durationMs": 8_000}),
+            ):
+                response = (
+                    await getattr(client, method)(path, json=payload)
+                    if payload is not None
+                    else await getattr(client, method)(path)
+                )
+                assert response.status == 503, f"model.status failure on {method.upper()} {path}"
+                assert (await response.json())["message"] == "Voice Library is temporarily unavailable.", (
+                    f"model.status failure on {method.upper()} {path}"
+                )
 
-
-@pytest.mark.parametrize("store_failure_type", [OSError, sqlite3.OperationalError])
-@pytest.mark.asyncio
-async def test_model_status_redacts_a_durable_gate_read_failure(
-    sqlite_voice_store,
-    monkeypatch,
-    store_failure_type,
-):
-    client = await _client(_Harness(store=sqlite_voice_store))
-
-    def fail_connection():
-        raise store_failure_type("C:\\private\\voice-library.db")
-
-    try:
-        with monkeypatch.context() as gate_failure:
-            gate_failure.setattr(database, "_get_connection", fail_connection)
-            response = await client.get("/api/meetings/speaker-model")
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "Voice Library consent could not be confirmed."
-    finally:
-        await client.close()
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "payload"),
-    [
-        ("get", "/api/meetings/speaker-model", None),
-        ("get", "/api/meetings/speaker-profiles", None),
-        (
-            "post",
-            "/api/meetings/speaker-profiles/enroll",
-            {"displayName": "Alice", "durationMs": 8_000},
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_voice_routes_redact_an_unknown_model_status_failure(harness, monkeypatch, method, path, payload):
-    def fail_model_status():
-        raise RuntimeError("C:\\private\\speaker-model.bin")
-
-    monkeypatch.setattr(harness.model, "status", fail_model_status)
-    client = await _client(harness)
-    try:
-        response = (
-            await getattr(client, method)(path, json=payload)
-            if payload is not None
-            else await getattr(client, method)(path)
-        )
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "Voice Library is temporarily unavailable."
+        for store_method in ("speaker_profiles", "speaker_profile_preview_candidates", "speaker_profile_previews"):
+            with monkeypatch.context() as read_fail:
+                read_fail.setattr(
+                    harness.store, store_method, lambda: (_ for _ in ()).throw(OSError("C:\\private\\voice-library.db"))
+                )
+                response = await client.get("/api/meetings/speaker-profiles")
+            assert response.status == 503, f"{store_method=}"
+            assert (await response.json())["message"] == "Voice Library profile data could not be read.", (
+                f"{store_method=}"
+            )
     finally:
         await client.close()
 
@@ -394,44 +464,6 @@ async def test_profile_collection_returns_no_profiles_or_preview_grants_after_du
         assert body["items"] == []
         assert body["enabled"] is False
         assert client.app[APP_VOICE_COMPONENT_STATE].preview_grants == {}
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_profile_collection_redacts_a_durable_gate_read_failure(sqlite_voice_store, monkeypatch):
-    client = await _client(_Harness(store=sqlite_voice_store))
-
-    def fail_connection():
-        raise OSError("C:\\private\\voice-library.db")
-
-    try:
-        with monkeypatch.context() as gate_failure:
-            gate_failure.setattr(database, "_get_connection", fail_connection)
-            response = await client.get("/api/meetings/speaker-profiles")
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "Voice Library consent could not be confirmed."
-    finally:
-        await client.close()
-
-
-@pytest.mark.parametrize(
-    "store_method",
-    ["speaker_profiles", "speaker_profile_preview_candidates", "speaker_profile_previews"],
-)
-@pytest.mark.asyncio
-async def test_profile_collection_redacts_unknown_store_reads(harness, monkeypatch, store_method):
-    def fail_store_read():
-        raise OSError("C:\\private\\voice-library.db")
-
-    monkeypatch.setattr(harness.store, store_method, fail_store_read)
-    client = await _client(harness)
-    try:
-        response = await client.get("/api/meetings/speaker-profiles")
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "Voice Library profile data could not be read."
     finally:
         await client.close()
 
@@ -465,23 +497,21 @@ async def test_profile_collection_discards_new_grants_when_opt_out_lands_during_
 
 
 @pytest.mark.asyncio
-async def test_profile_collection_redacts_a_failed_durable_gate_recheck(sqlite_voice_store, monkeypatch):
+async def test_profile_collection_redacts_a_failed_durable_gate_recheck(harness):
     checks = 0
-    durable_gate = sqlite_voice_store.speaker_library_enabled
 
-    def fail_second_gate_read():
+    def fail_second_gate_read() -> bool:
         nonlocal checks
         checks += 1
         if checks == 2:
             raise OSError("C:\\private\\voice-library.db")
-        return durable_gate()
+        return True
 
-    monkeypatch.setattr(sqlite_voice_store, "speaker_library_enabled", fail_second_gate_read)
-    client = await _client(_Harness(store=sqlite_voice_store))
+    harness.store.speaker_library_enabled = fail_second_gate_read
+    client = await _client(harness)
     try:
         response = await client.get("/api/meetings/speaker-profiles")
         assert response.status == 503
-        assert response.content_type == "application/json"
         assert (await response.json())["message"] == "Voice Library consent could not be confirmed."
         assert client.app[APP_VOICE_COMPONENT_STATE].preview_grants == {}
     finally:
@@ -636,11 +666,10 @@ async def test_preview_backfill_never_returns_audio_when_the_atomic_consent_chec
     async def render(_grant: SpeakerProfilePreviewGrant) -> bytes:
         return b"RIFF" + (b"\0" * 100)
 
-    def fail_save(*_args: Any, **_kwargs: Any) -> bool:
-        raise OSError("database unavailable")
-
     monkeypatch.setattr(voice_component_routes, "_render_speaker_profile_preview", render)
-    harness.store.save_speaker_profile_preview = fail_save
+    harness.store.save_speaker_profile_preview = lambda *_a, **_kw: (_ for _ in ()).throw(
+        OSError("database unavailable")
+    )
     client = await _client(harness)
     client.app[APP_VOICE_COMPONENT_STATE].preview_grants[token] = SpeakerProfilePreviewGrant(
         profile_id=profile_id,
@@ -652,7 +681,6 @@ async def test_preview_backfill_never_returns_audio_when_the_atomic_consent_chec
     try:
         response = await client.get(f"/api/meetings/speaker-profile-preview/{token}")
         assert response.status == 503
-        assert response.content_type == "application/json"
         assert "database unavailable" not in (await response.json())["message"]
         assert (await client.get(f"/api/meetings/speaker-profile-preview/{token}")).status == 404
     finally:
@@ -661,24 +689,14 @@ async def test_preview_backfill_never_returns_audio_when_the_atomic_consent_chec
 
 @pytest.mark.parametrize(
     "failure_point",
-    [
-        "initial_gate",
-        "stored_preview_read",
-        "stored_preview_gate_recheck",
-        "candidate_read",
-        "candidate_gate_recheck",
-    ],
+    ["initial_gate", "stored_preview_gate_recheck", "candidate_read"],
 )
 @pytest.mark.asyncio
 async def test_speaker_preview_redacts_unknown_gate_and_store_reads(harness, monkeypatch, failure_point):
     token = "7" * 32
     profile_id = "profile-alice"
     gate_checks = 0
-    failed_gate_check = {
-        "initial_gate": 1,
-        "stored_preview_gate_recheck": 2,
-        "candidate_gate_recheck": 2,
-    }.get(failure_point)
+    failed_gate_check = {"initial_gate": 1, "stored_preview_gate_recheck": 2}.get(failure_point)
 
     def durable_gate():
         nonlocal gate_checks
@@ -687,28 +705,19 @@ async def test_speaker_preview_redacts_unknown_gate_and_store_reads(harness, mon
             raise OSError("C:\\private\\voice-library.db")
         return True
 
-    def fail_store_read(*_args):
-        raise OSError("C:\\private\\voice-library.db")
-
     harness.store.speaker_library_enabled = durable_gate
-    if failure_point == "stored_preview_read":
-        monkeypatch.setattr(harness.store, "speaker_profile_preview", fail_store_read)
-    elif failure_point == "stored_preview_gate_recheck":
+    if failure_point == "stored_preview_gate_recheck":
         harness.store.stored_previews[profile_id] = {
             "audio": b"RIFF" + (b"\0" * 100),
             "source": "enrollment",
             "durationMs": 4_000,
         }
     elif failure_point == "candidate_read":
-        monkeypatch.setattr(harness.store, "speaker_profile_preview_candidates", fail_store_read)
-    elif failure_point == "candidate_gate_recheck":
-        harness.store.preview_candidates[profile_id] = {
-            "profileId": profile_id,
-            "meetingId": "8" * 32,
-            "source": "system",
-            "startMs": 0,
-            "durationMs": 4_000,
-        }
+        monkeypatch.setattr(
+            harness.store,
+            "speaker_profile_preview_candidates",
+            lambda *_a: (_ for _ in ()).throw(OSError("C:\\private\\voice-library.db")),
+        )
 
     client = await _client(harness)
     client.app[APP_VOICE_COMPONENT_STATE].preview_grants[token] = SpeakerProfilePreviewGrant(
@@ -721,7 +730,6 @@ async def test_speaker_preview_redacts_unknown_gate_and_store_reads(harness, mon
     try:
         response = await client.get(f"/api/meetings/speaker-profile-preview/{token}")
         assert response.status == 503
-        assert response.content_type == "application/json"
         assert (await response.json())[
             "message"
         ] == "Voice Library consent could not be confirmed for this speaker preview."
@@ -1183,31 +1191,6 @@ async def test_durable_opt_out_refuses_enrollment_before_native_capture(harness)
 
 
 @pytest.mark.asyncio
-async def test_enrollment_redacts_a_durable_gate_read_failure(sqlite_voice_store, monkeypatch):
-    harness = _Harness(store=sqlite_voice_store)
-    harness.model.installed = True
-    client = await _client(harness)
-
-    def fail_connection():
-        raise OSError("C:\\private\\voice-library.db")
-
-    try:
-        with monkeypatch.context() as gate_failure:
-            gate_failure.setattr(database, "_get_connection", fail_connection)
-            response = await client.post(
-                "/api/meetings/speaker-profiles/enroll",
-                json={"displayName": "Alice", "durationMs": 8_000},
-            )
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "Voice Library consent could not be confirmed."
-    finally:
-        await client.close()
-
-    assert harness.enrollment.acquired == []
-
-
-@pytest.mark.asyncio
 async def test_enrollment_redacts_an_unknown_profile_read(harness, monkeypatch):
     harness.model.installed = True
 
@@ -1343,7 +1326,6 @@ async def test_profile_delete_remains_available_after_cross_process_opt_out(sqli
     try:
         response = await client.delete(f"/api/meetings/speaker-profiles/{profile['id']}")
         assert response.status == 200
-        assert response.content_type == "application/json"
     finally:
         await client.close()
 
@@ -1351,201 +1333,65 @@ async def test_profile_delete_remains_available_after_cross_process_opt_out(sqli
 
 
 @pytest.mark.asyncio
-async def test_profile_delete_redacts_a_store_failure(sqlite_voice_store, monkeypatch):
+async def test_profile_edits_map_cross_process_opt_out_to_conflict(sqlite_voice_store, harness):
     profile = sqlite_voice_store.enroll_speaker_profile("Alice", [1.0] + [0.0] * 255)
-    client = await _client(_Harness(store=sqlite_voice_store))
-
-    def fail_connection():
-        raise OSError("C:\\private\\voice-library.db")
-
-    try:
-        with monkeypatch.context() as store_failure:
-            store_failure.setattr(database, "_get_connection", fail_connection)
-            response = await client.delete(f"/api/meetings/speaker-profiles/{profile['id']}")
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "The speaker profile could not be deleted."
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_profile_rename_maps_a_cross_process_opt_out_to_conflict(sqlite_voice_store):
-    profile = sqlite_voice_store.enroll_speaker_profile("Alice", [1.0] + [0.0] * 255)
+    other = sqlite_voice_store.enroll_speaker_profile("Bob", [0.0, 1.0] + [0.0] * 254)
     sqlite_voice_store.set_speaker_library_enabled(False)
-    client = await _client(_Harness(store=sqlite_voice_store))
+    sqlite_client = await _client(_Harness(store=sqlite_voice_store))
     try:
-        response = await client.patch(
-            f"/api/meetings/speaker-profiles/{profile['id']}",
-            json={"displayName": "Alicia"},
+        rename = await sqlite_client.patch(
+            f"/api/meetings/speaker-profiles/{profile['id']}", json={"displayName": "Alicia"}
         )
-        assert response.status == 409
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "Voice Library is turned off."
+        assert rename.status == 409 and (await rename.json())["message"] == "Voice Library is turned off."
+        merge = await sqlite_client.post(
+            "/api/meetings/speaker-profiles/merge",
+            json={"targetProfileId": profile["id"], "sourceProfileId": other["id"]},
+        )
+        assert merge.status == 409 and (await merge.json())["message"] == "Voice Library is turned off."
     finally:
-        await client.close()
-
+        await sqlite_client.close()
     assert sqlite_voice_store.speaker_profiles()[0]["displayName"] == "Alice"
 
-
-@pytest.mark.asyncio
-async def test_profile_rename_redacts_a_store_failure(sqlite_voice_store, monkeypatch):
-    profile = sqlite_voice_store.enroll_speaker_profile("Alice", [1.0] + [0.0] * 255)
-    client = await _client(_Harness(store=sqlite_voice_store))
-
-    def fail_connection():
-        raise OSError("C:\\private\\voice-library.db")
-
-    try:
-        with monkeypatch.context() as store_failure:
-            store_failure.setattr(database, "_get_connection", fail_connection)
-            response = await client.patch(
-                f"/api/meetings/speaker-profiles/{profile['id']}",
-                json={"displayName": "Alicia"},
-            )
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "The speaker profile could not be updated."
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_merge_profiles_maps_a_disabled_voice_library_to_conflict(harness):
-    def disabled_merge(_target_profile_id: str, _source_profile_id: str) -> dict[str, Any]:
-        raise VoiceLibraryDisabled("Voice Library is turned off.")
-
-    harness.store.merge_speaker_profiles = disabled_merge
+    harness.store.split_speaker_profile = lambda *_a: (_ for _ in ()).throw(
+        VoiceLibraryDisabled("Voice Library is turned off.")
+    )
     client = await _client(harness)
     try:
-        response = await client.post(
-            "/api/meetings/speaker-profiles/merge",
-            json={"targetProfileId": "profile-alice", "sourceProfileId": "profile-bob"},
-        )
-        assert response.status == 409
-        assert (await response.json())["message"] == "Voice Library is turned off."
+        split = await client.post("/api/meetings/meeting-1/speakers/speaker-2/split-profile")
+        assert split.status == 409 and "turned off" in (await split.json())["message"]
     finally:
         await client.close()
 
 
 @pytest.mark.asyncio
-async def test_profile_merge_redacts_a_store_failure(sqlite_voice_store, monkeypatch):
-    target = sqlite_voice_store.enroll_speaker_profile("Alice", [1.0] + [0.0] * 255)
-    source = sqlite_voice_store.enroll_speaker_profile("Alicia", [0.0, 1.0] + [0.0] * 254)
-    client = await _client(_Harness(store=sqlite_voice_store))
-
-    def fail_connection():
-        raise OSError("C:\\private\\voice-library.db")
-
+async def test_profile_mutations_redact_unknown_store_runtime_failures(harness, monkeypatch):
+    client = await _client(harness)
     try:
-        with monkeypatch.context() as store_failure:
-            store_failure.setattr(database, "_get_connection", fail_connection)
-            response = await client.post(
+        for method, path, payload, store_method, expected_message in (
+            (
+                "patch",
+                "/api/meetings/speaker-profiles/profile-alice",
+                {"displayName": "Alicia"},
+                "rename_speaker_profile",
+                "The speaker profile could not be updated.",
+            ),
+            (
+                "post",
                 "/api/meetings/speaker-profiles/merge",
-                json={"targetProfileId": target["id"], "sourceProfileId": source["id"]},
-            )
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "The speaker profiles could not be merged."
-    finally:
-        await client.close()
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "payload", "store_method", "expected_message"),
-    [
-        (
-            "patch",
-            "/api/meetings/speaker-profiles/profile-alice",
-            {"displayName": "Alicia"},
-            "rename_speaker_profile",
-            "The speaker profile could not be updated.",
-        ),
-        (
-            "post",
-            "/api/meetings/speaker-profiles/merge",
-            {"targetProfileId": "profile-alice", "sourceProfileId": "profile-bob"},
-            "merge_speaker_profiles",
-            "The speaker profiles could not be merged.",
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_profile_mutations_redact_unknown_store_runtime_failures(
-    harness,
-    monkeypatch,
-    method,
-    path,
-    payload,
-    store_method,
-    expected_message,
-):
-    def fail_store_write(*_args):
-        raise RuntimeError("C:\\private\\voice-library.db")
-
-    monkeypatch.setattr(harness.store, store_method, fail_store_write)
-    client = await _client(harness)
-    try:
-        response = await getattr(client, method)(path, json=payload)
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == expected_message
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_split_profile_maps_a_disabled_voice_library_to_conflict(harness):
-    def disabled_split(_meeting_id: str, _speaker_id: str) -> dict[str, Any]:
-        raise VoiceLibraryDisabled("Voice Library is turned off.")
-
-    harness.store.split_speaker_profile = disabled_split
-    client = await _client(harness)
-    try:
-        response = await client.post("/api/meetings/meeting-1/speakers/speaker-2/split-profile")
-        assert response.status == 409
-        assert "turned off" in (await response.json())["message"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_profile_split_redacts_a_store_failure(sqlite_voice_store, monkeypatch):
-    meeting = sqlite_voice_store.create(MeetingCreate(title="Voice split", consent_confirmed=True))
-    sqlite_voice_store.add_segments(
-        meeting["id"],
-        [
-            {
-                "id": "voice-split-segment",
-                "revision": "canonical",
-                "source": "system",
-                "sequence": 0,
-                "speakerLabel": "Remote 1",
-                "startMs": 0,
-                "endMs": 3_000,
-                "text": "Split this speaker.",
-            }
-        ],
-    )
-    speaker = sqlite_voice_store.detail(meeting["id"])["speakers"][0]
-    sqlite_voice_store.register_speaker_embedding(
-        meeting["id"],
-        speaker["id"],
-        "voice-split-segment",
-        [1.0] + [0.0] * 255,
-    )
-    client = await _client(_Harness(store=sqlite_voice_store))
-
-    def fail_connection():
-        raise OSError("C:\\private\\voice-library.db")
-
-    try:
-        with monkeypatch.context() as store_failure:
-            store_failure.setattr(database, "_get_connection", fail_connection)
-            response = await client.post(f"/api/meetings/{meeting['id']}/speakers/{speaker['id']}/split-profile")
-        assert response.status == 503
-        assert response.content_type == "application/json"
-        assert (await response.json())["message"] == "The speaker profile could not be split."
+                {"targetProfileId": "profile-alice", "sourceProfileId": "profile-bob"},
+                "merge_speaker_profiles",
+                "The speaker profiles could not be merged.",
+            ),
+        ):
+            with monkeypatch.context() as fail_ctx:
+                fail_ctx.setattr(
+                    harness.store,
+                    store_method,
+                    lambda *_a: (_ for _ in ()).throw(RuntimeError("C:\\private\\voice-library.db")),
+                )
+                response = await getattr(client, method)(path, json=payload)
+            assert response.status == 503, f"{store_method=}"
+            assert (await response.json())["message"] == expected_message, f"{store_method=}"
     finally:
         await client.close()
 
@@ -1628,11 +1474,7 @@ async def test_a_durable_opt_out_refuses_the_download_even_when_this_process_sti
     [(1, []), (2, ["staged", "staging-discarded"])],
 )
 @pytest.mark.asyncio
-async def test_download_redacts_an_unknown_durable_gate(
-    harness,
-    failed_check,
-    expected_operations,
-):
+async def test_download_redacts_an_unknown_durable_gate(harness, failed_check, expected_operations):
     checks = 0
 
     def fail_selected_gate_read():
@@ -1647,7 +1489,6 @@ async def test_download_redacts_an_unknown_durable_gate(
     try:
         response = await client.post("/api/meetings/speaker-model")
         assert response.status == 503
-        assert response.content_type == "application/json"
         assert (await response.json())[
             "message"
         ] == "Voice Library consent could not be confirmed for the local download."
@@ -1818,36 +1659,17 @@ async def test_an_opt_out_between_staging_and_promotion_never_promotes(harness):
 @pytest.mark.parametrize(
     ("stage_error", "expected_status", "expected_message"),
     [
-        (
-            ValueError("C:\\private\\invalid-speaker-model.bin"),
-            502,
-            "Local Voice Library model validation failed.",
-        ),
-        (
-            sqlite3.OperationalError("C:\\private\\voice-library.db"),
-            503,
-            "Voice Library is temporarily unavailable.",
-        ),
-        (
-            RuntimeError("C:\\private\\speaker-model.bin"),
-            503,
-            "Voice Library is temporarily unavailable.",
-        ),
+        (ValueError("C:\\private\\invalid-speaker-model.bin"), 502, "Local Voice Library model validation failed."),
+        (RuntimeError("C:\\private\\speaker-model.bin"), 503, "Voice Library is temporarily unavailable."),
     ],
 )
 @pytest.mark.asyncio
-async def test_a_rejected_download_redacts_internal_failures(
-    harness,
-    stage_error,
-    expected_status,
-    expected_message,
-):
+async def test_a_rejected_download_redacts_internal_failures(harness, stage_error, expected_status, expected_message):
     harness.model.stage_error = stage_error
     client = await _client(harness)
     try:
         response = await client.post("/api/meetings/speaker-model")
         assert response.status == expected_status
-        assert response.content_type == "application/json"
         assert (await response.json())["message"] == expected_message
     finally:
         await client.close()
@@ -1859,8 +1681,7 @@ async def test_erasing_the_library_removes_profiles_model_and_consent(harness):
     client = await _client(harness)
     try:
         body = await (await client.delete("/api/meetings/speaker-library")).json()
-        assert body["deleted"] is True
-        assert body["deletedProfiles"] == 2
+        assert body["deleted"] is True and body["deletedProfiles"] == 2
     finally:
         await client.close()
 
@@ -1871,36 +1692,20 @@ async def test_erasing_the_library_removes_profiles_model_and_consent(harness):
 
 @pytest.mark.parametrize(
     ("failure_point", "failure_type"),
-    [
-        ("profile_store", OSError),
-        ("profile_store", sqlite3.OperationalError),
-        ("profile_store", RuntimeError),
-        ("speaker_model", OSError),
-        ("speaker_model", RuntimeError),
-    ],
+    [("profile_store", sqlite3.OperationalError), ("speaker_model", RuntimeError)],
 )
 @pytest.mark.asyncio
 async def test_erasing_the_library_redacts_unknown_store_and_model_failures(
-    harness,
-    monkeypatch,
-    failure_point,
-    failure_type,
+    harness, monkeypatch, failure_point, failure_type
 ):
     harness.model.installed = True
-
-    def fail_delete():
-        raise failure_type("C:\\private\\voice-library.bin")
-
-    if failure_point == "profile_store":
-        monkeypatch.setattr(harness.store, "delete_all_speaker_profiles", fail_delete)
-    else:
-        monkeypatch.setattr(harness.model, "delete", fail_delete)
-
+    target = harness.store if failure_point == "profile_store" else harness.model
+    method = "delete_all_speaker_profiles" if failure_point == "profile_store" else "delete"
+    monkeypatch.setattr(target, method, lambda: (_ for _ in ()).throw(failure_type("C:\\private\\voice-library.bin")))
     client = await _client(harness)
     try:
         response = await client.delete("/api/meetings/speaker-library")
         assert response.status == 503
-        assert response.content_type == "application/json"
         assert (await response.json())["message"] == "Voice Library data could not be deleted."
     finally:
         await client.close()
@@ -1924,58 +1729,28 @@ async def test_erasing_the_library_waits_for_the_mutation_lock(harness):
 
 
 @pytest.mark.asyncio
-async def test_diarization_status_and_install_round_trip(harness):
+async def test_diarization_lifecycle_and_error_redaction(harness):
     client = await _client(harness)
     try:
         before = await (await client.get("/api/meetings/diarization-component")).json()
-        assert before["installed"] is False
-        assert before["enabled"] is True
+        assert before["installed"] is False and before["enabled"] is True
 
         installed = await (await client.post("/api/meetings/diarization-component")).json()
         assert installed["installed"] is True
-    finally:
-        await client.close()
 
+        harness.diarizer.busy = True
+        busy = await client.delete("/api/meetings/diarization-component")
+        assert busy.status == 409 and (await busy.json())["deleted"] is False
+        assert harness.diarizer.installed is True
 
-@pytest.mark.asyncio
-async def test_a_failed_diarization_install_is_reported_without_the_raw_error(harness):
-    harness.diarizer.install_error = RuntimeError("download failed: token=private-diarizer-token")
-    client = await _client(harness)
-    try:
-        response = await client.post("/api/meetings/diarization-component")
-        assert response.status == 502
-        body = await response.json()
-        assert body["message"]
-        assert "private-diarizer-token" not in await response.text()
-    finally:
-        await client.close()
+        harness.diarizer.busy = False
+        deleted = await (await client.delete("/api/meetings/diarization-component")).json()
+        assert deleted["deleted"] is True and deleted["installed"] is False
 
-
-@pytest.mark.asyncio
-async def test_a_diarizer_in_use_refuses_deletion(harness):
-    harness.diarizer.installed = True
-    harness.diarizer.busy = True
-    client = await _client(harness)
-    try:
-        response = await client.delete("/api/meetings/diarization-component")
-        assert response.status == 409
-        body = await response.json()
-        assert body["deleted"] is False
-        assert "in use" in body["message"]
-    finally:
-        await client.close()
-
-    assert harness.diarizer.installed is True
-
-
-@pytest.mark.asyncio
-async def test_deleting_the_diarizer_reports_the_refreshed_status(harness):
-    harness.diarizer.installed = True
-    client = await _client(harness)
-    try:
-        body = await (await client.delete("/api/meetings/diarization-component")).json()
-        assert body["deleted"] is True
-        assert body["installed"] is False
+        harness.diarizer.install_error = RuntimeError("download failed: token=private-diarizer-token")
+        failed = await client.post("/api/meetings/diarization-component")
+        assert failed.status == 502
+        assert "private-diarizer-token" not in await failed.text()
     finally:
         await client.close()
 

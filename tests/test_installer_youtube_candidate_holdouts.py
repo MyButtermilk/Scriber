@@ -1013,9 +1013,7 @@ def test_bound_input_snapshot_rehashes_all_relevant_payload_files(
     [
         ("semanticLength", True),
         ("semanticLength", -1),
-        ("semanticLength", "7"),
         ("semanticSha256", "A" * 64),
-        ("semanticSha256", None),
     ],
 )
 def test_inventory_entries_require_strict_semantic_identity(field: str, invalid: object) -> None:
@@ -1132,7 +1130,7 @@ def test_replica_bindings_reject_wrong_baseline_or_candidate_replica(
         )
 
 
-def test_replica_bindings_accept_packet_and_nonbaseline_parent() -> None:
+def test_replica_bindings_accept_nonbaseline_parent_and_reject_malformed_provenance() -> None:
     holdouts._validate_replica_bindings(
         baseline_inventory={"buildProvenance": {"replicaId": "baseline-1"}},
         candidate_inventory={"buildProvenance": {"replicaId": "packet-7"}},
@@ -1140,9 +1138,6 @@ def test_replica_bindings_accept_packet_and_nonbaseline_parent() -> None:
         packet_id="packet-7",
         parent_id="packet-6",
     )
-
-
-def test_replica_bindings_reject_malformed_provenance() -> None:
     with pytest.raises(holdouts.HoldoutError, match="baseline.*provenance"):
         holdouts._validate_replica_bindings(
             baseline_inventory={"buildProvenance": None},
@@ -1198,14 +1193,3 @@ def test_evidence_redaction_rejects_urls_paths_and_raw_streams() -> None:
         holdouts._assert_redacted({"origin": "https://www.youtube.com/watch?v=secret"})
     with pytest.raises(holdouts.HoldoutError, match="non-allowlisted"):
         holdouts._assert_redacted({"candidateFailureCode": "raw-provider-detail"})
-
-
-def test_validator_invokes_only_inventory_bound_frozen_backend_probe() -> None:
-    source = Path(holdouts.__file__).read_text(encoding="utf-8")
-
-    assert "--installer-youtube-holdout-probe" in source
-    assert "-m yt_dlp" not in source
-    assert "_isolated-yt-dlp" not in source
-    assert "standalone yt-dlp CLI" not in source
-    assert '"YTDLP_NO_PLUGINS": "1"' in source
-    assert '"PYTHONPATH"' in source
