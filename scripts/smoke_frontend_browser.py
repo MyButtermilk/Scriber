@@ -3421,9 +3421,14 @@ async def wait_for_fast_tab_ready(
   const bodyText = document.body ? document.body.innerText : '';
   const normalizedBodyText = bodyText.toLocaleLowerCase();
   const missing = expected.filter((item) => !normalizedBodyText.includes(String(item).toLocaleLowerCase()));
+  const visible = [...document.querySelectorAll('main [data-page-shell]')]
+    .filter(node => node.getClientRects().length).map(node => node.dataset.pageShell);
+  const inactive = [...document.querySelectorAll('main [data-route-active="false"]')];
   return {{
     ready: window.location.pathname === {json.dumps(route)}
       && document.readyState === 'complete'
+      && visible.length === 1 && visible[0] === {json.dumps(dict(PRIMARY_TAB_SHELLS)[route])}
+      && inactive.every(node => node.hidden && node.inert && !node.contains(document.activeElement))
       && missing.length === 0
       && !document.querySelector('[data-connection-state]')
       && !/Could not load|Failed to load|Please retry loading/.test(bodyText),
@@ -3431,7 +3436,9 @@ async def wait_for_fast_tab_ready(
     missing,
     mainTextLength: mainText.trim().length,
     bodyTextLength: bodyText.trim().length,
-    showingPageLoader: mainText.includes('Loading...'),
+    visible,
+    showingPageLoader: [...document.querySelectorAll('main [aria-label="Loading section"]')]
+      .some(node => node.getClientRects().length),
     bodyText: bodyText.slice(0, 500),
   }};
 }})()
@@ -9413,14 +9420,26 @@ async def exercise_command_palette(
 (() => {
   const dialog = document.querySelector('[role="dialog"]');
   const text = dialog ? dialog.innerText : '';
+  const navigation = [...(dialog?.querySelectorAll('[cmdk-item][data-value^="nav:"]') ?? [])];
+  const mismatchedIcons = navigation.filter(item => {
+    const palette = item.querySelector('svg');
+    const sidebar = document.querySelector(`aside a[data-page-accent="${item.dataset.pageAccent}"] svg`);
+    return !palette || !sidebar || palette.innerHTML !== sidebar.innerHTML ||
+      [palette, sidebar].some(icon => {
+        const {width, height} = icon.getBoundingClientRect();
+        return width !== 18 || height !== 18;
+      });
+  }).map(item => item.dataset.pageAccent);
   return {
     ok: !!dialog
+      && navigation.length > 0 && !mismatchedIcons.length
       && dialog.querySelector('[cmdk-input]') === document.activeElement
       && dialog.querySelector('[cmdk-item][aria-selected="true"]')?.dataset.value?.startsWith('nav:')
       && text.includes('Actions')
       && text.includes('Navigation')
       && text.includes('Start recording')
       && text.includes('Debug Console'),
+    mismatchedIcons,
     hasDialog: !!dialog,
     text: text.slice(0, 600)
   };
@@ -12244,6 +12263,7 @@ async def inspect_layouts(
         cohere_check = route == "/settings#setting-onnx"
         previous_settings = backend.settings
         podcast_case = fragment if path == "/podcasts" and fragment in {"rules", "library", "shelf", "resume"} else ""
+        backend.podcasts.large_shelf = podcast_case == "shelf"
         backend.cleanup_switch_fault = cleanup_check
         if cleanup_check:
             backend.settings["postProcessingEngine"] = "local"
@@ -12759,7 +12779,16 @@ async def inspect_layouts(
                   const oneStop=document.querySelectorAll('.podcast-subscription[tabindex="0"]').length===1;
                   if (!resume) {
                     const open=!toggle.offsetWidth || toggle.getAttribute('aria-expanded')==='true';
-                    return {ok:active.matches('.podcast-subscription:last-child') && oneStop && hit && open,hit,oneStop,open};
+                    const boxes = document.querySelectorAll(
+                      '.podcast-shelf, #subscription-list, .podcast-shelf-header, .podcast-overview button, ' +
+                      '.podcast-subscription, .podcast-subscription-copy, .podcast-subscription-copy [aria-label], ' +
+                      '.podcast-local-search, .podcast-local-filters, .podcast-identity, .podcast-automatic, ' +
+                      '.podcast-filters, .episode-filter, .podcast-show'
+                    );
+                    const clipped = [...boxes].filter(node => node.scrollWidth > node.clientWidth + 1)
+                      .map(node => node.className || node.id);
+                    return {ok:active.matches('.podcast-subscription:last-child') && oneStop && hit && open &&
+                      !clipped.length, hit, oneStop, open, clipped};
                   }
                   const title=document.querySelector('.podcast-player h3');
                   const clipped=title.scrollWidth>title.clientWidth;

@@ -1,5 +1,4 @@
-import { ArrowRight, ExternalLink, Eye, EyeOff, Globe, Key, Keyboard, Save } from "lucide-react";
-import type { NavIconComponent } from "@/components/icons/NavIcons";
+import { ArrowRight, ExternalLink, Eye, EyeOff, Globe, Key, Keyboard, Save, type LucideIcon } from "lucide-react";
 import { memo, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -166,7 +165,7 @@ type SettingGroup = {
   id?: string;
   title: string;
   description?: string;
-  icon?: NavIconComponent;
+  icon?: LucideIcon;
   children: ReactNode;
   className?: string;
 };

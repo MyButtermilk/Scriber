@@ -40,9 +40,9 @@ export function useTranscriptHistoryPanelState({
   defaultViewMode,
   debounceMs = 300,
 }: UseTranscriptHistoryPanelStateOptions) {
-  const [initialViewMode] = useState(() => readStoredViewMode(defaultViewMode));
-  const [viewMode, setViewMode] = useUrlQueryState<TranscriptHistoryViewMode>("view", initialViewMode, {
-    parse: (raw) => parseTranscriptHistoryViewMode(raw, initialViewMode),
+  const [viewMode, setViewMode] = useUrlQueryState<TranscriptHistoryViewMode>("view", defaultViewMode, {
+    // Another history tab can change the shared preference while this list is hidden.
+    parse: (raw) => parseTranscriptHistoryViewMode(raw, readStoredViewMode(defaultViewMode)),
   });
   const [searchValue, setSearchValue] = useUrlQueryState("q", "", {
     parse: (raw) => raw ?? "",

@@ -4,6 +4,9 @@ import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { activeMeetingQuery } from "@/lib/active-meeting-query";
 import { preloadRouteChunk } from "@/lib/route-preload";
+import { meetingHistoryOptions } from "@/components/meeting/meeting-helpers";
+import { podcastEpisodeOptions } from "@/hooks/use-podcast-episodes";
+import { isPodcastIdentifier, PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 
 const PRIMARY_HISTORY_TYPES = ["mic", "youtube", "file"] as const satisfies readonly TranscriptHistoryType[];
 
@@ -14,7 +17,18 @@ export function preloadRouteData(queryClient: QueryClient, href: string): void {
     return;
   }
   if (href === "/meetings") {
-    void queryClient.prefetchQuery(activeMeetingQuery(queryClient)).catch(() => undefined);
+    // The global pill already owns the compact status read. Only a cold
+    // library needs a first page. Avoid refetching every loaded page on hover.
+    if (!queryClient.getQueryData(meetingHistoryOptions.queryKey)) {
+      void queryClient.prefetchInfiniteQuery(meetingHistoryOptions);
+    }
+    return;
+  }
+  if (href === "/podcasts") {
+    // The sidebar badge has the library. Warm metadata only, never playback,
+    // episode visibility, directory search or an automation action.
+    const first = queryClient.getQueryData<PodcastLibrary>(PODCAST_LIBRARY_KEY)?.subscriptions?.[0]?.id;
+    if (isPodcastIdentifier(first)) void queryClient.prefetchQuery(podcastEpisodeOptions(first, 0, "all"));
     return;
   }
   const historyType: TranscriptHistoryType | null =

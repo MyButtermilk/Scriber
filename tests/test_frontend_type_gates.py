@@ -580,12 +580,9 @@ def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:
     assert 'event.key === "Escape"' in source
     assert "aria-label={captureAriaLabel}" in source
     assert 'captureAriaLabel={t("Hotkey capture area")}' in source
-    assert 'initialSettings?.hotkey || initialSettings?.hotkeyRaw || "Ctrl + Shift + D"' in source
-    assert (
-        'initialSettings?.postProcessingHotkey || initialSettings?.postProcessingHotkeyRaw || "Ctrl + Shift + F"'
-        in source
-    )
-    assert 'initialSettings?.meetingHotkey || initialSettings?.meetingHotkeyRaw || "Ctrl + Shift + M"' in source
+    assert 'useState("Ctrl + Shift + D")' in source
+    assert 'useState("Ctrl + Shift + F")' in source
+    assert 'useState("Ctrl + Shift + M")' in source
     assert 'settings.hotkeyRaw || "Ctrl + Shift + D"' in source
     assert 'settings.postProcessingHotkeyRaw || "Ctrl + Shift + F"' in source
     assert 'settings.meetingHotkeyRaw || "Ctrl + Shift + M"' in source

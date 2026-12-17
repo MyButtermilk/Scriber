@@ -47,7 +47,6 @@ import type {
   MeetingProcessingProgress,
   MeetingProfilesResponse,
   MeetingSummary,
-  MeetingsResponse,
   OutlookCalendarEventsResponse,
   OutlookCalendarStatus,
   OutlookCalendarSyncResponse,
@@ -63,6 +62,7 @@ import {
   isMeetingContentEvent,
   localCalendarDate,
   localCalendarDayWindow,
+  meetingHistoryOptions,
   removeMeetingQueriesAfterRouteCommit,
   type MeetingReprocessMode,
   type MeetingWorkspaceView,
@@ -177,19 +177,9 @@ export function useMeetingsState(selectedId: string) {
   // Capture owns the workspace. Defer the hidden library until it can
   // render, including a cold opening where the state is still unknown.
   const deferHistory = Boolean(selectedId && (detailQuery.isPending || capturing));
-  const meetingsQuery = useInfiniteQuery<MeetingsResponse, Error>({
-    queryKey: MEETING_HISTORY_QUERY_KEY,
-    queryFn: ({ pageParam, signal }) => {
-      const offset = typeof pageParam === "number" ? pageParam : 0;
-      return fetchJson(`/api/meetings?limit=100&offset=${offset}`, signal);
-    },
-    initialPageParam: 0,
+  const meetingsQuery = useInfiniteQuery({
+    ...meetingHistoryOptions,
     ...(deferHistory ? { enabled: false } : {}),
-    getNextPageParam: (lastPage) => {
-      const nextOffset = lastPage.offset + lastPage.items.length;
-      return nextOffset < lastPage.total && nextOffset > lastPage.offset ? nextOffset : undefined;
-    },
-    staleTime: 10_000,
   });
   const meetingImportsQuery = useQuery<MeetingImportsResponse>({
     queryKey: MEETING_IMPORTS_QUERY_KEY,

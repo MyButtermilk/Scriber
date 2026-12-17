@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import { useIsRouteActive } from "@/contexts/RouteActiveContext";
 import { Link } from "wouter";
 import { AudioLines, CalendarClock, Clock, Globe, Mic, Square } from "lucide-react";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
@@ -776,6 +777,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 });
 
 export default function LiveMic() {
+  const active = useIsRouteActive();
   const filters = useTranscriptHistoryPanelState({ defaultViewMode: "grid" });
   const { debouncedSearch, viewMode } = filters;
   const { cardProps, refreshHistory } = useTranscriptHistoryActions("mic", viewMode);
@@ -801,7 +803,8 @@ export default function LiveMic() {
       data-page-accent="voice"
       data-page-shell="live-mic"
     >
-      <LiveMicStage onSessionFinished={refreshHistory} />
+      {/* Only the history survives navigation. Rehydrate the current session on return. */}
+      {active && <LiveMicStage onSessionFinished={refreshHistory} />}
 
       <section className="live-mic-history mt-7 space-y-3 pb-2">
         <TranscriptHistoryPanel

@@ -10,8 +10,9 @@ import {
   PanelLeftOpen,
   Search,
   Terminal,
+  type LucideIcon,
 } from "lucide-react";
-import { MeetingsIcon, YouTubeIcon, type NavIconComponent } from "@/components/icons/NavIcons";
+import { MeetingsIcon, YouTubeIcon } from "@/components/icons/NavIcons";
 import { cn } from "@/lib/utils";
 import { SidebarSearch } from "@/components/ui/sidebar-search";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -52,7 +53,7 @@ interface AppLayoutProps {
 
 type NavigationItem = {
   href: string;
-  icon: NavIconComponent;
+  icon: LucideIcon;
   label: string;
 };
 
@@ -131,7 +132,7 @@ const Navigation = memo(function Navigation({
   function item({ href, icon: Icon, label }: NavigationItem, className?: string) {
     const active = currentPath === href || currentPath.startsWith(`${href}/`);
     const preload = () => {
-      void preloadRouteChunk(href);
+      void preloadRouteChunk(href)?.catch(() => undefined);
       preloadRouteData(queryClient, href);
     };
     return (
@@ -285,10 +286,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
   }, [reader]);
 
   useLayoutEffect(() => {
-    const container = scrollContainerRef.current;
-    if (container && (container.scrollTop !== 0 || container.scrollLeft !== 0)) {
-      container.scrollTo({ top: 0, left: 0, behavior: "auto" });
-    }
+    scrollContainerRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
   }, [currentKey]);
 
   return (

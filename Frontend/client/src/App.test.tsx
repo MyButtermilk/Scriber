@@ -1,5 +1,5 @@
 import { useEffect, type ReactNode } from "react";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
@@ -10,6 +10,8 @@ import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 const observed = vi.hoisted(() => ({
   handlers: new Set<(message: ScriberWebSocketMessage) => void>(),
   pageRenders: 0,
+  activeFileEffects: 0,
+  fileShortcut: vi.fn(),
   transportRenders: 0,
   checkNow: undefined as (() => Promise<boolean>) | undefined,
   fetch: vi.fn(),
@@ -100,10 +102,30 @@ vi.mock("@/pages/LiveMic", async () => {
   };
 });
 vi.mock("@/pages/Youtube", () => ({ default: () => null }));
-vi.mock("@/pages/FileTranscribe", () => ({ default: () => null }));
-vi.mock("@/pages/Meetings", () => ({ default: () => null }));
-vi.mock("@/pages/Settings", () => ({ default: () => null }));
-vi.mock("@/pages/Podcasts", () => ({ default: () => null }));
+vi.mock("@/pages/FileTranscribe", async () => {
+  const { useWorkspaceShortcut } = await import("@/hooks/use-workspace-shortcut");
+  const { useUrlQueryState } = await import("@/hooks/use-url-query-state");
+  return {
+    default: function FilePage() {
+      useWorkspaceShortcut("O", observed.fileShortcut);
+      const [query, setQuery] = useUrlQueryState("q", "", { syncDelayMs: 250 });
+      useEffect(() => {
+        observed.activeFileEffects++;
+        return () => {
+          observed.activeFileEffects--;
+        };
+      }, []);
+      return <input aria-label="File filter" value={query} onChange={(event) => setQuery(event.target.value)} />;
+    },
+  };
+});
+vi.mock("@/pages/Meetings", () => ({
+  default: ({ params }: { params?: { id?: string } }) => <div>Meeting {params?.id ?? "library"}</div>,
+}));
+vi.mock("@/pages/Settings", () => ({ default: () => <input aria-label="Credential" type="password" /> }));
+vi.mock("@/pages/Podcasts", () => ({ default: () => <div>Episode list</div> }));
+vi.mock("@/pages/TranscriptDetail", () => ({ default: () => <div>Reader</div> }));
+vi.mock("@/pages/not-found", () => ({ default: () => <div>Unknown route</div> }));
 
 function health(ready: boolean) {
   return new Response(JSON.stringify({ apiVersion: "1", ok: true, ready }));
@@ -135,6 +157,58 @@ afterEach(() => {
 function receive(message: ScriberWebSocketMessage) {
   act(() => observed.handlers.forEach((handler) => handler(message)));
 }
+
+async function visit(path: string) {
+  act(() => window.history.pushState(null, "", path));
+  await settle();
+}
+
+it("retains a list without background effects, shortcuts or filter writes to another route", async () => {
+  render(<App />);
+  await visit("/file");
+  const filter = screen.getByRole("textbox", { name: "File filter" });
+  fireEvent.change(filter, { target: { value: "private" } });
+  expect(observed.activeFileEffects).toBe(1);
+  await visit("/podcasts?subscription=abc");
+  expect(filter).toBeInTheDocument();
+  expect(filter).not.toBeVisible();
+  expect(filter.closest("[inert][hidden]")).not.toBeNull();
+  expect(screen.queryByRole("textbox", { name: "File filter" })).toBeNull();
+  expect(observed.activeFileEffects).toBe(0);
+  fireEvent.keyDown(window, { key: "o", ctrlKey: true });
+  expect(observed.fileShortcut).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(location.search).toBe("?subscription=abc");
+
+  await visit("/file?q=agenda");
+  expect(screen.getByRole("textbox")).toBe(filter);
+  expect(filter).toHaveValue("agenda");
+  expect(observed.activeFileEffects).toBe(1);
+  fireEvent.keyDown(window, { key: "o", ctrlKey: true });
+  expect(observed.fileShortcut).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText("Episode list")).toBeNull();
+  await visit("/transcript/one");
+  expect(filter).not.toBeInTheDocument();
+  expect(screen.getByText("Reader")).toBeVisible();
+});
+
+it("drops credential fields between visits and routes only valid meeting paths", async () => {
+  render(<App />);
+  await visit("/settings#settings-api-keys");
+  const credential = screen.getByLabelText("Credential");
+  fireEvent.change(credential, { target: { value: "unsaved" } });
+  await visit("/meetings/one");
+  expect(credential).not.toBeInTheDocument();
+  expect(screen.getByText("Meeting one")).toBeVisible();
+  await visit("/meetings/two");
+  expect(screen.getByText("Meeting two")).toBeVisible();
+  await visit("/meetings");
+  expect(screen.getByText("Meeting library")).toBeVisible();
+  await visit("/meetings/one/extra");
+  expect(screen.getByText("Unknown route")).toBeVisible();
+  await visit("/settings#settings-language");
+  expect(screen.getByLabelText("Credential")).toHaveValue("");
+});
 
 it("does not start the transport before the initial health response", async () => {
   let reply!: (response: Response) => void;

@@ -1,5 +1,14 @@
-import { AudioLines, BookOpenText, KeyRound, Languages, Mic, MonitorCog, Sparkles } from "lucide-react";
-import { MeetingsIcon, type NavIconComponent } from "@/components/icons/NavIcons";
+import {
+  AudioLines,
+  BookOpenText,
+  KeyRound,
+  Languages,
+  Mic,
+  MonitorCog,
+  Sparkles,
+  type LucideIcon,
+} from "lucide-react";
+import { MeetingsIcon } from "@/components/icons/NavIcons";
 import type { SettingsSectionKey } from "@/lib/settings-presentation";
 
 export const SETTINGS_SECTION_ICONS = {
@@ -11,4 +20,4 @@ export const SETTINGS_SECTION_ICONS = {
   apiKeys: KeyRound,
   language: Languages,
   updates: MonitorCog,
-} satisfies Record<SettingsSectionKey, NavIconComponent>;
+} satisfies Record<SettingsSectionKey, LucideIcon>;

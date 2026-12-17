@@ -17,33 +17,35 @@ const SubscriptionContents = memo(function SubscriptionContents({ item }: { item
   return (
     <>
       <PodcastCover title={item.title} id={item.id} hasArtwork={item.hasArtwork} version={item.artworkVersion} />
-      <span className="min-w-0 flex-1">
+      <span className="podcast-subscription-copy min-w-0 flex-1">
         <span className="line-clamp-2 text-sm font-semibold" title={item.title}>
           {item.title}
         </span>
-        <span className="mt-1 block text-ui-micro text-muted-foreground">
-          {item.unreadCount
-            ? t("{{count}} still open", { count: formatNumber(item.unreadCount) })
-            : item.completedCount === 1
-              ? t("1 transcript")
-              : item.completedCount > 1
-                ? t("{{count}} transcripts", { count: formatNumber(item.completedCount) })
-                : t("No transcripts yet")}
-          {!item.autoProcess && ` · ${t("Paused")}`}
+        <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-ui-micro text-muted-foreground">
+          <span>
+            {item.unreadCount
+              ? t("{{count}} still open", { count: formatNumber(item.unreadCount) })
+              : item.completedCount === 1
+                ? t("1 transcript")
+                : item.completedCount > 1
+                  ? t("{{count}} transcripts", { count: formatNumber(item.completedCount) })
+                  : t("No transcripts yet")}
+            {!item.autoProcess && ` · ${t("Paused")}`}
+          </span>
+          {item.newCount > 0 && (
+            <span
+              className="rounded-full bg-primary px-2 py-0.5 font-semibold tabular-nums text-primary-foreground"
+              aria-label={
+                item.newCount === 1
+                  ? t("1 new episode")
+                  : t("{{count}} new episodes", { count: formatNumber(item.newCount) })
+              }
+            >
+              {t("{{count}} new", { count: formatNumber(item.newCount) })}
+            </span>
+          )}
         </span>
       </span>
-      {item.newCount > 0 && (
-        <span
-          className="shrink-0 rounded-full bg-primary px-2 py-0.5 text-ui-micro font-semibold tabular-nums text-primary-foreground"
-          aria-label={
-            item.newCount === 1
-              ? t("1 new episode")
-              : t("{{count}} new episodes", { count: formatNumber(item.newCount) })
-          }
-        >
-          {t("{{count}} new", { count: formatNumber(item.newCount) })}
-        </span>
-      )}
     </>
   );
 });

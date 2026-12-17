@@ -36,6 +36,7 @@
 }
 .podcast-local-filters {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
 }
@@ -251,7 +252,7 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
   min-width: 0;
-  overflow-x: hidden;
+  overflow-wrap: anywhere;
 }
 
 .podcast-shelf > * {
@@ -266,6 +267,7 @@
 
 .podcast-shelf-header {
   min-height: 2rem;
+  flex-wrap: wrap;
 }
 
 .podcast-shelf-toggle {
@@ -282,7 +284,6 @@
   background: hsl(var(--foreground) / 0.045);
   padding: 0.25rem;
   min-width: 0;
-  overflow: hidden;
 }
 
 .podcast-overview button,
@@ -323,21 +324,16 @@
 }
 
 .podcast-subscription {
+  align-items: flex-start;
   width: 100%;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
-  overflow: hidden;
   --cover-inset: 0.5rem;
   padding: calc(var(--cover-inset) - 1px);
   border-radius: var(--radius-card);
   text-align: left;
   border: 1px solid transparent;
-}
-
-.podcast-subscription > span:nth-child(2) {
-  overflow: hidden;
-  overflow-wrap: anywhere;
 }
 
 .podcast-subscription + .podcast-subscription {
@@ -354,7 +350,7 @@
   background: var(--podcast-tint);
   border-color: hsl(var(--primary) / 0.25);
 }
-.podcast-subscription[aria-current] > span:nth-child(2) > span:first-child {
+.podcast-subscription[aria-current] .podcast-subscription-copy > span:first-child {
   color: hsl(var(--primary));
 }
 
@@ -399,6 +395,7 @@
 .podcast-show {
   container: show / inline-size;
   min-width: 0;
+  overflow-wrap: anywhere;
   padding-inline: clamp(1rem, 2vw, 1.5rem);
   background: hsl(var(--card));
   border: var(--podcast-border);
@@ -431,7 +428,6 @@
 }
 .podcast-automatic {
   margin-top: 0.5rem;
-  flex-wrap: wrap;
 }
 .podcast-automatic,
 .podcast-description {
@@ -440,7 +436,15 @@
 
 .podcast-automatic label {
   width: fit-content;
+  min-width: 0;
   cursor: pointer;
+}
+.podcast-automatic .podcast-rules-trigger,
+.podcast-filters > button,
+.episode-actions > * {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
 }
 .podcast-description summary,
 .episode-copy button {
@@ -477,7 +481,8 @@
 }
 .episode-filter {
   display: flex;
-  gap: 1.125rem;
+  flex-wrap: wrap;
+  gap: 0 1.125rem;
 }
 .episode-filter button {
   min-height: 2.875rem;
@@ -700,6 +705,7 @@
   #subscription-list {
     max-height: 48vh;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     scroll-padding-block: 0.25rem;
   }
   .podcast-overview {
@@ -743,7 +749,9 @@
     gap: 0.5rem;
   }
   .podcast-local-filters button {
-    flex: 1 0 auto;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
     padding-inline: 0.5rem;
   }
   .podcast-local-search kbd {
@@ -853,7 +861,7 @@
     display: none;
   }
   .episode-filter {
-    gap: 0.75rem;
+    column-gap: 0.75rem;
   }
   .episode-filter button {
     font-size: var(--font-size-ui-caption);

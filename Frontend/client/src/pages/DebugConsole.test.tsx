@@ -1,3 +1,4 @@
+import { Activity } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
@@ -114,6 +115,29 @@ function sample(line: number, level = "INFO") {
     context: { event: "console.test" },
   };
 }
+
+it("keeps a paused snapshot but closes the clear dialog across tab visits", async () => {
+  const consoleTab = (mode: "visible" | "hidden") => (
+    <LocaleProvider>
+      <Activity mode={mode}>
+        <DebugConsole />
+      </Activity>
+    </LocaleProvider>
+  );
+  const view = render(consoleTab("visible"));
+  await screen.findByText("Event 1199");
+  fireEvent.click(screen.getByRole("button", { name: "Log settings" }));
+  fireEvent.click(screen.getByLabelText("Toggle auto refresh"));
+  fireEvent.click(screen.getByRole("button", { name: "Clear logs" }));
+  await screen.findByRole("alertdialog");
+  vi.mocked(fetchWithTimeout).mockClear();
+  view.rerender(consoleTab("hidden"));
+  view.rerender(consoleTab("visible"));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(screen.getByLabelText("Toggle auto refresh")).not.toBeChecked();
+  expect(screen.getByText("Event 1199")).toBeVisible();
+  expect(fetchWithTimeout).not.toHaveBeenCalled();
+});
 
 it("keeps the expanded log detail on the right row when newer events arrive", async () => {
   const items = [sample(1), sample(2)];

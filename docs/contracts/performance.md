@@ -222,7 +222,9 @@ Already implemented and should not be regressed:
 - The global active-Meeting pill and idle preloader call
   `/api/meetings?limit=1`. `activeMeeting` is returned independently of the
   history page, so increasing that limit only transfers unused Meeting rows at
-  every startup and tab preload. The bar stops its timer while the matching detail
+  every startup and tab preload. Only explicit navigation intent for Meetings
+  warms the first page of a cold library, using its separate infinite query.
+  Avoid refetching previously paged history on hover. The bar stops its timer while the matching detail
   owns the controls. Both routes use one mutation key, including across route
   changes. Keep the speaker confirmation count visible while its panel is
   closed and mount the individual assignment controls only on demand.

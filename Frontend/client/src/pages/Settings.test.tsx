@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
-import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
+import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import { resetSharedMicrophoneState } from "@/lib/microphone-state";
 import { getAutostartStatus } from "@/lib/backend";
 import {
@@ -133,6 +133,30 @@ function mount(initial: SettingsSectionKey | null = "transcription") {
     },
   };
 }
+
+it("hydrates all fields synchronously from a shared settings response while devices are still pending", async () => {
+  await loadSettingsBootstrapResources().settings;
+  const view = mount();
+  expect(view.container.querySelector('[data-page-shell="settings"]')).toHaveAttribute("aria-busy", "false");
+  expect(view.container.textContent).toContain("Ctrl + Alt + X");
+  navigate("apiKeys");
+  expect(view.container.querySelector('[data-credential-id="OpenAI"]')).toHaveAccessibleName(/OpenAI.*\*+/);
+  expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/settings"))).toHaveLength(1);
+});
+
+it("does not enable stale drafts or restore an invalidated response over newer settings", async () => {
+  client.setQueryData(["/api/settings"], { hotkey: "Stale cache" });
+  let resolve!: (value: Response) => void;
+  settingsFetch.mockImplementationOnce(() => new Promise<Response>((done) => (resolve = done)));
+  const view = mount();
+  const shell = view.container.querySelector('[data-page-shell="settings"]')!;
+  expect(shell).toHaveAttribute("aria-busy", "true");
+  invalidateSettingsBootstrap();
+  await act(async () => resolve(Response.json({ hotkey: "Stale response" })));
+  await waitFor(() => expect(shell).toHaveAttribute("aria-busy", "false"));
+  expect(shell).toHaveTextContent("Ctrl + Alt + X");
+  expect(shell).not.toHaveTextContent("Stale");
+});
 
 it("shows persisted settings before slow devices and autostart, and keeps them after device failure", async () => {
   const view = mount();
@@ -319,6 +343,19 @@ it("merges focus refreshes, discards stale results and rolls back a failed micro
   expect(settingsPuts()).toEqual([{ micDevice: "default" }]);
   expect(picker).toHaveTextContent(cameraMic.label);
   expect(picker).toHaveAttribute("aria-expanded", "true");
+});
+
+it("uses the same decorative icon in each navigation item and its panel header", async () => {
+  await mountLoaded();
+  for (const [section, id] of Object.entries(SETTINGS_SECTION_IDS)) {
+    navigate(section as SettingsSectionKey);
+    const navIcon = document.querySelector(`[data-settings-nav-section="${section}"] svg`);
+    const headerIcon = document.querySelector(`#${id} .settings-intro > svg`);
+    expect(navIcon).toHaveAttribute("width", "18");
+    expect(navIcon).toHaveAttribute("aria-hidden", "true");
+    expect(headerIcon).toHaveAttribute("aria-hidden", "true");
+    expect(headerIcon?.innerHTML).toBe(navIcon?.innerHTML);
+  }
 });
 
 it("section nav scrolls only the app viewport, clamped to its range, so the layout frame never shifts", async () => {

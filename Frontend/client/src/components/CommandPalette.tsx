@@ -12,15 +12,7 @@ import {
   CommandShortcut,
   CommandSeparator,
 } from "@/components/ui/command";
-import {
-  Mic,
-  Square,
-  Settings,
-  FolderOpen,
-  CircleX,
-  Terminal,
-  Radio,
-} from "lucide-react";
+import { Mic, Square, Settings, FolderOpen, CircleX, Terminal, type LucideIcon, Radio } from "lucide-react";
 import { apiUrl } from "@/lib/backend";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
@@ -36,7 +28,7 @@ import { pageAccent, transcriptHome } from "@/lib/route-titles";
 import { foldSearchText } from "@/lib/transcript-content";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useI18n } from "@/i18n";
-import { MeetingsIcon, YouTubeIcon, type NavIconComponent } from "@/components/icons/NavIcons";
+import { MeetingsIcon, YouTubeIcon } from "@/components/icons/NavIcons";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -139,7 +131,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     return searchTokens.every((token) => haystack.includes(token));
   };
 
-  const navigationItems: Array<{ path: string; label: string; icon: NavIconComponent; keywords: string[] }> = [
+  const navigationItems: Array<{ path: string; label: string; icon: LucideIcon; keywords: string[] }> = [
     { path: "/", label: t("Live Mic"), icon: Mic, keywords: ["live mic", "home", "dictation", "diktat", "mikrofon"] },
     {
       path: meeting?.path ?? "/meetings",
