@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import datetime
 from unittest.mock import AsyncMock
 
@@ -80,7 +81,16 @@ async def test_detail_read_does_not_return_a_concurrently_deleted_transcript(
 
     def delete_before_worker_returns(transcript_id):
         result = read(transcript_id)
-        loop.call_soon_threadsafe(summary_controller._mark_transcript_deleted, transcript_id)
+        deleted = threading.Event()
+
+        def _mark() -> None:
+            try:
+                summary_controller._mark_transcript_deleted(transcript_id)
+            finally:
+                deleted.set()
+
+        loop.call_soon_threadsafe(_mark)
+        assert deleted.wait(timeout=2.0)
         return result
 
     monkeypatch.setattr(owner, name, delete_before_worker_returns)
