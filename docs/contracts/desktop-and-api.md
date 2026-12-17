@@ -232,7 +232,7 @@
   Preserve the UTF-16 BSTR length, repeated target checks, bounded COM
   cancellation, conservative unsupported-selection fallback, and terminal
   outcome after an uncertain write; never retry that write through paste.
-  In a Chromium browser or Electron host, `auto` uses
+  By default in a Chromium browser or Electron host, `auto` uses
   `runtime/windows_editor.py` to send printable UTF-16 units directly to the
   original `Chrome_WidgetWin_1`. Chromium can open the clipboard without a
   reader HWND on a worker thread. Keep anonymous reads blocked. Revalidate
@@ -248,8 +248,19 @@
   reread formats and keep the conservative delay. For bound dictation, always
   delay rendering, even with early restoration disabled. Verify the foreground
   before publication, immediately before dispatch and again when the reader
-  requests text. Reject unknown or foreign readers, other visible windows
-  and owner-destruction renders. A dispatched Ctrl+V alone is no receipt.
+  requests text. By default reject unknown or foreign readers. Always reject
+  other visible windows and owner-destruction renders. A dispatched Ctrl+V
+  alone is no receipt.
+  With the explicit per-user `SCRIBER_FAST_CLIPBOARD_PASTE=1` setting,
+  `auto` keeps native Office insertion first and uses one Ctrl+V for each
+  ready block in all other editors. In this mode both `auto` and `paste`
+  allow anonymous and hidden helper reads for up to 350 ms after dispatch
+  only with the original native focus, process generation and window intact.
+  A successful delayed render reports a handoff, not proof of editor content.
+  Begin restoration on the first read as soon as the clipboard is released.
+  Recheck the sequence under lock. Refuse to replace an incomplete snapshot,
+  including a bitmap without a saved DIB or DIBV5. Do not retry unconfirmed
+  writes with keystrokes or another paste.
   Clipboard-based injection paths, including the default Python
   paste path and Tauri `injectText`, must preserve a bounded snapshot of safe
   HGLOBAL-backed clipboard formats before setting transcript text. This includes

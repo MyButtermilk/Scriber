@@ -175,6 +175,7 @@ class RustAudioPrewarmManager:
         self._resolved_webcam_route: tuple[str, str] | None = None
         self._temporary_idle_prewarm = False
         self._paused_for_active_capture = False
+        self._meeting_capture_reserved = False
         self._paused_for_device_refresh = False
         self._device_refresh_generation = 0
         self._active_capture_attached = False
@@ -490,6 +491,11 @@ class RustAudioPrewarmManager:
                     if not recording_start and not Config.MIC_ALWAYS_ON:
                         self._pending_active_capture_resume_attempt_at = 0.0
                         return False
+            # A Meeting may have claimed the input while PortAudio resolved
+            # the route. Avoid opening a webcam just to close it again.
+            with self._lock:
+                if self._meeting_capture_reserved:
+                    return False
             shell_started = time.monotonic()
             response = self._shell_call(
                 "audioPrewarmStart", payload, timeout_seconds=LIVE_MIC_START_TIMEOUT_SECONDS if recording_start else 2.0
@@ -975,6 +981,7 @@ class RustAudioPrewarmManager:
             can_adopt = (
                 bool(Config.MIC_ALWAYS_ON)
                 and config_matches
+                and not self._meeting_capture_reserved
                 and not self._paused_for_device_refresh
                 and not self._route_restart_in_progress
                 and not self._pending_stop_prewarm_id
@@ -1052,6 +1059,26 @@ class RustAudioPrewarmManager:
             self._record_event_locked("detached_active_capture", "active_capture")
             return bool(self._prewarm_id)
 
+    def pause_for_meeting_capture(self) -> bool:
+        """Retire the idle client before a separate Meeting worker opens its mic."""
+        with self._lock:
+            if self._active_capture_attached:
+                return False
+            self._meeting_capture_reserved = True
+            self._paused_for_active_capture = True
+        self.pause_for_active_capture()
+        # A concurrent start may only learn its native ID after the pause.
+        # Its finally block signals after cleaning up that late producer.
+        return self._start_settled.wait(timeout=3.0) and self.capture_pause_settled
+
+    def release_meeting_capture(self) -> bool:
+        with self._lock:
+            if not self._meeting_capture_reserved:
+                return False
+            self._meeting_capture_reserved = False
+            self._paused_for_active_capture = False
+            return True
+
     def pause_for_active_capture(self) -> bool:
         with self._lock:
             # Settings can request another pause after native capture adopted
@@ -1071,7 +1098,7 @@ class RustAudioPrewarmManager:
     def finish_capture_without_prewarm(self) -> None:
         """Allow future route changes without starting another audio client."""
         with self._lock:
-            if not self._active_capture_attached:
+            if not self._active_capture_attached and not self._meeting_capture_reserved:
                 self._paused_for_active_capture = False
 
     def resume_after_active_capture(
@@ -1081,6 +1108,10 @@ class RustAudioPrewarmManager:
         prebuffer_ms: int | None = None,
     ) -> bool:
         with self._lock:
+            # A queued idle resume or a route update cannot override a
+            # Meeting's pause, including its device test and paused state.
+            if self._meeting_capture_reserved:
+                return False
             self._paused_for_active_capture = False
             self._active_capture_attached = False
             self._pending_adoption_prewarm_id = ""
@@ -1483,7 +1514,7 @@ class RustAudioPrewarmManager:
             self._temporary_idle_prewarm = False
             self._pending_adoption_prewarm_id = ""
             if reason in {"disabled", "settings_disabled", "shutdown"}:
-                self._paused_for_active_capture = False
+                self._paused_for_active_capture = self._meeting_capture_reserved
                 self._paused_for_device_refresh = False
                 self._active_capture_attached = False
             self._last_stop_at = time.monotonic()

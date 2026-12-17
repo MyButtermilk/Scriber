@@ -452,6 +452,9 @@ class Config:
     # Restore as soon as the intended Win32 consumer has read and released the
     # temporary clipboard; the delay above remains the unconfirmed-reader fallback.
     PASTE_ACKNOWLEDGED_RESTORE = os.getenv("SCRIBER_PASTE_ACKNOWLEDGED_RESTORE", "1") not in ("0", "false", "False")
+    # Per-user opt-in. Some browsers and WebView2 apps read through an
+    # anonymous worker. They cannot provide an authenticated reader HWND.
+    FAST_CLIPBOARD_PASTE = os.getenv("SCRIBER_FAST_CLIPBOARD_PASTE", "0") == "1"
 
     # Local providers map to None: they need no API key.
     SERVICE_API_KEY_MAP: ClassVar[dict[str, str | None]] = {

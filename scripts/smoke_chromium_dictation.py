@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -97,19 +98,32 @@ async def _probe_guarded_paste(cdp: CdpClient, target: DictationTarget) -> None:
         assert not lease.wait_for_handoff()
 
 
-async def _check_editor(cdp: CdpClient, pid: int, field: str) -> None:
+def _seed_clipboard() -> dict[int, bytes]:
+    # One opaque blue pixel in a 24-bit CF_DIB, including row padding.
+    dib = struct.pack("<IiiHHIIiiII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0) + b"\xff\0\0\0"
+    original = {13: "Earlier copy\0".encode("utf-16-le"), 8: dib}
+    snapshot = injector._ClipboardSnapshot(
+        [injector._ClipboardFormatSnapshot(fmt, data) for fmt, data in original.items()]
+    )
+    assert injector._windows_clipboard_restore_snapshot(snapshot)
+    return original
+
+
+async def _check_editor(cdp: CdpClient, pid: int, field: str, *, fast: bool) -> None:
     text = "Grüße aus Köln – 42 😀"
     if field == "chat":
         text = "Köln, Öl und Grüße aus Bayern. " * 4 + text
     if field != "single":
         text += "\r\nZweite Zeile"
-    expected = text.replace("\r\n", "\u2028")
+    expected = text.replace("\r\n", "\n" if fast else "\u2028")
+    injector.Config.FAST_CLIPBOARD_PASTE = fast
+    before = _seed_clipboard() if fast else {}
     guard = DictationInsertion(None)
     target = await _select(cdp, pid, field)
     assert target.focus_handle
     guard.bind_stop(target)
     markers: list[str] = []
-    await cdp.evaluate("window.firstEdit = window.lastEdit = 0")
+    await cdp.evaluate("window.firstEdit = window.lastEdit = window.pastes = 0")
     ready_ms = time.time_ns() / 1e6
     assert await injector.inject_text_once_async(
         text, target_guard=guard, injection_method="auto", on_injection_marker=markers.append
@@ -117,11 +131,21 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str) -> None:
     dispatch_ms = time.time_ns() / 1e6 - ready_ms
     assert markers == ["injection_target_validated", "paste_requested", "paste"]
     assert guard.delivered and guard.reason is None
+    if fast:
+        lease = injector._ACTIVE_CLIPBOARD_LEASE
+        assert lease and await asyncio.to_thread(lease.wait, 1)
+        assert lease.status == "fastPaste", lease.status
+        injector._clear_clipboard_snapshot_cache()
+        restored = injector._windows_clipboard_snapshot()
+        assert isinstance(restored, injector._ClipboardSnapshot)
+        formats = {item.format_id: item.data for item in restored.formats}
+        assert all(formats[fmt].startswith(data) for fmt, data in before.items())
+        print("Clipboard restored text and DIB after", round(time.time_ns() / 1e6 - ready_ms, 1), "ms")
     for _ in range(60):
         value = await cdp.evaluate(
             f"""(() => {{
               const el = document.getElementById('{field}');
-              return el.isContentEditable ? el.textContent : el.value;
+              return el.isContentEditable ? el.{"innerText" if fast else "textContent"} : el.value;
             }})()"""
         )
         if value.replace("\xa0", " ") == expected:
@@ -129,10 +153,11 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str) -> None:
         await asyncio.sleep(0.05)
     else:
         raise AssertionError(f"Native delivery did not replace the selection in {field}")
-    assert await cdp.evaluate("window.submits === 0 && window.pastes === 0")
+    assert await cdp.evaluate("window.submits === 0")
+    assert await cdp.evaluate("window.pastes") == int(fast)
     first, last = await cdp.evaluate("[window.firstEdit, window.lastEdit]")
     assert 0 < first <= last
-    print("Verified exact editor text without paste or submit:", field)
+    print("Verified exact editor text without submit:", field, "single paste" if fast else "direct")
     # Separate actual editor events from the Windows message acknowledgement.
     # Report timings without a brittle wall-clock threshold on shared runners.
     print(
@@ -169,8 +194,9 @@ async def main() -> None:
                    document.addEventListener('paste', () => window.pastes++);
                    document.addEventListener('keydown', e => { if(e.key === 'Enter') window.submits++; });"""
             )
-            for field in ("single", "multi", "chat"):
-                await _check_editor(cdp, browser.pid, field)
+            for fast in (False, True):
+                for field in ("single", "multi", "chat"):
+                    await _check_editor(cdp, browser.pid, field, fast=fast)
         finally:
             if cdp:
                 await cdp.close()

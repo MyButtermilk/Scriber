@@ -304,7 +304,7 @@ async def test_meeting_capture_watchdog_stops_visibly_on_disk_full(monkeypatch):
     controller._meeting_store = Store()
     controller._meeting_recorders = {"meeting-disk": Recorder()}
     controller._meeting_live_transcribers = {"meeting-disk": FakeLiveTranscriber()}
-    controller._resume_idle_mic_prewarm_after_capture = lambda: None
+    controller._resume_idle_mic_prewarm_after_meeting = lambda: None
     controller.broadcast = lambda payload: _append_event(events, payload)
     monkeypatch.setattr(web_api.asyncio, "sleep", no_wait)
 
@@ -411,7 +411,7 @@ async def test_meeting_capture_watchdog_fails_after_three_status_errors_and_rele
     controller._meeting_live_transcribers = {meeting_id: live}
     claim = _test_audio_claim(claim_kind, claim_id)
     controller._persistent_audio_claim = claim
-    controller._resume_idle_mic_prewarm_after_capture = lambda: prewarm_resumes.append(True)
+    controller._resume_idle_mic_prewarm_after_meeting = lambda: prewarm_resumes.append(True)
     controller.broadcast = lambda payload: _append_event(events, payload)
     monkeypatch.setattr(web_api.asyncio, "sleep", no_wait)
 
@@ -557,7 +557,7 @@ async def test_meeting_capture_watchdog_retains_every_claim_until_reader_join(
     controller._meeting_live_transcribers = {meeting_id: live}
     claim = _test_audio_claim(claim_kind, claim_id)
     controller._persistent_audio_claim = claim
-    controller._resume_idle_mic_prewarm_after_capture = lambda: None
+    controller._resume_idle_mic_prewarm_after_meeting = lambda: None
     controller.broadcast = lambda payload: _append_event(events, payload)
     monkeypatch.setattr(web_api.asyncio, "sleep", no_wait)
 
@@ -655,7 +655,7 @@ async def test_meeting_capture_watchdog_retains_claim_when_native_stop_is_unconf
     controller._meeting_live_transcribers = {meeting_id: live}
     claim = _test_audio_claim("meeting", meeting_id)
     controller._persistent_audio_claim = claim
-    controller._resume_idle_mic_prewarm_after_capture = lambda: prewarm_resumes.append(True)
+    controller._resume_idle_mic_prewarm_after_meeting = lambda: prewarm_resumes.append(True)
     controller.broadcast = lambda payload: _append_event(events, payload)
     monkeypatch.setattr(web_api.asyncio, "sleep", no_wait)
 
@@ -758,7 +758,7 @@ async def test_meeting_capture_watchdog_aborts_stale_status_failure_after_locked
     controller._meeting_live_transcribers = {}
     claim = _test_audio_claim("meeting", meeting_id)
     controller._persistent_audio_claim = claim
-    controller._resume_idle_mic_prewarm_after_capture = lambda: prewarm_resumes.append(True)
+    controller._resume_idle_mic_prewarm_after_meeting = lambda: prewarm_resumes.append(True)
 
     async def unexpected_broadcast(_payload):
         raise AssertionError("stale watchdog observation must not broadcast")
@@ -893,10 +893,10 @@ class FakeController:
     def stop_meeting_capture_watchdog(self, meeting_id):
         self.capture_watchdogs.pop(meeting_id, None)
 
-    async def _pause_idle_mic_prewarm_for_capture(self):
+    async def _pause_idle_mic_prewarm_for_meeting(self):
         self.prewarm_paused = True
 
-    def _resume_idle_mic_prewarm_after_capture(self):
+    def _resume_idle_mic_prewarm_after_meeting(self):
         self.prewarm_paused = False
 
     async def start_meeting_live_transcription(self, meeting, **_kwargs):
@@ -1165,7 +1165,7 @@ async def test_meeting_lease_loss_stops_native_and_persists_before_admission_rel
         _meeting_live_transcribers={},
         stop_meeting_capture_watchdog=lambda _meeting_id: timeline.append("watchdog_stop"),
         clear_meeting_audio_level_state=lambda _meeting_id: None,
-        _resume_idle_mic_prewarm_after_capture=lambda: timeline.append("prewarm_resume"),
+        _resume_idle_mic_prewarm_after_meeting=lambda: timeline.append("prewarm_resume"),
         broadcast=broadcast,
     )
     recorder = Recorder()
@@ -1254,7 +1254,7 @@ async def test_meeting_lease_loss_retains_admission_when_native_stop_is_unconfir
         _meeting_live_transcribers={},
         stop_meeting_capture_watchdog=lambda _meeting_id: None,
         clear_meeting_audio_level_state=lambda _meeting_id: None,
-        _resume_idle_mic_prewarm_after_capture=lambda: None,
+        _resume_idle_mic_prewarm_after_meeting=lambda: None,
         broadcast=broadcast,
     )
     recorder = Recorder()
@@ -2732,11 +2732,13 @@ def _audio_race_controller(monkeypatch, tmp_path):
     controller._start_mic_watchdog = lambda: None
     controller.start_meeting_capture_watchdog = lambda *_args, **_kwargs: None
     controller._resume_idle_mic_prewarm_after_capture = lambda: None
+    controller._resume_idle_mic_prewarm_after_meeting = lambda: None
 
     async def pause_prewarm():
         return None
 
     controller._pause_idle_mic_prewarm_for_capture = pause_prewarm
+    controller._pause_idle_mic_prewarm_for_meeting = pause_prewarm
 
     async def broadcast(_payload):
         return None
@@ -4092,7 +4094,7 @@ async def test_meeting_start_cancellation_releases_every_owned_stage(monkeypatch
             async_entered.set()
             await async_release.wait()
 
-        controller._pause_idle_mic_prewarm_for_capture = pause_at_boundary
+        controller._pause_idle_mic_prewarm_for_meeting = pause_at_boundary
 
     if cancel_stage == "live_start":
 
@@ -4210,7 +4212,7 @@ async def test_repeated_start_cancellation_waits_for_admission_release(monkeypat
         await finish_release.wait()
         return await original_release(changed_controller, claim)
 
-    controller._pause_idle_mic_prewarm_for_capture = pause_at_boundary
+    controller._pause_idle_mic_prewarm_for_meeting = pause_at_boundary
     monkeypatch.setattr(web_api, "_release_persistent_audio", gated_release)
     app = web_api.create_app(controller)
     handler = _route_handler(app, "POST", "/api/meetings")

@@ -434,6 +434,50 @@ def test_outsiders_early_reads_and_destroy_never_receive_the_delayed_format(desk
     api.SetClipboardData.assert_called_once_with(13, 7)
 
 
+@pytest.mark.parametrize("reader, pid", [(None, 0), (999, 9999), (123, 321)])
+def test_opted_in_fast_paste_releases_one_block_and_restores_without_fallback_delay(desktop, monkeypatch, reader, pid):
+    desktop.target = replace(TARGET, focus_handle=101)
+    desktop.guard = DictationInsertion(desktop.target)
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", True)
+    desktop.user32.GetOpenClipboardWindow.return_value = reader
+    desktop.user32.IsWindowVisible.return_value = pid != 9999
+
+    def dispatch(count, *_):
+        lease = injector._ACTIVE_CLIPBOARD_LEASE
+        assert lease._render(desktop.user32, desktop.kernel32, lambda _: 7, reader, pid)
+        assert not lease._render(desktop.user32, desktop.kernel32, lambda _: 7, reader, pid)
+        return count
+
+    desktop.user32.SendInput.side_effect = dispatch
+    assert desktop.inject()
+    desktop.user32.SendInput.assert_called_once()
+    desktop.user32.SetClipboardData.assert_called_once_with(13, 7)
+    assert injector._ACTIVE_CLIPBOARD_LEASE._restore_due()
+
+
+@pytest.mark.parametrize("case", ["no_focus", "early", "expired", "revoked", "focus", "foreign", "cancelled"])
+def test_fast_paste_remains_bound_to_the_accepted_stop(desktop, monkeypatch, case):
+    clock = SimpleNamespace(now=1.0)
+    monkeypatch.setattr(clipboard, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    desktop.target = replace(TARGET, focus_handle=None if case == "no_focus" else 123)
+    guard = DictationInsertion(desktop.target, is_revoked=lambda: case == "revoked")
+    lease = WindowsClipboardLease(
+        "test", [], target_process_id=321, restore_delay_ms=1500, dictation=guard, fast_paste=True
+    )
+    if case != "early":
+        lease.arm_for_paste()
+    if case == "expired":
+        clock.now += 0.4
+    elif case == "focus":
+        desktop.target = replace(desktop.target, focus_handle=987)
+    elif case == "cancelled":
+        lease.finish(dispatched=False)
+    reader, pid = (777, 999) if case == "foreign" else (None, 0)
+    desktop.user32.GetOpenClipboardWindow.return_value = reader
+    assert not lease._render(desktop.user32, desktop.kernel32, lambda _: 7, reader, pid)
+    desktop.user32.SetClipboardData.assert_not_called()
+
+
 class _FakeWin32ClipboardEnv:
     """Deterministic Win32 clipboard + message-queue double for host lifecycle tests."""
 
@@ -749,6 +793,43 @@ def test_persistent_host_serializes_concurrent_leases_and_recovers_from_creation
         t.join(1.0)
         assert env.register_calls == 2  # 1 failed creation + 1 recovered host
         assert len(set(env.host_thread_ids)) == 1
+    finally:
+        clipboard._reset_clipboard_lease_host()
+
+
+@pytest.mark.parametrize("user_copy", [True, False])
+def test_fast_paste_waits_for_release_and_restores_image_and_text_unless_replaced(monkeypatch, user_copy):
+    env = _FakeWin32ClipboardEnv()
+    target = replace(TARGET, focus_handle=123)
+    monkeypatch.setattr(native, "capture_dictation_target", lambda: target)
+    monkeypatch.setattr(clipboard.sys, "platform", "win32")
+    monkeypatch.setattr(clipboard, "_get_win32_clipboard_apis", env.apis)
+    monkeypatch.setattr(clipboard.ctypes, "byref", lambda obj: SimpleNamespace(_obj=obj))
+    original = {13: b"old text", 8: b"dib", 17: b"dib5", 0xC123: b"png"}
+    try:
+        lease = WindowsClipboardLease(
+            "dictated",
+            list(original.items()),
+            target_process_id=321,
+            restore_delay_ms=1500,
+            expected_sequence=env.sequence,
+            dictation=DictationInsertion(target),
+            fast_paste=True,
+        )
+        assert lease.publish()
+        assert lease.arm_dictation_paste()
+        lease.finish(dispatched=True)
+        env.open_hwnd = 0  # OpenClipboard(NULL) still holds the clipboard lock.
+        env.user32.PostMessageW(lease._hwnd, clipboard._WM_RENDERFORMAT, clipboard._CF_UNICODETEXT, 0)
+        assert lease.wait_for_handoff()
+        assert env.formats[13] == "dictated\0".encode("utf-16-le")
+        if user_copy:
+            env.sequence += 1
+            env.formats = {13: b"new copy"}
+        env.open_hwnd = None
+        assert lease.wait(0.25)
+        assert env.formats == ({13: b"new copy"} if user_copy else original)
+        assert lease.status == ("clipboardChanged" if user_copy else "fastPaste")
     finally:
         clipboard._reset_clipboard_lease_host()
 

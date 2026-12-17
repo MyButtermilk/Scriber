@@ -63,6 +63,7 @@ def editor(monkeypatch):
     monkeypatch.setattr(windows_editor.sys, "platform", "win32")
     monkeypatch.setattr(dictation_target, "capture_dictation_target", lambda: state.target)
     monkeypatch.setattr(injector.Config, "DISABLE_TEXT_INJECTION", False)
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", False)
     monkeypatch.setattr(injector, "HAS_GUI", True)
     monkeypatch.setattr(injector, "try_insert_office_text", state.office)
     monkeypatch.setattr(injector, "_paste_text", state.paste)
@@ -114,6 +115,23 @@ def test_native_office_insertion_is_still_first(editor):
     assert editor.inject()
     editor.paste.assert_not_called()
     editor.api.GetClassNameW.assert_not_called()
+
+
+@pytest.mark.parametrize("root_class", ["Chrome_WidgetWin_1", "WinUIDesktopWin32WindowClass", "Other"])
+@pytest.mark.parametrize("delivered", [True, False])
+def test_fast_paste_sends_one_block_and_never_retypes_an_uncertain_paste(editor, monkeypatch, root_class, delivered):
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", True)
+    editor.guard = DictationInsertion(replace(TARGET, focus_handle=editor.focus))
+    editor.target = editor.guard.target
+    editor.root_class = root_class
+    editor.paste.return_value = delivered
+    text = "Köln – Grüße 😀\r\nZweite Zeile"
+    assert editor.inject(text) is delivered
+    editor.paste.assert_called_once()
+    assert editor.paste.call_args.args == (text,)
+    assert editor.paste.call_args.kwargs["target_guard"] is editor.guard
+    editor.api.SendMessageTimeoutW.assert_not_called()
+    assert editor.guard.reason == (None if delivered else "insertion_unconfirmed")
 
 
 def test_control_characters_cannot_become_commands(editor):

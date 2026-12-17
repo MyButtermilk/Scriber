@@ -41,6 +41,45 @@ def meeting_watchdog(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_device_test_rejects_unconfirmed_mic_release_before_opening_meeting_audio(meeting_watchdog, monkeypatch):
+    controller, manager, shell = meeting_watchdog
+    controller._mic_post_recording_prewarm_handle = None
+    controller._meeting_device_test_active = False
+    controller._persistent_audio_claim = None
+    controller._meeting_capture_ownerships.clear()
+    controller._resume_idle_mic_prewarm_after_capture = Mock()
+    shell.return_value = {"success": True, "payload": {"stopped": False}}
+    native = Mock()
+
+    def release_audio(*_args):
+        assert controller._meeting_device_test_active
+        controller._resume_idle_mic_prewarm_after_capture.assert_not_called()
+
+    release = AsyncMock(side_effect=release_audio)
+    monkeypatch.setattr(web_api, "shell_ipc_available", lambda: True)
+    monkeypatch.setattr(web_api, "call_shell_ipc", native)
+    monkeypatch.setattr(web_api, "_active_meeting_audio_conflict", AsyncMock(return_value=None))
+    monkeypatch.setattr(web_api, "_claim_persistent_audio", AsyncMock())
+    monkeypatch.setattr(web_api, "_release_persistent_audio", release)
+
+    outcome = await controller.run_meeting_device_test(Mock())
+    assert outcome.status == 503
+    assert "microphone" in outcome.payload["message"]
+    native.assert_not_called()
+    assert not controller._meeting_device_test_active
+    assert manager.diagnostic_snapshot()["stopPending"]
+    release.assert_awaited_once()
+    controller._resume_idle_mic_prewarm_after_capture.assert_called_once()
+    shell.return_value = {"success": True, "payload": {"stopped": True, "prewarmId": "new-idle"}}
+    assert manager.ensure_healthy()
+    assert [call.args[0] for call in shell.call_args_list] == [
+        "audioPrewarmStop",
+        "audioPrewarmStop",
+        "audioPrewarmStart",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_meeting_skips_idle_health_checks_and_snapshots_until_prewarm_resumes(meeting_watchdog):
     controller, manager, shell = meeting_watchdog
     manager.pause_for_active_capture()

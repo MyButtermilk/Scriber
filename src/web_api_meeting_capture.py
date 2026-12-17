@@ -247,20 +247,26 @@ class _WebApiMeetingCaptureMixin:
                 probe = None
                 return levels
 
+        async def release_test_input() -> None:
+            nonlocal prewarm_paused
+            # Loss handling and normal cleanup can both finish the same test.
+            # Retire its reservation once, before admitting another owner.
+            async with admission_lock:
+                if prewarm_paused:
+                    self._meeting_device_test_active = False
+                    self._resume_idle_mic_prewarm_after_meeting()
+                    prewarm_paused = False
+
         async def settle_device_test_after_loss(
             _claim: AudioAdmissionClaim,
             _reason: str,
         ) -> None:
-            nonlocal loss_requested, prewarm_paused
+            nonlocal loss_requested
             loss_requested = True
             await native_start_settled.wait()
             await stop_native_capture(reason="audioAdmissionLost")
             await stop_probe()
-            async with admission_lock:
-                self._meeting_device_test_active = False
-            if prewarm_paused:
-                self._resume_idle_mic_prewarm_after_capture()
-                prewarm_paused = False
+            await release_test_input()
 
         async with admission_lock:
             if (
@@ -303,8 +309,8 @@ class _WebApiMeetingCaptureMixin:
             self._meeting_device_test_active = True
 
         try:
-            await self._pause_idle_mic_prewarm_for_capture()
             prewarm_paused = True
+            await self._pause_idle_mic_prewarm_for_meeting()
             if loss_requested:
                 raise RuntimeError("Native-audio admission was lost before device-test start")
             response, pending_cancel = await await_with_delayed_cancellation(
@@ -401,6 +407,8 @@ class _WebApiMeetingCaptureMixin:
                     "audioSentToProvider": False,
                 },
             )
+        except _MeetingCaptureSetupError as exc:
+            return MeetingReadinessOutcome(status=exc.status, payload={"message": exc.message})
         except TypeError, ValueError:
             return MeetingReadinessOutcome(
                 status=400,
@@ -415,7 +423,7 @@ class _WebApiMeetingCaptureMixin:
         finally:
 
             async def settle_device_test_cleanup() -> None:
-                nonlocal tone_task, prewarm_paused
+                nonlocal tone_task
                 native_start_settled.set()
                 if tone_task is not None and not tone_task.done():
                     tone_task.cancel()
@@ -429,12 +437,10 @@ class _WebApiMeetingCaptureMixin:
                         _wa().logger.debug("Meeting device-test cleanup failed: {}", type(exc).__name__)
                 await stop_probe()
                 if native_capture_released:
-                    async with admission_lock:
-                        self._meeting_device_test_active = False
-                    await _wa()._release_persistent_audio(self, device_test_claim)
-                    if prewarm_paused:
-                        self._resume_idle_mic_prewarm_after_capture()
-                        prewarm_paused = False
+                    try:
+                        await _wa()._release_persistent_audio(self, device_test_claim)
+                    finally:
+                        await release_test_input()
                 else:
                     _wa().logger.error("Meeting device test retained native-audio ownership after unconfirmed stop")
 
@@ -709,7 +715,8 @@ class _WebApiMeetingCaptureMixin:
                 ipc_payload = command.native_payload(meeting_id=str(meeting["id"]))
                 async with ownership.setup_lock:
                     ownership.check_admission("before Meeting capture started")
-                    await self._pause_idle_mic_prewarm_for_capture()
+                    await self._pause_idle_mic_prewarm_for_meeting()
+                    ownership.check_admission("after releasing the idle microphone")
                     response, native_payload, pending_cancel = await ownership.request_native_capture(
                         "audioMeetingStart", ipc_payload
                     )

@@ -25,11 +25,13 @@
   empty sessions stay quiet.
   See [desktop insertion](desktop-and-api.md) and
   [the simulated handoff tests](../../tests/test_dictation_target.py).
-- In automatic mode, a [Chromium editor](../../src/runtime/windows_editor.py)
+- In the default automatic mode, a [Chromium editor](../../src/runtime/windows_editor.py)
   receives text directly through its verified host. An interrupted write
   must stop even if the same window later regains focus. Keep the
   [browser cases](../../tests/test_chromium_text_insert.py) separate from the
-  [real editor smoke](../../scripts/smoke_chromium_dictation.py).
+  [real editor smoke](../../scripts/smoke_chromium_dictation.py). The per-user
+  fast clipboard option described in [desktop insertion](desktop-and-api.md)
+  uses a single guarded paste instead, including for embedded WebViews.
 - A delete in progress or a committed deletion revokes outstanding handoffs,
   including delayed clipboard reads and queued Office insertion. For deferred
   text, allow the pipeline runner up to one second after provider stop to
@@ -68,6 +70,14 @@
   buffering. Identify cameras from DeviceMonitor's available favorite, selected
   input and default in that order, and check the resolved PortAudio label too.
   Never change the saved preference or audio route.
+- Meeting capture and the explicit device test use a separate shared-mode
+  microphone client. Reserve the input before opening it, wait for an in-flight
+  idle start to settle and require a confirmed stop of any idle producer.
+  Refuse the new capture if release remains uncertain. Delayed idle resumes,
+  device refreshes and Settings changes must respect the reservation through
+  pause and reconnect. Resume the configured idle policy only after the
+  Meeting owner releases capture. The device list itself must stay passive.
+  Check camera and audio continuity in the conference client on real hardware.
 - Persisted `SCRIBER_MIC_ALWAYS_ON=1` prewarm starts only after DeviceMonitor's
   initial PortAudio refresh callback has completed. Startup keeps a bounded
   fallback when initial device discovery cannot finish; do not reintroduce a

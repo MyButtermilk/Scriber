@@ -883,7 +883,9 @@ class _WebApiDevicePrewarmMixin:
 
     def _idle_prewarm_paused_for_meeting(self) -> bool:
         # A pause flag can outlive a cancelled resume.
-        return getattr(self._mic_prewarm, "capture_pause_settled", False) is True and self._owns_local_meeting_capture()
+        return getattr(self._mic_prewarm, "capture_pause_settled", False) is True and (
+            self._owns_local_meeting_capture() or getattr(self, "_meeting_device_test_active", False)
+        )
 
     async def _run_mic_watchdog_check(self) -> None:
         if self._is_stopping:
@@ -945,6 +947,19 @@ class _WebApiDevicePrewarmMixin:
 
         if _wa().Config.MIC_ALWAYS_ON:
             await asyncio.to_thread(self._mic_prewarm.resume_after_active_capture)
+
+    async def _pause_idle_mic_prewarm_for_meeting(self) -> None:
+        self._cancel_post_recording_mic_prewarm_timer()
+        if not await to_thread_cancellation_barrier(self._mic_prewarm.pause_for_meeting_capture):
+            raise _MeetingCaptureSetupError(
+                status=503,
+                code="meeting_prewarm_stop_unconfirmed",
+                message="The microphone is still in use by Live Mic. Please retry the meeting in a moment.",
+            )
+
+    def _resume_idle_mic_prewarm_after_meeting(self) -> None:
+        if self._mic_prewarm.release_meeting_capture():
+            self._resume_idle_mic_prewarm_after_capture()
 
     async def _pause_idle_mic_prewarm_for_capture(self) -> bool:
         self._cancel_post_recording_mic_prewarm_timer()

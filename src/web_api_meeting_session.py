@@ -154,7 +154,8 @@ class _WebApiMeetingSessionMixin:
             async with ownership.setup_lock:
                 ownership.check_admission(f"before {stage}")
                 if not paused:
-                    await self._pause_idle_mic_prewarm_for_capture()
+                    await self._pause_idle_mic_prewarm_for_meeting()
+                    ownership.check_admission(f"after releasing the idle microphone for {stage}")
                 response, native, pending_cancel = await ownership.request_native_capture(
                     "audioMeetingResume", _meeting_resume_payload(meeting_id, current, metadata, paused=paused)
                 )
@@ -497,7 +498,7 @@ class _WebApiMeetingSessionMixin:
                 self, lambda: _wa()._release_persistent_audio(self, meeting_claim)
             )
             registry.pop(meeting_id, None)
-            self._resume_idle_mic_prewarm_after_capture()
+            self._resume_idle_mic_prewarm_after_meeting()
 
         if recorder_stop_failure is not None:
             assert failed is not None

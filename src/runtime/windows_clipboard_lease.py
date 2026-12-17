@@ -1,10 +1,10 @@
 """A bounded Windows clipboard lease with a target-consumption receipt.
 
-The message-only owner renders Unicode text on demand. Only a render request
-from the intended process after paste dispatch permits early restoration, and
-restoration acquires the clipboard before checking ownership and sequence.
-Unknown readers retain the conservative fallback delay. No text or window
-identity is logged, and the temporary text is excluded from Windows history.
+The message-only owner renders Unicode text on demand. By default, dictation
+requires an identified consumer. Fast paste explicitly allows windowless
+and background helper reads briefly while the original editor has focus.
+Restore checks ownership and sequence under lock. No text or window identity
+is logged, and temporary text is excluded from Windows history.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ _INFINITE = 0xFFFFFFFF
 _CF_UNICODETEXT = 13
 _SINGLE_READ_CONTROL_CLASSES = {"edit"}
 _HANDOFF_GRACE_SECONDS = 0.1
+_FAST_PASTE_WINDOW_SECONDS = 0.35
 
 _WIN32_LOCK = threading.Lock()
 _WIN32_APIS: tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]] | None = None
@@ -374,6 +375,7 @@ class WindowsClipboardLease:
         restore_delay_ms: int,
         expected_sequence: int | None = None,
         dictation: DictationInsertion | None = None,
+        fast_paste: bool = False,
         early_restore: bool = True,
         on_restored: Callable[[int], None] | None = None,
     ) -> None:
@@ -381,11 +383,15 @@ class WindowsClipboardLease:
         self._snapshot = tuple(snapshot)
         self._target_process_id = target_process_id
         self._dictation = dictation
+        self._fast_paste = bool(fast_paste and dictation and dictation.target and dictation.target.focus_handle)
+        self._reader_kind = "none"
         self._early_restore = early_restore
         self._on_restored = on_restored
         self._handoff = threading.Event()
         self._delivered = False
         self._restore_delay = max(0, restore_delay_ms) / 1000
+        if self._fast_paste:
+            self._restore_delay = min(self._restore_delay, _FAST_PASTE_WINDOW_SECONDS)
         self._expected_initial_sequence = expected_sequence
         self._ready = threading.Event()
         self._finished = threading.Event()
@@ -453,13 +459,16 @@ class WindowsClipboardLease:
             # only the existing handoff budget for its first verified read.
             delay = _HANDOFF_GRACE_SECONDS
         self._restore_at = time.perf_counter() + delay
+        if self._fast_paste and self._dispatch_at is not None:
+            self._restore_at = min(self._restore_at, self._dispatch_at + _FAST_PASTE_WINDOW_SECONDS)
         self._wake_host()
 
     def _restore_due(self) -> bool:
         # With a zero delay, restore as soon as the reader releases the
         # clipboard, including when it read synchronously before finish().
         return self._restore_at is not None and (
-            (self._delivered and not self._restore_delay) or time.perf_counter() >= self._restore_at
+            (self._delivered and (self._fast_paste or not self._restore_delay))
+            or time.perf_counter() >= self._restore_at
         )
 
     def wait(self, timeout: float) -> bool:
@@ -478,13 +487,12 @@ class WindowsClipboardLease:
             return True
         if self._dispatch_at is None or self._cancelled.is_set() or guard.target is None or self._restore_due():
             return False
-        root = user32.GetAncestor(reader, 2) if reader and reader_pid == guard.target.process_id else None  # GA_ROOT
+        root = user32.GetAncestor(reader, 2) if reader and reader_pid else None  # GA_ROOT
         # Some editors use an invisible clipboard helper in the same process.
         # Never service a second visible top-level window of that application.
+        hidden = bool(root and not user32.IsWindowVisible(root))
         intended_reader = bool(
-            root
-            and (root == guard.target.window_handle or not user32.IsWindowVisible(root))
-            and user32.GetOpenClipboardWindow() == reader
+            root and reader_pid == guard.target.process_id and (root == guard.target.window_handle or hidden)
         )
         # A background probe alone cannot revoke a valid paste. But a real
         # focus change observed during any read seals this session immediately.
@@ -494,7 +502,22 @@ class WindowsClipboardLease:
             self._wake_host()
             return False
         # Native foreground queries can outlast the caller's handoff wait.
-        return intended_reader and not self._cancelled.is_set() and not self._restore_due()
+        if self._cancelled.is_set() or self._restore_due() or user32.GetOpenClipboardWindow() != reader:
+            return False
+        if intended_reader:
+            self._reader_kind = "target"
+            return True
+        # Chromium calls OpenClipboard(NULL). Embedded WebViews may instead
+        # use an invisible broker from another process. Neither read proves
+        # identity. Only the opted-in, focus-bound path permits these reads.
+        if (
+            self._fast_paste
+            and (not reader or hidden)
+            and time.perf_counter() - self._dispatch_at < _FAST_PASTE_WINDOW_SECONDS
+        ):
+            self._reader_kind = "helper" if reader else "anonymous"
+            return True
+        return False
 
     def _render(self, user32, kernel32, allocate: Callable, reader=None, reader_pid: int = 0) -> bool:
         if self._rendered:
@@ -645,7 +668,10 @@ class WindowsClipboardLease:
                                 break
                             self._restore_snapshot(user32, kernel32, allocate)
                             seq_before_close = int(user32.GetClipboardSequenceNumber())
-                            self.status = "consumerAcknowledged" if self._consumed else "fallbackDelay"
+                            if self._fast_paste and self._delivered:
+                                self.status = "fastPaste"
+                            else:
+                                self.status = "consumerAcknowledged" if self._consumed else "fallbackDelay"
                             restored = True
                         finally:
                             user32.CloseClipboard()
@@ -708,12 +734,17 @@ class WindowsClipboardLease:
                     duration_ms=round((time.perf_counter() - self._created_at) * 1000, 3),
                     outcome=(
                         "succeeded"
-                        if self.status in {"consumerAcknowledged", "fallbackDelay"}
+                        if self.status in {"consumerAcknowledged", "fallbackDelay", "fastPaste"}
                         else "skipped"
                         if self.status == "clipboardChanged"
                         else "failed"
                     ),
-                    meta={"restore_mode": self.status, "consumer_confirmed": self._consumed},
+                    meta={
+                        "restore_mode": self.status,
+                        "consumer_confirmed": self._consumed,
+                        "reader_kind": self._reader_kind,
+                        "handoff_delivered": self._delivered,
+                    },
                 )
 
     def _restore_snapshot(self, user32, kernel32, allocate: Callable) -> None:

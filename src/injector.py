@@ -855,40 +855,43 @@ def _windows_clipboard_snapshot(
         try:
             snapshot = _ClipboardSnapshot(formats=[])
             seen_formats: set[int] = set()
-            format_id = int(user32.EnumClipboardFormats(0))
-            while format_id:
+            format_id = 0
+            while True:
+                # EnumClipboardFormats returns zero for both an empty list
+                # and a failed enumeration. Never cache or publish over a
+                # partial snapshot (e.g. text copied alongside an image).
+                if hasattr(kernel32, "SetLastError"):
+                    kernel32.SetLastError(0)
+                format_id = int(user32.EnumClipboardFormats(format_id))
+                if not format_id:
+                    if hasattr(kernel32, "GetLastError") and kernel32.GetLastError():
+                        return _CLIPBOARD_ACCESS_FAILED
+                    break
                 if format_id in seen_formats:
                     logger.warning("Clipboard format enumeration repeated a format; stopping snapshot")
-                    break
+                    return _CLIPBOARD_ACCESS_FAILED
                 if len(seen_formats) >= _MAX_CLIPBOARD_SNAPSHOT_FORMATS:
                     logger.warning("Clipboard format enumeration exceeded snapshot limit; stopping snapshot")
-                    break
+                    return _CLIPBOARD_ACCESS_FAILED
                 seen_formats.add(format_id)
                 if not _windows_clipboard_format_is_restorable(format_id):
                     snapshot.unsupported_format_count += 1
-                    format_id = int(user32.EnumClipboardFormats(format_id))
                     continue
 
                 handle = user32.GetClipboardData(format_id)
                 if not handle:
-                    snapshot.unsupported_format_count += 1
-                    format_id = int(user32.EnumClipboardFormats(format_id))
-                    continue
+                    return _CLIPBOARD_ACCESS_FAILED
 
                 byte_len = int(kernel32.GlobalSize(handle))
                 if byte_len <= 0:
-                    snapshot.unsupported_format_count += 1
-                    format_id = int(user32.EnumClipboardFormats(format_id))
-                    continue
+                    return _CLIPBOARD_ACCESS_FAILED
                 if snapshot.total_bytes + byte_len > _MAX_CLIPBOARD_SNAPSHOT_BYTES:
                     logger.warning("Clipboard snapshot too large; refusing to overwrite clipboard")
                     return _CLIPBOARD_ACCESS_FAILED
 
                 ptr = kernel32.GlobalLock(handle)
                 if not ptr:
-                    snapshot.unsupported_format_count += 1
-                    format_id = int(user32.EnumClipboardFormats(format_id))
-                    continue
+                    return _CLIPBOARD_ACCESS_FAILED
                 try:
                     data = ctypes.string_at(ptr, byte_len)
                 finally:
@@ -896,8 +899,11 @@ def _windows_clipboard_snapshot(
 
                 snapshot.formats.append(_ClipboardFormatSnapshot(format_id=format_id, data=data))
                 snapshot.total_bytes += byte_len
-                format_id = int(user32.EnumClipboardFormats(format_id))
 
+            # Windows can recreate CF_BITMAP from CF_DIB or CF_DIBV5.
+            # A bitmap handle itself is not a movable memory block.
+            if 2 in seen_formats and not seen_formats.intersection({8, 17}):
+                return _CLIPBOARD_ACCESS_FAILED
             if not snapshot.formats and snapshot.unsupported_format_count:
                 logger.warning("Clipboard contains only unsupported formats; refusing to overwrite clipboard")
                 return _CLIPBOARD_ACCESS_FAILED
@@ -1026,6 +1032,7 @@ def _paste_dictation_locked(
         restore_delay_ms=Config.PASTE_RESTORE_DELAY_MS,
         expected_sequence=snapshot.sequence_number,
         dictation=guard,
+        fast_paste=Config.FAST_CLIPBOARD_PASTE,
         early_restore=Config.PASTE_ACKNOWLEDGED_RESTORE,
         on_restored=lambda restored_seq, snap=snapshot: _store_clipboard_snapshot_cache(
             snap, sequence_number=restored_seq, unsupported_format_count=0
@@ -1574,7 +1581,7 @@ class TextInjector(FrameProcessor):
             return
         if method == "auto":
             result = try_insert_office_text(text, validate_target=guard.allows, on_marker=self._notify_injection_marker)
-            if result is DirectInsertOutcome.UNAVAILABLE:
+            if result is DirectInsertOutcome.UNAVAILABLE and not Config.FAST_CLIPBOARD_PASTE:
                 result = try_insert_chromium_text(text, guard, on_marker=self._notify_injection_marker)
             if result is DirectInsertOutcome.INSERTED:
                 guard.delivered = True

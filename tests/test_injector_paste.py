@@ -19,6 +19,7 @@ from src.injector import (
     _windows_clipboard_set_text,
     _windows_clipboard_snapshot,
 )
+from src.runtime.windows_editor import DirectInsertOutcome
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +27,10 @@ def legacy_clipboard_path(monkeypatch):
     # These tests exercise legacy fallback seams. The opt-in real Win32 probe
     # and the lease tests exercise acknowledged restoration independently.
     monkeypatch.setattr(Config, "PASTE_ACKNOWLEDGED_RESTORE", False)
+    # Auto mode probes native Office before the mocked clipboard. A real
+    # focused Word or Outlook editor must never receive the test payload.
+    monkeypatch.setattr("src.injector.try_insert_office_text", lambda *_a, **_kw: DirectInsertOutcome.UNAVAILABLE)
+    monkeypatch.setattr("src.injector._send_paste_shortcut", MagicMock(side_effect=AssertionError("real Ctrl+V")))
 
 
 def _snapshot() -> _ClipboardSnapshot:
@@ -567,6 +572,37 @@ def _make_snapshot_windll(payload: bytes, *, sequence: int = 500):
 
     windll = type("_Windll", (), {"user32": _User32(), "kernel32": _Kernel32()})()
     return windll, state, buf
+
+
+@pytest.mark.parametrize("failure", ["handle", "size", "lock", "repeat", "limit", "bitmap_only", "enum_error"])
+def test_windows_clipboard_never_saves_partial_image_alongside_text(monkeypatch, failure):
+    from src import injector
+
+    windll, _state, _buf = _make_snapshot_windll(b"text")
+    monkeypatch.setattr(injector.sys, "platform", "win32")
+    monkeypatch.setattr(injector.ctypes, "windll", windll, raising=False)
+    user, kernel = windll.user32, windll.kernel32
+    injector._clear_clipboard_snapshot_cache()
+    formats = {0: 13, 13: 2, 2: 8, 8: 0}
+    user.EnumClipboardFormats.func = formats.__getitem__
+    user.GetClipboardData.func = lambda fmt: fmt
+    if failure == "handle":
+        user.GetClipboardData.func = lambda fmt: 0 if fmt == 8 else fmt
+    elif failure == "size":
+        kernel.GlobalSize.func = lambda handle: 0 if handle == 8 else 4
+    elif failure == "lock":
+        kernel.GlobalLock.func = lambda handle: 0 if handle == 8 else ctypes.addressof(_buf)
+    elif failure == "repeat":
+        formats[8] = 8
+    elif failure == "limit":
+        monkeypatch.setattr(injector, "_MAX_CLIPBOARD_SNAPSHOT_FORMATS", 2)
+    elif failure == "bitmap_only":
+        formats[2] = 0
+    elif failure == "enum_error":
+        kernel.SetLastError = lambda _error: None
+        kernel.GetLastError = lambda: 5
+    assert _windows_clipboard_snapshot() is _CLIPBOARD_ACCESS_FAILED
+    assert injector._CLIPBOARD_SNAPSHOT_CACHE is None
 
 
 def test_windows_clipboard_snapshot_caches_by_sequence_and_invalidates_on_change_or_ttl():

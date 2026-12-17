@@ -1016,7 +1016,7 @@ async def _cleanup_meeting_capture_ownership(
             failed = current
 
         if ownership.resume_prewarm:
-            controller._resume_idle_mic_prewarm_after_capture()
+            controller._resume_idle_mic_prewarm_after_meeting()
             ownership.resume_prewarm = False
 
         if failed is not None:

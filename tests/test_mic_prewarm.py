@@ -114,6 +114,74 @@ def test_webcam_hotplug_keeps_favorite_and_restores_non_camera_prewarm(monkeypat
     assert commands[-3:] == ["audioPrewarmStart", "audioPrewarmStop", "audioPrewarmStart"]
 
 
+@pytest.mark.parametrize("blocked_in", ["route", "sidecar"])
+def test_meeting_waits_for_late_webcam_prewarm_and_prevents_reopening(monkeypatch, blocked_in):
+    webcam = "Mikrofon (Insta360 Link)"
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default")
+    monkeypatch.setattr(Config, "FAVORITE_MIC", webcam)
+    entered, release, invalidated = threading.Event(), threading.Event(), threading.Event()
+    commands = []
+
+    def wait_for_meeting():
+        entered.set()
+        assert release.wait(timeout=3)
+
+    def resolve(*_args, **_kwargs):
+        if blocked_in == "route":
+            wait_for_meeting()
+        return {"devicePreference": "default", "portAudioLabel": webcam}
+
+    def shell_call(command, payload, **_kwargs):
+        commands.append(command)
+        if command == "audioPrewarmStart":
+            if blocked_in == "sidecar":
+                wait_for_meeting()
+            return {"success": True, "payload": {"prewarmId": "late-start"}}
+        assert command == "audioPrewarmStop" and payload["prewarmId"] == "late-start"
+        return {"success": True, "payload": {"stopped": True}}
+
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    manager.update_input_devices([{"deviceId": webcam}])
+    monkeypatch.setattr(manager, "_device_selection_payload", resolve)
+    original_stop = manager.stop
+
+    def observe_stop(*, reason):
+        original_stop(reason=reason)
+        invalidated.set()
+
+    monkeypatch.setattr(manager, "stop", observe_stop)
+    settled = []
+    start = threading.Thread(target=manager.start_if_enabled)
+    pause = threading.Thread(target=lambda: settled.append(manager.pause_for_meeting_capture()))
+    start.start()
+    assert entered.wait(timeout=2)
+    pause.start()
+    try:
+        assert invalidated.wait(timeout=2)
+        assert pause.is_alive()
+    finally:
+        release.set()
+        start.join(timeout=3)
+        pause.join(timeout=3)
+    assert settled == [True]
+    assert manager.capture_pause_settled
+    expected = [] if blocked_in == "route" else ["audioPrewarmStart", "audioPrewarmStop"]
+    # Simulate a delayed idle task, hotplug and an Always On toggle during capture.
+    assert not manager.resume_after_active_capture()
+    manager.quiesce_for_device_refresh()
+    assert not manager.resume_after_device_refresh()
+    manager.stop(reason="settings_disabled")
+    assert not manager.resume_after_active_capture()
+    assert not manager.ensure_healthy()
+    assert commands == expected
+
+    manager.release_meeting_capture()
+    assert manager.resume_after_active_capture()
+    assert commands == [*expected, "audioPrewarmStart"]
+    assert Config.MIC_ALWAYS_ON and webcam == Config.FAVORITE_MIC
+
+
 def test_default_webcam_yields_to_explicit_headset(monkeypatch):
     monkeypatch.setattr(Config, "FAVORITE_MIC", "")
     monkeypatch.setattr(Config, "MIC_DEVICE", "default")
