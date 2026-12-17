@@ -276,7 +276,18 @@ jobs:
       - name: Remove application outputs from Rust dependency state
         shell: pwsh
         run: |
-          & .\scripts\ci\prune_rust_dependency_cache.ps1
+          & .\scripts\ci\prune_rust_dependency_cache.ps1 -ResetShellIncremental
+
+      # Cargo must still validate the checkout and relink the versioned app.
+      # Only rustc work products for the shell library can cross revisions.
+      - name: Restore shell compiler state
+        id: cold-shell
+        uses: actions/cache/restore@v6
+        with:
+          path: Frontend/src-tauri/target/release/incremental/scriber_shell_core-*
+          key: scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-${{ hashFiles('build/cache-keys/rust-release.txt') }}
+          restore-keys: |
+            scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-
 
       - name: Restore frontend dependency cache
         id: cold-frontend-node-modules
@@ -326,6 +337,7 @@ jobs:
         if: >-
           needs.release-plan.outputs.official-release == 'true' &&
           (steps.cold-rust-dependencies.outputs.cache-hit != 'true' ||
+           steps.cold-shell.outputs.cache-hit != 'true' ||
            steps.cold-frontend-node-modules.outputs.cache-hit != 'true')
         continue-on-error: true
         shell: pwsh
@@ -341,6 +353,9 @@ jobs:
           )
           if ("${{ steps.cold-rust-dependencies.outputs.cache-hit }}" -ne "true") {
             $arguments += @("--rust-key", "scriber-rust-dependencies-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}")
+          }
+          if ("${{ steps.cold-shell.outputs.cache-hit }}" -ne "true") {
+            $arguments += @("--shell-key", "scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-${{ hashFiles('build/cache-keys/rust-release.txt') }}")
           }
           if ("${{ steps.cold-frontend-node-modules.outputs.cache-hit }}" -ne "true") {
             $arguments += @("--frontend-key", "scriber-frontend-node-modules-${{ runner.os }}-node-${{ hashFiles('.node-version') }}-${{ hashFiles('build/cache-keys/frontend-dependencies.txt') }}")

@@ -23,6 +23,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 MANIFEST = "build-dependencies-manifest.json"
+INCREMENTAL = "Frontend/src-tauri/target/release/incremental"
+SHELL_CRATE = re.compile(r"scriber_shell_core-[a-z0-9]+")
+# One incremental library on the pinned Windows toolchain is ~425 MiB
+# unpacked. Reject a workspace-sized payload even if its manifest agrees.
+SHELL_LIMITS = (8_192, 768 * 1024**2)
 ROOTS = {
     "rust": (
         ".cargo/registry/index",
@@ -31,22 +36,28 @@ ROOTS = {
         "Frontend/src-tauri/target/release/.fingerprint",
         "Frontend/src-tauri/target/release/build",
         "Frontend/src-tauri/target/release/deps",
-        "Frontend/src-tauri/target/release/incremental",
+        INCREMENTAL,
     ),
+    "shell": (INCREMENTAL,),
     "frontend": ("Frontend/node_modules",),
 }
 KEY_PATTERNS = {
     "rust": re.compile(r"scriber-rust-dependencies-v1-Windows-[0-9a-f]{64}"),
+    "shell": re.compile(r"scriber-shell-incremental-v1-Windows-[0-9a-f]{64}-[0-9a-f]{64}"),
     "frontend": re.compile(r"scriber-frontend-node-modules-Windows-node-[0-9a-f]{64}-[0-9a-f]{64}"),
 }
 APP_EXCLUSIONS = {
     ".fingerprint": ("scriber-desktop-*",),
     "build": ("scriber-desktop-*",),
     "deps": ("scriber_desktop*", "libscriber_desktop*", "scriber_audio_sidecar*"),
-    "incremental": ("scriber_desktop*", "scriber_audio_sidecar*"),
+    "incremental": ("scriber_desktop*", "scriber_audio_sidecar*", "scriber_shell_core-*"),
 }
 MAX_FILES = 250_000
 MAX_BYTES = 16 * 1024**3
+
+
+def _limits(kind: str) -> tuple[int, int]:
+    return SHELL_LIMITS if kind == "shell" else (MAX_FILES, MAX_BYTES)
 
 
 def _sha256(path: Path) -> str:
@@ -85,6 +96,11 @@ def _safe_member(name: str, kind: str) -> bool:
         return False
     if not any(name.startswith(root + "/") for root in ROOTS[kind]):
         return False
+    if kind == "shell":
+        # Only rustc session data. Never copy Cargo freshness stamps, linkable
+        # libraries, the versioned wrapper, or the compiler's other workspaces.
+        parts = path.relative_to(INCREMENTAL).parts
+        return len(parts) >= 2 and SHELL_CRATE.fullmatch(parts[0]) is not None
     if kind == "rust":
         prefix = "Frontend/src-tauri/target/release/"
         if name.startswith(prefix):
@@ -129,6 +145,7 @@ def _export_component(repo_root: Path, output: Path, kind: str, key: str) -> dic
     count = 0
     total = 0
     roots = []
+    max_files, max_bytes = _limits(kind)
     with tarfile.open(archive_path, "w:zst", level=1, dereference=True) as archive:
         for root in ROOTS[kind]:
             source = repo_root / root
@@ -155,7 +172,7 @@ def _export_component(repo_root: Path, output: Path, kind: str, key: str) -> dic
                     size = path.stat().st_size
                     count += 1
                     total += size
-                    if count > MAX_FILES or total > MAX_BYTES:
+                    if count > max_files or total > max_bytes:
                         raise ValueError("Dependency snapshot exceeds its bounded inventory")
                     archive.add(path, arcname=relative, recursive=False)
     if count == 0 or (kind == "rust" and not any(root.endswith("/deps") for root in roots)):
@@ -178,7 +195,7 @@ def export_snapshot(*, repo_root: Path, output: Path, identity: dict[str, Any], 
     _validate_keys(keys)
     repo_root = repo_root.resolve(strict=True)
     output.mkdir(parents=True, exist_ok=False)
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=len(keys)) as executor:
         futures = {kind: executor.submit(_export_component, repo_root, output, kind, key) for kind, key in keys.items()}
         components = {kind: future.result() for kind, future in futures.items()}
     manifest = {"apiVersion": 1, **identity, "components": components}
@@ -210,6 +227,7 @@ def _read_manifest(snapshot: Path, identity: dict[str, Any], expected_keys: dict
         raise ValueError("Invalid dependency snapshot components")
     expected_files = {MANIFEST}
     for kind, entry in components.items():
+        max_files, max_bytes = _limits(kind)
         if (
             not isinstance(entry, dict)
             or entry.get("key") != expected_keys[kind]
@@ -217,11 +235,11 @@ def _read_manifest(snapshot: Path, identity: dict[str, Any], expected_keys: dict
             or not isinstance(entry.get("sha256"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
             or type(entry.get("length")) is not int
-            or not 0 < entry["length"] <= MAX_BYTES
+            or not 0 < entry["length"] <= max_bytes
             or type(entry.get("fileCount")) is not int
-            or not 0 < entry["fileCount"] <= MAX_FILES
+            or not 0 < entry["fileCount"] <= max_files
             or type(entry.get("unpackedBytes")) is not int
-            or not 0 <= entry["unpackedBytes"] <= MAX_BYTES
+            or not 0 <= entry["unpackedBytes"] <= max_bytes
             or not isinstance(entry.get("roots"), list)
             or not entry["roots"]
             or not all(isinstance(root, str) and root in ROOTS[kind] for root in entry["roots"])
@@ -283,15 +301,14 @@ def import_snapshot(
         staging = Path(temporary)
         for kind, entry in manifest["components"].items():
             _extract_component(snapshot, staging, kind, entry)
-        # Commit only after every archive validates; a corrupt second component
-        # must never leave a publishable first component in the workspace.
-        for entry in manifest["components"].values():
-            for root in entry["roots"]:
-                source = staging / root
-                if source.exists():
-                    destination = repo_root / root
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(source, destination)
+        # Rust and shell own disjoint children of the same incremental root.
+        # Commit each root once, only after every component has validated.
+        for root in {root for entry in manifest["components"].values() for root in entry["roots"]}:
+            source = staging / root
+            if source.exists():
+                destination = repo_root / root
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(source, destination)
     return manifest
 
 
@@ -306,11 +323,12 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--source-ref", required=True)
     parser.add_argument("--rust-key")
+    parser.add_argument("--shell-key")
     parser.add_argument("--frontend-key")
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
     identity = _identity(args.repository, args.source_run_id, args.source_run_attempt, args.source_sha, args.source_ref)
-    keys = {kind: value for kind, value in (("rust", args.rust_key), ("frontend", args.frontend_key)) if value}
+    keys = {kind: value for kind in ROOTS if (value := getattr(args, f"{kind}_key"))}
     if args.mode == "export":
         result = export_snapshot(repo_root=args.repo_root, output=args.snapshot, identity=identity, keys=keys)
     else:

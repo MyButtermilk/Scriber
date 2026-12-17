@@ -1,5 +1,6 @@
 param(
-    [string]$TargetDir = "Frontend\src-tauri\target"
+    [string]$TargetDir = "Frontend\src-tauri\target",
+    [switch]$ResetShellIncremental
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,11 +18,17 @@ if (-not (Test-Path -LiteralPath $releaseDir -PathType Container)) {
 }
 
 $candidates = [System.Collections.Generic.List[System.IO.FileSystemInfo]]::new()
+$incrementalPatterns = @("scriber_desktop*", "scriber_audio_sidecar*")
+if ($ResetShellIncremental) {
+    # Older dependency snapshots also contain stale shell sessions. Never
+    # overlay rustc's previous and current session directories.
+    $incrementalPatterns += "scriber_shell_core-*"
+}
 foreach ($rule in @(
     @{ Root = ".fingerprint"; Patterns = @("scriber-desktop-*") },
     @{ Root = "build"; Patterns = @("scriber-desktop-*") },
     @{ Root = "deps"; Patterns = @("scriber_desktop*", "libscriber_desktop*", "scriber_audio_sidecar*") },
-    @{ Root = "incremental"; Patterns = @("scriber_desktop*", "scriber_audio_sidecar*") }
+    @{ Root = "incremental"; Patterns = $incrementalPatterns }
 )) {
     $root = Join-Path $releaseDir $rule.Root
     if (-not (Test-Path -LiteralPath $root -PathType Container)) {

@@ -155,6 +155,15 @@ jobs:
             Frontend/src-tauri/target/release/incremental
           key: scriber-rust-dependencies-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}
 
+      - name: Check default-branch shell compiler state
+        id: dependency-shell-cache
+        if: steps.dependency-source.outputs.available == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          lookup-only: true
+          path: Frontend/src-tauri/target/release/incremental/scriber_shell_core-*
+          key: scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-${{ hashFiles('build/cache-keys/rust-release.txt') }}
+
       - name: Check default-branch frontend dependency cache
         id: dependency-frontend-cache
         if: steps.dependency-source.outputs.available == 'true'
@@ -169,6 +178,7 @@ jobs:
         if: >-
           steps.dependency-source.outputs.available == 'true' &&
           (steps.dependency-rust-cache.outputs.cache-hit != 'true' ||
+           steps.dependency-shell-cache.outputs.cache-hit != 'true' ||
            steps.dependency-frontend-cache.outputs.cache-hit != 'true')
         uses: actions/download-artifact@v8
         with:
@@ -190,9 +200,22 @@ jobs:
             --source-sha "${{ github.event.workflow_run.head_sha }}" `
             --source-ref "refs/tags/${{ github.event.workflow_run.head_branch }}" `
             --rust-key "scriber-rust-dependencies-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}" `
+            --shell-key "scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-${{ hashFiles('build/cache-keys/rust-release.txt') }}" `
             --frontend-key "scriber-frontend-node-modules-${{ runner.os }}-node-${{ hashFiles('.node-version') }}-${{ hashFiles('build/cache-keys/frontend-dependencies.txt') }}" `
             --github-output $env:GITHUB_OUTPUT
           if ($LASTEXITCODE -ne 0) { throw "Build dependency snapshot validation failed." }
+
+      - name: Save shell compiler state on the default branch
+        if: steps.dependency-import.outputs.shell-ready == 'true' && steps.dependency-shell-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: Frontend/src-tauri/target/release/incremental/scriber_shell_core-*
+          key: scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-${{ hashFiles('build/cache-keys/rust-release.txt') }}
+
+      - name: Keep shell sessions out of the larger dependency cache
+        if: steps.dependency-import.outputs.shell-ready == 'true' && steps.dependency-import.outputs.rust-ready == 'true'
+        shell: pwsh
+        run: .\scripts\ci\prune_rust_dependency_cache.ps1 -ResetShellIncremental
 
       - name: Save current Rust dependencies on the default branch
         if: steps.dependency-import.outputs.rust-ready == 'true' && steps.dependency-rust-cache.outputs.cache-hit != 'true'

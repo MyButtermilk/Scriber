@@ -27,12 +27,13 @@ if (
 
 function Get-RelativePath {
     param([string]$Path)
-    $resolved = (Resolve-Path -LiteralPath $Path).Path
     # System.Uri treats POSIX paths such as /home/runner/... as relative unless
     # they are converted to file:// URIs first. Path.GetRelativePath is native
     # on both GitHub's Linux planner and Windows release runners and avoids that
     # platform-specific ambiguity entirely.
-    return [System.IO.Path]::GetRelativePath($repoRoot, $resolved).Replace("\", "/")
+    # Callers already supply absolute paths. Avoid another provider lookup
+    # per file; the content read itself still fails on any missing input.
+    return [System.IO.Path]::GetRelativePath($repoRoot, $Path).Replace("\", "/")
 }
 
 function Get-StringSha256 {
@@ -40,50 +41,41 @@ function Get-StringSha256 {
     # Git may materialize text as LF on Linux and CRLF on Windows. Cache
     # identities describe source content, not checkout policy, so text hashes
     # always use one LF/UTF-8 representation.
-    $normalized = $Value -replace "\r\n", "`n" -replace "\r", "`n"
+    $normalized = $Value.Replace("`r`n", "`n").Replace("`r", "`n")
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalized)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        return [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
+    return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
 }
+
+# The Rust, worker and Tauri manifests share inputs. Memoize only within
+# this invocation, using ordinal paths so Linux case distinctions survive.
+$fileHashes = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+$textExtensions = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    ".c", ".cc", ".cmake", ".conf", ".cpp", ".css", ".csv", ".h", ".hpp",
+    ".html", ".ini", ".js", ".json", ".jsx", ".md", ".mjs", ".ps1",
+    ".psd1", ".psm1", ".py", ".rs", ".scss", ".spec", ".svg", ".toml", ".ts",
+    ".tsx", ".txt", ".xml", ".yaml", ".yml"
+), [StringComparer]::OrdinalIgnoreCase)
+# Other extensionless inputs may be binary, so keep this list explicit.
+$textFileNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    ".gitkeep", ".node-version", "Cargo.lock", "Dockerfile", "LICENSE", "Makefile"
+), [StringComparer]::OrdinalIgnoreCase)
 
 function Get-FileSha256 {
     param([string]$Path)
 
-    $textExtensions = [System.Collections.Generic.HashSet[string]]::new(
-        [System.StringComparer]::OrdinalIgnoreCase
-    )
-    foreach ($extension in @(
-        ".c", ".cc", ".cmake", ".conf", ".cpp", ".css", ".csv", ".h", ".hpp",
-        ".html", ".ini", ".js", ".json", ".jsx", ".md", ".mjs", ".ps1",
-        ".psd1", ".psm1", ".py", ".rs", ".scss", ".spec", ".svg", ".toml", ".ts",
-        ".tsx", ".txt", ".xml", ".yaml", ".yml"
-    )) {
-        [void]$textExtensions.Add($extension)
-    }
-    $textFileNames = [System.Collections.Generic.HashSet[string]]::new(
-        [System.StringComparer]::OrdinalIgnoreCase
-    )
-    # Keep extensionless and dotfile classification explicit. Some binary
-    # runtime/model inputs also have no reliable extension and must remain
-    # byte-hashed rather than decoded as text.
-    foreach ($name in @(
-        ".gitkeep", ".node-version", "Cargo.lock", "Dockerfile", "LICENSE", "Makefile"
-    )) {
-        [void]$textFileNames.Add($name)
-    }
+    if ($fileHashes.ContainsKey($Path)) { return $fileHashes[$Path] }
     $fileName = [System.IO.Path]::GetFileName($Path)
     $isText = (
         $textExtensions.Contains([System.IO.Path]::GetExtension($Path)) -or
         $textFileNames.Contains($fileName)
     )
     if ($isText) {
-        return Get-StringSha256 -Value ([System.IO.File]::ReadAllText($Path))
+        $digest = Get-StringSha256 -Value ([System.IO.File]::ReadAllText($Path))
+    } else {
+        $digest = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $fileHashes[$Path] = $digest
+    return $digest
 }
 
 function Normalize-CargoToml {
@@ -209,18 +201,17 @@ function Add-FileGlobEntries {
         [scriptblock]$ContentNormalizer = $null
     )
     $absoluteRoot = Join-Path $repoRoot $Root
-    Get-ChildItem -LiteralPath $absoluteRoot -Recurse -File -Filter $Filter |
-        Sort-Object FullName |
-        ForEach-Object {
-            $relative = Get-RelativePath $_.FullName
-            if ($ContentNormalizer) {
-                $content = Get-Content -LiteralPath $_.FullName -Raw
-                $normalized = & $ContentNormalizer $relative $content
-                $Entries.Add("content`t$relative`t$(Get-StringSha256 $normalized)")
-            } else {
-                $Entries.Add("file`t$relative`t$(Get-FileSha256 $_.FullName)")
-            }
+    # Write-KeyFile applies the same ordinal sort to the entire manifest.
+    foreach ($file in Get-ChildItem -LiteralPath $absoluteRoot -Recurse -File -Filter $Filter) {
+        $relative = Get-RelativePath $file.FullName
+        if ($ContentNormalizer) {
+            $content = Get-Content -LiteralPath $file.FullName -Raw
+            $normalized = & $ContentNormalizer $relative $content
+            $Entries.Add("content`t$relative`t$(Get-StringSha256 $normalized)")
+        } else {
+            $Entries.Add("file`t$relative`t$(Get-FileSha256 $file.FullName)")
         }
+    }
 }
 
 function Add-GitTrackedEntries {
