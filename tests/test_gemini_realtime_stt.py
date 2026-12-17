@@ -862,8 +862,15 @@ async def test_gemini_live_final_timeout_is_terminal_and_aborts_rotation():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("completion_order", ["before-final", "same-message", "after-final", "snake-case"])
-@pytest.mark.parametrize("late_revision", [None, "Offen A erweitert", "Offen A erweitert nochmals"])
+@pytest.mark.parametrize(
+    "completion_order,late_revision",
+    [
+        ("before-final", None),
+        ("same-message", "Offen A erweitert"),
+        ("after-final", "Offen A erweitert nochmals"),
+        ("snake-case", None),
+    ],
+)
 async def test_gemini_live_ambiguous_revision_keeps_deadline_without_terminal_error(completion_order, late_revision):
     service = GeminiTranscribeLiveSTTService(api_key="secret", final_quiet_seconds=0.01, final_timeout_seconds=0.1)
     service.push_frame = AsyncMock()

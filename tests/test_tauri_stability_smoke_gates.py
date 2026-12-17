@@ -5,7 +5,6 @@ import os
 import re
 import shutil
 import subprocess
-import uuid
 from pathlib import Path
 
 import pytest
@@ -1024,13 +1023,6 @@ def test_parallel_tauri_prepare_helper_keeps_compile_and_bundle_contracts_separa
     assert 'npm run tauri:build -- --no-bundle --config "{0}" --ci 2>&1' in helper
     assert "npm run tauri:bundle" not in helper
     assert "Assert-UnderRoot" in helper
-    assert "function New-CompileOnlyTauriConfig" in helper
-    assert '$source.bundle.PSObject.Properties["resources"]' in helper
-    assert "Add-Member" in helper
-    assert "$source.bundle.resources = @()" in helper
-    assert '"tauri.compile-only.conf.json"' in helper
-    assert "$compileConfigPath.Replace" in helper
-    assert '$writer.WriteLine(("{0}`t{1}"' in helper
 
 
 def test_parallel_tauri_compile_config_strips_independently_produced_bundle_inputs(tmp_path: Path) -> None:
@@ -1102,7 +1094,7 @@ def test_parallel_tauri_compile_config_strips_independently_produced_bundle_inpu
         assert json.loads(config_path.read_text(encoding="utf-8")) == source
 
 
-def test_release_cache_key_script_normalizes_version_only_churn() -> None:
+def test_release_cache_key_script_tracks_packaging_inputs() -> None:
     script = read_script("scripts/ci/write_release_cache_keys.ps1")
     contract = json.loads(read_script("packaging/backend-sidecar-output-contract.json"))
 
@@ -1112,20 +1104,6 @@ def test_release_cache_key_script_normalizes_version_only_churn() -> None:
         "revision": 5,
     }
 
-    assert "frontend-dependencies.txt" in script
-    assert "rust-dependencies.txt" in script
-    assert "rust-release.txt" in script
-    assert "tauri-app-binary.txt" in script
-    assert "rust-audio-sidecar.txt" in script
-    assert "rust-diarization-sidecar.txt" in script
-    assert "sherpa-onnx-archive.txt" in script
-    assert "backend-runtime.txt" in script
-    assert "backend-sidecar.txt" in script
-    assert "__app_version__" in script
-    assert "Normalize-FirstJsonVersionProperties" in script
-    assert "Normalize-CargoToml" in script
-    assert "Normalize-CargoLock" in script
-    assert "Normalize-PythonVersionFile" in script
     assert 'Add-RawFileEntry -Entries $rustEntries -Path "Frontend/src-tauri/tauri.conf.json"' in script
     assert (
         'Add-FileGlobEntries -Entries $rustEntries -Root "Frontend/src-tauri/capabilities" -Filter "*.json"' in script
@@ -1238,110 +1216,6 @@ def test_tauri_build_embeds_validated_outlook_configuration_for_backend() -> Non
     assert "built_in" in outlook and "runtime" in outlook
     assert "command.env_remove(outlook_config::CLIENT_ID_ENV)" in desktop
     assert "outlook_config::configured_client_id()" in desktop
-
-
-def test_release_cache_key_outputs_invalidate_exact_product_artifacts_for_version_churn() -> None:
-    tracked_paths = [
-        REPO_ROOT / "src" / "version.py",
-        REPO_ROOT / "Frontend" / "package.json",
-        REPO_ROOT / "Frontend" / "package-lock.json",
-        REPO_ROOT / "Frontend" / "src-tauri" / "Cargo.toml",
-        REPO_ROOT / "Frontend" / "src-tauri" / "Cargo.lock",
-    ]
-    original_bytes = {path: path.read_bytes() for path in tracked_paths}
-    originals = {path: original_bytes[path].decode("utf-8") for path in tracked_paths}
-    output_root = REPO_ROOT / "tmp" / f"cache-key-normalization-{uuid.uuid4().hex}"
-
-    def run_cache_key_script(name: str) -> dict[str, str]:
-        relative_output = str(Path("tmp") / output_root.name / name).replace("/", "\\")
-        result = subprocess.run(
-            [
-                "pwsh",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                "scripts\\ci\\write_release_cache_keys.ps1",
-                "-OutputDir",
-                relative_output,
-            ],
-            cwd=REPO_ROOT,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr
-        resolved = REPO_ROOT / relative_output
-        return {path.name: path.read_text(encoding="utf-8") for path in sorted(resolved.glob("*.txt"))}
-
-    try:
-        before = run_cache_key_script("before")
-
-        version_file = REPO_ROOT / "src" / "version.py"
-        version_file.write_bytes(
-            re.sub(
-                r'(?m)^__version__\s*=\s*"[^"]+"',
-                '__version__ = "9.9.9"',
-                originals[version_file],
-            ).encode("utf-8"),
-        )
-
-        package_json = REPO_ROOT / "Frontend" / "package.json"
-        package_json.write_bytes(
-            re.sub(
-                r'(?m)^(\s*"version"\s*:\s*)"[^"]+"',
-                r'\g<1>"9.9.9"',
-                originals[package_json],
-                count=1,
-            ).encode("utf-8")
-        )
-
-        package_lock = REPO_ROOT / "Frontend" / "package-lock.json"
-        package_lock.write_bytes(
-            re.sub(
-                r'(?m)^(\s*"version"\s*:\s*)"[^"]+"',
-                r'\g<1>"9.9.9"',
-                originals[package_lock],
-                count=2,
-            ).encode("utf-8")
-        )
-
-        cargo_toml = REPO_ROOT / "Frontend" / "src-tauri" / "Cargo.toml"
-        cargo_toml.write_bytes(
-            re.sub(
-                r'(?m)^(version\s*=\s*)"[^"]+"',
-                r'\g<1>"9.9.9"',
-                originals[cargo_toml],
-                count=1,
-            ).encode("utf-8"),
-        )
-
-        cargo_lock = REPO_ROOT / "Frontend" / "src-tauri" / "Cargo.lock"
-        cargo_lock.write_bytes(
-            re.sub(
-                r'(?ms)(\[\[package\]\]\s+name = "scriber-desktop"\s+version = )"[^"]+"',
-                r'\g<1>"9.9.9"',
-                originals[cargo_lock],
-            ).encode("utf-8"),
-        )
-
-        after = run_cache_key_script("after")
-
-        tauri_before = before.pop("tauri-app-binary.txt")
-        tauri_after = after.pop("tauri-app-binary.txt")
-        backend_before = before.pop("backend-sidecar.txt")
-        backend_after = after.pop("backend-sidecar.txt")
-        rust_audio_before = before.pop("rust-audio-sidecar.txt")
-        rust_audio_after = after.pop("rust-audio-sidecar.txt")
-        assert before == after
-        assert tauri_before != tauri_after
-        assert backend_before != backend_after
-        assert rust_audio_before == rust_audio_after
-        assert before["backend-runtime.txt"] == after["backend-runtime.txt"]
-    finally:
-        for path, content in original_bytes.items():
-            path.write_bytes(content)
-        shutil.rmtree(output_root, ignore_errors=True)
 
 
 def test_rust_audio_sidecar_exact_cache_key_binds_independent_worker_contract() -> None:

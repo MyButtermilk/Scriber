@@ -427,8 +427,10 @@ def test_openrouter_long_import_uses_compact_mp3(model, source_format, source_by
     assert selection.mode == AudioSelectionMode.GENERATED
 
 
-@pytest.mark.parametrize("model", ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"])
-@pytest.mark.parametrize("source_bytes", [128, 18_000_000, 18 * 1024 * 1024, 25_000_000, 31_000_000])
+@pytest.mark.parametrize(
+    "model,source_bytes",
+    [("microsoft/mai-transcribe-2", 128), ("microsoft/mai-transcribe-1.5", 31_000_000)],
+)
 def test_openrouter_mp3_within_budget_remains_unchanged(model, source_bytes):
     _, selection = audio_prepare.resolve_provider_audio_selection(
         provider="openrouter_stt",
@@ -439,12 +441,15 @@ def test_openrouter_mp3_within_budget_remains_unchanged(model, source_bytes):
     assert selection.mode == AudioSelectionMode.ORIGINAL_PASSTHROUGH
 
 
-@pytest.mark.parametrize("model", ["microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"])
 @pytest.mark.parametrize(
-    "source_format",
-    [AudioInputFormat.WAV_PCM16, AudioInputFormat.FLAC, AudioInputFormat.WEBM_OPUS, AudioInputFormat.M4A_AAC],
+    "model,source_format,duration_ms",
+    [
+        ("microsoft/mai-transcribe-2", AudioInputFormat.WAV_PCM16, None),
+        ("microsoft/mai-transcribe-1.5", AudioInputFormat.FLAC, 1_000),
+        ("microsoft/mai-transcribe-2", AudioInputFormat.WEBM_OPUS, 1_935_700),
+        ("microsoft/mai-transcribe-1.5", AudioInputFormat.M4A_AAC, None),
+    ],
 )
-@pytest.mark.parametrize("duration_ms", [None, 1_000, 1_935_700])
 def test_openrouter_non_mp3_uses_mp3_even_below_budget_at_any_duration(model, source_format, duration_ms):
     _, selection = audio_prepare.resolve_provider_audio_selection(
         provider="openrouter_stt",

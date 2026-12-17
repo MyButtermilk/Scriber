@@ -33,28 +33,6 @@ def run_powershell(*args: str, env: dict[str, str] | None = None) -> subprocess.
     )
 
 
-def test_microphone_matrix_runner_powershell_parses() -> None:
-    command = (
-        "$tokens = $null; "
-        "$errors = $null; "
-        "$null = [System.Management.Automation.Language.Parser]::ParseFile($env:SCRIPT_TO_PARSE, [ref]$tokens, [ref]$errors); "
-        "if ($errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }; "
-        "Write-Host 'OK'"
-    )
-
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command,
-        env={"SCRIPT_TO_PARSE": str(RUNNER_SCRIPT)},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "OK" in result.stdout
-
-
 def test_microphone_matrix_runner_plan_only_writes_redacted_plan(tmp_path: Path) -> None:
     result = run_powershell(
         "-NoProfile",

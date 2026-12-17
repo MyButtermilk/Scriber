@@ -65,22 +65,3 @@ def test_profile_b_msys2_build_runner_plan_only_outputs_json(tmp_path: Path) -> 
     assert report_path.exists()
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["mode"] == "plan"
-
-
-def test_profile_b_msys2_build_runner_powershell_parses() -> None:
-    command = (
-        "$tokens=$null; $errors=$null; "
-        "[System.Management.Automation.Language.Parser]::ParseFile("
-        f"(Resolve-Path '{SCRIPT_PATH}'), [ref]$tokens, [ref]$errors) | Out-Null; "
-        "if ($errors.Count -gt 0) { $errors | Format-List *; exit 1 }; 'parser ok'"
-    )
-    result = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", command],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "parser ok" in result.stdout

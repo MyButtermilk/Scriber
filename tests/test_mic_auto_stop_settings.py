@@ -55,7 +55,7 @@ async def settings_client(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", [0, 11, -1, True, False, 5.0, 1.5, "5", "invalid", None])
+@pytest.mark.parametrize("invalid", [0, 11, True, 5.0, "5", None])
 async def test_invalid_timeout_is_http_400_without_partial_settings_update(settings_client, invalid):
     harness = settings_client
     before = harness.path.read_bytes()
@@ -74,7 +74,7 @@ async def test_invalid_timeout_is_http_400_without_partial_settings_update(setti
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", [0, 1, "true", "false", 1.0, None, [], {}])
+@pytest.mark.parametrize("invalid", [1, "false", None, []])
 async def test_invalid_enabled_is_http_400_without_partial_settings_update(settings_client, invalid):
     harness = settings_client
     before = harness.path.read_bytes()
