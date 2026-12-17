@@ -6,6 +6,7 @@ import { DictationNotice } from "./DictationNotice";
 import { LiveTranscript } from "./LiveTranscript";
 import { createLiveTranscript } from "./live-transcript-store";
 import { RecordingPreferences } from "./RecordingPreferences";
+import { publishMicrophoneState, resetSharedMicrophoneState } from "@/lib/microphone-state";
 
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-toast", () => ({ toast }));
@@ -124,6 +125,51 @@ it("links to the correct settings sections without displaying device IDs or maki
     expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", "/settings#" + target);
   }
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("updates favorite microphone status from shared microphone state without fetching", () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  resetSharedMicrophoneState();
+  try {
+    render(
+      <LocaleProvider>
+        <RecordingPreferences
+          settings={{
+            micDevice: "Built-in Mic",
+            favoriteMic: "Dock Mic",
+            defaultSttService: "soniox",
+            sonioxMode: "realtime",
+            language: "en",
+          }}
+        />
+      </LocaleProvider>,
+    );
+    expect(screen.getByRole("link", { name: "Microphone · Choose input" })).toBeVisible();
+
+    act(() => {
+      publishMicrophoneState({
+        devices: [{ deviceId: "Dock Mic", label: "Dock Mic" }],
+        resolvedMicDevice: "Dock Mic",
+        resolvedFavoriteMic: "Dock Mic",
+        favoriteMicAvailable: true,
+      });
+    });
+    expect(screen.getByRole("link", { name: "Microphone · Favorite input" })).toBeVisible();
+
+    act(() => {
+      publishMicrophoneState({
+        devices: [{ deviceId: "default", label: "Default" }],
+        resolvedMicDevice: "default",
+        resolvedFavoriteMic: "",
+        favoriteMicAvailable: false,
+      });
+    });
+    expect(screen.getByRole("link", { name: "Microphone · Default" })).toBeVisible();
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    resetSharedMicrophoneState();
+  }
 });
 
 it("shows the configured Cohere model only for local speech recognition without reading the catalog", () => {

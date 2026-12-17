@@ -36,75 +36,6 @@ class _WebApiSettingsTranscriptsMixin:
             return await asyncio.to_thread(self.get_settings)
 
     def get_settings(self) -> dict[str, Any]:
-        # Track favorite mic availability for UI feedback
-        _favorite_mic_available = False
-        _resolved_favorite = ""
-
-        def resolve_mic_device_for_ui() -> str:
-            nonlocal _favorite_mic_available, _resolved_favorite
-            selected = _wa().Config.MIC_DEVICE or "default"
-            favorite = _wa().Config.FAVORITE_MIC or ""
-            try:
-                devices = self.list_microphones()
-            except Exception:
-                return selected
-            available_ids = [d.get("deviceId") for d in devices if d.get("deviceId")]
-            available = set(available_ids)
-            normalized_to_id: dict[str, str] = {}
-            for dev_id in available_ids:
-                norm = normalize_device_name(dev_id)
-                if norm and norm not in normalized_to_id:
-                    normalized_to_id[norm] = dev_id
-
-            def resolve_device_id(device_id: str) -> str | None:
-                if not device_id or device_id == "default":
-                    return None
-                if device_id in available:
-                    return device_id
-                norm = normalize_device_name(device_id)
-                if norm in normalized_to_id:
-                    return normalized_to_id[norm]
-                try:
-                    idx = int(device_id)
-                except TypeError, ValueError:
-                    return None
-                try:
-                    import sounddevice as sd  # type: ignore
-
-                    with get_device_guard_lock():
-                        info = sd.query_devices(device=idx, kind="input")
-                    name = info.get("name")
-                    if name:
-                        if name in available:
-                            return name
-                        name_norm = normalize_device_name(name)
-                        if name_norm in normalized_to_id:
-                            return normalized_to_id[name_norm]
-                except Exception:
-                    return None
-                return None
-
-            selected_is_default = selected in ("", "default", None)
-            selected_name = resolve_device_id(selected) if not selected_is_default else None
-            selected_available = bool(selected_name)
-
-            favorite_name = resolve_device_id(favorite) if favorite and favorite != "default" else None
-            _favorite_mic_available = bool(favorite_name)
-            _resolved_favorite = favorite_name or ""
-
-            if favorite_name:
-                return favorite_name
-            if selected_available:
-                return selected_name  # type: ignore[return-value]
-            first_available = next(
-                (dev_id for dev_id in available_ids if dev_id and dev_id != "default"),
-                None,
-            )
-            if first_available:
-                return first_available
-            return "default"
-
-        resolved_mic = resolve_mic_device_for_ui()
         file_upload_limits = _wa()._build_file_upload_limits(_wa()._configured_file_upload_provider())
 
         return {
@@ -118,9 +49,8 @@ class _WebApiSettingsTranscriptsMixin:
             "sonioxAsyncModel": _wa().Config.SONIOX_ASYNC_MODEL,
             "transcriptionProviderModels": _wa().Config.transcription_provider_models(),
             "language": _wa().Config.LANGUAGE,
-            "micDevice": resolved_mic,
-            "favoriteMic": _resolved_favorite or (_wa().Config.FAVORITE_MIC or ""),
-            "favoriteMicAvailable": _favorite_mic_available,
+            "micDevice": _wa().Config.MIC_DEVICE or "default",
+            "favoriteMic": _wa().Config.FAVORITE_MIC or "",
             "micAlwaysOn": bool(_wa().Config.MIC_ALWAYS_ON),
             "micAutoStopEnabled": bool(_wa().Config.MIC_AUTO_STOP_ENABLED),
             "micAutoStopSilenceSeconds": _wa().Config.MIC_AUTO_STOP_SILENCE_SECONDS,
@@ -942,6 +872,79 @@ class _WebApiSettingsTranscriptsMixin:
             devices.append({"deviceId": entry.name, "label": label})
 
         return devices
+
+    def resolve_microphone_state(self, devices: list[dict[str, str]]) -> dict[str, Any]:
+        """Resolve effective microphone and favorite availability against enumerated devices."""
+        selected = _wa().Config.MIC_DEVICE or "default"
+        favorite = _wa().Config.FAVORITE_MIC or ""
+        available_ids = [d.get("deviceId") for d in devices if d.get("deviceId")]
+        available = set(available_ids)
+        normalized_to_id: dict[str, str] = {}
+        for dev_id in available_ids:
+            norm = normalize_device_name(dev_id)
+            if norm and norm not in normalized_to_id:
+                normalized_to_id[norm] = dev_id
+
+        def resolve_device_id(device_id: str) -> str | None:
+            if not device_id or device_id == "default":
+                return None
+            if device_id in available:
+                return device_id
+            norm = normalize_device_name(device_id)
+            if norm in normalized_to_id:
+                return normalized_to_id[norm]
+            try:
+                idx = int(device_id)
+            except TypeError, ValueError:
+                return None
+            try:
+                import sounddevice as sd  # type: ignore
+
+                with get_device_guard_lock():
+                    info = sd.query_devices(device=idx, kind="input")
+                name = info.get("name")
+                if name:
+                    if name in available:
+                        return name
+                    name_norm = normalize_device_name(name)
+                    if name_norm in normalized_to_id:
+                        return normalized_to_id[name_norm]
+            except Exception:
+                return None
+            return None
+
+        selected_is_default = selected in ("", "default", None)
+        selected_name = resolve_device_id(selected) if not selected_is_default else None
+        selected_available = bool(selected_name)
+
+        favorite_name = resolve_device_id(favorite) if favorite and favorite != "default" else None
+        favorite_mic_available = bool(favorite_name)
+        resolved_favorite = favorite_name or ""
+
+        if favorite_name:
+            resolved_mic = favorite_name
+        elif selected_available:
+            resolved_mic = selected_name  # type: ignore[assignment]
+        else:
+            first_available = next(
+                (dev_id for dev_id in available_ids if dev_id and dev_id != "default"),
+                None,
+            )
+            resolved_mic = first_available or "default"
+
+        return {
+            "resolvedMicDevice": resolved_mic,
+            "resolvedFavoriteMic": resolved_favorite,
+            "favoriteMicAvailable": favorite_mic_available,
+        }
+
+    def microphones_snapshot(self) -> dict[str, Any]:
+        """Return enumerated microphone devices together with hardware-resolved selection state."""
+        devices = self.list_microphones()
+        return {
+            "devices": devices,
+            **self.resolve_microphone_state(devices),
+        }
 
     def request_microphone_refresh(self, hint_payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Schedule a safe microphone refresh from an external device-change hint."""

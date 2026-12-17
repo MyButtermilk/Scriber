@@ -3,6 +3,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { PostProcessingEngine, SettingsResponse, SettingsUpdatePayload } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { clearResolvedMicrophoneState } from "@/lib/microphone-state";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { serviceToTranscriptionModel } from "@/lib/transcription-options";
 
@@ -136,6 +137,9 @@ function createWriter(client: QueryClient) {
       });
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid settings response");
       if (patch.apiKeys && !credentialsConfirmed(patch, saved)) throw new Error("Credential not confirmed");
+      if (patch.micDevice !== undefined || patch.favoriteMic !== undefined) {
+        clearResolvedMicrophoneState();
+      }
       acceptSettings(changesRoute, saved);
     } catch (error) {
       invalidateSettingsBootstrap();

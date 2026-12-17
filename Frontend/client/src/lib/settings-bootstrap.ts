@@ -1,6 +1,7 @@
 import { apiUrl, getAutostartStatus } from "@/lib/backend";
 import type { AutostartStatus, MicrophonesResponse, SettingsResponse } from "@/lib/api-types";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { publishMicrophoneState } from "@/lib/microphone-state";
 
 interface SettingsBootstrapData {
   settings: SettingsResponse;
@@ -39,7 +40,17 @@ export function loadSettingsBootstrapResources({
 
   const requestGeneration = bootstrapGeneration;
   const settings = fetchBootstrapJson<SettingsResponse>("/api/settings");
-  const microphones = fetchBootstrapJson<MicrophonesResponse>("/api/microphones");
+  const microphones = fetchBootstrapJson<MicrophonesResponse>("/api/microphones").then((payload) => {
+    if (requestGeneration === bootstrapGeneration && Array.isArray(payload?.devices)) {
+      publishMicrophoneState({
+        devices: payload.devices,
+        resolvedMicDevice: payload.resolvedMicDevice,
+        resolvedFavoriteMic: payload.resolvedFavoriteMic,
+        favoriteMicAvailable: payload.favoriteMicAvailable,
+      });
+    }
+    return payload;
+  });
   const autostart = getAutostartStatus().catch(() => ({ enabled: false, available: false }));
   const resources: SettingsBootstrapResources = {
     isCurrent: () => requestGeneration === bootstrapGeneration,

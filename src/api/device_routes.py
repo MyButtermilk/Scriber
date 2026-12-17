@@ -27,7 +27,7 @@ _AUTOSTART_CONTRACT = {
 class DeviceControllerPort(Protocol):
     """The controller surface consumed by the device routes."""
 
-    def list_microphones(self) -> list[dict[str, str]]: ...
+    def microphones_snapshot(self) -> dict[str, Any]: ...
 
     def request_microphone_refresh(self, hint_payload: dict[str, Any] | None = None) -> dict[str, Any]: ...
 
@@ -61,8 +61,8 @@ async def set_autostart(request: web.Request) -> web.Response:
 
 async def list_microphones(request: web.Request) -> web.Response:
     # Device enumeration is a blocking WASAPI call.
-    devices = await asyncio.to_thread(_controller(request).list_microphones)
-    return web.json_response({"devices": devices})
+    payload = await asyncio.to_thread(_controller(request).microphones_snapshot)
+    return web.json_response(payload)
 
 
 async def refresh_microphones(request: web.Request) -> web.Response:

@@ -95,8 +95,11 @@ class HttpClient:
             body = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"{method} {url} failed with HTTP {exc.code}: {body}") from exc
 
+    def get_microphones_payload(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/microphones")
+
     def get_microphones(self) -> list[Device]:
-        payload = self.request_json("GET", "/api/microphones")
+        payload = self.get_microphones_payload()
         return normalize_devices(payload.get("devices") or [])
 
     def refresh_microphones(self) -> dict[str, Any]:
@@ -119,6 +122,29 @@ def normalize_devices(raw_devices: list[Any]) -> list[Device]:
         if device_id or label:
             devices.append(Device(device_id=device_id, label=label))
     return devices
+
+
+def _fetch_microphones_snapshot(client: Any) -> tuple[list[Device], dict[str, Any]]:
+    if hasattr(client, "get_microphones_payload"):
+        payload = client.get_microphones_payload()
+        return normalize_devices(payload.get("devices") or []), payload
+    return client.get_microphones(), {}
+
+
+def _merge_resolved_mic_settings(
+    settings_payload: dict[str, Any],
+    microphones_payload: dict[str, Any],
+) -> dict[str, Any]:
+    merged = dict(settings_payload)
+    resolved_mic = microphones_payload.get("resolvedMicDevice")
+    if isinstance(resolved_mic, str) and resolved_mic:
+        merged["micDevice"] = resolved_mic
+    resolved_favorite = microphones_payload.get("resolvedFavoriteMic")
+    if isinstance(resolved_favorite, str) and resolved_favorite:
+        merged["favoriteMic"] = resolved_favorite
+    if isinstance(microphones_payload.get("favoriteMicAvailable"), bool):
+        merged["favoriteMicAvailable"] = microphones_payload["favoriteMicAvailable"]
+    return merged
 
 
 def device_signature(devices: list[Device]) -> list[dict[str, str]]:
@@ -401,8 +427,8 @@ def wait_for_condition(
             client.refresh_microphones()
             forced_refresh_requests += 1
         time.sleep(max(0.05, poll_sec))
-        last_after = client.get_microphones()
-        last_settings = client.get_settings()
+        last_after, mic_payload = _fetch_microphones_snapshot(client)
+        last_settings = _merge_resolved_mic_settings(client.get_settings(), mic_payload)
         last_failures = evaluate_expectations(
             before=before,
             after=last_after,
@@ -536,8 +562,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     client = HttpClient(args.base_url, token=args.token)
-    before = client.get_microphones()
-    settings_before = client.get_settings()
+    before, before_payload = _fetch_microphones_snapshot(client)
+    settings_before = _merge_resolved_mic_settings(client.get_settings(), before_payload)
     audio_before = safe_audio_diagnostics(client)
     instruction = (
         args.instruction or "Perform the planned hardware action, wait until Windows settles, then press Enter."

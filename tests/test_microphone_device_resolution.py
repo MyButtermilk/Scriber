@@ -338,26 +338,28 @@ def test_live_mic_capture_device_falls_back_when_warm_route_is_unavailable(
 
 
 @pytest.mark.asyncio
-async def test_get_settings_prefers_favorite_for_ui_when_available(monkeypatch: pytest.MonkeyPatch):
+async def test_microphones_snapshot_prefers_favorite_for_ui_when_available(monkeypatch: pytest.MonkeyPatch):
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
     try:
         monkeypatch.setattr(Config, "MIC_DEVICE", "Built-in Mic, MME", raising=False)
         monkeypatch.setattr(Config, "FAVORITE_MIC", "Mikrofon (2- Dock Mic), MME", raising=False)
-        monkeypatch.setattr(
-            ctl,
-            "list_microphones",
-            lambda: [
-                {"deviceId": "default", "label": "Default"},
-                {"deviceId": "Built-in Mic, MME", "label": "Built-in Mic"},
-                {"deviceId": "Mikrofon (7- Dock Mic), Windows WASAPI", "label": "Dock Mic"},
-            ],
-        )
+        devices = [
+            {"deviceId": "default", "label": "Default"},
+            {"deviceId": "Built-in Mic, MME", "label": "Built-in Mic"},
+            {"deviceId": "Mikrofon (7- Dock Mic), Windows WASAPI", "label": "Dock Mic"},
+        ]
+        monkeypatch.setattr(ctl, "list_microphones", lambda: devices)
 
-        settings = ctl.get_settings()
+        resolved = ctl.resolve_microphone_state(devices)
+        snapshot = ctl.microphones_snapshot()
 
-        assert settings["micDevice"] == "Mikrofon (7- Dock Mic), Windows WASAPI"
-        assert settings["favoriteMicAvailable"] is True
+        assert resolved == {
+            "resolvedMicDevice": "Mikrofon (7- Dock Mic), Windows WASAPI",
+            "resolvedFavoriteMic": "Mikrofon (7- Dock Mic), Windows WASAPI",
+            "favoriteMicAvailable": True,
+        }
+        assert snapshot == {"devices": devices, **resolved}
     finally:
         ctl.shutdown()
 
@@ -420,7 +422,7 @@ async def test_soniox_region_settings_are_validated_and_exposed(
 
 
 @pytest.mark.asyncio
-async def test_get_settings_falls_back_to_first_available_when_favorite_missing(
+async def test_microphones_snapshot_falls_back_to_first_available_when_favorite_missing(
     monkeypatch: pytest.MonkeyPatch,
 ):
     loop = asyncio.get_running_loop()
@@ -428,19 +430,139 @@ async def test_get_settings_falls_back_to_first_available_when_favorite_missing(
     try:
         monkeypatch.setattr(Config, "MIC_DEVICE", "Mikrofon (7- Dock Mic), Windows WASAPI", raising=False)
         monkeypatch.setattr(Config, "FAVORITE_MIC", "Mikrofon (7- Dock Mic), Windows WASAPI", raising=False)
-        monkeypatch.setattr(
-            ctl,
-            "list_microphones",
-            lambda: [
-                {"deviceId": "default", "label": "Default"},
-                {"deviceId": "Built-in Mic, MME", "label": "Built-in Mic"},
+        devices = [
+            {"deviceId": "default", "label": "Default"},
+            {"deviceId": "Built-in Mic, MME", "label": "Built-in Mic"},
+        ]
+        monkeypatch.setattr(ctl, "list_microphones", lambda: devices)
+
+        snapshot = ctl.microphones_snapshot()
+
+        assert snapshot["resolvedMicDevice"] == "Built-in Mic, MME"
+        assert snapshot["resolvedFavoriteMic"] == ""
+        assert snapshot["favoriteMicAvailable"] is False
+    finally:
+        ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resolve_microphone_state_supports_legacy_index_and_fallback_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    loop = asyncio.get_running_loop()
+    ctl = ScriberWebController(loop)
+    try:
+        _install_fake_sounddevice(
+            monkeypatch,
+            devices=[
+                {"name": "Built-in Mic, MME", "max_input_channels": 1, "hostapi": 0},
+                {"name": "Mikrofon (7- Dock Mic), Windows WASAPI", "max_input_channels": 1, "hostapi": 0},
             ],
+            hostapis=[{"name": "Windows WASAPI"}],
+            default_input=0,
+        )
+        devices = [
+            {"deviceId": "default", "label": "Default"},
+            {"deviceId": "Built-in Mic, MME", "label": "Built-in Mic"},
+            {"deviceId": "Mikrofon (7- Dock Mic), Windows WASAPI", "label": "Dock Mic"},
+        ]
+
+        # Legacy numeric index resolves through sd.query_devices
+        monkeypatch.setattr(Config, "MIC_DEVICE", "1", raising=False)
+        monkeypatch.setattr(Config, "FAVORITE_MIC", "", raising=False)
+        resolved = ctl.resolve_microphone_state(devices)
+        assert resolved == {
+            "resolvedMicDevice": "Mikrofon (7- Dock Mic), Windows WASAPI",
+            "resolvedFavoriteMic": "",
+            "favoriteMicAvailable": False,
+        }
+
+        # Selected available wins over first available when favorite is absent
+        monkeypatch.setattr(Config, "MIC_DEVICE", "Mikrofon (7- Dock Mic), Windows WASAPI", raising=False)
+        monkeypatch.setattr(Config, "FAVORITE_MIC", "Missing Mic", raising=False)
+        resolved = ctl.resolve_microphone_state(devices)
+        assert resolved == {
+            "resolvedMicDevice": "Mikrofon (7- Dock Mic), Windows WASAPI",
+            "resolvedFavoriteMic": "",
+            "favoriteMicAvailable": False,
+        }
+
+        # Default fallback when only default device exists
+        monkeypatch.setattr(Config, "MIC_DEVICE", "Missing Mic", raising=False)
+        monkeypatch.setattr(Config, "FAVORITE_MIC", "Missing Favorite", raising=False)
+        resolved = ctl.resolve_microphone_state([{"deviceId": "default", "label": "Default"}])
+        assert resolved == {
+            "resolvedMicDevice": "default",
+            "resolvedFavoriteMic": "",
+            "favoriteMicAvailable": False,
+        }
+    finally:
+        ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_get_and_put_settings_never_enumerate_microphones_or_acquire_device_lock(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from src.api.device_routes import register_device_routes
+    from src.api.settings_routes import register_settings_routes
+
+    loop = asyncio.get_running_loop()
+    ctl = ScriberWebController(loop)
+    try:
+        monkeypatch.setattr(Config, "MIC_DEVICE", "2", raising=False)
+        monkeypatch.setattr(Config, "FAVORITE_MIC", "Mikrofon (2- Dock Mic), MME", raising=False)
+        monkeypatch.setattr(ctl, "_schedule_settings_persist", lambda: None)
+
+        def fail_list_microphones():
+            raise AssertionError("GET/PUT /api/settings must not call list_microphones()")
+
+        def fail_device_guard_lock():
+            raise AssertionError("GET/PUT /api/settings must not acquire get_device_guard_lock()")
+
+        monkeypatch.setattr(ctl, "list_microphones", fail_list_microphones)
+        monkeypatch.setattr("src.web_api_settings_transcripts.get_device_guard_lock", fail_device_guard_lock)
+        _install_fake_sounddevice(
+            monkeypatch,
+            devices=[],
+            hostapis=[{"name": "Windows WASAPI"}],
+        )
+        fake_sd = sys.modules["sounddevice"]
+        monkeypatch.setattr(
+            fake_sd,
+            "query_devices",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call sd.query_devices")),
+        )
+        monkeypatch.setattr(
+            fake_sd,
+            "check_input_settings",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call sd.check_input_settings")),
         )
 
-        settings = ctl.get_settings()
+        app = web.Application()
+        register_settings_routes(app, controller=ctl)
+        register_device_routes(app, controller=ctl)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            get_resp = await client.get("/api/settings")
+            assert get_resp.status == 200
+            settings_data = await get_resp.json()
+            assert settings_data["micDevice"] == "2"
+            assert settings_data["favoriteMic"] == "Mikrofon (2- Dock Mic), MME"
+            assert "favoriteMicAvailable" not in settings_data
 
-        assert settings["micDevice"] == "Built-in Mic, MME"
-        assert settings["favoriteMicAvailable"] is False
+            put_resp = await client.put("/api/settings", json={"autoSummarize": True})
+            assert put_resp.status == 200
+            updated_data = await put_resp.json()
+            assert updated_data["autoSummarize"] is True
+            assert updated_data["micDevice"] == "2"
+            assert updated_data["favoriteMic"] == "Mikrofon (2- Dock Mic), MME"
+        finally:
+            await client.close()
     finally:
         ctl.shutdown()
 

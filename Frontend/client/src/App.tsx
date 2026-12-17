@@ -23,6 +23,7 @@ import { queryClient } from "./lib/queryClient";
 import { createTranscriptInvalidator, forgetTranscript, onTranscriptDeleted } from "@/lib/transcript-cache";
 import { mediaProgressFor } from "@/lib/media-progress";
 import { updateFileMatch } from "@/lib/file-upload-store";
+import { publishMicrophoneState } from "@/lib/microphone-state";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
@@ -211,6 +212,22 @@ function QueryInvalidationBridge() {
         }
       }
       transcripts.queue(transcriptId, msg.transcriptType);
+    }
+    if (msg.type === "microphones_updated") {
+      publishMicrophoneState({
+        devices: msg.devices || [],
+        resolvedMicDevice:
+          msg.resolvedMicDevice ?? (msg.favoriteMicRestored && msg.restoredDeviceId ? msg.restoredDeviceId : undefined),
+        resolvedFavoriteMic:
+          msg.resolvedFavoriteMic ??
+          (msg.favoriteMicRestored && msg.restoredDeviceId ? msg.restoredDeviceId : undefined),
+        favoriteMicAvailable:
+          typeof msg.favoriteMicAvailable === "boolean"
+            ? msg.favoriteMicAvailable
+            : msg.favoriteMicRestored
+              ? true
+              : undefined,
+      });
     }
     if (msg.type === "settings_updated" || msg.type === "microphones_updated") invalidateSettingsBootstrap();
     if (msg.type === "settings_updated") void settingsWriterFor(client).verify();

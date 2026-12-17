@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
+import { resetSharedMicrophoneState } from "@/lib/microphone-state";
 import { getAutostartStatus } from "@/lib/backend";
 import {
   defaultPostProcessingPrompt,
@@ -80,6 +81,7 @@ beforeEach(() => {
   );
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
   invalidateSettingsBootstrap();
+  resetSharedMicrophoneState();
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const microphones = new Promise<Response>((resolve) => {
     finishMicrophones = resolve;
@@ -102,6 +104,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   client.clear();
   invalidateSettingsBootstrap();
+  resetSharedMicrophoneState();
 });
 
 function navigate(section: SettingsSectionKey) {
@@ -174,6 +177,114 @@ it("keeps a restored favorite when startup device discovery returns an older lis
   expect(picker).toHaveTextContent(cameraMic.label);
   fireEvent.click(picker);
   expect(screen.getByLabelText("Remove Insta360 Link from favorites")).toBeChecked();
+});
+
+it("reconciles resolvedMicDevice and resolvedFavoriteMic when delayed microphones resolve", async () => {
+  const dockMic = { deviceId: "Mikrofon (7- Dock Mic), Windows WASAPI", label: "Dock Mic" };
+  const builtInMic = { deviceId: "Built-in Mic, MME", label: "Built-in Mic" };
+  const microphones = new Promise<Response>((resolve) => {
+    finishMicrophones = resolve;
+  });
+  settingsFetch.mockImplementation(async (url) => {
+    const path = String(url);
+    if (path.endsWith("/api/settings")) {
+      return Response.json({
+        ...cloudCleanup,
+        hotkey: "Ctrl + Alt + X",
+        micDevice: builtInMic.deviceId,
+        favoriteMic: "Mikrofon (2- Dock Mic), MME",
+        apiKeys: { openai: "saved-key" },
+      });
+    }
+    if (path.endsWith("/api/microphones")) return microphones;
+    return Response.json({ items: [], models: [], available: false, profiles: [] });
+  });
+  const view = mount();
+  const shell = view.container.querySelector('[data-page-shell="settings"]')!;
+  await waitFor(() => expect(shell).toHaveClass("opacity-100"));
+  const picker = screen.getByLabelText("Select input device");
+  expect(picker).toHaveTextContent("Loading devices...");
+
+  await act(async () => {
+    finishMicrophones(
+      Response.json({
+        devices: [defaultDevice, builtInMic, dockMic],
+        resolvedMicDevice: dockMic.deviceId,
+        resolvedFavoriteMic: dockMic.deviceId,
+        favoriteMicAvailable: true,
+      }),
+    );
+  });
+  expect(picker).toHaveTextContent(dockMic.label);
+  fireEvent.click(picker);
+  expect(screen.getByLabelText("Remove Dock Mic from favorites")).toBeChecked();
+});
+
+it("preserves user microphone and favorite edits when delayed microphones resolve afterwards", async () => {
+  const dockMic = { deviceId: "Mikrofon (7- Dock Mic), Windows WASAPI", label: "Dock Mic" };
+  const builtInMic = { deviceId: "Built-in Mic, MME", label: "Built-in Mic" };
+  const microphones = new Promise<Response>((resolve) => {
+    finishMicrophones = resolve;
+  });
+  settingsFetch.mockImplementation(async (url, init) => {
+    const path = String(url);
+    if (path.endsWith("/api/settings") && init?.method === "PUT") {
+      const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return Response.json({
+        ...cloudCleanup,
+        hotkey: "Ctrl + Alt + X",
+        apiKeys: { openai: "saved-key" },
+        ...patch,
+      });
+    }
+    if (path.endsWith("/api/settings")) {
+      return Response.json({
+        ...cloudCleanup,
+        hotkey: "Ctrl + Alt + X",
+        micDevice: "default",
+        favoriteMic: "",
+        apiKeys: { openai: "saved-key" },
+      });
+    }
+    if (path.endsWith("/api/microphones")) return microphones;
+    return Response.json({ items: [], models: [], available: false, profiles: [] });
+  });
+
+  mount();
+  const picker = await screen.findByLabelText("Select input device");
+  // Simulate live WS device list arriving before startup /api/microphones resolves,
+  // allowing the user to pick a microphone and favorite before the delayed response lands.
+  const receive = vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];
+  act(() =>
+    receive({
+      type: "microphones_updated",
+      apiVersion: "1",
+      devices: [defaultDevice, builtInMic, dockMic],
+      favoriteMicRestored: false,
+    }),
+  );
+  fireEvent.click(picker);
+  await act(async () => {
+    fireEvent.click(screen.getByLabelText("Select microphone Built-in Mic"));
+  });
+  fireEvent.click(picker);
+  await act(async () => {
+    fireEvent.click(screen.getByLabelText("Set Built-in Mic as favorite"));
+  });
+
+  // Now the delayed startup /api/microphones arrives with older resolved values.
+  await act(async () => {
+    finishMicrophones(
+      Response.json({
+        devices: [defaultDevice, builtInMic, dockMic],
+        resolvedMicDevice: dockMic.deviceId,
+        resolvedFavoriteMic: dockMic.deviceId,
+        favoriteMicAvailable: true,
+      }),
+    );
+  });
+  expect(picker).toHaveTextContent(builtInMic.label);
+  expect(screen.getByLabelText("Remove Built-in Mic from favorites")).toBeChecked();
 });
 
 it("merges focus refreshes, discards stale results and rolls back a failed microphone selection", async () => {

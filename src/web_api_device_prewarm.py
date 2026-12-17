@@ -1143,6 +1143,7 @@ class _WebApiDevicePrewarmMixin:
             "type": "microphones_updated",
             "devices": devices,
             "favoriteMicRestored": favorite_restored,
+            **self.resolve_microphone_state(devices),
         }
         if favorite_restored:
             payload["restoredDeviceId"] = restored_device_id
