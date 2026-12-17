@@ -25,6 +25,8 @@ from src.local_polishing import (
 )
 from src.web_api import ScriberWebController, TranscriptRecord
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 def _sha(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()

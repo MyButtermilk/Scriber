@@ -630,6 +630,7 @@ def test_file_route_port_matches_the_production_controller(assert_protocol_contr
     )
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 async def test_composition_queues_the_same_provider_route_used_for_admission(monkeypatch, tmp_path: Path) -> None:
     """A circuit change while bytes arrive must not change the admitted route."""

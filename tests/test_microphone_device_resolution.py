@@ -10,6 +10,8 @@ from src.config import Config
 from src.pipeline import _resolve_live_mic_capture_device, _resolve_mic_device, invalidate_mic_device_resolution_cache
 from src.web_api import ScriberWebController
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 @pytest.fixture(autouse=True)
 def _disable_background_device_monitor(monkeypatch: pytest.MonkeyPatch):

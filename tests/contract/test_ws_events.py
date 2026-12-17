@@ -421,6 +421,7 @@ def test_ws_contract_validation_rejects_invalid_payload():
         validate_event_payload(version_event_payload({"type": "unknown_event"}))
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 async def test_controller_can_enforce_ws_contract(monkeypatch):
     loop = asyncio.get_running_loop()

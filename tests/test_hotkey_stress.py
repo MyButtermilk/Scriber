@@ -12,6 +12,8 @@ from src.injector import TextInjector
 from src.runtime.office_text_insert import OfficeInsertOutcome
 from src.web_api import ScriberWebController
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 @pytest.fixture(autouse=True)
 def isolate_native_office_dispatch(monkeypatch):
