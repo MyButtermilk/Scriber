@@ -29,6 +29,8 @@ from src.web_api import (
 )
 from src.youtube_download import YouTubeDownloadError
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 @pytest.mark.asyncio
 async def test_text_fallback_skips_optional_local_diarizer(monkeypatch, tmp_path):

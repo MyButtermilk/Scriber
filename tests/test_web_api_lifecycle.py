@@ -15,6 +15,8 @@ from src import web_api
 from src.core.provider_errors import provider_transport_error
 from src.web_api import ScriberWebController, TranscriptRecord
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 class _FakeMicPrewarmManager:
     instances: list[_FakeMicPrewarmManager] = []
@@ -971,7 +973,7 @@ async def test_long_dictation_stop_budget_grows_for_whole_recording_uploads(monk
 
 
 @pytest.mark.asyncio
-async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation(monkeypatch, failed_session_database):
+async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation(monkeypatch):
     monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "parakeet-primeline")
     ctl = ScriberWebController(asyncio.get_running_loop())
 
@@ -1777,7 +1779,7 @@ async def test_update_settings_rejects_invalid_onnx_selection_before_mutation(mo
 
 @pytest.mark.asyncio
 async def test_cohere_settings_select_q4_atomically_and_reject_a_missing_model_before_live_capture(
-    monkeypatch, tmp_path, failed_session_database
+    monkeypatch, tmp_path
 ):
     from src import cohere_model as cohere, onnx_stt
 
@@ -1907,6 +1909,7 @@ async def test_shutdown_continues_after_retained_meeting_recorder_stop_timeout(
 
 
 @pytest.mark.asyncio
+@patch.dict(os.environ)
 async def test_settings_round_trip_provider_models_keys_and_preferences(monkeypatch, tmp_path):
     from src import config as config_module
 
@@ -1921,6 +1924,9 @@ async def test_settings_round_trip_provider_models_keys_and_preferences(monkeypa
     monkeypatch.setattr(web_api.Config, "MODULATE_API_KEY", "", raising=False)
     monkeypatch.setattr(web_api.Config, "DEFAULT_STT_SERVICE", "soniox", raising=False)
     monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "soniox_async", raising=False)
+    monkeypatch.setattr(web_api.Config, "MEETING_ANALYSIS_MODEL", "gemini-flash-latest")
+    monkeypatch.setattr(web_api.Config, "SUMMARIZATION_MODEL", web_api.Config.DEFAULT_SUMMARIZATION_MODEL)
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", web_api.Config.DEFAULT_POST_PROCESSING_MODEL)
     monkeypatch.setattr(web_api.Config, "YOUTUBE_PREFER_CAPTIONS", True, raising=False)
     monkeypatch.setattr(
         web_api.Config,
@@ -1991,6 +1997,7 @@ async def test_settings_round_trip_provider_models_keys_and_preferences(monkeypa
 
 
 @pytest.mark.asyncio
+@patch.dict(os.environ)
 async def test_settings_round_trip_meeting_pipeline_preferences(monkeypatch, tmp_path):
     from src import config as config_module
 
@@ -3774,7 +3781,7 @@ class _QuietTimeoutPipeline:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retained_speech", ["", "Already recognized speech."])
-async def test_stop_listening_marks_failed_when_stop_raises(retained_speech, failed_session_database):
+async def test_stop_listening_marks_failed_when_stop_raises(retained_speech):
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
 
@@ -3814,7 +3821,7 @@ async def test_stop_listening_marks_failed_when_stop_raises(retained_speech, fai
     assert error_payloads[-1]["code"] == "ServiceUnavailable"
     assert rec.content_text() == retained_speech
     assert rec.step == error_payloads[-1]["message"]
-    saved = failed_session_database.get_transcript(rec.id)
+    saved = web_api.db.get_transcript(rec.id)
     assert saved is not None
     assert saved["content"] == retained_speech
     assert saved["step"] == rec.step
@@ -3822,21 +3829,6 @@ async def test_stop_listening_marks_failed_when_stop_raises(retained_speech, fai
     assert rec in ctl._history
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
-
-
-@pytest.fixture
-def failed_session_database(monkeypatch, tmp_path, empty_transcript_db):
-    # Other lifecycle tests temporarily rebind the database. Retire their
-    # memoized connections so both the worker write and this read use one DB.
-    web_api.db._close_all_connections()
-    path = tmp_path / "transcripts.db"
-    path.write_bytes(empty_transcript_db)
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(web_api.db, "_DB_PATH", path)
-    try:
-        yield web_api.db
-    finally:
-        web_api.db._close_all_connections()
 
 
 @pytest.mark.asyncio
@@ -4633,7 +4625,6 @@ async def test_early_pipeline_failure_releases_claim_and_temporary_prewarm(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("failed_session_database")
 @pytest.mark.parametrize("blocked_phase", ["prewarm", "import"])
 async def test_explicit_stop_during_cold_start_aborts_before_provider_activation(monkeypatch, blocked_phase):
     ctl = ScriberWebController(asyncio.get_running_loop())
@@ -5091,7 +5082,7 @@ async def test_shutdown_drain_reports_a_pending_detached_task():
 
 
 @pytest.mark.asyncio
-async def test_hotkey_dispatch_is_owned_by_the_controller_task_lifecycle(monkeypatch, failed_session_database):
+async def test_hotkey_dispatch_is_owned_by_the_controller_task_lifecycle(monkeypatch):
     monkeypatch.setattr("src.web_api_live_mic_control.capture_dictation_target", lambda: None)
     ctl = ScriberWebController(asyncio.get_running_loop())
     task_started = asyncio.Event()
@@ -5289,7 +5280,7 @@ async def test_start_listening_passes_temporary_prewarm_when_always_on_disabled(
 
 
 @pytest.mark.asyncio
-async def test_dispatch_hotkey_toggle_debounces_rapid_events(monkeypatch, failed_session_database):
+async def test_dispatch_hotkey_toggle_debounces_rapid_events(monkeypatch):
     monkeypatch.setattr("src.web_api_live_mic_control.capture_dictation_target", lambda: None)
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)

@@ -7,6 +7,8 @@ import pytest
 from src.config import Config
 from src.web_api import ScriberWebController
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 class _SlowPipeline:
     def __init__(self, *args, **kwargs):

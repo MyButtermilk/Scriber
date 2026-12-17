@@ -4,22 +4,17 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 
-from src import database
 from src.config import Config
 from src.data.latency_metrics_store import LatencyMetricsStore
 from src.web_api import ScriberWebController
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 @pytest.fixture(autouse=True)
-def isolate_controller_database(tmp_path, monkeypatch):
-    database._close_all_connections()
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+def configure_diagnostics(monkeypatch):
     monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False)
     monkeypatch.setattr(Config, "DIAGNOSTIC_LOGGING_ENABLED", True)
-    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
-    yield
-    database._close_all_connections()
 
 
 @pytest.fixture

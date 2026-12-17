@@ -23,29 +23,15 @@ from src.data.transcript_artifact_store import AttemptState, StageUnit
 from src.transcript_artifacts import FrozenTranscriptionRoute
 from src.web_api import ScriberWebController, TranscriptRecord
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 _DURABLE_TRANSCRIPT_TEXT = "Recovered from the durable provider result."
 
 
 @pytest.fixture
-def isolated_recovery_database(monkeypatch, tmp_path, empty_job_db):
-    """Keep controller startup and all recovery projections inside the test dir."""
-
-    runtime_dir = tmp_path / "runtime"
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    db_path = runtime_dir / "transcripts.db"
-    db_path.write_bytes(empty_job_db)
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(runtime_dir))
-    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(db_path))
-    monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(runtime_dir / "downloads"))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
+def isolated_recovery_database(monkeypatch, controller_database):
     monkeypatch.setattr(Config, "AUTO_SUMMARIZE", False)
-    monkeypatch.setattr(database, "_DB_PATH", db_path)
-    database._close_all_connections()
-    try:
-        yield db_path
-    finally:
-        database._close_all_connections()
+    return controller_database
 
 
 def _persist_file_projection(

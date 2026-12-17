@@ -22,20 +22,13 @@ from src.core.provider_audio_formats import AudioInputFormat
 from src.data.job_store import JobStatus, JobStore, JobType
 from src.web_api import ScriberWebController, TranscriptRecord
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 @pytest.fixture
-def isolated_database(monkeypatch, tmp_path, empty_job_db):
-    database._close_all_connections()
-    path = tmp_path / "transcripts.db"
-    path.write_bytes(empty_job_db)
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(path))
-    monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(tmp_path / "downloads"))
-    monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
-    monkeypatch.setattr(database, "_DB_PATH", path)
+def isolated_database(monkeypatch, controller_database):
     monkeypatch.setattr(Config, "AUTO_SUMMARIZE", False)
-    yield path
-    database._close_all_connections()
+    return controller_database
 
 
 async def failed_checkpoint_job(path, *, unknown=False):

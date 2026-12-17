@@ -10,6 +10,8 @@ from src.config import Config
 from src.core.provider_audio_formats import AudioInputFormat
 from src.web_api import ScriberWebController
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 def _write_five_second_wav(path: Path) -> None:
     """Write the shortest benchmark-approved fixture: 5 s of mono PCM16."""

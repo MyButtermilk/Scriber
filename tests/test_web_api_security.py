@@ -9,18 +9,12 @@ import pytest
 from aiohttp import WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 
-from src import database, web_api
+from src import web_api
 from src.api import youtube_routes
 from src.api.youtube_browser_session import browser_session_middleware
 from src.web_api import APP_SHUTDOWN_EVENT, ScriberWebController
 
-
-@pytest.fixture(autouse=True)
-def isolate_controller_database(monkeypatch, tmp_path):
-    database._close_all_connections()
-    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
-    yield
-    database._close_all_connections()
+pytestmark = pytest.mark.usefixtures("controller_database")
 
 
 @pytest.mark.asyncio

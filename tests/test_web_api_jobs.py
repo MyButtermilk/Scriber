@@ -18,6 +18,8 @@ from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.web_api import ScriberWebController, TranscriptRecord
 from src.youtube_download import DownloadProgress, YouTubeCaptionCue, YouTubeDownloadError, YouTubeTranscript
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 class _DurableParentHarness:
     """Small conditional-parent store for lifecycle tests with mocked persistence."""
@@ -66,25 +68,6 @@ def _install_durable_parent_harness(
     monkeypatch.setattr(web_api.db, "save_transcript", harness.save_sync)
     monkeypatch.setattr(ctl, "_transition_terminal_parent_to_db_async", harness.transition)
     return harness
-
-
-@pytest.fixture
-def isolated_youtube_database(monkeypatch, tmp_path, empty_transcript_db):
-    """Keep the public YouTube workflow and canonical projection test-local."""
-    runtime_dir = tmp_path / "runtime"
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    db_path = runtime_dir / "transcripts.db"
-    db_path.write_bytes(empty_transcript_db)
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(runtime_dir))
-    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(db_path))
-    monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(runtime_dir / "downloads"))
-    monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
-    monkeypatch.setattr(web_api.db, "_DB_PATH", db_path)
-    web_api.db._close_all_connections()
-    try:
-        yield runtime_dir
-    finally:
-        web_api.db._close_all_connections()
 
 
 def _file_upload_plan(
@@ -3323,12 +3306,11 @@ async def test_start_youtube_transcription_persists_job_lifecycle(monkeypatch, t
 @pytest.mark.asyncio
 async def test_completed_youtube_detail_persists_probed_duration(
     monkeypatch,
-    isolated_youtube_database,
+    tmp_path,
 ):
-    runtime_dir = isolated_youtube_database
-    store = JobStore(db_path=runtime_dir / "jobs.db")
+    store = JobStore(db_path=tmp_path / "jobs.db")
     ctl = ScriberWebController(asyncio.get_running_loop(), job_store=store)
-    ctl._downloads_dir = runtime_dir / "downloads"
+    ctl._downloads_dir = tmp_path / "downloads"
 
     async def download_audio(_url, *, output_dir, on_progress=None):
         del on_progress
@@ -3507,9 +3489,7 @@ def test_live_record_start_exposes_wall_clock_attempt_start() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("same_record", [True, False])
-async def test_history_update_deletion_identifies_the_record_even_during_throttling(
-    isolated_youtube_database, same_record
-) -> None:
+async def test_history_update_deletion_identifies_the_record_even_during_throttling(same_record) -> None:
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._history_broadcast_interval = 10.0
     ctl._history_broadcast_last = time.monotonic()
@@ -4848,12 +4828,12 @@ async def test_youtube_captions_skip_audio_download_and_stt_provider(monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cohere_planned", [False, True], ids=["installed-parakeet", "missing-cohere"])
 async def test_youtube_audio_fallback_checks_frozen_local_model_after_settings_change(
-    monkeypatch, isolated_youtube_database, cohere_planned
+    monkeypatch, tmp_path, cohere_planned
 ):
     from src import cohere_model, onnx_stt
 
     ctl = ScriberWebController(asyncio.get_running_loop())
-    rec = _completed_record(transcript_type="youtube", tmp_path=isolated_youtube_database)
+    rec = _completed_record(transcript_type="youtube", tmp_path=tmp_path)
     rec._youtube_prefer_captions = True
     planned = cohere_model.MODEL_ID if cohere_planned else onnx_stt.DEFAULT_MODEL
     selected = onnx_stt.DEFAULT_MODEL if cohere_planned else cohere_model.MODEL_ID
@@ -4892,7 +4872,6 @@ async def test_youtube_audio_fallback_checks_frozen_local_model_after_settings_c
 async def test_youtube_audio_status_is_truthful_before_bytes_and_during_403_retry(
     monkeypatch,
     tmp_path,
-    isolated_youtube_database,
 ):
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._downloads_dir = tmp_path / "downloads"
@@ -5491,9 +5470,7 @@ async def test_youtube_attempt_lease_covers_download_and_long_local_diarization(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unexpected", [False, True])
-async def test_youtube_failure_stops_lease_guard_before_attempt_cleanup(
-    monkeypatch, tmp_path, isolated_youtube_database, unexpected
-):
+async def test_youtube_failure_stops_lease_guard_before_attempt_cleanup(monkeypatch, tmp_path, unexpected):
     ctl = ScriberWebController(asyncio.get_running_loop())
     ctl._downloads_dir = tmp_path / "downloads"
     rec = _completed_record(transcript_type="youtube", tmp_path=tmp_path)
