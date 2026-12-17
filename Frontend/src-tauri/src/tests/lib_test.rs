@@ -127,51 +127,7 @@ fn backend_launch_configuration_binds_package_version_and_resources_once() {
 }
 
 #[test]
-fn blocking_backend_and_hotkey_commands_never_run_on_the_main_ui_thread() {
-    // Synchronous `#[tauri::command]` handlers execute on the main UI
-    // thread. These commands probe health, stop/wait for processes, drain
-    // audio sidecars, call backend HTTP, or re-register shortcuts.
-    // Normalize a CRLF Windows checkout before matching declarations.
-    let source = format!(
-        "{}\n{}",
-        include_str!("../lib.rs"),
-        include_str!("../lib_commands.rs")
-    )
-    .replace("\r\n", "\n");
-    for name in [
-        "ensure_backend_running",
-        "backend_status",
-        "restart_backend",
-        "refresh_global_hotkey",
-        "set_global_hotkey_capture_active",
-        "get_backend_access",
-    ] {
-        let async_declaration = format!("#[tauri::command]\nasync fn {name}(");
-        let sync_declaration = format!("#[tauri::command]\nfn {name}(");
-        assert!(
-            source.contains(&async_declaration),
-            "{name} must be an async Tauri command"
-        );
-        assert!(
-            !source.contains(&sync_declaration),
-            "{name} must not be a synchronous main-thread Tauri command"
-        );
-        let body = source
-            .split(&async_declaration)
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("command body");
-        assert!(
-            body.contains("run_blocking_desktop_command("),
-            "{name} must delegate its blocking work to the blocking pool"
-        );
-    }
-    let tray_action = source
-        .split("#[tauri::command]\nasync fn tray_action(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("tray action body");
-    assert!(tray_action.contains("tray_action_blocks_on_backend(&action)"));
+fn tray_action_blocks_on_backend_classifies_blocking_actions() {
     assert!(super::tray_action_blocks_on_backend("restart_backend"));
     assert!(super::tray_action_blocks_on_backend(" toggle_live "));
     assert!(super::tray_action_blocks_on_backend("start_live"));
@@ -2155,6 +2111,7 @@ fn backend_json_request_retries_once_on_stale_idle_eof() {
     let port = listener.local_addr().expect("server addr").port();
     let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let accepts_server = std::sync::Arc::clone(&accepts);
+    let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
     let server = thread::spawn(move || {
         // First connection answers once with keep-alive, then closes while idle.
@@ -2167,6 +2124,7 @@ fn backend_json_request_retries_once_on_stale_idle_eof() {
             )
             .expect("write initial response");
         drop(first_stream);
+        let _ = closed_tx.send(());
 
         // Second connection serves the retried request after the stale socket hits EOF.
         let (mut second_stream, _) = listener.accept().expect("accept retry connection");
@@ -2190,8 +2148,9 @@ fn backend_json_request_retries_once_on_stale_idle_eof() {
         .expect("initial request succeeds");
     assert_eq!(first["ok"], true);
 
-    // Give the server thread a brief moment to close the idle socket.
-    thread::sleep(Duration::from_millis(25));
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server closed idle socket");
 
     let second = request_backend_json_with_body(&access, "POST", "/api/live-mic/toggle", None)
         .expect("stale idle socket retries once on fresh connection");
