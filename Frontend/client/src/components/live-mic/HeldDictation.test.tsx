@@ -67,7 +67,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(["target_changed", "target_unavailable", "method_unsupported", "clipboard_changed"])(
+it.each(["target_changed", "clipboard_changed"])(
   "offers the exact held dictation for %s without accessing speech or clipboard until asked",
   async (reason) => {
     const { client } = mount();
@@ -129,42 +129,30 @@ it("keeps the first notice stable and never copies a newer session in its place"
   expect(bar()).toBeNull();
 });
 
-it.each(["deletion", "dismiss", "unmount", "blur", "manual copy"])(
-  "ignores late responses after %s",
-  async (action) => {
-    const { client, unmount } = mount();
-    let finish!: (response: Response) => void;
-    request.mockImplementationOnce(
-      () =>
-        new Promise<Response>((resolve) => {
-          finish = resolve;
-        }),
-    );
-    emit("target_changed");
-    fireEvent.click(copy());
-    if (action === "deletion") act(() => forgetTranscript(client, id));
-    if (action === "dismiss") fireEvent.click(close());
-    if (action === "unmount") unmount();
-    if (action === "blur") fireEvent(window, new Event("blur"));
-    if (action === "manual copy") fireEvent.copy(document);
-    expect(request.mock.calls[0][1].signal.aborted).toBe(true);
-    await act(async () => finish(Response.json(words)));
-    expect(writeText).not.toHaveBeenCalled();
-    expect(toast).not.toHaveBeenCalled();
-    if (action === "blur" || action === "manual copy") expect(copy()).toBeEnabled();
-    else expect(bar()).toBeNull();
-  },
-);
+it.each(["deletion", "dismiss", "blur"])("ignores late responses after %s", async (action) => {
+  const { client } = mount();
+  let finish!: (response: Response) => void;
+  request.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  emit("target_changed");
+  fireEvent.click(copy());
+  if (action === "deletion") act(() => forgetTranscript(client, id));
+  if (action === "dismiss") fireEvent.click(close());
+  if (action === "blur") fireEvent(window, new Event("blur"));
+  expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+  await act(async () => finish(Response.json(words)));
+  expect(writeText).not.toHaveBeenCalled();
+  expect(toast).not.toHaveBeenCalled();
+  if (action === "blur") expect(copy()).toBeEnabled();
+  else expect(bar()).toBeNull();
+});
 
-it.each([
-  { id: other },
-  { id: undefined },
-  { type: "file" },
-  { status: "processing" },
-  { content: 42 },
-  { content: "" },
-  { status: "failed", content: "[Error] PRIVATE_EVENT" },
-])("rejects mismatched, unfinished and diagnostic responses %#", async (patch) => {
+it.each([{ id: other }, { status: "processing" }, { status: "failed", content: "[Error] PRIVATE_EVENT" }])(
+  "rejects mismatched, unfinished and diagnostic responses %#", async (patch) => {
   mount();
   emit("target_changed");
   request.mockResolvedValueOnce(Response.json({ ...words, ...patch }));

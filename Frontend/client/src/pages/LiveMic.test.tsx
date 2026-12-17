@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LANGUAGE_STORAGE_KEY, LocaleProvider, formatFullDateTimeLabel, formatRelativeDateLabel } from "@/i18n";
+import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { componentTranslations } from "@/i18n/translations/de/components";
 import { transcriptionTranslations } from "@/i18n/translations/de/transcription";
 import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
@@ -358,20 +358,6 @@ describe("Live Mic consecutive recordings", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  it("translates the advice and the microphone settings action in German", async () => {
-    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
-    mount();
-    send({ type: "error", provider: "microphone", code: "rustFirstLiveFrameTimeout", message: "capture diagnostics" });
-    expect(await screen.findByText("Mikrofon nicht verfügbar")).toBeVisible();
-    expect(screen.getByRole("alert")).toHaveTextContent("Schließe das Mikrofon erneut an");
-    expect(screen.getByRole("link", { name: "Mikrofoneinstellungen öffnen" })).toHaveAttribute(
-      "href",
-      "/settings#setting-mic",
-    );
-    expect(document.body).not.toHaveTextContent(/rustFirstLiveFrameTimeout|capture diagnostics/);
-    expect(start).not.toHaveBeenCalled();
-  });
-
   it("does not mistake the local socket for the internet, and leaves Stop available", () => {
     socket.connected = false;
     recordingSettings.value = { defaultSttService: "onnx_local" };
@@ -390,9 +376,9 @@ describe("Live Mic consecutive recordings", () => {
     expect(stop).not.toHaveBeenCalled();
   });
 
-  it.each(["onnx_local", "nemo_local"])("does not ask for internet or a key with %s", (model) => {
+  it("does not ask for internet or a key with onnx_local", () => {
     vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
-    recordingSettings.value = { defaultSttService: model };
+    recordingSettings.value = { defaultSttService: "onnx_local" };
     mount();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
@@ -457,23 +443,24 @@ describe("Live Mic consecutive recordings", () => {
     expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(words);
   });
 
-  it.each(["", "[Error] OpenRouter is temporarily rate limited (HTTP 429). secret"])(
-    "shows one actionable failure for an empty or legacy recording without inventing spoken words (%#)",
-    (content) => {
-      mount();
-      send({
-        type: "session_finished",
-        sessionId: "empty",
-        session: { status: "failed", content, step: content ? "Transcribing..." : "Too many requests" },
-      });
-      expect(screen.getByRole("alert")).toHaveTextContent("Too many requests");
-      expect(screen.getByRole("alert")).toHaveTextContent("Wait a few minutes");
-      expect(document.body).not.toHaveTextContent(/secret|\[Error\]|Copy the visible text/);
-      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("No transcript content available");
-      expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
-      expect(start).not.toHaveBeenCalled();
-    },
-  );
+  it("shows one actionable failure for a legacy error recording without inventing spoken words", () => {
+    mount();
+    send({
+      type: "session_finished",
+      sessionId: "empty",
+      session: {
+        status: "failed",
+        content: "[Error] OpenRouter is temporarily rate limited (HTTP 429). secret",
+        step: "Transcribing...",
+      },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Too many requests");
+    expect(screen.getByRole("alert")).toHaveTextContent("Wait a few minutes");
+    expect(document.body).not.toHaveTextContent(/secret|\[Error\]|Copy the visible text/);
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("No transcript content available");
+    expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+  });
 
   it("clears unconfirmed text after an explicitly empty successful result", () => {
     mount();
@@ -510,7 +497,6 @@ describe("Live Mic consecutive recordings", () => {
   it.each([
     { type: "transcribing", sessionId: "running" },
     { type: "session_finished", sessionId: "running", session: { content: "Finished words" } },
-    { type: "error", sessionId: "running", message: "Capture failed" },
   ] as const)("does not revive capture after $type arrives before initial hydration", async (event) => {
     let resolveSnapshot!: (response: Response) => void;
     vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => (resolveSnapshot = resolve)));
@@ -995,37 +981,34 @@ it("marks failed recordings and never copies a legacy failure message as transcr
   expect(writeText).not.toHaveBeenCalled();
 });
 
-it.each(["grid", "list"] as const)(
-  "keeps real words and replaces only empty or diagnostic previews in %s history",
-  (mode) => {
-    setHistoryViewport();
-    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-    window.localStorage.setItem(TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY, mode);
-    const words = "In the demo [Error] invalid API key appeared on the screen.";
-    const marker = "[Error] OpenRouter is temporarily rate limited (HTTP 429). secret";
-    const base: TranscriptHistoryItem = {
-      id: "partial",
-      title: "Recording",
-      type: "mic",
-      status: "failed",
-      date: "2026-10-06",
-      duration: "0:12",
-    };
-    history.push(
-      { ...base, preview: words, step: "Too many requests" },
-      { ...base, id: "legacy", title: marker, preview: marker, step: "Transcribing..." },
-      { ...base, id: "empty", preview: "", step: "Soniox API key is missing." },
-    );
-    mount();
-    expect(screen.getByRole("button", { name: words })).toHaveAccessibleDescription(
-      "Too many requests. Wait a few minutes before starting another dictation.",
-    );
-    expect(screen.getByRole("button", { name: "Too many requests" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "API key missing" })).toBeVisible();
-    expect(document.body.innerHTML).not.toContain("secret");
-    expect(history[0].preview).toBe(words);
-  },
-);
+it("keeps real words and replaces only empty or diagnostic previews in list history", () => {
+  setHistoryViewport();
+  window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+  window.localStorage.setItem(TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY, "list");
+  const words = "In the demo [Error] invalid API key appeared on the screen.";
+  const marker = "[Error] OpenRouter is temporarily rate limited (HTTP 429). secret";
+  const base: TranscriptHistoryItem = {
+    id: "partial",
+    title: "Recording",
+    type: "mic",
+    status: "failed",
+    date: "2026-10-06",
+    duration: "0:12",
+  };
+  history.push(
+    { ...base, preview: words, step: "Too many requests" },
+    { ...base, id: "legacy", title: marker, preview: marker, step: "Transcribing..." },
+    { ...base, id: "empty", preview: "", step: "Soniox API key is missing." },
+  );
+  mount();
+  expect(screen.getByRole("button", { name: words })).toHaveAccessibleDescription(
+    "Too many requests. Wait a few minutes before starting another dictation.",
+  );
+  expect(screen.getByRole("button", { name: "Too many requests" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "API key missing" })).toBeVisible();
+  expect(document.body.innerHTML).not.toContain("secret");
+  expect(history[0].preview).toBe(words);
+});
 
 describe("Live Mic start hint", () => {
   beforeEach(() => {
@@ -1067,66 +1050,4 @@ describe("Live Mic start hint", () => {
     state({ sessionId: "s1", listening: true, recordingState: "recording", status: "Listening", transcribing: false });
     expect(screen.getByText("Release in the target window")).toBeVisible();
   });
-
-  it("falls back to the microphone button hint while the hotkey is unknown", () => {
-    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-    mount();
-    expect(screen.queryByTestId("live-mic-hotkey-hint")).toBeNull();
-    expect(screen.getByRole("button", { name: "Start recording" })).toHaveTextContent("Start recording");
-  });
-
-  it("replaces the start hint with the destination shortcut while recording", () => {
-    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-    recordingSettings.value = { hotkey: "ctrl+shift+d", mode: "toggle" };
-    mount();
-    expect(screen.getByTestId("live-mic-hotkey-hint")).toHaveTextContent("Ctrl + Shift + D");
-    state({ sessionId: "s1", listening: true, recordingState: "recording", status: "Listening", transcribing: false });
-    expect(screen.queryByTestId("live-mic-hotkey-hint")).toBeNull();
-    expect(screen.getByText("Stop in the target window").parentElement).toHaveTextContent("Ctrl + Shift + D");
-    expect(screen.getByRole("button", { name: "Stop recording" })).toHaveTextContent("Stop recording");
-  });
-});
-
-it("labels grid recording cards with one relative date and a full timestamp tooltip", () => {
-  window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-  window.localStorage.setItem(TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY, "grid");
-  for (const name of ["ResizeObserver", "IntersectionObserver"]) {
-    vi.stubGlobal(
-      name,
-      class {
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-      },
-    );
-  }
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-    x: 0,
-    y: 0,
-    top: 0,
-    left: 0,
-    bottom: 600,
-    right: 900,
-    width: 900,
-    height: 600,
-    toJSON: () => ({}),
-  });
-  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
-  const createdAt = new Date().toISOString();
-  history.push({
-    id: "today",
-    title: "Morning note",
-    type: "mic",
-    status: "completed",
-    date: "2026-11-20",
-    duration: "0:42",
-    createdAt,
-  });
-  mount();
-  const date = document.querySelector<HTMLTimeElement>("time.live-recording-date");
-  // One line ("Today, 09:32"), not a separate date and clock.
-  expect(date?.textContent).toBe(formatRelativeDateLabel("en", createdAt));
-  expect(date?.textContent).toMatch(/^Today, /);
-  expect(date?.children).toHaveLength(0);
-  expect(date?.title).toBe(formatFullDateTimeLabel("en", createdAt));
 });

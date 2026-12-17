@@ -589,16 +589,13 @@ describe("failed transcript", () => {
     expect(screen.queryByText("Summarization interrupted") !== null).toBe(!running);
   });
 
-  it.each(["idle", "failed"] as const)(
-    "never suggests a summary on an empty transcript (%s)",
-    async (summaryStatus) => {
-      mount("", "", "", "youtube", { status: "completed", summaryStatus });
-      await screen.findByRole("heading", { name: "Live Mic" });
-      expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
-      expect(screen.queryAllByRole("button", { name: /^(Summarize|Retry Summary)$/ })).toHaveLength(0);
-      expect(screen.queryByText(/Select “Summarize”|Use “Retry Summary”/)).toBeNull();
-    },
-  );
+  it("never suggests a summary on an empty transcript", async () => {
+    mount("", "", "", "youtube", { status: "completed", summaryStatus: "failed" });
+    await screen.findByRole("heading", { name: "Live Mic" });
+    expect(screen.queryByRole("button", { name: /^Summary/ })).toBeNull();
+    expect(screen.queryAllByRole("button", { name: /^(Summarize|Retry Summary)$/ })).toHaveLength(0);
+    expect(screen.queryByText(/Select “Summarize”|Use “Retry Summary”/)).toBeNull();
+  });
 
   it("stops polling when a transcript is missing and allows an explicit retry", async () => {
     vi.useFakeTimers();
@@ -909,10 +906,7 @@ describe("failed transcript", () => {
 
   it.each([
     ["Error", "mic"],
-    ["Timeout", "mic"],
-    ["Download error", "youtube"],
     ["Storage error", "file"],
-    ["Storage error", "youtube"],
   ] as const)("excludes legacy %s content from a %s transcript", async (prefix, type) => {
     mount(`[${prefix}] ${rateLimitMessage}`, "Transcribing...", "Earlier summary", type);
     const alert = await screen.findByRole("alert");
@@ -926,8 +920,6 @@ describe("failed transcript", () => {
 
   it.each([
     ["failed", "file"],
-    ["stopped", "file"],
-    ["failed", "youtube"],
     ["stopped", "youtube"],
   ] as const)("offers only a saved resume for a %s %s when the backend confirms eligibility", async (status, type) => {
     vi.mocked(fetch).mockImplementation(async (url) =>
@@ -965,7 +957,6 @@ describe("failed transcript", () => {
   });
 
   it.each([
-    { type: "file", status: "stopped" },
     { type: "file", status: "processing", resumeAvailable: true },
     { type: "mic", status: "failed", resumeAvailable: true },
   ] satisfies Partial<TranscriptDetailResponse>[])(

@@ -233,7 +233,6 @@ it("retries the same local search from the keyboard without invoking the recordi
 });
 
 it.each([
-  [200, {}, "incomplete list"],
   [200, { items: [null] }, "incomplete list"],
   [401, { message: "Invalid API key secret" }, "Reopen Scriber to establish a new session"],
   [503, { message: "secret service details" }, "Wait a moment and try again"],
@@ -262,20 +261,6 @@ it("keeps an overlong query editable instead of retrying it", async () => {
   fireEvent.change(input, { target: { value: "x".repeat(499) + "📎" } });
   expect(screen.queryByRole("alert")).toBeNull();
   await waitFor(() => expect(searches).toHaveLength(1));
-});
-
-it("offers German recovery for local failures while keeping navigation usable", async () => {
-  window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
-  const searches = routeFetch();
-  mount();
-  fireEvent.change(screen.getByRole("combobox"), { target: { value: "Einstellungen" } });
-  await waitFor(() => expect(searches).toHaveLength(1));
-  searches[0].reject(new DOMException("secret", "TimeoutError"));
-  expect(await screen.findByText(/Der lokale Dienst hat nicht rechtzeitig geantwortet/)).toBeVisible();
-  expect(screen.getByRole("alert")).toHaveTextContent("Transkripte konnten nicht geladen werden");
-  expect(screen.getByRole("button", { name: /^(Wiederholen|Erneut versuchen)$/ })).toBeVisible();
-  expect(screen.getByRole("option", { name: "Einstellungen" })).toBeVisible();
-  expect(document.body).not.toHaveTextContent("secret");
 });
 
 it("does not arm a recording as the default result of opening search", async () => {

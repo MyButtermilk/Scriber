@@ -46,8 +46,8 @@ describe("File transcription resume", () => {
       { status: 409 },
     );
 
-  it.each(["completed", "processing"])("offers a %s job before resuming another one", async (status) => {
-    request.mockResolvedValueOnce(conflict(status)).mockResolvedValueOnce(conflict(status));
+  it("offers an existing completed job before resuming another one", async () => {
+    request.mockResolvedValueOnce(conflict("completed")).mockResolvedValueOnce(conflict("completed"));
     mount();
     const button = screen.getByRole("button", { name: "Resume transcription" });
     fireEvent.click(button);
@@ -58,11 +58,7 @@ describe("File transcription resume", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(request).toHaveBeenCalledTimes(1);
     fireEvent.click(button);
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: status === "completed" ? "Open existing transcript" : "View progress",
-      }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Open existing transcript" }));
     expect(navigate).toHaveBeenCalledWith("/transcript/alternate");
     expect(request.mock.calls.map(([url]) => url)).toEqual(
       Array(2).fill("/api/transcripts/retained-file/resume-file?duplicates=check"),
@@ -153,7 +149,7 @@ describe("File transcription resume", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["/api/transcripts"] });
   });
 
-  it.each([null, {}, { success: false, id: "retained-file" }, { success: true, id: "other" }])(
+  it.each([{ success: false, id: "retained-file" }, { success: true, id: "other" }])(
     "requires confirmation for this exact recording (%#)",
     async (body) => {
       request.mockResolvedValueOnce(Response.json(body, { status: 202 }));

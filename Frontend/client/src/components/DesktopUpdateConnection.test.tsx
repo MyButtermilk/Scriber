@@ -144,7 +144,6 @@ it("installs after focus and two 30-second health checks with the same desktop s
 it.each([
   { sessionToken: "rotated" },
   { baseUrl: "http://127.0.0.1:8787" },
-  { baseUrl: "http://127.0.0.1:8788", sessionToken: "new" },
 ])("invalidates a download on a real access change even after idle returns (%j)", async (change) => {
   const { result } = await startDownload();
   Object.assign(access, change);

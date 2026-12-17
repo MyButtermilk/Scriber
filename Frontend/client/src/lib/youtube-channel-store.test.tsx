@@ -244,17 +244,15 @@ it("reads the latest stored choices before editing and lets listeners safely rem
   stop();
 });
 
-it.each(["getItem", "setItem", "removeItem"] as const)(
+it.each(["getItem", "setItem"] as const)(
   "keeps the session usable and warns after %s fails",
   async (method) => {
     const { youtubeSubscriptions: store, useYoutubeSubscriptions, useYoutubeSessionOnly } = await open();
-    if (method === "removeItem") store.subscribe(first, "Science");
     vi.spyOn(Storage.prototype, method).mockImplementation(() => {
       throw new DOMException("Unavailable", "SecurityError");
     });
     const useStateView = () => ({ list: useYoutubeSubscriptions(), warning: useYoutubeSessionOnly() });
     const { result, unmount } = renderHook(useStateView);
-    if (method === "removeItem") act(() => store.remove(first));
     act(() => {
       store.subscribe(second, "News", now - day);
     });

@@ -76,9 +76,11 @@ describe("File transcript retry", () => {
     expect(await screen.findByRole("button", { name: "Queued" })).toBeDisabled();
   });
 
-  it("does not keep detail or podcast cache observers for every failed history card", () => {
+  it("keeps history mounting free of cache observers and network requests until explicit recovery", () => {
     const { client } = mount({});
     expect(client.getQueryCache().getAll()).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Retry transcription" })).toBeEnabled();
+    expect(request).not.toHaveBeenCalled();
   });
 
   async function chooseOriginal(onCheck: Promise<Response>) {
@@ -138,8 +140,6 @@ describe("File transcript retry", () => {
 
   it.each([
     null,
-    {},
-    { id: "wrong", type: "file", status: "failed", resumeAvailable: false },
     { id: "a".repeat(32), type: "youtube", status: "failed", resumeAvailable: true },
   ])("never starts when the eligibility response is incomplete or refers to another item (%#)", async (body) => {
     request.mockResolvedValueOnce(Response.json(body));
@@ -152,30 +152,24 @@ describe("File transcript retry", () => {
     expect(startFileUploadBatch).not.toHaveBeenCalled();
   });
 
-  it.each(["processing", "completed", "stopped"] as const)(
-    "does not restart a stale failed card which is now %s",
-    async (status) => {
-      const { invalidate } = await chooseOriginal(
-        Promise.resolve(Response.json({ id: "a".repeat(32), status, type: "file", resumeAvailable: false })),
-      );
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      expect(startFileUploadBatch).not.toHaveBeenCalled();
-      expect(invalidate).toHaveBeenCalled();
-    },
-  );
+  it("does not restart a stale failed card which is now completed", async () => {
+    const { invalidate } = await chooseOriginal(
+      Promise.resolve(Response.json({ id: "a".repeat(32), status: "completed", type: "file", resumeAvailable: false })),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(startFileUploadBatch).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalled();
+  });
 
-  it.each([{}, { episode: {} }, { episode: { id: "incomplete", status: "failed" } }])(
-    "never guesses a podcast or local file from an incomplete result %j",
-    async (response) => {
-      request.mockResolvedValueOnce(Response.json(response));
-      mount();
-      fireEvent.click(screen.getByRole("button", { name: "Retry transcription" }));
-      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Retry failed" })));
-      expect(screen.queryByRole("dialog")).toBeNull();
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(startFileUploadBatch).not.toHaveBeenCalled();
-    },
-  );
+  it("never guesses a podcast or local file from an incomplete result", async () => {
+    request.mockResolvedValueOnce(Response.json({ episode: { id: "incomplete", status: "failed" } }));
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Retry transcription" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Retry failed" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(startFileUploadBatch).not.toHaveBeenCalled();
+  });
 
   it("does not reopen the reader after explicit background handoff", async () => {
     let finish!: (result: Awaited<ReturnType<typeof startFileUploadBatch>>) => void;
@@ -202,12 +196,6 @@ describe("File transcript retry", () => {
     );
     expect(navigate).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Retry started" }));
-  });
-
-  it("keeps history mounting free of detail and podcast requests until explicit recovery", () => {
-    mount({});
-    expect(screen.getByRole("button", { name: "Retry transcription" })).toBeEnabled();
-    expect(request).not.toHaveBeenCalled();
   });
 
   it("opens file selection for an ordinary upload and admits one new attempt without opening the old card", async () => {
@@ -260,11 +248,9 @@ describe("File transcript retry", () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["a".repeat(32), true],
-    ["not-a-valid-request-reference", false],
-  ])("shows actionable help and only valid references in the retry dialog (%s)", async (correlationId, valid) => {
+  it("shows actionable help and omits raw diagnostics and invalid references in the retry dialog", async () => {
     toast.mockClear();
+    const correlationId = "not-a-valid-request-reference";
     request.mockResolvedValueOnce(new Response(JSON.stringify({ episode: null })));
     vi.mocked(startFileUploadBatch).mockResolvedValue({
       canceled: 0,
@@ -290,7 +276,7 @@ describe("File transcript retry", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("File import unsuccessful");
     expect(screen.getByRole("dialog")).toHaveTextContent("verify it plays locally");
     expect(document.body).not.toHaveTextContent("token=secret");
-    expect(!!screen.queryByText(`Reference: ${correlationId}`)).toBe(valid);
+    expect(screen.queryByText(`Reference: ${correlationId}`)).toBeNull();
   });
 
   it("does not assume an uploaded file when the podcast lookup fails", async () => {

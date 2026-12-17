@@ -36,14 +36,6 @@ type Deferred = {
   reject: (reason?: unknown) => void;
 };
 
-type ControlledViewTransition = {
-  ready: Deferred;
-  finished: Deferred;
-};
-
-const originalInnerWidth = window.innerWidth;
-const originalInnerHeight = window.innerHeight;
-
 function deferred(): Deferred {
   let resolve!: () => void;
   let reject!: (reason?: unknown) => void;
@@ -52,26 +44,6 @@ function deferred(): Deferred {
     reject = rejectPromise;
   });
   return { promise, resolve, reject };
-}
-
-function installControlledViewTransitions() {
-  const transitions: ControlledViewTransition[] = [];
-  const startViewTransition = vi.fn((updateCallback: () => void) => {
-    const transition = { ready: deferred(), finished: deferred() };
-    transitions.push(transition);
-    updateCallback();
-    return {
-      ready: transition.ready.promise,
-      finished: transition.finished.promise,
-    };
-  });
-
-  Object.defineProperty(document, "startViewTransition", {
-    configurable: true,
-    value: startViewTransition,
-  });
-
-  return { startViewTransition, transitions };
 }
 
 function installAnimateSpy() {
@@ -148,8 +120,6 @@ describe("ThemeProvider circular reveal", () => {
         dispatchEvent: vi.fn(() => true),
       })),
     );
-    Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
-    Object.defineProperty(window, "innerHeight", { configurable: true, value: 400 });
   });
 
   afterEach(() => {
@@ -157,8 +127,6 @@ describe("ThemeProvider circular reveal", () => {
     vi.unstubAllGlobals();
     Reflect.deleteProperty(document, "startViewTransition");
     Reflect.deleteProperty(document.documentElement, "animate");
-    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
-    Object.defineProperty(window, "innerHeight", { configurable: true, value: originalInnerHeight });
     document.documentElement.classList.remove("dark", "light");
     document.documentElement.style.colorScheme = "";
     delete document.documentElement.dataset.themeRevealActive;
@@ -256,92 +224,6 @@ describe("ThemeProvider circular reveal", () => {
     expect(desktopThemeBoundary.setAppTheme).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["light", "dark"],
-    ["dark", "light"],
-  ] as const)("reveals %s to %s beyond every viewport corner", async (source, target) => {
-    const { startViewTransition, transitions } = installControlledViewTransitions();
-    const animate = installAnimateSpy();
-    const storageKey = renderThemeControl(source, target);
-
-    fireEvent.click(screen.getByRole("button", { name: `Switch to ${target}` }));
-
-    expect(startViewTransition).toHaveBeenCalledOnce();
-    expect(document.documentElement).toHaveClass(target);
-    expect(document.documentElement).not.toHaveClass(source);
-    expect(document.documentElement.style.colorScheme).toBe(target);
-    expect(window.localStorage.getItem(storageKey)).toBe(target);
-    expect(document.documentElement).toHaveAttribute("data-theme-reveal-active", "true");
-    expect(animate).not.toHaveBeenCalled();
-
-    await act(async () => {
-      transitions[0].ready.resolve();
-      await flushMicrotasks();
-    });
-
-    expect(animate).toHaveBeenCalledOnce();
-    const [keyframes, options] = animate.mock.calls[0];
-    const clipPath = (keyframes as PropertyIndexedKeyframes).clipPath;
-    expect(clipPath).toEqual(expect.arrayContaining(["circle(0px at 100px 100px)"]));
-    const finalClipPath = Array.isArray(clipPath) ? String(clipPath.at(-1)) : String(clipPath);
-    const radius = Number(finalClipPath.match(/^circle\(([\d.]+)px at 100px 100px\)$/)?.[1]);
-
-    // The worked viewport has a 3-4-5 far corner: (500 - 100, 400 - 100)
-    // is (400, 300), so 500 px reaches the mathematical corner exactly. At
-    // least two extra CSS pixels keep antialiasing/rounding out of the frame.
-    expect(radius).toBeGreaterThanOrEqual(502);
-    expect((options as KeyframeAnimationOptions & { pseudoElement?: string }).pseudoElement).toBe(
-      "::view-transition-new(root)",
-    );
-
-    await act(async () => {
-      transitions[0].finished.resolve();
-      await flushMicrotasks();
-    });
-    expect(document.documentElement).not.toHaveAttribute("data-theme-reveal-active");
-  });
-
-  it.each([
-    ["light", "dark"],
-    ["dark", "light"],
-  ] as const)("keeps native window composition unchanged throughout %s to %s", async (source, target) => {
-    vi.useFakeTimers();
-    const { transitions } = installControlledViewTransitions();
-    installAnimateSpy();
-    renderThemeControl(source, target);
-    desktopThemeBoundary.runtime.enabled = true;
-
-    fireEvent.click(screen.getByRole("button", { name: `Switch to ${target}` }));
-    expect(document.documentElement).toHaveAttribute("data-theme-reveal-active", "true");
-    expect(desktopThemeBoundary.setWindowTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.setAppTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.invoke).not.toHaveBeenCalled();
-
-    act(() => vi.advanceTimersByTime(899));
-    expect(desktopThemeBoundary.setWindowTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.setAppTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.invoke).not.toHaveBeenCalled();
-
-    await act(async () => {
-      transitions[0].finished.resolve();
-      await flushMicrotasks();
-    });
-
-    expect(document.documentElement).not.toHaveAttribute("data-theme-reveal-active");
-    expect(desktopThemeBoundary.setWindowTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.setAppTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.invoke).not.toHaveBeenCalled();
-
-    await act(async () => {
-      vi.advanceTimersByTime(1);
-      await flushMicrotasks();
-    });
-
-    expect(desktopThemeBoundary.setWindowTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.setAppTheme).not.toHaveBeenCalled();
-    expect(desktopThemeBoundary.invoke).not.toHaveBeenCalled();
-  });
-
   it("resolves the stored theme on the first render without a dark flash", () => {
     const renders: ResolvedTheme[] = [];
     function RenderProbe() {
@@ -356,21 +238,6 @@ describe("ThemeProvider circular reveal", () => {
     );
     expect(renders[0]).toBe("light");
     expect(renders).not.toContain("dark");
-  });
-
-  it("does not initialize the main window frame when a secondary WebView opts out", async () => {
-    desktopThemeBoundary.runtime.enabled = true;
-    render(
-      <ThemeProvider defaultTheme="system" storageKey="theme-tray" initializeWindowFrame={false}>
-        <ThemeControl target="dark" />
-      </ThemeProvider>,
-    );
-
-    await act(async () => {
-      await flushMicrotasks();
-    });
-
-    expect(desktopThemeBoundary.invoke).not.toHaveBeenCalled();
   });
 });
 

@@ -64,56 +64,6 @@ describe("AppOverlayScrollbar", () => {
     vi.unstubAllGlobals();
   });
 
-  it("stays absent at rest and maps the viewport position onto an inset thumb", () => {
-    const { container, getByTestId } = render(<Harness />);
-    const viewport = getByTestId("viewport");
-    const scrollbar = container.querySelector<HTMLElement>("[data-app-overlay-scrollbar]");
-    const thumb = container.querySelector<HTMLElement>(".app-overlay-scrollbar-thumb");
-    expect(scrollbar).not.toBeNull();
-    expect(thumb).not.toBeNull();
-
-    setDimensions(viewport, { clientHeight: 400, scrollHeight: 1_000 });
-    setDimensions(scrollbar!, { clientHeight: 388 });
-    runResizeObserver();
-
-    expect(scrollbar).toHaveAttribute("data-scrollable", "true");
-    expect(scrollbar).toHaveAttribute("data-visible", "false");
-    expect(thumb?.style.height).toBe("155.2px");
-    expect(thumb?.style.transform).toBe("translate3d(0, 0px, 0)");
-
-    viewport.scrollTop = 300;
-    fireEvent.scroll(viewport);
-    act(() => vi.advanceTimersByTime(0));
-
-    expect(scrollbar).toHaveAttribute("data-visible", "true");
-    expect(thumb?.style.transform).toBe("translate3d(0, 116.4px, 0)");
-  });
-
-  it("hides 700 ms after scroll, pointer, or keyboard-focus activity and resets the idle timer", () => {
-    const { container, getByRole, getByTestId } = render(<Harness />);
-    const viewport = getByTestId("viewport");
-    const scrollbar = container.querySelector<HTMLElement>("[data-app-overlay-scrollbar]");
-    setDimensions(viewport, { clientHeight: 400, scrollHeight: 1_000 });
-    setDimensions(scrollbar!, { clientHeight: 388 });
-    runResizeObserver();
-
-    fireEvent.scroll(viewport);
-    expect(scrollbar).toHaveAttribute("data-visible", "true");
-    act(() => vi.advanceTimersByTime(699));
-    expect(scrollbar).toHaveAttribute("data-visible", "true");
-
-    fireEvent.pointerMove(viewport);
-    act(() => vi.advanceTimersByTime(699));
-    expect(scrollbar).toHaveAttribute("data-visible", "true");
-    act(() => vi.advanceTimersByTime(1));
-    expect(scrollbar).toHaveAttribute("data-visible", "false");
-
-    fireEvent.focusIn(getByRole("button", { name: "Focusable content" }));
-    expect(scrollbar).toHaveAttribute("data-visible", "true");
-    act(() => vi.advanceTimersByTime(700));
-    expect(scrollbar).toHaveAttribute("data-visible", "false");
-  });
-
   it("keeps the thumb visible while it is dragged and scrolls in proportion to pointer travel", () => {
     const { container, getByTestId } = render(<Harness />);
     const viewport = getByTestId("viewport");

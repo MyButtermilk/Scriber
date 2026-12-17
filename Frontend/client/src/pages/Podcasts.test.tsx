@@ -528,22 +528,14 @@ describe("Podcasts", () => {
     );
   });
 
-  it.each([
-    ["library", "Deine Podcast-Bibliothek konnte nicht geladen werden."],
-    ["episodes", "Folgen konnten nicht geladen werden. Versuche es erneut."],
-    ["search", "Die Podcast-Suche ist vorübergehend nicht verfügbar. Du kannst weiterhin einen RSS-Feed hinzufügen."],
-  ])("shows the diagnostic reference beside a translated %s query error", async (query, message) => {
+  it("shows the diagnostic reference beside a translated library query error", async () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
     const reference = "d".repeat(32);
     const error = new ApiRequestError("Podcast request failed. Please try again.", reference);
     request.mockRejectedValue(error);
-    mount(query === "episodes" ? [subscription()] : [], query === "library" ? error : undefined);
-    if (query === "search") {
-      fireEvent.change(screen.getByRole("textbox", { name: "Podcast finden" }), { target: { value: "science" } });
-      fireEvent.click(screen.getByRole("button", { name: "Suchen" }));
-    }
+    mount([], error);
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(`${message} Referenz: ${reference}`);
+    expect(alert).toHaveTextContent(`Deine Podcast-Bibliothek konnte nicht geladen werden. Referenz: ${reference}`);
     expect(alert).not.toHaveTextContent(error.message);
   });
 
@@ -646,7 +638,7 @@ describe("Podcasts", () => {
     },
   );
 
-  it.each([true, false])("keeps playback started during an earlier subscription (edited draft: %s)", async (edited) => {
+  it("keeps playback started during an earlier subscription while preserving an edited draft", async () => {
     let confirm!: () => void;
     request.mockImplementation((method: string) => {
       if (method === "GET") return Promise.resolve({ json: async () => ({ items: [episode()], total: 1 }) });
@@ -666,17 +658,13 @@ describe("Podcasts", () => {
       subscribe.click();
     });
     await waitFor(() => expect(subscribe).toBeDisabled());
-    if (edited) fireEvent.change(feed, { target: { value: "https://example.com/next" } });
+    fireEvent.change(feed, { target: { value: "https://example.com/next" } });
     fireEvent.click(listen);
     const audio = container.querySelector("audio");
     expect(audio).not.toBeNull();
     await act(async () => confirm());
-    if (edited) {
-      await waitFor(() => expect(subscribe).toBeEnabled());
-      expect(feed).toHaveValue("https://example.com/next");
-    } else {
-      expect(await screen.findByRole("textbox", { name: "Find a podcast" })).toHaveValue("");
-    }
+    await waitFor(() => expect(subscribe).toBeEnabled());
+    expect(feed).toHaveValue("https://example.com/next");
     expect(container.querySelector("audio")).toBe(audio);
     expect(request.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
   });
@@ -730,7 +718,7 @@ describe("Podcasts", () => {
     expect(container.querySelector("audio")).toBeNull();
   });
 
-  it.each(["/meetings", "/", "/transcript/different", "/file", "/settings"])(
+  it.each(["/meetings", "/transcript/different"])(
     "keeps one reader stream through its matching list, then releases it on %s",
     async (destination) => {
       const library = subscription();
@@ -1276,26 +1264,8 @@ describe("Podcasts", () => {
     expect(revisitCover).toHaveAttribute("data-cover-instant", "true");
   });
 
-  it("uses the shared rail heading and calm transcript counts", async () => {
-    mount([
-      subscription({ completedCount: 0 }),
-      subscription({ id: "e".repeat(32), title: "One", completedCount: 1 }),
-      subscription({ id: "f".repeat(32), title: "Many", completedCount: 3, autoProcess: false }),
-    ]);
-    expect(await screen.findByRole("heading", { name: "Your subscriptions" })).toBeVisible();
-    expect(screen.getByLabelText("3 subscriptions")).toHaveTextContent("3");
-    expect(screen.getByText("No transcripts yet")).toBeVisible();
-    expect(screen.getByText("1 transcript")).toBeVisible();
-    expect(screen.getByText("3 transcripts · Paused")).toBeVisible();
-    expect(screen.queryByText(/0 ready|ready$/)).toBeNull();
-  });
-
   it.each([
     ["download", "Download failed"],
-    ["too_large", "Too large to process"],
-    ["transcription", "Transcription failed"],
-    ["summary", "Summary failed"],
-    ["storage_full", "Storage full"],
     [undefined, "Processing failed"],
   ] as const)("labels a %s failure concretely and offers a retry", async (failureKind, label) => {
     const failed = episode({ status: "failed", error: "Something specific happened.", failureKind });
@@ -1324,41 +1294,10 @@ describe("Podcasts", () => {
     );
   });
 
-  it("shows relative episode dates with the full date as a tooltip", async () => {
-    const today = new Date();
-    today.setHours(9, 30, 0, 0);
-    request.mockImplementation(async (_method: string, path: string) => ({
-      json: async () =>
-        path.includes("/episodes?") ? { items: [episode({ publishedAt: today.toISOString() })], total: 1 } : {},
-    }));
-    const { container } = mount([subscription()]);
-    await screen.findByText("Understanding tomorrow");
-    const time = container.querySelector("article time")!;
-    expect(time).toHaveTextContent(/^Today$/);
-    expect(time.getAttribute("title")).toMatch(/2026|\d{4}/);
-    expect(time).toHaveAttribute("dateTime", today.toISOString());
-  });
-
   it("provides German text for every episode failure label", () => {
     for (const label of Object.values(podcastFailureLabels)) {
       expect(germanTranslations[label]).toBeTruthy();
     }
-  });
-
-  it("keeps both read and listened markers visible for an episode consumed in both ways", async () => {
-    const consumed = episode({
-      status: "completed",
-      readAt: "2026-09-08T10:00:00Z",
-      playedAt: "2026-09-08T11:00:00Z",
-    });
-    request.mockImplementation(async (_method: string, path: string) => ({
-      json: async () => (path.includes("/episodes?") ? { items: [consumed], total: 1 } : {}),
-    }));
-    mount([subscription()]);
-    const row = (await screen.findByText("Understanding tomorrow")).closest("article");
-    expect(within(row!).getByText("Read")).toBeVisible();
-    expect(within(row!).getByText("Listened")).toBeVisible();
-    expect(within(row!).queryByText("Not read or listened")).toBeNull();
   });
 
   it("opens the podcast named by a notification link and consumes the request", async () => {

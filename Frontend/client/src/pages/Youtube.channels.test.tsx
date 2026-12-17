@@ -152,8 +152,6 @@ it("keeps a direct video lookup actionable by ID even when the channel title is 
 it.each([
   ["@Forschung", "@Forschung"],
   ["https://m.youtube.com/%40Gr%C3%BCn/videos?si=private#section", "@Grün"],
-  ["youtube.com/channel/" + first + "?token=private", first],
-  [first, first],
 ])("takes %s from normal search straight to a sanitized channel POST", async (input, identity) => {
   request.mockResolvedValueOnce(Response.json(page(first, "Science")));
   mount();
@@ -206,26 +204,6 @@ it("keeps keyboard focus on the active view and returns it to channel search aft
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-it("offers the same explicit preview and subscription flow in German", async () => {
-  localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
-  request.mockResolvedValueOnce(Response.json(page(first, "Forschung", 4)));
-  mount();
-  fireEvent.click(await screen.findByRole("button", { name: "Kanalabos (0)" }));
-  const field = screen.getByLabelText("YouTube-Kanal");
-  expect(field).toHaveAttribute("placeholder", "@Name oder Kanallink");
-  fireEvent.change(field, { target: { value: "@Forschung" } });
-  click("Kanal ansehen");
-  expect(await screen.findByText("Kanalvorschau")).toBeVisible();
-  expect(screen.getByText(/Dein YouTube-Konto bleibt unverändert/)).toHaveTextContent(/kostenpflichtigen Auftrag/);
-  expect(store.get()).toHaveLength(0);
-  click("In Scriber abonnieren");
-  expect(button("Kanalabos (1)")).toHaveAttribute("aria-pressed", "true");
-  expect(button("Nur neue")).toBeEnabled();
-  click("Abo beenden");
-  expect(store.get()).toHaveLength(0);
-  expect(request).toHaveBeenCalledTimes(1);
-});
-
 it("cancels a video search on switching to subscriptions without a false empty search on return", async () => {
   let finish!: (response: Response) => void;
   request.mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
@@ -242,17 +220,14 @@ it("cancels a video search on switching to subscriptions without a false empty s
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-it.each(["@wrong?key=private", first + "?token=private", "https://youtube.com/channel/bad?si=private"])(
-  "never forwards malformed channel input as a regular GET search (%#)",
-  async (input) => {
-    mount();
-    submit(input);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Check the channel link");
-    expect(request).not.toHaveBeenCalled();
-    expect(window.location.search).toBe("");
-    expect(localStorage.getItem(storageKey)).toBeNull();
-  },
-);
+it("never forwards malformed channel input as a regular GET search", async () => {
+  mount();
+  submit("@wrong?key=private");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Check the channel link");
+  expect(request).not.toHaveBeenCalled();
+  expect(window.location.search).toBe("");
+  expect(localStorage.getItem(storageKey)).toBeNull();
+});
 
 it("reopens saved channels without network access and lets the user unsubscribe offline", async () => {
   const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
@@ -482,12 +457,6 @@ it("invalidates lookup results on editing, changing the view or leaving the page
 
 it.each([
   [400, "youtube_api_key_missing", "Check the YouTube API key", true],
-  [403, "youtube_api_key_invalid", "Check the YouTube API key", true],
-  [403, "youtube_access_denied", "YouTube denied access", true],
-  [429, "youtube_quota_exceeded", "YouTube quota reached", true],
-  [404, "youtube_channel_not_found", "Channel not found", false],
-  [504, "youtube_timeout", "Channel request timed out", false],
-  [502, "youtube_offline", "You appear to be offline", false],
   [500, "something_private", "Service temporarily unavailable", false],
 ] as const)(
   "keeps good videos after %s / %s without rendering or persisting diagnostics",

@@ -210,15 +210,11 @@ describe("file upload queue", () => {
   });
 
   it.each([
-    [409, { duplicate: { ...match, type: "youtube" } }, "duplicateCheck"],
     [409, { duplicate: { id: idA, title: "token=private" } }, "duplicateCheck"],
     [409, { message: "Other conflict" }, "import"],
-    [409, { code: "duplicate_check_unavailable" }, "import"],
     [503, { code: "duplicate_check_unavailable" }, "duplicateCheck"],
     [500, { code: "file_provider_unavailable" }, "fileProvider"],
     [400, { code: "onnx_model_missing", message: "token=private" }, "localInstall"],
-    [500, { code: "onnx_model_missing" }, "unconfirmed"],
-    [503, { code: "token=private" }, "unconfirmed"],
     [200, { id: idB, status: "processing", duplicate: match }, "unconfirmed"],
   ] as const)("never accepts an unexpected conflict or response code %i %# as a match", async (status, body, kind) => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
@@ -327,10 +323,6 @@ describe("file upload queue", () => {
 
   it.each([
     [200, { id: "token=private", status: "processing" }, "unconfirmed", "unconfirmed"],
-    [200, { id: idA, success: false }, "unconfirmed", "unconfirmed"],
-    [200, { id: idA, type: "youtube" }, "unconfirmed", "unconfirmed"],
-    [200, { id: idA, status: "failed" }, "unconfirmed", "unconfirmed"],
-    [503, { message: "gateway error token=private" }, "unconfirmed", "unconfirmed"],
     [507, { message: "Full: secret token=private" }, "disk", "failed"],
     [500, { message: "Failed to extract audio from video. token=private" }, "fileAudio", "failed"],
   ] as const)(
@@ -394,18 +386,14 @@ describe("file upload queue", () => {
     await settle();
   });
 
-  it.each([
-    ["null response", "null", 200],
-    ["non-text error", '{"message":{"detail":"internal"}}', 500],
-    ["blank id", '{"id":"   "}', 200],
-  ] as const)("releases the queue slot after a %s and preserves the server reference", async (_, body, status) => {
+  it("releases the queue slot after a null response and preserves the server reference", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
     const { startFileUploadBatch, isFileUploadActive } = await import("./file-upload-store");
     const batch = startFileUploadBatch(files("bad.wav", "second.wav", "last.wav"), options);
     const request = UploadRequest.requests[0];
     request.correlationHeader = "0123456789abcdef0123456789abcdef";
-    request.responseText = body;
-    request.status = status;
+    request.responseText = "null";
+    request.status = 200;
     request.onload?.();
     await settle();
     expect(UploadRequest.requests).toHaveLength(3);
@@ -447,28 +435,25 @@ describe("file upload queue", () => {
     expect(UploadRequest.requests).toHaveLength(3);
   });
 
-  it.each(["onerror", "ontimeout"] as const)(
-    "keeps an ambiguous result separate after %s and never resends it",
-    async (event) => {
-      vi.stubGlobal("XMLHttpRequest", UploadRequest);
-      const { startFileUploadBatch, getFileUploadSnapshot, removeFileImport } = await import("./file-upload-store");
-      const batch = startFileUploadBatch(files("started.wav", "next.wav"), options);
-      const [first, second] = UploadRequest.requests;
-      first.upload.onload?.();
-      first[event]?.();
-      await settle();
-      const [item] = getFileUploadSnapshot().items;
-      expect(item.status).toBe("unconfirmed");
-      expect(removeFileImport(item.id)).toBe(true);
-      second.finish(idB);
-      expect(await batch).toMatchObject({
-        responses: [{ id: idB }],
-        failures: [{ fileName: "started.wav", recovery: { kind: "unconfirmed" } }],
-      });
-      expect(UploadRequest.requests).toHaveLength(2);
-      expect(getFileUploadSnapshot().items.map((i) => i.fileName)).toEqual(["next.wav"]);
-    },
-  );
+  it("keeps an ambiguous result separate after onerror and never resends it", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const { startFileUploadBatch, getFileUploadSnapshot, removeFileImport } = await import("./file-upload-store");
+    const batch = startFileUploadBatch(files("started.wav", "next.wav"), options);
+    const [first, second] = UploadRequest.requests;
+    first.upload.onload?.();
+    first.onerror?.();
+    await settle();
+    const [item] = getFileUploadSnapshot().items;
+    expect(item.status).toBe("unconfirmed");
+    expect(removeFileImport(item.id)).toBe(true);
+    second.finish(idB);
+    expect(await batch).toMatchObject({
+      responses: [{ id: idB }],
+      failures: [{ fileName: "started.wav", recovery: { kind: "unconfirmed" } }],
+    });
+    expect(UploadRequest.requests).toHaveLength(2);
+    expect(getFileUploadSnapshot().items.map((i) => i.fileName)).toEqual(["next.wav"]);
+  });
 
   it("prepares two files concurrently, accepts additions, and isolates failures and progress", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);

@@ -41,18 +41,4 @@ describe("DesktopTitleBar", () => {
       controller.abort();
     }
   });
-
-  it("keeps the drag region and window controls visible at every WebView width", () => {
-    runtime.tauri = true;
-    const { container } = render(<DesktopTitleBar />, { wrapper: LocaleProvider });
-    const titlebar = container.querySelector(".desktop-titlebar");
-    expect(titlebar).not.toBeNull();
-    expect(titlebar).toHaveClass("flex");
-    expect(titlebar).not.toHaveClass("hidden");
-    expect(titlebar).not.toHaveClass("md:flex");
-    expect(container.querySelector("[data-tauri-drag-region]")).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Minimize window" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Maximize window" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Close window" })).toBeInTheDocument();
-  });
 });

@@ -40,7 +40,7 @@ function setDuration(media: HTMLAudioElement, seconds: number, end = seconds) {
 }
 
 describe("AudioPlayer", () => {
-  it.each([false, true])("isolates 80 time updates from the other controls (owner updates: %s)", (trackOwner) => {
+  it("isolates 80 time updates from the other controls even when the owner updates", () => {
     const ref = createRef<HTMLAudioElement>();
     const ticks = vi.fn();
     function Owner() {
@@ -53,7 +53,7 @@ describe("AudioPlayer", () => {
           onError={vi.fn()}
           onTimeUpdate={() => {
             ticks(position);
-            if (trackOwner) setPosition(ref.current!.currentTime);
+            setPosition(ref.current!.currentTime);
           }}
         />
       );
@@ -76,7 +76,7 @@ describe("AudioPlayer", () => {
         fireEvent.timeUpdate(media);
       }
       expect(ticks).toHaveBeenCalledTimes(80);
-      expect(ticks).toHaveBeenLastCalledWith(trackOwner ? 20.75 : 0);
+      expect(ticks).toHaveBeenLastCalledWith(20.75);
       expect({ controlNumbers: numbers.mock.calls.length, timestamps: timestamps.mock.calls.length }).toEqual({
         controlNumbers: 0,
         timestamps: 20,

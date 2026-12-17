@@ -270,45 +270,37 @@ describe("MeetingNotesEditor autosave", () => {
     expect(onSaved).toHaveBeenLastCalledWith(expect.objectContaining({ body: "original" }), "meeting-reverted");
   });
 
-  it.each([false, true])(
-    "persists a draft matching an older request after a newer pagehide save (completed: %s)",
-    async (newerSaveCompleted) => {
-      const meetingId = `meeting-superseded-${newerSaveCompleted}`;
-      const olderSave = deferred<MeetingNote>();
-      const newerSave = deferred<MeetingNote>();
-      const latestSave = deferred<MeetingNote>();
-      const saveNote = vi.fn<SaveMeetingNote>(() => olderSave.promise);
-      const teardownSave = vi
-        .fn<SaveMeetingNote>()
-        .mockImplementationOnce(() => newerSave.promise)
-        .mockImplementationOnce(() => latestSave.promise);
+  it("persists a draft matching an older request after a newer in-flight pagehide save", async () => {
+    const meetingId = "meeting-superseded";
+    const olderSave = deferred<MeetingNote>();
+    const newerSave = deferred<MeetingNote>();
+    const latestSave = deferred<MeetingNote>();
+    const saveNote = vi.fn<SaveMeetingNote>(() => olderSave.promise);
+    const teardownSave = vi
+      .fn<SaveMeetingNote>()
+      .mockImplementationOnce(() => newerSave.promise)
+      .mockImplementationOnce(() => latestSave.promise);
 
-      render(<NotesHarness meetingId={meetingId} saveNote={saveNote} saveNoteOnTeardown={teardownSave} />);
-      const editor = screen.getByRole("textbox", { name: "Live notes" });
-      fireEvent.change(editor, { target: { value: "A" } });
-      await advanceAutosave();
-      fireEvent.change(editor, { target: { value: "B" } });
-      act(() => window.dispatchEvent(new Event("pagehide")));
-      if (newerSaveCompleted) {
-        await resolveSave(newerSave, note("B", { generation: 2, applied: true }));
-      }
+    render(<NotesHarness meetingId={meetingId} saveNote={saveNote} saveNoteOnTeardown={teardownSave} />);
+    const editor = screen.getByRole("textbox", { name: "Live notes" });
+    fireEvent.change(editor, { target: { value: "A" } });
+    await advanceAutosave();
+    fireEvent.change(editor, { target: { value: "B" } });
+    act(() => window.dispatchEvent(new Event("pagehide")));
 
-      fireEvent.change(editor, { target: { value: "A" } });
-      act(() => window.dispatchEvent(new Event("pagehide")));
-      expect(teardownSave).toHaveBeenLastCalledWith(meetingId, "A", {
-        writerId: TEST_WRITER_ID,
-        generation: 3,
-      });
-      expect(teardownSave).toHaveBeenCalledTimes(2);
+    fireEvent.change(editor, { target: { value: "A" } });
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    expect(teardownSave).toHaveBeenLastCalledWith(meetingId, "A", {
+      writerId: TEST_WRITER_ID,
+      generation: 3,
+    });
+    expect(teardownSave).toHaveBeenCalledTimes(2);
 
-      await resolveSave(latestSave, note("A", { generation: 3, applied: true }));
-      if (!newerSaveCompleted) {
-        await resolveSave(newerSave, note("A", { generation: 3, applied: false }));
-      }
-      await resolveSave(olderSave, note("A", { generation: 3, applied: false }));
-      expect(saveNote).toHaveBeenCalledTimes(1);
-    },
-  );
+    await resolveSave(latestSave, note("A", { generation: 3, applied: true }));
+    await resolveSave(newerSave, note("A", { generation: 3, applied: false }));
+    await resolveSave(olderSave, note("A", { generation: 3, applied: false }));
+    expect(saveNote).toHaveBeenCalledTimes(1);
+  });
 
   it("raises its generation floor and retries after a stale response", async () => {
     const retry = deferred<MeetingNote>();

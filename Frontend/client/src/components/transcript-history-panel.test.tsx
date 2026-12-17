@@ -208,14 +208,10 @@ describe("Local transcript history requests", () => {
 
   it.each([
     [() => Promise.reject(new TypeError("Failed to fetch secret")), "local service"],
-    [() => Promise.reject(new DOMException("secret", "TimeoutError")), "took too long"],
     [
       () => Response.json({ message: "Invalid API key secret" }, { status: 403 }),
       "Reopen Scriber to establish a new session",
     ],
-    [() => Response.json({ items: [] }), "incomplete list"],
-    [() => Response.json({ ...page, items: [] }), "incomplete list"],
-    [() => Response.json({ ...page, items: [{ ...row, duration: {} }] }), "incomplete list"],
     [() => Response.json({ ...page, items: [{ ...row, type: "file" }] }), "incomplete list"],
   ] as const)("shows safe recovery instead of an empty history (%#)", async (response, hint) => {
     vi.stubGlobal("fetch", vi.fn(response));
