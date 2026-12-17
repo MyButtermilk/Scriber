@@ -1,17 +1,6 @@
 import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import {
-  AudioLines,
-  BookOpenText,
-  KeyRound,
-  Languages,
-  Mic,
-  MonitorCog,
-  Search,
-  Sparkles,
-  Users,
-  X,
-  type LucideIcon,
-} from "lucide-react";
+import { Search, X } from "lucide-react";
+import type { NavIconComponent } from "@/components/icons/NavIcons";
 import { isTauriRuntime } from "@/lib/backend";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useI18n } from "@/i18n";
@@ -22,17 +11,18 @@ import {
   type SettingsSectionKey,
 } from "@/lib/settings-presentation";
 import { API_CREDENTIAL_SPECS, credentialAnchor } from "./settings-catalog";
+import { SETTINGS_SECTION_ICONS } from "./settings-section-icons";
 
 const sections = {
-  transcription: { label: "Recording", icon: Mic },
-  providers: { label: "Speech-to-text", icon: AudioLines },
-  cleanup: { label: "Vocabulary & cleanup", icon: BookOpenText },
-  meetings: { label: "Meetings", icon: Users },
-  summarization: { label: "Summarization", icon: Sparkles },
-  apiKeys: { label: "API keys", icon: KeyRound },
-  language: { label: "Language", icon: Languages },
-  updates: { label: "App & updates", icon: MonitorCog },
-} satisfies Record<SettingsSectionKey, { label: string; icon: LucideIcon }>;
+  transcription: { label: "Recording", icon: SETTINGS_SECTION_ICONS.transcription },
+  providers: { label: "Speech-to-text", icon: SETTINGS_SECTION_ICONS.providers },
+  cleanup: { label: "Vocabulary & cleanup", icon: SETTINGS_SECTION_ICONS.cleanup },
+  meetings: { label: "Meetings", icon: SETTINGS_SECTION_ICONS.meetings },
+  summarization: { label: "Summarization", icon: SETTINGS_SECTION_ICONS.summarization },
+  apiKeys: { label: "API keys", icon: SETTINGS_SECTION_ICONS.apiKeys },
+  language: { label: "Language", icon: SETTINGS_SECTION_ICONS.language },
+  updates: { label: "App & updates", icon: SETTINGS_SECTION_ICONS.updates },
+} satisfies Record<SettingsSectionKey, { label: string; icon: NavIconComponent }>;
 
 type Navigate = (section: SettingsSectionKey, target?: string) => void;
 

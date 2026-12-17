@@ -2,7 +2,7 @@ import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } fr
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
-import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
+import { getCachedSettingsSnapshot, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import { publishMicrophoneState } from "@/lib/microphone-state";
 import { settingsWriterFor, useCleanupState, useSpeechState } from "@/lib/settings-writer";
 import { useTextDraftStore } from "@/lib/text-draft-store";
@@ -118,37 +118,61 @@ export function useSettingsState() {
   );
   const estimateExchangeRateLabel = useMemo(() => fixedEstimateExchangeRateLabel(localeTag), [localeTag]);
   const queryClient = useQueryClient();
+  const initialSettings =
+    getCachedSettingsSnapshot() ?? queryClient.getQueryData<SettingsResponse>(["/api/settings"]) ?? null;
   const [apiKeyValues, setApiKeyValues] = useState<Record<string, string>>({});
   const [showApiKeys, setShowApiKeys] = useState<Record<string, boolean>>({});
-  const [sonioxRegion, setSonioxRegion] = useState<"us" | "eu">("us");
+  const [sonioxRegion, setSonioxRegion] = useState<"us" | "eu">(
+    initialSettings?.sonioxRegion === "eu" ? "eu" : "us",
+  );
   const [azureMaiRegion, setAzureMaiRegion] = useState("northeurope");
   const [azureMaiModel, setAzureMaiModel] = useState(DEFAULT_AZURE_MAI_MODEL);
   // Long typed values live in draft stores: a keystroke re-renders only its
   // field, while saves and resets read or write the latest text explicitly.
-  const customVocabularyStore = useTextDraftStore();
-  const savedCustomVocabularyRef = useRef("");
+  const customVocabularyStore = useTextDraftStore(() => initialSettings?.customVocab || "");
+  const savedCustomVocabularyRef = useRef(initialSettings?.customVocab || "");
   const pendingCustomVocabularyRef = useRef<string | null>(null);
   const customVocabularySaveInFlightRef = useRef<Promise<void> | null>(null);
   const writer = settingsWriterFor(queryClient);
-  const summarizationPromptStore = useTextDraftStore();
-  const postProcessingPromptStore = useTextDraftStore(() => defaultPostProcessingPrompt(locale));
-  const [hotkey, setHotkey] = useState("Ctrl + Shift + D");
-  const [postProcessingHotkey, setPostProcessingHotkey] = useState("Ctrl + Shift + F");
-  const [meetingHotkey, setMeetingHotkey] = useState("Ctrl + Shift + M");
-  const [remoteDesktopHotkeys, setRemoteDesktopHotkeys] = useState(false);
+  const summarizationPromptStore = useTextDraftStore(() => initialSettings?.summarizationPrompt || "");
+  const postProcessingPromptStore = useTextDraftStore(
+    () => initialSettings?.postProcessingPrompt || defaultPostProcessingPrompt(locale),
+  );
+  const [hotkey, setHotkey] = useState(initialSettings?.hotkey || initialSettings?.hotkeyRaw || "Ctrl + Shift + D");
+  const [postProcessingHotkey, setPostProcessingHotkey] = useState(
+    initialSettings?.postProcessingHotkey || initialSettings?.postProcessingHotkeyRaw || "Ctrl + Shift + F",
+  );
+  const [meetingHotkey, setMeetingHotkey] = useState(
+    initialSettings?.meetingHotkey || initialSettings?.meetingHotkeyRaw || "Ctrl + Shift + M",
+  );
+  const [remoteDesktopHotkeys, setRemoteDesktopHotkeys] = useState(initialSettings?.remoteDesktopHotkeys === true);
   const [remoteDesktopHotkeysSaving, setRemoteDesktopHotkeysSaving] = useState(false);
-  const [sonioxRealtimeModel, setSonioxRealtimeModel] = useState("stt-rt-v6");
-  const [meetingTranscriptionMode, setMeetingTranscriptionMode] = useState<MeetingTranscriptionMode>("live_final");
-  const [meetingFinalProvider, setMeetingFinalProvider] = useState("soniox_async");
-  const [meetingAnalysisModel, setMeetingAnalysisModel] = useState(DEFAULT_SUMMARIZATION_MODEL);
-  const [meetingSmartTurnEnabled, setMeetingSmartTurnEnabled] = useState(true);
-  const [meetingAutoAnalyze, setMeetingAutoAnalyze] = useState(true);
-  const [meetingAecEnabled, setMeetingAecEnabled] = useState(true);
-  const [meetingAudioRetentionDays, setMeetingAudioRetentionDays] = useState(0);
-  const [speakerDiarizationFallbackEnabled, setSpeakerDiarizationFallbackEnabled] = useState(true);
+  const [sonioxRealtimeModel, setSonioxRealtimeModel] = useState(initialSettings?.sonioxRealtimeModel || "stt-rt-v6");
+  const [meetingTranscriptionMode, setMeetingTranscriptionMode] = useState<MeetingTranscriptionMode>(
+    initialSettings?.meetingTranscriptionMode === "final_only" ? "final_only" : "live_final",
+  );
+  const [meetingFinalProvider, setMeetingFinalProvider] = useState(
+    initialSettings?.meetingFinalProvider || "soniox_async",
+  );
+  const [meetingAnalysisModel, setMeetingAnalysisModel] = useState(
+    initialSettings?.meetingAnalysisModel || initialSettings?.summarizationModel || DEFAULT_SUMMARIZATION_MODEL,
+  );
+  const [meetingSmartTurnEnabled, setMeetingSmartTurnEnabled] = useState(
+    initialSettings?.meetingSmartTurnEnabled !== false,
+  );
+  const [meetingAutoAnalyze, setMeetingAutoAnalyze] = useState(initialSettings?.meetingAutoAnalyze !== false);
+  const [meetingAecEnabled, setMeetingAecEnabled] = useState(initialSettings?.meetingAecEnabled !== false);
+  const [meetingAudioRetentionDays, setMeetingAudioRetentionDays] = useState(
+    initialSettings?.meetingAudioRetentionDays ?? 0,
+  );
+  const [speakerDiarizationFallbackEnabled, setSpeakerDiarizationFallbackEnabled] = useState(
+    initialSettings?.speakerDiarizationFallbackEnabled !== false,
+  );
   const [diarizationComponent, setDiarizationComponent] = useState<DiarizationComponentStatus | null>(null);
   const [diarizationComponentPending, setDiarizationComponentPending] = useState(false);
-  const [recordingMode, setRecordingMode] = useState("press_hold");
+  const [recordingMode, setRecordingMode] = useState(
+    initialSettings ? (initialSettings.mode === "push_to_talk" ? "press_hold" : "start_stop") : "press_hold",
+  );
   const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
   const [isRecordingPostProcessingHotkey, setIsRecordingPostProcessingHotkey] = useState(false);
   const [isRecordingMeetingHotkey, setIsRecordingMeetingHotkey] = useState(false);
@@ -174,46 +198,58 @@ export function useSettingsState() {
     setSelectedDeviceIdRaw(value);
   }, []);
   const { model: transcriptionModel, phase: speechPhase } = useSpeechState();
-  const [summarizationModel, setSummarizationModel] = useState(DEFAULT_SUMMARIZATION_MODEL);
+  const [summarizationModel, setSummarizationModel] = useState(
+    initialSettings?.summarizationModel || DEFAULT_SUMMARIZATION_MODEL,
+  );
   const customSummarizationModelStore = useTextDraftStore();
   const [customSummarizationModelInvalid, setCustomSummarizationModelInvalid] = useState(false);
-  const [postProcessingModel, setPostProcessingModel] = useState(DEFAULT_POST_PROCESSING_MODEL);
+  const [postProcessingModel, setPostProcessingModel] = useState(
+    initialSettings?.postProcessingModel || DEFAULT_POST_PROCESSING_MODEL,
+  );
   const customPostProcessingModelStore = useTextDraftStore();
   const [customPostProcessingModelInvalid, setCustomPostProcessingModelInvalid] = useState(false);
   const [postProcessingFallbackModel, setPostProcessingFallbackModel] = useState(
-    DEFAULT_POST_PROCESSING_FALLBACK_MODEL,
+    initialSettings?.postProcessingFallbackModel || DEFAULT_POST_PROCESSING_FALLBACK_MODEL,
   );
-  const [autoSummarize, setAutoSummarize] = useState(false);
-  const [youtubePreferCaptions, setYoutubePreferCaptions] = useState(true);
-  const [voiceprintLibraryOptIn, setVoiceprintLibraryOptIn] = useState(false);
+  const [autoSummarize, setAutoSummarize] = useState(initialSettings?.autoSummarize === true);
+  const [youtubePreferCaptions, setYoutubePreferCaptions] = useState(initialSettings?.youtubePreferCaptions !== false);
+  const [voiceprintLibraryOptIn, setVoiceprintLibraryOptIn] = useState(initialSettings?.voiceprintLibraryOptIn === true);
   const cleanup = useCleanupState();
   const postProcessingEnabled = cleanup.enabled;
   const postProcessingEngine = cleanup.engine;
   const localPolishingVariant: LocalPolishingVariant = "qad_q4_0";
-  const [language, setLanguage] = useState("auto");
-  const [visualizerBarCount, setVisualizerBarCount] = useState(DEFAULT_VISUALIZER_BAR_COUNT);
+  const [language, setLanguage] = useState(initialSettings?.language || "auto");
+  const [visualizerBarCount, setVisualizerBarCount] = useState(
+    initialSettings ? normalizeVisualizerBarCount(initialSettings.visualizerBarCount) : DEFAULT_VISUALIZER_BAR_COUNT,
+  );
   const [overlayVisualizerStyle, setOverlayVisualizerStyle] = useState<OverlayVisualizerStyle>(
-    DEFAULT_OVERLAY_VISUALIZER_STYLE,
+    initialSettings
+      ? normalizeOverlayVisualizerStyle(initialSettings.overlayVisualizerStyle)
+      : DEFAULT_OVERLAY_VISUALIZER_STYLE,
   );
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartAvailable, setAutostartAvailable] = useState(false);
-  const [diagnosticLoggingEnabled, setDiagnosticLoggingEnabled] = useState(true);
+  const [diagnosticLoggingEnabled, setDiagnosticLoggingEnabled] = useState(
+    initialSettings?.diagnosticLoggingEnabled !== false,
+  );
   const [diagnosticLoggingSaving, setDiagnosticLoggingSaving] = useState(false);
   const diagnosticLoggingSavingRef = useRef(false);
-  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(Boolean(initialSettings));
   const { activeSettingsSection, requestSettingsSection } = useSettingsNavigation(settingsLoaded);
   const [settingsError, setSettingsError] = useState("");
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus>(initialDesktopUpdateStatus);
   const [desktopUpdateProgress, setDesktopUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
   const [isCheckingDesktopUpdate, setIsCheckingDesktopUpdate] = useState(false);
   const [isInstallingDesktopUpdate, setIsInstallingDesktopUpdate] = useState(false);
-  const [micAlwaysOn, setMicAlwaysOn] = useState(false);
-  const [micAutoStopEnabled, setMicAutoStopEnabled] = useState(false);
-  const [micAutoStopSilenceSeconds, setMicAutoStopSilenceSeconds] = useState(5);
+  const [micAlwaysOn, setMicAlwaysOn] = useState(initialSettings?.micAlwaysOn === true);
+  const [micAutoStopEnabled, setMicAutoStopEnabled] = useState(initialSettings?.micAutoStopEnabled === true);
+  const [micAutoStopSilenceSeconds, setMicAutoStopSilenceSeconds] = useState(
+    initialSettings?.micAutoStopSilenceSeconds ?? 5,
+  );
   const [micAutoStopSaving, setMicAutoStopSaving] = useState(false);
-  const [segmentSpeechWithVad, setSegmentSpeechWithVad] = useState(false);
+  const [segmentSpeechWithVad, setSegmentSpeechWithVad] = useState(initialSettings?.segmentSpeechWithVad === true);
   const [segmentSpeechWithVadSaving, setSegmentSpeechWithVadSaving] = useState(false);
-  const [favoriteMic, setFavoriteMicRaw] = useState("");
+  const [favoriteMic, setFavoriteMicRaw] = useState(initialSettings?.favoriteMic || "");
   const setFavoriteMic = useCallback((value: string) => {
     favoriteUserEditedRef.current = true;
     setFavoriteMicRaw(value);

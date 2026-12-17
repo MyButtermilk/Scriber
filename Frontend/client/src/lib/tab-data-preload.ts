@@ -3,8 +3,28 @@ import { transcriptHistoryOptions, type TranscriptHistoryType } from "@/hooks/us
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { activeMeetingQuery } from "@/lib/active-meeting-query";
+import { preloadRouteChunk } from "@/lib/route-preload";
 
 const PRIMARY_HISTORY_TYPES = ["mic", "youtube", "file"] as const satisfies readonly TranscriptHistoryType[];
+
+export function preloadRouteData(queryClient: QueryClient, href: string): void {
+  if (typeof window === "undefined") return;
+  if (href === "/settings") {
+    void loadSettingsBootstrapResources().settings.catch(() => undefined);
+    return;
+  }
+  if (href === "/meetings") {
+    void queryClient.prefetchQuery(activeMeetingQuery(queryClient)).catch(() => undefined);
+    return;
+  }
+  const historyType: TranscriptHistoryType | null =
+    href === "/" ? "mic" : href === "/file" ? "file" : href === "/youtube" ? "youtube" : null;
+  if (historyType) {
+    void queryClient
+      .prefetchInfiniteQuery(transcriptHistoryOptions<TranscriptHistoryItem>({ type: historyType, q: "" }))
+      .catch(() => undefined);
+  }
+}
 
 export function preloadPrimaryTabData(queryClient: QueryClient): () => void {
   if (typeof window === "undefined") {
@@ -32,6 +52,9 @@ async function warmPrimaryTabData(queryClient: QueryClient, isCancelled: () => b
     queryClient.prefetchQuery(activeMeetingQuery(queryClient)),
     warmTranscriptHistories(queryClient, isCancelled),
   ]);
+  if (!isCancelled()) {
+    void preloadRouteChunk("/debug")?.catch(() => undefined);
+  }
 }
 
 async function warmSettings(queryClient: QueryClient, isCancelled: () => boolean) {

@@ -18,10 +18,18 @@ interface SettingsBootstrapResources {
 }
 
 let cachedBootstrap: { resources: SettingsBootstrapResources; loadedAt: number } | null = null;
+let cachedSettingsSnapshot: { settings: SettingsResponse; loadedAt: number } | null = null;
 let inflightBootstrap: SettingsBootstrapResources | null = null;
 let bootstrapGeneration = 0;
 
 const SETTINGS_BOOTSTRAP_TTL_MS = 15_000;
+
+export function getCachedSettingsSnapshot(): SettingsResponse | null {
+  if (cachedSettingsSnapshot && Date.now() - cachedSettingsSnapshot.loadedAt < SETTINGS_BOOTSTRAP_TTL_MS) {
+    return cachedSettingsSnapshot.settings;
+  }
+  return null;
+}
 
 export function loadSettingsBootstrap(options: { force?: boolean } = {}): Promise<SettingsBootstrapData> {
   return loadSettingsBootstrapResources(options).complete;
@@ -39,7 +47,12 @@ export function loadSettingsBootstrapResources({
   if (inflightBootstrap) return inflightBootstrap;
 
   const requestGeneration = bootstrapGeneration;
-  const settings = fetchBootstrapJson<SettingsResponse>("/api/settings");
+  const settings = fetchBootstrapJson<SettingsResponse>("/api/settings").then((payload) => {
+    if (requestGeneration === bootstrapGeneration && payload && typeof payload === "object") {
+      cachedSettingsSnapshot = { settings: payload, loadedAt: Date.now() };
+    }
+    return payload;
+  });
   const microphones = fetchBootstrapJson<MicrophonesResponse>("/api/microphones").then((payload) => {
     if (requestGeneration === bootstrapGeneration && Array.isArray(payload?.devices)) {
       publishMicrophoneState({
@@ -78,6 +91,7 @@ export function loadSettingsBootstrapResources({
 export function invalidateSettingsBootstrap() {
   bootstrapGeneration += 1;
   cachedBootstrap = null;
+  cachedSettingsSnapshot = null;
   inflightBootstrap = null;
 }
 

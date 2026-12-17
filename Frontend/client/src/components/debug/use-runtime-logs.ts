@@ -1,9 +1,11 @@
 import { useState, useRef, useEffect, useCallback } from "react";
+import { useIsRouteActive } from "@/contexts/RouteActiveContext";
 import type { RuntimeLogsResponse, RuntimeLogEntry } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 
 export function useRuntimeLogs(autoRefresh: boolean) {
+  const routeActive = useIsRouteActive();
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
   const [sources, setSources] = useState<string[]>([]);
   const [truncated, setTruncated] = useState(false);
@@ -58,7 +60,7 @@ export function useRuntimeLogs(autoRefresh: boolean) {
   }, [loadLogs]);
 
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (!autoRefresh || !routeActive) return;
     let timer: number | undefined;
     const schedule = () => {
       window.clearTimeout(timer);
@@ -80,7 +82,7 @@ export function useRuntimeLogs(autoRefresh: boolean) {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [autoRefresh, loadLogs]);
+  }, [autoRefresh, loadLogs, routeActive]);
 
   function resetSnapshot() {
     // A GET started before clearing the files must not restore stale rows.

@@ -371,6 +371,8 @@
   border: var(--meeting-line);
   border-radius: var(--radius-card);
   box-shadow: var(--surface-shadow);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
   transition:
     border-color 140ms,
     background 140ms;

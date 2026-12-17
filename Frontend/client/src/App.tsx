@@ -15,7 +15,7 @@ import "./styles/meetings-polish.css";
 import "./styles/podcasts-polish.css";
 import "./styles/settings-polish.css";
 import { settingsWriterFor } from "@/lib/settings-writer";
-import { Switch, Route, useLocation } from "wouter";
+import { Switch, Route, useLocation, useRoute } from "wouter";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { DesktopActivity } from "@/components/DesktopActivity";
 import { activeMeetingPath } from "@/lib/active-meeting-query";
@@ -27,6 +27,7 @@ import { publishMicrophoneState } from "@/lib/microphone-state";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
+import { RouteActiveContext } from "@/contexts/RouteActiveContext";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { RouteDocumentTitle } from "@/components/RouteDocumentTitle";
@@ -45,7 +46,7 @@ import {
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
 import { dismiss, toast } from "@/hooks/use-toast";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauriRuntime } from "@/lib/backend";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
@@ -79,31 +80,131 @@ function PageLoader() {
   );
 }
 
+type PrimaryTabKey = "live-mic" | "meetings" | "file" | "youtube" | "podcasts" | "settings" | "debug";
+
+function primaryTabForLocation(location: string): PrimaryTabKey | null {
+  if (location === "/") return "live-mic";
+  if (location === "/meetings" || location.startsWith("/meetings/")) return "meetings";
+  if (location === "/file") return "file";
+  if (location === "/youtube") return "youtube";
+  if (location === "/podcasts") return "podcasts";
+  if (location === "/settings") return "settings";
+  if (location === "/debug") return "debug";
+  return null;
+}
+
+function MeetingsRoute() {
+  const [matched, params] = useRoute("/meetings/:id");
+  return <Meetings params={matched ? params : undefined} />;
+}
+
+const PRIMARY_TABS: ReadonlyArray<{ key: PrimaryTabKey; component: React.ComponentType }> = [
+  { key: "live-mic", component: LiveMic },
+  { key: "meetings", component: MeetingsRoute },
+  { key: "file", component: FileTranscribe },
+  { key: "youtube", component: Youtube },
+  { key: "podcasts", component: Podcasts },
+  { key: "settings", component: Settings },
+  { key: "debug", component: DebugConsole },
+];
+
+const MemoizedTabContent = memo(function MemoizedTabContent({
+  component: Component,
+}: {
+  component: React.ComponentType;
+  online: boolean;
+}) {
+  return <Component />;
+});
+
+const KeepAliveTabPanel = memo(
+  function KeepAliveTabPanel({
+    tabKey,
+    active,
+    component,
+    online,
+    onNavigateHome,
+  }: {
+    tabKey: PrimaryTabKey;
+    active: boolean;
+    component: React.ComponentType;
+    online: boolean;
+    onNavigateHome?: () => void;
+  }) {
+    const panelRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+      const el = panelRef.current;
+      if (!el) return;
+      if (active) el.removeAttribute("inert");
+      else el.setAttribute("inert", "");
+    }, [active]);
+
+    return (
+      <div
+        ref={panelRef}
+        hidden={!active}
+        aria-hidden={!active || undefined}
+        data-route-panel={tabKey}
+        data-route-active={active ? "true" : "false"}
+        style={active ? undefined : { display: "none" }}
+      >
+        <RouteActiveContext.Provider value={active}>
+          <AppErrorBoundary variant="route" resetKey={tabKey} onNavigateHome={onNavigateHome}>
+            <Suspense fallback={<PageLoader />}>
+              <MemoizedTabContent component={component} online={online} />
+            </Suspense>
+          </AppErrorBoundary>
+        </RouteActiveContext.Provider>
+      </div>
+    );
+  },
+  (prev, next) =>
+    !prev.active &&
+    !next.active &&
+    prev.tabKey === next.tabKey &&
+    prev.component === next.component &&
+    prev.onNavigateHome === next.onNavigateHome,
+);
+
 function TabRoutes() {
   const [location, setLocation] = useLocation();
+  const isOnline = useBackendOnline();
+  const activeTab = primaryTabForLocation(location);
+  const [visitedTabs, setVisitedTabs] = useState<PrimaryTabKey[]>(() => (activeTab ? [activeTab] : []));
+
+  useEffect(() => {
+    if (!activeTab) return;
+    setVisitedTabs((prev) => (prev.includes(activeTab) ? prev : [...prev, activeTab]));
+  }, [activeTab]);
+
+  const navigateHome = useCallback(() => setLocation("/"), [setLocation]);
+
   return (
     <AppLayout path={location}>
-      <AppErrorBoundary
-        variant="route"
-        resetKey={location}
-        onNavigateHome={location === "/" ? undefined : () => setLocation("/")}
-      >
-        <Suspense fallback={<PageLoader />}>
-          <Switch>
-            <Route path="/" component={LiveMic} />
-            <Route path="/meetings/:id" component={Meetings} />
-            <Route path="/meetings" component={Meetings} />
-            <Route path="/youtube" component={Youtube} />
-            <Route path="/file" component={FileTranscribe} />
-            <Route path="/podcasts" component={Podcasts} />
-            <Route path="/debug" component={DebugConsole} />
-            <Route path="/settings" component={Settings} />
-            {/* Keyed by id: moving between transcripts must not carry page state over. */}
-            <Route path="/transcript/:id">{(params) => <TranscriptDetail key={params.id} />}</Route>
-            <Route component={NotFound} />
-          </Switch>
-        </Suspense>
-      </AppErrorBoundary>
+      {PRIMARY_TABS.map(({ key, component }) => {
+        if (!visitedTabs.includes(key) && activeTab !== key) return null;
+        return (
+          <KeepAliveTabPanel
+            key={key}
+            tabKey={key}
+            active={activeTab === key}
+            component={component}
+            online={isOnline}
+            onNavigateHome={key === "live-mic" ? undefined : navigateHome}
+          />
+        );
+      })}
+      {!activeTab && (
+        <AppErrorBoundary variant="route" resetKey={location} onNavigateHome={navigateHome}>
+          <Suspense fallback={<PageLoader />}>
+            <Switch>
+              {/* Keyed by id: moving between transcripts must not carry page state over. */}
+              <Route path="/transcript/:id">{(params) => <TranscriptDetail key={params.id} />}</Route>
+              <Route component={NotFound} />
+            </Switch>
+          </Suspense>
+        </AppErrorBoundary>
+      )}
     </AppLayout>
   );
 }

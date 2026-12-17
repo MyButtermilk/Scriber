@@ -1,19 +1,17 @@
 import { SettingsConfirmation } from "@/components/SettingsConfirmation";
 import { Link, useLocation } from "wouter";
 import {
-  CalendarClock,
   Radio,
   Mic,
   Settings,
-  Youtube,
   FolderOpen,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
   Terminal,
-  type LucideIcon,
 } from "lucide-react";
+import { MeetingsIcon, YouTubeIcon, type NavIconComponent } from "@/components/icons/NavIcons";
 import { cn } from "@/lib/utils";
 import { SidebarSearch } from "@/components/ui/sidebar-search";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -21,12 +19,13 @@ import { BackendOfflineBanner } from "@/components/BackendOfflineBanner";
 import { AppWindowFrame } from "./AppWindowFrame";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { pageAccent } from "@/lib/route-titles";
 import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { ReaderOriginContext } from "@/contexts/ReaderOriginContext";
 import { preloadRouteChunk } from "@/lib/route-preload";
+import { preloadRouteData } from "@/lib/tab-data-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 import { BrandMark } from "@/components/BrandMark";
 import { MeetingControlsContext } from "@/contexts/MeetingControlsContext";
@@ -53,7 +52,7 @@ interface AppLayoutProps {
 
 type NavigationItem = {
   href: string;
-  icon: LucideIcon;
+  icon: NavIconComponent;
   label: string;
 };
 
@@ -116,14 +115,25 @@ interface NavigationProps {
   onSearch: () => void;
 }
 
-function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavigate, onSearch }: NavigationProps) {
+const Navigation = memo(function Navigation({
+  currentPath,
+  reading,
+  collapsed = false,
+  onToggle,
+  onNavigate,
+  onSearch,
+}: NavigationProps) {
   const { t } = useI18n();
+  const queryClient = useQueryClient();
   const toggleLabel = collapsed ? t("Expand sidebar") : t("Collapse sidebar");
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
 
   function item({ href, icon: Icon, label }: NavigationItem, className?: string) {
     const active = currentPath === href || currentPath.startsWith(`${href}/`);
-    const preload = () => void preloadRouteChunk(href);
+    const preload = () => {
+      void preloadRouteChunk(href);
+      preloadRouteData(queryClient, href);
+    };
     return (
       <li className={className}>
         <Link
@@ -142,7 +152,7 @@ function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavig
             active ? "neu-nav-active font-semibold" : "text-muted-foreground",
           )}
         >
-          <Icon className="size-[19px] shrink-0" strokeWidth={active ? 2 : 1.75} aria-hidden="true" />
+          <Icon className="size-[18px] shrink-0" strokeWidth={active ? 2 : 1.75} aria-hidden="true" />
           <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>{label}</span>
           {href === "/podcasts" && <PodcastAttentionBadge collapsed={collapsed} />}
         </Link>
@@ -190,10 +200,10 @@ function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavig
         <ul className="flex flex-1 flex-col gap-0.5">
           {section(t("Recordings"))}
           {item({ href: "/", icon: Mic, label: t("Live Mic") })}
-          {item({ href: "/meetings", icon: CalendarClock, label: t("Meetings") })}
+          {item({ href: "/meetings", icon: MeetingsIcon, label: t("Meetings") })}
           {section(t("Media"))}
           {item({ href: "/file", icon: FolderOpen, label: t("File") })}
-          {item({ href: "/youtube", icon: Youtube, label: t("YouTube") })}
+          {item({ href: "/youtube", icon: YouTubeIcon, label: t("YouTube") })}
           {item({ href: "/podcasts", icon: Radio, label: t("Podcasts") })}
           {item({ href: "/settings", icon: Settings, label: t("Settings") }, "mt-auto pt-5")}
         </ul>
@@ -210,7 +220,7 @@ function Navigation({ currentPath, reading, collapsed = false, onToggle, onNavig
       </div>
     </>
   );
-}
+});
 
 export function AppLayout({ children, path }: AppLayoutProps) {
   const [location] = useLocation();
@@ -275,7 +285,10 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
   }, [reader]);
 
   useLayoutEffect(() => {
-    scrollContainerRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
+    const container = scrollContainerRef.current;
+    if (container && (container.scrollTop !== 0 || container.scrollLeft !== 0)) {
+      container.scrollTo({ top: 0, left: 0, behavior: "auto" });
+    }
   }, [currentKey]);
 
   return (
