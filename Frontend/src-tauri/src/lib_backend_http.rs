@@ -361,8 +361,83 @@ fn post_backend_path_with_body(
     request_backend_json_with_body(access, "POST", path, body)
 }
 
+const BACKEND_HTTP_POOL_MAX_CONNECTIONS: usize = 8;
+
+struct PooledBackendConnection {
+    port: u16,
+    stream: TcpStream,
+}
+
+static BACKEND_HTTP_POOL: Mutex<Vec<PooledBackendConnection>> = Mutex::new(Vec::new());
+
+struct ParsedBackendHttpResponse {
+    status: String,
+    body: String,
+    keep_alive: bool,
+}
+
+#[derive(Debug)]
+enum PooledResponseError {
+    StaleConnection(String),
+    Fatal(String),
+}
+
+fn take_pooled_backend_stream(port: u16) -> Option<TcpStream> {
+    let mut pool = BACKEND_HTTP_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = pool.iter().rposition(|entry| entry.port == port)?;
+    Some(pool.swap_remove(index).stream)
+}
+
+fn return_pooled_backend_stream(port: u16, stream: TcpStream) {
+    let mut pool = BACKEND_HTTP_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pool.len() >= BACKEND_HTTP_POOL_MAX_CONNECTIONS {
+        pool.remove(0);
+    }
+    pool.push(PooledBackendConnection { port, stream });
+}
+
+fn clear_pooled_backend_streams(port: u16) {
+    let mut pool = BACKEND_HTTP_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pool.retain(|entry| entry.port != port);
+}
+
+fn is_retryable_idle_socket_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn configure_backend_stream(stream: &TcpStream, read_timeout: Duration, write_timeout: Duration) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(write_timeout));
+}
+
+fn connect_backend_stream(
+    addr: &SocketAddr,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> Result<TcpStream, String> {
+    let stream = TcpStream::connect_timeout(addr, Duration::from_millis(500))
+        .map_err(|err| format!("could not connect to backend: {err}"))?;
+    configure_backend_stream(&stream, read_timeout, write_timeout);
+    Ok(stream)
+}
+
 fn request_backend_shutdown(access: &BackendAccess) -> Result<(), String> {
     let (host, port) = parse_loopback_backend_url(&access.base_url)?;
+    clear_pooled_backend_streams(port);
     let addr = SocketAddr::from((host, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
         .map_err(|err| format!("could not connect for backend shutdown: {err}"))?;
@@ -409,24 +484,335 @@ fn request_backend_json_with_body(
 ) -> Result<Value, String> {
     let (host, port) = parse_loopback_backend_url(&access.base_url)?;
     let addr = SocketAddr::from((host, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .map_err(|err| format!("could not connect to backend: {err}"))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(backend_read_timeout(method, path)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
+    let read_timeout = backend_read_timeout(method, path);
+    let write_timeout = Duration::from_secs(2);
     let body_text = body.map(Value::to_string).unwrap_or_default();
-    let request = build_backend_http_request(method, path, port, &access.session_token, &body_text);
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|err| format!("could not write backend request: {err}"))?;
-    let response = read_backend_response_limited(&mut stream, BACKEND_JSON_MAX_RESPONSE_BYTES)?;
-    let (status, body) = split_http_response(&response)?;
-    if !status.starts_with("HTTP/1.1 2") && !status.starts_with("HTTP/1.0 2") {
-        return Err(format!("backend returned {status}"));
+    let request = build_backend_http_request_with_connection(
+        method,
+        path,
+        port,
+        &access.session_token,
+        &body_text,
+        "keep-alive",
+    );
+
+    let mut pooled_stream = take_pooled_backend_stream(port);
+    for attempt in 0..2 {
+        let (mut stream, reused) = if let Some(stream) = pooled_stream.take() {
+            configure_backend_stream(&stream, read_timeout, write_timeout);
+            (stream, true)
+        } else {
+            (
+                connect_backend_stream(&addr, read_timeout, write_timeout)?,
+                false,
+            )
+        };
+
+        if let Err(err) = stream.write_all(request.as_bytes()) {
+            if reused && attempt == 0 && is_retryable_idle_socket_error(&err) {
+                continue;
+            }
+            return Err(format!("could not write backend request: {err}"));
+        }
+
+        let response =
+            match read_backend_http_response(&mut stream, BACKEND_JSON_MAX_RESPONSE_BYTES) {
+                Ok(response) => response,
+                Err(PooledResponseError::StaleConnection(_)) if reused && attempt == 0 => {
+                    continue;
+                }
+                Err(
+                    PooledResponseError::StaleConnection(message)
+                    | PooledResponseError::Fatal(message),
+                ) => {
+                    return Err(message);
+                }
+            };
+
+        if response.keep_alive {
+            return_pooled_backend_stream(port, stream);
+        }
+
+        if !response.status.starts_with("HTTP/1.1 2") && !response.status.starts_with("HTTP/1.0 2")
+        {
+            return Err(format!("backend returned {}", response.status));
+        }
+        return serde_json::from_str::<Value>(&response.body)
+            .map_err(|err| format!("backend returned invalid JSON: {err}"));
     }
-    serde_json::from_str::<Value>(body)
-        .map_err(|err| format!("backend returned invalid JSON: {err}"))
+
+    Err("backend request failed after retrying stale connection".to_string())
+}
+
+fn find_bytes_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn read_more_response_bytes<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    total_read: &mut u64,
+    limit: u64,
+) -> Result<usize, PooledResponseError> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(0),
+            Ok(read) => {
+                *total_read = total_read.saturating_add(read as u64);
+                if *total_read > limit {
+                    return Err(PooledResponseError::Fatal(format!(
+                        "backend response exceeded {limit} bytes"
+                    )));
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                return Ok(read);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                let message = format!("could not read backend response: {err}");
+                if *total_read == 0 && is_retryable_idle_socket_error(&err) {
+                    return Err(PooledResponseError::StaleConnection(message));
+                }
+                return Err(PooledResponseError::Fatal(message));
+            }
+        }
+    }
+}
+
+fn read_chunked_http_body<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    body_start: usize,
+    total_read: &mut u64,
+    limit: u64,
+) -> Result<(String, bool), PooledResponseError> {
+    let mut cursor = body_start;
+    let mut decoded = Vec::new();
+    loop {
+        let line_rel = loop {
+            if let Some(pos) = find_bytes_subsequence(&buf[cursor..], b"\r\n") {
+                break pos;
+            }
+            let read = read_more_response_bytes(reader, buf, total_read, limit)?;
+            if read == 0 {
+                return Err(PooledResponseError::Fatal(
+                    "backend closed connection during chunked response".to_string(),
+                ));
+            }
+        };
+        let line_bytes = &buf[cursor..cursor + line_rel];
+        let line_str = std::str::from_utf8(line_bytes).map_err(|_| {
+            PooledResponseError::Fatal("backend returned non-UTF-8 chunk size".to_string())
+        })?;
+        let size_hex = line_str.split(';').next().unwrap_or_default().trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            PooledResponseError::Fatal("backend returned malformed chunk size".to_string())
+        })?;
+        cursor += line_rel + 2;
+
+        if chunk_size == 0 {
+            loop {
+                let trailer_rel = loop {
+                    if let Some(pos) = find_bytes_subsequence(&buf[cursor..], b"\r\n") {
+                        break pos;
+                    }
+                    let read = read_more_response_bytes(reader, buf, total_read, limit)?;
+                    if read == 0 {
+                        return Err(PooledResponseError::Fatal(
+                            "backend closed connection before chunked trailer end".to_string(),
+                        ));
+                    }
+                };
+                cursor += trailer_rel + 2;
+                if trailer_rel == 0 {
+                    break;
+                }
+            }
+            let body = String::from_utf8(decoded).map_err(|err| {
+                PooledResponseError::Fatal(format!("backend response was not valid UTF-8: {err}"))
+            })?;
+            return Ok((body, cursor == buf.len()));
+        }
+
+        let needed = cursor
+            .checked_add(chunk_size)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| {
+                PooledResponseError::Fatal(format!("backend response exceeded {limit} bytes"))
+            })?;
+        if (needed as u64) > limit {
+            return Err(PooledResponseError::Fatal(format!(
+                "backend response exceeded {limit} bytes"
+            )));
+        }
+        while buf.len() < needed {
+            let read = read_more_response_bytes(reader, buf, total_read, limit)?;
+            if read == 0 {
+                return Err(PooledResponseError::Fatal(
+                    "backend closed connection before chunk data completed".to_string(),
+                ));
+            }
+        }
+        if &buf[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
+            return Err(PooledResponseError::Fatal(
+                "backend returned malformed chunk terminator".to_string(),
+            ));
+        }
+        decoded.extend_from_slice(&buf[cursor..cursor + chunk_size]);
+        cursor += chunk_size + 2;
+    }
+}
+
+fn read_backend_http_response<R: Read>(
+    reader: &mut R,
+    max_response_bytes: u64,
+) -> Result<ParsedBackendHttpResponse, PooledResponseError> {
+    let limit = max_response_bytes.max(1);
+    let mut buf = Vec::new();
+    let mut total_read: u64 = 0;
+
+    let header_end = loop {
+        if let Some(pos) = find_bytes_subsequence(&buf, b"\r\n\r\n") {
+            break pos;
+        }
+        let read = read_more_response_bytes(reader, &mut buf, &mut total_read, limit)?;
+        if read == 0 {
+            if total_read == 0 {
+                return Err(PooledResponseError::StaleConnection(
+                    "backend closed connection before response".to_string(),
+                ));
+            }
+            return Err(PooledResponseError::Fatal(
+                "backend returned malformed HTTP response".to_string(),
+            ));
+        }
+    };
+
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|err| {
+        PooledResponseError::Fatal(format!(
+            "backend response headers were not valid UTF-8: {err}"
+        ))
+    })?;
+    let status = head.lines().next().unwrap_or_default().to_string();
+    let is_http_11 = status.starts_with("HTTP/1.1 ");
+    let is_http_10 = status.starts_with("HTTP/1.0 ");
+
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let lower_name = name.trim().to_ascii_lowercase();
+        let trimmed_value = value.trim();
+        match lower_name.as_str() {
+            "content-length" => {
+                let parsed = trimmed_value.parse::<u64>().map_err(|_| {
+                    PooledResponseError::Fatal(
+                        "backend returned invalid Content-Length header".to_string(),
+                    )
+                })?;
+                if let Some(existing) = content_length {
+                    if existing != parsed {
+                        return Err(PooledResponseError::Fatal(
+                            "backend returned conflicting Content-Length headers".to_string(),
+                        ));
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            }
+            "transfer-encoding" => {
+                if trimmed_value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            }
+            "connection" => {
+                for token in trimmed_value.split(',') {
+                    let trimmed = token.trim();
+                    if trimmed.eq_ignore_ascii_case("close") {
+                        connection_close = true;
+                    } else if trimmed.eq_ignore_ascii_case("keep-alive") {
+                        connection_keep_alive = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let keep_alive_by_headers = if connection_close {
+        false
+    } else if is_http_11 {
+        true
+    } else if is_http_10 {
+        connection_keep_alive
+    } else {
+        false
+    };
+
+    let body_start = header_end + 4;
+    if is_chunked {
+        let (body, clean_boundary) =
+            read_chunked_http_body(reader, &mut buf, body_start, &mut total_read, limit)?;
+        return Ok(ParsedBackendHttpResponse {
+            status,
+            body,
+            keep_alive: keep_alive_by_headers && clean_boundary,
+        });
+    }
+
+    if let Some(content_len) = content_length {
+        let required_u64 = (body_start as u64).saturating_add(content_len);
+        if required_u64 > limit {
+            return Err(PooledResponseError::Fatal(format!(
+                "backend response exceeded {limit} bytes"
+            )));
+        }
+        let required_len = usize::try_from(required_u64).map_err(|_| {
+            PooledResponseError::Fatal(format!("backend response exceeded {limit} bytes"))
+        })?;
+        while buf.len() < required_len {
+            let read = read_more_response_bytes(reader, &mut buf, &mut total_read, limit)?;
+            if read == 0 {
+                return Err(PooledResponseError::Fatal(
+                    "backend closed connection before full response body".to_string(),
+                ));
+            }
+        }
+        let body = std::str::from_utf8(&buf[body_start..required_len])
+            .map_err(|err| {
+                PooledResponseError::Fatal(format!("backend response was not valid UTF-8: {err}"))
+            })?
+            .to_string();
+        return Ok(ParsedBackendHttpResponse {
+            status,
+            body,
+            keep_alive: keep_alive_by_headers && buf.len() == required_len,
+        });
+    }
+
+    // Without Content-Length or chunked framing, read until EOF and never reuse the socket.
+    while read_more_response_bytes(reader, &mut buf, &mut total_read, limit)? > 0 {}
+    let body = std::str::from_utf8(&buf[body_start..])
+        .map_err(|err| {
+            PooledResponseError::Fatal(format!("backend response was not valid UTF-8: {err}"))
+        })?
+        .to_string();
+    Ok(ParsedBackendHttpResponse {
+        status,
+        body,
+        keep_alive: false,
+    })
 }
 
 fn read_backend_response_limited<R: Read>(
@@ -452,6 +838,17 @@ fn build_backend_http_request(
     session_token: &str,
     body: &str,
 ) -> String {
+    build_backend_http_request_with_connection(method, path, port, session_token, body, "close")
+}
+
+fn build_backend_http_request_with_connection(
+    method: &str,
+    path: &str,
+    port: u16,
+    session_token: &str,
+    body: &str,
+    connection: &str,
+) -> String {
     let token_header = if session_token.is_empty() {
         String::new()
     } else {
@@ -463,7 +860,7 @@ fn build_backend_http_request(
         "Content-Type: application/json\r\n".to_string()
     };
     format!(
-        "{method} {path} HTTP/1.1\r\nHost: {DEFAULT_HOST}:{port}\r\n{token_header}{content_type_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {DEFAULT_HOST}:{port}\r\n{token_header}{content_type_header}Content-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
         body.len()
     )
 }

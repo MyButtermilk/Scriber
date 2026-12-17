@@ -56,9 +56,38 @@ def test_release_releases_its_sqlite_file_handle(tmp_path):
     )
 
     assert store.release(claim) is True
+    store.close()
 
     db_path.unlink()
     assert not db_path.exists()
+
+
+def test_release_preserves_cached_thread_local_connection(tmp_path):
+    store = AudioAdmissionStore(tmp_path / "reused-audio-admission.db")
+    store.initialize()
+    try:
+        claim = store.acquire(
+            owner_kind="live_mic",
+            owner_id="session-1",
+            controller_id="controller-a",
+        )
+        conn_before = getattr(store._local, "conn", None)
+        assert conn_before is not None
+
+        assert store.release(claim) is True
+        conn_after = getattr(store._local, "conn", None)
+        assert conn_after is conn_before
+
+        next_claim = store.acquire(
+            owner_kind="live_mic",
+            owner_id="session-2",
+            controller_id="controller-a",
+        )
+        assert getattr(store._local, "conn", None) is conn_before
+        assert store.release(next_claim) is True
+    finally:
+        store.close()
+    assert getattr(store._local, "conn", None) is None
 
 
 def test_active_lease_blocks_a_second_controller(tmp_path):

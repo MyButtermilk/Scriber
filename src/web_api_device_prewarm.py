@@ -946,13 +946,17 @@ class _WebApiDevicePrewarmMixin:
         if _wa().Config.MIC_ALWAYS_ON:
             await asyncio.to_thread(self._mic_prewarm.resume_after_active_capture)
 
-    async def _pause_idle_mic_prewarm_for_capture(self) -> None:
+    async def _pause_idle_mic_prewarm_for_capture(self) -> bool:
         self._cancel_post_recording_mic_prewarm_timer()
-        _, pending_cancel = await await_with_delayed_cancellation(
+        was_active = bool(self._mic_prewarm.is_active)
+        result, pending_cancel = await await_with_delayed_cancellation(
             asyncio.to_thread(self._mic_prewarm.pause_for_active_capture)
         )
         if pending_cancel is not None:
             raise pending_cancel
+        if isinstance(result, bool):
+            return result
+        return was_active
 
     def _resume_idle_mic_prewarm_after_capture(self) -> None:
         if _wa().Config.MIC_ALWAYS_ON:

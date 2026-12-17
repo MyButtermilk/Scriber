@@ -252,7 +252,7 @@ class AudioAdmissionStore(ThreadLocalSQLiteStore):
             return self._updated_claim(conn, cursor)
 
     def release(self, claim: AudioAdmissionClaim) -> bool:
-        with contextlib.closing(self), self._connect() as conn:
+        with self._connect() as conn:
             cursor = conn.execute(f"DELETE FROM audio_admission_claims WHERE {_CLAIM_MATCH}", claim.identity())
             return cursor.rowcount == 1
 

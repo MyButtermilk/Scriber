@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import sys
 from typing import Any
 from uuid import uuid4
@@ -457,16 +458,35 @@ class _WebApiLiveMicStartMixin:
             recheck_audio_conflict = False
             try:
                 if mic_prewarm_manager is None and not pipeline_runtime_was_cold:
-                    await self._pause_idle_mic_prewarm_for_capture()
-                    recheck_audio_conflict = True
+                    paused = await self._pause_idle_mic_prewarm_for_capture()
+                    recheck_audio_conflict = paused is not False
 
                 check_start_current("before audio admission")
 
                 # Only a real prewarm shutdown creates an ownership-changing
                 # wait that needs the legacy second read. Always-on adoption
-                # does not mutate ownership here, and the persistent audio CAS
-                # below remains the final cross-process admission authority.
-                info = await _wa()._live_mic_audio_conflict(self) if recheck_audio_conflict else None
+                # and no-op idle pauses do not mutate ownership here, and the
+                # persistent audio CAS below remains the final cross-process
+                # admission authority.
+                if recheck_audio_conflict:
+                    conflict_fn = _wa()._live_mic_audio_conflict
+                    default_conflict_fn = getattr(
+                        sys.modules.get("src.web_api_meeting_helpers"),
+                        "_live_mic_audio_conflict",
+                        None,
+                    )
+                    if conflict_fn is default_conflict_fn:
+                        info = await conflict_fn(self, include_foreign_claim=False)
+                    else:
+                        params = inspect.signature(conflict_fn).parameters
+                        if "include_foreign_claim" in params or any(
+                            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+                        ):
+                            info = await conflict_fn(self, include_foreign_claim=False)
+                        else:
+                            info = await conflict_fn(self)
+                else:
+                    info = None
             except BaseException as admission_exc:
                 self._active_provider = None
                 self._overlay_audio_enabled = False
