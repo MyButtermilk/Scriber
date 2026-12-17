@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
+import { publishMicrophoneState } from "@/lib/microphone-state";
 import { settingsWriterFor, useCleanupState, useSpeechState } from "@/lib/settings-writer";
 import { useTextDraftStore } from "@/lib/text-draft-store";
 import { fetchJsonWithTimeout, fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -164,7 +165,14 @@ export function useSettingsState() {
   // A device event or focus refresh supersedes the shared startup snapshot.
   const currentDevices = useRef<MicrophoneDevice[] | null>(null);
   const deviceRefresh = useRef<AbortController | null>(null);
-  const [selectedDeviceId, setSelectedDeviceId] = useState("default");
+  const micUserEditedRef = useRef(false);
+  const favoriteUserEditedRef = useRef(false);
+  const resolvedMicrophonesRef = useRef<{ resolvedMicDevice?: string; resolvedFavoriteMic?: string } | null>(null);
+  const [selectedDeviceId, setSelectedDeviceIdRaw] = useState("default");
+  const setSelectedDeviceId = useCallback((value: string) => {
+    micUserEditedRef.current = true;
+    setSelectedDeviceIdRaw(value);
+  }, []);
   const { model: transcriptionModel, phase: speechPhase } = useSpeechState();
   const [summarizationModel, setSummarizationModel] = useState(DEFAULT_SUMMARIZATION_MODEL);
   const customSummarizationModelStore = useTextDraftStore();
@@ -205,7 +213,11 @@ export function useSettingsState() {
   const [micAutoStopSaving, setMicAutoStopSaving] = useState(false);
   const [segmentSpeechWithVad, setSegmentSpeechWithVad] = useState(false);
   const [segmentSpeechWithVadSaving, setSegmentSpeechWithVadSaving] = useState(false);
-  const [favoriteMic, setFavoriteMic] = useState("");
+  const [favoriteMic, setFavoriteMicRaw] = useState("");
+  const setFavoriteMic = useCallback((value: string) => {
+    favoriteUserEditedRef.current = true;
+    setFavoriteMicRaw(value);
+  }, []);
   const [voiceLibraryDeleteOpen, setVoiceLibraryDeleteOpen] = useState(false);
   const [voiceLibraryDeletePending, setVoiceLibraryDeletePending] = useState(false);
   const [playingSpeakerProfileId, setPlayingSpeakerProfileId] = useState("");
@@ -512,8 +524,31 @@ export function useSettingsState() {
         if (!cancelled && !currentDevices.current) {
           const devices = microphonePayload.devices || [];
           currentDevices.current = devices;
+          resolvedMicrophonesRef.current = {
+            resolvedMicDevice: microphonePayload.resolvedMicDevice,
+            resolvedFavoriteMic: microphonePayload.resolvedFavoriteMic,
+          };
+          publishMicrophoneState({
+            devices,
+            resolvedMicDevice: microphonePayload.resolvedMicDevice,
+            resolvedFavoriteMic: microphonePayload.resolvedFavoriteMic,
+            favoriteMicAvailable: microphonePayload.favoriteMicAvailable,
+          });
           setInputDevices(devices);
-          setSelectedDeviceId((current) => availableMicrophone(devices, current));
+          if (!micUserEditedRef.current) {
+            if (typeof microphonePayload.resolvedMicDevice === "string" && microphonePayload.resolvedMicDevice) {
+              setSelectedDeviceIdRaw(availableMicrophone(devices, microphonePayload.resolvedMicDevice));
+            } else {
+              setSelectedDeviceIdRaw((current) => availableMicrophone(devices, current));
+            }
+          }
+          if (
+            !favoriteUserEditedRef.current &&
+            typeof microphonePayload.resolvedFavoriteMic === "string" &&
+            microphonePayload.resolvedFavoriteMic
+          ) {
+            setFavoriteMicRaw(microphonePayload.resolvedFavoriteMic);
+          }
         }
       })
       .catch(async (error: unknown) => {
@@ -558,11 +593,18 @@ export function useSettingsState() {
         setMeetingAudioRetentionDays(settings.meetingAudioRetentionDays ?? 0);
         setSpeakerDiarizationFallbackEnabled(settings.speakerDiarizationFallbackEnabled !== false);
         setRecordingMode(settings.mode === "push_to_talk" ? "press_hold" : "start_stop");
-        setSelectedDeviceId((current) =>
-          current === "default"
-            ? availableMicrophone(currentDevices.current, settings.micDevice || "default")
-            : current,
-        );
+        if (!micUserEditedRef.current) {
+          const resolvedMic = resolvedMicrophonesRef.current?.resolvedMicDevice;
+          if (resolvedMic) {
+            setSelectedDeviceIdRaw(availableMicrophone(currentDevices.current, resolvedMic));
+          } else {
+            setSelectedDeviceIdRaw((current) =>
+              current === "default"
+                ? availableMicrophone(currentDevices.current, settings.micDevice || "default")
+                : current,
+            );
+          }
+        }
         setLanguage(settings.language || "auto");
         savedCustomVocabularyRef.current = settings.customVocab || "";
         customVocabularyStore.set(savedCustomVocabularyRef.current);
@@ -594,7 +636,10 @@ export function useSettingsState() {
         setMicAutoStopEnabled(settings.micAutoStopEnabled === true);
         setMicAutoStopSilenceSeconds(settings.micAutoStopSilenceSeconds ?? 5);
         setSegmentSpeechWithVad(settings.segmentSpeechWithVad === true);
-        setFavoriteMic((current) => current || settings.favoriteMic || "");
+        if (!favoriteUserEditedRef.current) {
+          const resolvedFavorite = resolvedMicrophonesRef.current?.resolvedFavoriteMic;
+          setFavoriteMicRaw((current) => resolvedFavorite || current || settings.favoriteMic || "");
+        }
 
         const loadedApiKeys: Record<string, string> = {};
         const loadedStatus: Record<string, CredentialStatus> = {};
@@ -764,8 +809,14 @@ export function useSettingsState() {
         const data = (await res.json()) as MicrophonesResponse;
         if (request.signal.aborted || !Array.isArray(data.devices)) return;
         currentDevices.current = data.devices;
+        publishMicrophoneState({
+          devices: data.devices,
+          resolvedMicDevice: data.resolvedMicDevice,
+          resolvedFavoriteMic: data.resolvedFavoriteMic,
+          favoriteMicAvailable: data.favoriteMicAvailable,
+        });
         setInputDevices(data.devices);
-        setSelectedDeviceId((previous) => availableMicrophone(data.devices, previous));
+        setSelectedDeviceIdRaw((previous) => availableMicrophone(data.devices, previous));
       } catch {
         // Best effort refresh on window focus.
       } finally {
@@ -790,8 +841,8 @@ export function useSettingsState() {
         currentDevices.current = devices;
         setInputDevices(devices);
         if (msg.favoriteMicRestored && typeof msg.restoredDeviceId === "string" && msg.restoredDeviceId) {
-          setSelectedDeviceId(msg.restoredDeviceId);
-          setFavoriteMic(msg.restoredDeviceId);
+          setSelectedDeviceIdRaw(msg.restoredDeviceId);
+          setFavoriteMicRaw(msg.restoredDeviceId);
           const restoredLabel =
             msg.restoredDeviceLabel || devices.find((device) => device.deviceId === msg.restoredDeviceId)?.label;
           toast({
@@ -802,7 +853,7 @@ export function useSettingsState() {
             duration: 2500,
           });
         } else if (availableMicrophone(devices, selectedDeviceId) !== selectedDeviceId) {
-          setSelectedDeviceId("default");
+          setSelectedDeviceIdRaw("default");
           toast({
             title: t("Microphone disconnected"),
             description: t(

@@ -737,6 +737,9 @@ export interface MicrophoneDevice {
 
 export interface MicrophonesResponse {
   devices: MicrophoneDevice[];
+  resolvedMicDevice?: string;
+  resolvedFavoriteMic?: string;
+  favoriteMicAvailable?: boolean;
 }
 
 export interface MicrophonesRefreshResponse {

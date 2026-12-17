@@ -3,6 +3,7 @@ import { Link } from "wouter";
 import { AudioLines, ChevronRight, Languages, Mic, type LucideIcon } from "lucide-react";
 import { useI18n } from "@/i18n";
 import type { SettingsResponse } from "@/lib/api-types";
+import { useSharedMicrophoneState } from "@/lib/microphone-state";
 import { recordingSettingPath, type RecordingField } from "@/lib/settings-presentation";
 import {
   COHERE_TRANSCRIBE_2,
@@ -14,6 +15,7 @@ import {
 /** The configured defaults, without opening a device or exposing endpoint IDs. */
 export const RecordingPreferences = memo(function RecordingPreferences({ settings }: { settings?: SettingsResponse }) {
   const { t } = useI18n();
+  const micState = useSharedMicrophoneState();
   const model = settings?.defaultSttService
     ? serviceToTranscriptionModel(settings.defaultSttService, settings.sonioxMode ?? "realtime")
     : null;
@@ -22,10 +24,13 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
   const onnxModel = settings?.onnxModel || settings?.transcriptionProviderModels?.onnx_local;
   const cohere = model === "onnx_local" && onnxModel === COHERE_TRANSCRIBE_2.id;
 
+  const favoriteMicAvailable =
+    typeof settings?.favoriteMicAvailable === "boolean" ? settings.favoriteMicAvailable : micState.favoriteMicAvailable;
+  const effectiveMicDevice = micState.resolvedMicDevice ?? settings?.micDevice;
   const mic =
-    settings?.favoriteMic && settings.favoriteMicAvailable
+    settings?.favoriteMic && favoriteMicAvailable
       ? t("Favorite input")
-      : settings?.micDevice === "default"
+      : effectiveMicDevice === "default"
         ? t("Default")
         : t("Choose input");
   const providerName = cohere

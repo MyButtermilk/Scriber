@@ -15,8 +15,13 @@ class _StubController:
     def __init__(self) -> None:
         self.refresh_hints: list[dict | None] = []
 
-    def list_microphones(self) -> list[dict[str, str]]:
-        return [{"id": "mic-1", "name": "Headset"}]
+    def microphones_snapshot(self) -> dict[str, Any]:
+        return {
+            "devices": [{"id": "mic-1", "name": "Headset"}],
+            "resolvedMicDevice": "mic-1",
+            "resolvedFavoriteMic": "",
+            "favoriteMicAvailable": False,
+        }
 
     def request_microphone_refresh(self, hint_payload: dict[str, Any] | None = None) -> dict[str, Any]:
         self.refresh_hints.append(hint_payload)
@@ -55,7 +60,12 @@ async def test_microphones_are_listed_from_the_controller():
     client = await _client(_StubController())
     try:
         payload = await (await client.get("/api/microphones")).json()
-        assert payload == {"devices": [{"id": "mic-1", "name": "Headset"}]}
+        assert payload == {
+            "devices": [{"id": "mic-1", "name": "Headset"}],
+            "resolvedMicDevice": "mic-1",
+            "resolvedFavoriteMic": "",
+            "favoriteMicAvailable": False,
+        }
     finally:
         await client.close()
 
@@ -98,5 +108,5 @@ def test_controller_adapter_matches_the_device_port(assert_protocol_contract):
     assert_protocol_contract(
         DeviceControllerPort,
         ScriberWebController,
-        methods={"list_microphones", "request_microphone_refresh"},
+        methods={"microphones_snapshot", "request_microphone_refresh"},
     )

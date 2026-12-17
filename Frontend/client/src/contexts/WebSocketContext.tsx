@@ -146,6 +146,9 @@ export type ScriberWebSocketMessage =
       favoriteMicRestored: boolean;
       restoredDeviceId?: string;
       restoredDeviceLabel?: string;
+      resolvedMicDevice?: string;
+      resolvedFavoriteMic?: string;
+      favoriteMicAvailable?: boolean;
     })
   | (BaseWsMessage & { type: "settings_updated" })
   | (BaseWsMessage & {
