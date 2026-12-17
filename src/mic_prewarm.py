@@ -1052,19 +1052,21 @@ class RustAudioPrewarmManager:
             self._record_event_locked("detached_active_capture", "active_capture")
             return bool(self._prewarm_id)
 
-    def pause_for_active_capture(self) -> None:
+    def pause_for_active_capture(self) -> bool:
         with self._lock:
             # Settings can request another pause after native capture adopted
             # the idle producer but before its first live frame commits it.
             # Only that capture may finish or roll back the handoff.
             if self._active_capture_attached:
-                return
+                return False
+            had_active_stream = bool(self._prewarm_id or self._pending_stop_prewarm_id or self._start_in_progress)
             self._paused_for_active_capture = True
             self._active_capture_attached = False
             self._pending_adoption_prewarm_id = ""
             self._active_capture_pause_count += 1
             self._record_event_locked("pause_active_capture", "active_capture")
         self.stop(reason="active_capture")
+        return had_active_stream
 
     def finish_capture_without_prewarm(self) -> None:
         """Allow future route changes without starting another audio client."""

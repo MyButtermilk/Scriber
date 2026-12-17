@@ -18,7 +18,7 @@ from src.core.ws_contracts import meeting_live_status_event, meeting_state_event
 from src.data.audio_admission_store import AudioAdmissionClaim
 from src.data.meeting_store import MeetingStore
 from src.meeting_audio_retention import mix_covers_sources, retained_mix_path, retained_mix_source
-from src.runtime.audio_admission import AudioAdmissionLossHandler
+from src.runtime.audio_admission import AudioAdmissionLossHandler, AudioAdmissionOwner
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.support_bundle import redact_text
 
@@ -1140,7 +1140,23 @@ async def _mark_meeting_capture_durable_if_owned(
         return bool(marked and not ownership.loss_requested)
 
 
-async def _live_mic_audio_conflict(controller: Any) -> ProviderUserError | None:
+def _meeting_active_conflict_error() -> ProviderUserError:
+    return ProviderUserError(
+        provider="meeting",
+        provider_label="Meeting",
+        title="Meeting recording active",
+        message="Stop the active meeting before starting Live Mic.",
+        category=ErrorCategory.CONFIG_INVALID,
+        code="meeting_active",
+        retryable=False,
+    )
+
+
+async def _live_mic_audio_conflict(
+    controller: Any,
+    *,
+    include_foreign_claim: bool = True,
+) -> ProviderUserError | None:
     if bool(getattr(controller, "_voice_enrollment_active", False)):
         return ProviderUserError(
             provider="meeting",
@@ -1161,20 +1177,47 @@ async def _live_mic_audio_conflict(controller: Any) -> ProviderUserError | None:
             code="meeting_device_test_active",
             retryable=False,
         )
-    if await _wa()._active_meeting_audio_conflict(controller) is None:
-        foreign = await _wa()._foreign_persistent_audio_claim(controller)
+    wa = _wa()
+    meeting_conflict_fn = wa._active_meeting_audio_conflict
+    if not include_foreign_claim:
+        if await meeting_conflict_fn(controller) is not None:
+            return _meeting_active_conflict_error()
+        return None
+
+    foreign_claim_fn = wa._foreign_persistent_audio_claim
+    models = sys.modules.get("src.web_api_models")
+    default_meeting_conflict = getattr(models, "_active_meeting_audio_conflict", None)
+    default_foreign_claim = getattr(models, "_foreign_persistent_audio_claim", None)
+    if meeting_conflict_fn is default_meeting_conflict and foreign_claim_fn is default_foreign_claim:
+        owner = wa._audio_admission_owner(controller)
+        if (
+            isinstance(owner, AudioAdmissionOwner)
+            and type(owner).foreign_claim is AudioAdmissionOwner.foreign_claim
+            and "foreign_claim" not in owner.__dict__
+        ):
+
+            def _read_live_mic_conflicts() -> tuple[dict[str, Any] | None, AudioAdmissionClaim | None]:
+                active_meeting = controller._meeting_store.active()
+                if active_meeting is not None:
+                    return active_meeting, None
+                active_claim = owner.store.active()
+                if active_claim is None or active_claim.controller_id == owner.controller_id:
+                    return None, None
+                return None, active_claim
+
+            active_meeting, foreign = await asyncio.to_thread(_read_live_mic_conflicts)
+            if active_meeting is not None:
+                return _meeting_active_conflict_error()
+            if foreign is None:
+                return None
+            return wa._live_mic_admission_conflict_info(controller, foreign)
+
+    if await meeting_conflict_fn(controller) is None:
+        foreign = await foreign_claim_fn(controller)
         if foreign is None:
             return None
-        return _wa()._live_mic_admission_conflict_info(controller, foreign)
-    return ProviderUserError(
-        provider="meeting",
-        provider_label="Meeting",
-        title="Meeting recording active",
-        message="Stop the active meeting before starting Live Mic.",
-        category=ErrorCategory.CONFIG_INVALID,
-        code="meeting_active",
-        retryable=False,
-    )
+        return wa._live_mic_admission_conflict_info(controller, foreign)
+    return _meeting_active_conflict_error()
 
 
 def _live_mic_admission_conflict_info(

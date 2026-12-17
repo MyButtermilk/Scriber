@@ -5790,3 +5790,194 @@ async def test_live_view_does_not_show_a_final_repeat_the_transcript_dropped():
     assert delivered == [("Okay.", True), ("", True)]
 
     ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_mic_audio_conflict_combines_sqlite_reads_and_preserves_precedence(tmp_path):
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    ctl._audio_admission_store = web_api.AudioAdmissionStore(tmp_path / "conflict-combined.db")
+    ctl._audio_admission_store.initialize()
+    ctl._audio_admission_owner_instance = None
+
+    original_to_thread = asyncio.to_thread
+    tracked_hops: list[str] = []
+
+    async def counting_to_thread(func, /, *args, **kwargs):
+        name = getattr(func, "__name__", "")
+        if name in {"_read_live_mic_conflicts", "active"}:
+            tracked_hops.append(name)
+        return await original_to_thread(func, *args, **kwargs)
+
+    try:
+        with (
+            patch.object(ctl._meeting_store, "active", return_value=None),
+            patch("src.web_api_meeting_helpers.asyncio.to_thread", side_effect=counting_to_thread),
+        ):
+            assert await web_api._live_mic_audio_conflict(ctl) is None
+        assert tracked_hops == ["_read_live_mic_conflicts"]
+
+        foreign = ctl._audio_admission_store.acquire(
+            owner_kind="meeting",
+            owner_id="meeting-foreign",
+            controller_id="other-controller",
+        )
+        tracked_hops.clear()
+        with (
+            patch.object(ctl._meeting_store, "active", return_value={"id": "meeting-local"}),
+            patch("src.web_api_meeting_helpers.asyncio.to_thread", side_effect=counting_to_thread),
+        ):
+            info = await web_api._live_mic_audio_conflict(ctl)
+        assert info is not None
+        assert info.code == "meeting_active"
+        assert tracked_hops == ["_read_live_mic_conflicts"]
+
+        tracked_hops.clear()
+        with (
+            patch.object(ctl._meeting_store, "active", return_value=None),
+            patch("src.web_api_meeting_helpers.asyncio.to_thread", side_effect=counting_to_thread),
+        ):
+            info = await web_api._live_mic_audio_conflict(ctl)
+        assert info is not None
+        assert info.code == "recording_conflict"
+        assert tracked_hops == ["_read_live_mic_conflicts"]
+
+        with patch.object(ctl._meeting_store, "active", return_value=None):
+            assert await web_api._live_mic_audio_conflict(ctl, include_foreign_claim=False) is None
+
+        assert ctl._audio_admission_store.release(foreign) is True
+    finally:
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_mic_audio_conflict_falls_back_to_patched_helpers(monkeypatch):
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    foreign_claim = web_api.AudioAdmissionClaim(
+        owner_kind="meeting",
+        owner_id="meeting-other",
+        controller_id="other-controller",
+        state_version=1,
+        lease_expires_at="2099-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    meeting_mock = AsyncMock(return_value=None)
+    foreign_mock = AsyncMock(return_value=foreign_claim)
+    monkeypatch.setattr(web_api, "_active_meeting_audio_conflict", meeting_mock)
+    monkeypatch.setattr(web_api, "_foreign_persistent_audio_claim", foreign_mock)
+
+    try:
+        info = await web_api._live_mic_audio_conflict(ctl)
+        assert info is not None
+        assert info.code == "recording_conflict"
+        meeting_mock.assert_awaited_once_with(ctl)
+        foreign_mock.assert_awaited_once_with(ctl)
+    finally:
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_warm_live_mic_start_skips_second_conflict_read_when_idle_prewarm_inactive(
+    monkeypatch,
+    tmp_path,
+):
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    ctl._audio_admission_store = web_api.AudioAdmissionStore(tmp_path / "warm-start-hops.db")
+    ctl._audio_admission_store.initialize()
+    ctl._audio_admission_owner_instance = None
+    manager = _FakeMicPrewarmManager()
+    manager.active = False
+    ctl._mic_prewarm = manager
+    _PrewarmAwarePipeline.instances.clear()
+
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", False, raising=False)
+    monkeypatch.setattr(web_api.Config, "MIC_POST_RECORDING_PREWARM_SECONDS", 0.0, raising=False)
+    monkeypatch.setattr(web_api, "ScriberPipeline", _PrewarmAwarePipeline)
+
+    sqlite_hops: list[str] = []
+    original_to_thread = asyncio.to_thread
+
+    async def track_admission_hop(func, /, *args, **kwargs):
+        name = getattr(func, "__name__", "")
+        if name in {"_read_live_mic_conflicts", "active", "acquire"}:
+            sqlite_hops.append(name)
+        return await original_to_thread(func, *args, **kwargs)
+
+    conflict_calls: list[dict] = []
+    original_conflict = web_api._live_mic_audio_conflict
+
+    async def spy_conflict(controller, *, include_foreign_claim=True):
+        conflict_calls.append({"include_foreign_claim": include_foreign_claim})
+        return await original_conflict(controller, include_foreign_claim=include_foreign_claim)
+
+    try:
+        with (
+            patch("src.web_api._live_mic_audio_conflict", side_effect=spy_conflict),
+            patch("src.web_api_meeting_helpers.asyncio.to_thread", side_effect=track_admission_hop),
+            patch.object(ctl._meeting_store, "active", return_value=None),
+            patch.object(ctl, "_select_available_provider", return_value="openai"),
+            patch.object(ctl, "_validate_live_provider_ready", return_value=None),
+            patch.object(ctl, "broadcast", new=AsyncMock()),
+            patch.object(ctl, "_get_overlay", return_value=None),
+            patch("src.web_api.show_initializing_overlay"),
+            patch("src.web_api.hide_recording_overlay"),
+        ):
+            result = await ctl.start_listening()
+            assert result is None
+            assert conflict_calls == [{"include_foreign_claim": True}]
+            assert sqlite_hops == ["_read_live_mic_conflicts", "acquire"]
+            assert manager.pause_calls == 1
+            await ctl.stop_listening()
+    finally:
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_warm_live_mic_start_rechecks_without_foreign_claim_when_active_prewarm_paused(
+    monkeypatch,
+    tmp_path,
+):
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    ctl._audio_admission_store = web_api.AudioAdmissionStore(tmp_path / "warm-start-recheck.db")
+    ctl._audio_admission_store.initialize()
+    ctl._audio_admission_owner_instance = None
+    manager = _FakeMicPrewarmManager()
+    manager.active = False
+    ctl._mic_prewarm = manager
+    _PrewarmAwarePipeline.instances.clear()
+
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", False, raising=False)
+    monkeypatch.setattr(web_api.Config, "MIC_POST_RECORDING_PREWARM_SECONDS", 0.0, raising=False)
+    monkeypatch.setattr(web_api, "ScriberPipeline", _PrewarmAwarePipeline)
+
+    conflict_calls: list[dict] = []
+    original_conflict = web_api._live_mic_audio_conflict
+
+    async def spy_conflict(controller, *, include_foreign_claim=True):
+        conflict_calls.append({"include_foreign_claim": include_foreign_claim})
+        return await original_conflict(controller, include_foreign_claim=include_foreign_claim)
+
+    try:
+        with (
+            patch("src.web_api._live_mic_audio_conflict", side_effect=spy_conflict),
+            patch.object(ctl, "_pause_idle_mic_prewarm_for_capture", new=AsyncMock(return_value=True)),
+            patch.object(ctl._meeting_store, "active", return_value=None),
+            patch.object(ctl, "_select_available_provider", return_value="openai"),
+            patch.object(ctl, "_validate_live_provider_ready", return_value=None),
+            patch.object(ctl, "broadcast", new=AsyncMock()),
+            patch.object(ctl, "_get_overlay", return_value=None),
+            patch("src.web_api.show_initializing_overlay"),
+            patch("src.web_api.hide_recording_overlay"),
+        ):
+            result = await ctl.start_listening()
+            assert result is None
+            assert conflict_calls == [
+                {"include_foreign_claim": True},
+                {"include_foreign_claim": False},
+            ]
+            await ctl.stop_listening()
+    finally:
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        ctl.shutdown()

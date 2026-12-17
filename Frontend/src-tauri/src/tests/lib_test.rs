@@ -2,28 +2,28 @@ use super::{
     acquire_single_instance_guard, autostart_command_for_exe, autostart_commands_match,
     backend_executable_names, backend_exit_metadata_payload, backend_spawn_failed_message,
     backend_start_timeout, backend_started_log_message, backend_starting_log_message,
-    build_backend_http_request, desktop_autostart_default_enabled, desktop_window_icon_image,
+    build_backend_http_request, clear_pooled_backend_streams, desktop_autostart_default_enabled,
+    desktop_window_icon_image,
     diagnostic_path_hash, diagnostic_process_id_hash, env_duration_ms, env_flag_enabled,
     find_backend_executable, find_backend_executable_in_dirs, health_response_ready,
     is_safe_transcript_id, is_shell_menu_item, managed_backend_start_timed_out,
     normalize_benchmark_uuid, normalize_global_shortcut, normalize_hotkey_mode,
     parse_desktop_autostart_user_choice, parse_loopback_backend_url,
     parse_shell_menu_smoke_actions, parse_youtube_deep_link, provider_replay_run_id_for_child,
-    python_runtime_environment, read_backend_response_limited,
-    recent_transcript_ids_from_value, request_backend_shutdown, resolve_session_token,
-    shell_ipc, shell_ipc_env_pairs, shortcut_id_for_hotkey,
+    python_runtime_environment, read_backend_http_response, read_backend_response_limited,
+    recent_transcript_ids_from_value, request_backend_json_with_body, request_backend_shutdown,
+    resolve_session_token, shell_ipc, shell_ipc_env_pairs, shortcut_id_for_hotkey,
     should_attach_benchmark_hotkey_marker, should_hide_window_instead_of_closing,
     should_refresh_hotkey_after_backend_ready, should_show_initializing_overlay_for_hotkey,
     should_show_window_for_tray_click, should_wait_for_hotkey_backend, split_http_response,
     tray_icon_image, tray_icon_kind, tray_icon_size_for_scale_factor, tray_tooltip,
     wait_for_child_exit, youtube_deep_link_request_from_args, youtube_import_navigation_path,
-    BackendAccess, BackendCommandSpec, BackendManager, BackendStatus,
-    BackendStatusChangeTracker, DesktopHotkeyState, NativeDeviceObserveOnlyLogState,
-    ShellMenuSmokeAction, TrayIconKind, TrayState, TrayStatus, TrayStatusInner, UiLocale,
-    YoutubeDeepLinkRequest, AUTOSTART_DEFAULT_ENV, BACKEND_START_TIMEOUT,
-    BACKEND_START_TIMEOUT_ENV, DEFAULT_HOST, HOTKEY_DISPATCH_DEBOUNCE,
-    MENU_ITEM_COPY_TRANSCRIPT_PREFIX, MENU_ITEM_QUIT, MENU_ITEM_REFRESH_RECENT,
-    MENU_ITEM_RESTART_BACKEND, MENU_ITEM_SHOW_WINDOW,
+    BackendAccess, BackendCommandSpec, BackendManager, BackendStatus, BackendStatusChangeTracker,
+    DesktopHotkeyState, NativeDeviceObserveOnlyLogState, PooledResponseError, ShellMenuSmokeAction,
+    TrayIconKind, TrayState, TrayStatus, TrayStatusInner, UiLocale, YoutubeDeepLinkRequest,
+    AUTOSTART_DEFAULT_ENV, BACKEND_START_TIMEOUT, BACKEND_START_TIMEOUT_ENV, DEFAULT_HOST,
+    HOTKEY_DISPATCH_DEBOUNCE, MENU_ITEM_COPY_TRANSCRIPT_PREFIX, MENU_ITEM_QUIT,
+    MENU_ITEM_REFRESH_RECENT, MENU_ITEM_RESTART_BACKEND, MENU_ITEM_SHOW_WINDOW,
     NATIVE_DEVICE_OBSERVE_ONLY_LOG_EVERY_EVENTS, NATIVE_DEVICE_OBSERVE_ONLY_LOG_INTERVAL,
     SESSION_TOKEN_ENV, SHELL_IPC_API_VERSION_ENV, SHELL_IPC_PIPE_ENV, SHELL_IPC_TOKEN_ENV,
     TRAY_RECENT_TRANSCRIPT_LIMIT,
@@ -2085,6 +2085,161 @@ fn backend_shutdown_request_uses_authenticated_runtime_endpoint() {
 
     assert!(request.starts_with("POST /api/runtime/shutdown HTTP/1.1\r\n"));
     assert!(request.contains("X-Scriber-Token: shutdown-secret\r\n"));
+    assert!(request.contains("Connection: close\r\n"));
+}
+
+fn read_http_request_head(stream: &mut std::net::TcpStream) -> Option<String> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let read = stream.read(&mut buffer).ok()?;
+        if read == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buffer[..read]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            return String::from_utf8(request).ok();
+        }
+    }
+}
+
+#[test]
+fn backend_json_requests_reuse_keep_alive_loopback_socket() {
+    let listener = TcpListener::bind((DEFAULT_HOST, 0)).expect("bind keep-alive test server");
+    let port = listener.local_addr().expect("server addr").port();
+    let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepts_server = std::sync::Arc::clone(&accepts);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept first connection");
+        accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut seen = Vec::new();
+        for seq in 1..=2 {
+            let req = read_http_request_head(&mut stream).expect("read keep-alive request");
+            seen.push(req);
+            let body = format!(r#"{{"ok":true,"seq":{seq}}}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write keep-alive response");
+        }
+        seen
+    });
+
+    let access = BackendAccess {
+        base_url: format!("http://{DEFAULT_HOST}:{port}"),
+        session_token: "keep-alive-secret".to_string(),
+        benchmark_activation_enabled: false,
+    };
+
+    let first = request_backend_json_with_body(&access, "POST", "/api/live-mic/toggle", None)
+        .expect("first pooled request succeeds");
+    let second = request_backend_json_with_body(&access, "POST", "/api/live-mic/stop", None)
+        .expect("second pooled request succeeds");
+    clear_pooled_backend_streams(port);
+
+    let seen = server.join().expect("keep-alive server joins");
+    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(first["seq"], 1);
+    assert_eq!(second["seq"], 2);
+    assert!(seen[0].contains("Connection: keep-alive\r\n"));
+    assert!(seen[1].contains("Connection: keep-alive\r\n"));
+}
+
+#[test]
+fn backend_json_request_retries_once_on_stale_idle_eof() {
+    let listener = TcpListener::bind((DEFAULT_HOST, 0)).expect("bind stale retry server");
+    let port = listener.local_addr().expect("server addr").port();
+    let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepts_server = std::sync::Arc::clone(&accepts);
+
+    let server = thread::spawn(move || {
+        // First connection answers once with keep-alive, then closes while idle.
+        let (mut first_stream, _) = listener.accept().expect("accept first connection");
+        accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = read_http_request_head(&mut first_stream).expect("read initial request");
+        first_stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}",
+            )
+            .expect("write initial response");
+        drop(first_stream);
+
+        // Second connection serves the retried request after the stale socket hits EOF.
+        let (mut second_stream, _) = listener.accept().expect("accept retry connection");
+        accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let req = read_http_request_head(&mut second_stream).expect("read retried request");
+        second_stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"retried\":true}",
+            )
+            .expect("write retried response");
+        req
+    });
+
+    let access = BackendAccess {
+        base_url: format!("http://{DEFAULT_HOST}:{port}"),
+        session_token: "retry-secret".to_string(),
+        benchmark_activation_enabled: false,
+    };
+
+    let first = request_backend_json_with_body(&access, "POST", "/api/live-mic/toggle", None)
+        .expect("initial request succeeds");
+    assert_eq!(first["ok"], true);
+
+    // Give the server thread a brief moment to close the idle socket.
+    thread::sleep(Duration::from_millis(25));
+
+    let second = request_backend_json_with_body(&access, "POST", "/api/live-mic/toggle", None)
+        .expect("stale idle socket retries once on fresh connection");
+    clear_pooled_backend_streams(port);
+
+    let retried_request = server.join().expect("stale retry server joins");
+    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(second["retried"], true);
+    assert!(retried_request.starts_with("POST /api/live-mic/toggle HTTP/1.1\r\n"));
+}
+
+#[test]
+fn backend_http_response_parses_chunked_encoding_and_enforces_limit() {
+    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"ok\": \r\n5\r\ntrue}\r\n0\r\n\r\n";
+    let mut cursor = std::io::Cursor::new(raw.to_vec());
+    let parsed = read_backend_http_response(&mut cursor, 1024).expect("chunked response parses");
+    assert_eq!(parsed.status, "HTTP/1.1 200 OK");
+    assert_eq!(parsed.body, "{\"ok\": true}");
+    assert!(parsed.keep_alive);
+
+    let mut oversized_cursor = std::io::Cursor::new(raw.to_vec());
+    match read_backend_http_response(&mut oversized_cursor, 20) {
+        Err(PooledResponseError::Fatal(msg)) => assert!(msg.contains("exceeded 20 bytes")),
+        other => panic!("expected fatal byte-limit error, got {:?}", other.is_ok()),
+    }
+}
+
+#[test]
+fn backend_http_response_marks_zero_byte_eof_stale_and_partial_eof_fatal() {
+    let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+    assert!(matches!(
+        read_backend_http_response(&mut empty, 1024),
+        Err(PooledResponseError::StaleConnection(_))
+    ));
+
+    let partial = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\":";
+    let mut partial_cursor = std::io::Cursor::new(partial.to_vec());
+    assert!(matches!(
+        read_backend_http_response(&mut partial_cursor, 1024),
+        Err(PooledResponseError::Fatal(_))
+    ));
+
+    let close_resp =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+    let mut close_cursor = std::io::Cursor::new(close_resp.to_vec());
+    let parsed =
+        read_backend_http_response(&mut close_cursor, 1024).expect("close response parses");
+    assert!(!parsed.keep_alive);
 }
 
 #[test]
