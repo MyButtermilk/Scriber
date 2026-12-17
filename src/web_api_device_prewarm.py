@@ -240,7 +240,7 @@ class _WebApiDevicePrewarmMixin:
                     self._meeting_detection = None
                 else:
                     payload = response.get("payload") if response.get("success") else {}
-                    calendar_event = self._outlook_calendar.current_event()
+                    calendar_event = await asyncio.to_thread(self._outlook_calendar.current_event)
                     detected = isinstance(payload, dict) and (
                         payload.get("detected") is True
                         or (payload.get("candidate") is True and calendar_event is not None)

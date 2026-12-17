@@ -320,3 +320,47 @@ async def test_disconnect_confirms_and_reports_a_conflict():
         assert conflict.status == 409
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_route_cancel_connect_and_record_sync_error_run_off_event_loop_thread():
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    cancel_threads: list[int] = []
+    record_error_threads: list[int] = []
+
+    class _ThreadTrackingCalendar(_StubCalendar):
+        def cancel_connect(self, state: str) -> None:
+            cancel_threads.append(threading.get_ident())
+            super().cancel_connect(state)
+
+        def record_sync_error(self, error_type: str) -> None:
+            record_error_threads.append(threading.get_ident())
+            super().record_sync_error(error_type)
+
+    calendar = _ThreadTrackingCalendar()
+    client = await _client(calendar)
+    try:
+        cancelled = await client.get("/api/calendar/outlook/callback", params={"error": "access_denied", "state": "s1"})
+        assert cancelled.status == 400
+
+        calendar.sync_error = TimeoutError()
+        callback_warn = await client.get("/api/calendar/outlook/callback", params={"state": "s2", "code": "c2"})
+        assert callback_warn.status == 200
+
+        for error, expected_status in (
+            (ValueError("not connected"), 409),
+            (TimeoutError(), 504),
+            (RuntimeError("graph 500"), 502),
+        ):
+            calendar.sync_error = error
+            response = await client.post("/api/calendar/outlook/sync")
+            assert response.status == expected_status
+    finally:
+        await client.close()
+
+    assert len(cancel_threads) == 1
+    assert loop_thread_id not in cancel_threads
+    assert len(record_error_threads) == 4
+    assert loop_thread_id not in record_error_threads
