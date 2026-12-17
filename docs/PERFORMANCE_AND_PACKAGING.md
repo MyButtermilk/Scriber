@@ -1857,6 +1857,37 @@ Packaging/build:
   second hot run proves a net win. Advance the explicit pin only together with
   a deliberate cache rebuild and a measured hot follow-up.
 
+### Desktop incremental build measurements, 2026-12-17
+
+The large Cargo cache stayed on its December 13 dependency key across shell
+edits. Even on a version-only update, a fresh checkout invalidated the local
+crate's build script. Reusing the dependency archive alone left rustc with
+outdated incremental work products. The separate `scriber-shell-incremental-v1`
+cache holds only `scriber_shell_core-*` sessions. Its prefix binds the Cargo
+dependency graph, toolchain and target. Its last hash tracks Rust source and
+resources. Rustc can reuse individual units after a prefix restore and remains
+responsible for checking changed inputs. Both desktop PE files are rebuilt
+and checked against the requested version.
+
+On [two clean Windows runners](https://github.com/MyButtermilk/Scriber/actions/runs/50154441024)
+at the same revision, a simulated version change from 0.5.168 to 99.88.77
+used the same Rust 1.97.0 toolchain, dependency key and test configuration.
+
+| Timed work | Previous dependency cache only | With current shell sessions |
+|---|---:|---:|
+| Restore separate shell sessions | — | 2 s |
+| Build and attest exact Tauri binary | 96 s | 40 s |
+| Job start through attestation, including setup | 172 s | 107 s |
+
+Both runs produced the new version on the desktop and verifier with matching
+architecture, sizes and imported DLL lists. The build plus extra restore took
+54 seconds less in this pair. Runner and download variation also affected
+setup. These timings exclude NSIS, signing, upload and updater verification.
+The [initial cache fill](https://github.com/MyButtermilk/Scriber/actions/runs/50153123431)
+took 112 seconds to build without shell sessions. A second runner took
+62 seconds plus 3 seconds to restore 66,910,883 bytes. The first official
+release must populate the default-branch cache after successful publication.
+
 ## FFmpeg Profile B
 
 Profile B is the standard no-feature-loss Windows media-tool profile.
