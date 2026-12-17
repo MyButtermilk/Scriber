@@ -237,7 +237,7 @@ def _store_clipboard_snapshot_cache(
 def _configure_windows_clipboard_snapshot_api(user32: Any, kernel32: Any) -> None:
     global _SNAPSHOT_API_SIGNATURE_KEY
     key = (id(user32), id(kernel32))
-    if _SNAPSHOT_API_SIGNATURE_KEY == key and getattr(user32.OpenClipboard, "argtypes", None) is not None:
+    if key == _SNAPSHOT_API_SIGNATURE_KEY and getattr(user32.OpenClipboard, "argtypes", None) is not None:
         return
     user32.OpenClipboard.argtypes = [wintypes.HWND]
     user32.OpenClipboard.restype = wintypes.BOOL
