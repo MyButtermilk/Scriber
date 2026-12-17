@@ -482,6 +482,36 @@ def test_tag_cache_publication_is_detached_and_passive() -> None:
     assert "-EncodedCommand" not in maintenance
 
 
+def test_detached_runtime_seed_matches_both_release_consumers_and_requires_validation() -> None:
+    release = _load_workflow(".github/workflows/release-windows.yml")
+    maintenance = _load_workflow(".github/workflows/release-cache-maintenance.yml")
+    steps = maintenance["jobs"]["publish-finished-caches"]["steps"]
+    by_id = {s["id"]: s for s in steps if "id" in s}
+    lookup = by_id["runtime-lookup"]["with"]
+    assert lookup["lookup-only"] is True and "restore-keys" not in lookup
+    version = "SCRIBER_RELEASE_PYTHON_VERSION"
+    assert release["env"][version] == maintenance["env"][version]
+    for job, prefix in (("prepare-backend-cold", "cold-backend-"), ("build-windows", "")):
+        consumers = {s["id"]: s for s in release["jobs"][job]["steps"] if "id" in s}
+        setup = prefix + "python" if prefix else "setup-python"
+        assert consumers[setup]["uses"] == "./.github/actions/setup-windows-python"
+        restore = consumers[(prefix or "backend-") + "runtime-cache"]["with"]
+        assert lookup["path"] == restore["path"]
+        assert lookup["key"] == restore["key"].replace(f"steps.{setup}.outputs.python-version", f"env.{version}")
+
+    save = next(s for s in steps if s.get("uses") == "actions/cache/save@v6" and s["with"]["path"] == lookup["path"])
+    assert save["with"]["key"] == "${{ steps.runtime-lookup.outputs.cache-primary-key }}"
+    assert steps.index(by_id["dependency-source"]) < steps.index(by_id["runtime-lookup"])
+    assert steps.index(by_id["validated-products"]) < steps.index(by_id["mutation-guard"]) < steps.index(save)
+    assert "steps.mutation-guard.outputs.current == 'true'" in save["if"]
+    assert "steps.runtime-lookup.outputs.cache-hit != 'true'" in save["if"]
+    assert "steps.validated-products.outputs.runtime-ready == 'true'" in save["if"]
+    assert "steps.runtime-fallback.outputs.usable == 'true'" in save["if"]
+    for source in ("validated-products", "runtime-fallback"):
+        assert "-ExpectedWorkflowFingerprint" in by_id[source]["run"]
+        assert "-BindIfMissing" not in by_id[source]["run"]
+
+
 def _run_write_cache_keys(*extra_args: str) -> dict[str, bytes]:
     if shutil.which("pwsh") is None:
         pytest.skip("PowerShell 7 is required for release-script validation")
