@@ -24,7 +24,7 @@ from src.podcasts.service import PodcastService
 from src.runtime.debug_logs import _parse_log_line
 
 
-def test_podcast_processor_port_matches_production_controller(assert_protocol_contract) -> None:
+def test_podcast_ports_match_production_collaborators(assert_protocol_contract) -> None:
     from src.web_api import ScriberWebController
 
     assert_protocol_contract(
@@ -38,9 +38,6 @@ def test_podcast_processor_port_matches_production_controller(assert_protocol_co
             "summarize_transcript": SummaryOutcome,
         },
     )
-
-
-def test_podcast_service_matches_the_route_local_port(assert_protocol_contract) -> None:
     assert_protocol_contract(
         PodcastServicePort,
         PodcastService,
@@ -127,9 +124,25 @@ async def test_podcast_routes_construct_one_collaborator_only_during_the_owned_l
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "status", "message"),
-    [
+async def test_podcast_failure_response_correlates_with_visible_content_free_diagnostics(monkeypatch) -> None:
+    from src.core import logging_setup
+
+    monkeypatch.setattr(logging_setup, "_LOGGING_ENABLED", True)
+    current_failure: list[Exception] = []
+
+    class Service:
+        def start(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def subscribe(self, feed_url: str, *, auto_process: bool) -> str:
+            raise current_failure[0]
+
+    records: list[str] = []
+    sink = logger.add(lambda record: records.append(str(record)), serialize=True)
+    cases = (
         (
             ClientConnectorCertificateError(None, ssl.SSLCertVerificationError(1, "private certificate details")),
             503,
@@ -141,107 +154,95 @@ async def test_podcast_routes_construct_one_collaborator_only_during_the_owned_l
             400,
             "Only public HTTP or HTTPS podcast URLs are supported.",
         ),
-    ],
-)
-async def test_podcast_failure_response_correlates_with_visible_content_free_diagnostics(
-    monkeypatch, failure: Exception, status: int, message: str
-) -> None:
-    from src.core import logging_setup
-
-    monkeypatch.setattr(logging_setup, "_LOGGING_ENABLED", True)
-
-    class Service:
-        def start(self) -> None:
-            pass
-
-        async def close(self) -> None:
-            pass
-
-        async def subscribe(self, feed_url: str, *, auto_process: bool) -> str:
-            raise failure
-
-    records: list[str] = []
-    sink = logger.add(lambda record: records.append(str(record)), serialize=True)
+    )
     try:
         app = web.Application(middlewares=[operation_diagnostics_middleware])
         register_podcast_routes(app, factory=Service)
         async with TestClient(TestServer(app)) as client:
-            response = await client.post(
-                "/api/podcasts/subscriptions?private_query=private",
-                json={"feedUrl": "https://example.com/private?token=private", "autoProcess": True},
-            )
-            assert response.status == status
-            payload = await response.json()
-        assert payload["message"] == message
-        assert re.fullmatch(r"[0-9a-f]{32}", payload["reference"])
-        projected = [
-            entry.to_public()
-            for index, record in enumerate(records)
-            if (entry := _parse_log_line(record, source="latest.structured.jsonl", line_number=index + 1))
-        ]
-        failures = [
-            entry for entry in projected if (entry.get("context") or {}).get("event") == "podcast.request.failed"
-        ]
-        assert len(failures) == 1
-        diagnostic = failures[0]
-        assert diagnostic["level"] == ("ERROR" if status == 503 else "WARNING")
-        assert diagnostic["component"] == "podcasts"
-        assert diagnostic["context"]["workflow"] == "podcasts"
-        assert diagnostic["context"]["stage"] == "http"
-        assert diagnostic["context"]["errorCategory"] == type(failure).__name__
-        assert diagnostic["context"]["correlationId"] == payload["reference"]
-        assert diagnostic["context"]["meta"] == {
-            "method": "POST",
-            "route": "/api/podcasts/subscriptions",
-            "status": status,
-        }
-        assert "private" not in json.dumps(projected)
-        assert "private" not in json.dumps(payload)
+            for failure, status, message in cases:
+                records.clear()
+                current_failure[:] = [failure]
+                response = await client.post(
+                    "/api/podcasts/subscriptions?private_query=private",
+                    json={"feedUrl": "https://example.com/private?token=private", "autoProcess": True},
+                )
+                assert response.status == status, f"{type(failure).__name__}"
+                payload = await response.json()
+                assert payload["message"] == message, f"{type(failure).__name__}"
+                assert re.fullmatch(r"[0-9a-f]{32}", payload["reference"])
+                projected = [
+                    entry.to_public()
+                    for index, record in enumerate(records)
+                    if (entry := _parse_log_line(record, source="latest.structured.jsonl", line_number=index + 1))
+                ]
+                failures = [
+                    entry
+                    for entry in projected
+                    if (entry.get("context") or {}).get("event") == "podcast.request.failed"
+                ]
+                assert len(failures) == 1
+                diagnostic = failures[0]
+                assert diagnostic["level"] == ("ERROR" if status == 503 else "WARNING")
+                assert diagnostic["component"] == "podcasts"
+                assert diagnostic["context"]["errorCategory"] == type(failure).__name__
+                assert diagnostic["context"]["correlationId"] == payload["reference"]
+                assert diagnostic["context"]["meta"] == {
+                    "method": "POST",
+                    "route": "/api/podcasts/subscriptions",
+                    "status": status,
+                }
+                assert "private" not in json.dumps(projected)
+                assert "private" not in json.dumps(payload)
     finally:
         logger.remove(sink)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "status,body,range_value", [(200, b"audio", None), (206, b"dio", "bytes=2-"), (416, b"", "bytes=99-")]
-)
-async def test_audio_route_streams_with_ranges_without_forwarding_credentials(status, body, range_value) -> None:
-    chunks = []
-
-    class Content:
-        async def iter_chunked(self, size):
-            assert size == 64 * 1024
-            for chunk in (body[:1], body[1:]):
-                chunks.append(chunk)
-                yield chunk
-
-    headers = {
-        "Content-Type": "audio/mpeg",
-        "Content-Length": str(len(body)),
-        "Accept-Ranges": "bytes",
-        "Set-Cookie": "publisher=secret",
-        "Location": "https://publisher.example/private",
-    }
-    if status != 200:
-        headers["Content-Range"] = "bytes 2-4/5" if status == 206 else "bytes */5"
-    upstream = SimpleNamespace(status=status, headers=headers, content=Content(), close=Mock())
-    service = SimpleNamespace(start=Mock(), close=AsyncMock(), open_audio=AsyncMock(return_value=upstream))
+async def test_audio_route_streams_with_ranges_without_forwarding_credentials() -> None:
+    upstream_box: list[Any] = []
+    service = SimpleNamespace(
+        start=Mock(),
+        close=AsyncMock(),
+        open_audio=AsyncMock(side_effect=lambda *_a, **_kw: upstream_box[0]),
+    )
     app = web.Application()
     register_podcast_routes(app, factory=lambda: service)
     async with TestClient(TestServer(app)) as client:
-        request_headers = {"Authorization": "Bearer backend-secret", "Cookie": "backend=secret"}
-        if range_value:
-            request_headers["Range"] = range_value
-        response = await client.get(f"/api/podcasts/episodes/{'a' * 32}/audio", headers=request_headers)
-        assert response.status == status
-        assert await response.read() == body
-        assert response.headers["Cache-Control"] == "private, no-store"
-        assert response.headers["Accept-Ranges"] == "bytes"
-        assert "Set-Cookie" not in response.headers and "Location" not in response.headers
-        if status != 200:
-            assert response.headers["Content-Range"] == headers["Content-Range"]
-        service.open_audio.assert_awaited_once_with("a" * 32, range_header=range_value)
-        upstream.close.assert_called_once()
+        for status, body, range_value in ((200, b"audio", None), (206, b"dio", "bytes=2-"), (416, b"", "bytes=99-")):
+
+            class Content:
+                def __init__(self, payload: bytes) -> None:
+                    self._payload = payload
+
+                async def iter_chunked(self, size):
+                    assert size == 64 * 1024
+                    for chunk in (self._payload[:1], self._payload[1:]):
+                        yield chunk
+
+            headers = {
+                "Content-Type": "audio/mpeg",
+                "Content-Length": str(len(body)),
+                "Accept-Ranges": "bytes",
+                "Set-Cookie": "publisher=secret",
+                "Location": "https://publisher.example/private",
+            }
+            if status != 200:
+                headers["Content-Range"] = "bytes 2-4/5" if status == 206 else "bytes */5"
+            upstream = SimpleNamespace(status=status, headers=headers, content=Content(body), close=Mock())
+            upstream_box[:] = [upstream]
+            request_headers = {"Authorization": "Bearer backend-secret", "Cookie": "backend=secret"}
+            if range_value:
+                request_headers["Range"] = range_value
+            response = await client.get(f"/api/podcasts/episodes/{'a' * 32}/audio", headers=request_headers)
+            assert response.status == status, f"{status=} {range_value=}"
+            assert await response.read() == body, f"{status=} {range_value=}"
+            assert response.headers["Cache-Control"] == "private, no-store"
+            assert response.headers["Accept-Ranges"] == "bytes"
+            assert "Set-Cookie" not in response.headers and "Location" not in response.headers
+            if status != 200:
+                assert response.headers["Content-Range"] == headers["Content-Range"]
+            assert service.open_audio.await_args == (("a" * 32,), {"range_header": range_value})
+            upstream.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -342,19 +343,16 @@ async def test_artwork_route_serves_cached_cover_and_404s_without_one() -> None:
         assert (await client.get(f"/api/podcasts/artwork/{'b' * 32}")).status == 404
         assert (await client.get("/api/podcasts/artwork/not-an-id")).status == 404
     assert [call.args for call in service.artwork.await_args_list] == [("a" * 32,)] * 3 + [("b" * 32,)]
-
-
-def test_artwork_version_tracks_the_cover_url_without_exposing_it() -> None:
     first = artwork_version("https://cdn.example/a.jpg?token=secret")
     second = artwork_version("https://cdn.example/b.jpg")
-    assert len(first) == 12 and first != second
-    assert "secret" not in first and "cdn" not in first
+    assert len(first) == 12 and first != second and "secret" not in first and "cdn" not in first
     assert artwork_version("") == ""
 
 
-@pytest.mark.parametrize(
-    ("status", "error", "kind"),
-    [
+def test_episode_failure_kind_is_derived_from_the_bounded_error() -> None:
+    from src.api.podcast_routes import episode_failure_kind
+
+    for status, error, kind in (
         ("failed", "This podcast episode exceeds the download size limit.", "too_large"),
         ("failed", "This episode exceeds the selected provider's audio size limit.", "too_large"),
         (
@@ -377,9 +375,5 @@ def test_artwork_version_tracks_the_cover_url_without_exposing_it() -> None:
         ("failed", "Podcast processing failed. Check provider settings and retry.", "processing"),
         ("failed", "", "processing"),
         ("completed", "This podcast episode exceeds the download size limit.", ""),
-    ],
-)
-def test_episode_failure_kind_is_derived_from_the_bounded_error(status: str, error: str, kind: str) -> None:
-    from src.api.podcast_routes import episode_failure_kind
-
-    assert episode_failure_kind({"status": status, "error": error}) == kind
+    ):
+        assert episode_failure_kind({"status": status, "error": error}) == kind, f"{status=} {error=!r}"

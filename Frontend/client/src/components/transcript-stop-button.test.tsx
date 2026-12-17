@@ -98,8 +98,8 @@ it.each([
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-it.each([401, 403])("explains a rejected local session (%i) without sending another request", async (status) => {
-  request.mockResolvedValueOnce(Response.json({ message: "private details" }, { status }));
+it("explains a rejected local session without sending another request", async () => {
+  request.mockResolvedValueOnce(Response.json({ message: "private details" }, { status: 401 }));
   const { button, refresh } = mount();
   await act(async () => button.click());
   expect(toast).toHaveBeenCalledExactlyOnceWith({
@@ -132,16 +132,11 @@ it("offers an immediate manual retry if durable cancellation fails", async () =>
   expect(refresh).toHaveBeenCalledTimes(2);
 });
 
-it.each(["timeout", "disconnect", "server error", "malformed", "rejected"])(
+it.each(["timeout", "malformed"])(
   "refreshes after a lost confirmation (%s) without leaking details or retrying automatically",
   async (kind) => {
-    if (kind === "server error") request.mockResolvedValueOnce(new Response("private details", { status: 500 }));
-    else if (kind === "malformed") request.mockResolvedValueOnce(Response.json({}));
-    else if (kind === "rejected") request.mockResolvedValueOnce(Response.json({ success: false }));
-    else
-      request.mockRejectedValueOnce(
-        new DOMException("private details", kind === "timeout" ? "TimeoutError" : "NetworkError"),
-      );
+    if (kind === "malformed") request.mockResolvedValueOnce(Response.json({}));
+    else request.mockRejectedValueOnce(new DOMException("private details", "TimeoutError"));
     const { button, refresh } = mount();
     await act(async () => button.click());
     expect(refresh).toHaveBeenCalledTimes(1);

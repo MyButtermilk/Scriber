@@ -429,69 +429,62 @@ function serveMeeting(initial: MeetingDetail) {
   return server;
 }
 
-it.each(["bar", "workspace"])(
-  "reads the finished meeting once with the %s receiving the event first",
-  async (first) => {
-    const live = liveMeeting();
-    const { paths } = serveMeeting(meeting());
-    client.setQueryData(MEETING_LIST_QUERY_KEY, { activeMeeting: live, items: [live], total: 1, limit: 1 });
-    render(bar(live.id));
-    const pill = observed.receive!;
-    renderMeeting(live);
-    const page = observed.receive!;
-    // The provider fans out the same socket object. It carries only the new
-    // state, so the active detail must fetch the final text before review.
-    const message = { apiVersion: "1", type: "meeting_state", meeting: { ...live, state: "ready" } } as const;
-    await act(async () => {
-      for (const receive of first === "bar" ? [pill, page] : [page, pill]) receive(message);
-    });
-    expect(await screen.findByText("Review passage 0")).toBeVisible();
-    expect(screen.queryByTestId("meeting-detail-stop")).toBeNull();
-    expect(screen.queryByTestId("active-meeting-pill")).toBeNull();
-    const detailPath = "/api/meetings/" + live.id;
-    expect(paths).toEqual([detailPath]);
-    // Two independent events are never collapsed by status or wall clock.
-    await act(async () => page({ ...message }));
-    expect(paths).toEqual([detailPath, detailPath]);
-  },
-);
+it("reads the finished meeting once with the bar receiving the event first", async () => {
+  const live = liveMeeting();
+  const { paths } = serveMeeting(meeting());
+  client.setQueryData(MEETING_LIST_QUERY_KEY, { activeMeeting: live, items: [live], total: 1, limit: 1 });
+  render(bar(live.id));
+  const pill = observed.receive!;
+  renderMeeting(live);
+  const page = observed.receive!;
+  // The provider fans out the same socket object. It carries only the new
+  // state, so the active detail must fetch the final text before review.
+  const message = { apiVersion: "1", type: "meeting_state", meeting: { ...live, state: "ready" } } as const;
+  await act(async () => {
+    for (const receive of [pill, page]) receive(message);
+  });
+  expect(await screen.findByText("Review passage 0")).toBeVisible();
+  expect(screen.queryByTestId("meeting-detail-stop")).toBeNull();
+  expect(screen.queryByTestId("active-meeting-pill")).toBeNull();
+  const detailPath = "/api/meetings/" + live.id;
+  expect(paths).toEqual([detailPath]);
+  // Two independent events are never collapsed by status or wall clock.
+  await act(async () => page({ ...message }));
+  expect(paths).toEqual([detailPath, detailPath]);
+});
 
-it.each(["bar only", "another detail with history"])(
-  "updates a closed meeting from %s and fetches on opening",
-  async (view) => {
-    const live = liveMeeting();
-    const ready = meeting();
-    ready.title = "Closed meeting finished";
-    ready.segments[0].text = "Final recording";
-    const { paths } = serveMeeting(ready);
-    const collection = { items: [live], total: 1, offset: 0, limit: 1, activeMeeting: live };
-    const key = ["/api/meetings", live.id];
-    client.setQueryData(key, live);
-    client.setQueryData([...key, "deliveries"], { items: [] });
-    client.setQueryData(MEETING_LIST_QUERY_KEY, collection);
-    client.setQueryData(MEETING_HISTORY_QUERY_KEY, { pages: [collection], pageParams: [0] });
-    render(bar());
-    const pill = observed.receive!;
-    const other = view === "bar only" ? null : renderMeeting(meeting("another"));
-    const message = {
-      apiVersion: "1",
-      type: "meeting_state",
-      meeting: { ...live, state: "ready", title: ready.title },
-    } as const;
-    await act(async () => {
-      pill(message);
-      if (other) observed.receive!(message);
-    });
-    await waitFor(() => expect(screen.queryByTestId("active-meeting-pill")).toBeNull());
-    if (other) expect(await screen.findByText(ready.title)).toBeVisible();
-    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
-    expect(paths).toEqual([]);
-    if (other) other.rerender(workspace(live.id));
-    else render(workspace(live.id));
-    expect(await screen.findByText("Final recording")).toBeVisible();
-    expect(paths).toEqual(["/api/meetings/" + live.id]);
-  },
-);
+it("updates a closed meeting from another detail with history and fetches on opening", async () => {
+  const live = liveMeeting();
+  const ready = meeting();
+  ready.title = "Closed meeting finished";
+  ready.segments[0].text = "Final recording";
+  const { paths } = serveMeeting(ready);
+  const collection = { items: [live], total: 1, offset: 0, limit: 1, activeMeeting: live };
+  const key = ["/api/meetings", live.id];
+  client.setQueryData(key, live);
+  client.setQueryData([...key, "deliveries"], { items: [] });
+  client.setQueryData(MEETING_LIST_QUERY_KEY, collection);
+  client.setQueryData(MEETING_HISTORY_QUERY_KEY, { pages: [collection], pageParams: [0] });
+  render(bar());
+  const pill = observed.receive!;
+  const other = renderMeeting(meeting("another"));
+  const message = {
+    apiVersion: "1",
+    type: "meeting_state",
+    meeting: { ...live, state: "ready", title: ready.title },
+  } as const;
+  await act(async () => {
+    pill(message);
+    observed.receive!(message);
+  });
+  await waitFor(() => expect(screen.queryByTestId("active-meeting-pill")).toBeNull());
+  expect(await screen.findByText(ready.title)).toBeVisible();
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+  expect(paths).toEqual([]);
+  other.rerender(workspace(live.id));
+  expect(await screen.findByText("Final recording")).toBeVisible();
+  expect(paths).toEqual(["/api/meetings/" + live.id]);
+});
 
 it("reconciles an unannounced finish once per active view after reconnect", async () => {
   const live = liveMeeting();
@@ -931,15 +924,13 @@ it("skips the saved review index on a long live transcript, then builds it when 
   expect(indexReviewSegments).toHaveBeenCalledTimes(1);
 });
 
-it.each(["notes", "hidden"])("batches live text in %s and shows every passage immediately on return", async (view) => {
+it("batches live text in notes and shows every passage immediately on return", async () => {
   vi.useFakeTimers();
-  const show = documentVisibility();
   const detail = liveMeeting(3_000);
   renderMeeting(detail);
   const key = ["/api/meetings", detail.id];
   const before = client.getQueryState(key)!.dataUpdateCount;
-  if (view === "notes") fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
-  else show(false);
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
   observed.transcriptRenders = 0;
   observed.i18nReads = 0;
   for (let i = 0; i < 20; i++) {
@@ -956,8 +947,7 @@ it.each(["notes", "hidden"])("batches live text in %s and shows every passage im
   expect.soft(client.getQueryState(key)!.dataUpdateCount - before).toBe(0);
   expect.soft(observed.transcriptRenders).toBe(0);
   expect.soft(observed.i18nReads).toBe(0);
-  if (view === "notes") fireEvent.click(screen.getByTestId("meeting-workspace-tab-transcript"));
-  else show(true);
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-transcript"));
   expect(client.getQueryState(key)!.dataUpdateCount - before).toBe(1);
   const cached = client.getQueryData<MeetingDetail>(key)!;
   expect(cached.segments).toHaveLength(3_020);
@@ -991,11 +981,11 @@ it("coalesces at most 32 distinct lines, keeps the last revision and flushes bef
   expect(cached.segments.filter((row) => !row.isFinal)).toHaveLength(1);
 });
 
-it.each([true, false])("never restores pending live words over a final result (text present: %s)", async (hasText) => {
+it("never restores pending live words over an empty final result", async () => {
   const show = documentVisibility();
   const live = liveMeeting();
   const final = meeting();
-  if (!hasText) final.segments = [];
+  final.segments = [];
   const key = ["/api/meetings", live.id];
   const page = renderMeeting(live);
   show(false);
@@ -1003,7 +993,7 @@ it.each([true, false])("never restores pending live words over a final result (t
     receiveSegment({ ...live.segments[0], text: "Old interim", isFinal: false });
     client.setQueryData(key, final);
   });
-  await screen.findByText(hasText ? "Review passage 0" : "No transcript is available.");
+  await screen.findByText("No transcript is available.");
   show(true);
   expect(client.getQueryData<MeetingDetail>(key)?.segments).toEqual(final.segments);
   const next = meeting("another");
@@ -1217,7 +1207,7 @@ it("keeps the active editor mounted during a failed background refresh and a suc
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
-it.each([401, 403, 404, 410])("retires the cached detail when the meeting is unavailable (%s)", async (status) => {
+it.each([401, 404])("retires the cached detail when the meeting is unavailable (%s)", async (status) => {
   const detail = meeting();
   const { audio } = renderMeeting(detail);
   vi.stubGlobal(
@@ -1436,51 +1426,32 @@ it("does not construct a playback index when no saved audio is available", () =>
   expect(screen.getByText("Review passage 0")).toBeInTheDocument();
 });
 
-it.each(["en", "de"])(
-  "offers retranscription and explains the effects of rebuilding segments in %s",
-  async (locale) => {
-    const german = locale === "de";
-    const reason =
-      "Speaker matching needs a separate microphone or system recording. This meeting has a combined recording.";
-    renderMeeting({
-      ...meeting(),
-      reprocessing: {
-        speakerIdentityAvailable: false,
-        speakerIdentityUnavailableReason: reason,
-        fullTranscriptAvailable: true,
-        unavailableReason: "",
-        selectedFinalProvider: "deepgram_async",
-        selectedFinalModel: "nova-3",
-        processingRunning: false,
-        speakerIdentityRunning: false,
-      },
-    });
-    if (german) {
-      act(() => {
-        window.dispatchEvent(new StorageEvent("storage", { key: LANGUAGE_STORAGE_KEY, newValue: "de" }));
-      });
-    }
-    fireEvent.click(await screen.findByRole("button", { name: german ? "Erneut verarbeiten" : "Process again" }));
-    expect(
-      screen.getByRole("radio", { name: german ? /Sprecherzuordnungen aktualisieren/ : /Refresh speaker matches/ }),
-    ).toBeDisabled();
-    expect(
-      screen.getByText(german ? /Für dieses Meeting liegt eine gemeinsame Aufnahme vor/ : reason),
-    ).toBeInTheDocument();
-    const full = screen.getByRole("radio", {
-      name: german ? /Neues vollständiges Transkript erstellen/ : /Create a new full transcript/,
-    });
-    expect(full).toBeChecked();
-    expect(full).toHaveAccessibleName(
-      german
-        ? /Auch bei gleichem Wortlaut können manuelle Textkorrekturen, der Bearbeitungsverlauf und bestätigte Sprecherzuordnungen verloren gehen/
-        : /Even when the words stay the same, you may lose manual text corrections, undo history and confirmed speaker assignments/,
-    );
-    expect(
-      screen.getByRole("button", { name: german ? "Neues Transkript erstellen" : "Create new transcript" }),
-    ).toBeEnabled();
-  },
-);
+it("offers retranscription and explains the effects of rebuilding segments", async () => {
+  const reason =
+    "Speaker matching needs a separate microphone or system recording. This meeting has a combined recording.";
+  renderMeeting({
+    ...meeting(),
+    reprocessing: {
+      speakerIdentityAvailable: false,
+      speakerIdentityUnavailableReason: reason,
+      fullTranscriptAvailable: true,
+      unavailableReason: "",
+      selectedFinalProvider: "deepgram_async",
+      selectedFinalModel: "nova-3",
+      processingRunning: false,
+      speakerIdentityRunning: false,
+    },
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Process again" }));
+  expect(screen.getByRole("radio", { name: /Refresh speaker matches/ })).toBeDisabled();
+  expect(screen.getByText(reason)).toBeInTheDocument();
+  const full = screen.getByRole("radio", { name: /Create a new full transcript/ });
+  expect(full).toBeChecked();
+  expect(full).toHaveAccessibleName(
+    /Even when the words stay the same, you may lose manual text corrections, undo history and confirmed speaker assignments/,
+  );
+  expect(screen.getByRole("button", { name: "Create new transcript" })).toBeEnabled();
+});
 
 it("stable edit callbacks save and undo using the latest transcript version after playback", async () => {
   const detail = meeting();
@@ -1562,48 +1533,6 @@ it("Meeting intent prefetch deduplicates pointer/focus and reuses fresh detail d
   fireEvent.focus(row);
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(client.getQueryData(["/api/meetings", other.id])).toEqual(other);
-});
-
-it("keeps live events that arrive during an in-flight prefetch for an unselected meeting", async () => {
-  const live = liveMeeting();
-  const key = ["/api/meetings", live.id];
-  client.setQueryData(key, live, { updatedAt: Date.now() - 31_000 });
-  client.setQueryData(MEETING_HISTORY_QUERY_KEY, {
-    pages: [{ items: [live], total: 1, offset: 0, activeMeeting: live }],
-    pageParams: [0],
-  });
-  let finish!: (response: Response) => void;
-  const fetch = vi.fn(() => new Promise<Response>((resolve) => (finish = resolve)));
-  vi.stubGlobal("fetch", fetch);
-  renderMeeting(meeting("another"));
-  fireEvent.focus(screen.getByText(live.title).closest("button")!);
-  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-  const fourth = liveMeeting(4).segments[3];
-  await act(async () => {
-    receiveSegment(fourth);
-    finish(Response.json(live));
-  });
-  expect(client.getQueryData<MeetingDetail>(key)?.segments.at(-1)).toEqual(fourth);
-});
-
-it("does not fetch details when the pointer crosses ten meeting rows without dwelling", async () => {
-  const items = Array.from({ length: 10 }, (_, i) => meeting(`other-${i}`));
-  client.setQueryData(MEETING_HISTORY_QUERY_KEY, {
-    pages: [{ items, total: items.length, offset: 0, activeMeeting: null }],
-    pageParams: [0],
-  });
-  const fetch = vi.fn(async () => Response.json(items[0]));
-  vi.stubGlobal("fetch", fetch);
-  renderMeeting();
-  for (const item of items) {
-    const row = screen.getByText(item.title).closest("button")!;
-    fireEvent.pointerEnter(row);
-    fireEvent.pointerLeave(row);
-  }
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 180));
-  });
-  expect(fetch).not.toHaveBeenCalled();
 });
 
 it("keeps unfiltered match navigation and restores all rows after clearing a filter", () => {

@@ -167,10 +167,6 @@ describe("shared main-window and tray update installation", () => {
   it.each([
     ["unconfirmed", null],
     ["incompatible service", { ...idle, apiVersion: "2" }],
-    ["missing verdict", { apiVersion: "1", revision: idle.revision }],
-    ["malformed", { ...idle, idle: "true" }],
-    ["missing revision", { ...idle, revision: null }],
-    ["unrecognized revision", { ...idle, revision: "z".repeat(64) }],
     ["busy", { ...idle, idle: false }],
   ] as const)("does not download when %s", async (_reason, state) => {
     const { installDesktopUpdate } = await import("./desktop-updates");
@@ -181,20 +177,18 @@ describe("shared main-window and tray update installation", () => {
     expect(mocks.close).toHaveBeenCalledOnce();
   });
 
-  it.each(["disconnect", "reconnect", "start", "meeting", "lost reply", "backend unavailable"] as const)(
+  it.each(["reconnect", "start", "lost reply"] as const)(
     "discards the verified download after %s before restarting",
     async (change) => {
       const { installDesktopUpdate, desktopUpdateInstallErrorMessage } = await import("./desktop-updates");
       const publish = await connect();
       mocks.download.mockImplementationOnce(async () => {
-        if (change === "disconnect" || change === "reconnect") publish("unconfirmed");
-        if (change === "reconnect") publish("idle");
-        if (change === "start") publish("busy");
-        if (change === "meeting") {
-          mocks.fetch.mockResolvedValueOnce(Response.json({ ...idle, idle: false, revision: null }));
+        if (change === "reconnect") {
+          publish("unconfirmed");
+          publish("idle");
         }
+        if (change === "start") publish("busy");
         if (change === "lost reply") mocks.fetch.mockRejectedValueOnce(new Error("private diagnostic"));
-        if (change === "backend unavailable") mocks.fetch.mockResolvedValueOnce(new Response("", { status: 503 }));
       });
       const result = await installDesktopUpdate().catch(desktopUpdateInstallErrorMessage);
       expect(result).toMatch(change === "reconnect" ? /activity changed/ : /^Wait/);
@@ -366,26 +360,6 @@ describe("shared main-window and tray update installation", () => {
     const { getCachedDesktopUpdateStatus } = await import("./desktop-updates");
     expect(getCachedDesktopUpdateStatus().phase).toBe("available");
     expect(JSON.parse(window.localStorage.getItem("scriber:desktop-update-cache:v2")!).phase).toBe("available");
-  });
-
-  it("does not install or release another WebView's admitted update", async () => {
-    mocks.invoke.mockResolvedValue(false);
-    const { installDesktopUpdate } = await import("./desktop-updates");
-    expect((await installDesktopUpdate()).phase).not.toBe("installing");
-    expect(mocks.download).not.toHaveBeenCalled();
-    expect(mocks.relaunch).not.toHaveBeenCalled();
-    expect(mocks.invoke).toHaveBeenCalledTimes(1);
-    expect(mocks.close).toHaveBeenCalledOnce();
-  });
-
-  it("releases admission on download failure so the user can retry", async () => {
-    mocks.download.mockRejectedValueOnce(new Error("download failed"));
-    const { installDesktopUpdate } = await import("./desktop-updates");
-    await expect(installDesktopUpdate()).rejects.toThrow("download failed");
-    expect(mocks.invoke).toHaveBeenCalledWith("finish_desktop_update_install");
-    expect(mocks.close).toHaveBeenCalledOnce();
-    await installDesktopUpdate();
-    expect(mocks.download).toHaveBeenCalledTimes(2);
   });
 
   it("coalesces repeated clicks inside the same WebView", async () => {

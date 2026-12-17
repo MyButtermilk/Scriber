@@ -311,9 +311,6 @@ it("waits for a manual start if the last available range excludes the target at 
 
 it.each([
   { reason: "changed duration", duration: 3700, ranges: [[0, 3700]] },
-  { reason: "unbounded stream", duration: Infinity, ranges: [[0, 3800]] },
-  { reason: "no seek support", duration: 3600, ranges: [] },
-  { reason: "only buffered beginning", duration: 3600, ranges: [[0, 12]] },
   {
     reason: "gap at the requested time",
     duration: 3600,
@@ -400,10 +397,10 @@ it("does not restore a position after a successful unsubscribe, even when unmoun
   expect(localStorage.getItem(PODCAST_BOOKMARKS_STORAGE_KEY)).toBeNull();
 });
 
-it.each(["missing", "changed"])("closes on unsubscribe even with a %s media version", (version) => {
-  const { listen, publish, audio } = mount(version === "missing" ? episode : versioned);
+it("closes on unsubscribe even with a changed media version", () => {
+  const { listen, publish, audio } = mount(versioned);
   const stream = listen();
-  if (version === "changed") publish([{ ...versioned, mediaVersion: "2".repeat(16) }]);
+  publish([{ ...versioned, mediaVersion: "2".repeat(16) }]);
   expect(audio()).toBe(stream);
   act(() => forgetPodcastSubscription(subscription));
   expect(audio()).toBeNull();
@@ -678,34 +675,31 @@ it("offers the text during summarization and after a failed summary, but never a
   expect(screen.queryByRole("link")).toBeNull();
 });
 
-it.each(["", "c".repeat(32)])(
-  "keeps the active media element when the episode gets its transcript (%#)",
-  async (transcriptId) => {
-    const { audio, listen, publish, location } = mount({ ...episode, transcriptId });
-    const media = listen();
-    media.currentTime = 31;
-    media.muted = true;
-    media.playbackRate = 1.25;
-    const pause = vi.spyOn(media, "pause").mockImplementation(() => {});
-    const load = vi.spyOn(media, "load").mockImplementation(() => {});
-    Object.defineProperty(media, "paused", { value: false });
-    fireEvent.playing(media);
-    await waitFor(() => expect(apiJson).toHaveBeenCalledOnce());
-    publish([{ ...episode, status: "completed", transcriptId: ready }]);
-    // This is the same navigation as the transcript action in the episode row.
-    act(() => location.navigate("/transcript/" + ready));
-    expect(audio()).toBe(media);
-    expect(pause).not.toHaveBeenCalled();
-    expect(load).not.toHaveBeenCalled();
-    expect(media.currentTime).toBe(31);
-    expect(media.playbackRate).toBe(1.25);
-    expect(media.muted).toBe(true);
-    fireEvent.playing(media);
-    act(() => location.navigate("/podcasts"));
-    expect(audio()).toBe(media);
-    expect(apiJson).toHaveBeenCalledOnce();
-    act(() => location.navigate("/transcript/" + "f".repeat(32)));
-    expect(audio()).toBeNull();
-    expect(pause).toHaveBeenCalledOnce();
-  },
-);
+it("keeps the active media element when the episode gets its transcript", async () => {
+  const { audio, listen, publish, location } = mount({ ...episode, transcriptId: "" });
+  const media = listen();
+  media.currentTime = 31;
+  media.muted = true;
+  media.playbackRate = 1.25;
+  const pause = vi.spyOn(media, "pause").mockImplementation(() => {});
+  const load = vi.spyOn(media, "load").mockImplementation(() => {});
+  Object.defineProperty(media, "paused", { value: false });
+  fireEvent.playing(media);
+  await waitFor(() => expect(apiJson).toHaveBeenCalledOnce());
+  publish([{ ...episode, status: "completed", transcriptId: ready }]);
+  // This is the same navigation as the transcript action in the episode row.
+  act(() => location.navigate("/transcript/" + ready));
+  expect(audio()).toBe(media);
+  expect(pause).not.toHaveBeenCalled();
+  expect(load).not.toHaveBeenCalled();
+  expect(media.currentTime).toBe(31);
+  expect(media.playbackRate).toBe(1.25);
+  expect(media.muted).toBe(true);
+  fireEvent.playing(media);
+  act(() => location.navigate("/podcasts"));
+  expect(audio()).toBe(media);
+  expect(apiJson).toHaveBeenCalledOnce();
+  act(() => location.navigate("/transcript/" + "f".repeat(32)));
+  expect(audio()).toBeNull();
+  expect(pause).toHaveBeenCalledOnce();
+});

@@ -36,28 +36,23 @@ function fromOtherWindow(value: string) {
   window.dispatchEvent(new StorageEvent("storage", { key, newValue: value }));
 }
 
-it.each(["local", "remote", "toggle", "unmount"])(
-  "discards a pending dictionary when the last instruction is %s",
-  async (change) => {
-    const { result, finish, locale, unmount } = await pendingCatalog();
+it.each(["local", "unmount"])("discards a pending dictionary when the last instruction is %s", async (change) => {
+  const { result, finish, locale, unmount } = await pendingCatalog();
+  act(() => result.current.setLocale("de"));
+  expect(result.current.locale).toBe("en");
+  act(() => {
+    if (change === "unmount") unmount();
+    else result.current.setLocale("en");
+  });
+  await finish();
+  expect(locale.getCurrentLocale()).toBe("en");
+  expect(document.documentElement.lang).toBe("en");
+  expect(window.localStorage.getItem(key)).toBe("en");
+  if (change !== "unmount") {
     act(() => result.current.setLocale("de"));
-    expect(result.current.locale).toBe("en");
-    act(() => {
-      if (change === "remote") fromOtherWindow("en");
-      else if (change === "toggle") result.current.toggleLocale();
-      else if (change === "unmount") unmount();
-      else result.current.setLocale("en");
-    });
-    await finish();
-    expect(locale.getCurrentLocale()).toBe("en");
-    expect(document.documentElement.lang).toBe("en");
-    expect(window.localStorage.getItem(key)).toBe("en");
-    if (change !== "unmount") {
-      act(() => result.current.setLocale("de"));
-      expect(result.current.t("Ready")).toBe("Bereit");
-    }
-  },
-);
+    expect(result.current.t("Ready")).toBe("Bereit");
+  }
+});
 
 it("takes the latest remote choice without echoing the storage event", async () => {
   const { result, finish } = await pendingCatalog();

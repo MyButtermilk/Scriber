@@ -106,38 +106,21 @@ async def test_model_status_distinguishes_unknown_ids(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_download_refuses_to_start_twice(monkeypatch):
-    _install_onnx_stub(monkeypatch, is_model_downloading=lambda _model_id: True)
+async def test_download_validates_payload_and_refuses_duplicate_downloads(monkeypatch):
+    downloading = [False]
+    _install_onnx_stub(monkeypatch, is_model_downloading=lambda _model_id: downloading[0])
     client = await _client(_StubController())
     try:
-        response = await client.post("/api/onnx/download", json={"modelId": "parakeet"})
-        assert response.status == 409
-        assert (await response.json())["success"] is False
-    finally:
-        await client.close()
+        missing = await client.post("/api/onnx/download", json={})
+        assert missing.status == 400 and (await missing.json())["message"] == "Missing modelId"
 
+        for payload in ([], "parakeet", 7):
+            bad = await client.post("/api/onnx/download", json=payload)
+            assert bad.status == 400 and (await bad.json())["message"] == "JSON body must be an object", f"{payload=!r}"
 
-@pytest.mark.asyncio
-async def test_download_requires_a_model_id(monkeypatch):
-    _install_onnx_stub(monkeypatch)
-    client = await _client(_StubController())
-    try:
-        response = await client.post("/api/onnx/download", json={})
-        assert response.status == 400
-        assert (await response.json())["message"] == "Missing modelId"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("payload", [[], "parakeet", 7])
-async def test_download_rejects_json_values_that_are_not_objects(monkeypatch, payload):
-    _install_onnx_stub(monkeypatch)
-    client = await _client(_StubController())
-    try:
-        response = await client.post("/api/onnx/download", json=payload)
-        assert response.status == 400
-        assert (await response.json())["message"] == "JSON body must be an object"
+        downloading[0] = True
+        duplicate = await client.post("/api/onnx/download", json={"modelId": "parakeet"})
+        assert duplicate.status == 409 and (await duplicate.json())["success"] is False
     finally:
         await client.close()
 

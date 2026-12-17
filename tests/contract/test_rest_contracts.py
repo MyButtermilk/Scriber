@@ -23,6 +23,7 @@ from src.core.rest_contracts import (
 from src.web_api import ScriberWebController
 
 
+@pytest.mark.usefixtures("controller_database", "offline_audio_inventory")
 def test_runtime_and_health_payloads_match_contract(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     loop = asyncio.new_event_loop()
@@ -314,6 +315,7 @@ def test_tauri_activation_marker_contract_accepts_only_authoritative_lane_pair()
         )
 
 
+@pytest.mark.usefixtures("controller_database")
 def test_frontend_performance_contract_records_bounded_long_tasks(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     request = {
@@ -431,6 +433,7 @@ def test_frontend_performance_request_rejects_fake_or_sensitive_evidence() -> No
         )
 
 
+@pytest.mark.usefixtures("controller_database")
 def test_frontend_performance_drop_and_sequence_gap_counters_are_cumulative(
     monkeypatch,
     tmp_path,

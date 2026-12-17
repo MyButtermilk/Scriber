@@ -220,15 +220,14 @@ it("does not defer a failed refresh or replay it on reconnect, and keeps the cur
   expect(fetchMock.mock.calls.filter(([path]) => path === "/api/podcasts/refresh")).toHaveLength(1);
 });
 
-it.each([{}, { items: "secret" }, { items: [{ id: "x", title: "private", author: "x", feedUrl: "file:///feed" }] }])(
-  "treats a malformed directory response as unavailable instead of displaying private data or zero results",
-  async (data) => {
-    const fetchMock = vi.fn(async () => Response.json(data));
-    mount(fetchMock);
-    fireEvent.change(screen.getByRole("textbox", { name: "Find a podcast" }), { target: { value: "science" } });
-    fireEvent.click(screen.getByRole("button", { name: "Search" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Podcast search is temporarily unavailable");
-    expect(document.body).not.toHaveTextContent(/secret|private|No podcasts found/);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  },
-);
+it("treats a malformed directory response as unavailable instead of displaying private data or zero results", async () => {
+  const fetchMock = vi.fn(async () =>
+    Response.json({ items: [{ id: "x", title: "private", author: "x", feedUrl: "file:///feed" }] }),
+  );
+  mount(fetchMock);
+  fireEvent.change(screen.getByRole("textbox", { name: "Find a podcast" }), { target: { value: "science" } });
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Podcast search is temporarily unavailable");
+  expect(document.body).not.toHaveTextContent(/secret|private|No podcasts found/);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});

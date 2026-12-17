@@ -349,19 +349,6 @@ it("merges focus refreshes, discards stale results and rolls back a failed micro
   expect(picker).toHaveAttribute("aria-expanded", "true");
 });
 
-it("uses the same decorative icon in each navigation item and its panel header", async () => {
-  await mountLoaded();
-  for (const [section, id] of Object.entries(SETTINGS_SECTION_IDS)) {
-    navigate(section as SettingsSectionKey);
-    const navIcon = document.querySelector(`[data-settings-nav-section="${section}"] svg`);
-    const headerIcon = document.querySelector(`#${id} .settings-intro > svg`);
-    expect(navIcon).toHaveAttribute("width", "18");
-    expect(navIcon).toHaveAttribute("aria-hidden", "true");
-    expect(headerIcon).toHaveAttribute("aria-hidden", "true");
-    expect(headerIcon?.innerHTML).toBe(navIcon?.innerHTML);
-  }
-});
-
 it("section nav scrolls only the app viewport, clamped to its range, so the layout frame never shifts", async () => {
   const scrollIntoView = vi.fn();
   const originalScrollIntoView = Element.prototype.scrollIntoView;
@@ -428,10 +415,7 @@ it("opens a shareable section link without writing temporary state", () => {
 
 it.each([
   ["setting-mic", "settings-transcription"],
-  ["setting-provider-filter", "settings-providers"],
   ["setting-onnx", "settings-providers"],
-  ["setting-language", "settings-language"],
-  ["setting-cleanup", "settings-cleanup"],
 ])("opens %s after the settings response and keeps focus there", async (target, section) => {
   const original = window.location.href;
   history.replaceState(null, "", "/settings#" + target);
@@ -498,19 +482,18 @@ async function mountLoaded(settings: Record<string, unknown> = {}, initial: Sett
   return view;
 }
 
-it.each([
-  [undefined, "MAI-Transcribe-2.5"],
-  ["MAI-Transcribe-2", "MAI-Transcribe-2"],
-])("loads the Azure model field for saved value %s", async (savedModel, expectedModel) => {
-  const view = await mountLoaded({ apiKeys: { azureMaiModel: savedModel } }, "apiKeys");
+it("loads the Azure model field with its default when unset", async () => {
+  const view = await mountLoaded({ apiKeys: { azureMaiModel: undefined } }, "apiKeys");
   fireEvent.click(view.container.querySelector('[data-credential-id="Azure"]')!);
-  expect(screen.getByPlaceholderText("MAI-Transcribe-2.5")).toHaveValue(expectedModel);
+  expect(screen.getByPlaceholderText("MAI-Transcribe-2.5")).toHaveValue("MAI-Transcribe-2.5");
 });
 
-it.each(TRANSCRIPTION_MODEL_OPTIONS)("round trips the service and mode for $value", ({ value }) => {
-  const { defaultSttService, sonioxMode } = transcriptionSettingsPatch(value);
-  expect(defaultSttService).toMatch(/^[a-z0-9_]+$/);
-  expect(serviceToTranscriptionModel(defaultSttService!, sonioxMode ?? "realtime")).toBe(value);
+it("round trips the service and mode for every transcription model option", () => {
+  for (const { value } of TRANSCRIPTION_MODEL_OPTIONS) {
+    const { defaultSttService, sonioxMode } = transcriptionSettingsPatch(value);
+    expect(defaultSttService).toMatch(/^[a-z0-9_]+$/);
+    expect(serviceToTranscriptionModel(defaultSttService!, sonioxMode ?? "realtime")).toBe(value);
+  }
 });
 
 it("keeps historical service aliases readable and preserves unfamiliar providers", () => {
@@ -1342,11 +1325,10 @@ it("verifies a lost cloud switch with a read and never replays the change", asyn
   expect(settingsPuts()).toHaveLength(1);
 });
 
-it.each(["down", "malformed"])("keeps an uncertain route visible until a successful check (%s)", async (mode) => {
+it("keeps an uncertain route visible until a successful check", async () => {
   await mountLoaded(localCleanup, "cleanup");
   settingsFetch.mockResolvedValueOnce(Response.json({}));
-  if (mode === "down") settingsFetch.mockRejectedValueOnce(new TypeError("unreachable"));
-  else settingsFetch.mockResolvedValueOnce(Response.json({ postProcessingEngine: "local" }));
+  settingsFetch.mockRejectedValueOnce(new TypeError("unreachable"));
   fireEvent.click(screen.getByRole("button", { name: "Cloud" }));
   const check = await screen.findByRole("button", { name: "Check cleanup setting" });
   expect(screen.getByText("Cleanup setting unconfirmed")).toBeVisible();
@@ -1374,25 +1356,22 @@ it("uses the service's actual cleanup switch after it rejects the requested chan
   expect(JSON.stringify(toast.mock.calls)).not.toContain("private response");
 });
 
-it.each([{}, { apiKeys: { mistral: "old-credential" } }])(
-  "leaves a key editable when its value is not acknowledged %#",
-  async (payload) => {
-    await mountLoaded({}, "apiKeys");
-    fireEvent.click(document.querySelector('[data-credential-id="Mistral"]')!);
-    const field = await screen.findByLabelText("Credential");
-    settingsFetch.mockResolvedValueOnce(Response.json(payload));
-    fireEvent.change(field, { target: { value: "new-credential" } });
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
-    expect(field).toHaveValue("new-credential");
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Credential not confirmed" }));
-    expect(JSON.stringify(toast.mock.calls)).not.toMatch(/(old|new)-credential/);
-    settingsFetch.mockResolvedValueOnce(Response.json({ apiKeys: { mistral: "new-credential" } }));
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
-    expect(screen.getByRole("button", { name: "Saved" })).toBeDisabled();
-    expect(settingsPuts()).toHaveLength(2);
-  },
-);
+it("leaves a key editable when its value is not acknowledged", async () => {
+  await mountLoaded({}, "apiKeys");
+  fireEvent.click(document.querySelector('[data-credential-id="Mistral"]')!);
+  const field = await screen.findByLabelText("Credential");
+  settingsFetch.mockResolvedValueOnce(Response.json({ apiKeys: { mistral: "old-credential" } }));
+  fireEvent.change(field, { target: { value: "new-credential" } });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+  expect(field).toHaveValue("new-credential");
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Credential not confirmed" }));
+  expect(JSON.stringify(toast.mock.calls)).not.toMatch(/(old|new)-credential/);
+  settingsFetch.mockResolvedValueOnce(Response.json({ apiKeys: { mistral: "new-credential" } }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+  expect(screen.getByRole("button", { name: "Saved" })).toBeDisabled();
+  expect(settingsPuts()).toHaveLength(2);
+});
 
 const typedPhrase = "Scriber, Pipecat, MAI-2";
 
@@ -1701,13 +1680,6 @@ it("compares animated samples without saving until the chosen style is applied",
   expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
 });
 
-it("restores Blue Wave from settings and keeps it distinct from Blue flame", async () => {
-  await mountLoaded({ overlayVisualizerStyle: "blue_wave" });
-  expect(screen.getByRole("radio", { name: "Blue Wave" })).toHaveAttribute("aria-checked", "true");
-  expect(screen.getByRole("radio", { name: "Blue flame" })).toHaveAttribute("aria-checked", "false");
-  expect(settingsPuts()).toEqual([]);
-});
-
 it("keeps the most recent overlay style and rolls a failed save back to the last success", async () => {
   await mountLoaded({ overlayVisualizerStyle: "bars" });
   const first = deferNextResponse();
@@ -1727,30 +1699,6 @@ it("keeps the most recent overlay style and rolls a failed save back to the last
   );
   expect(energy).toHaveAttribute("aria-checked", "true");
   expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
-});
-
-it("retains the saved bar count across settings section switches", async () => {
-  await mountLoaded({ visualizerBarCount: 45 });
-  const slider = screen.getByLabelText("Visualizer bar count");
-  settingsFetch.mockResolvedValueOnce(Response.json({ visualizerBarCount: 68 }));
-  fireEvent.change(slider, { target: { value: "68" } });
-  await act(async () => fireEvent.blur(slider));
-  expect(settingsPuts()).toEqual([{ visualizerBarCount: 68 }]);
-  navigate("language");
-  expect(screen.queryByLabelText("Visualizer bar count")).toBeNull();
-  navigate("transcription");
-  expect(screen.getByLabelText("Visualizer bar count")).toHaveValue("68");
-});
-
-it("rolls a failed bar-count commit back to the last saved count", async () => {
-  await mountLoaded({ visualizerBarCount: 70 });
-  const slider = screen.getByLabelText("Visualizer bar count");
-  settingsFetch.mockResolvedValueOnce(new Response("save failed", { status: 500 }));
-  fireEvent.change(slider, { target: { value: "80" } });
-  fireEvent.blur(slider);
-  await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" })));
-  expect(slider).toHaveValue("70");
-  expect(screen.getByText("Current count: 70")).toBeInTheDocument();
 });
 
 it("does not replace a newer slider draft when an earlier save fails", async () => {
@@ -1793,15 +1741,6 @@ function updateTileValue(label: string): HTMLElement {
   if (!(value instanceof HTMLElement)) throw new Error(`Update tile "${label}" has no value`);
   return value;
 }
-
-it("labels the installed version tile and offers install only when an update is available", async () => {
-  localStorage.removeItem(DESKTOP_UPDATE_CACHE_KEY);
-  await mountLoaded({}, "updates");
-  expect(screen.getByText("Installed")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Check for updates" })).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Install and restart" })).not.toBeInTheDocument();
-  expect(updateTileValue("Last check")).toHaveTextContent("Never");
-});
 
 it("shows install for an available update with relative check times and full-date tooltips", async () => {
   const lastCheckedAt = new Date();

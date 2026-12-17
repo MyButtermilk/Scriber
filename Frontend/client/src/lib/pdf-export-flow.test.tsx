@@ -150,18 +150,19 @@ afterEach(() => {
 });
 
 describe("export transport", () => {
-  const cases = [
-    { kind: "transcript", path: "/api/transcripts/t-1/export/docx", save: saveTranscriptExport },
-    { kind: "meeting", path: "/api/meetings/m-1/export/docx", save: saveMeetingExport },
-  ];
-
-  it.each(cases)("reads $kind bytes directly on desktop and honors cancellation", async ({ path, save }) => {
+  it("reads export bytes directly on desktop and honors cancellation", async () => {
     const response = backendPdfResponse("Report.docx");
     const blob = vi.spyOn(response, "blob");
     fetchWithTimeout.mockResolvedValueOnce(response);
     invoke.mockResolvedValueOnce(null);
-    expect(await save(path, "Export.docx")).toEqual({ status: "cancelled" });
-    expect(fetchWithTimeout).toHaveBeenCalledWith("http://backend" + path, { credentials: "include" }, 60_000);
+    expect(await saveTranscriptExport("/api/transcripts/t-1/export/docx", "Export.docx")).toEqual({
+      status: "cancelled",
+    });
+    expect(fetchWithTimeout).toHaveBeenCalledWith(
+      "http://backend/api/transcripts/t-1/export/docx",
+      { credentials: "include" },
+      60_000,
+    );
     expect(blob).not.toHaveBeenCalled();
     expect(invoke).toHaveBeenCalledWith(
       expect.any(String),
@@ -169,16 +170,16 @@ describe("export transport", () => {
     );
   });
 
-  it.each(cases)("cancels oversized $kind downloads before reading their bodies", async ({ path, save }) => {
+  it("cancels oversized export downloads before reading their bodies", async () => {
     const response = new Response("unused", { headers: { "Content-Length": String(64 * 1024 * 1024 + 1) } });
     const cancel = vi.spyOn(response.body!, "cancel");
     fetchWithTimeout.mockResolvedValueOnce(response);
-    await expect(save(path, "Export.docx")).rejects.toThrow(/64 MiB/);
+    await expect(saveMeetingExport("/api/meetings/m-1/export/docx", "Export.docx")).rejects.toThrow(/64 MiB/);
     expect(cancel).toHaveBeenCalledOnce();
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it.each(cases)("cleans up $kind links when a browser download fails", async ({ path, save }) => {
+  it("cleans up export links when a browser download fails", async () => {
     vi.useFakeTimers();
     vi.mocked(isTauriRuntime).mockReturnValueOnce(false);
     const revokeObjectURL = vi.fn();
@@ -187,7 +188,9 @@ describe("export transport", () => {
       throw new Error("blocked");
     });
     fetchWithTimeout.mockResolvedValueOnce(backendPdfResponse("Report.docx"));
-    await expect(save(path, "Export.docx")).rejects.toThrow(/downloaded/);
+    await expect(saveTranscriptExport("/api/transcripts/t-1/export/docx", "Export.docx")).rejects.toThrow(
+      /downloaded/,
+    );
     expect(click).toHaveBeenCalledOnce();
     expect(document.querySelector('a[download="Report.docx"]')).toBeNull();
     vi.advanceTimersByTime(1000);

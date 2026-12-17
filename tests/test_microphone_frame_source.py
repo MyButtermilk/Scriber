@@ -2645,19 +2645,30 @@ async def test_rust_prototype_adopts_rust_prewarm_id_when_always_on(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_microphone_input_opens_native_frame_source_off_event_loop(monkeypatch):
+async def test_native_source_open_and_stop_leave_the_event_loop_responsive(monkeypatch):
     monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
-    open_entered = threading.Event()
-    release_open = threading.Event()
-    events: list[str] = []
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    responsive = []
+
+    def check_loop(operation):
+        # Begin the handshake inside the native call. A slow worker startup
+        # cannot release it early. The timeout only guards against a deadlock.
+        if threading.get_ident() == loop_thread:
+            responsive.append((operation, False))
+            return
+        heartbeat = threading.Event()
+        loop.call_soon_threadsafe(heartbeat.set)
+        responsive.append((operation, heartbeat.wait(timeout=10)))
 
     class BlockingFrameSource(_FakeRustFrameSource):
         def open(self, callback):
-            events.append("open-entered")
-            open_entered.set()
-            release_open.wait(timeout=1.5)
-            events.append("open-returned")
+            check_loop("open")
             return super().open(callback)
+
+        def stop(self, *, close: bool) -> None:
+            check_loop("stop")
+            super().stop(close=close)
 
     fake_source = BlockingFrameSource()
     mic = microphone.MicrophoneInput(sample_rate=16000, channels=1, block_size=512)
@@ -2669,26 +2680,14 @@ async def test_microphone_input_opens_native_frame_source_off_event_loop(monkeyp
     mic._drain_queue = fake_drain_queue
     mic._create_frame_source = lambda: fake_source
 
-    # The timer prevents a regressed implementation from hanging the suite. If
-    # open() runs on the asyncio thread, it fires before the heartbeat can run
-    # and the event ordering assertion below fails deterministically.
-    fail_safe = threading.Timer(1.0, release_open.set)
-    fail_safe.start()
-    start_task = asyncio.create_task(mic.start(microphone.StartFrame()))
-    try:
-        while not open_entered.is_set():
-            await asyncio.sleep(0.005)
-        events.append("event-loop-heartbeat")
-        release_open.set()
-        await asyncio.wait_for(start_task, timeout=1.0)
-    finally:
-        fail_safe.cancel()
-
+    await mic.start(microphone.StartFrame())
     await mic.stop(microphone.EndFrame())
 
-    assert events.index("event-loop-heartbeat") < events.index("open-returned")
+    assert responsive == [("open", True), ("stop", True)]
     assert fake_source.open_calls == 1
     assert fake_source.start_calls == 1
+    assert fake_source.stream.active is False
+    assert fake_source.stream.closed is True
 
 
 @pytest.mark.asyncio
@@ -3020,49 +3019,6 @@ async def test_false_prewarm_commit_fails_start_closes_capture_and_rolls_back(mo
 
     assert events == ["attach", "open", "start", "commit", "stop:True", "rollback"]
     assert rollback_ids == ["prewarm-rust-rejected"]
-    assert fake_source.stream.active is False
-    assert fake_source.stream.closed is True
-
-
-@pytest.mark.asyncio
-async def test_microphone_stop_releases_native_source_off_event_loop(monkeypatch):
-    monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
-    stop_entered = threading.Event()
-    release_stop = threading.Event()
-    events: list[str] = []
-
-    class BlockingStopFrameSource(_FakeRustFrameSource):
-        def stop(self, *, close: bool) -> None:
-            events.append("stop-entered")
-            stop_entered.set()
-            release_stop.wait(timeout=1.5)
-            events.append("stop-returned")
-            super().stop(close=close)
-
-    fake_source = BlockingStopFrameSource()
-    mic = microphone.MicrophoneInput(sample_rate=16000, channels=1, block_size=512)
-    mic._create_audio_task = lambda: None
-
-    async def fake_drain_queue():
-        return None
-
-    mic._drain_queue = fake_drain_queue
-    mic._create_frame_source = lambda: fake_source
-    await mic.start(microphone.StartFrame())
-
-    fail_safe = threading.Timer(1.0, release_stop.set)
-    fail_safe.start()
-    stop_task = asyncio.create_task(mic.stop(microphone.EndFrame()))
-    try:
-        while not stop_entered.is_set():
-            await asyncio.sleep(0.005)
-        events.append("event-loop-heartbeat")
-        release_stop.set()
-        await asyncio.wait_for(stop_task, timeout=1.0)
-    finally:
-        fail_safe.cancel()
-
-    assert events.index("event-loop-heartbeat") < events.index("stop-returned")
     assert fake_source.stream.active is False
     assert fake_source.stream.closed is True
 

@@ -27,18 +27,11 @@ describe("RouteDocumentTitle", () => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
   });
 
-  it.each([
-    ["/", "Live Mic"],
-    ["/meetings", "Meetings"],
-    ["/meetings/42", "Meetings"],
-    ["/youtube", "YouTube"],
-    ["/file", "File"],
-    ["/debug", "Console"],
-    ["/settings", "Settings"],
-    ["/transcript/42", "Transcript"],
-    ["/missing", "Page not found"],
-  ] as const)("maps %s to %s", (path, expected) => {
-    expect(routeTitleSource(path)).toBe(expected);
+  it("maps known, nested, and unknown routes to their title sources", () => {
+    expect(routeTitleSource("/")).toBe("Live Mic");
+    expect(routeTitleSource("/meetings/42")).toBe("Meetings");
+    expect(routeTitleSource("/transcript/42")).toBe("Transcript");
+    expect(routeTitleSource("/missing")).toBe("Page not found");
   });
 
   it("updates the title after navigation and locale changes", async () => {

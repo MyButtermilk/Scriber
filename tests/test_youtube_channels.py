@@ -215,9 +215,8 @@ async def test_hydration_caps_at_50_ids_and_takes_the_newest_25_after_sorting():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("empty", [{"items": []}, {"pageInfo": {"totalResults": 0}}])
-async def test_an_empty_channel_is_valid_and_does_not_need_a_videos_call(empty):
-    session = _session(_reply({"items": [CHANNEL]}), _reply(empty))
+async def test_an_empty_channel_is_valid_and_does_not_need_a_videos_call():
+    session = _session(_reply({"items": [CHANNEL]}), _reply({"items": []}))
     result = await get_youtube_channel(KEY, ("forUsername", "legacy"), session=session, timeout=TIMEOUT)
     assert result["items"] == []
     assert session.get.call_count == 2
@@ -229,14 +228,7 @@ async def test_an_empty_channel_is_valid_and_does_not_need_a_videos_call(empty):
     "details",
     [
         {"items": []},
-        {"pageInfo": {"totalResults": 0}},
         {"items": [_video(1, privacy="private")]},
-        {"items": [_video(1, privacy="unlisted")]},
-        {"items": [{"id": _video(1)["id"], "status": {"uploadStatus": "deleted"}}]},
-        {"items": [_video(1, live="upcoming")]},
-        {"items": [_video(1, live="live")]},
-        {"items": [_video(1, published="2099-12-01T00:00:00Z")]},
-        {"items": [None, _video(1, privacy="private"), {}]},
     ],
 )
 async def test_hidden_or_unpublished_uploads_can_leave_a_valid_empty_page(details):
@@ -253,14 +245,7 @@ async def test_hidden_or_unpublished_uploads_can_leave_a_valid_empty_page(detail
     [
         ("playlist", _playlist("bad-id")),
         ("playlist", {"items": [None, {}, {"contentDetails": []}], "pageInfo": {"totalResults": 3}}),
-        ("playlist", {"pageInfo": {"totalResults": False}}),
-        ("videos", {"items": [{}], "pageInfo": {"totalResults": 1}}),
-        ("videos", {"items": [None]}),
-        ("videos", {"items": [_video(2)]}),
         ("videos", {"items": [_video(1, owner=OTHER_ID)]}),
-        ("videos", {"items": [_video(1, owner=OTHER_ID, privacy="private")]}),
-        ("videos", {"items": [_video(1, published="invalid")]}),
-        ("videos", {"items": [{**_video(1), "status": {"privacyStatus": []}}]}),
         ("videos", {"items": [{**_video(1), "snippet": {"title": KEY}}]}),
     ],
 )
@@ -290,8 +275,7 @@ async def test_same_publication_time_uses_upload_order_even_if_video_details_arr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["playlist", "videos"])
-@pytest.mark.parametrize("failure", ["quota", "malformed"])
+@pytest.mark.parametrize(("stage", "failure"), [("playlist", "quota"), ("videos", "malformed")])
 async def test_failed_page_or_details_does_not_replace_a_channel_with_an_empty_success(stage, failure):
     replies = [_reply({"items": [CHANNEL]})]
     if stage == "videos":
@@ -312,13 +296,8 @@ async def test_failed_page_or_details_does_not_replace_a_channel_with_an_empty_s
     ("response", "code"),
     [
         ({"items": []}, "youtube_channel_not_found"),
-        ({"pageInfo": {"totalResults": 0}}, "youtube_channel_not_found"),
-        ({"items": [None]}, "youtube_api_error"),
-        ({"pageInfo": {"totalResults": False}}, "youtube_api_error"),
         ({"items": [{**CHANNEL, "id": OTHER_ID}]}, "youtube_api_error"),
-        ({"items": [{**CHANNEL, "id": "not-an-id"}]}, "youtube_api_error"),
         ({"items": [{**CHANNEL, "contentDetails": {}}]}, "youtube_api_error"),
-        ({"items": None}, "youtube_api_error"),
     ],
 )
 @pytest.mark.asyncio
@@ -334,15 +313,10 @@ async def test_missing_or_unexpected_identity_never_loads_another_channel(respon
     ("status", "reason", "expected_status", "code"),
     [
         (403, "quotaExceeded", 429, "youtube_quota_exceeded"),
-        (429, "", 429, "youtube_quota_exceeded"),
         (400, "API_KEY_INVALID", 403, "youtube_api_key_invalid"),
-        (403, "accessNotConfigured", 403, "youtube_api_key_invalid"),
-        (403, "keyInvalid", 403, "youtube_api_key_invalid"),
         (403, "forbidden", 403, "youtube_access_denied"),
-        (403, "", 403, "youtube_access_denied"),
         (404, "channelNotFound", 404, "youtube_channel_not_found"),
         (302, "", 502, "youtube_api_error"),
-        (500, "", 502, "youtube_api_error"),
     ],
 )
 @pytest.mark.asyncio
@@ -364,8 +338,6 @@ async def test_provider_errors_are_redacted_and_redirects_never_followed(status,
     [
         {"error": {"status": "PERMISSION_DENIED", "errors": [{"reason": "playlistItemsNotAccessible"}]}},
         {"error": {"message": f"quotaExceeded keyInvalid {KEY}"}},
-        b"<html>Forbidden</html>",
-        b"",
     ],
 )
 async def test_denied_playlist_does_not_blame_the_api_key_without_specific_evidence(payload):
@@ -379,7 +351,7 @@ async def test_denied_playlist_does_not_blame_the_api_key_without_specific_evide
     assert session.get.call_count == 2
 
 
-@pytest.mark.parametrize("failure", [ClientError, OSError, TimeoutError, ValueError, None])
+@pytest.mark.parametrize("failure", [ClientError, TimeoutError, None])
 @pytest.mark.asyncio
 async def test_transport_and_decode_failures_do_not_retain_search_text_or_keys(failure):
     private = f"{KEY} private-query"

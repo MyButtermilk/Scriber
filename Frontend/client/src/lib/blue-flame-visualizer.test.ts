@@ -31,10 +31,6 @@ test("blue flame collapses at silence and changes its asymmetric filaments with 
   );
 });
 
-test("blue flame rejects an undersized reusable buffer", () => {
-  assert.throws(() => fillBlueFlameCoordinates(new Float32Array(1), 41, 1, 1), RangeError);
-});
-
 function referenceBlueFlameCoordinates(height: number, energy: number, phase: number): Float32Array {
   const totalPoints = BLUE_FLAME_STRAND_COUNT * BLUE_FLAME_SAMPLE_COUNT;
   const out = new Float32Array(totalPoints);

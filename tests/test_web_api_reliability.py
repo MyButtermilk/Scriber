@@ -8,6 +8,8 @@ from src.config import Config
 from src.data.job_store import JobStatus, JobStore
 from src.web_api import ScriberWebController
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 class _FallbackPipeline:
     created_services: list[str] = []

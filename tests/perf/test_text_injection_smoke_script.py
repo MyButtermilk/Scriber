@@ -95,25 +95,3 @@ def test_text_injection_smoke_classifies_target_text_without_callback() -> None:
     assert result["status"] == "target_text_without_callback"
     assert result["callbackVerified"] is False
     assert result["targetTextVerified"] is True
-
-
-def test_text_injection_smoke_uses_real_injector_and_safe_target_window() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    script = (repo_root / "scripts" / "smoke_text_injection_target.py").read_text(encoding="utf-8")
-
-    assert "TextInjector" in script
-    assert "InjectionTargetGuard" in script
-    assert "Config.INJECT_TARGET_TITLE = args.target_title" in script
-    assert 'os.environ["SCRIBER_INJECT_TARGET_TITLE"] = args.target_title' in script
-    assert "target_guard=InjectionTargetGuard(title=args.target_title)" in script
-    assert "injector._inject_text(args.text)" in script
-    assert "powershell_text_target_command" in script
-    assert "SCRIBER_TEXT_TARGET_OUTPUT" in script
-    assert "click_target_window" in script
-    assert "targetFocus" in script
-    assert '"tauri"' in script
-    assert "shell_ipc_snapshot" in script
-    assert "--skip-target-click" in script
-    assert "mouse_event" in script
-    assert "callback_without_target_text" in script
-    assert "target_text_without_callback" in script

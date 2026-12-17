@@ -17,7 +17,6 @@ from src.cloud_async_stt import (
     SpeechmaticsAsyncProcessor,
 )
 from src.core.provider_audio_formats import (
-    PROVIDER_AUDIO_CAPABILITY_MATRIX,
     AudioInputFormat,
     AudioInputSelection,
     AudioSelectionMode,
@@ -32,20 +31,22 @@ from src.smallest_stt import SmallestAsyncProcessor
 
 
 @pytest.mark.parametrize(
-    "capability",
-    [c for c in PROVIDER_AUDIO_CAPABILITY_MATRIX if c.active and c.route_kind == ProviderAudioRouteKind.BATCH],
-    ids=lambda c: c.capability_id,
+    "provider,model,expected",
+    [
+        ("soniox_async", "stt-async-v5", AudioInputFormat.MP3),
+        ("meta_stt_async", "muse-voice-transcribe-1.0", AudioInputFormat.WAV_PCM16),
+    ],
 )
-def test_batch_wav_uses_mp3_only_where_exact_route_accepts_it(capability):
+def test_batch_wav_uses_mp3_only_where_exact_route_accepts_it(provider, model, expected):
     selected = select_audio_input_format(
-        capability, route_kind=ProviderAudioRouteKind.BATCH, original_format=AudioInputFormat.WAV_PCM16
+        resolve_batch_provider_audio_capabilities(provider, model),
+        route_kind=ProviderAudioRouteKind.BATCH,
+        original_format=AudioInputFormat.WAV_PCM16,
     )
-    if AudioInputFormat.MP3 in capability.batch_formats:
-        assert selected.audio_format == AudioInputFormat.MP3
-        assert selected.mode == AudioSelectionMode.GENERATED
-    else:
-        assert selected.audio_format == AudioInputFormat.WAV_PCM16
-        assert selected.mode == AudioSelectionMode.ORIGINAL_PASSTHROUGH
+    assert selected.audio_format == expected
+    assert selected.mode == (
+        AudioSelectionMode.GENERATED if expected == AudioInputFormat.MP3 else AudioSelectionMode.ORIGINAL_PASSTHROUGH
+    )
 
 
 @pytest.mark.parametrize(

@@ -51,14 +51,14 @@ class _InMemoryMeetingCaptureControl:
 
 
 @pytest.mark.asyncio
-async def test_start_normalizes_one_immutable_command_before_capture() -> None:
+async def test_capture_lifecycle_routes_delegate_to_control() -> None:
     control = _InMemoryMeetingCaptureControl()
     app = web.Application()
     register_meeting_capture_routes(app, control=control)
     client = TestClient(TestServer(app))
     await client.start_server()
     try:
-        response = await client.post(
+        started = await client.post(
             "/api/meetings",
             json={
                 "title": "  Architecture review  ",
@@ -66,12 +66,17 @@ async def test_start_normalizes_one_immutable_command_before_capture() -> None:
                 "renderNativeEndpointIdHash": "  render-hash  ",
             },
         )
-        assert response.status == 201
-        assert await response.json() == {
-            "id": "meeting-1",
-            "state": "recording",
-            "apiVersion": "1",
-        }
+        assert started.status == 201
+        assert await started.json() == {"id": "meeting-1", "state": "recording", "apiVersion": "1"}
+
+        paused = await client.post("/api/meetings/meeting-1/pause")
+        assert paused.status == 200 and (await paused.json())["state"] == "paused"
+
+        resumed = await client.post("/api/meetings/meeting-1/resume")
+        assert resumed.status == 200 and (await resumed.json())["state"] == "recording"
+
+        stopped = await client.post("/api/meetings/meeting-1/stop")
+        assert stopped.status == 202 and (await stopped.json())["state"] == "finalizing"
     finally:
         await client.close()
 
@@ -79,102 +84,39 @@ async def test_start_normalizes_one_immutable_command_before_capture() -> None:
     assert control.started.title == "Architecture review"
     assert control.started.microphone_device_id == "mic-1"
     assert control.started.render_native_endpoint_id_hash == "render-hash"
+    assert control.paused == ["meeting-1"]
+    assert control.resumed == ["meeting-1"]
+    assert control.stopped == ["meeting-1"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "field",
-    [
-        "title",
-        "language",
-        "transcriptionMode",
-        "liveProvider",
-        "finalProvider",
-        "analysisModel",
-        "microphoneDeviceId",
-        "renderDeviceId",
-        "microphoneNativeEndpointIdHash",
-        "renderNativeEndpointIdHash",
-        "calendarEventId",
-    ],
-)
-async def test_start_rejects_non_string_capture_fields_before_admission(field: str) -> None:
+async def test_start_rejects_non_string_capture_fields_before_admission() -> None:
     control = _InMemoryMeetingCaptureControl()
     app = web.Application()
     register_meeting_capture_routes(app, control=control)
     client = TestClient(TestServer(app))
     await client.start_server()
     try:
-        response = await client.post("/api/meetings", json={field: ["not", "a", "string"]})
-        assert response.status == 400
-        assert await response.json() == {"message": "Invalid meeting capture payload."}
+        for field in (
+            "title",
+            "language",
+            "transcriptionMode",
+            "liveProvider",
+            "finalProvider",
+            "analysisModel",
+            "microphoneDeviceId",
+            "renderDeviceId",
+            "microphoneNativeEndpointIdHash",
+            "renderNativeEndpointIdHash",
+            "calendarEventId",
+        ):
+            response = await client.post("/api/meetings", json={field: ["not", "a", "string"]})
+            assert response.status == 400, f"{field=}"
+            assert await response.json() == {"message": "Invalid meeting capture payload."}, f"{field=}"
     finally:
         await client.close()
 
     assert control.started is None
-
-
-@pytest.mark.asyncio
-async def test_pause_routes_one_meeting_through_the_capture_control() -> None:
-    control = _InMemoryMeetingCaptureControl()
-    app = web.Application()
-    register_meeting_capture_routes(app, control=control)
-    client = TestClient(TestServer(app))
-    await client.start_server()
-    try:
-        response = await client.post("/api/meetings/meeting-1/pause")
-        assert response.status == 200
-        assert await response.json() == {
-            "id": "meeting-1",
-            "state": "paused",
-            "apiVersion": "1",
-        }
-    finally:
-        await client.close()
-
-    assert control.paused == ["meeting-1"]
-
-
-@pytest.mark.asyncio
-async def test_resume_routes_one_meeting_through_the_capture_control() -> None:
-    control = _InMemoryMeetingCaptureControl()
-    app = web.Application()
-    register_meeting_capture_routes(app, control=control)
-    client = TestClient(TestServer(app))
-    await client.start_server()
-    try:
-        response = await client.post("/api/meetings/meeting-1/resume")
-        assert response.status == 200
-        assert await response.json() == {
-            "id": "meeting-1",
-            "state": "recording",
-            "apiVersion": "1",
-        }
-    finally:
-        await client.close()
-
-    assert control.resumed == ["meeting-1"]
-
-
-@pytest.mark.asyncio
-async def test_stop_routes_one_meeting_through_the_capture_control() -> None:
-    control = _InMemoryMeetingCaptureControl()
-    app = web.Application()
-    register_meeting_capture_routes(app, control=control)
-    client = TestClient(TestServer(app))
-    await client.start_server()
-    try:
-        response = await client.post("/api/meetings/meeting-1/stop")
-        assert response.status == 202
-        assert await response.json() == {
-            "id": "meeting-1",
-            "state": "finalizing",
-            "apiVersion": "1",
-        }
-    finally:
-        await client.close()
-
-    assert control.stopped == ["meeting-1"]
 
 
 def test_controller_adapter_matches_the_meeting_capture_port(assert_protocol_contract) -> None:

@@ -2071,7 +2071,10 @@ class _DummyPrewarmManager:
 
 
 @pytest.mark.asyncio
-async def test_aborted_file_pipeline_cancels_runner_task_and_input():
+async def test_aborted_file_pipeline_cancels_runner_task_and_input(monkeypatch):
+    # This runner never finishes on its own. Exercise the cancellation path
+    # on the next loop turn without spending the production shutdown budget.
+    monkeypatch.setattr(pipeline_module, "_FILE_PIPELINE_ABORT_TIMEOUT_SECONDS", 0)
     pipe = ScriberPipeline(service_name="soniox")
     done = asyncio.Event()
     pipe.task = _DummyTask(done, set_done_on_stop=False)
@@ -2084,6 +2087,7 @@ async def test_aborted_file_pipeline_cancels_runner_task_and_input():
     assert pipe.task.cancel_called is True
     assert pipe.runner.cancel_called is True
     assert run_task.done() is True
+    assert run_task.cancelled()
     assert file_input.stop_called is True
 
 

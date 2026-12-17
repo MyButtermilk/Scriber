@@ -140,41 +140,23 @@ async def _client(
 
 
 @pytest.mark.asyncio
-async def test_list_parses_pagination_and_falls_back_on_junk():
+async def test_list_and_detail_parse_pagination_and_map_errors():
     controller = _StubController()
     client = await _client(controller)
     try:
         await client.get("/api/transcripts", params={"offset": "10", "limit": "5", "q": "sync"})
         await client.get("/api/transcripts", params={"offset": "x", "limit": "y"})
-    finally:
-        await client.close()
+        assert controller.list_calls[0]["offset"] == 10
+        assert controller.list_calls[0]["limit"] == 5
+        assert controller.list_calls[0]["query"] == "sync"
+        assert controller.list_calls[1]["offset"] == 0
+        assert controller.list_calls[1]["limit"] == 50
 
-    assert controller.list_calls[0]["offset"] == 10
-    assert controller.list_calls[0]["limit"] == 5
-    assert controller.list_calls[0]["query"] == "sync"
-    assert controller.list_calls[1]["offset"] == 0
-    assert controller.list_calls[1]["limit"] == 50
+        controller.list_error = ValueError("limit is too large")
+        rejected = await client.get("/api/transcripts")
+        assert rejected.status == 400 and (await rejected.json())["message"] == "limit is too large"
 
-
-@pytest.mark.asyncio
-async def test_list_reports_a_rejected_query_as_400():
-    controller = _StubController()
-    controller.list_error = ValueError("limit is too large")
-    client = await _client(controller)
-    try:
-        response = await client.get("/api/transcripts")
-        assert response.status == 400
-        assert (await response.json())["message"] == "limit is too large"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_detail_reports_a_missing_transcript():
-    controller = _StubController()
-    controller.stored = None
-    client = await _client(controller)
-    try:
+        controller.stored = None
         assert (await client.get("/api/transcripts/t-1")).status == 404
     finally:
         await client.close()
@@ -209,7 +191,7 @@ async def test_recovery_view_is_explicit_minimal_and_never_cached():
 
 
 @pytest.mark.asyncio
-async def test_tray_reads_use_the_durable_boundary_and_disable_caching():
+async def test_tray_reads_use_durable_boundary_disable_caching_and_redact_storage_errors():
     controller = _StubController()
     controller.stored = {"id": "t-1", "status": "completed", "content": "current text"}
     client = await _client(controller)
@@ -222,88 +204,64 @@ async def test_tray_reads_use_the_durable_boundary_and_disable_caching():
         assert copied.headers["Cache-Control"] == "no-store"
         controller.stored = None
         assert (await client.get("/api/transcripts/t-1/copy")).status == 404
+
+        controller.list_error = RuntimeError("private transcript and secret URL")
+        for path in ("recent", "t-1/copy"):
+            response = await client.get(f"/api/transcripts/{path}")
+            assert response.status == 503
+            assert "private" not in await response.text()
     finally:
         await client.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["recent", "t-1/copy"])
-async def test_tray_storage_errors_are_not_reported_as_empty_history_or_leaked(path):
+async def test_delete_maps_every_store_outcome():
     controller = _StubController()
-    controller.list_error = RuntimeError("private transcript and secret URL")
     client = await _client(controller)
     try:
-        response = await client.get(f"/api/transcripts/{path}")
-        assert response.status == 503
-        assert "private" not in await response.text()
+        for delete_status, record, expected in (
+            ("deleted", _Deleted(), 200),
+            ("deleted", None, 404),
+            ("not_found", _Deleted(), 404),
+            ("busy", _Deleted(), 409),
+            ("persistence_error", _Deleted(), 500),
+        ):
+            controller.delete_result = (delete_status, record)
+            assert (await client.delete("/api/transcripts/t-1")).status == expected, (
+                f"{delete_status=} record_present={record is not None}"
+            )
     finally:
         await client.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("delete_status", "expected"),
-    [("deleted", 200), ("not_found", 404), ("busy", 409), ("persistence_error", 500)],
-)
-async def test_delete_maps_every_store_outcome(delete_status, expected):
+async def test_summary_outcomes_map_onto_status_codes_and_preserve_custom_message():
     controller = _StubController()
-    controller.delete_result = (delete_status, _Deleted())
     client = await _client(controller)
     try:
-        assert (await client.delete("/api/transcripts/t-1")).status == expected
-    finally:
-        await client.close()
+        for kind, expected in (
+            ("completed", 200),
+            ("not_found", 404),
+            ("empty_content", 400),
+            ("not_completed", 400),
+            ("already_running", 409),
+            ("rejected", 400),
+            ("failed", 500),
+        ):
+            controller.outcome = _Outcome(kind=kind, summary="<p>done</p>")
+            response = await client.post("/api/transcripts/t-1/summarize")
+            assert response.status == expected, f"{kind=}"
+            payload = await response.json()
+            if kind == "completed":
+                assert payload == {"success": True, "summary": "<p>done</p>", "summaryFormat": "html"}, f"{kind=}"
+            else:
+                assert payload["message"], f"{kind=}"
 
-
-@pytest.mark.asyncio
-async def test_delete_treats_a_missing_record_as_not_found_even_when_reported_deleted():
-    controller = _StubController()
-    controller.delete_result = ("deleted", None)
-    client = await _client(controller)
-    try:
-        assert (await client.delete("/api/transcripts/t-1")).status == 404
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kind", "expected"),
-    [
-        ("completed", 200),
-        ("not_found", 404),
-        ("empty_content", 400),
-        ("not_completed", 400),
-        ("already_running", 409),
-        ("rejected", 400),
-        ("failed", 500),
-    ],
-)
-async def test_summary_outcome_maps_onto_status_codes(kind, expected):
-    controller = _StubController()
-    controller.outcome = _Outcome(kind=kind, summary="<p>done</p>")
-    client = await _client(controller)
-    try:
-        response = await client.post("/api/transcripts/t-1/summarize")
-        assert response.status == expected
-        payload = await response.json()
-        if kind == "completed":
-            assert payload == {"success": True, "summary": "<p>done</p>", "summaryFormat": "html"}
-        else:
-            assert payload["message"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_summary_prefers_the_controller_message_over_the_default():
-    controller = _StubController()
-    controller.outcome = _Outcome(kind="not_found", message="Transcript was deleted while summarization was running")
-    client = await _client(controller)
-    try:
-        response = await client.post("/api/transcripts/t-1/summarize")
-        assert response.status == 404
-        assert "deleted while summarization" in (await response.json())["message"]
+        controller.outcome = _Outcome(
+            kind="not_found", message="Transcript was deleted while summarization was running"
+        )
+        custom = await client.post("/api/transcripts/t-1/summarize")
+        assert custom.status == 404 and "deleted while summarization" in (await custom.json())["message"]
     finally:
         await client.close()
 
@@ -327,51 +285,25 @@ async def test_cancel_separates_unknown_from_idle():
 
 
 @pytest.mark.asyncio
-async def test_export_rejects_an_unsupported_format_before_reading_anything():
-    controller = _StubController()
-
-    class ExplodingRenderer:
-        async def render(
-            self,
-            command: TranscriptDocumentRenderCommand,
-        ) -> tuple[bytes, str, str]:
-            raise AssertionError("an unsupported format must not reach the renderer")
-
-    client = await _client(controller, renderer=ExplodingRenderer())
-    try:
-        response = await client.get("/api/transcripts/t-1/export/txt")
-        assert response.status == 400
-        assert "pdf" in (await response.json())["message"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_export_requires_content():
-    controller = _StubController()
-    controller.view = replace(_View(), content="")
-    client = await _client(controller)
-    try:
-        response = await client.get("/api/transcripts/t-1/export/pdf")
-        assert response.status == 400
-        assert (await response.json())["message"] == "Transcript has no content to export"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_export_sanitises_the_filename_from_the_title():
+async def test_export_validates_format_content_missing_record_and_sanitises_filename():
     controller = _StubController()
     controller.view = replace(_View(), title='Q3 "review"/notes')
     client = await _client(controller)
     try:
-        response = await client.get("/api/transcripts/t-1/export/pdf")
-        assert response.status == 200
-        assert await response.read() == b"BYTES"
-        disposition = response.headers["Content-Disposition"]
-        quoted = disposition.split("filename=", 1)[1].split(";", 1)[0]
-        assert '"' not in quoted[1:-1]
-        assert "/" not in quoted
+        bad_fmt = await client.get("/api/transcripts/t-1/export/txt")
+        assert bad_fmt.status == 400 and "pdf" in (await bad_fmt.json())["message"]
+
+        ok = await client.get("/api/transcripts/t-1/export/pdf")
+        assert ok.status == 200 and await ok.read() == b"BYTES"
+        quoted = ok.headers["Content-Disposition"].split("filename=", 1)[1].split(";", 1)[0]
+        assert '"' not in quoted[1:-1] and "/" not in quoted
+
+        controller.view = replace(_View(), content="")
+        empty = await client.get("/api/transcripts/t-1/export/pdf")
+        assert empty.status == 400 and (await empty.json())["message"] == "Transcript has no content to export"
+
+        controller.view = None
+        assert (await client.get("/api/transcripts/t-1/export/pdf")).status == 404
     finally:
         await client.close()
 
@@ -397,7 +329,7 @@ async def test_export_reports_a_missing_renderer_dependency_as_500():
 
 
 @pytest.mark.asyncio
-async def test_document_export_returns_the_structured_webview_render_input():
+async def test_document_export_returns_structured_input_and_handles_summary_only_or_missing():
     controller = _StubController()
     controller.view = replace(
         _View(),
@@ -430,39 +362,18 @@ async def test_document_export_returns_the_structured_webview_render_input():
             "summaryFormat": "html",
             "filenameStem": "Q3 reviewnotes",
         }
-    finally:
-        await client.close()
 
-
-@pytest.mark.asyncio
-async def test_document_export_accepts_a_summary_without_transcript_text():
-    controller = _StubController()
-    controller.view = replace(_View(), content="", summary="## Heading")
-    client = await _client(controller)
-    try:
-        response = await client.get("/api/transcripts/t-1/export/document")
-        assert response.status == 200
-        payload = await response.json()
-        assert payload["content"] == ""
-        assert payload["summaryFormat"] == "markdown"
+        controller.view = replace(_View(), content="", summary="## Heading")
+        summary_only = await client.get("/api/transcripts/t-1/export/document")
+        assert summary_only.status == 200
+        payload = await summary_only.json()
+        assert payload["content"] == "" and payload["summaryFormat"] == "markdown"
 
         controller.view = replace(_View(), content="", summary="")
-        empty = await client.get("/api/transcripts/t-1/export/document")
-        assert empty.status == 400
+        assert (await client.get("/api/transcripts/t-1/export/document")).status == 400
 
         controller.view = None
         assert (await client.get("/api/transcripts/t-1/export/document")).status == 404
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_export_reports_an_unknown_transcript():
-    controller = _StubController()
-    controller.view = None
-    client = await _client(controller)
-    try:
-        assert (await client.get("/api/transcripts/t-1/export/pdf")).status == 404
     finally:
         await client.close()
 
@@ -501,8 +412,8 @@ async def test_transcript_status_view_returns_compact_metadata():
         await client.close()
 
 
-def test_controller_adapter_matches_the_transcript_port(assert_protocol_contract):
-    from src.web_api import ScriberWebController
+def test_controller_and_renderer_adapters_match_transcript_ports(assert_protocol_contract):
+    from src.web_api import ScriberWebController, _TranscriptDocumentRenderer
 
     assert_protocol_contract(
         TranscriptsControllerPort,
@@ -526,11 +437,6 @@ def test_controller_adapter_matches_the_transcript_port(assert_protocol_contract
             "summarize_transcript": SummaryOutcome,
         },
     )
-
-
-def test_renderer_adapter_matches_the_transcript_port(assert_protocol_contract):
-    from src.web_api import _TranscriptDocumentRenderer
-
     assert_protocol_contract(
         TranscriptDocumentRendererPort,
         _TranscriptDocumentRenderer,

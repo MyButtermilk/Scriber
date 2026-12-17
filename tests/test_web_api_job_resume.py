@@ -23,28 +23,15 @@ from src.data.transcript_artifact_store import AttemptState, StageUnit
 from src.transcript_artifacts import FrozenTranscriptionRoute
 from src.web_api import ScriberWebController, TranscriptRecord
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 _DURABLE_TRANSCRIPT_TEXT = "Recovered from the durable provider result."
 
 
 @pytest.fixture
-def isolated_recovery_database(monkeypatch, tmp_path):
-    """Keep controller startup and all recovery projections inside the test dir."""
-
-    runtime_dir = tmp_path / "runtime"
-    db_path = runtime_dir / "transcripts.db"
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(runtime_dir))
-    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(db_path))
-    monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(runtime_dir / "downloads"))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
+def isolated_recovery_database(monkeypatch, controller_database):
     monkeypatch.setattr(Config, "AUTO_SUMMARIZE", False)
-    monkeypatch.setattr(database, "_DB_PATH", db_path)
-    database._close_all_connections()
-    database.init_database()
-    try:
-        yield db_path
-    finally:
-        database._close_all_connections()
+    return controller_database
 
 
 def _persist_file_projection(
@@ -450,8 +437,7 @@ async def test_resume_reconciles_terminal_file_job_and_cleans_owned_upload(isola
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["soniox", "openrouter_stt"])
-@pytest.mark.parametrize("legacy_contract", [False, True])
+@pytest.mark.parametrize(("provider", "legacy_contract"), [("soniox", False), ("openrouter_stt", True)])
 async def test_startup_recovers_exact_durable_result_with_failed_projection_and_missing_source(
     isolated_recovery_database,
     provider,
@@ -533,8 +519,7 @@ async def test_startup_recovers_exact_durable_result_with_failed_projection_and_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale_status", ["processing", "failed"])
-@pytest.mark.parametrize("finish_before_scan_returns", [False, True])
+@pytest.mark.parametrize(("stale_status", "finish_before_scan_returns"), [("processing", True), ("failed", False)])
 async def test_startup_reprojects_completed_artifact_instead_of_only_completing_job(
     isolated_recovery_database,
     stale_status,

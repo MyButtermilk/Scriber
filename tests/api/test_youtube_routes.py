@@ -113,29 +113,33 @@ async def test_addon_free_login_routes_start_poll_cancel_and_cleanup(monkeypatch
     assert cleaned.is_set()
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
+@pytest.mark.asyncio
+async def test_thumbnail_allowlist_accepts_youtube_cdn_and_rejects_other_urls():
+    for url in (
         "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
         "https://img.youtube.com/vi/abc123/mqdefault.jpg",
-    ],
-)
-def test_thumbnail_allowlist_accepts_the_youtube_cdn_hosts(url):
-    assert safe_thumbnail_url(url) == url
+    ):
+        assert safe_thumbnail_url(url) == url
 
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "http://i.ytimg.com/vi/abc123/hqdefault.jpg",  # plaintext
-        "https://evil.example/vi/abc123/hqdefault.jpg",  # foreign host
-        "https://user:pass@i.ytimg.com/vi/abc.jpg",  # embedded credentials
-        "https://i.ytimg.com:8443/vi/abc.jpg",  # non-standard port
+    for url in (
+        "http://i.ytimg.com/vi/abc123/hqdefault.jpg",
+        "https://evil.example/vi/abc123/hqdefault.jpg",
+        "https://user:pass@i.ytimg.com/vi/abc.jpg",
+        "https://i.ytimg.com:8443/vi/abc.jpg",
         "",
-    ],
-)
-def test_thumbnail_allowlist_rejects_everything_else(url):
-    assert safe_thumbnail_url(url) is None
+    ):
+        assert safe_thumbnail_url(url) is None
+
+    client = await _client(_StubController())
+    try:
+        response = await client.get(
+            "/api/youtube/thumbnail",
+            params={"url": "https://evil.example/vi/abc.jpg"},
+        )
+        assert response.status == 400
+        assert (await response.json())["message"] == "Invalid YouTube thumbnail URL"
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -156,29 +160,23 @@ async def test_read_limited_response_body_stops_at_the_cap():
 
 
 @pytest.mark.asyncio
-async def test_search_validates_its_query_before_touching_the_network(monkeypatch):
-    monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "test-key", raising=False)
+async def test_search_and_video_validate_inputs_and_api_key_before_network(monkeypatch):
     client = await _client(_StubController())
     try:
+        monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "   ", raising=False)
+        no_key = await client.get("/api/youtube/search", params={"q": "cats"})
+        assert no_key.status == 400 and "YOUTUBE_API_KEY" in (await no_key.json())["message"]
+
+        monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "test-key", raising=False)
         assert (await client.get("/api/youtube/search")).status == 400
         assert (await client.get("/api/youtube/search", params={"q": "x" * 501})).status == 400
 
-        # A valid query reaches the session check, which is unset here.
         no_session = await client.get("/api/youtube/search", params={"q": "cats"})
-        assert no_session.status == 500
-        assert (await no_session.json())["message"] == "HTTP session not initialized"
-    finally:
-        await client.close()
+        assert no_session.status == 500 and (await no_session.json())["message"] == "HTTP session not initialized"
 
-
-@pytest.mark.asyncio
-async def test_search_reports_a_missing_api_key_before_anything_else(monkeypatch):
-    monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "   ", raising=False)
-    client = await _client(_StubController())
-    try:
-        response = await client.get("/api/youtube/search", params={"q": "cats"})
-        assert response.status == 400
-        assert "YOUTUBE_API_KEY" in (await response.json())["message"]
+        missing_id = await client.get("/api/youtube/video")
+        assert missing_id.status == 400
+        assert (await missing_id.json())["message"] == "Missing video ID or URL parameter"
     finally:
         await client.close()
 
@@ -212,17 +210,6 @@ async def test_search_routes_a_direct_video_url_around_the_search_api(monkeypatc
     assert seen == {"videoId": "-Ppvp4uM7Kw"}
     assert payload["items"][0]["videoId"] == "-Ppvp4uM7Kw"
     assert payload["totalResults"] == 1
-
-
-@pytest.mark.asyncio
-async def test_video_requires_an_identifier():
-    client = await _client(_StubController())
-    try:
-        response = await client.get("/api/youtube/video")
-        assert response.status == 400
-        assert (await response.json())["message"] == "Missing video ID or URL parameter"
-    finally:
-        await client.close()
 
 
 @pytest.mark.asyncio
@@ -319,28 +306,25 @@ async def test_channel_requires_a_bounded_json_object_and_key_before_api_access(
         await client.close()
 
 
-@pytest.mark.parametrize(
-    ("failure", "status", "code"),
-    [
-        (ClientError, 502, "youtube_offline"),
-        (TimeoutError, 504, "youtube_timeout"),
-        (RuntimeError, 500, "youtube_api_error"),
-    ],
-)
 @pytest.mark.asyncio
-async def test_channel_returns_fixed_failures_without_provider_or_user_input(monkeypatch, failure, status, code):
+async def test_channel_returns_fixed_failures_without_provider_or_user_input(monkeypatch):
     monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "private-key")
     log = Mock()
     monkeypatch.setattr(youtube_routes, "logger", log)
     session = Mock()
-    session.get.side_effect = failure("private-key @private-user")
     client = await _client(_StubController(), session=session)
     try:
-        response = await client.post("/api/youtube/channel", json={"source": "@private-user"})
-        assert response.status == status
-        assert (await response.json())["code"] == code
-        assert response.headers["Cache-Control"] == "no-store"
-        assert "private" not in await response.text()
+        for failure, status, code in (
+            (ClientError, 502, "youtube_offline"),
+            (TimeoutError, 504, "youtube_timeout"),
+            (RuntimeError, 500, "youtube_api_error"),
+        ):
+            session.get.side_effect = failure("private-key @private-user")
+            response = await client.post("/api/youtube/channel", json={"source": "@private-user"})
+            assert response.status == status, f"{failure.__name__}"
+            assert (await response.json())["code"] == code, f"{failure.__name__}"
+            assert response.headers["Cache-Control"] == "no-store", f"{failure.__name__}"
+            assert "private" not in await response.text(), f"{failure.__name__}"
         assert "private" not in str(log.mock_calls)
         log.exception.assert_not_called()
     finally:
@@ -361,20 +345,6 @@ async def test_channel_limits_the_entire_lookup_even_if_one_request_stalls(monke
             response = await client.post("/api/youtube/channel", json={"source": "@valid"})
         assert response.status == 504
         assert (await response.json())["code"] == "youtube_timeout"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_thumbnail_rejects_a_host_outside_the_allowlist():
-    client = await _client(_StubController())
-    try:
-        response = await client.get(
-            "/api/youtube/thumbnail",
-            params={"url": "https://evil.example/vi/abc.jpg"},
-        )
-        assert response.status == 400
-        assert (await response.json())["message"] == "Invalid YouTube thumbnail URL"
     finally:
         await client.close()
 

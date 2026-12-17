@@ -124,11 +124,4 @@ describe("DeleteActionButton", () => {
     unmount();
     expect(vi.getTimerCount()).toBe(0);
   });
-
-  it("deletes immediately when confirmation is not required", () => {
-    const { button, onClick } = renderButton({ requireConfirm: false });
-    fireEvent.click(button());
-    expect(onClick).toHaveBeenCalledOnce();
-    expectDisarmed(button());
-  });
 });

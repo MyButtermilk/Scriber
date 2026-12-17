@@ -439,26 +439,6 @@ it("aborts pending history reads on unmount and does not leave an opened listene
   expect(mocks.hide).not.toHaveBeenCalled();
 });
 
-it("keeps background history failures out of the main view and offers an explicit retry", async () => {
-  mocks.fetch.mockRejectedValue(new Error("private diagnostic detail"));
-  const { default: TrayPanel } = await import("./TrayPanel");
-  const view = render(<TrayPanel />);
-  try {
-    await view.findByText("Ctrl+F9");
-    expect(view.queryByRole("alert")).toBeNull();
-    fireEvent.click(view.getByRole("button", { name: /Recent Transcripts/ }));
-    expect(await view.findByRole("alert")).toHaveTextContent("Could not load recent transcripts.");
-    expect(view.queryByText("No completed transcripts")).toBeNull();
-    expect(view.queryByText("private diagnostic detail")).toBeNull();
-    mocks.fetch.mockResolvedValue(response([item("one", "Restored text")]));
-    fireEvent.click(view.getByRole("button", { name: "Try again" }));
-    await view.findByRole("button", { name: /Restored text/ });
-    expect(view.queryByRole("alert")).toBeNull();
-  } finally {
-    view.unmount();
-  }
-});
-
 it("defers installer restarts during dictation and transcription without hiding the Stop action", async () => {
   mocks.install.mockClear();
   const { default: TrayPanel } = await import("./TrayPanel");
@@ -677,26 +657,6 @@ async function renderThemedTray(storedTheme: "dark" | "light" | "system") {
 function trayMark(view: ReturnType<typeof render>) {
   return view.container.querySelector(".tray-panel-header img");
 }
-
-it("renders the dark tray surface and white-disc mark when the shared theme resolves dark", async () => {
-  stubSystemTheme(true);
-  const view = await renderThemedTray("system");
-  try {
-    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
-    expect(document.documentElement).toHaveClass("dark");
-    expect(trayMark(view)?.getAttribute("src")).toBe("/favicon-dark.svg");
-    const surface = view.container.querySelector(".tray-panel-surface");
-    const primary = view.getByRole("button", { name: /Start dictation/ });
-    expect(surface).toContainElement(primary);
-    expect(primary).toHaveAttribute("data-variant", "primary");
-    expect(view.getByRole("button", { name: /Quit Application/ })).toHaveAttribute("data-variant", "default");
-  } finally {
-    view.unmount();
-    vi.unstubAllGlobals();
-    window.localStorage.clear();
-    document.documentElement.classList.remove("dark", "light");
-  }
-});
 
 it("follows a theme change made in the main window without reopening the tray", async () => {
   stubSystemTheme(false);

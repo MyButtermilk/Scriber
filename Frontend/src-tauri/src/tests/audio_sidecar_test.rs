@@ -499,9 +499,10 @@ fn capture_stop_owns_and_cleans_promoted_prewarm_worker() {
 #[test]
 fn promoted_capture_stop_detaches_a_stalled_worker_within_the_bound() {
     let (control_tx, control_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
     let join_handle = thread::spawn(move || {
         let _ = control_rx.recv();
-        thread::sleep(Duration::from_millis(100));
+        let _ = release_rx.recv();
         PrewarmStats::default()
     });
     let mut session = PrewarmSession {
@@ -533,6 +534,7 @@ fn promoted_capture_stop_detaches_a_stalled_worker_within_the_bound() {
     );
     assert!(started.elapsed() < Duration::from_millis(50));
     assert!(session.join_handle.is_none());
+    let _ = release_tx.send(());
 }
 
 #[test]
@@ -1570,7 +1572,6 @@ fn synthetic_prewarm_session_reports_stop_health() {
     };
 
     let (mut session, payload) = start_synthetic_prewarm_impl(request).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
     let stop = session.stop("test");
 
     assert_eq!(payload["prewarmAvailable"], true);

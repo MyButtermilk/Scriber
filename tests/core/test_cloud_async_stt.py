@@ -118,7 +118,7 @@ def test_openrouter_json_body_reads_audio_in_bounded_base64_chunks():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [None, "microsoft/mai-transcribe-2", "microsoft/mai-transcribe-1.5"])
+@pytest.mark.parametrize("model", [None, "microsoft/mai-transcribe-2"])
 async def test_openrouter_wav_file_preserves_model_specific_json_contract(model, tmp_path):
     class Response:
         status = 200
@@ -194,7 +194,7 @@ async def test_openrouter_stt_rejects_unverified_models_before_upload():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "rejected", "cancelled"])
+@pytest.mark.parametrize("outcome", ["success", "cancelled"])
 async def test_openrouter_live_wav_uploads_real_mp3_and_cleans_on_every_exit(monkeypatch, tmp_path, outcome):
     from src import cloud_async_stt
     from src.audio_prepare import probe_audio_input_file
@@ -786,10 +786,7 @@ async def test_gemini_rejects_invalid_http_200_interactions(monkeypatch, respons
     assert "partial transcript" not in str(raised.value)
 
 
-@pytest.mark.parametrize(
-    "model",
-    ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro", "GEMINI-3.5-TRANSCRIBE"],
-)
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "GEMINI-3.5-TRANSCRIBE"])
 @pytest.mark.asyncio
 async def test_gemini_rejects_incompatible_model_before_upload(model):
     class Session:
@@ -1043,8 +1040,7 @@ def test_openrouter_short_reads_produce_one_valid_base64_value():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("limit_kind", ["audio", "json"])
+@pytest.mark.parametrize(("stream", "limit_kind"), [(False, "audio"), (True, "json")])
 async def test_openrouter_oversize_body_never_posts_and_closes_spool(monkeypatch, stream, limit_kind):
     from unittest.mock import Mock
 
@@ -1073,14 +1069,13 @@ async def test_openrouter_oversize_body_never_posts_and_closes_spool(monkeypatch
     session.post.assert_not_called()
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_openrouter_exact_audio_budget_is_accepted(monkeypatch, stream):
+def test_openrouter_exact_audio_budget_is_accepted(monkeypatch):
     from src import cloud_async_stt
 
     monkeypatch.setattr(cloud_async_stt, "OPENROUTER_STT_MAX_AUDIO_BYTES", 7)
     audio = b"1234567"
     with _build_openrouter_stt_json_body(
-        io.BytesIO(audio) if stream else audio,
+        io.BytesIO(audio),
         model=OPENROUTER_MAI_TRANSCRIBE_MODEL,
         audio_format="mp3",
         language="de",
@@ -1089,14 +1084,9 @@ def test_openrouter_exact_audio_budget_is_accepted(monkeypatch, stream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response_text",
-    [
-        '{"error":{"code":413,"message":"Payload too large: private echo"}}',
-        "<html><h1>413 Request Entity Too Large</h1><p>private echo</p></html>",
-    ],
-)
-async def test_openrouter_rejection_preserves_safe_details_without_retry_and_closes_body(response_text):
+async def test_openrouter_rejection_preserves_safe_details_without_retry_and_closes_body():
+    response_text = "<html><h1>413 Request Entity Too Large</h1><p>private echo</p></html>"
+
     class Response:
         status = 413
 

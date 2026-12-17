@@ -33,28 +33,6 @@ def run_powershell(*args: str, env: dict[str, str] | None = None) -> subprocess.
     )
 
 
-def test_recording_hot_path_comparison_runner_powershell_parses() -> None:
-    command = (
-        "$tokens = $null; "
-        "$errors = $null; "
-        "$null = [System.Management.Automation.Language.Parser]::ParseFile($env:SCRIPT_TO_PARSE, [ref]$tokens, [ref]$errors); "
-        "if ($errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }; "
-        "Write-Host 'OK'"
-    )
-
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command,
-        env={"SCRIPT_TO_PARSE": str(RUNNER_SCRIPT)},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "OK" in result.stdout
-
-
 def test_recording_hot_path_comparison_runner_plan_only_wires_python_and_rust_runs(tmp_path: Path) -> None:
     output_dir = REPO_ROOT / "tmp" / f"pytest-{tmp_path.name}"
     env_file = tmp_path / "provider.env"

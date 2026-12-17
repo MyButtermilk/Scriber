@@ -5,8 +5,6 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from statistics import median
-from time import perf_counter
 from unittest.mock import Mock, call
 
 import pytest
@@ -125,23 +123,6 @@ async def test_local_episode_search_validates_scope_and_bounds_without_creating_
 
 
 @pytest.mark.asyncio
-async def test_search_does_not_activate_dormant_workers_or_prevent_normal_startup() -> None:
-    service = Mock(spec=PodcastService)
-    service.search_episodes.return_value = {"items": [], "total": 0}
-    service.library.return_value = {"subscriptions": []}
-    app = web.Application()
-    register_podcast_routes(app, factory=lambda: service, should_start_immediately=lambda: False)
-    async with TestClient(TestServer(app)) as client:
-        assert (await client.get(EPISODES, params={"q": "Forschung"})).status == 200
-        assert (await client.get(f"/api/podcasts/subscriptions/{'a' * 32}/episodes?filter=unread")).status == 200
-        service.start.assert_not_called()
-        for _ in range(2):
-            assert (await client.get("/api/podcasts")).status == 200
-        service.start.assert_called_once_with()
-    service.close.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_transcript_filter_checks_saved_status_without_loading_text_or_starting_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -215,19 +196,77 @@ def test_large_library_pages_are_stable_even_when_all_dates_tie(
     monkeypatch.setattr("src.podcasts.store.now_iso", lambda: "2026-01-01T00:00:00+00:00")
     store = PodcastStore(tmp_path / "subscriptions.db")
     store.initialize()
-    for i in range(100):
-        names = [f"Magazin {i:02} Folge {j:02} " + "Langer Titel " * 18 + "Überblick" for j in range(24)]
-        store.add(f"https://feeds.example/{i}", _feed(f"Magazin {i:02}", *names), auto_process=False)
-    with closing(sqlite3.connect(store.path)) as con:
+    store.add(
+        "https://feeds.example/0",
+        _feed("Magazin 00", *(f"Magazin 00 Folge {j:02} " + "Langer Titel " * 18 + "Überblick" for j in range(24))),
+        auto_process=False,
+    )
+    now = "2026-01-01T00:00:00+00:00"
+    with closing(sqlite3.connect(store.path)) as con, con:
+        subs = [
+            (
+                f"{i:032x}",
+                f"https://feeds.example/{i}",
+                f"Magazin {i:02}",
+                "Author only",
+                "",
+                "",
+                0,
+                now,
+                "",
+                "",
+                "",
+                "{}",
+                "",
+                f"gen-{i}",
+            )
+            for i in range(1, 100)
+        ]
+        con.executemany(
+            """INSERT INTO subscriptions (
+                id,feed_url,title,author,description,website_url,auto_process,created_at,
+                last_checked_at,error,artwork_url,rules_json,retired_through,generation
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            subs,
+        )
+        episodes = [
+            (
+                f"{i:016x}{j:016x}",
+                f"{i:032x}",
+                f"guid-{j}",
+                f"Magazin {i:02} Folge {j:02} " + "Langer Titel " * 18 + "Überblick",
+                "Description only",
+                f"https://audio.example/{j}.mp3",
+                ".mp3",
+                "",
+                1800,
+                now,
+                "available",
+                "",
+                0,
+                0,
+                "",
+                now,
+                now,
+                "",
+                "",
+                "",
+            )
+            for i in range(1, 100)
+            for j in range(24)
+        ]
+        con.executemany(
+            """INSERT INTO episodes (
+                id,subscription_id,guid,title,description,media_url,extension,published_at,
+                duration_seconds,discovered_at,status,transcript_id,downloaded_bytes,download_only,
+                error,updated_at,seen_at,read_at,played_at,auto_hold
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            episodes,
+        )
         expected = [row[0] for row in con.execute("SELECT id FROM episodes ORDER BY id DESC")]
     assert len(expected) == 2400
-    elapsed_ms = []
     for offset in (0, 50, 100, 1150, 1200, 2300, 2350, 2400, 5000):
-        started = perf_counter()
         page = store.episodes(None, query="ÜBERBLICK", offset=offset)
-        elapsed_ms.append((perf_counter() - started) * 1000)
         assert page["total"] == len(expected)
         assert [row["id"] for row in page["items"]] == expected[offset : offset + 50]
     assert store.episodes(None, query="magazin 42")["total"] == 24
-    # Keep timings diagnostic only. CI host speed does not affect correctness.
-    print(f"2,400 episodes, 100 subscriptions, local page + count median {median(elapsed_ms):.1f} ms")

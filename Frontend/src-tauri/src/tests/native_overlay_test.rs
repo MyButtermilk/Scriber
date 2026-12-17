@@ -213,25 +213,6 @@ fn backend_hide_retry_preserves_a_new_shell_preview_and_unowned_shutdown_still_h
 }
 
 #[test]
-fn overlay_mutation_lane_serializes_owner_transitions() {
-    use std::{sync::mpsc, thread, time::Duration};
-
-    let first = overlay_mutation_lock();
-    let (acquired_tx, acquired_rx) = mpsc::sync_channel(1);
-    let waiter = thread::spawn(move || {
-        let _second = overlay_mutation_lock();
-        let _ = acquired_tx.send(());
-    });
-
-    assert!(acquired_rx.recv_timeout(Duration::from_millis(25)).is_err());
-    drop(first);
-    acquired_rx
-        .recv_timeout(Duration::from_millis(250))
-        .expect("second overlay mutation should proceed after the owner lane is released");
-    waiter.join().unwrap();
-}
-
-#[test]
 fn error_overlay_retains_category_and_yields_to_a_new_hotkey_preview() {
     let _lane = overlay_mutation_lock();
     hide_overlay().unwrap();

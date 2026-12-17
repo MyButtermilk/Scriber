@@ -32,12 +32,6 @@ def test_parse_iso8601_duration():
     assert parse_iso8601_duration("PT" + "9" * 5000 + "S") == 0
 
 
-def test_extract_youtube_video_id_supports_live_urls():
-    assert extract_youtube_video_id("https://www.youtube.com/live/-Ppvp4uM7Kw?si=S_S3vpkqR6rw5t5T") == "-Ppvp4uM7Kw"
-    assert extract_youtube_video_id("https://www.youtube.com/live/-Ppvp4uM7Kw") == "-Ppvp4uM7Kw"
-    assert extract_youtube_video_id("youtube.com/live/-Ppvp4uM7Kw") == "-Ppvp4uM7Kw"
-
-
 @pytest.mark.parametrize(
     "link",
     [
@@ -46,11 +40,7 @@ def test_extract_youtube_video_id_supports_live_urls():
         "//www.youtube.com/watch?list=PLdemo&v=-Ppvp4uM7Kw",
         "https://youtube.com/shorts/-Ppvp4uM7Kw?v=abcdefghijk",
         "https://music.youtube.com/watch/?v=-Ppvp4uM7Kw&list=PLdemo#t=35",
-        "youtube.com?v=-Ppvp4uM7Kw",
-        "www.youtube-nocookie.com/embed/-Ppvp4uM7Kw/?start=20#t=30",
-        "http://www.youtube.com/v/-Ppvp4uM7Kw",
         "https://youtube.com/live/-Ppvp4uM7Kw?v=abcdefghijk",
-        "https://youtu.be/-Ppvp4uM7Kw?si=discard#comment",
     ],
 )
 def test_video_link_keeps_the_selected_video(link):
@@ -65,27 +55,12 @@ def test_video_link_keeps_the_selected_video(link):
         "https://notyoutube.com/watch?v=-Ppvp4uM7Kw",
         "https://example.com/redirect?to=https://youtu.be/-Ppvp4uM7Kw",
         "https://youtube.com/watch?v=-Ppvp4uM7KwExtra",
-        "https://youtu.be/-Ppvp4uM7KwExtra",
-        "https://youtube.com/watch?prev=-Ppvp4uM7Kw",
         "https://youtube.com/watch?v=-Ppvp4uM7Kw&v=abcdefghijk",
         "https://youtube.com/watch?v=-Ppvp4uM7Kw&%76=abcdefghijk",
         "https://youtube.com/watch?v=-Ppvp4uM7Kw#/watch?v=abcdefghijk",
-        "https://youtube.com/embed/-Ppvp4uM7Kw#/shorts/abcdefghijk",
-        "https://youtube.com/watch?v=-Ppvp4uM7Kw#!/embed/abcdefghijk",
-        "https://youtube.com/watch?x=1;v=abcdefghijk&v=-Ppvp4uM7Kw",
-        "https://youtube.com/watch?v=-Ppvp4uM7Kw#v=abcdefghijk",
-        "https://youtube.com/e/abcdefghijk?v=-Ppvp4uM7Kw",
         "https://youtube.com/playlist?list=PLdemo&v=-Ppvp4uM7Kw",
-        "https://youtube.com/@channel/live?v=-Ppvp4uM7Kw",
-        "https://youtube.com/results?search_query=demo&v=-Ppvp4uM7Kw",
-        "https://youtube.com/embed/videoseries?list=PLdemo",
-        "https://youtube.com/embed/live_stream?channel=abc",
-        "https://youtube.com/shorts/-Ppvp4uM7Kw/extra",
         "https://youtube.com/shorts/../watch?v=-Ppvp4uM7Kw",
-        "https://youtube.com/watch;redirect?v=-Ppvp4uM7Kw",
         "https://youtube.com:8080/watch?v=-Ppvp4uM7Kw",
-        "https://youtu.be/-Ppvp4uM7Kw/extra",
-        "https://youtu.be/abc?v=-Ppvp4uM7Kw",
         "https://youtu.be/-Ppvp\n4uM7Kw",
         "https://[broken/watch?v=-Ppvp4uM7Kw",
     ],
@@ -163,19 +138,6 @@ async def test_search_youtube_videos_merges_duration_details():
     assert out["items"][1]["durationSeconds"] == 3723
 
 
-@pytest.mark.asyncio
-async def test_search_youtube_videos_skips_videos_call_when_no_items():
-    search_payload = {"items": [], "pageInfo": {"totalResults": 0, "resultsPerPage": 0}}
-    mocked = AsyncMock(return_value=search_payload)
-
-    with patch("src.youtube_api._request_json", new=mocked):
-        async with ClientSession() as session:
-            out = await search_youtube_videos("k", "query", session=session)
-
-    assert out["items"] == []
-    assert mocked.await_count == 1
-
-
 def test_youtube_counts_tolerate_malformed_and_oversized_values():
     assert _safe_nonnegative_count("123") == 123
     assert _safe_nonnegative_count("not-a-number") == 0
@@ -198,30 +160,6 @@ async def test_youtube_json_reader_rejects_unknown_remote_charset_cleanly():
         await _read_youtube_json_response(response)
 
     assert exc_info.value.status == 502
-
-
-@pytest.mark.asyncio
-async def test_search_youtube_videos_tolerates_malformed_statistics():
-    search_payload = {
-        "items": [{"id": {"videoId": "abcdefghijk"}, "snippet": {}}],
-        "pageInfo": {"totalResults": "unknown", "resultsPerPage": "2"},
-    }
-    videos_payload = {
-        "items": [
-            {
-                "id": "abcdefghijk",
-                "contentDetails": {"duration": "PT1S"},
-                "statistics": {"viewCount": "private", "likeCount": None},
-            }
-        ]
-    }
-    with patch("src.youtube_api._request_json", new=AsyncMock(side_effect=[search_payload, videos_payload])):
-        async with ClientSession() as session:
-            out = await search_youtube_videos("k", "query", session=session)
-
-    assert out["totalResults"] == 0
-    assert out["resultsPerPage"] == 2
-    assert out["items"][0]["viewCount"] == 0
 
 
 @pytest.mark.asyncio

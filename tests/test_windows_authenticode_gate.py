@@ -10,16 +10,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AUTHENTICODE_SCRIPT = REPO_ROOT / "scripts" / "validate_windows_authenticode.ps1"
-SIGN_BINARY_SCRIPT = REPO_ROOT / "scripts" / "sign_windows_binary.ps1"
-IMPORT_CERTIFICATE_SCRIPT = REPO_ROOT / "scripts" / "ci" / "import_windows_signing_certificate.ps1"
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_windows.ps1"
-RELEASE_CACHE_KEY_SCRIPT = REPO_ROOT / "scripts" / "ci" / "write_release_cache_keys.ps1"
 RESTORE_RELEASE_CACHE_SCRIPT = REPO_ROOT / "scripts" / "ci" / "restore_release_cache_artifact.ps1"
-RESTORE_COMPONENT_CACHES_SCRIPT = REPO_ROOT / "scripts" / "ci" / "restore_component_cache_artifacts_parallel.ps1"
-RESTORE_FFMPEG_PROFILE_SCRIPT = REPO_ROOT / "scripts" / "ffmpeg" / "restore_profile_b_release_artifact.ps1"
 PUBLISH_FFMPEG_PROFILE_SCRIPT = REPO_ROOT / "scripts" / "ffmpeg" / "publish_profile_b_release_artifact.ps1"
 PUBLISH_RELEASE_CACHE_SCRIPT = REPO_ROOT / "scripts" / "ci" / "publish_release_cache_artifact.ps1"
-PRUNE_RELEASE_CACHES_SCRIPT = REPO_ROOT / "scripts" / "ci" / "prune_obsolete_release_caches.ps1"
 TAG_RELEASE_PREFLIGHT_SCRIPT = REPO_ROOT / "scripts" / "ci" / "validate_tag_release_preflight.ps1"
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release-windows.yml"
 BACKEND_SPEC = REPO_ROOT / "packaging" / "scriber-backend.spec"
@@ -48,43 +42,9 @@ def run_powershell(*args: str, env: dict[str, str] | None = None) -> subprocess.
     )
 
 
-@pytest.mark.parametrize(
-    "script",
-    [
-        AUTHENTICODE_SCRIPT,
-        SIGN_BINARY_SCRIPT,
-        IMPORT_CERTIFICATE_SCRIPT,
-        BUILD_SCRIPT,
-        RELEASE_CACHE_KEY_SCRIPT,
-        RESTORE_RELEASE_CACHE_SCRIPT,
-        RESTORE_COMPONENT_CACHES_SCRIPT,
-        RESTORE_FFMPEG_PROFILE_SCRIPT,
-        PUBLISH_FFMPEG_PROFILE_SCRIPT,
-        PUBLISH_RELEASE_CACHE_SCRIPT,
-        PRUNE_RELEASE_CACHES_SCRIPT,
-        TAG_RELEASE_PREFLIGHT_SCRIPT,
-    ],
-)
-def test_release_powershell_scripts_parse(script: Path) -> None:
-    command = (
-        "$tokens = $null; "
-        "$errors = $null; "
-        "$null = [System.Management.Automation.Language.Parser]::ParseFile($env:SCRIPT_TO_PARSE, [ref]$tokens, [ref]$errors); "
-        "if ($errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }; "
-        "Write-Host 'OK'"
-    )
-
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command,
-        env={"SCRIPT_TO_PARSE": str(script)},
-    )
-
+def test_release_powershell_scripts_parse() -> None:
+    result = run_powershell("-NoProfile", "-NonInteractive", "-File", "tests/fixtures/check_release_syntax.ps1")
     assert result.returncode == 0, result.stderr
-    assert "OK" in result.stdout
 
 
 def test_release_cache_restore_treats_missing_artifact_as_cache_miss(tmp_path: Path) -> None:

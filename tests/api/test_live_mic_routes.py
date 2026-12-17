@@ -91,16 +91,7 @@ async def test_standard_start_routes_one_immutable_command_to_live_mic_control()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "route, extra",
-    [
-        ("toggle", {}),
-        ("toggle-post-processing", {}),
-        ("stop-request", {"expectedSessionId": "c" * 32}),
-        ("stop-request", {"pushToTalk": {"gestureId": "cccccccc-cccc-cccc-cccc-cccccccccccc", "revision": 2}}),
-    ],
-)
-async def test_native_stop_preserves_focus_without_echoing_it(route, extra):
+async def test_native_stop_preserves_focus_without_echoing_it():
     control = _InMemoryLiveMicControl()
     control.toggle_outcome = LiveMicOutcome(status=202, payload={"stopAccepted": True})
     app = web.Application()
@@ -111,11 +102,19 @@ async def test_native_stop_preserves_focus_without_echoing_it(route, extra):
         "windowHandle": 12345,
         "focusHandle": 47891,
     }
+    expected = DictationTarget(721, 134_567_890_123_456_789, 12345, 47891)
     async with TestClient(TestServer(app)) as client:
-        response = await client.post(f"/api/live-mic/{route}", json={**extra, "dictationTarget": target})
-        assert response.status == 202
-        assert "47891" not in await response.text()
-        assert control.stop_target == DictationTarget(721, 134_567_890_123_456_789, 12345, 47891)
+        for route, extra in (
+            ("toggle", {}),
+            ("toggle-post-processing", {}),
+            ("stop-request", {"expectedSessionId": "c" * 32}),
+            ("stop-request", {"pushToTalk": {"gestureId": "cccccccc-cccc-cccc-cccc-cccccccccccc", "revision": 2}}),
+        ):
+            control.stop_target = None
+            response = await client.post(f"/api/live-mic/{route}", json={**extra, "dictationTarget": target})
+            assert response.status == 202, f"{route=} {extra=}"
+            assert "47891" not in await response.text(), f"{route=} {extra=}"
+            assert control.stop_target == expected, f"{route=} {extra=}"
         assert not control.started
 
 

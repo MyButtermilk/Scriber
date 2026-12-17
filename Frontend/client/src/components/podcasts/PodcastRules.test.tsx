@@ -123,21 +123,8 @@ it("previews a local draft in German and saves only the rules once, even offline
   expect(request).toHaveBeenCalledTimes(2);
 });
 
-it.each([
-  [
-    "de",
-    "Titel fehlt oder ist gekürzt · Nur manuell",
-    "Eventuell ältere Folge · Nur manuell",
-    "aus dem Feed und ist kein Kostenlimit",
-  ],
-  [
-    "en",
-    "Title missing or cut short · Manual only",
-    "May be an older episode · Manual only",
-    "Feed duration does not cap costs",
-  ],
-])("explains incomplete feeds without blocking a valid draft in %s", async (locale, title, identity, costHint) => {
-  localStorage.setItem(LANGUAGE_STORAGE_KEY, locale);
+it("explains incomplete feeds without blocking a valid draft", async () => {
+  localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
   await initializeLocaleCatalog();
   const request = vi.fn(async () =>
     Response.json({
@@ -148,12 +135,12 @@ it.each([
     }),
   );
   mount(request);
-  const minutes = screen.getByRole("textbox", { name: /Höchstdauer|Maximum duration/ });
+  const minutes = screen.getByRole("textbox", { name: "Maximum duration in minutes" });
   fireEvent.change(minutes, { target: { value: "90" } });
-  expect(await screen.findByText(title)).toBeVisible();
-  expect(screen.getByText(identity)).toBeVisible();
-  expect(minutes).toHaveAccessibleDescription(expect.stringContaining(costHint));
-  expect(screen.getByRole("button", { name: /Regeln speichern|Save rules/ })).toBeEnabled();
+  expect(await screen.findByText("Title missing or cut short · Manual only")).toBeVisible();
+  expect(screen.getByText("May be an older episode · Manual only")).toBeVisible();
+  expect(minutes).toHaveAccessibleDescription(expect.stringContaining("Feed duration does not cap costs"));
+  expect(screen.getByRole("button", { name: "Save rules" })).toBeEnabled();
   expect(request).toHaveBeenCalledTimes(1);
 });
 

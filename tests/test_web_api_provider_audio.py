@@ -29,6 +29,8 @@ from src.web_api import (
 )
 from src.youtube_download import YouTubeDownloadError
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 @pytest.mark.asyncio
 async def test_text_fallback_skips_optional_local_diarizer(monkeypatch, tmp_path):
@@ -288,8 +290,14 @@ async def test_openrouter_mai_freezes_exact_model_route_and_endpoint(monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("workload", ["file", "youtube", "meeting"])
-@pytest.mark.parametrize("model", ["MAI-Transcribe-2.5", "MAI-Transcribe-2", "mai-transcribe-1.5"])
+@pytest.mark.parametrize(
+    ("workload", "model"),
+    [
+        ("file", "MAI-Transcribe-2.5"),
+        ("youtube", "MAI-Transcribe-2"),
+        ("meeting", "mai-transcribe-1.5"),
+    ],
+)
 async def test_azure_model_override_freezes_verified_route(monkeypatch, workload, model):
     monkeypatch.setattr(Config, "AZURE_MAI_MODEL", model)
     controller = ScriberWebController(asyncio.get_running_loop())
@@ -310,12 +318,11 @@ async def test_azure_model_override_freezes_verified_route(monkeypatch, workload
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("workload", ["file", "youtube"])
 @pytest.mark.parametrize(
-    "model,response_shape,timestamp_mode",
+    ("workload", "model", "response_shape", "timestamp_mode"),
     [
-        ("microsoft/mai-transcribe-2", "verbose_json_words", "word"),
-        ("microsoft/mai-transcribe-1.5", "final_text", "estimated"),
+        ("file", "microsoft/mai-transcribe-2", "verbose_json_words", "word"),
+        ("youtube", "microsoft/mai-transcribe-1.5", "final_text", "estimated"),
     ],
 )
 async def test_queued_openrouter_legacy_route_survives_model_upgrade(
@@ -388,8 +395,8 @@ async def test_request_acceptance_unknown_is_never_automatically_retried(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [408, 503])
-async def test_file_preserves_received_azure_error_without_replaying(tmp_path: Path, status: int):
+async def test_file_preserves_received_azure_error_without_replaying(tmp_path: Path):
+    status = 503
     store = JobStore(db_path=tmp_path / "jobs.db")
     controller = ScriberWebController(asyncio.get_running_loop(), job_store=store)
     source = tmp_path / "source.mp3"

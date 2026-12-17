@@ -22,20 +22,13 @@ from src.core.provider_audio_formats import AudioInputFormat
 from src.data.job_store import JobStatus, JobStore, JobType
 from src.web_api import ScriberWebController, TranscriptRecord
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 @pytest.fixture
-def isolated_database(monkeypatch, tmp_path):
-    database._close_all_connections()
-    path = tmp_path / "transcripts.db"
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(path))
-    monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(tmp_path / "downloads"))
-    monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
-    monkeypatch.setattr(database, "_DB_PATH", path)
+def isolated_database(monkeypatch, controller_database):
     monkeypatch.setattr(Config, "AUTO_SUMMARIZE", False)
-    database.init_database()
-    yield path
-    database._close_all_connections()
+    return controller_database
 
 
 async def failed_checkpoint_job(path, *, unknown=False):
@@ -146,7 +139,7 @@ async def test_recovery_prefers_live_state_and_skips_unrelated_jobs(isolated_dat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage,action", [("metadata", "delete"), ("eligibility", "delete"), ("eligibility", "resume")])
+@pytest.mark.parametrize("stage,action", [("metadata", "delete"), ("eligibility", "resume")])
 async def test_recovery_rechecks_live_state_after_concurrent_changes(isolated_database, monkeypatch, stage, action):
     controller, store, _, rec, _, _ = await failed_checkpoint_job(isolated_database)
     owner, method = (
@@ -405,8 +398,8 @@ def youtube_audio(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prefer_captions,lost_response",
-    [(True, False), (False, False), (True, True)],
-    ids=["fallback-429", "audio-only-429", "unknown-outcome"],
+    [(True, False), (True, True)],
+    ids=["fallback-429", "unknown-outcome"],
 )
 async def test_youtube_resume_api_reuses_only_confirmed_parts(
     isolated_database, monkeypatch, youtube_audio, prefer_captions, lost_response

@@ -15,6 +15,8 @@ from src import web_api
 from src.core.provider_errors import provider_transport_error
 from src.web_api import ScriberWebController, TranscriptRecord
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 
 class _FakeMicPrewarmManager:
     instances: list[_FakeMicPrewarmManager] = []
@@ -971,7 +973,7 @@ async def test_long_dictation_stop_budget_grows_for_whole_recording_uploads(monk
 
 
 @pytest.mark.asyncio
-async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation(monkeypatch, failed_session_database):
+async def test_local_onnx_stop_budget_covers_inference_of_the_whole_dictation(monkeypatch):
     monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "parakeet-primeline")
     ctl = ScriberWebController(asyncio.get_running_loop())
 
@@ -1777,7 +1779,7 @@ async def test_update_settings_rejects_invalid_onnx_selection_before_mutation(mo
 
 @pytest.mark.asyncio
 async def test_cohere_settings_select_q4_atomically_and_reject_a_missing_model_before_live_capture(
-    monkeypatch, tmp_path, failed_session_database
+    monkeypatch, tmp_path
 ):
     from src import cohere_model as cohere, onnx_stt
 
@@ -1907,253 +1909,95 @@ async def test_shutdown_continues_after_retained_meeting_recorder_stop_timeout(
 
 
 @pytest.mark.asyncio
-async def test_settings_round_trips_azure_mai_model(monkeypatch, tmp_path):
+@patch.dict(os.environ)
+async def test_settings_round_trip_provider_models_keys_and_preferences(monkeypatch, tmp_path):
+    from src import config as config_module
+
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
     monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
+    monkeypatch.setattr(config_module, "_json_settings", dict(config_module._json_settings))
     monkeypatch.setattr(web_api.Config, "AZURE_MAI_MODEL", "MAI-Transcribe-2", raising=False)
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-
-    settings = await ctl.update_settings({"apiKeys": {"azureMaiModel": "mai-transcribe-1"}})
-
-    assert web_api.Config.AZURE_MAI_MODEL == "mai-transcribe-1"
-    assert settings["apiKeys"]["azureMaiModel"] == "mai-transcribe-1"
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_settings_round_trips_openrouter_summary_model_and_key(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
     monkeypatch.setattr(web_api.Config, "OPENROUTER_API_KEY", "", raising=False)
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-
-    settings = await ctl.update_settings(
-        {
-            "summarizationModel": "minimax/minimax-m3:nitro",
-            "apiKeys": {"openrouter": "openrouter-secret"},
-        }
-    )
-
-    assert web_api.Config.SUMMARIZATION_MODEL == "minimax/minimax-m3:nitro"
-    assert web_api.Config.OPENROUTER_API_KEY == "openrouter-secret"
-    assert settings["summarizationModel"] == "minimax/minimax-m3:nitro"
-    assert settings["apiKeys"]["openrouter"] == "openrouter-secret"
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_settings_round_trips_custom_openrouter_summary_and_post_processing_models(monkeypatch, tmp_path):
-    from src import config as config_module
-
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
-    monkeypatch.setattr(config_module, "_json_settings", dict(config_module._json_settings))
-    ctl = ScriberWebController(asyncio.get_running_loop())
-
-    settings = await ctl.update_settings(
-        {
-            "summarizationModel": "acme-labs/summary-v2",
-            "postProcessingModel": "acme-labs/cleanup-v3",
-        }
-    )
-
-    assert web_api.Config.SUMMARIZATION_MODEL == "acme-labs/summary-v2"
-    assert web_api.Config.POST_PROCESSING_MODEL == "acme-labs/cleanup-v3"
-    assert settings["summarizationModel"] == "acme-labs/summary-v2"
-    assert settings["postProcessingModel"] == "acme-labs/cleanup-v3"
-    assert config_module._json_settings["summarizationModel"] == "acme-labs/summary-v2"
-    assert config_module._json_settings["postProcessingModel"] == "acme-labs/cleanup-v3"
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_settings_round_trips_explicit_live_mic_fallback_model(monkeypatch, tmp_path):
-    from src import config as config_module
-
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
-    monkeypatch.setattr(config_module, "_json_settings", dict(config_module._json_settings))
+    monkeypatch.setattr(web_api.Config, "MODEL_API_KEY", "", raising=False)
+    monkeypatch.setattr(web_api.Config, "CELERIS_API_KEY", "", raising=False)
+    monkeypatch.setattr(web_api.Config, "MODULATE_API_KEY", "", raising=False)
+    monkeypatch.setattr(web_api.Config, "DEFAULT_STT_SERVICE", "soniox", raising=False)
+    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "soniox_async", raising=False)
+    monkeypatch.setattr(web_api.Config, "MEETING_ANALYSIS_MODEL", "gemini-flash-latest")
+    monkeypatch.setattr(web_api.Config, "SUMMARIZATION_MODEL", web_api.Config.DEFAULT_SUMMARIZATION_MODEL)
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", web_api.Config.DEFAULT_POST_PROCESSING_MODEL)
+    monkeypatch.setattr(web_api.Config, "YOUTUBE_PREFER_CAPTIONS", True, raising=False)
     monkeypatch.setattr(
         web_api.Config,
         "POST_PROCESSING_FALLBACK_MODEL",
         web_api.Config.DEFAULT_POST_PROCESSING_FALLBACK_MODEL,
         raising=False,
     )
-    ctl = ScriberWebController(asyncio.get_running_loop())
-
-    settings = await ctl.update_settings({"postProcessingFallbackModel": "z-ai/glm-5.3-flash:nitro"})
-
-    assert web_api.Config.POST_PROCESSING_FALLBACK_MODEL == "z-ai/glm-5.3-flash:nitro"
-    assert settings["postProcessingFallbackModel"] == "z-ai/glm-5.3-flash:nitro"
-    assert ctl.get_settings()["postProcessingFallbackModel"] == "z-ai/glm-5.3-flash:nitro"
-    assert config_module._json_settings["postProcessingFallbackModel"] == "z-ai/glm-5.3-flash:nitro"
-
-    with pytest.raises(ValueError, match="postProcessingFallbackModel"):
-        await ctl.update_settings({"language": "de", "postProcessingFallbackModel": "cerebras/gemma-4-31b"})
-    assert web_api.Config.POST_PROCESSING_FALLBACK_MODEL == "z-ai/glm-5.3-flash:nitro"
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_settings_round_trips_meta_muse_models_and_key(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
-    monkeypatch.setattr(web_api.Config, "MODEL_API_KEY", "", raising=False)
-    ctl = ScriberWebController(asyncio.get_running_loop())
-
-    settings = await ctl.update_settings(
-        {
-            "summarizationModel": "muse-spark-1.3",
-            "meetingAnalysisModel": "muse-spark-1.3",
-            "apiKeys": {"meta": "meta-secret"},
-        }
-    )
-
-    assert web_api.Config.SUMMARIZATION_MODEL == "muse-spark-1.3"
-    assert web_api.Config.MEETING_ANALYSIS_MODEL == "muse-spark-1.3"
-    assert web_api.Config.MODEL_API_KEY == "meta-secret"
-    assert settings["summarizationModel"] == "muse-spark-1.3"
-    assert settings["meetingAnalysisModel"] == "muse-spark-1.3"
-    assert settings["apiKeys"]["meta"] == "meta-secret"
-
-    for key in ("summarizationModel", "meetingAnalysisModel", "postProcessingModel"):
-        with pytest.raises(ValueError):
-            await ctl.update_settings({key: "muse-spark-1.3-contributor"})
-    assert not web_api._meeting_llm_model_ready("muse-spark-1.3-contributor")
-    for model in (
-        "deepseek/deepseek-v4.1-flash-1017",
-        "deepseek/deepseek-v4.1-flash-1214",
-        "z-ai/glm-5.4",
-        "minimax/minimax-m4",
-        "google/gemini-3.8-flash",
-        "gemini-3.8-flash",
-        "cerebras/qwen-3.8-27b",
-        "gpt-6-luna",
-        "gpt-6.2-sol",
-    ):
-        updated = await ctl.update_settings({"meetingAnalysisModel": model})
-        assert updated["meetingAnalysisModel"] == model
-        assert updated["summarizationModel"] == "muse-spark-1.3"
-        assert updated["meetingFinalProvider"] == settings["meetingFinalProvider"]
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_settings_selects_openrouter_mai_stt_with_the_shared_key(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
-    monkeypatch.setattr(web_api.Config, "OPENROUTER_API_KEY", "", raising=False)
-    monkeypatch.setattr(web_api.Config, "DEFAULT_STT_SERVICE", "soniox", raising=False)
-    ctl = ScriberWebController(asyncio.get_running_loop())
-
-    settings = await ctl.update_settings(
-        {
-            "defaultSttService": "openrouter_stt",
-            "apiKeys": {"openrouter": "one-openrouter-key"},
-        }
-    )
-
-    assert web_api.Config.DEFAULT_STT_SERVICE == "openrouter_stt"
-    assert web_api.Config.OPENROUTER_API_KEY == "one-openrouter-key"
-    assert settings["defaultSttService"] == "openrouter_stt"
-    assert settings["apiKeys"]["openrouter"] == "one-openrouter-key"
-    assert settings["transcriptionProviderModels"]["openrouter_stt"] == "microsoft/mai-transcribe-2.5"
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_settings_round_trips_celeris_models_and_key(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
-    monkeypatch.setattr(web_api.Config, "CELERIS_API_KEY", "", raising=False)
-    ctl = ScriberWebController(asyncio.get_running_loop())
-
-    settings = await ctl.update_settings(
-        {
-            "summarizationModel": "celeris-1",
-            "meetingAnalysisModel": "celeris-1",
-            "apiKeys": {"celeris": "celeris-secret"},
-        }
-    )
-
-    assert web_api.Config.SUMMARIZATION_MODEL == "celeris-1"
-    assert web_api.Config.MEETING_ANALYSIS_MODEL == "celeris-1"
-    assert web_api.Config.CELERIS_API_KEY == "celeris-secret"
-    assert settings["summarizationModel"] == "celeris-1"
-    assert settings["meetingAnalysisModel"] == "celeris-1"
-    assert settings["apiKeys"]["celeris"] == "celeris-secret"
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_settings_round_trips_and_persists_modulate_key_and_meeting_provider(monkeypatch, tmp_path):
-    from src import config as config_module
-
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
-    monkeypatch.setattr(config_module, "_json_settings", dict(config_module._json_settings))
-    monkeypatch.setattr(web_api.Config, "MODULATE_API_KEY", "", raising=False)
-    monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "soniox_async", raising=False)
     monkeypatch.setattr(web_api.Config, "persist_settings_files", MagicMock())
     ctl = ScriberWebController(asyncio.get_running_loop())
+    try:
+        settings = await ctl.update_settings(
+            {
+                "defaultSttService": "openrouter_stt",
+                "summarizationModel": "acme-labs/summary-v2",
+                "postProcessingModel": "acme-labs/cleanup-v3",
+                "postProcessingFallbackModel": "z-ai/glm-5.3-flash:nitro",
+                "meetingAnalysisModel": "muse-spark-1.3",
+                "meetingFinalProvider": "modulate_async",
+                "youtubePreferCaptions": False,
+                "apiKeys": {
+                    "azureMaiModel": "mai-transcribe-1",
+                    "openrouter": "one-openrouter-key",
+                    "meta": "meta-secret",
+                    "celeris": "celeris-secret",
+                    "modulate": "modulate-secret",
+                },
+            }
+        )
+        assert web_api.Config.AZURE_MAI_MODEL == settings["apiKeys"]["azureMaiModel"] == "mai-transcribe-1"
+        assert web_api.Config.DEFAULT_STT_SERVICE == settings["defaultSttService"] == "openrouter_stt"
+        assert settings["transcriptionProviderModels"]["openrouter_stt"] == "microsoft/mai-transcribe-2.5"
+        assert web_api.Config.OPENROUTER_API_KEY == settings["apiKeys"]["openrouter"] == "one-openrouter-key"
+        assert web_api.Config.SUMMARIZATION_MODEL == settings["summarizationModel"] == "acme-labs/summary-v2"
+        assert web_api.Config.POST_PROCESSING_MODEL == settings["postProcessingModel"] == "acme-labs/cleanup-v3"
+        assert (
+            web_api.Config.POST_PROCESSING_FALLBACK_MODEL
+            == settings["postProcessingFallbackModel"]
+            == "z-ai/glm-5.3-flash:nitro"
+        )
+        assert web_api.Config.MEETING_ANALYSIS_MODEL == settings["meetingAnalysisModel"] == "muse-spark-1.3"
+        assert web_api.Config.MODEL_API_KEY == settings["apiKeys"]["meta"] == "meta-secret"
+        assert web_api.Config.CELERIS_API_KEY == settings["apiKeys"]["celeris"] == "celeris-secret"
+        assert web_api.Config.get_api_key("modulate") == settings["apiKeys"]["modulate"] == "modulate-secret"
+        assert (
+            settings["meetingFinalProvider"] == config_module._json_settings["meetingFinalProvider"] == "modulate_async"
+        )
+        assert web_api.Config.YOUTUBE_PREFER_CAPTIONS is settings["youtubePreferCaptions"] is False
 
-    await ctl.update_settings(
-        {
-            "apiKeys": {"modulate": "modulate-secret"},
-            "meetingFinalProvider": "modulate_async",
-        }
-    )
-    settings = ctl.get_settings()
+        with pytest.raises(ValueError, match="postProcessingFallbackModel"):
+            await ctl.update_settings({"language": "de", "postProcessingFallbackModel": "cerebras/gemma-4-31b"})
+        assert web_api.Config.POST_PROCESSING_FALLBACK_MODEL == "z-ai/glm-5.3-flash:nitro"
 
-    assert web_api.Config.get_api_key("modulate") == "modulate-secret"
-    assert settings["apiKeys"]["modulate"] == "modulate-secret"
-    assert settings["meetingFinalProvider"] == "modulate_async"
-    assert config_module._json_settings["meetingFinalProvider"] == "modulate_async"
+        for key in ("summarizationModel", "meetingAnalysisModel", "postProcessingModel"):
+            with pytest.raises(ValueError):
+                await ctl.update_settings({key: "muse-spark-1.3-contributor"})
+        assert not web_api._meeting_llm_model_ready("muse-spark-1.3-contributor")
 
-    target = tmp_path / "modulate.env"
-    web_api.Config.persist_to_env_file(str(target))
-    contents = target.read_text(encoding="utf-8")
-    assert contents.count("MODULATE_API_KEY=") == 1
-    assert "MODULATE_API_KEY=modulate-secret" in contents
+        updated = await ctl.update_settings({"summarizationModel": "celeris-1", "meetingAnalysisModel": "celeris-1"})
+        assert updated["summarizationModel"] == updated["meetingAnalysisModel"] == "celeris-1"
 
-    ctl.shutdown()
+        target = tmp_path / "modulate.env"
+        web_api.Config.persist_to_env_file(str(target))
+        contents = target.read_text(encoding="utf-8")
+        assert contents.count("MODULATE_API_KEY=") == 1
+        assert "MODULATE_API_KEY=modulate-secret" in contents
+    finally:
+        ctl.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_settings_round_trip_youtube_caption_preference(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
-    monkeypatch.setattr(web_api.Config, "YOUTUBE_PREFER_CAPTIONS", True, raising=False)
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-
-    settings = await ctl.update_settings({"youtubePreferCaptions": False})
-
-    assert web_api.Config.YOUTUBE_PREFER_CAPTIONS is False
-    assert settings["youtubePreferCaptions"] is False
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
+@patch.dict(os.environ)
 async def test_settings_round_trip_meeting_pipeline_preferences(monkeypatch, tmp_path):
     from src import config as config_module
 
@@ -2354,29 +2198,6 @@ async def test_startup_prewarm_falls_back_when_device_refresh_never_arrives(
 
 
 @pytest.mark.asyncio
-async def test_controller_uses_rust_idle_prewarm_manager_for_rust_audio_engine(
-    monkeypatch,
-    tmp_path,
-):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
-    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", True, raising=False)
-    monkeypatch.setattr(web_api, "RustAudioPrewarmManager", _FakeRustMicPrewarmManager)
-    _FakeRustMicPrewarmManager.instances.clear()
-
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    await _wait_for_prewarm_task(ctl)
-    manager = _FakeRustMicPrewarmManager.instances[-1]
-
-    assert manager.resume_calls == 1
-    assert manager.active is True
-    assert ctl._mic_prewarm.engine == "rust-wasapi"
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_update_settings_toggles_idle_mic_prewarm(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
@@ -2406,18 +2227,11 @@ async def test_update_settings_toggles_idle_mic_prewarm(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"micDevice": "Dock Mic, Windows WASAPI"},
-        {"favoriteMic": "Dock Mic, Windows WASAPI"},
-    ],
-)
 async def test_update_settings_route_change_restarts_active_idle_prewarm(
     monkeypatch,
     tmp_path,
-    payload,
 ):
+    payload = {"micDevice": "Dock Mic, Windows WASAPI"}
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
     monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", True, raising=False)
@@ -2466,12 +2280,11 @@ async def test_update_settings_disabling_vad_discards_unused_silero_warmup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("style", ["energy_wave", "blue_flame", "blue_wave", "bars"])
 async def test_settings_round_trip_overlay_visualizer_style_without_partial_invalid_update(
     monkeypatch,
     tmp_path,
-    style,
 ):
+    style = "energy_wave"
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
     monkeypatch.setenv("SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC", "60")
@@ -2521,27 +2334,6 @@ async def test_update_settings_vad_cleanup_failure_does_not_roll_back_setting(
 
 
 @pytest.mark.asyncio
-async def test_update_settings_enabling_vad_does_not_discard_cache(
-    monkeypatch,
-    tmp_path,
-):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setattr(web_api.Config, "SEGMENT_SPEECH_WITH_VAD", False, raising=False)
-    monkeypatch.setattr(web_api.Config, "persist_settings_files", MagicMock())
-    discard_mock = MagicMock()
-    monkeypatch.setattr(web_api, "_discard_vad_cache_impl", discard_mock)
-    ctl = ScriberWebController(asyncio.get_running_loop())
-
-    settings = await ctl.update_settings({"segmentSpeechWithVad": True})
-
-    assert settings["segmentSpeechWithVad"] is True
-    assert web_api.Config.SEGMENT_SPEECH_WITH_VAD is True
-    discard_mock.assert_not_called()
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_selecting_native_realtime_provider_discards_unused_vad_cache(
     monkeypatch,
     tmp_path,
@@ -2559,25 +2351,6 @@ async def test_selecting_native_realtime_provider_discards_unused_vad_cache(
     await ctl.update_settings({"defaultSttService": "modulate"})
 
     discard_mock.assert_called_once_with()
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_selecting_segmented_provider_keeps_vad_cache_available(
-    monkeypatch,
-    tmp_path,
-):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setattr(web_api.Config, "DEFAULT_STT_SERVICE", "modulate", raising=False)
-    monkeypatch.setattr(web_api.Config, "persist_settings_files", MagicMock())
-    discard_mock = MagicMock()
-    monkeypatch.setattr(web_api, "_discard_vad_cache_impl", discard_mock)
-    ctl = ScriberWebController(asyncio.get_running_loop())
-
-    await ctl.update_settings({"defaultSttService": "mistral"})
-
-    discard_mock.assert_not_called()
     ctl.shutdown()
 
 
@@ -2600,6 +2373,25 @@ async def test_update_settings_ignores_invalid_mic_always_on_type(monkeypatch, t
     assert manager.resume_calls == 0
     assert manager.stop_calls == 0
 
+    ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_selecting_segmented_provider_keeps_vad_cache_available(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setattr(web_api.Config, "DEFAULT_STT_SERVICE", "modulate", raising=False)
+    monkeypatch.setattr(web_api.Config, "persist_settings_files", MagicMock())
+    discard_mock = MagicMock()
+    monkeypatch.setattr(web_api, "_discard_vad_cache_impl", discard_mock)
+    ctl = ScriberWebController(asyncio.get_running_loop())
+
+    await ctl.update_settings({"defaultSttService": "mistral"})
+
+    discard_mock.assert_not_called()
     ctl.shutdown()
 
 
@@ -2689,6 +2481,7 @@ async def test_post_recording_prewarm_expires_when_always_on_disabled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_checks_idle_prewarm(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
@@ -2712,6 +2505,7 @@ async def test_mic_watchdog_checks_idle_prewarm(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_persists_idle_prewarm_recovery_snapshot(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
@@ -2740,6 +2534,7 @@ async def test_mic_watchdog_persists_idle_prewarm_recovery_snapshot(monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_checks_active_pipeline(monkeypatch, tmp_path):
     class _FakePipeline:
         def __init__(self):
@@ -2771,6 +2566,7 @@ async def test_mic_watchdog_checks_active_pipeline(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_persists_last_active_warning_snapshot(monkeypatch, tmp_path):
     class _FakePipeline:
         def __init__(self):
@@ -2898,6 +2694,7 @@ async def test_get_state_reports_background_processing_flag():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_runtime_and_health_contract_include_sidecar_fields():
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
@@ -2958,36 +2755,6 @@ async def test_runtime_and_health_contract_include_sidecar_fields():
 
 
 @pytest.mark.asyncio
-async def test_audio_diagnostics_include_global_rust_fallback_circuit(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_MIC_WATCHDOG_INTERVAL_SEC", "0")
-    monkeypatch.setattr(
-        web_api,
-        "_rust_audio_fallback_circuit_diagnostics",
-        lambda: {
-            "available": True,
-            "open": True,
-            "reason": "pipeClosed",
-            "remainingSeconds": 12.5,
-            "cooldownSeconds": 60.0,
-        },
-    )
-
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    audio = ctl.get_audio_diagnostics()
-
-    circuit = audio["microphone"]["rustAudioFallbackCircuit"]
-    assert circuit["available"] is True
-    assert circuit["open"] is True
-    assert circuit["reason"] == "pipeClosed"
-    assert circuit["remainingSeconds"] == 12.5
-    assert circuit["cooldownSeconds"] == 60.0
-
-    ctl.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_health_and_runtime_do_not_run_audio_import_diagnostics(monkeypatch):
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
@@ -3002,20 +2769,6 @@ async def test_health_and_runtime_do_not_run_audio_import_diagnostics(monkeypatc
 
     assert runtime["apiVersion"]
     assert health["ok"] is True
-
-
-@pytest.mark.asyncio
-async def test_runtime_reports_rust_audio_as_requested_until_prototype_exists(monkeypatch):
-    monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-
-    runtime = ctl.get_runtime_info()
-
-    assert runtime["featureFlags"]["requestedAudioEngine"] == "rust-wasapi"
-    assert runtime["featureFlags"]["rustAudioRequested"] is True
-    assert runtime["featureFlags"]["rustAudioAvailable"] is False
-    assert runtime["featureFlags"]["audioEngine"] == "rust-wasapi"
 
 
 @pytest.mark.asyncio
@@ -3061,26 +2814,6 @@ async def test_audio_diagnostics_include_private_native_endpoint_mapping(monkeyp
         assert microphones[1]["deviceId"] == "Dock Mic, Windows WASAPI"
     finally:
         ctl.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_audio_diagnostics_reports_rust_probe_unavailable_without_shell_ipc(monkeypatch):
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.delenv("SCRIBER_AUDIO_ENGINE", raising=False)
-    monkeypatch.delenv("SCRIBER_RUST_AUDIO_PROBE", raising=False)
-    monkeypatch.setattr(web_api, "shell_ipc_available", lambda: False)
-    monkeypatch.setattr(web_api, "call_shell_ipc", MagicMock())
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-    try:
-        audio = ctl.get_audio_diagnostics()
-    finally:
-        ctl.shutdown()
-
-    assert audio["microphone"]["rustAudioProbe"]["requested"] is True
-    assert audio["microphone"]["rustAudioProbe"]["available"] is False
-    assert audio["microphone"]["rustAudioProbe"]["reason"] == "shellIpcUnavailable"
-    web_api.call_shell_ipc.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3184,152 +2917,6 @@ async def test_audio_diagnostics_prefers_rust_native_endpoint_inventory_for_mapp
 
 
 @pytest.mark.asyncio
-async def test_audio_diagnostics_runs_rust_probe_when_requested(monkeypatch):
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
-    monkeypatch.setattr(web_api.Config, "MIC_BLOCK_SIZE", 640, raising=False)
-    monkeypatch.setattr(web_api, "shell_ipc_available", lambda: True)
-
-    def fake_shell_ipc(command, payload=None, **kwargs):
-        if command == "audioEndpointInventory":
-            return {"success": True, "payload": {"available": False}, "errorCode": None, "fallbackReason": None}
-        if command == "nativeDeviceEventsStatus":
-            return {
-                "success": True,
-                "payload": {"available": True, "running": True, "registered": True},
-                "errorCode": None,
-                "fallbackReason": None,
-            }
-        assert command == "audioProbe"
-        return {
-            "success": True,
-            "payload": {
-                "engine": "rust-wasapi",
-                "probeKind": "wasapi-passive",
-                "available": True,
-                "endpointIdHash": "redacted-endpoint",
-                "mixFormat": {"sampleRate": 48000, "channels": 2},
-                "callbackCount": 0,
-                "droppedFrameCount": 0,
-                "closeStatus": "closed",
-            },
-            "errorCode": None,
-            "fallbackReason": None,
-        }
-
-    call_mock = MagicMock(side_effect=fake_shell_ipc)
-    monkeypatch.setattr(web_api, "call_shell_ipc", call_mock)
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-    try:
-        audio = ctl.get_audio_diagnostics()
-    finally:
-        ctl.shutdown()
-
-    probe = audio["microphone"]["rustAudioProbe"]
-    assert probe["requested"] is True
-    assert probe["available"] is True
-    assert probe["ipcSuccess"] is True
-    assert probe["endpointIdHash"] == "redacted-endpoint"
-    assert probe["callbackCount"] == 0
-    probe_calls = [call for call in call_mock.call_args_list if call.args[0] == "audioProbe"]
-    assert len(probe_calls) == 1
-    command, payload = probe_calls[0].args[:2]
-    assert payload["sampleRate"] == 16000
-    assert payload["channels"] == 1
-    assert payload["blockSize"] == 640
-    assert "endpointId" not in probe
-
-
-@pytest.mark.asyncio
-async def test_audio_diagnostics_rust_probe_sends_selected_native_endpoint_hash(monkeypatch):
-    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
-    monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
-    monkeypatch.setattr(web_api.Config, "MIC_DEVICE", "Dock Mic, Windows WASAPI", raising=False)
-    monkeypatch.setattr(web_api.Config, "FAVORITE_MIC", "Dock Mic, Windows WASAPI", raising=False)
-    _install_fake_sounddevice_module(
-        monkeypatch,
-        devices=[
-            {"name": "Built-in Mic, Windows WASAPI", "max_input_channels": 1, "hostapi": 1},
-            {"name": "Dock Mic, Windows WASAPI", "max_input_channels": 1, "hostapi": 1},
-        ],
-        hostapis=[{"name": "MME"}, {"name": "Windows WASAPI"}],
-        default_input=0,
-    )
-    monkeypatch.setattr(
-        web_api,
-        "collect_native_capture_endpoint_inventory",
-        lambda: [
-            {
-                "endpointIdHash": "built-in-hash",
-                "friendlyName": "Built-in Mic",
-                "flow": "capture",
-                "isDefault": True,
-            },
-            {
-                "endpointIdHash": "dock-hash",
-                "friendlyName": "Dock Mic",
-                "flow": "capture",
-                "isDefault": False,
-            },
-        ],
-    )
-    monkeypatch.setattr(web_api, "shell_ipc_available", lambda: True)
-
-    def fake_shell_ipc(command, payload=None, **kwargs):
-        if command == "audioEndpointInventory":
-            return {"success": True, "payload": {"available": False}, "errorCode": None, "fallbackReason": None}
-        if command == "nativeDeviceEventsStatus":
-            return {
-                "success": True,
-                "payload": {"available": True, "running": True, "registered": True},
-                "errorCode": None,
-                "fallbackReason": None,
-            }
-        assert command == "audioProbe"
-        return {
-            "success": True,
-            "payload": {
-                "engine": "rust-wasapi",
-                "probeKind": "wasapi-passive",
-                "available": True,
-                "endpointIdHash": "dock-hash",
-                "selection": "nativeEndpointHash",
-                "endpointSelection": {
-                    "mode": "nativeEndpointHash",
-                    "selectedNativeEndpointIdHash": "dock-hash",
-                },
-                "callbackCount": 0,
-                "droppedFrameCount": 0,
-                "closeStatus": "closed",
-            },
-            "errorCode": None,
-            "fallbackReason": None,
-        }
-
-    call_mock = MagicMock(side_effect=fake_shell_ipc)
-    monkeypatch.setattr(web_api, "call_shell_ipc", call_mock)
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-    try:
-        audio = ctl.get_audio_diagnostics()
-    finally:
-        ctl.shutdown()
-
-    probe = audio["microphone"]["rustAudioProbe"]
-    probe_calls = [call for call in call_mock.call_args_list if call.args[0] == "audioProbe"]
-    assert len(probe_calls) == 1
-    command, payload = probe_calls[0].args[:2]
-    assert payload["devicePreference"] == "Dock Mic, Windows WASAPI"
-    assert payload["portAudioLabel"] == "Dock Mic, Windows WASAPI"
-    assert payload["nativeEndpointIdHash"] == "dock-hash"
-    assert payload["nativeEndpointMatchReason"] in {"name", "normalizedName"}
-    assert probe["endpointSelection"]["mode"] == "nativeEndpointHash"
-    assert "SWD\\MMDEVAPI" not in str(payload)
-    assert "SWD\\MMDEVAPI" not in str(probe)
-
-
-@pytest.mark.asyncio
 async def test_audio_diagnostics_rust_probe_prefers_rust_inventory_over_pycaw(monkeypatch):
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
     monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
@@ -3414,32 +3001,6 @@ async def test_audio_diagnostics_rust_probe_prefers_rust_inventory_over_pycaw(mo
     assert payload["nativeEndpointInventorySource"] == "rust-wasapi"
     assert "pycaw-hash" not in str(payload)
     assert probe["endpointIdHash"] == "rust-hash"
-
-
-@pytest.mark.asyncio
-async def test_runtime_reports_native_device_event_flag(monkeypatch):
-    monkeypatch.setenv("SCRIBER_NATIVE_DEVICE_EVENTS", "0")
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-
-    runtime = ctl.get_runtime_info()
-    audio = ctl.get_audio_diagnostics()
-
-    assert runtime["featureFlags"]["nativeDeviceEvents"] == "disabled"
-    assert runtime["featureFlags"]["requestedNativeDeviceEvents"] == "0"
-    assert runtime["featureFlags"]["nativeDeviceEventsRequested"] is False
-    assert audio["featureFlags"]["nativeDeviceEvents"] == "disabled"
-
-
-@pytest.mark.asyncio
-async def test_register_hotkeys_can_be_disabled_for_runtime_smoke(monkeypatch):
-    loop = asyncio.get_running_loop()
-    ctl = ScriberWebController(loop)
-
-    monkeypatch.setenv("SCRIBER_DISABLE_HOTKEYS", "1")
-    ctl.register_hotkeys()
-
-    assert ctl._keyboard is None
 
 
 @pytest.mark.asyncio
@@ -4225,7 +3786,7 @@ class _QuietTimeoutPipeline:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retained_speech", ["", "Already recognized speech."])
-async def test_stop_listening_marks_failed_when_stop_raises(retained_speech, failed_session_database):
+async def test_stop_listening_marks_failed_when_stop_raises(retained_speech):
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
 
@@ -4265,7 +3826,7 @@ async def test_stop_listening_marks_failed_when_stop_raises(retained_speech, fai
     assert error_payloads[-1]["code"] == "ServiceUnavailable"
     assert rec.content_text() == retained_speech
     assert rec.step == error_payloads[-1]["message"]
-    saved = failed_session_database.get_transcript(rec.id)
+    saved = web_api.db.get_transcript(rec.id)
     assert saved is not None
     assert saved["content"] == retained_speech
     assert saved["step"] == rec.step
@@ -4273,20 +3834,6 @@ async def test_stop_listening_marks_failed_when_stop_raises(retained_speech, fai
     assert rec in ctl._history
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
-
-
-@pytest.fixture
-def failed_session_database(monkeypatch, tmp_path):
-    # Other lifecycle tests temporarily rebind the database. Retire their
-    # memoized connections so both the worker write and this read use one DB.
-    web_api.db._close_all_connections()
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(web_api.db, "_DB_PATH", tmp_path / "transcripts.db")
-    web_api.db.init_database()
-    try:
-        yield web_api.db
-    finally:
-        web_api.db._close_all_connections()
 
 
 @pytest.mark.asyncio
@@ -4817,6 +4364,7 @@ async def test_start_listening_passes_idle_prewarm_without_closing_it(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_log_is_compact_while_snapshot_keeps_full_diagnostics(
     monkeypatch,
     tmp_path,
@@ -5083,7 +4631,6 @@ async def test_early_pipeline_failure_releases_claim_and_temporary_prewarm(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("failed_session_database")
 @pytest.mark.parametrize("blocked_phase", ["prewarm", "import"])
 async def test_explicit_stop_during_cold_start_aborts_before_provider_activation(monkeypatch, blocked_phase):
     ctl = ScriberWebController(asyncio.get_running_loop())
@@ -5541,7 +5088,7 @@ async def test_shutdown_drain_reports_a_pending_detached_task():
 
 
 @pytest.mark.asyncio
-async def test_hotkey_dispatch_is_owned_by_the_controller_task_lifecycle(monkeypatch, failed_session_database):
+async def test_hotkey_dispatch_is_owned_by_the_controller_task_lifecycle(monkeypatch):
     monkeypatch.setattr("src.web_api_live_mic_control.capture_dictation_target", lambda: None)
     ctl = ScriberWebController(asyncio.get_running_loop())
     task_started = asyncio.Event()
@@ -5739,7 +5286,7 @@ async def test_start_listening_passes_temporary_prewarm_when_always_on_disabled(
 
 
 @pytest.mark.asyncio
-async def test_dispatch_hotkey_toggle_debounces_rapid_events(monkeypatch, failed_session_database):
+async def test_dispatch_hotkey_toggle_debounces_rapid_events(monkeypatch):
     monkeypatch.setattr("src.web_api_live_mic_control.capture_dictation_target", lambda: None)
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)

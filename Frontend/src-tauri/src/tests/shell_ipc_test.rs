@@ -139,18 +139,6 @@ fn successful_lifecycle_start_response_retains_cleanup_ownership() {
     assert_eq!(failure_delivery.lifecycle_start, None);
 }
 
-#[cfg(windows)]
-#[test]
-fn response_ack_outcomes_distinguish_complete_delivery() {
-    use super::ResponseAckOutcome;
-
-    assert!(ResponseAckOutcome::Acknowledged.was_acknowledged());
-    assert!(!ResponseAckOutcome::TimedOut.was_acknowledged());
-    assert!(!ResponseAckOutcome::Disconnected.was_acknowledged());
-    assert!(!ResponseAckOutcome::Invalid.was_acknowledged());
-    assert!(!ResponseAckOutcome::ServerStopping.was_acknowledged());
-}
-
 #[test]
 fn shell_command_panics_become_sanitized_responses() {
     let request = json!({

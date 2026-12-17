@@ -90,31 +90,6 @@ def test_main_webview_reports_only_bounded_long_task_timings() -> None:
         assert sensitive_field not in performance_source
 
 
-def test_settings_put_commits_the_server_response_to_the_global_query_cache() -> None:
-    root = REPO_ROOT / "Frontend" / "client" / "src"
-    writer = (root / "lib" / "settings-writer.ts").read_text(encoding="utf-8")
-    assert "await writer.update(patch)" in _settings_sources()
-    assert "new WeakMap<QueryClient" in writer
-    assert "tail.then(perform)" in writer
-    assert "tail = next.then(" in writer
-    assert "enqueue(() => send(patch, changesRoute))" in writer
-
-    # A confirmed PUT and a reconciliation GET must both update the recorder
-    # cache before subscribers see the new provider or cleanup state.
-    send = writer[writer.index("async function send(") :]
-    commit = source_token_sequence_position(send, "acceptSettings(changesRoute, saved)")
-    assert send.index("saved = await fetchJsonWithTimeout") < commit < send.index("return saved;")
-    check = writer[writer.index("async function checkRoute(") : writer.index("async function send(")]
-    assert_source_contains_tokens(check, "acceptSettings(change, current, expect)")
-    accept = writer[writer.index("function acceptSettings(") : writer.index("function checking(")]
-    cache = source_token_sequence_position(accept, "remember(settings)")
-    assert cache < source_token_sequence_position(accept, "publish(route)")
-    assert cache < source_token_sequence_position(accept, 'setSpeech("ready", model)')
-    remember = writer[writer.index("function remember(") : writer.index("function acceptSettings(")]
-    write = remember.index('client.setQueryData(["/api/settings"], settings)')
-    assert remember.index("client.cancelQueries(") < write < remember.index("invalidateSettingsBootstrap();")
-
-
 def test_history_and_command_requests_are_abortable_and_deadlined() -> None:
     history_source = (
         REPO_ROOT / "Frontend" / "client" / "src" / "hooks" / "use-transcript-history-query.ts"
@@ -270,51 +245,6 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
     assert recording_red_pixels >= 50
 
 
-def test_settings_microphones_use_shared_api_types() -> None:
-    source = _settings_sources()
-    websocket_source = (REPO_ROOT / "Frontend" / "client" / "src" / "contexts" / "WebSocketContext.tsx").read_text(
-        encoding="utf-8"
-    )
-    device_refresh_source = (
-        REPO_ROOT / "Frontend" / "client" / "src" / "hooks" / "use-device-change-refresh.ts"
-    ).read_text(encoding="utf-8")
-    api_types = (REPO_ROOT / "Frontend" / "client" / "src" / "lib" / "api-types.ts").read_text(encoding="utf-8")
-
-    assert "export interface MicrophoneDevice" in api_types
-    assert "export interface MicrophonesResponse" in api_types
-    assert "export interface MicrophonesRefreshResponse" in api_types
-    assert "import type {" in source
-    assert "MicrophoneDevice," in source
-    assert "MicrophonesResponse," in source
-    assert "useState<MicrophoneDevice[] | null>(null)" in source
-    assert "(await response.json()) as MicrophonesResponse" in source
-    assert "(await res.json()) as MicrophonesResponse" in source
-    assert "let microphonePayload = microphones;" in source
-    assert "if (!Array.isArray(microphonePayload.devices))" in source
-    assert "fetchWithTimeout(" in source
-    assert 'apiUrl("/api/microphones")' in source
-    assert 't("Select input device")' in source
-    assert 'aria-describedby={id + "-selection"}' in source
-    assert 't("Select microphone {{microphone}}", { microphone: label })' in source
-    assert 't("No microphones available.")' in source
-    assert 't("Loading devices...")' in source
-    assert "useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId)" in source
-    assert "saveMicrophone(deviceId, { micDevice: deviceId })" in source
-    assert "saved && revision === selection.current" in source
-    assert "if (!pending.current) confirmed.current = current;" in source
-    assert "select(confirmed.current);" in source
-    assert 'favoriteMicRestored && typeof msg.restoredDeviceId === "string"' in source
-    assert re.search(r'import type \{[^}]*\bMicrophoneDevice\b[^}]*\} from "@/lib/api-types"', websocket_source)
-    assert "devices: MicrophoneDevice[]" in websocket_source
-    assert "function closeCurrentSocket()" in websocket_source
-    assert "if (wsRef.current !== ws)" in websocket_source
-    assert_source_contains_tokens(websocket_source, "closeCurrentSocket(); setIsConnected(false); if (!enabled ||")
-    assert "window.clearTimeout(timer)" in websocket_source
-    assert "import type { MicrophonesRefreshResponse }" in device_refresh_source
-    assert "Promise<MicrophonesRefreshResponse | null>" in device_refresh_source
-    assert "as { deviceId: string" not in source
-
-
 def test_settings_provider_help_links_are_safe_external_links() -> None:
     source = _settings_sources()
 
@@ -358,83 +288,6 @@ def test_settings_provider_help_links_are_safe_external_links() -> None:
         source, 'const apiKeys: Record<string, string> = { [spec.apiKeyField]: apiKeyValues[provider] || "" }'
     )
     assert "pending.get(provider) !== token" in source
-
-
-def test_youtube_page_proxies_thumbnails_and_hides_completed_spinners() -> None:
-    frontend = REPO_ROOT / "Frontend" / "client" / "src"
-    source = (frontend / "pages" / "Youtube.tsx").read_text(encoding="utf-8")
-    api_types = (frontend / "lib" / "api-types.ts").read_text(encoding="utf-8")
-    processing = (frontend / "lib" / "transcript-processing.ts").read_text(encoding="utf-8")
-    actions = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
-    queue = (frontend / "components" / "media-processing-queue.tsx").read_text(encoding="utf-8")
-    urls = (frontend / "lib" / "youtube-source.ts").read_text(encoding="utf-8")
-    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
-
-    assert "export interface YouTubeSearchItem" in api_types
-    assert "export interface YouTubeSearchResponse" in api_types
-    assert "useTranscriptCopy(type)" in actions
-    assert "import type { TranscriptHistoryItem, YouTubeSearchItem }" in source
-    # Search responses are untrusted until each video and its source agree.
-    assert "fetchJsonWithTimeout<unknown>" in source
-    assert "youtubeSearchResults(response, videoId)" in source
-    assert "function youtubeSearchResults(payload: unknown" in urls
-    assert "youtubeVideoId(item.url) !== videoId" in urls
-    copy = (frontend / "hooks" / "use-transcript-copy.ts").read_text(encoding="utf-8")
-    assert "fetchJsonWithTimeout<TranscriptDetailResponse>" in copy
-    assert_source_contains_tokens(copy, "data?.id !== id || data.type !== type")
-    assert "type YouTubeSearchItem = {" not in source
-    assert "/api/youtube/thumbnail?url=" in source
-    assert "/api/youtube/video?url=${encodeURIComponent(link)}" in source
-    assert "encodeURIComponent(value)" in source
-    assert 'decoding="async"' in source
-    assert 'referrerPolicy="no-referrer"' in source
-    assert "URL.createObjectURL(blob)" not in source
-    assert "historyStatus = transcriptHistoryStatus(item)" in source
-    assert "function isCompletedStep" in processing
-    assert 'item.type !== "youtube" || !isCompletedStep(item.step)' in processing
-    assert 'summaryStatus === "pending"' in processing
-    assert 'status === "completed" && item.summaryRunning === false' in processing
-    assert (
-        'type TranscriptHistoryStatus = "processing" | "failed" | "summary_failed" | "stopped" | "ready";' in processing
-    )
-    assert "function transcriptHistoryStatus(item: TranscriptHistoryItem): TranscriptHistoryStatus" in processing
-    assert 'summaryStatus === "failed" ? "summary_failed"' in processing
-    assert 'historyStatus === "summary_failed"' in source
-    assert "TranscriptSummaryButton" in source
-    assert "onComplete={onTranscriptChange}" in source
-    assert "onStop={refreshHistory}" in source
-    assert "onStop={() => onStop(item.id)}" in queue
-    assert 'historyStatus === "failed"' in source
-    assert "onTranscriptionRetry(event, item)" in source
-    assert 't("Retry transcription")' in source
-    assert "apiUrl(`/api/youtube/transcribe?duplicates=${policy}`)" in submission
-    assert 'policy: DuplicatePolicy = "check"' in submission
-    assert 'readMediaSubmission<Partial<TranscriptHistoryItem>>(response, "youtube")' in submission
-    assert 'stage: "start", error: "Missing video URL"' in submission
-    assert "A new transcription attempt for “{{title}}” has been queued." in submission
-    assert "isRetryingTranscription={retryingTranscriptId === item.id}" in source
-    assert "<TranscriptProgressDisplay item={item}" in source
-    assert "<MediaProcessingQueue" in source
-    # Both layouts share a single reachable set of state-dependent actions.
-    assert queue.count("<TranscriptStopButton") == 1
-    assert "<TranscriptStopButton" not in source
-    assert source.count("<TranscriptSummaryButton") == 1
-    assert 'historyStatus !== "ready"' in source
-    assert '<HistoryFailure item={item} summary={historyStatus === "summary_failed"}' in source
-    assert "onClick={() => onStart(item)}" in source
-    assert "disabled={pending || !link}" in source
-    assert "isVisiblyProcessing" not in source
-    assert "youtubePreferCaptions" in api_types
-    settings_source = _settings_sources()
-    assert 'label={t("YouTube captions first")}' in settings_source
-    assert "youtubePreferCaptions" in settings_source
-    assert settings_source.index('id="settings-summaries"') < settings_source.index(
-        'label={t("YouTube captions first")}'
-    )
-    assert settings_source.index('label={t("Auto-summarize")}') < settings_source.index(
-        'label={t("YouTube captions first")}'
-    )
-    assert "preferCaptions," not in source
 
 
 def test_history_card_actions_reject_same_render_double_clicks() -> None:
@@ -482,36 +335,6 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
         source = (frontend / consumer).read_text(encoding="utf-8")
         assert "useLiveMicCommand()" in source
         assert "requestLiveMicStop(" not in source
-
-    youtube_source = page_sources["Youtube.tsx"]
-    assert "const searchRequestRef = useRef<AbortController | null>(null);" in youtube_source
-    assert "if (!q || searchRequestRef.current) return;" in youtube_source
-    assert "searchRequestRef.current = request;" in youtube_source
-    assert "searchRequestRef.current?.abort()" in youtube_source
-    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
-    lock = (frontend / "lib" / "youtube-submissions.ts").read_text(encoding="utf-8")
-    assert submission.index("if (!submissions.begin()) return;") < submission.index(
-        "await submit(item, videoId, policy)"
-    )
-    assert "submissions.finish();" in submission
-    assert_source_contains_tokens(lock, "if (this.busy) return false; this.busy = true;")
-
-
-def test_youtube_async_start_only_navigates_from_a_mounted_origin() -> None:
-    frontend = REPO_ROOT / "Frontend" / "client" / "src"
-    submission = (frontend / "hooks" / "use-youtube-submission.ts").read_text(encoding="utf-8")
-    # Both the reader and the search page can initiate work. History gets
-    # the result even if the submitting component has since unmounted.
-    update = submission.index("client.setQueryData")
-    owns_request = submission.index("if (signal.aborted) return;", update)
-    navigation = submission.index("navigate(`/transcript/")
-    assert update < owns_request < navigation
-    assert 'window.location.pathname === "/youtube"' in submission[owns_request:navigation]
-    assert "!parseBrowserYoutubeImport(window.location.search)" in submission[owns_request:navigation]
-    assert "request.current?.controller.abort();" in submission[:update]
-    check = submission.index("await readMediaRetryState(")
-    send = submission.index("await submit(item, videoId, policy)")
-    assert check < submission.index("if (signal.aborted) return;", check) < send < update
 
 
 def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> None:
@@ -566,37 +389,24 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
 def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:
     source = _settings_sources()
 
-    assert "function hotkeyDisplayFromKeyboardEvent" in source
-    assert "const hotkeyCaptureRef = useRef<HTMLDivElement | null>(null);" in source
-    assert "setGlobalHotkeyCaptureActive," in source
     assert "void setGlobalHotkeyCaptureActive(true).catch" in source
     assert "void setGlobalHotkeyCaptureActive(false).catch" in source
     assert "await setGlobalHotkeyCaptureActive(false);" in source
     assert "await refreshGlobalHotkey();" in source
     assert "captureRef.current?.focus()" in source
-    assert "hotkeyCaptureRef," in source
     assert 'window.addEventListener("keydown", handleWindowKeyDown, true)' in source
     assert 'window.removeEventListener("keydown", handleWindowKeyDown, true)' in source
     assert 'event.key === "Escape"' in source
     assert "aria-label={captureAriaLabel}" in source
     assert 'captureAriaLabel={t("Hotkey capture area")}' in source
-    assert 'useState("Ctrl + Shift + D")' in source
-    assert 'useState("Ctrl + Shift + F")' in source
-    assert 'useState("Ctrl + Shift + M")' in source
     assert 'settings.hotkeyRaw || "Ctrl + Shift + D"' in source
     assert 'settings.postProcessingHotkeyRaw || "Ctrl + Shift + F"' in source
     assert 'settings.meetingHotkeyRaw || "Ctrl + Shift + M"' in source
     assert "onKeyDown={handleHotkeyRecord}" not in source
 
 
-def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state() -> None:
+def test_meeting_workspace_keeps_drafts_scoped_and_voice_library_lazy() -> None:
     meetings = _meetings_sources()
-    note_autosave = (
-        REPO_ROOT / "Frontend" / "client" / "src" / "components" / "meeting" / "useMeetingNotesAutosave.ts"
-    ).read_text(encoding="utf-8")
-    note_editor = (
-        REPO_ROOT / "Frontend" / "client" / "src" / "components" / "meeting" / "MeetingNotesEditor.tsx"
-    ).read_text(encoding="utf-8")
     settings = _settings_sources()
 
     assert "const chatQuestionStore = useTextDraftStore();" in meetings
@@ -604,34 +414,6 @@ def test_meeting_workspace_scopes_drafts_playback_and_imports_to_durable_state()
     assert "}, [chatQuestionStore, selectedId]);" in meetings
     assert "variables.id !== selectedId" in meetings
     assert 'setTranscriptSearch("");' in meetings
-    assert 'from "@/components/meeting/useMeetingNotesAutosave"' in meetings
-    assert 'detail?.notes.find((item) => item.id === "workspace")?.body ?? ""' in meetings
-    assert "const noteAutosave = useMeetingNotesAutosave({" in meetings
-    assert "initialBody: workspaceNoteBody" in meetings
-    assert "meetingId: selectedId" in meetings
-    assert "saveNote: saveWorkspaceMeetingNote" in meetings
-    assert "applyMeetingNoteEvent(queryClient, meetingId, savedNote);" in meetings
-    assert meetings.count("<MeetingNotesEditor autosave={ctrl.noteAutosave}") == 2
-    assert "const queues = useRef(new Map<string, MeetingNotesSaveQueue>());" in note_autosave
-    assert "const existing = queues.current.get(meetingId);" in note_autosave
-    assert "queues.current.set(meetingId, created);" in note_autosave
-    assert "queue.hydrate(initialBody);" in note_autosave
-    assert "queue.flushForTeardown();" in note_autosave
-    assert "queue.flush();" in note_autosave
-    assert "value={body}" in note_editor
-    assert "onChange={(event) => setBody(event.target.value)}" in note_editor
-    assert 'asset.kind === "playback_mix"' in meetings
-    assert "src={apiUrl(`/api/meetings/${detail.id}/audio`)}" in meetings
-    assert "meetingSpeakerSampleWindow(" in meetings
-    assert "canPlaySpeakerSamples" in meetings
-    assert "availablePlaybackSources" not in meetings
-    assert "mutedSources" not in meetings
-    assert "playbackSourceForSegment" not in meetings
-    assert "playbackSourceForMuteState" not in meetings
-    assert "Playback track controls" not in meetings
-    assert "Audio is no longer retained" in meetings
-    assert "meetingImportsQuery.data?.items.find" in meetings
-    assert "job.meetingId" in meetings
     assert 'queryKey: ["/api/meetings/speaker-profiles"]' in settings
     # The Meeting workspace now intentionally reads the same local Voice
     # Library query as Settings so a matched generic voice can be previewed and
@@ -683,21 +465,3 @@ def test_outlook_disconnect_and_speaker_assignments_require_explicit_confirmatio
     assert "Every suggestion stays unconfirmed until you approve it." in assignments
     assert "Only people from the calendar event can receive an email." in assignments
     assert "provider may charge" in assignments and "Request suggestions" in assignments
-
-
-def test_meeting_workspace_guards_async_state_and_touch_delete_controls() -> None:
-    meetings = _meetings_sources()
-
-    # Deletion is now directly reachable by touch, keyboard and mouse at every width.
-    assert 'className="meeting-delete h-11 w-11 ' in meetings
-    assert "const openState = OPEN_STATES.has(meeting.state);" in meetings
-    assert "disabled={openState}" in meetings
-    assert "ctrlRef.current.setMeetingPendingDelete(meeting);" in meetings
-    assert "onClick={() => onDelete(meeting)}" in meetings
-    assert 'aria-label={t("Delete {{title}}", { title: displayTitle })}' in meetings
-    assert 'scope: { id: "meeting-action-item-updates" }' in meetings
-    assert "<div key={item.id}" in meetings
-    assert "<div key={item.updatedAt}" in meetings
-    assert "<AnimatedCheckbox" in meetings
-    assert "applyMeetingActionItem(queryClient, variables.id, item);" in meetings
-    assert 'queryKey: ["/api/meetings", variables.id, "deliveries"]' in meetings

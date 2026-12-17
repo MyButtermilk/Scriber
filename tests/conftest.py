@@ -43,6 +43,68 @@ for provider_key in (
     os.environ[provider_key] = "scriber-test-placeholder-never-send"
 
 
+@pytest.fixture(scope="session")
+def empty_controller_db(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    """Build the empty controller stores once per worker. Each test opens its own copy."""
+    from src import database
+    from src.data.audio_admission_store import AudioAdmissionStore
+    from src.data.job_store import JobStore
+    from src.data.meeting_import_store import MeetingImportStore
+    from src.data.meeting_store import MeetingStore
+    from src.data.transcript_artifact_store import TranscriptArtifactStore
+
+    path = tmp_path_factory.mktemp("controller-schema") / "transcripts.db"
+    database._close_all_connections()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(database, "_DB_PATH", path)
+        try:
+            JobStore(path).close()
+            database.init_database()
+            TranscriptArtifactStore(path).close()
+            admission = AudioAdmissionStore(path)
+            try:
+                admission.initialize()
+            finally:
+                admission.close()
+            MeetingStore().initialize(speaker_library_enabled=False)
+            MeetingImportStore(path).close()
+            busy, _, _ = database._get_connection().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert not busy
+        finally:
+            database._close_all_connections()
+    return path.read_bytes()
+
+
+@pytest.fixture
+def controller_database(monkeypatch, tmp_path, empty_controller_db):
+    """Keep the import-time transcript path and stores resolving paths at runtime together."""
+    from src import database
+
+    path = tmp_path / "transcripts.db"
+    path.write_bytes(empty_controller_db)
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(path))
+    monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(tmp_path / "downloads"))
+    monkeypatch.setenv("SCRIBER_SKIP_LEGACY_DATA_MIGRATION", "1")
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", path)
+    try:
+        yield path
+    finally:
+        database._close_all_connections()
+
+
+@pytest.fixture
+def offline_audio_inventory(monkeypatch):
+    """Keep watchdog and payload tests independent of the host's physical microphones."""
+    from src import web_api
+
+    # Exercise the supported no-device path. Mapping tests supply their own
+    # WASAPI and MME inventories, and the host profile runs separately.
+    monkeypatch.setitem(sys.modules, "sounddevice", None)
+    monkeypatch.setattr(web_api, "shell_ipc_available", lambda: False)
+
+
 @pytest.fixture
 def create_directory_link() -> Callable[[Path, Path], None]:
     """Use a junction when Windows denies symlinks to an unprivileged user."""

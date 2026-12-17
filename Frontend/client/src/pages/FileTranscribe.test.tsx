@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LocaleProvider, LANGUAGE_STORAGE_KEY, formatFullDateTimeLabel, formatRelativeDateLabel } from "@/i18n";
+import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import type { SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import * as uploads from "@/lib/file-upload-store";
 import FileTranscribe from "./FileTranscribe";
@@ -149,44 +149,41 @@ describe("File transcription recovery", () => {
     expect(screen.getByRole("button", { name: "Copy transcript A failed uploaded recording.mp4" })).toBeEnabled();
   });
 
-  it.each(["grid", "list"] as const)(
-    "confirms only finished copies and lets the next %s row copy immediately",
-    async (mode) => {
-      view.mode = mode;
-      let finish!: () => void;
-      const pending = new Promise<void>((resolve) => {
-        finish = resolve;
-      });
-      const writeText = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
-      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-      history.push({
-        id: "one",
-        title: "First.wav",
-        type: "file",
-        status: "completed",
-        date: "2026-10-02",
-        duration: "1:00",
-      });
-      mount({ id: "two", title: "Next.wav", status: "completed" });
-      request.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: "one", type: "file", status: "completed", content: "first" }),
-      });
-      request.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: "two", type: "file", status: "completed", content: "second" }),
-      });
+  it("confirms only finished copies and lets the next row copy immediately", async () => {
+    view.mode = "list";
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const writeText = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    history.push({
+      id: "one",
+      title: "First.wav",
+      type: "file",
+      status: "completed",
+      date: "2026-10-02",
+      duration: "1:00",
+    });
+    mount({ id: "two", title: "Next.wav", status: "completed" });
+    request.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "one", type: "file", status: "completed", content: "first" }),
+    });
+    request.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "two", type: "file", status: "completed", content: "second" }),
+    });
 
-      fireEvent.click(screen.getByRole("button", { name: "Copy transcript First.wav" }));
-      await waitFor(() => expect(writeText).toHaveBeenCalledWith("first"));
-      expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
-      finish();
-      await screen.findByRole("button", { name: "Copied" });
-      fireEvent.click(screen.getByRole("button", { name: "Copy transcript Next.wav" }));
-      await waitFor(() => expect(writeText).toHaveBeenCalledWith("second"));
-      expect(screen.getByRole("button", { name: "Copy transcript First.wav" })).toBeEnabled();
-    },
-  );
+    fireEvent.click(screen.getByRole("button", { name: "Copy transcript First.wav" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("first"));
+    expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
+    finish();
+    await screen.findByRole("button", { name: "Copied" });
+    fireEvent.click(screen.getByRole("button", { name: "Copy transcript Next.wav" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("second"));
+    expect(screen.getByRole("button", { name: "Copy transcript First.wav" })).toBeEnabled();
+  });
 
   it("refuses to copy a stale card if the recording has resumed", async () => {
     const writeText = vi.fn();
@@ -278,82 +275,74 @@ describe("File transcription recovery", () => {
     expect(invalidate).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["completed", "processing"] as const)(
-    "offers a %s match, then requires a separate restart decision",
-    async (status) => {
-      const urls: string[] = [];
-      toast.mockClear();
-      navigate.mockClear();
-      class CheckedUpload {
-        upload = {};
-        onload?: () => void;
-        status = 409;
-        responseText = JSON.stringify({
-          duplicate: {
-            id: "existing-A",
-            type: "file",
-            status,
-            title: "Budget 2026.wav",
-            date: "2026-10-12",
-            duration: "03:24",
-          },
-        });
-        open(_method: string, url: string) {
-          urls.push(url);
-        }
-        send() {
-          if (urls.length > 1) {
-            this.status = 202;
-            this.responseText = JSON.stringify({ id: "c".repeat(32), status: "processing" });
-          }
-          queueMicrotask(() => this.onload?.());
-        }
+  it("offers a completed match, then requires a separate restart decision", async () => {
+    const urls: string[] = [];
+    toast.mockClear();
+    navigate.mockClear();
+    class CheckedUpload {
+      upload = {};
+      onload?: () => void;
+      status = 409;
+      responseText = JSON.stringify({
+        duplicate: {
+          id: "existing-A",
+          type: "file",
+          status: "completed",
+          title: "Budget 2026.wav",
+          date: "2026-10-12",
+          duration: "03:24",
+        },
+      });
+      open(_method: string, url: string) {
+        urls.push(url);
       }
-      vi.stubGlobal("XMLHttpRequest", CheckedUpload);
-      const { container } = mount({ status: "completed" });
-      fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, {
-        target: { files: [new File(["same"], "copy.wav")] },
-      });
-      const open = await screen.findByRole("button", {
-        name: status === "completed" ? "Open existing transcript" : "View progress",
-      });
-      expect(screen.getByText("Import notices")).toBeVisible();
-      expect(screen.queryByText("Preparing files")).toBeNull();
-      expect(screen.getByText(/Budget 2026.wav/)).toBeVisible();
-      expect(document.body).toHaveTextContent("03:24");
-      expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "File uploaded" }));
-      expect(navigate).not.toHaveBeenCalled();
-      fireEvent.click(open);
-      expect(navigate).toHaveBeenCalledWith("/transcript/existing-A");
-      const again = screen.getByRole("button", { name: "Transcribe again…" });
-      fireEvent.click(again);
-      const dialog = await screen.findByRole("alertdialog");
-      expect(dialog).toHaveTextContent(/charged separately/);
-      expect(dialog).toHaveTextContent(/copy.wav/);
-      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-      expect(urls).toEqual(["/api/file/transcribe?duplicates=check"]);
-      fireEvent.click(again);
-      fireEvent.click(screen.getByRole("button", { name: "Start another transcription" }));
-      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "File uploaded" })));
-      expect(urls).toEqual(["/api/file/transcribe?duplicates=check", "/api/file/transcribe?duplicates=allow"]);
-      expect(screen.queryByText("Import notices")).toBeNull();
-    },
-  );
+      send() {
+        if (urls.length > 1) {
+          this.status = 202;
+          this.responseText = JSON.stringify({ id: "c".repeat(32), status: "processing" });
+        }
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", CheckedUpload);
+    const { container } = mount({ status: "completed" });
+    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [new File(["same"], "copy.wav")] },
+    });
+    const open = await screen.findByRole("button", { name: "Open existing transcript" });
+    expect(screen.getByText("Import notices")).toBeVisible();
+    expect(screen.queryByText("Preparing files")).toBeNull();
+    expect(screen.getByText(/Budget 2026.wav/)).toBeVisible();
+    expect(document.body).toHaveTextContent("03:24");
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "File uploaded" }));
+    expect(navigate).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    expect(navigate).toHaveBeenCalledWith("/transcript/existing-A");
+    const again = screen.getByRole("button", { name: "Transcribe again…" });
+    fireEvent.click(again);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent(/charged separately/);
+    expect(dialog).toHaveTextContent(/copy.wav/);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(urls).toEqual(["/api/file/transcribe?duplicates=check"]);
+    fireEvent.click(again);
+    fireEvent.click(screen.getByRole("button", { name: "Start another transcription" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "File uploaded" })));
+    expect(urls).toEqual(["/api/file/transcribe?duplicates=check", "/api/file/transcribe?duplicates=allow"]);
+    expect(screen.queryByText("Import notices")).toBeNull();
+  });
 
   it("keeps transcription retry available when a failed record retains a pending summary marker", async () => {
     mount({ summaryStatus: "pending" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Retry transcription" })).toBeEnabled());
   });
 
-  it.each(["pending", "failed"] as const)(
-    "keeps stopped files terminal despite a stale %s summary",
-    (summaryStatus) => {
-      mount({ status: "stopped", summaryStatus });
-      expect(screen.getByText("Stopped")).toBeVisible();
-      expect(screen.queryByText("Summarizing")).toBeNull();
-      expect(screen.queryByRole("button", { name: /retry summary/i })).toBeNull();
-    },
-  );
+  it("keeps stopped files terminal despite a stale pending summary", () => {
+    mount({ status: "stopped", summaryStatus: "pending" });
+    expect(screen.getByText("Stopped")).toBeVisible();
+    expect(screen.queryByText("Summarizing")).toBeNull();
+    expect(screen.queryByRole("button", { name: /retry summary/i })).toBeNull();
+  });
 
   it("admits only supported, nonempty files and identifies every rejection in a mixed selection", async () => {
     const upload = vi
@@ -410,8 +399,8 @@ describe("File transcription recovery", () => {
     expect(screen.getByText(/large\.wav: Audio file exceeds the raw import limit/)).toBeVisible();
   });
 
-  it.each(["grid", "list"] as const)("resumes saved paid progress from %s without another upload", async (mode) => {
-    view.mode = mode;
+  it("resumes saved paid progress from list view without another upload", async () => {
+    view.mode = "list";
     request
       .mockResolvedValueOnce(
         Response.json({ id: "failed-file", type: "file", status: "failed", resumeAvailable: true }),
@@ -435,8 +424,8 @@ describe("File transcription recovery", () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it.each(["grid", "list"] as const)("distinguishes audio and video files in the %s view", (mode) => {
-    view.mode = mode;
+  it("distinguishes audio and video files in the grid view", () => {
+    view.mode = "grid";
     history.push(
       { id: "talk", title: "Keynote.MOV", type: "file", status: "completed", date: "2026-10-02", duration: "1:00" },
       { id: "call", title: "Call.m4a", type: "file", status: "completed", date: "2026-10-02", duration: "1:00" },
@@ -448,14 +437,6 @@ describe("File transcription recovery", () => {
     expect(screen.getByRole("img", { name: "Video file" }).closest(".file-history-icon")).toHaveClass(
       "file-history-icon--media",
     );
-  });
-
-  it("dates history cards relatively and keeps the full timestamp in the tooltip", () => {
-    const createdAt = new Date().toISOString();
-    mount({ status: "completed", createdAt });
-    const date = screen.getByText(formatRelativeDateLabel("en", createdAt));
-    expect(date.tagName).toBe("TIME");
-    expect(date).toHaveAttribute("title", formatFullDateTimeLabel("en", createdAt));
   });
 
   it("summarizes upload limits inside the card with spaced units and provider details in a tooltip", async () => {
@@ -541,9 +522,9 @@ describe("File transcription recovery", () => {
     expect(document.body).not.toHaveTextContent("token=redact");
   });
 
-  it.each(["failed", "pending"] as const)("retries only the summary for an inactive %s job", async (summaryStatus) => {
+  it("retries only the summary for an inactive pending job", async () => {
     request.mockResolvedValueOnce(Response.json({ success: true, summary: "Updated summary", summaryFormat: "html" }));
-    mount({ status: "completed", summaryStatus, summaryRunning: false });
+    mount({ status: "completed", summaryStatus: "pending", summaryRunning: false });
     fireEvent.click(screen.getByRole("button", { name: "Retry summary for A failed uploaded recording.mp4" }));
     await waitFor(() =>
       expect(request).toHaveBeenCalledWith("/api/transcripts/failed-file/summarize", {

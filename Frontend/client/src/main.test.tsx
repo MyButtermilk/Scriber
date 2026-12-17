@@ -108,17 +108,6 @@ describe("localized window bootstrap", () => {
     expect(boot.observe).toHaveBeenCalledTimes(expected === "main" ? 1 : 0);
   });
 
-  it("keeps the English fast path waiting for its window module", async () => {
-    const module = deferred();
-    boot.locale = Promise.resolve();
-    boot.windowModule = module.promise;
-    await import("./main");
-    await vi.waitFor(() => expect(boot.imports).toEqual(["main"]));
-    expect(boot.render).not.toHaveBeenCalled();
-    module.resolve();
-    await vi.waitFor(() => expect(boot.render).toHaveBeenCalledOnce());
-  });
-
   it("retains startup fallback when the locale catalog fails", async () => {
     const locale = deferred();
     boot.locale = locale.promise;

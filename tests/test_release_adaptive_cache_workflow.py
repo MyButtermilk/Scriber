@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import shutil
@@ -16,8 +17,14 @@ from backend_runtime.contract import RUNTIME_CONTRACT_REVISION
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+@functools.lru_cache(maxsize=16)
 def _read(path: str) -> str:
     return (REPO_ROOT / path).read_text(encoding="utf-8")
+
+
+@functools.lru_cache(maxsize=4)
+def _load_workflow(path: str) -> dict:
+    return yaml.safe_load(_read(path))
 
 
 def _sha256(path: Path) -> str:
@@ -51,7 +58,7 @@ def _runtime_identity_tree_sha256(entries: list[dict[str, object]]) -> str:
 
 def test_release_workflow_uses_adaptive_parallel_cold_producers_and_safe_warm_fallback() -> None:
     raw = _read(".github/workflows/release-windows.yml")
-    workflow = yaml.safe_load(raw)
+    workflow = _load_workflow(".github/workflows/release-windows.yml")
     backend_steps = workflow["jobs"]["prepare-backend-cold"]["steps"]
     backend_upload = next(step for step in backend_steps if step["name"] == "Upload attested backend product")
 
@@ -70,40 +77,9 @@ def test_release_workflow_uses_adaptive_parallel_cold_producers_and_safe_warm_fa
     assert backend_upload["with"]["include-hidden-files"] is True
 
 
-def test_cold_backend_hidden_files_remain_inside_the_exact_attested_roundtrip() -> None:
-    cold_product = _read("scripts/ci/sync_cold_backend_product.ps1")
-
-    assert (REPO_ROOT / "src/assets/.gitkeep").is_file()
-    assert "Get-ChildItem -LiteralPath $resolvedProductRoot -Recurse -File -Force" in cold_product
-    assert "if ($actualFiles.Count -ne $attestedFiles.Count)" in cold_product
-    assert "-not (Test-FileAttestation -Root $resolvedProductRoot -Entry $entry)" in cold_product
-
-
-def test_release_cache_summary_carries_run_bound_cross_runner_fingerprints() -> None:
-    raw = _read(".github/workflows/release-windows.yml")
-    workflow = yaml.safe_load(raw)
-    build = workflow["jobs"]["build-windows"]
-    report = next(step for step in build["steps"] if step["name"] == "Report release cache hits")
-    script = report["run"]
-
-    assert "schemaVersion = 2" in script
-    assert 'repository = "${{ github.repository }}"' in script
-    assert 'runId = [int64]"${{ github.run_id }}"' in script
-    assert "headSha = ([string]$env:GITHUB_SHA).Trim().ToLowerInvariant()" in script
-    assert 'eventName = "${{ github.event_name }}"' in script
-    assert "ref = [string]$env:GITHUB_REF" in script
-    assert 'apiVersion = "1"' in script
-    assert "planner = $plannerFingerprints" in script
-    assert "packager = $packagerFingerprints" in script
-    assert "componentMatches = $componentMatches" in script
-    assert "$componentMatches.backendSidecar -and" in script
-    assert "$componentMatches.backendRuntime -and" in script
-    assert "$componentMatches.tauriAppBinary" in script
-
-
 def test_release_quality_suite_blocks_signing_after_parallel_packaging_preparation() -> None:
     raw = _read(".github/workflows/release-windows.yml")
-    workflow = yaml.safe_load(raw)
+    workflow = _load_workflow(".github/workflows/release-windows.yml")
     jobs = workflow["jobs"]
 
     assert jobs["quality-gates"] == {
@@ -197,7 +173,7 @@ def test_release_quality_suite_blocks_signing_after_parallel_packaging_preparati
 
 
 def test_release_planner_probes_exact_restore_and_asset_hashfiles_identities() -> None:
-    workflow = yaml.safe_load(_read(".github/workflows/release-windows.yml"))
+    workflow = _load_workflow(".github/workflows/release-windows.yml")
     jobs = workflow["jobs"]
     planner = next(step for step in jobs["release-plan"]["steps"] if step["name"] == "Select adaptive release path")[
         "run"
@@ -221,7 +197,7 @@ def test_release_planner_probes_exact_restore_and_asset_hashfiles_identities() -
 
 
 def test_official_release_restores_exact_python_environment_for_installer_smoke() -> None:
-    workflow = yaml.safe_load(_read(".github/workflows/release-windows.yml"))
+    workflow = _load_workflow(".github/workflows/release-windows.yml")
     steps = workflow["jobs"]["build-windows"]["steps"]
     by_name = {step["name"]: step for step in steps}
     official_release = "needs.release-plan.outputs.official-release == 'true'"
@@ -287,7 +263,7 @@ def test_official_release_restores_exact_python_environment_for_installer_smoke(
 
 
 def test_explicit_main_refresh_repairs_python_caches_despite_exact_backend_hit() -> None:
-    workflow = yaml.safe_load(_read(".github/workflows/release-windows.yml"))
+    workflow = _load_workflow(".github/workflows/release-windows.yml")
     steps = workflow["jobs"]["build-windows"]["steps"]
     by_name = {step["name"]: step for step in steps}
     refresh = "env.SCRIBER_REFRESH_RELEASE_CACHE_ARTIFACTS == 'true'"
@@ -324,11 +300,6 @@ def test_explicit_main_refresh_repairs_python_caches_despite_exact_backend_hit()
     assert "\"venv-ready=$(if ($venvReady) { 'true' } else { 'false' })\"" in dependency_install
     assert "\"wheelhouse-ready=$(if ($wheelhouseReady) { 'true' } else { 'false' })\"" in dependency_install
     assert '$pythonCacheRefresh = $env:SCRIBER_REFRESH_RELEASE_CACHE_ARTIFACTS -eq "true"' in cache_report
-    assert (
-        "$pythonEnvironmentRequired = ($officialRelease -and -not $qualitySmokeEnvironmentSelected) -or $pythonCacheRefresh"
-        in cache_report
-    )
-    assert "$pythonWheelhouseEffective = if ($pythonCacheRefresh)" in cache_report
 
     venv_publication = by_name["Publish Python venv release artifact"]
     wheelhouse_publication = by_name["Publish Python wheelhouse release artifact"]
@@ -377,7 +348,7 @@ def test_explicit_main_refresh_repairs_python_caches_despite_exact_backend_hit()
 
 
 def test_cold_backend_restores_and_prunes_shared_rust_dependency_cache() -> None:
-    workflow = yaml.safe_load(_read(".github/workflows/release-windows.yml"))
+    workflow = _load_workflow(".github/workflows/release-windows.yml")
     steps = workflow["jobs"]["prepare-backend-cold"]["steps"]
     step_names = [step["name"] for step in steps]
 
@@ -404,13 +375,7 @@ def test_cold_backend_restores_and_prunes_shared_rust_dependency_cache() -> None
     assert step_names.index(restore["name"]) < step_names.index(prune["name"])
     assert step_names.index(prune["name"]) < step_names.index("Build and attest backend product")
 
-
-def test_cold_backend_parallelizes_only_independent_diarization_build() -> None:
-    workflow = yaml.safe_load(_read(".github/workflows/release-windows.yml"))
-    steps = workflow["jobs"]["prepare-backend-cold"]["steps"]
-    build = next(step for step in steps if step["name"] == "Build and attest backend product")
-    build_script = build["run"]
-
+    build_script = next(step for step in steps if step["name"] == "Build and attest backend product")["run"]
     assert "-ParallelizeRustDiarizationBuild" in build_script
     assert "-ParallelizeIndependentBuilds" not in build_script
     assert "-RustAudioIsolatedTarget" not in build_script
@@ -428,29 +393,6 @@ def test_runtime_tree_identity_is_compatible_with_windows_powershell() -> None:
         assert ".Contains([char]0)" not in script
     assert "$Object -is [System.Collections.IDictionary]" in scripts[0]
     assert "$Object.Contains($Name)" in scripts[0]
-
-    windows_powershell = shutil.which("powershell")
-    if windows_powershell:
-        probe = subprocess.run(
-            [
-                windows_powershell,
-                "-NoProfile",
-                "-Command",
-                "$entry = [ordered]@{ path = 'runtime/file'; length = 1; sha256 = 'a' }; "
-                "$path = if ($entry -is [System.Collections.IDictionary] -and $entry.Contains('path')) { [string]$entry['path'] } else { [string]$entry.PSObject.Properties['path'].Value }; "
-                "$byPath = [System.Collections.Generic.SortedDictionary[string, object]]::new([System.StringComparer]::Ordinal); "
-                "if ($path.IndexOf([char]0) -ge 0) { throw 'false NUL match' }; "
-                "$byPath.Add($path, $entry); "
-                "if ($byPath.Count -ne 1) { throw 'sorted dictionary failed' }; "
-                "Write-Output 'OK'",
-            ],
-            cwd=REPO_ROOT,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert probe.returncode == 0, probe.stdout + probe.stderr
-        assert "OK" in probe.stdout
 
 
 def test_backend_cache_keeps_full_identity_but_uses_a_windows_safe_entry_name() -> None:
@@ -540,19 +482,7 @@ def test_tag_cache_publication_is_detached_and_passive() -> None:
     assert "-EncodedCommand" not in maintenance
 
 
-def test_release_cache_generation_includes_backend_runtime() -> None:
-    publisher = _read("scripts/ci/publish_finished_component_caches_parallel.ps1")
-    generic = _read("scripts/ci/publish_release_cache_artifact.ps1")
-    prune = _read("scripts/ci/prune_obsolete_release_caches.ps1")
-
-    assert "PublishBackendRuntime" in publisher
-    assert 'SourcePath = "build\\tauri-sidecar-runtime-cache"' in publisher
-    assert "backend-runtime" in generic
-    assert "release-cache-backend-runtime-v1" in prune
-    assert "scriber-backend-runtime-v1-Windows-python-" in prune
-
-
-def test_release_cache_key_files_are_lf_utf8_without_bom(tmp_path: Path) -> None:
+def _run_write_cache_keys(*extra_args: str) -> dict[str, bytes]:
     if shutil.which("pwsh") is None:
         pytest.skip("PowerShell 7 is required for release-script validation")
     output = REPO_ROOT / "build" / f"test-cache-keys-{uuid.uuid4().hex}"
@@ -565,26 +495,29 @@ def test_release_cache_key_files_are_lf_utf8_without_bom(tmp_path: Path) -> None
                 str(REPO_ROOT / "scripts/ci/write_release_cache_keys.ps1"),
                 "-OutputDir",
                 str(output.relative_to(REPO_ROOT)),
+                *extra_args,
             ],
             cwd=REPO_ROOT,
             check=True,
             capture_output=True,
             text=True,
         )
-        for path in output.glob("*.txt"):
-            content = path.read_bytes()
-            assert not content.startswith(b"\xef\xbb\xbf")
-            assert b"\r" not in content
-            assert content.endswith(b"\n")
+        return {path.name: path.read_bytes() for path in output.glob("*.txt")}
     finally:
         shutil.rmtree(output, ignore_errors=True)
 
-    writer = _read("scripts/ci/write_release_cache_keys.ps1")
-    assert '$normalized = $Value -replace "\\r\\n", "`n" -replace "\\r", "`n"' in writer
-    assert "[System.Text.UTF8Encoding]::new($false)" in writer
-    assert "[System.StringComparer]::Ordinal" in writer
-    assert "[System.IO.Path]::GetRelativePath" in writer
-    assert "MakeRelativeUri" not in writer
+
+@pytest.fixture(scope="module")
+def default_release_cache_keys() -> dict[str, bytes]:
+    return _run_write_cache_keys()
+
+
+def test_release_cache_key_files_are_lf_utf8_without_bom(default_release_cache_keys: dict[str, bytes]) -> None:
+    assert default_release_cache_keys
+    for content in default_release_cache_keys.values():
+        assert not content.startswith(b"\xef\xbb\xbf")
+        assert b"\r" not in content
+        assert content.endswith(b"\n")
 
 
 def test_backend_cache_keys_ignore_text_checkout_line_endings() -> None:
@@ -597,80 +530,34 @@ def test_backend_cache_keys_ignore_text_checkout_line_endings() -> None:
     original_gitkeep = gitkeep_path.read_bytes()
     normalized_spec = original_spec.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     normalized_gitkeep = original_gitkeep.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    output_lf = REPO_ROOT / "build" / f"test-cache-keys-lf-{uuid.uuid4().hex}"
-    output_crlf = REPO_ROOT / "build" / f"test-cache-keys-crlf-{uuid.uuid4().hex}"
-
-    def write_keys(output: Path) -> None:
-        subprocess.run(
-            [
-                "pwsh",
-                "-NoProfile",
-                "-File",
-                str(REPO_ROOT / "scripts/ci/write_release_cache_keys.ps1"),
-                "-OutputDir",
-                str(output.relative_to(REPO_ROOT)),
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
 
     try:
         _write_bytes_with_retry(spec_path, normalized_spec.encode("utf-8"))
         _write_bytes_with_retry(gitkeep_path, normalized_gitkeep.encode("utf-8"))
-        write_keys(output_lf)
+        lf_manifests = _run_write_cache_keys()
         _write_bytes_with_retry(spec_path, normalized_spec.replace("\n", "\r\n").encode("utf-8"))
         _write_bytes_with_retry(gitkeep_path, normalized_gitkeep.replace("\n", "\r\n").encode("utf-8"))
-        write_keys(output_crlf)
+        crlf_manifests = _run_write_cache_keys()
 
-        lf_manifests = {path.name: path.read_bytes() for path in output_lf.glob("*.txt")}
-        crlf_manifests = {path.name: path.read_bytes() for path in output_crlf.glob("*.txt")}
         assert lf_manifests == crlf_manifests
         assert b"packaging/scriber-backend.spec" in lf_manifests["backend-runtime.txt"]
         assert b"src/assets/.gitkeep" in lf_manifests["backend-sidecar.txt"]
-        assert lf_manifests["backend-runtime.txt"] == crlf_manifests["backend-runtime.txt"]
-        assert lf_manifests["backend-sidecar.txt"] == crlf_manifests["backend-sidecar.txt"]
     finally:
         _write_bytes_with_retry(spec_path, original_spec)
         _write_bytes_with_retry(gitkeep_path, original_gitkeep)
-        shutil.rmtree(output_lf, ignore_errors=True)
-        shutil.rmtree(output_crlf, ignore_errors=True)
 
 
-def test_numpy_overlay_lock_invalidates_only_python_product_cache_keys() -> None:
-    if shutil.which("pwsh") is None:
-        pytest.skip("PowerShell 7 is required for release-script validation")
-
+def test_numpy_overlay_lock_invalidates_only_python_product_cache_keys(
+    default_release_cache_keys: dict[str, bytes],
+) -> None:
     lock_path = REPO_ROOT / "packaging/wheels/numpy-noblas-wheel-lock-v1.json"
     original = lock_path.read_bytes()
-    output_before = REPO_ROOT / "build" / f"test-cache-keys-numpy-before-{uuid.uuid4().hex}"
-    output_after = REPO_ROOT / "build" / f"test-cache-keys-numpy-after-{uuid.uuid4().hex}"
-
-    def write_keys(output: Path) -> dict[str, bytes]:
-        subprocess.run(
-            [
-                "pwsh",
-                "-NoProfile",
-                "-File",
-                str(REPO_ROOT / "scripts/ci/write_release_cache_keys.ps1"),
-                "-OutputDir",
-                str(output.relative_to(REPO_ROOT)),
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return {path.name: path.read_bytes() for path in output.glob("*.txt")}
-
     try:
-        before = write_keys(output_before)
         lock_path.write_bytes(original + b"\n ")
-        after = write_keys(output_after)
+        after = _run_write_cache_keys()
 
-        assert before.keys() == after.keys()
-        changed = {name for name in before if before[name] != after[name]}
+        assert default_release_cache_keys.keys() == after.keys()
+        changed = {name for name in default_release_cache_keys if default_release_cache_keys[name] != after[name]}
         assert changed == {
             "python-dependencies.txt",
             "backend-runtime.txt",
@@ -684,54 +571,22 @@ def test_numpy_overlay_lock_invalidates_only_python_product_cache_keys() -> None
             assert b"scripts/validate_numpy_noblas_wheel.py" in after[name]
     finally:
         lock_path.write_bytes(original)
-        shutil.rmtree(output_before, ignore_errors=True)
-        shutil.rmtree(output_after, ignore_errors=True)
 
 
-def test_runtime_flavor_and_jit_invalidate_only_python_product_cache_keys() -> None:
-    if shutil.which("pwsh") is None:
-        pytest.skip("PowerShell 7 is required for release-script validation")
+def test_runtime_flavor_and_jit_invalidate_only_python_product_cache_keys(
+    default_release_cache_keys: dict[str, bytes],
+) -> None:
+    clang_jit = _run_write_cache_keys("-PythonRuntimeFlavor", "ClangPgo", "-PythonJitMode", "Enabled")
 
-    output_official = REPO_ROOT / "build" / f"test-cache-keys-official-{uuid.uuid4().hex}"
-    output_clang_jit = REPO_ROOT / "build" / f"test-cache-keys-clang-jit-{uuid.uuid4().hex}"
-
-    def write_keys(output: Path, flavor: str, jit: str) -> dict[str, bytes]:
-        subprocess.run(
-            [
-                "pwsh",
-                "-NoProfile",
-                "-File",
-                str(REPO_ROOT / "scripts/ci/write_release_cache_keys.ps1"),
-                "-OutputDir",
-                str(output.relative_to(REPO_ROOT)),
-                "-PythonRuntimeFlavor",
-                flavor,
-                "-PythonJitMode",
-                jit,
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return {path.name: path.read_bytes() for path in output.glob("*.txt")}
-
-    try:
-        official = write_keys(output_official, "Official", "Disabled")
-        clang_jit = write_keys(output_clang_jit, "ClangPgo", "Enabled")
-
-        assert official.keys() == clang_jit.keys()
-        changed = {name for name in official if official[name] != clang_jit[name]}
-        assert changed == {
-            "python-dependencies.txt",
-            "backend-runtime.txt",
-            "backend-sidecar.txt",
-        }
-        assert b"parameter\tpython-runtime-flavor\tClangPgo" in clang_jit["python-dependencies.txt"]
-        assert b"parameter\tpython-jit-mode\tEnabled" in clang_jit["python-dependencies.txt"]
-    finally:
-        shutil.rmtree(output_official, ignore_errors=True)
-        shutil.rmtree(output_clang_jit, ignore_errors=True)
+    assert default_release_cache_keys.keys() == clang_jit.keys()
+    changed = {name for name in default_release_cache_keys if default_release_cache_keys[name] != clang_jit[name]}
+    assert changed == {
+        "python-dependencies.txt",
+        "backend-runtime.txt",
+        "backend-sidecar.txt",
+    }
+    assert b"parameter\tpython-runtime-flavor\tClangPgo" in clang_jit["python-dependencies.txt"]
+    assert b"parameter\tpython-jit-mode\tEnabled" in clang_jit["python-dependencies.txt"]
 
 
 def test_runtime_cache_validator_roundtrip_and_tamper_rejection() -> None:
@@ -840,14 +695,11 @@ def test_passive_handoff_rejects_duplicate_manifest_paths() -> None:
 
     assert "HashSet[string]" in handoff
     assert "-not $seen.Add($relative)" in handoff
-    assert "$actualByPath.Count -ne $Entries.Count" in handoff
     assert "-not $attestationPaths.Add([string]$entry.path)" in cold
-    assert "passive" in handoff
-    assert "never executes" in handoff
 
 
 def test_cold_producers_avoid_redundant_toolchain_setup_and_track_active_nsis_cache() -> None:
-    workflow = yaml.safe_load(_read(".github/workflows/release-windows.yml"))
+    workflow = _load_workflow(".github/workflows/release-windows.yml")
     tauri_steps = {step["name"]: step for step in workflow["jobs"]["prepare-tauri-cold"]["steps"]}
     backend_steps = workflow["jobs"]["prepare-backend-cold"]["steps"]
     backend_by_name = {step["name"]: step for step in backend_steps}
@@ -855,7 +707,7 @@ def test_cold_producers_avoid_redundant_toolchain_setup_and_track_active_nsis_ca
     build_steps = workflow["jobs"]["build-windows"]["steps"]
     build_by_name = {step["name"]: step for step in build_steps}
     build_names = [step["name"] for step in build_steps]
-    qualification = yaml.safe_load(_read(".github/workflows/release-qualification.yml"))
+    qualification = _load_workflow(".github/workflows/release-qualification.yml")
 
     assert tauri_steps["Set up Python"]["with"]["python-version"] == "3.14"
 

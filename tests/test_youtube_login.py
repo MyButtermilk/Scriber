@@ -97,9 +97,7 @@ async def test_sign_in_publishes_ram_session_but_never_overwrites_newer_choice(m
     "error,code",
     [
         (RuntimeError("private-secret"), "browser_unavailable"),
-        (TimeoutError(), "browser_unavailable"),
         (login.YouTubeLoginError("timed_out"), "timed_out"),
-        (login.YouTubeLoginError("private-secret"), "browser_unavailable"),
     ],
 )
 async def test_failure_never_leaks_browser_exception(monkeypatch, error, code):

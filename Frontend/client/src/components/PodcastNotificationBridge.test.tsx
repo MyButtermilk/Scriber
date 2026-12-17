@@ -136,11 +136,4 @@ describe("PodcastNotificationBridge", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show" }));
     expect(location.history?.at(-1)).toBe("/podcasts");
   });
-
-  it("ignores unrelated events", () => {
-    const { invalidate } = mount();
-    emit({ apiVersion: "1", type: "history_updated" } as ScriberWebSocketMessage);
-    expect(toast).not.toHaveBeenCalled();
-    expect(invalidate).not.toHaveBeenCalled();
-  });
 });

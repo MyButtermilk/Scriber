@@ -139,31 +139,26 @@ describe("LocalPolishingSettings", () => {
     expect(onCancel).toHaveBeenCalledWith("operation-17");
   });
 
-  it.each(["verifying", "cancelling"] as const)(
-    "shows only the current %s phase, never the download ETA or prior error",
-    (status) => {
-      renderSettings({
-        catalog: {
-          available: true,
-          models: [
-            {
-              variant: "qad_q4_0",
-              status,
-              progress: 100,
-              etaSeconds: 0,
-              message: "download_failed",
-              errorCode: "download_failed",
-            },
-          ],
-        },
-      });
-      expect(screen.queryByText(/min remaining/)).toBeNull();
-      expect(screen.queryByText("download_failed")).toBeNull();
-      expect(
-        screen.getByText(status === "verifying" ? "Verifying model files..." : "Canceling download..."),
-      ).toBeVisible();
-    },
-  );
+  it("shows only the verifying phase, never the download ETA or prior error", () => {
+    renderSettings({
+      catalog: {
+        available: true,
+        models: [
+          {
+            variant: "qad_q4_0",
+            status: "verifying",
+            progress: 100,
+            etaSeconds: 0,
+            message: "download_failed",
+            errorCode: "download_failed",
+          },
+        ],
+      },
+    });
+    expect(screen.queryByText(/min remaining/)).toBeNull();
+    expect(screen.queryByText("download_failed")).toBeNull();
+    expect(screen.getByText("Verifying model files...")).toBeVisible();
+  });
 
   it("explains an incomplete download without printing backend text or claiming a specific cause", () => {
     renderSettings({

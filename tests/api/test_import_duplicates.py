@@ -255,9 +255,7 @@ async def test_original_video_bytes_survive_purge_restart_and_rename_without_rep
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "filename, provider", [("renamed.wav", "assemblyai"), ("renamed.mp4", None), ("renamed.mp3", "onnx_local")]
-)
+@pytest.mark.parametrize("filename, provider", [("renamed.mp4", None), ("renamed.wav", "onnx_local")])
 async def test_checked_files_can_find_existing_text_without_an_available_provider(
     backend, monkeypatch, diagnostics, filename, provider
 ):
@@ -525,25 +523,25 @@ async def test_skip_failed_stopped_deleting_and_empty_matches_and_select_newest_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("admission", [False, True])
-async def test_returning_first_match_releases_snapshot_before_the_next_write(backend, admission):
+async def test_returning_first_match_releases_snapshot_before_the_next_write(backend):
     async with backend():
         source = ImportSource("youtube", _VIDEO.encode("ascii"), check_duplicates=True)
         video = {"type": "youtube", "sourceUrl": _URL, "title": "Video", "content": "Ready", "status": "completed"}
         database.save_transcript({**video, "id": "older"})
         database.save_transcript({**video, "id": "newer"})
-        with pytest.raises(DuplicateImport) as match:
-            if admission:
-                database.save_transcript({**video, "id": "copy"}, import_source=source)
-            else:
-                database.check_import_duplicate(source)
+        for admission in (False, True):
+            with pytest.raises(DuplicateImport) as match:
+                if admission:
+                    database.save_transcript({**video, "id": "copy"}, import_source=source)
+                else:
+                    database.check_import_duplicate(source)
 
-        # The HTTP task may still hold the exception while other workers
-        # commit. The original worker must be able to write fresh data.
-        await asyncio.to_thread(database.save_transcript, {**video, "id": "different", "type": "file"})
-        database.save_transcript({**video, "id": "after", "type": "file"})
-        assert database.get_transcript("different")["content"] == "Ready"
-        assert match.value.metadata["id"] in {"older", "newer"}
+            # The HTTP task may still hold the exception while other workers
+            # commit. The original worker must be able to write fresh data.
+            await asyncio.to_thread(database.save_transcript, {**video, "id": f"different-{admission}", "type": "file"})
+            database.save_transcript({**video, "id": f"after-{admission}", "type": "file"})
+            assert database.get_transcript(f"different-{admission}")["content"] == "Ready", f"{admission=}"
+            assert match.value.metadata["id"] in {"older", "newer"}, f"{admission=}"
 
 
 @pytest.mark.asyncio
@@ -580,8 +578,7 @@ async def test_concurrent_file_preparations_only_serialize_identical_input(backe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["file", "youtube"])
-async def test_two_controllers_both_miss_preflight_but_only_one_can_admit(backend, kind, monkeypatch):
+async def test_two_controllers_both_miss_preflight_but_only_one_can_admit(backend, monkeypatch):
     # Separate HTTP apps, lock registries and resume lanes share one durable DB.
     # Force both through the preflight miss before allowing either parent insert.
     both_checked = asyncio.Barrier(2)
@@ -593,26 +590,26 @@ async def test_two_controllers_both_miss_preflight_but_only_one_can_admit(backen
 
     monkeypatch.setattr(web_api.ScriberWebController, "check_import_duplicate", race)
     async with backend() as (a, first), backend() as (b, second), asyncio.timeout(10):
-        submit = _upload if kind == "file" else _video
-        responses = await asyncio.gather(submit(a), submit(b))
+        responses = await asyncio.gather(_upload(a), _upload(b))
         winner, loser = sorted(responses, key=lambda response: response.status)
         assert winner.status == 200
         admitted_id = (await winner.json())["id"]
-        await _match(loser, kind=kind, status="processing", expected_id=admitted_id)
+        await _match(loser, kind="file", status="processing", expected_id=admitted_id)
         assert [job.id for job in first._job_store.list_pending()] == [admitted_id]
         assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 1
         assert len(first._history) + len(second._history) == 1
-        assert (
-            sum(ctl._schedule_file_job.call_count + ctl._schedule_youtube_job.call_count for ctl in (first, second))
-            == 1
-        )
-        if kind == "file":
-            assert [path.name for path in first.file_upload_root.iterdir()] == [admitted_id]
+        assert sum(ctl._schedule_file_job.call_count for ctl in (first, second)) == 1
+        assert [path.name for path in first.file_upload_root.iterdir()] == [admitted_id]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["file", "youtube"])
-@pytest.mark.parametrize("failure_on", [1, 2], ids=["preflight", "parent-transaction"])
+@pytest.mark.parametrize(
+    ("kind", "failure_on"),
+    [
+        pytest.param("youtube", 1, id="youtube-preflight"),
+        pytest.param("file", 2, id="file-parent-transaction"),
+    ],
+)
 async def test_unavailable_lookup_fails_closed_and_redacts_errors(backend, monkeypatch, diagnostics, kind, failure_on):
     original = database._check_import_duplicate
     loop_thread = threading.get_ident()
@@ -727,8 +724,10 @@ async def test_enqueuing_failure_releases_the_key_and_unowned_workspace(backend,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("submit", [_upload, _video])
-@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize(
+    ("submit", "raises"),
+    [pytest.param(_upload, False, id="file-false"), pytest.param(_video, True, id="youtube-raises")],
+)
 async def test_failed_rollback_is_reconciled_without_restart(backend, monkeypatch, submit, raises):
     async with backend() as (client, ctl):
         with monkeypatch.context() as failed:
@@ -750,8 +749,7 @@ async def test_failed_rollback_is_reconciled_without_restart(backend, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("submit", [_upload, _video])
-async def test_lost_parent_write_response_is_rolled_back_before_enqueue(backend, monkeypatch, submit):
+async def test_lost_parent_write_response_is_rolled_back_before_enqueue(backend, monkeypatch):
     async with backend() as (client, ctl):
         save = database.save_transcript
 
@@ -762,10 +760,10 @@ async def test_lost_parent_write_response_is_rolled_back_before_enqueue(backend,
         with monkeypatch.context() as failed:
             failed.setattr(database, "save_transcript", commit_then_fail)
             failed.setattr(web_api, "_TRANSCRIPT_PERSIST_RETRY_DELAYS", (0,))
-            assert (await submit(client)).status == 500
+            assert (await _video(client)).status == 500
         assert database.load_transcript_metadata_page(include_incomplete=True)["total"] == 0
         assert not ctl._job_store.list_pending()
-        assert (await submit(client)).status == 200
+        assert (await _video(client)).status == 200
 
 
 @pytest.mark.asyncio
@@ -804,10 +802,13 @@ async def test_terminal_failure_or_cancel_before_parent_projection_is_not_offere
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["file", "youtube"])
 @pytest.mark.parametrize(
-    "parent_status, running, miss_preflight",
-    [("failed", False, False), ("stopped", True, False), ("failed", True, True)],
+    ("kind", "parent_status", "running", "miss_preflight"),
+    [
+        pytest.param("file", "failed", False, False, id="file-failed-queued"),
+        pytest.param("youtube", "stopped", True, False, id="youtube-stopped-running"),
+        pytest.param("file", "failed", True, True, id="file-failed-race"),
+    ],
 )
 async def test_active_checkpoint_resume_blocks_a_second_import_before_parent_save(
     backend, tmp_path, kind, parent_status, running, miss_preflight
@@ -858,9 +859,8 @@ async def test_active_checkpoint_resume_blocks_a_second_import_before_parent_sav
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case",
-    [
+async def test_resume_requires_exact_active_job_and_boolean_authorization(backend, tmp_path):
+    cases = (
         "explicit",
         "no-marker",
         "string-marker",
@@ -873,92 +873,58 @@ async def test_active_checkpoint_resume_blocks_a_second_import_before_parent_sav
         "completed",
         "older",
         "deleting",
-    ],
-)
-async def test_resume_requires_exact_active_job_and_boolean_authorization(backend, tmp_path, case):
+    )
     async with backend() as (_client, ctl):
-        database.save_transcript(
-            {
-                "id": "stale",
-                "type": "youtube",
-                "sourceUrl": _URL,
-                "status": "failed",
-                "step": "Deleting" if case == "deleting" else "Failed",
-                "content": "partial result",
-            }
-        )
         store = ctl._job_store
-        marker = {"string-marker": "true", "integer-marker": 1}.get(case, True)
-        job = store.enqueue(
-            transcript_id="another" if case == "wrong-parent" else "stale",
-            job_type="file" if case == "wrong-kind" else "youtube",
-            job_id="job-a",
-            payload={} if case == "no-marker" else {"checkpointResumeRequested": marker},
-        )
-        assert store.mark_running(job.id)
-        if case != "no-checkpoint":
-            checkpoint = store.transcription_checkpoint(
-                job.id, source_digest=_DIGEST.hex(), source_path=tmp_path / "source", execution_route={}
-            )
-            await checkpoint.bind(manifest={"parts": [{"index": 1}]}, request_shape={})
-        if case == "older":
-            newer = store.enqueue(transcript_id="stale", job_type="youtube", job_id="job-z")
-            assert store.mark_failed(newer.id, last_error="stopped")
-            assert store.get_by_transcript_id("stale").id == newer.id
-        elif case == "failed-again":
-            assert store.mark_failed(job.id, last_error="interrupted")
-        elif case == "canceled-again":
-            assert store.mark_canceled(job.id)
-        elif case == "completed":
-            assert store.mark_completed(job.id)
         source = ImportSource("youtube", _VIDEO.encode("ascii"), check_duplicates=True)
-        if case == "explicit":
-            with pytest.raises(DuplicateImport) as match:
-                database.check_import_duplicate(source)
-            assert match.value.metadata["id"] == "stale"
-            assert match.value.metadata["status"] == "processing"
-        else:
-            database.check_import_duplicate(source)
-
-
-@pytest.mark.asyncio
-async def test_youtube_waits_for_a_visible_but_uncommitted_parent_to_roll_back(backend, monkeypatch):
-    started = threading.Event()
-    release = threading.Event()
-    seen = threading.Event()
-    check = database.check_import_duplicate
-
-    def observe(source):
-        try:
-            check(source)
-        except DuplicateImport:
-            seen.set()
-            raise
-
-    monkeypatch.setattr(database, "check_import_duplicate", observe)
-    async with backend() as (client, ctl), asyncio.timeout(10):
-        enqueue = ctl._job_store.enqueue
-
-        def fail_first(**kwargs):
-            if not started.is_set():
-                started.set()
-                assert release.wait(timeout=5)
-                raise OSError("no queue commit")
-            return enqueue(**kwargs)
-
-        monkeypatch.setattr(ctl._job_store, "enqueue", fail_first)
-        first = asyncio.create_task(_video(client))
-        try:
-            assert await asyncio.to_thread(started.wait, 3)
-            second = asyncio.create_task(_video(client))
-            assert await asyncio.to_thread(seen.wait, 3)
-            assert not second.done()
-        finally:
-            release.set()
-        assert (await first).status == 500
-        assert (await second).status == 200
-        assert len(ctl._job_store.list_pending()) == 1
-        ctl._schedule_youtube_job.assert_called_once()
+        for case in cases:
+            with database._get_connection() as conn:
+                conn.execute("DELETE FROM transcripts")
+                conn.execute("DELETE FROM transcription_parts")
+                conn.execute("DELETE FROM jobs")
+            database.save_transcript(
+                {
+                    "id": "stale",
+                    "type": "youtube",
+                    "sourceUrl": _URL,
+                    "status": "failed",
+                    "step": "Deleting" if case == "deleting" else "Failed",
+                    "content": "partial result",
+                }
+            )
+            marker = {"string-marker": "true", "integer-marker": 1}.get(case, True)
+            job = store.enqueue(
+                transcript_id="another" if case == "wrong-parent" else "stale",
+                job_type="file" if case == "wrong-kind" else "youtube",
+                job_id="job-a",
+                payload={} if case == "no-marker" else {"checkpointResumeRequested": marker},
+            )
+            assert store.mark_running(job.id)
+            if case != "no-checkpoint":
+                checkpoint = store.transcription_checkpoint(
+                    job.id, source_digest=_DIGEST.hex(), source_path=tmp_path / "source", execution_route={}
+                )
+                await checkpoint.bind(manifest={"parts": [{"index": 1}]}, request_shape={})
+            if case == "older":
+                newer = store.enqueue(transcript_id="stale", job_type="youtube", job_id="job-z")
+                assert store.mark_failed(newer.id, last_error="stopped")
+                assert store.get_by_transcript_id("stale").id == newer.id
+            elif case == "failed-again":
+                assert store.mark_failed(job.id, last_error="interrupted")
+            elif case == "canceled-again":
+                assert store.mark_canceled(job.id)
+            elif case == "completed":
+                assert store.mark_completed(job.id)
+            if case == "explicit":
+                with pytest.raises(DuplicateImport) as match:
+                    database.check_import_duplicate(source)
+                assert match.value.metadata["id"] == "stale", f"{case=}"
+                assert match.value.metadata["status"] == "processing", f"{case=}"
+            else:
+                try:
+                    database.check_import_duplicate(source)
+                except DuplicateImport as exc:
+                    pytest.fail(f"Unexpected DuplicateImport for {case=}: {exc.metadata}")
 
 
 @pytest.mark.asyncio

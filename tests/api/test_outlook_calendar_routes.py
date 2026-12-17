@@ -105,219 +105,114 @@ def test_calendar_adapter_matches_the_route_port(assert_protocol_contract):
 
 
 @pytest.mark.asyncio
-async def test_status_carries_the_api_version():
-    client = await _client(_StubCalendar())
-    try:
-        payload = await (await client.get("/api/calendar/outlook/status")).json()
-        assert payload["connected"] is True
-        assert payload["apiVersion"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_connect_defaults_to_opening_the_browser_and_honours_an_opt_out():
+async def test_status_connect_select_sync_and_disconnect_contracts():
     calendar = _StubCalendar()
     client = await _client(calendar)
     try:
+        status = await (await client.get("/api/calendar/outlook/status")).json()
+        assert status["connected"] is True and status["apiVersion"]
+
         assert (await client.post("/api/calendar/outlook/connect")).status == 202
         assert (await client.post("/api/calendar/outlook/connect", json={"openBrowser": False})).status == 202
-        assert (await client.post("/api/calendar/outlook/connect", json={"openBrowser": True})).status == 202
         assert (await client.post("/api/calendar/outlook/connect", json=["nope"])).status == 202
+        assert calendar.begin_calls == [True, False, True]
+
+        calendar.begin_error = ValueError("a sign-in is already pending")
+        conflict = await client.post("/api/calendar/outlook/connect")
+        assert conflict.status == 409 and (await conflict.json())["message"] == "a sign-in is already pending"
+
+        synced = await (await client.post("/api/calendar/outlook/sync")).json()
+        assert synced["changed"] == 3 and synced["connected"] is True
+
+        selected = await client.post("/api/calendar/outlook/calendar", json={"calendarId": "primary"})
+        assert selected.status == 200 and (await selected.json())["connected"] is True
+        assert (await client.post("/api/calendar/outlook/calendar", json={})).status == 400
+        assert calendar.selected_calendars == ["primary"]
+
+        assert (await (await client.delete("/api/calendar/outlook")).json())["disconnected"] is True
+        calendar.disconnect_error = ValueError("nothing connected")
+        assert (await client.delete("/api/calendar/outlook")).status == 409
     finally:
         await client.close()
-    assert calendar.begin_calls == [True, False, True, True]
 
 
 @pytest.mark.asyncio
-async def test_connect_reports_a_conflicting_handshake():
-    calendar = _StubCalendar()
-    calendar.begin_error = ValueError("a sign-in is already pending")
-    client = await _client(calendar)
-    try:
-        response = await client.post("/api/calendar/outlook/connect")
-        assert response.status == 409
-        assert (await response.json())["message"] == "a sign-in is already pending"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_callback_answers_the_browser_in_html_on_every_path():
+async def test_callback_answers_html_keeps_connection_on_sync_error_and_redacts_secrets():
     calendar = _StubCalendar()
     client = await _client(calendar)
     try:
         ok = await client.get("/api/calendar/outlook/callback", params={"state": "s1", "code": "c1"})
-        assert ok.status == 200
-        assert ok.content_type == "text/html"
-        assert "connected" in (await ok.text()).lower()
+        assert ok.status == 200 and ok.content_type == "text/html" and "connected" in (await ok.text()).lower()
 
         cancelled = await client.get("/api/calendar/outlook/callback", params={"error": "access_denied", "state": "s2"})
-        assert cancelled.status == 400
-        assert cancelled.content_type == "text/html"
+        assert cancelled.status == 400 and cancelled.content_type == "text/html"
+
+        calendar.sync_error = TimeoutError()
+        sync_warn = await client.get("/api/calendar/outlook/callback", params={"state": "s3", "code": "c3"})
+        assert sync_warn.status == 200 and "Sync now" in await sync_warn.text()
+
+        calendar.sync_error = None
+        calendar.complete_error = RuntimeError("client_secret=hunter2 rejected")
+        failed = await client.get("/api/calendar/outlook/callback", params={"state": "s4", "code": "c4"})
+        body = await failed.text()
+        assert failed.status == 400 and "hunter2" not in body and "try again" in body.lower()
     finally:
         await client.close()
 
-    assert calendar.completed == [("s1", "c1")]
+    assert calendar.completed == [("s1", "c1"), ("s3", "c3")]
     assert calendar.cancelled == ["s2"]
-
-
-@pytest.mark.asyncio
-async def test_callback_never_leaks_the_authorization_failure_into_the_page():
-    calendar = _StubCalendar()
-    calendar.complete_error = RuntimeError("client_secret=hunter2 rejected")
-    client = await _client(calendar)
-    try:
-        response = await client.get("/api/calendar/outlook/callback", params={"state": "s", "code": "c"})
-        assert response.status == 400
-        body = await response.text()
-        assert "hunter2" not in body
-        assert "try again" in body.lower()
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_callback_keeps_the_connection_when_only_the_first_sync_fails():
-    calendar = _StubCalendar()
-    calendar.sync_error = TimeoutError()
-    client = await _client(calendar)
-    try:
-        response = await client.get("/api/calendar/outlook/callback", params={"state": "s", "code": "c"})
-        assert response.status == 200
-        assert "Sync now" in await response.text()
-    finally:
-        await client.close()
-
-    assert calendar.completed == [("s", "c")]
     assert calendar.recorded_errors == ["TimeoutError"]
 
 
 @pytest.mark.asyncio
-async def test_sync_reports_the_change_count_with_fresh_status():
+async def test_sync_failures_record_error_and_redact_provider_details():
     calendar = _StubCalendar()
     client = await _client(calendar)
     try:
-        payload = await (await client.post("/api/calendar/outlook/sync")).json()
-        assert payload["changed"] == 3
-        assert payload["connected"] is True
+        for error, expected_status in (
+            (ValueError("not connected"), 409),
+            (TimeoutError(), 504),
+            (RuntimeError("https://graph.microsoft.com/v1.0/me?token=abc"), 502),
+        ):
+            calendar.sync_error = error
+            response = await client.post("/api/calendar/outlook/sync")
+            assert response.status == expected_status, f"{type(error).__name__}"
+            msg = (await response.json())["message"]
+            assert msg and "token=abc" not in msg, f"{type(error).__name__}"
     finally:
         await client.close()
 
-
-@pytest.mark.asyncio
-async def test_calendar_selection_is_validated_and_returns_fresh_status():
-    calendar = _StubCalendar()
-    client = await _client(calendar)
-    try:
-        response = await client.post("/api/calendar/outlook/calendar", json={"calendarId": "primary"})
-        assert response.status == 200
-        assert (await response.json())["connected"] is True
-
-        invalid = await client.post("/api/calendar/outlook/calendar", json={})
-        assert invalid.status == 400
-    finally:
-        await client.close()
-    assert calendar.selected_calendars == ["primary"]
+    assert calendar.recorded_errors == ["ValueError", "TimeoutError", "RuntimeError"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "expected_status", "recorded"),
-    [
-        (ValueError("not connected"), 409, "ValueError"),
-        (TimeoutError(), 504, "TimeoutError"),
-        (RuntimeError("graph 500"), 502, "RuntimeError"),
-    ],
-)
-async def test_every_sync_failure_is_recorded_before_the_response(error, expected_status, recorded):
-    calendar = _StubCalendar()
-    calendar.sync_error = error
-    client = await _client(calendar)
-    try:
-        response = await client.post("/api/calendar/outlook/sync")
-        assert response.status == expected_status
-        assert (await response.json())["message"]
-    finally:
-        await client.close()
-
-    # A degraded connection has to stay visible in status() afterwards.
-    assert calendar.recorded_errors == [recorded]
-
-
-@pytest.mark.asyncio
-async def test_sync_failure_message_does_not_leak_the_provider_detail():
-    calendar = _StubCalendar()
-    calendar.sync_error = RuntimeError("https://graph.microsoft.com/v1.0/me?token=abc")
-    client = await _client(calendar)
-    try:
-        response = await client.post("/api/calendar/outlook/sync")
-        assert response.status == 502
-        assert "token=abc" not in (await response.json())["message"]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_events_are_refused_while_a_sign_in_is_pending():
-    calendar = _StubCalendar()
-    calendar.authorization_pending = True
-    client = await _client(calendar)
-    try:
-        response = await client.get("/api/calendar/outlook/events")
-        assert response.status == 409
-        assert "sign-in" in (await response.json())["message"]
-    finally:
-        await client.close()
-    assert calendar.event_queries == []
-
-
-@pytest.mark.asyncio
-async def test_events_pass_the_whole_day_window_through():
+async def test_events_route_enforces_pending_signin_passes_window_and_maps_invalid_window():
     calendar = _StubCalendar()
     client = await _client(calendar)
     try:
-        response = await client.get(
+        calendar.authorization_pending = True
+        pending = await client.get("/api/calendar/outlook/events")
+        assert pending.status == 409 and "sign-in" in (await pending.json())["message"]
+        assert calendar.event_queries == []
+
+        calendar.authorization_pending = False
+        ok = await client.get(
             "/api/calendar/outlook/events",
             params={"date": "2026-08-14", "timeZone": "Europe/Berlin", "start": "08:00", "end": "18:00"},
         )
-        assert response.status == 200
-    finally:
-        await client.close()
+        assert ok.status == 200
+        assert calendar.event_queries == [
+            {
+                "day_value": "2026-08-14",
+                "time_zone_name": "Europe/Berlin",
+                "start_value": "08:00",
+                "end_value": "18:00",
+            }
+        ]
 
-    assert calendar.event_queries == [
-        {
-            "day_value": "2026-08-14",
-            "time_zone_name": "Europe/Berlin",
-            "start_value": "08:00",
-            "end_value": "18:00",
-        }
-    ]
-
-
-@pytest.mark.asyncio
-async def test_events_reject_an_unparsable_window():
-    calendar = _StubCalendar()
-    calendar.events_error = ValueError("start must precede end")
-    client = await _client(calendar)
-    try:
-        response = await client.get("/api/calendar/outlook/events")
-        assert response.status == 400
-        assert (await response.json())["message"] == "start must precede end"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_disconnect_confirms_and_reports_a_conflict():
-    calendar = _StubCalendar()
-    client = await _client(calendar)
-    try:
-        assert (await (await client.delete("/api/calendar/outlook")).json())["disconnected"] is True
-
-        calendar.disconnect_error = ValueError("nothing connected")
-        conflict = await client.delete("/api/calendar/outlook")
-        assert conflict.status == 409
+        calendar.events_error = ValueError("start must precede end")
+        bad = await client.get("/api/calendar/outlook/events")
+        assert bad.status == 400 and (await bad.json())["message"] == "start must precede end"
     finally:
         await client.close()
 

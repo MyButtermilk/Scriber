@@ -1293,6 +1293,7 @@ def test_soniox_replay_pipeline_rejects_non_loopback_or_partial_configuration():
         )
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 async def test_disabled_replay_control_plane_is_404_before_token_auth(
     monkeypatch,
@@ -1321,6 +1322,7 @@ async def test_disabled_replay_control_plane_is_404_before_token_auth(
         ctl.shutdown()
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("post_processing_enabled", "post_processing_engine"),
@@ -1359,6 +1361,7 @@ async def test_post_processing_replay_requires_exact_cloud_configuration(
         ctl.shutdown()
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 async def test_manual_stop_prepare_requires_matching_environment_and_request(
     monkeypatch,
@@ -1417,6 +1420,7 @@ async def test_manual_stop_prepare_requires_matching_environment_and_request(
         ctl.shutdown()
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 async def test_invalid_manual_stop_environment_hides_private_routes(
     monkeypatch,
@@ -1452,6 +1456,7 @@ async def test_invalid_manual_stop_environment_hides_private_routes(
         ctl.shutdown()
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", [None, SESSION_ID])
 async def test_visible_stop_request_attests_ready_manual_replay_before_scheduling(
@@ -1532,6 +1537,7 @@ async def test_visible_stop_request_attests_ready_manual_replay_before_schedulin
         ctl.shutdown()
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replay_post_processing", [False, True])
 async def test_enabled_replay_routes_require_native_activation_before_controller_start(

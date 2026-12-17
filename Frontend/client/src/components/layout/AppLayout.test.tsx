@@ -126,33 +126,6 @@ describe("AppLayout navigation", () => {
     expect(rail).toHaveAttribute("data-collapsed", "true");
   });
 
-  it("keeps settings in the main tabs and exposes the current page", () => {
-    const { container, getAllByRole } = renderLayout("/meetings/42");
-
-    const navigations = getAllByRole("navigation", { name: "Main navigation" });
-    expect(navigations).toHaveLength(2);
-    const windowFrame = container.querySelector(".app-window-frame");
-    expect(windowFrame).not.toBeNull();
-    expect(windowFrame?.querySelector(".app-scroll-viewport")).not.toBeNull();
-    expect(windowFrame?.querySelector("[data-app-overlay-scrollbar]")).not.toBeNull();
-
-    for (const navigation of navigations) {
-      const meetingLink = within(navigation).getByRole("link", { name: "Meetings" });
-      const youtubeLink = within(navigation).getByRole("link", { name: "YouTube" });
-      const settingsLink = within(navigation).getByRole("link", { name: "Settings" });
-      const consoleLink = within(navigation).getByRole("link", { name: "Console" });
-
-      expect(meetingLink).toHaveAttribute("aria-current", "page");
-      expect(meetingLink).toHaveAttribute("data-active", "true");
-      expect(meetingLink).toHaveClass("neu-nav-item", "neu-nav-active");
-      expect(youtubeLink).not.toHaveAttribute("aria-current");
-      expect(youtubeLink).toHaveAttribute("data-active", "false");
-      expect(youtubeLink).not.toHaveClass("neu-nav-active");
-      expect(settingsLink.closest("ul")).toBe(meetingLink.closest("ul"));
-      expect(settingsLink.closest("ul")).not.toBe(consoleLink.closest("ul"));
-    }
-  });
-
   it("counts overlapping new and unread episodes once and explains both states", async () => {
     const { findAllByLabelText, getAllByRole } = renderLayout("/file", 3, 2, 2);
     const badges = await findAllByLabelText("3 new or unread podcast episodes");

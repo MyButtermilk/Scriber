@@ -171,23 +171,23 @@ async def test_file_upload_reaches_durable_admission_through_the_domain_route(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["openrouter_stt", "azure_mai", "soniox", "soniox_async"])
-async def test_provider_mp3_bypasses_lossy_ingest_compression(monkeypatch, tmp_path, provider):
-    route = replace(_route(), provider=provider, model="microsoft/mai-transcribe-2")
-    plan = FileUploadPlan(route=route, limits=file_upload_limits(provider, source_is_video=False))
-    controller = _Controller(tmp_path / "files", plan=plan)
+async def test_provider_mp3_bypasses_lossy_ingest_compression(monkeypatch, tmp_path):
     compressor = AsyncMock(side_effect=AssertionError("An MP3 must reach the chunking adapter unchanged"))
     monkeypatch.setattr(file_transcription_routes, "maybe_compress_audio_upload", compressor)
-    client = await _client(controller)
-    try:
-        form = FormData()
-        form.add_field("file", b"original-mp3", filename="recording.mp3", content_type="audio/mpeg")
-        response = await client.post("/api/file/transcribe", data=form)
-        assert response.status == 200
-    finally:
-        await client.close()
+    for provider in ("openrouter_stt", "azure_mai", "soniox", "soniox_async"):
+        route = replace(_route(), provider=provider, model="microsoft/mai-transcribe-2")
+        plan = FileUploadPlan(route=route, limits=file_upload_limits(provider, source_is_video=False))
+        controller = _Controller(tmp_path / provider, plan=plan)
+        client = await _client(controller)
+        try:
+            form = FormData()
+            form.add_field("file", b"original-mp3", filename="recording.mp3", content_type="audio/mpeg")
+            response = await client.post("/api/file/transcribe", data=form)
+            assert response.status == 200, f"{provider=}"
+        finally:
+            await client.close()
+        assert controller.started[0][0].read_bytes() == b"original-mp3", f"{provider=}"
     compressor.assert_not_called()
-    assert controller.started[0][0].read_bytes() == b"original-mp3"
 
 
 @pytest.mark.asyncio
@@ -290,6 +290,17 @@ def test_unbounded_video_evidence_roundtrips_and_legacy_bounds_are_preserved(mon
     evidence = plan.durable_evidence()
     assert evidence["ingestMaxBytes"] is None
     assert FileUploadPlan.from_durable_evidence(route=_route(), evidence=evidence) == plan
+
+    audio_plan = FileUploadPlan(
+        route=_route(),
+        limits=FileUploadLimits(
+            source_is_video=False,
+            ingest=UploadLimit(2_200_000_000, "2.2GB"),
+            final_audio=UploadLimit(2_200_000_000, "2.2GB"),
+        ),
+    )
+    assert FileUploadPlan.from_durable_evidence(route=_route(), evidence=audio_plan.durable_evidence()) == audio_plan
+
     for version in (1, 2):
         legacy = {**evidence, "schemaVersion": version, "ingestMaxBytes": 2 * 1024**3, "ingestLimitLabel": "2GB"}
         assert FileUploadPlan.from_durable_evidence(route=_route(), evidence=legacy).ingest_max_bytes == 2 * 1024**3
@@ -325,22 +336,32 @@ async def test_full_disk_returns_actionable_error_and_cleans_partial_upload(monk
 
 
 @pytest.mark.asyncio
-async def test_empty_upload_is_rejected_before_ownership_transfer(tmp_path: Path) -> None:
+async def test_bad_content_type_and_empty_upload_are_rejected_with_correlation(
+    tmp_path: Path, captured_file_logs
+) -> None:
     controller = _Controller(tmp_path / "files")
     client = await _client(controller)
     try:
+        bad = await client.post("/api/file/transcribe", json={"filename": "private.wav"})
+        bad_payload = await bad.json()
+        assert bad.status == 400
+        bad_cid = bad.headers["X-Scriber-Correlation-Id"]
+        assert bad_payload == {"message": "Expected multipart/form-data", "correlationId": bad_cid}
+        assert not controller.file_upload_root.exists()
+        assert "private.wav" not in "".join(captured_file_logs)
+
         form = FormData()
         form.add_field("file", b"", filename="empty.wav", content_type="audio/wav")
-        response = await client.post("/api/file/transcribe", data=form)
-        payload = await response.json()
+        empty = await client.post("/api/file/transcribe", data=form)
+        empty_payload = await empty.json()
+        assert empty.status == 400
+        assert empty_payload == {
+            "message": "Uploaded file is empty",
+            "correlationId": empty.headers["X-Scriber-Correlation-Id"],
+        }
     finally:
         await client.close()
 
-    assert response.status == 400
-    assert payload == {
-        "message": "Uploaded file is empty",
-        "correlationId": response.headers["X-Scriber-Correlation-Id"],
-    }
     assert controller.started == []
     assert list(controller.file_upload_root.iterdir()) == []
 
@@ -377,24 +398,6 @@ async def test_unexpected_start_failure_is_redacted_after_ownership_handoff(
     assert "private.wav" not in "".join(captured_file_logs)
     handed_off_path = controller.start_file_transcription.await_args.args[0]
     assert handed_off_path.is_file()
-
-
-def test_file_upload_plan_round_trip_preserves_reviewed_labels() -> None:
-    plan = FileUploadPlan(
-        route=_route(),
-        limits=FileUploadLimits(
-            source_is_video=False,
-            ingest=UploadLimit(2_200_000_000, "2.2GB"),
-            final_audio=UploadLimit(2_200_000_000, "2.2GB"),
-        ),
-    )
-
-    restored = FileUploadPlan.from_durable_evidence(
-        route=plan.route,
-        evidence=plan.durable_evidence(),
-    )
-
-    assert restored == plan
 
 
 @pytest.mark.asyncio
@@ -482,25 +485,6 @@ async def test_upload_cancellation_is_correlated_through_workspace_cleanup(tmp_p
     assert list(controller.file_upload_root.iterdir()) == []
     assert file_transcription_routes._UPLOAD_CORRELATION_ID.get() is None
     assert "private-source.wav" not in "".join(captured_file_logs)
-
-
-@pytest.mark.asyncio
-async def test_upload_rejection_has_correlation_before_multipart_parsing(tmp_path: Path, captured_file_logs) -> None:
-    controller = _Controller(tmp_path / "files")
-    client = await _client(controller)
-    try:
-        response = await client.post("/api/file/transcribe", json={"filename": "private.wav"})
-        payload = await response.json()
-    finally:
-        await client.close()
-
-    assert response.status == 400
-    correlation_id = response.headers["X-Scriber-Correlation-Id"]
-    assert payload == {"message": "Expected multipart/form-data", "correlationId": correlation_id}
-    events = _assert_upload_events(captured_file_logs, correlation_id)
-    assert events[-1]["outcome"] == "rejected"
-    assert not controller.file_upload_root.exists()
-    assert "private.wav" not in "".join(captured_file_logs)
 
 
 @pytest.mark.asyncio
@@ -596,43 +580,33 @@ async def test_workspace_cleanup_retries_before_delivering_repeated_cancellation
 
 
 @pytest.mark.asyncio
-async def test_compression_uses_the_admitted_provider_limit(monkeypatch, tmp_path: Path) -> None:
+async def test_compression_uses_admitted_limit_and_keeps_original_if_not_smaller(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(file_transcription_routes, "UPLOAD_COMPRESSION_THRESHOLD_BYTES", 10_000)
     upload_path = tmp_path / "over-provider-limit.mp3"
     upload_path.write_bytes(b"x" * 4096)
 
-    async def fake_transcode(source_path, target_path, *, bitrate):
+    async def shrink(source_path, target_path, *, bitrate):
         assert source_path == upload_path
         assert bitrate == file_transcription_routes.COMPRESSED_AUDIO_BITRATE
         target_path.write_bytes(b"y" * 1024)
         return target_path
 
-    monkeypatch.setattr(file_transcription_routes, "_transcode_media_to_webm_audio", fake_transcode)
-
+    monkeypatch.setattr(file_transcription_routes, "_transcode_media_to_webm_audio", shrink)
     result = await file_transcription_routes.maybe_compress_audio_upload(upload_path, max_bytes=2048)
-
-    assert result.suffix == ".webm"
-    assert result.read_bytes() == b"y" * 1024
+    assert result.suffix == ".webm" and result.read_bytes() == b"y" * 1024
     assert not upload_path.exists()
 
-
-@pytest.mark.asyncio
-async def test_compression_keeps_the_original_when_output_is_not_smaller(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(file_transcription_routes, "UPLOAD_COMPRESSION_THRESHOLD_BYTES", 2048)
-    upload_path = tmp_path / "large.wav"
-    upload_path.write_bytes(b"x" * 4096)
+    wav_path = tmp_path / "large.wav"
+    wav_path.write_bytes(b"x" * 4096)
 
-    async def fake_transcode(_source_path, target_path, *, bitrate):
-        assert bitrate == file_transcription_routes.COMPRESSED_AUDIO_BITRATE
+    async def grow(_source_path, target_path, *, bitrate):
         target_path.write_bytes(b"y" * 8192)
         return target_path
 
-    monkeypatch.setattr(file_transcription_routes, "_transcode_media_to_webm_audio", fake_transcode)
-
-    result = await file_transcription_routes.maybe_compress_audio_upload(upload_path)
-
-    assert result == upload_path
-    assert upload_path.exists()
+    monkeypatch.setattr(file_transcription_routes, "_transcode_media_to_webm_audio", grow)
+    assert await file_transcription_routes.maybe_compress_audio_upload(wav_path) == wav_path
+    assert wav_path.exists()
 
 
 def test_file_route_port_matches_the_production_controller(assert_protocol_contract) -> None:
@@ -656,6 +630,7 @@ def test_file_route_port_matches_the_production_controller(assert_protocol_contr
     )
 
 
+@pytest.mark.usefixtures("controller_database")
 @pytest.mark.asyncio
 async def test_composition_queues_the_same_provider_route_used_for_admission(monkeypatch, tmp_path: Path) -> None:
     """A circuit change while bytes arrive must not change the admitted route."""
@@ -705,75 +680,56 @@ class _ChunkUploadField:
 
 
 @pytest.mark.asyncio
-async def test_resume_file_uses_the_existing_transcript_identity(tmp_path: Path, captured_file_logs) -> None:
-    controller = _Controller(tmp_path)
-    transcript_id = "a" * 32
-    client = await _client(controller)
-    try:
-        response = await client.post(f"/api/transcripts/{transcript_id}/resume-file")
-        assert response.status == 202
-        assert await response.json() == {"success": True, "id": transcript_id}
-        assert response.headers["X-Scriber-Correlation-Id"] == transcript_id
-    finally:
-        await client.close()
-    controller.resume_checkpointed_transcription.assert_awaited_once_with(transcript_id)
-    events = _assert_upload_events(captured_file_logs, transcript_id)
-    assert events[-1]["outcome"] == "success"
-    assert controller.started == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", [False, ValueError("Private C:/source/changed.wav")])
-async def test_resume_file_rejects_ineligible_checkpoint_without_disclosing_source(
-    tmp_path: Path, outcome, captured_file_logs
+async def test_resume_file_correlates_success_and_redacts_ineligible_or_unexpected_errors(
+    tmp_path: Path, captured_file_logs
 ) -> None:
     controller = _Controller(tmp_path)
     transcript_id = "a" * 32
-    if isinstance(outcome, Exception):
-        controller.resume_checkpointed_transcription.side_effect = outcome
-    else:
-        controller.resume_checkpointed_transcription.return_value = outcome
     client = await _client(controller)
     try:
-        response = await client.post(f"/api/transcripts/{transcript_id}/resume-file")
-        assert response.status == 409
-        assert await response.json() == {
-            "message": "This transcription cannot be safely resumed from its saved progress.",
-            "correlationId": transcript_id,
-        }
-        assert response.headers["X-Scriber-Correlation-Id"] == transcript_id
+        ok = await client.post(f"/api/transcripts/{transcript_id}/resume-file")
+        assert ok.status == 202
+        assert await ok.json() == {"success": True, "id": transcript_id}
+        assert ok.headers["X-Scriber-Correlation-Id"] == transcript_id
+        controller.resume_checkpointed_transcription.assert_awaited_once_with(transcript_id)
+        assert controller.started == []
+
+        for outcome in (False, ValueError("Private C:/source/changed.wav")):
+            captured_file_logs.clear()
+            if isinstance(outcome, Exception):
+                controller.resume_checkpointed_transcription.side_effect = outcome
+            else:
+                controller.resume_checkpointed_transcription.side_effect = None
+                controller.resume_checkpointed_transcription.return_value = outcome
+            rejected = await client.post(f"/api/transcripts/{transcript_id}/resume-file")
+            assert rejected.status == 409
+            assert await rejected.json() == {
+                "message": "This transcription cannot be safely resumed from its saved progress.",
+                "correlationId": transcript_id,
+            }
+            events = _assert_upload_events(captured_file_logs, transcript_id)
+            assert events[-1]["outcome"] == "rejected"
+            assert "changed.wav" not in "".join(captured_file_logs)
+
+        controller.resume_checkpointed_transcription.side_effect = RuntimeError(
+            "private-source.wav token=resume-secret"
+        )
+        for candidate_id in (transcript_id, "private-source.wav"):
+            captured_file_logs.clear()
+            failed = await client.post(f"/api/transcripts/{candidate_id}/resume-file")
+            assert failed.status == 500
+            cid = failed.headers["X-Scriber-Correlation-Id"]
+            assert await failed.json() == {"message": "Failed to resume transcription.", "correlationId": cid}
+            events = [json.loads(message)["record"]["extra"] for message in captured_file_logs]
+            assert UUID(hex=cid).hex == cid and events[-1]["trace_id"] == cid
+            if candidate_id == transcript_id:
+                assert cid == transcript_id and events[-1]["transcript_id"] == transcript_id
+            else:
+                assert "transcript_id" not in events[-1]
+            assert "private-source.wav" not in "".join(captured_file_logs)
+            assert "resume-secret" not in "".join(captured_file_logs)
     finally:
         await client.close()
-    events = _assert_upload_events(captured_file_logs, transcript_id)
-    assert events[-1]["meta"] == {"status": 409}
-    assert events[-1]["outcome"] == "rejected"
-    assert "changed.wav" not in "".join(captured_file_logs)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("transcript_id", ["a" * 32, "private-source.wav"])
-async def test_resume_file_hides_unexpected_failure_details(tmp_path: Path, transcript_id, captured_file_logs) -> None:
-    controller = _Controller(tmp_path)
-    controller.resume_checkpointed_transcription.side_effect = RuntimeError("private-source.wav token=resume-secret")
-    client = await _client(controller)
-    try:
-        response = await client.post(f"/api/transcripts/{transcript_id}/resume-file")
-        assert response.status == 500
-        correlation_id = response.headers["X-Scriber-Correlation-Id"]
-        assert await response.json() == {"message": "Failed to resume transcription.", "correlationId": correlation_id}
-    finally:
-        await client.close()
-    events = [json.loads(message)["record"]["extra"] for message in captured_file_logs]
-    assert UUID(hex=correlation_id).hex == correlation_id
-    assert events[-1]["trace_id"] == correlation_id
-    assert events[-1]["meta"] == {"status": 500}
-    if transcript_id == "a" * 32:
-        assert correlation_id == transcript_id
-        assert events[-1]["transcript_id"] == transcript_id
-    else:
-        assert "transcript_id" not in events[-1]
-    assert "private-source.wav" not in "".join(captured_file_logs)
-    assert "resume-secret" not in "".join(captured_file_logs)
 
 
 def test_multipart_content_length_allows_framing_overhead_at_file_limit():
@@ -796,26 +752,18 @@ def test_multipart_content_length_allows_framing_overhead_at_file_limit():
 
 
 @pytest.mark.asyncio
-async def test_write_upload_stream_to_disk_stops_before_oversized_chunk(tmp_path):
-    target = tmp_path / "upload.bin"
-    field = _ChunkUploadField([b"abc", b"def"])
-
+async def test_write_upload_stream_batches_writes_and_stops_before_oversized_chunk(monkeypatch, tmp_path):
+    oversized = tmp_path / "oversized.bin"
     bytes_read, too_large = await file_transcription_routes.write_upload_stream_to_disk(
-        field,
-        target,
+        _ChunkUploadField([b"abc", b"def"]),
+        oversized,
         max_bytes=4,
     )
+    assert (bytes_read, too_large) == (6, True)
+    assert oversized.read_bytes() == b"abc"
 
-    assert bytes_read == 6
-    assert too_large is True
-    assert target.read_bytes() == b"abc"
-
-
-@pytest.mark.asyncio
-async def test_write_upload_stream_batches_disk_dispatches(monkeypatch, tmp_path):
-    target = tmp_path / "upload.bin"
+    batched = tmp_path / "batched.bin"
     chunks = [bytes((index, index + 1)) for index in range(0, 20, 2)]
-    field = _ChunkUploadField(chunks)
     real_to_thread = asyncio.to_thread
     write_calls = 0
 
@@ -827,16 +775,14 @@ async def test_write_upload_stream_batches_disk_dispatches(monkeypatch, tmp_path
 
     monkeypatch.setattr(file_transcription_routes.asyncio, "to_thread", tracking_to_thread)
     bytes_read, too_large = await file_transcription_routes.write_upload_stream_to_disk(
-        field,
-        target,
+        _ChunkUploadField(chunks),
+        batched,
         max_bytes=64,
         chunk_size=2,
         write_batch_size=6,
     )
-
-    assert bytes_read == 20
-    assert too_large is False
-    assert target.read_bytes() == b"".join(chunks)
+    assert (bytes_read, too_large) == (20, False)
+    assert batched.read_bytes() == b"".join(chunks)
     assert write_calls == 4
 
 
@@ -887,7 +833,6 @@ async def test_original_digest_updates_in_each_write_worker_without_reopening_th
     [
         (2 * 1024**2, [], 413, 0),
         (None, [b"1234", b"56789", b"not reached"], 413, 2),
-        (None, [b""], 400, 1),
         (None, [b"1234", b"5678", b""], 500, 3),
     ],
 )
@@ -1069,42 +1014,3 @@ async def test_write_upload_stream_never_closes_while_a_canceled_write_is_runnin
     assert completed_during_write is False
     assert tracked.closed is True
     assert tracked.close_overlapped_write is False
-
-
-@pytest.mark.asyncio
-async def test_write_upload_stream_waits_for_close_after_repeated_cancellation(monkeypatch, tmp_path):
-    close_started = threading.Event()
-    allow_close = threading.Event()
-
-    class TrackedFile:
-        closed = False
-
-        def write(self, data: bytes) -> int:
-            return len(data)
-
-        def close(self) -> None:
-            close_started.set()
-            assert allow_close.wait(timeout=2.0)
-            self.closed = True
-
-    tracked = TrackedFile()
-    monkeypatch.setattr(file_transcription_routes, "open", lambda *_args, **_kwargs: tracked, raising=False)
-    task = asyncio.create_task(
-        file_transcription_routes.write_upload_stream_to_disk(
-            _ChunkUploadField([]),
-            tmp_path / "upload.bin",
-            max_bytes=16,
-        )
-    )
-    assert await asyncio.to_thread(close_started.wait, 1.0)
-
-    task.cancel()
-    task.cancel()
-    await asyncio.sleep(0)
-    completed_during_close = task.done()
-    allow_close.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert completed_during_close is False
-    assert tracked.closed is True

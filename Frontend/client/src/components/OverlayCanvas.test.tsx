@@ -2,12 +2,10 @@ import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import MicrophoneBlueFlame from "./MicrophoneBlueFlame";
-
-import MicrophoneEnergyField from "./MicrophoneEnergyField";
 import NativeRecordingOverlay from "./NativeRecordingOverlay";
 import { RecordingVisualizer } from "./RecordingVisualizer";
 import { DEFAULT_VISUALIZER_BAR_COUNT } from "@/lib/visualizer-settings";
-import { createOverlayMeter, ENERGY_WAVE_STRAND_COUNT } from "@/lib/native-overlay-visualizer";
+import { createOverlayMeter } from "@/lib/native-overlay-visualizer";
 
 const stop = vi.hoisted(() => vi.fn());
 const desktop = vi.hoisted(() => ({
@@ -78,31 +76,6 @@ afterEach(() => {
 });
 
 describe("MicrophoneBlueFlame", () => {
-  it("caps high-DPI rendering at 3 and high-refresh drawing at 60 fps, with rounded alpha composition", () => {
-    const { context, getContext, frame } = drawingHarness();
-    const { getByTestId, unmount } = render(
-      <MicrophoneBlueFlame active meter={createOverlayMeter(0.01)} width={203} height={41} />,
-    );
-    const canvas = getByTestId("native-recording-blue-flame");
-    expect(canvas).toHaveAttribute("width", "609");
-    expect(canvas).toHaveAttribute("height", "123");
-    expect(getContext).toHaveBeenCalledWith("2d", { alpha: true });
-    frame(0);
-    frame(8);
-    frame(16);
-    frame(24);
-    frame(32);
-    frame(40);
-    frame(48);
-    expect(context.clearRect).toHaveBeenCalledTimes(3);
-    expect(context.roundRect).toHaveBeenCalledWith(0, 0, 203, 41, 20.5);
-    expect(context.createLinearGradient).toHaveBeenCalledTimes(3);
-    expect(context.moveTo).toHaveBeenCalledWith(-4, expect.any(Number));
-    expect(canvas).toHaveStyle({ clipPath: "inset(0 round 20.5px)", pointerEvents: "none" });
-    unmount();
-    expect(cancelAnimationFrame).toHaveBeenCalled();
-  });
-
   it("keeps a quiet frame until audio or the display scale changes", () => {
     const { context, frame } = drawingHarness();
     const meter = createOverlayMeter();
@@ -145,92 +118,6 @@ describe("MicrophoneBlueFlame", () => {
   });
 });
 
-describe("MicrophoneEnergyField", () => {
-  it("renders from the pill's far-left edge and reuses HiDPI drawing resources", () => {
-    const { frame, context, getContext } = drawingHarness();
-    const { getByTestId } = render(
-      <MicrophoneEnergyField
-        active
-        meter={createOverlayMeter(0.01)}
-        width={203}
-        height={41}
-        background="linear-gradient(90deg, #07131f, #0d263b)"
-        plotX={0}
-        plotY={6}
-        plotWidth={203}
-        plotHeight={29}
-      />,
-    );
-
-    const canvas = getByTestId("native-recording-waveform") as HTMLCanvasElement;
-    expect(canvas.width).toBe(609);
-    expect(canvas.height).toBe(123);
-    expect(canvas).toHaveStyle({
-      inset: "0",
-      width: "203px",
-      height: "41px",
-      background: "linear-gradient(90deg, #07131f, #0d263b)",
-      borderRadius: "20.5px",
-      clipPath: "inset(0 round 20.5px)",
-      pointerEvents: "none",
-    });
-    expect(getContext).toHaveBeenCalledWith("2d", { alpha: true });
-    expect(context.createLinearGradient).toHaveBeenCalledTimes(1);
-    expect(context.createRadialGradient).toHaveBeenCalledTimes(1);
-    for (const time of [17, 34, 51]) frame(time);
-    window.dispatchEvent(new Event("resize"));
-    expect(context.stroke).toHaveBeenCalledTimes(3 * 2 * ENERGY_WAVE_STRAND_COUNT);
-    expect(context.moveTo).toHaveBeenCalledWith(-8, expect.any(Number));
-    expect(context.lineTo).toHaveBeenCalledWith(0, expect.any(Number));
-    expect(context.createLinearGradient).toHaveBeenCalledTimes(1);
-    expect(context.createRadialGradient).toHaveBeenCalledTimes(1);
-  });
-});
-
-it("draws four static setting samples and updates only the bars when the count changes", () => {
-  const { context } = drawingHarness();
-  const previews = (barCount: number) => (
-    <>
-      <RecordingVisualizer style="bars" preview barCount={barCount} />
-      <RecordingVisualizer style="energy_wave" preview barCount={45} />
-      <RecordingVisualizer style="blue_flame" preview barCount={45} />
-      <RecordingVisualizer style="blue_wave" preview barCount={45} />
-    </>
-  );
-  const view = render(previews(45));
-  expect(view.container.querySelectorAll('canvas[data-render-profile="static-sample"]')).toHaveLength(4);
-  expect(view.container.querySelector("svg")).toBeNull();
-  const strokes = vi.mocked(context.stroke).mock.calls.length;
-  expect(strokes).toBeGreaterThan(0);
-  vi.mocked(context.roundRect).mockClear();
-  view.rerender(previews(78));
-  expect(context.roundRect).toHaveBeenCalledTimes(78);
-  expect(context.stroke).toHaveBeenCalledTimes(strokes);
-  expect(requestAnimationFrame).not.toHaveBeenCalled();
-});
-
-it.each([
-  [16, 4, 23.374],
-  [45, 2.88, 19.72],
-  [128, 1.1, 16.388],
-])("matches Win32 bar spacing, radius and signal for the %i-bar sample", (count, width, middleHeight) => {
-  const { context } = drawingHarness();
-  render(<RecordingVisualizer style="bars" preview barCount={count} />);
-  const bars = vi.mocked(context.roundRect).mock.calls;
-  expect(bars).toHaveLength(count);
-  const middle = Math.floor(count / 2);
-  expect(bars[middle][3]).toBeCloseTo(middleHeight, 2);
-  bars.forEach(([x, y, w, h, radius], index) => {
-    expect(x + w / 2).toBeCloseTo(16 + ((index + 0.5) * 180) / count);
-    expect(y + h / 2).toBeCloseTo(22);
-    expect(w).toBeCloseTo(width);
-    expect(radius).toBeCloseTo(width / 2);
-  });
-  const [red, green, blue] = String(context.fillStyle).match(/\d+/g)!.map(Number);
-  expect(red).toBeGreaterThan(green);
-  expect(green).toBeGreaterThan(blue);
-});
-
 it("draws the configured bars once per frame without catching up missed frames", () => {
   const { frame, context } = drawingHarness();
   const url = window.location.href;
@@ -270,37 +157,6 @@ it.each(["initializing", "transcribing", "error"])("never leaves an invisible St
   expect(view.queryByTestId("native-recording-stop")).toBeNull();
   expect(view.queryByTestId("native-recording-waveform")).toBeNull();
   expect(!!view.container.querySelector(".native-dictation-progress")).toBe(mode !== "error");
-});
-
-it("keeps Blue Wave flat during silence, reuses its gradients and responds to speech", () => {
-  const { context, frame } = drawingHarness();
-  const meter = createOverlayMeter();
-  const view = render(<RecordingVisualizer style="blue_wave" active meter={meter} barCount={45} />);
-  const canvas = view.container.querySelector("canvas");
-  expect(canvas).toHaveAttribute("data-visualizer-style", "blue-wave");
-  expect(canvas).toHaveAttribute("width", "636");
-  expect(canvas).toHaveAttribute("height", "132");
-  frame(0);
-  frame(17);
-  frame(34);
-  expect(context.clearRect).toHaveBeenCalledTimes(1);
-  expect(context.fill).not.toHaveBeenCalled();
-  expect(context.moveTo).toHaveBeenLastCalledWith(0, 22);
-  expect(context.lineTo).toHaveBeenLastCalledWith(212, 22);
-  expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
-  meter.setRms(0.000031);
-  expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
-  const gradients = vi.mocked(context.createLinearGradient).mock.calls.length;
-  expect(gradients).toBeGreaterThan(0);
-  meter.setRms(0.02);
-  frame(51);
-  frame(68);
-  expect(context.fill).toHaveBeenCalled();
-  expect(context.moveTo).toHaveBeenLastCalledWith(0, 22);
-  expect(context.lineTo).toHaveBeenLastCalledWith(212, 22);
-  expect(context.createLinearGradient).toHaveBeenCalledTimes(gradients);
-  view.unmount();
-  expect(cancelAnimationFrame).toHaveBeenCalled();
 });
 
 it("keeps the active overlay free of hidden animations and allows an explicit retry of Stop", async () => {

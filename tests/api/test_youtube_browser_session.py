@@ -67,26 +67,25 @@ async def test_browser_handoff_needs_authenticated_app_acceptance_and_is_one_use
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "origin",
-    [
-        "https://www.youtube.com",
-        "https://evil.test",
-        "null",
-        "",
-        "chrome-extension://invalid",
-        "chrome-extension://" + "a" * 32,
-    ],
-)
-async def test_browser_bridge_rejects_websites_and_does_not_expand_general_cors(origin):
+async def test_browser_bridge_rejects_websites_and_does_not_expand_general_cors():
     app = web.Application(middlewares=[bridge.browser_session_middleware])
     app[bridge.APP_BROWSER_SESSION] = bridge.BrowserSessionHandoff()
     async with TestClient(TestServer(app, host="127.0.0.1")) as client:
-        response = await client.post(
-            "/api/youtube/browser-session/offer", headers={"Origin": origin}, json={"secret": SECRET, "videoId": VIDEO}
-        )
-        assert response.status == 403
-        assert "Access-Control-Allow-Origin" not in response.headers
+        for origin in (
+            "https://www.youtube.com",
+            "https://evil.test",
+            "null",
+            "",
+            "chrome-extension://invalid",
+            "chrome-extension://" + "a" * 32,
+        ):
+            response = await client.post(
+                "/api/youtube/browser-session/offer",
+                headers={"Origin": origin},
+                json={"secret": SECRET, "videoId": VIDEO},
+            )
+            assert response.status == 403, f"{origin=!r}"
+            assert "Access-Control-Allow-Origin" not in response.headers, f"{origin=!r}"
 
 
 @pytest.mark.asyncio

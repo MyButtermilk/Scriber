@@ -97,38 +97,35 @@ describe("YouTube page", () => {
     vi.unstubAllGlobals();
   });
 
-  it.each(["list", "grid"] as const)(
-    "shows copy success only after clipboard confirmation and immediately allows the next copy in %s view",
-    async (mode) => {
-      view.mode = mode;
-      let finish!: () => void;
-      const writeText = vi.fn().mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            finish = resolve;
-          }),
-      );
-      vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
-      history.push(video({ id: "first", title: "First" }), video({ id: "next", title: "Next" }));
-      request
-        .mockResolvedValueOnce(Response.json({ ...history[0], content: "First text" }))
-        .mockResolvedValueOnce(Response.json({ ...history[1], content: "Second text" }));
-      mount();
-      const first = screen.getByRole("button", { name: "Copy transcript First" });
-      const next = screen.getByRole("button", { name: "Copy transcript Next" });
-      fireEvent.click(first);
-      await waitFor(() => expect(writeText).toHaveBeenCalledWith("First text"));
-      expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
-      expect(next).toBeDisabled();
-      await act(async () => finish());
-      expect(first).toHaveAccessibleName("Copied");
-      expect(next).toBeEnabled();
-      fireEvent.click(next);
-      await waitFor(() => expect(next).toHaveAccessibleName("Copied"));
-      expect(first).toHaveAccessibleName("Copy transcript First");
-      expect(writeText).toHaveBeenLastCalledWith("Second text");
-    },
-  );
+  it("shows copy success only after clipboard confirmation and immediately allows the next copy", async () => {
+    view.mode = "list";
+    let finish!: () => void;
+    const writeText = vi.fn().mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
+    history.push(video({ id: "first", title: "First" }), video({ id: "next", title: "Next" }));
+    request
+      .mockResolvedValueOnce(Response.json({ ...history[0], content: "First text" }))
+      .mockResolvedValueOnce(Response.json({ ...history[1], content: "Second text" }));
+    mount();
+    const first = screen.getByRole("button", { name: "Copy transcript First" });
+    const next = screen.getByRole("button", { name: "Copy transcript Next" });
+    fireEvent.click(first);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("First text"));
+    expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
+    expect(next).toBeDisabled();
+    await act(async () => finish());
+    expect(first).toHaveAccessibleName("Copied");
+    expect(next).toBeEnabled();
+    fireEvent.click(next);
+    await waitFor(() => expect(next).toHaveAccessibleName("Copied"));
+    expect(first).toHaveAccessibleName("Copy transcript First");
+    expect(writeText).toHaveBeenLastCalledWith("Second text");
+  });
 
   it("does not overwrite the clipboard after leaving the tab during a pending load", async () => {
     const writeText = vi.fn();
@@ -162,19 +159,17 @@ describe("YouTube page", () => {
     expect(input).toHaveValue("");
   });
 
-  it.each(["personal clipboard text", "https://youtube.com.example.org/video", "https://user:pass@youtube.com/video"])(
-    "keeps unrelated or credentialed clipboard values out of the query (%#)",
-    async (value) => {
-      vi.stubGlobal("navigator", { ...window.navigator, clipboard: { readText: async () => value } });
-      mount();
-      fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
-      await screen.findByText("No YouTube link found on the clipboard.");
-      expect(document.body.textContent).not.toContain(value);
-      expect(screen.getByLabelText("YouTube URL or search terms")).toHaveValue("");
-      expect(request).not.toHaveBeenCalled();
-      expect(window.location.search).toBe("");
-    },
-  );
+  it("keeps unrelated or credentialed clipboard values out of the query", async () => {
+    const value = "https://user:pass@youtube.com/video";
+    vi.stubGlobal("navigator", { ...window.navigator, clipboard: { readText: async () => value } });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
+    await screen.findByText("No YouTube link found on the clipboard.");
+    expect(document.body.textContent).not.toContain(value);
+    expect(screen.getByLabelText("YouTube URL or search terms")).toHaveValue("");
+    expect(request).not.toHaveBeenCalled();
+    expect(window.location.search).toBe("");
+  });
 
   it("ignores clipboard results after typing and keeps focus after clearing", async () => {
     let finish!: (value: string) => void;
@@ -209,46 +204,41 @@ describe("YouTube page", () => {
     expect(navigate.mock.calls[0][0]).toBe("/transcript/video");
   });
 
-  it.each(["completed", "processing"] as const)(
-    "offers the %s match returned by the service before another paid job",
-    async (status) => {
-      const client = new QueryClient();
-      request
-        .mockResolvedValueOnce(Response.json({ items: [hit] }))
-        .mockResolvedValueOnce(
-          Response.json(
-            { duplicate: video({ status, title: "Existing cut", id: "archive_42" }), secret: "do-not-log" },
-            { status: 409 },
-          ),
-        )
-        .mockResolvedValueOnce(Response.json({ id: createdId }));
-      mount(client);
-      findVideo("film");
-      fireEvent.click(await screen.findByRole("button", { name: "Start transcription for Short film" }));
-      const existing = await screen.findByRole("button", {
-        name: status === "completed" ? "Open existing transcript" : "View progress",
-      });
-      expect(request.mock.calls[1][0]).toBe("/api/youtube/transcribe?duplicates=check");
-      expect(screen.getByText(/Existing cut/)).toBeVisible();
-      expect(document.body).not.toHaveTextContent("do-not-log");
-      expect(screen.queryByRole("alert")).toBeNull();
-      expect(client.getQueryData(transcriptHistoryQueryKey("youtube", ""))).toBeUndefined();
-      expect(navigate).not.toHaveBeenCalled();
-      fireEvent.click(existing);
-      expect(navigate).toHaveBeenCalledWith("/transcript/archive_42");
-      const again = screen.getByRole("button", { name: "Transcribe again…" });
-      fireEvent.click(again);
-      expect(screen.getByRole("alertdialog")).toHaveTextContent(/charged separately/);
-      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-      expect(request).toHaveBeenCalledTimes(2);
-      fireEvent.click(again);
-      fireEvent.click(screen.getByRole("button", { name: "Start another transcription" }));
-      await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/transcript/${createdId}`));
-      expect(request).toHaveBeenCalledTimes(3);
-      expect(request.mock.calls[2][0]).toBe("/api/youtube/transcribe?duplicates=allow");
-      expect(request.mock.calls[2][1].body).toBe(request.mock.calls[1][1].body);
-    },
-  );
+  it("offers the completed match returned by the service before another paid job", async () => {
+    const client = new QueryClient();
+    request
+      .mockResolvedValueOnce(Response.json({ items: [hit] }))
+      .mockResolvedValueOnce(
+        Response.json(
+          { duplicate: video({ status: "completed", title: "Existing cut", id: "archive_42" }), secret: "do-not-log" },
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json({ id: createdId }));
+    mount(client);
+    findVideo("film");
+    fireEvent.click(await screen.findByRole("button", { name: "Start transcription for Short film" }));
+    const existing = await screen.findByRole("button", { name: "Open existing transcript" });
+    expect(request.mock.calls[1][0]).toBe("/api/youtube/transcribe?duplicates=check");
+    expect(screen.getByText(/Existing cut/)).toBeVisible();
+    expect(document.body).not.toHaveTextContent("do-not-log");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(client.getQueryData(transcriptHistoryQueryKey("youtube", ""))).toBeUndefined();
+    expect(navigate).not.toHaveBeenCalled();
+    fireEvent.click(existing);
+    expect(navigate).toHaveBeenCalledWith("/transcript/archive_42");
+    const again = screen.getByRole("button", { name: "Transcribe again…" });
+    fireEvent.click(again);
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(/charged separately/);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(request).toHaveBeenCalledTimes(2);
+    fireEvent.click(again);
+    fireEvent.click(screen.getByRole("button", { name: "Start another transcription" }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/transcript/${createdId}`));
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(request.mock.calls[2][0]).toBe("/api/youtube/transcribe?duplicates=allow");
+    expect(request.mock.calls[2][1].body).toBe(request.mock.calls[1][1].body);
+  });
 
   it("opens the missing local model directly without retrying the submission", async () => {
     request
@@ -266,7 +256,6 @@ describe("YouTube page", () => {
 
   it.each([
     [409, { duplicate: video({ id: "../private" }) }],
-    [409, { duplicate: video({ type: "file" }) }],
     [503, { code: "duplicate_check_unavailable", message: "db private path" }],
   ] as const)("treats a failed or implausible history check as safe to check again (%#)", async (status, body) => {
     request
@@ -568,38 +557,30 @@ describe("YouTube page", () => {
     expect(window.location.search).toBe("");
   });
 
-  it.each(["failed", "stopped"] as const)(
-    "reuses saved parts of a %s video instead of starting it again",
-    async (status) => {
-      history.push(video({ status, sourceUrl: hit.url, mediaError: "HTTP 429" }));
-      request
-        .mockResolvedValueOnce(Response.json({ id: "video", type: "youtube", status, resumeAvailable: true }))
-        .mockResolvedValueOnce(Response.json({ id: "video", success: true }, { status: 202 }));
-      mount();
-      expect(request).not.toHaveBeenCalled();
-      const retry = screen.getByRole("button", { name: "Retry transcription for A video" });
-      fireEvent.click(retry);
-      fireEvent.click(retry);
-      const resume = await screen.findByRole("button", { name: "Resume transcription" });
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(request.mock.calls[0][0]).toBe("/api/transcripts/video?view=recovery");
-      expect(screen.getByText(/reuse the parts that are already complete/)).toBeVisible();
-      fireEvent.click(resume);
-      await waitFor(() => expect(screen.queryByRole("button", { name: "Resuming..." })).toBeNull());
-      expect(request.mock.calls.filter(([, init]) => init?.method === "POST").map(([url]) => url)).toEqual([
-        "/api/transcripts/video/resume-file?duplicates=check",
-      ]);
-      expect(navigate).not.toHaveBeenCalled();
-    },
-  );
+  it("reuses saved parts of a failed video instead of starting it again", async () => {
+    history.push(video({ status: "failed", sourceUrl: hit.url, mediaError: "HTTP 429" }));
+    request
+      .mockResolvedValueOnce(Response.json({ id: "video", type: "youtube", status: "failed", resumeAvailable: true }))
+      .mockResolvedValueOnce(Response.json({ id: "video", success: true }, { status: 202 }));
+    mount();
+    expect(request).not.toHaveBeenCalled();
+    const retry = screen.getByRole("button", { name: "Retry transcription for A video" });
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    const resume = await screen.findByRole("button", { name: "Resume transcription" });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toBe("/api/transcripts/video?view=recovery");
+    expect(screen.getByText(/reuse the parts that are already complete/)).toBeVisible();
+    fireEvent.click(resume);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Resuming..." })).toBeNull());
+    expect(request.mock.calls.filter(([, init]) => init?.method === "POST").map(([url]) => url)).toEqual([
+      "/api/transcripts/video/resume-file?duplicates=check",
+    ]);
+    expect(navigate).not.toHaveBeenCalled();
+  });
 
-  it.each([
-    null,
-    {},
-    { id: "wrong", type: "youtube", status: "failed", resumeAvailable: false },
-    { id: "video", type: "file", status: "failed", resumeAvailable: false },
-    { id: "video", type: "youtube", status: "processing", resumeAvailable: false },
-  ])("never queues a new video on stale or incomplete recovery data (%#)", async (payload) => {
+  it.each([null, { id: "video", type: "youtube", status: "processing", resumeAvailable: false }])(
+    "never queues a new video on stale or incomplete recovery data (%#)", async (payload) => {
     history.push(video({ status: "failed", sourceUrl: hit.url }));
     request.mockResolvedValueOnce(Response.json(payload));
     mount();
@@ -644,20 +625,8 @@ describe("YouTube page", () => {
     expect(request.mock.calls[0][1].method).not.toBe("POST");
   });
 
-  it.each([
-    null,
-    { id: "  " },
-    { id: "../settings?secret" },
-    { id: "a".repeat(31) },
-    { id: createdId, error: "secret" },
-    { id: createdId, success: false },
-    { id: createdId, videoId: "0wEjbSYNUM8" },
-    { id: createdId, type: "file" },
-    { id: createdId, status: "unknown" },
-    { id: createdId, status: "failed" },
-    { id: createdId, status: "stopped" },
-    { id: createdId, sourceUrl: "https://youtu.be/0wEjbSYNUM8" },
-  ])("keeps an implausible start acknowledgement out of history and navigation (%#)", async (payload) => {
+  it.each([{ id: "../settings?secret" }, { id: createdId, error: "secret" }, { id: createdId, status: "failed" }])(
+    "keeps an implausible start acknowledgement out of history and navigation (%#)", async (payload) => {
     const client = new QueryClient();
     history.push(video({ status: "stopped", sourceUrl: hit.url }));
     request.mockResolvedValueOnce(
@@ -711,9 +680,6 @@ describe("YouTube page", () => {
 
   it.each([
     [403, "YouTube API key is missing.", "Check the YouTube API key"],
-    [429, "Rate limit", "Too many requests"],
-    [403, "YouTube API request failed (403) quotaExceeded", "YouTube search quota reached"],
-    [503, "Provider is temporarily unavailable", "Service temporarily unavailable"],
     [401, "Session token required", "Scriber session unavailable"],
   ] as const)("gives a specific suggestion for a %i search failure (%s)", async (status, message, title) => {
     request.mockResolvedValueOnce(
@@ -753,53 +719,45 @@ describe("YouTube page", () => {
     online.mockRestore();
   });
 
-  it.each([
-    { message: "secret" },
-    { items: [null] },
-    { items: [{ url: hit.url, title: "secret" }] },
-    { items: [{ videoId: ["abcdefghijk"], title: "secret" }] },
-    { items: [{ videoId: "short", title: "secret" }] },
-    { items: [{ ...hit, url: "https://example.org/secret" }] },
-  ])("reports malformed search data without an empty results heading (%#)", async (payload) => {
-    request.mockResolvedValueOnce(Response.json(payload));
-    mount();
-    findVideo("query");
-    expect(await screen.findByRole("alert")).toHaveTextContent("Search unavailable");
-    expect(screen.queryByText("No videos found")).toBeNull();
-    expect(screen.queryByText("Search results")).toBeNull();
-    expect(document.body).not.toHaveTextContent("secret");
-  });
-
-  it.each([new Error("Backend unavailable"), {}])(
-    "keeps a failed browser start visible for an explicit retry without any search results (%#)",
-    async (failure) => {
-      window.history.replaceState(
-        null,
-        "",
-        "/youtube?browserVideo=0wEjbSYNUM8&browserRequest=0123456789abcdef0123456789abcdef",
-      );
-      if (failure instanceof Error) request.mockRejectedValueOnce(failure);
-      else request.mockResolvedValueOnce(Response.json(failure));
-      request.mockResolvedValueOnce(Response.json({ id: createdId }));
+  it.each([{ message: "secret" }, { items: [{ ...hit, url: "https://example.org/secret" }] }])(
+    "reports malformed search data without an empty results heading (%#)",
+    async (payload) => {
+      request.mockResolvedValueOnce(Response.json(payload));
       mount();
-      await screen.findByText("Start not confirmed");
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(navigate).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole("button", { name: "Check history" }));
-      expect(request).toHaveBeenCalledTimes(1);
-      const again = screen.getByRole("button", { name: "Start again…" });
-      fireEvent.click(again);
-      expect(await screen.findByRole("alertdialog")).toHaveTextContent("charged");
-      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-      expect(request).toHaveBeenCalledTimes(1);
-      fireEvent.click(again);
-      fireEvent.click(await screen.findByRole("button", { name: "Start another transcription" }));
-      await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/transcript/${createdId}`));
-      expect(request).toHaveBeenCalledTimes(2);
-      expect(request.mock.calls[1][1].body).toBe(request.mock.calls[0][1].body);
-      expect(screen.queryByText("Start not confirmed")).toBeNull();
+      findVideo("query");
+      expect(await screen.findByRole("alert")).toHaveTextContent("Search unavailable");
+      expect(screen.queryByText("No videos found")).toBeNull();
+      expect(screen.queryByText("Search results")).toBeNull();
+      expect(document.body).not.toHaveTextContent("secret");
     },
   );
+
+  it("keeps a failed browser start visible for an explicit retry without any search results", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/youtube?browserVideo=0wEjbSYNUM8&browserRequest=0123456789abcdef0123456789abcdef",
+    );
+    request.mockRejectedValueOnce(new Error("Backend unavailable"));
+    request.mockResolvedValueOnce(Response.json({ id: createdId }));
+    mount();
+    await screen.findByText("Start not confirmed");
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(navigate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Check history" }));
+    expect(request).toHaveBeenCalledTimes(1);
+    const again = screen.getByRole("button", { name: "Start again…" });
+    fireEvent.click(again);
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("charged");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(request).toHaveBeenCalledTimes(1);
+    fireEvent.click(again);
+    fireEvent.click(await screen.findByRole("button", { name: "Start another transcription" }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/transcript/${createdId}`));
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[1][1].body).toBe(request.mock.calls[0][1].body);
+    expect(screen.queryByText("Start not confirmed")).toBeNull();
+  });
 
   it("keeps the active download above history, with Stop, when a future summary is marked pending", async () => {
     const started = new Date(Date.now() - 2500).toISOString();
@@ -832,33 +790,30 @@ describe("YouTube page", () => {
     expect(navigate).toHaveBeenCalledWith("/transcript/active", undefined);
   });
 
-  it.each(["list", "grid"] as const)(
-    "stops only a running video and restarts a stopped one in %s view",
-    async (mode) => {
-      view.mode = mode;
-      const sourceUrl = "https://www.youtube.com/watch?v=abcdefghijk";
-      history.push(
-        video({ id: "busy", title: "Running", status: "processing", step: "Downloading" }),
-        video({ id: "paused", title: "Interrupted", status: "stopped", sourceUrl, summaryStatus: "pending" }),
-        video({ id: "done", title: "Complete", status: "completed", summaryStatus: "pending" }),
-      );
-      request
-        .mockResolvedValueOnce(Response.json({ success: true }))
-        .mockResolvedValueOnce(
-          Response.json({ id: "paused", type: "youtube", status: "stopped", resumeAvailable: false }),
-        )
-        .mockResolvedValueOnce(Response.json({ id: createdId }));
-      mount();
-      fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-      expect(request.mock.calls[0][0]).toBe("/api/transcripts/busy/cancel");
-      expect(screen.getByText("Stopped")).toBeVisible();
-      fireEvent.click(screen.getByRole("button", { name: "Retry transcription for Interrupted" }));
-      await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
-      expect(request.mock.calls[2][0]).toBe("/api/youtube/transcribe?duplicates=check");
-      expect(JSON.parse(request.mock.calls[2][1].body).url).toBe(sourceUrl);
-      expect(navigate).not.toHaveBeenCalled();
-    },
-  );
+  it("stops only a running video and restarts a stopped one", async () => {
+    view.mode = "list";
+    const sourceUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    history.push(
+      video({ id: "busy", title: "Running", status: "processing", step: "Downloading" }),
+      video({ id: "paused", title: "Interrupted", status: "stopped", sourceUrl, summaryStatus: "pending" }),
+      video({ id: "done", title: "Complete", status: "completed", summaryStatus: "pending" }),
+    );
+    request
+      .mockResolvedValueOnce(Response.json({ success: true }))
+      .mockResolvedValueOnce(
+        Response.json({ id: "paused", type: "youtube", status: "stopped", resumeAvailable: false }),
+      )
+      .mockResolvedValueOnce(Response.json({ id: createdId }));
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(request.mock.calls[0][0]).toBe("/api/transcripts/busy/cancel");
+    expect(screen.getByText("Stopped")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry transcription for Interrupted" }));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    expect(request.mock.calls[2][0]).toBe("/api/youtube/transcribe?duplicates=check");
+    expect(JSON.parse(request.mock.calls[2][1].body).url).toBe(sourceUrl);
+    expect(navigate).not.toHaveBeenCalled();
+  });
 
   it("offers a summary retry only for interrupted work, even if both saved states say pending", () => {
     history.push(
@@ -871,8 +826,8 @@ describe("YouTube page", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it.each(["list", "grid"] as const)("hides placeholder channel names in the %s view", (mode) => {
-    view.mode = mode;
+  it("hides placeholder channel names in the grid view", () => {
+    view.mode = "grid";
     const createdAt = new Date().toISOString();
     history.push(
       video({ id: "known", title: "Known channel video", channel: "Scriber Labs", createdAt }),

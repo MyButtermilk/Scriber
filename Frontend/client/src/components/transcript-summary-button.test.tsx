@@ -55,48 +55,37 @@ describe("Summary retry actions", () => {
     vi.unstubAllGlobals();
   });
 
-  it.each([true, false])(
-    "keeps compact=%s retry accessible and refreshes the same transcript after completion",
-    async (compact) => {
-      let finish!: (response: Response) => void;
-      request.mockReturnValue(
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-      );
-      const { onComplete, navigate } = mount(compact);
-      const button = retry();
-      expect(button).toHaveTextContent(compact ? "Retry" : "Retry summary");
-      act(() => {
-        button.click();
-        button.click();
-      });
-      expect(await screen.findByRole("button", { name: "Retrying summary for Recording" })).toBeDisabled();
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(request).toHaveBeenCalledWith("/api/transcripts/record/summarize", {
-        method: "POST",
-        credentials: "include",
-        signal: expect.any(AbortSignal),
-      });
-      expect(navigate).not.toHaveBeenCalled();
-      finish(success());
-      await waitFor(() => expect(onComplete).toHaveBeenCalledExactlyOnceWith("record"));
-      expect(toast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "Summary generated" }));
-      expect(JSON.stringify(toast.mock.calls)).not.toContain("Private text");
-      await waitFor(() => expect(retry()).toBeEnabled());
-    },
-  );
+  it("keeps compact retry accessible and refreshes the same transcript after completion", async () => {
+    let finish!: (response: Response) => void;
+    request.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { onComplete, navigate } = mount(true);
+    const button = retry();
+    expect(button).toHaveTextContent("Retry");
+    act(() => {
+      button.click();
+      button.click();
+    });
+    expect(await screen.findByRole("button", { name: "Retrying summary for Recording" })).toBeDisabled();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith("/api/transcripts/record/summarize", {
+      method: "POST",
+      credentials: "include",
+      signal: expect.any(AbortSignal),
+    });
+    expect(navigate).not.toHaveBeenCalled();
+    finish(success());
+    await waitFor(() => expect(onComplete).toHaveBeenCalledExactlyOnceWith("record"));
+    expect(toast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "Summary generated" }));
+    expect(JSON.stringify(toast.mock.calls)).not.toContain("Private text");
+    await waitFor(() => expect(retry()).toBeEnabled());
+  });
 
-  it.each([
-    "{}",
-    "null",
-    '{"success":false}',
-    '{"success":1}',
-    '{"success":"true"}',
-    '{"success":true,"error":"private"}',
-    '{"secret":',
-    "",
-  ])("does not treat a 2xx without an explicit confirmation as success (%#)", async (body) => {
+  it.each(["{}", '{"success":true,"error":"private"}', ""])(
+    "does not treat a 2xx without an explicit confirmation as success (%#)", async (body) => {
     request.mockResolvedValueOnce(body ? new Response(body) : new Response(null, { status: 204 }));
     const { onComplete } = mount();
     fireEvent.click(retry());

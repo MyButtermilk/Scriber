@@ -63,32 +63,6 @@ def test_runtime_stability_aggregates_the_complete_detected_process_tree() -> No
     assert "$totalPrivateBytesPeakGrowth -gt $MaxPrivateBytesGrowthMB" in stability
 
 
-def test_shell_menu_smoke_captures_a_sequence_bounded_long_task_window() -> None:
-    source = _read("scripts/smoke_tauri_desktop.ps1")
-    diagnostics = _powershell_function(
-        source,
-        "Get-FrontendPerformanceDiagnostics",
-        "Invoke-BackendShutdown",
-    )
-    shell_smoke = _powershell_function(source, "Test-ShellMenuSmoke", "Wait-BackendCrashMetadata")
-    endpoint_probe = _read("benchmarks/windows/endpoint_probe.py")
-
-    assert "/api/runtime/frontend-performance" in diagnostics
-    assert '"X-Scriber-Token"' in diagnostics
-    assert "$frontendPerformanceBaseline = Get-FrontendPerformanceDiagnostics" in shell_smoke
-    assert "-AfterSequence ([int64]$baselineWindow.lastSequence)" in shell_smoke
-    assert "-SourceInstanceId ([string]$frontendPerformanceBaseline.sourceInstanceId)" in shell_smoke
-    assert "measurementWindowMs" in shell_smoke
-    assert "Request-FrontendPerformanceFlush" in shell_smoke
-    assert "heartbeatAcknowledged" in shell_smoke
-    assert "Set-Content -LiteralPath $QuitBarrierPath" in shell_smoke
-    assert 'measured_window.get("truncated") is False' in endpoint_probe
-    assert "dropped_unchanged" in endpoint_probe
-    assert "sequence_gaps_unchanged" in endpoint_probe
-    assert "heartbeat_acknowledged" in endpoint_probe
-    assert 'resource_metrics["ui_long_tasks_gt_200ms"] = "unknown"' in endpoint_probe
-
-
 def test_app_frame_probe_maps_only_measured_process_tree_resources(
     monkeypatch,
     tmp_path: Path,

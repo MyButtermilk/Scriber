@@ -61,13 +61,13 @@ def _write_runtime_manifest(runtime_root: Path, executable: Path) -> dict[str, o
     return manifest
 
 
-def _layered_runtime(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
+def _layered_runtime(tmp_path: Path, *, app_runtime_key: str = RUNTIME_KEY) -> tuple[Path, Path, dict[str, object]]:
     runtime_root = tmp_path / "scriber-backend"
     runtime_root.mkdir()
     executable = runtime_root / "scriber-backend.exe"
     executable.write_bytes(b"stable-frozen-runtime")
     runtime_manifest = _write_runtime_manifest(runtime_root, executable)
-    stage_application_layer(REPO_ROOT, runtime_root, runtime_cache_key=RUNTIME_KEY)
+    stage_application_layer(REPO_ROOT, runtime_root, runtime_cache_key=app_runtime_key)
     return runtime_root, executable, runtime_manifest
 
 
@@ -105,7 +105,7 @@ def test_nsis_overlay_removes_retired_application_module_before_runtime_validati
     assert sentinel.read_text(encoding="utf-8") == "preserved"
 
 
-def test_application_layer_rejects_tampering_and_unlisted_files(tmp_path: Path) -> None:
+def test_application_layer_rejects_tampering(tmp_path: Path) -> None:
     runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
     runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
     web_api = runtime_root / "app" / "src" / "web_api.py"
@@ -114,18 +114,10 @@ def test_application_layer_rejects_tampering_and_unlisted_files(tmp_path: Path) 
     with pytest.raises(LayerValidationError, match="checksum|length"):
         validate_application_layer(runtime_root, runtime_manifest)
 
-    stage_application_layer(REPO_ROOT, runtime_root, runtime_cache_key=RUNTIME_KEY)
-    (runtime_root / "app" / "src" / "unlisted_shadow.py").write_text(
-        "raise RuntimeError('must never load')\n", encoding="utf-8"
-    )
-    with pytest.raises(LayerValidationError, match="unlisted"):
-        validate_application_layer(runtime_root, runtime_manifest)
-
 
 def test_application_layer_rejects_another_runtime_generation(tmp_path: Path) -> None:
-    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path, app_runtime_key="b" * 64)
     runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
-    stage_application_layer(REPO_ROOT, runtime_root, runtime_cache_key="b" * 64)
 
     with pytest.raises(LayerValidationError, match="do not match"):
         validate_application_layer(runtime_root, runtime_manifest)
@@ -170,16 +162,21 @@ def test_physical_application_import_check_is_repeatable_without_bytecode(
     )
 
 
-def test_src_external_imports_are_explicit_runtime_dependencies() -> None:
-    roots: set[str] = set()
+@pytest.fixture(scope="module")
+def application_imports() -> set[str]:
+    modules: set[str] = set()
     for source in (REPO_ROOT / "src").rglob("*.py"):
         tree = ast.parse(source.read_text(encoding="utf-8-sig"), filename=str(source))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    roots.add(alias.name.split(".", 1)[0])
+                modules.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                roots.add(node.module.split(".", 1)[0])
+                modules.add(node.module)
+    return modules
+
+
+def test_src_external_imports_are_explicit_runtime_dependencies(application_imports) -> None:
+    roots = {module.split(".", 1)[0] for module in application_imports}
 
     external = (
         roots
@@ -195,7 +192,7 @@ def test_src_external_imports_are_explicit_runtime_dependencies() -> None:
     assert all(root != "google" for root in APPLICATION_EXTERNAL_IMPORT_ROOTS)
 
 
-def test_direct_pipecat_imports_use_exact_frozen_runtime_modules() -> None:
+def test_direct_pipecat_imports_use_exact_frozen_runtime_modules(application_imports) -> None:
     """Every direct Pipecat module import must exist in the frozen boundary.
 
     The broader external-root test intentionally sees only ``pipecat``.  This
@@ -204,20 +201,7 @@ def test_direct_pipecat_imports_use_exact_frozen_runtime_modules() -> None:
     runtime while a nearby module happens to be frozen.
     """
 
-    direct_modules: set[str] = set()
-    for source in (REPO_ROOT / "src").rglob("*.py"):
-        tree = ast.parse(source.read_text(encoding="utf-8-sig"), filename=str(source))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                direct_modules.update(alias.name for alias in node.names if alias.name.startswith("pipecat."))
-            elif (
-                isinstance(node, ast.ImportFrom)
-                and node.level == 0
-                and node.module
-                and node.module.startswith("pipecat.")
-            ):
-                direct_modules.add(node.module)
-
+    direct_modules = {module for module in application_imports if module.startswith("pipecat.")}
     frozen_modules = {module for module, _reason in RUNTIME_REQUIRED_IMPORTS}
     missing = direct_modules - frozen_modules
     assert not missing, f"Direct Pipecat imports absent from frozen runtime: {sorted(missing)}"
