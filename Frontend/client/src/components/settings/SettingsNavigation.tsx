@@ -1,17 +1,5 @@
 import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import {
-  AudioLines,
-  BookOpenText,
-  KeyRound,
-  Languages,
-  Mic,
-  MonitorCog,
-  Search,
-  Sparkles,
-  Users,
-  X,
-  type LucideIcon,
-} from "lucide-react";
+import { Search, X } from "lucide-react";
 import { isTauriRuntime } from "@/lib/backend";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useI18n } from "@/i18n";
@@ -22,17 +10,18 @@ import {
   type SettingsSectionKey,
 } from "@/lib/settings-presentation";
 import { API_CREDENTIAL_SPECS, credentialAnchor } from "./settings-catalog";
+import { SETTINGS_SECTION_ICONS } from "./settings-section-icons";
 
-const sections = {
-  transcription: { label: "Recording", icon: Mic },
-  providers: { label: "Speech-to-text", icon: AudioLines },
-  cleanup: { label: "Vocabulary & cleanup", icon: BookOpenText },
-  meetings: { label: "Meetings", icon: Users },
-  summarization: { label: "Summarization", icon: Sparkles },
-  apiKeys: { label: "API keys", icon: KeyRound },
-  language: { label: "Language", icon: Languages },
-  updates: { label: "App & updates", icon: MonitorCog },
-} satisfies Record<SettingsSectionKey, { label: string; icon: LucideIcon }>;
+const labels = {
+  transcription: "Recording",
+  providers: "Speech-to-text",
+  cleanup: "Vocabulary & cleanup",
+  meetings: "Meetings",
+  summarization: "Summarization",
+  apiKeys: "API keys",
+  language: "Language",
+  updates: "App & updates",
+} satisfies Record<SettingsSectionKey, string>;
 
 type Navigate = (section: SettingsSectionKey, target?: string) => void;
 
@@ -51,13 +40,13 @@ export function SettingsNavigation({ active, onChoose }: { active: SettingsSecti
       >
         {SETTINGS_SECTION_KEYS.map((section) => (
           <option key={section} value={section}>
-            {t(sections[section].label)}
+            {t(labels[section])}
           </option>
         ))}
       </select>
       <div>
         {SETTINGS_SECTION_KEYS.map((section) => {
-          const { label, icon: Icon } = sections[section];
+          const Icon = SETTINGS_SECTION_ICONS[section];
           return (
             <a
               key={section}
@@ -70,8 +59,8 @@ export function SettingsNavigation({ active, onChoose }: { active: SettingsSecti
                 onChoose(section);
               }}
             >
-              <Icon aria-hidden="true" size={17} />
-              {t(label)}
+              <Icon aria-hidden="true" size={18} strokeWidth={active === section ? 2 : 1.75} />
+              {t(labels[section])}
             </a>
           );
         })}
@@ -177,7 +166,7 @@ export function SettingsSearch({ onChoose }: { onChoose: Navigate }) {
     }
     return entries.map((item) => ({
       ...item,
-      terms: normalize([item.label, t(sections[item.section].label), item.keywords].join(" ")),
+      terms: normalize([item.label, t(labels[item.section]), item.keywords].join(" ")),
     }));
   }, [t]);
   const words = normalize(query).split(" ");
@@ -258,7 +247,7 @@ export function SettingsSearch({ onChoose }: { onChoose: Navigate }) {
                 onClick={() => choose(item)}
               >
                 <span>{item.label}</span>
-                <small>{t(sections[item.section].label)}</small>
+                <small>{t(labels[item.section])}</small>
               </div>
             ))
           ) : (

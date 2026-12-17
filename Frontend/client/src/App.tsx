@@ -27,6 +27,7 @@ import { publishMicrophoneState } from "@/lib/microphone-state";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
+import { RouteActiveContext } from "@/contexts/RouteActiveContext";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { RouteDocumentTitle } from "@/components/RouteDocumentTitle";
@@ -45,7 +46,7 @@ import {
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
 import { dismiss, toast } from "@/hooks/use-toast";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauriRuntime } from "@/lib/backend";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
@@ -79,31 +80,81 @@ function PageLoader() {
   );
 }
 
+// Keep expensive virtual lists between primary tabs. Activity disconnects
+// their effects (socket, timers, query observers, shortcuts and measurements)
+// while hidden. The shared recorder and player live outside this boundary.
+const RETAINED_TABS = [
+  { path: "/", key: "live-mic", component: LiveMic },
+  { path: "/file", key: "file", component: FileTranscribe },
+  { path: "/debug", key: "debug", component: DebugConsole },
+] as const;
+
+function RetainedTab({
+  tab,
+  active,
+  onNavigateHome,
+}: {
+  tab: (typeof RETAINED_TABS)[number];
+  active: boolean;
+  onNavigateHome?: () => void;
+}) {
+  const [visited, setVisited] = useState(active);
+  if (!visited) {
+    if (!active) return null;
+    setVisited(true);
+  }
+  const Component = tab.component;
+  return (
+    <div inert={!active} hidden={!active} data-route-panel={tab.key} data-route-active={active}>
+      <AppErrorBoundary variant="route" resetKey={active ? tab.path : undefined} onNavigateHome={onNavigateHome}>
+        <Activity mode={active ? "visible" : "hidden"}>
+          <RouteActiveContext.Provider value={active}>
+            <Suspense fallback={<PageLoader />}>
+              <Component />
+            </Suspense>
+          </RouteActiveContext.Provider>
+        </Activity>
+      </AppErrorBoundary>
+    </div>
+  );
+}
+
 function TabRoutes() {
   const [location, setLocation] = useLocation();
+  const navigateHome = useCallback(() => setLocation("/"), [setLocation]);
+  const path = location.replace(/\/$/, "").toLowerCase() || "/";
+  const current = RETAINED_TABS.find((tab) => tab.path === path);
+
   return (
     <AppLayout path={location}>
-      <AppErrorBoundary
-        variant="route"
-        resetKey={location}
-        onNavigateHome={location === "/" ? undefined : () => setLocation("/")}
-      >
-        <Suspense fallback={<PageLoader />}>
-          <Switch>
-            <Route path="/" component={LiveMic} />
-            <Route path="/meetings/:id" component={Meetings} />
-            <Route path="/meetings" component={Meetings} />
-            <Route path="/youtube" component={Youtube} />
-            <Route path="/file" component={FileTranscribe} />
-            <Route path="/podcasts" component={Podcasts} />
-            <Route path="/debug" component={DebugConsole} />
-            <Route path="/settings" component={Settings} />
-            {/* Keyed by id: moving between transcripts must not carry page state over. */}
-            <Route path="/transcript/:id">{(params) => <TranscriptDetail key={params.id} />}</Route>
-            <Route component={NotFound} />
-          </Switch>
-        </Suspense>
-      </AppErrorBoundary>
+      {/* Entering the reader ends a history visit. Back opens the saved URL,
+          scroll anchor and focus target from that particular history entry. */}
+      {!path.startsWith("/transcript/") &&
+        RETAINED_TABS.map((tab) => (
+          <RetainedTab
+            key={tab.key}
+            tab={tab}
+            active={tab === current}
+            onNavigateHome={tab.path === "/" ? undefined : navigateHome}
+          />
+        ))}
+      {!current && (
+        <AppErrorBoundary variant="route" resetKey={location} onNavigateHome={navigateHome}>
+          <Suspense fallback={<PageLoader />}>
+            {/* These routes own visit-scoped effects and state: meeting notes,
+                YouTube handoffs, episode visibility and credential dialogs. */}
+            <Switch>
+              <Route path="/meetings/:id" component={Meetings} />
+              <Route path="/meetings" component={Meetings} />
+              <Route path="/youtube" component={Youtube} />
+              <Route path="/podcasts" component={Podcasts} />
+              <Route path="/settings" component={Settings} />
+              <Route path="/transcript/:id">{(params) => <TranscriptDetail key={params.id} />}</Route>
+              <Route component={NotFound} />
+            </Switch>
+          </Suspense>
+        </AppErrorBoundary>
+      )}
     </AppLayout>
   );
 }

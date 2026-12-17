@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type SetStateAction } from "react";
 
 type ParseFn<T> = (raw: string | null) => T;
 type SerializeFn<T> = (value: T) => string | null;
@@ -35,27 +35,42 @@ export function useUrlQueryState<T>(key: string, defaultValue: T, options: UseUr
   }, [defaultValue, key]);
 
   const [value, setValue] = useState<T>(readFromUrl);
+  const pathname = useRef<string | null>(null);
+  const edited = useRef(false);
+  const edit = useCallback((next: SetStateAction<T>) => {
+    edited.current = true;
+    setValue(next);
+  }, []);
   const syncDelayMs = options.syncDelayMs ?? 0;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (typeof window === "undefined") {
       return;
     }
-    const onPopState = () => {
+    // Activity reconnects layout effects on reveal, including when a history
+    // entry was selected while this page was asleep. The URL wins over drafts.
+    const reconnecting = pathname.current !== null;
+    pathname.current = window.location.pathname;
+    const restore = () => {
+      if (window.location.pathname !== pathname.current) return;
+      edited.current = false;
       setValue(readFromUrl());
     };
-    window.addEventListener("popstate", onPopState);
+    if (reconnecting) restore();
+    window.addEventListener("popstate", restore);
     return () => {
-      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("popstate", restore);
     };
   }, [readFromUrl]);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
+    if (typeof window === "undefined" || !edited.current) {
       return;
     }
 
     const sync = () => {
+      if (!edited.current || window.location.pathname !== pathname.current) return;
+      edited.current = false;
       const params = new URLSearchParams(window.location.search);
       const serialized = serializeRef.current(value);
       const serializedDefault = serializeRef.current(defaultValue);
@@ -87,5 +102,5 @@ export function useUrlQueryState<T>(key: string, defaultValue: T, options: UseUr
     sync();
   }, [defaultValue, key, syncDelayMs, value]);
 
-  return [value, setValue] as const;
+  return [value, edit] as const;
 }

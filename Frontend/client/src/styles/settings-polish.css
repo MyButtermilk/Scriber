@@ -235,8 +235,8 @@
 }
 .settings-intro > svg {
   color: hsl(var(--primary));
-  width: 2.625rem;
-  height: 2.625rem;
+  width: 2.5rem;
+  height: 2.5rem;
   background: var(--tint);
   border-radius: 0.8rem;
   padding: 0.625rem;

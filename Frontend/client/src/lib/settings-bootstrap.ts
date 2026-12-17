@@ -11,6 +11,7 @@ interface SettingsBootstrapData {
 
 interface SettingsBootstrapResources {
   isCurrent: () => boolean;
+  snapshot?: SettingsResponse;
   settings: Promise<SettingsResponse>;
   microphones: Promise<MicrophonesResponse>;
   autostart: Promise<AutostartStatus>;
@@ -39,7 +40,11 @@ export function loadSettingsBootstrapResources({
   if (inflightBootstrap) return inflightBootstrap;
 
   const requestGeneration = bootstrapGeneration;
-  const settings = fetchBootstrapJson<SettingsResponse>("/api/settings");
+  const settings = fetchBootstrapJson<SettingsResponse>("/api/settings").then((payload) => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid settings response");
+    resources.snapshot = payload;
+    return payload;
+  });
   const microphones = fetchBootstrapJson<MicrophonesResponse>("/api/microphones").then((payload) => {
     if (requestGeneration === bootstrapGeneration && Array.isArray(payload?.devices)) {
       publishMicrophoneState({

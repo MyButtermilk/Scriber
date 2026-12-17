@@ -1,4 +1,5 @@
-.app-scroll-viewport > div:has(> .debug-console-page) {
+.app-scroll-viewport > div:has(> [data-route-panel="debug"]:not([hidden])),
+[data-route-panel="debug"] {
   height: 100%;
 }
 .debug-console-page {

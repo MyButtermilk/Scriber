@@ -11,25 +11,20 @@ import {
   type PodcastLibrarySearch,
 } from "@/lib/podcast-types";
 
-export function usePodcastEpisodes(
+export function podcastEpisodeOptions(
   subscription: string | undefined,
   offset: number,
   view: PodcastEpisodeView,
-  search: PodcastLibrarySearch | undefined,
-  active: boolean,
+  search?: PodcastLibrarySearch,
+  typing = false,
 ) {
   const title = search?.query.trim() ?? "";
-  const debounced = useDebouncedValue(title, 200);
-  const typing = !!title && title !== debounced;
   const filter = search?.filter ?? view;
-
-  // Detach from the last query immediately on edit. No stale play, queue
-  // or read actions, and a single disabled query while the user is typing.
-  const result = useQuery<PodcastEpisodePage>({
+  return {
     queryKey: typing
       ? [PODCAST_EPISODES_KEY, "", "typing"]
       : [PODCAST_EPISODES_KEY, search ? "" : subscription, offset, filter, title],
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const params = new URLSearchParams({ offset: String(offset) });
       if (search) {
         params.set("filter", filter);
@@ -57,9 +52,26 @@ export function usePodcastEpisodes(
         throw new Error("Invalid podcast episode page");
       return { ...page, items: page.items.map(displayEpisode) };
     },
-    enabled: Boolean(subscription) && !typing,
     staleTime: 10_000,
     gcTime: search ? 30_000 : undefined,
+  };
+}
+
+export function usePodcastEpisodes(
+  subscription: string | undefined,
+  offset: number,
+  view: PodcastEpisodeView,
+  search: PodcastLibrarySearch | undefined,
+  active: boolean,
+) {
+  const title = search?.query.trim() ?? "";
+  const debounced = useDebouncedValue(title, 200);
+  const typing = !!title && title !== debounced;
+  // Detach from the last query immediately on edit. No stale play, queue
+  // or read actions, and a single disabled query while the user is typing.
+  const result = useQuery<PodcastEpisodePage>({
+    ...podcastEpisodeOptions(subscription, offset, view, search, typing),
+    enabled: Boolean(subscription) && !typing,
     refetchInterval: active ? 5000 : 30_000,
     refetchIntervalInBackground: false,
   });

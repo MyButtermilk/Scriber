@@ -1,6 +1,8 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { preloadPrimaryTabData } from "./tab-data-preload";
+import { preloadPrimaryTabData, preloadRouteData } from "./tab-data-preload";
+import { MEETING_HISTORY_QUERY_KEY } from "./meeting-cache";
+import { PODCAST_EPISODES_KEY, PODCAST_LIBRARY_KEY } from "./podcast-types";
 import { invalidateSettingsBootstrap } from "./settings-bootstrap";
 import { transcriptHistoryQueryKey, transcriptHistoryOptions } from "@/hooks/use-transcript-history-query";
 import { fetchJsonWithTimeout } from "./fetch-with-timeout";
@@ -50,6 +52,34 @@ afterEach(() => {
   client.clear();
   invalidateSettingsBootstrap();
   vi.unstubAllGlobals();
+});
+
+it("warms just the first meeting page once across hover, focus and press", async () => {
+  const page = { items: [], total: 0, offset: 0 };
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(page));
+  preloadRouteData(client, "/meetings");
+  preloadRouteData(client, "/meetings");
+  await vi.waitFor(() => expect(client.getQueryData(MEETING_HISTORY_QUERY_KEY)).toMatchObject({ pages: [page] }));
+  await client.invalidateQueries({ queryKey: MEETING_HISTORY_QUERY_KEY });
+  preloadRouteData(client, "/meetings");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(vi.mocked(fetch).mock.calls[0][0])).toContain("/api/meetings?limit=100&offset=0");
+});
+
+it("uses the current podcast library to read metadata without marking episodes seen", async () => {
+  preloadRouteData(client, "/podcasts");
+  expect(fetch).not.toHaveBeenCalled();
+  const id = "a".repeat(32);
+  client.setQueryData(PODCAST_LIBRARY_KEY, { subscriptions: [{ id }, { id: "b".repeat(32) }] });
+  const page = { items: [], total: 0 };
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(page));
+  preloadRouteData(client, "/podcasts");
+  preloadRouteData(client, "/podcasts");
+  await vi.waitFor(() => expect(client.getQueryData([PODCAST_EPISODES_KEY, id, 0, "all", ""])).toEqual(page));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const [url, options] = vi.mocked(fetch).mock.calls[0];
+  expect(String(url)).toContain(`/api/podcasts/subscriptions/${id}/episodes?offset=0`);
+  expect(options?.method ?? "GET").toBe("GET");
 });
 
 it("history warms before slow settings and Meeting reads finish, one page at a time", async () => {

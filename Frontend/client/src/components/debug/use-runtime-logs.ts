@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useEffectEvent, useCallback } from "react";
 import type { RuntimeLogsResponse, RuntimeLogEntry } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -49,13 +49,18 @@ export function useRuntimeLogs(autoRefresh: boolean) {
     }
   }, []);
 
+  const reconnect = useEffectEvent(() => {
+    // Keep a paused snapshot stable, even if a manual refresh was aborted.
+    if (autoRefresh || !lastUpdated) void loadLogs(!lastUpdated);
+    else setLoading(false);
+  });
   useEffect(() => {
-    void loadLogs();
+    reconnect();
     return () => {
       request.current?.abort();
       request.current = null;
     };
-  }, [loadLogs]);
+  }, []);
 
   useEffect(() => {
     if (!autoRefresh) return;

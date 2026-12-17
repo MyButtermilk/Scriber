@@ -25,6 +25,7 @@ EPISODES = (
 class PodcastSamples:
     def __init__(self, *, present: bool, timestamp: str):
         self.present = present
+        self.large_shelf = False
         self.timestamp = timestamp
         self.directory_queries = 0
         self.local_queries: list[dict[str, str]] = []
@@ -51,7 +52,18 @@ class PodcastSamples:
         self.directory_queries += 1
         return web.json_response({"items": []})
 
+    @property
+    def shows(self) -> tuple[tuple[str, str], ...]:
+        # Exercise a scrolling rail, long words and badges together without
+        # changing the ordinary samples used by the playback and search checks.
+        if not self.large_shelf:
+            return SHOWS
+        long_title = "Stadtentwicklungsgesellschaften und Wohnungsbaugenossenschaften"
+        return ((long_title, "Kommunalwirtschaftsredaktion"), *(SHOWS * 4)[1:])
+
     async def podcasts(self, request: web.Request) -> web.Response:
+        new_count = 1234 if self.large_shelf else 0
+        unread_count = 5678 if self.large_shelf else 1
         subscriptions = [
             {
                 "id": f"{index:032x}",
@@ -64,21 +76,21 @@ class PodcastSamples:
                 "rules": self.rules.get(f"{index:032x}", {"include": [], "exclude": [], "maxDurationMinutes": None}),
                 "lastCheckedAt": self.timestamp,
                 "error": "",
-                "episodeCount": 3,
-                "completedCount": 1,
-                "newCount": 0,
-                "unreadCount": 1,
-                "attentionCount": 1,
+                "episodeCount": max(3, new_count + unread_count),
+                "completedCount": unread_count,
+                "newCount": new_count,
+                "unreadCount": unread_count,
+                "attentionCount": new_count + unread_count,
             }
-            for index, (title, author) in enumerate(SHOWS, 1)
+            for index, (title, author) in enumerate(self.shows, 1)
             if self.present
         ]
         return web.json_response(
             {
                 "subscriptions": subscriptions,
-                "newCount": 0,
-                "unreadCount": len(subscriptions),
-                "attentionCount": len(subscriptions),
+                "newCount": len(subscriptions) * new_count,
+                "unreadCount": len(subscriptions) * unread_count,
+                "attentionCount": len(subscriptions) * (new_count + unread_count),
                 "activeCount": 0,
                 "refreshIntervalMinutes": 60,
                 "cacheLimitBytes": 0,
@@ -90,6 +102,7 @@ class PodcastSamples:
     def episodes(self, number: int) -> list[dict[str, Any]]:
         if not self.present:
             return []
+        samples = EPISODES * 4 if self.large_shelf else EPISODES
         return [
             {
                 "id": f"{number * 10 + index:032x}",
@@ -108,21 +121,22 @@ class PodcastSamples:
                 "playedAt": "",
                 "isUnread": index == 0,
             }
-            for index, title in enumerate(EPISODES[number - 1])
+            for index, title in enumerate(samples[number - 1])
         ]
 
     async def podcast_episodes(self, request: web.Request) -> web.Response:
         owner = request.match_info.get("id")
         if not owner:
             self.local_queries.append(dict(request.query))
-        indexes = [int(owner, 16)] if owner else range(1, len(SHOWS) + 1)
+        shows = self.shows
+        indexes = [int(owner, 16)] if owner else range(1, len(shows) + 1)
         query = request.query.get("q", "").casefold()
         view = request.query.get("filter", request.query.get("view", "all"))
         items = [
             item
             for number in indexes
             for item in self.episodes(number)
-            if (query in item["title"].casefold() or query in SHOWS[number - 1][0].casefold())
+            if (query in item["title"].casefold() or query in shows[number - 1][0].casefold())
             and (view != "transcript" or item["transcriptId"])
             and (view != "unread" or item["isUnread"])
         ]

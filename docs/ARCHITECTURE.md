@@ -1604,7 +1604,15 @@ health is proven.
 `AppLayout` does not create a nested Wouter router or key-remount the routed
 page. It preserves the shell and synchronously swaps primary-tab content, then
 resets only the shared scroll container. This avoids a visible blank/Suspense
-interval on the first tab visit.
+interval on the first tab visit. Between section switches React Activity
+retains the visited Live Mic, File and Debug virtual lists in hidden, inert
+panels, disconnecting their effects and subscriptions. The recorder stage
+reconnects to the shell's live session. Entering a transcript ends the list
+visit so Back restores the specific history entry's scroll and focus target.
+Meetings, YouTube, Podcasts and Settings mount per visit to scope notes, URL
+handoffs, episode visibility and credential drafts to the current page. The
+global podcast player stays mounted. Navigation intent may preload the first
+meeting page and podcast episode metadata, without acknowledging episodes.
 Transcript details with a summary use the available app viewport as a desktop
 reading area. The toolbar takes its actual height, including wrapped titles;
 the contents navigation and rounded document cards stay in place while each

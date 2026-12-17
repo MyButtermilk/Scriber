@@ -12,18 +12,7 @@ import {
   CommandShortcut,
   CommandSeparator,
 } from "@/components/ui/command";
-import {
-  Mic,
-  Square,
-  Settings,
-  Youtube,
-  FolderOpen,
-  CircleX,
-  Terminal,
-  CalendarClock,
-  Radio,
-  type LucideIcon,
-} from "lucide-react";
+import { Mic, Square, Settings, FolderOpen, CircleX, Terminal, type LucideIcon, Radio } from "lucide-react";
 import { apiUrl } from "@/lib/backend";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
@@ -39,6 +28,7 @@ import { pageAccent, transcriptHome } from "@/lib/route-titles";
 import { foldSearchText } from "@/lib/transcript-content";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useI18n } from "@/i18n";
+import { MeetingsIcon, YouTubeIcon } from "@/components/icons/NavIcons";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -49,7 +39,7 @@ interface TranscriptPage {
   items: TranscriptHistoryItem[];
 }
 
-const TRANSCRIPT_ICONS = { mic: Mic, file: FolderOpen, youtube: Youtube, meeting: CalendarClock };
+const TRANSCRIPT_ICONS = { mic: Mic, file: FolderOpen, youtube: YouTubeIcon, meeting: MeetingsIcon };
 const SEARCH_DEBOUNCE_MS = 200;
 const RECENT_LIMIT = 8;
 const SEARCH_LIMIT = 20;
@@ -146,11 +136,11 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     {
       path: meeting?.path ?? "/meetings",
       label: meeting ? t("Open meeting") : t("Meetings"),
-      icon: CalendarClock,
+      icon: MeetingsIcon,
       keywords: ["meeting", "meetings", "besprechung", "teams", "zoom", "protokoll"],
     },
     { path: "/file", label: t("File upload"), icon: FolderOpen, keywords: ["file", "upload", "datei", "import"] },
-    { path: "/youtube", label: t("YouTube"), icon: Youtube, keywords: ["video"] },
+    { path: "/youtube", label: t("YouTube"), icon: YouTubeIcon, keywords: ["video"] },
     { path: "/podcasts", label: t("Podcasts"), icon: Radio, keywords: ["podcast", "feed", "rss", "folge"] },
     {
       path: "/settings",

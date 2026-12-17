@@ -1,12 +1,12 @@
-import type { QueryClient } from "@tanstack/react-query";
+import { infiniteQueryOptions, type QueryClient } from "@tanstack/react-query";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { applyMeetingSummaryEvent, refreshMeetingDetail } from "@/lib/meeting-cache";
+import { applyMeetingSummaryEvent, MEETING_HISTORY_QUERY_KEY, refreshMeetingDetail } from "@/lib/meeting-cache";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
 import { formatMeetingOffset } from "@/lib/meeting-playback";
 import type { TranslationValues } from "@/i18n";
-import type { MeetingImportJob, MeetingProcessingComponent, MeetingState } from "@/lib/api-types";
+import type { MeetingImportJob, MeetingProcessingComponent, MeetingsResponse, MeetingState } from "@/lib/api-types";
 
 export const GEMINI_KEY_FALLBACK_STATUS = "Gemini API key was rejected; continuing with OpenRouter fallback";
 export const OPEN_STATES = new Set<MeetingState>([
@@ -205,6 +205,18 @@ export async function fetchJson<T>(path: string, signal?: AbortSignal, unavailab
   if (!response.ok) throw new Error(`Request failed (${response.status})`);
   return response.json() as Promise<T>;
 }
+
+export const meetingHistoryOptions = infiniteQueryOptions({
+  queryKey: MEETING_HISTORY_QUERY_KEY,
+  queryFn: ({ pageParam, signal }) =>
+    fetchJson<MeetingsResponse>(`/api/meetings?limit=100&offset=${pageParam}`, signal),
+  initialPageParam: 0,
+  getNextPageParam: (lastPage) => {
+    const nextOffset = lastPage.offset + lastPage.items.length;
+    return nextOffset < lastPage.total && nextOffset > lastPage.offset ? nextOffset : undefined;
+  },
+  staleTime: 10_000,
+});
 
 export function waitForRouteCommit(): Promise<void> {
   return new Promise((resolve) => {

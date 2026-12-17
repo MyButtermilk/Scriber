@@ -502,7 +502,7 @@ export function useSettingsState() {
     [t],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let cancelled = false;
 
     const cleanupAtStart = writer.snapshot();
@@ -567,7 +567,15 @@ export function useSettingsState() {
     const load = async () => {
       try {
         setSettingsError("");
-        const settings = await resources.settings;
+        // A warm visit initializes every field before paint, using exactly the
+        // same mapping as a cold load. Never seed editable drafts from the
+        // recorder query, which can outlive an invalidated settings snapshot.
+        let batch = resources;
+        let settings = batch.snapshot ?? (await batch.settings);
+        while (!cancelled && !batch.isCurrent()) {
+          batch = loadSettingsBootstrapResources();
+          settings = batch.snapshot ?? (await batch.settings);
+        }
         if (cancelled) return;
 
         writer.bootstrap(cleanupAtStart, settings, speechAtStart);

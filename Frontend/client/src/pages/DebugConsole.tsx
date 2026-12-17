@@ -128,6 +128,8 @@ export default function DebugConsole() {
   const [lastSupportBundle, setLastSupportBundle] = useState<SavedDesktopSupportBundle | null>(null);
   const [logFileClearLoading, setLogFileClearLoading] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  // A destructive confirmation must never survive a visit to another tab.
+  useLayoutEffect(() => () => setDeleteDialogOpen(false), []);
   const [error, setError] = useState<LocalizedMessageState | null>(null);
   const [actionStatus, setActionStatus] = useState<LocalizedMessageState | null>(null);
   const [copiedLogDetailKey, setCopiedLogDetailKey] = useState("");

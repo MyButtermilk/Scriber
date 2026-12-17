@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { useMediaQuery } from "./use-media-query";
 
 // A notebook-sized window and a maximized desktop can have different preferences.
@@ -27,14 +27,14 @@ export function useSidebar() {
   const size = narrow ? "narrow" : "wide";
   const collapsed = preferences[size];
 
-  function toggle() {
-    setPreferences({ ...preferences, [size]: !collapsed });
+  const toggle = useCallback(() => {
+    setPreferences((current) => ({ ...current, [size]: !collapsed }));
     try {
       localStorage.setItem(storageKey(narrow), collapsed ? "expanded" : "collapsed");
     } catch {
       // The visible state is independent of persistence.
     }
-  }
+  }, [collapsed, narrow, size]);
 
   return { collapsed, toggle };
 }

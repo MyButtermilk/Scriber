@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { Download, ExternalLink, Key, Languages, RefreshCw, Shield, Sparkles } from "lucide-react";
+import { Download, ExternalLink, Key, RefreshCw, Shield } from "lucide-react";
 import { isTauriRuntime } from "@/lib/backend";
 import { useTrayStatus } from "@/hooks/use-tray-status";
 import { COHERE_TRANSCRIBE_2, spokenLanguageOption } from "@/lib/transcription-options";
@@ -35,6 +35,7 @@ import {
   SettingsSubsection,
   DraftTextarea,
 } from "./SettingsPrimitives";
+import { SETTINGS_SECTION_ICONS } from "./settings-section-icons";
 import type { SettingsController } from "./useSettingsController";
 
 type PanelProps = { ctrl: SettingsController };
@@ -63,7 +64,7 @@ function CredentialSettings({ ctrl }: PanelProps) {
       id="settings-api-keys"
       title={t("API keys")}
       description={t("Add or update access to your transcription and summary providers.")}
-      icon={Key}
+      icon={SETTINGS_SECTION_ICONS.apiKeys}
     >
       <div className="flex flex-1 flex-col gap-3.5">
         {ctrl.missingActiveCredentialRequirements.length > 0 && (
@@ -174,7 +175,7 @@ function SummarySettings({ ctrl }: PanelProps) {
       id="settings-summaries"
       title={t("Summarization")}
       description={t("Choose the model and automatic summary behavior.")}
-      icon={Sparkles}
+      icon={SETTINGS_SECTION_ICONS.summarization}
     >
       <div className="flex flex-1 flex-col justify-between gap-3">
         <div className="divide-y divide-border">
@@ -287,7 +288,7 @@ function SystemSettings({ ctrl }: PanelProps) {
       id="settings-updates"
       title={t("App & updates")}
       description={t("Keep Scriber current without interrupting recordings.")}
-      icon={Shield}
+      icon={SETTINGS_SECTION_ICONS.updates}
     >
       <div className="flex flex-1 flex-col justify-between gap-3">
         <div id="setting-updates" tabIndex={-1} className="divide-y divide-border">
@@ -471,7 +472,7 @@ function LanguageSettings({ ctrl }: PanelProps) {
       id="settings-language"
       title={t("Language")}
       description={t("Choose the interface and spoken languages separately.")}
-      icon={Languages}
+      icon={SETTINGS_SECTION_ICONS.language}
     >
       <SettingLine id="setting-interface" label={t("Interface language")}>
         <LanguageToggle />
