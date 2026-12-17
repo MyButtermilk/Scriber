@@ -95,6 +95,17 @@ def controller_database(monkeypatch, tmp_path, empty_controller_db):
 
 
 @pytest.fixture
+def offline_audio_inventory(monkeypatch):
+    """Keep watchdog and payload tests independent of the host's physical microphones."""
+    from src import web_api
+
+    # Exercise the supported no-device path. Mapping tests supply their own
+    # WASAPI and MME inventories, and the host profile runs separately.
+    monkeypatch.setitem(sys.modules, "sounddevice", None)
+    monkeypatch.setattr(web_api, "shell_ipc_available", lambda: False)
+
+
+@pytest.fixture
 def create_directory_link() -> Callable[[Path, Path], None]:
     """Use a junction when Windows denies symlinks to an unprivileged user."""
 

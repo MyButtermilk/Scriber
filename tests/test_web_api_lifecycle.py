@@ -2481,6 +2481,7 @@ async def test_post_recording_prewarm_expires_when_always_on_disabled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_checks_idle_prewarm(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
@@ -2504,6 +2505,7 @@ async def test_mic_watchdog_checks_idle_prewarm(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_persists_idle_prewarm_recovery_snapshot(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
@@ -2532,6 +2534,7 @@ async def test_mic_watchdog_persists_idle_prewarm_recovery_snapshot(monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_checks_active_pipeline(monkeypatch, tmp_path):
     class _FakePipeline:
         def __init__(self):
@@ -2563,6 +2566,7 @@ async def test_mic_watchdog_checks_active_pipeline(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_persists_last_active_warning_snapshot(monkeypatch, tmp_path):
     class _FakePipeline:
         def __init__(self):
@@ -2690,6 +2694,7 @@ async def test_get_state_reports_background_processing_flag():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_runtime_and_health_contract_include_sidecar_fields():
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
@@ -4359,6 +4364,7 @@ async def test_start_listening_passes_idle_prewarm_without_closing_it(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
 async def test_mic_watchdog_log_is_compact_while_snapshot_keeps_full_diagnostics(
     monkeypatch,
     tmp_path,

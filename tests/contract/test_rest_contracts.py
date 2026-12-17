@@ -23,7 +23,7 @@ from src.core.rest_contracts import (
 from src.web_api import ScriberWebController
 
 
-@pytest.mark.usefixtures("controller_database")
+@pytest.mark.usefixtures("controller_database", "offline_audio_inventory")
 def test_runtime_and_health_payloads_match_contract(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     loop = asyncio.new_event_loop()
