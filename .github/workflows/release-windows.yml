@@ -396,7 +396,7 @@ jobs:
 
       - name: Set up Python
         id: cold-backend-python
-        uses: actions/setup-python@v6
+        uses: ./.github/actions/setup-windows-python
         with:
           python-version: ${{ env.SCRIBER_RELEASE_PYTHON_VERSION }}
 
@@ -833,7 +833,7 @@ jobs:
 
       - name: Set up Python
         id: setup-python
-        uses: actions/setup-python@v6
+        uses: ./.github/actions/setup-windows-python
         with:
           python-version: ${{ env.SCRIBER_RELEASE_PYTHON_VERSION }}
 

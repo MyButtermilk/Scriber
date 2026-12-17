@@ -1,0 +1,77 @@
+name: Set up locked Windows CPython
+description: Reuse the official interpreter at its original tool-cache path before creating a venv.
+inputs:
+  python-version:
+    description: Exact CPython patch version from the Windows runtime lock.
+    required: true
+  publish-cache:
+    description: Allow the canonical main test producer to seed a pristine interpreter.
+    default: "false"
+  cache:
+    description: Optional package manager cache passed through to setup-python.
+    default: ""
+  cache-dependency-path:
+    description: Dependency files for the package manager cache.
+    default: ""
+outputs:
+  python-version:
+    description: Actual interpreter version selected by setup-python.
+    value: ${{ steps.python.outputs.python-version }}
+  source:
+    description: Whether setup used the image, the restored interpreter or a normal install.
+    value: ${{ steps.restore-check.outputs.source || steps.plan.outputs.source }}
+runs:
+  using: composite
+  steps:
+    - name: Identify the locked interpreter and check the runner image
+      id: plan
+      shell: pwsh
+      env:
+        PIN: ${{ inputs.python-version }}
+      run: ./scripts/ci/windows_python_toolcache.ps1 -Mode Plan -Version $env:PIN
+
+    - name: Restore exact Windows interpreter
+      id: restore
+      if: steps.plan.outputs.source == 'install'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.plan.outputs.path }}
+        key: ${{ steps.plan.outputs.key }}
+
+    - name: Validate restored files before invoking Python
+      id: restore-check
+      if: steps.plan.outputs.source == 'install'
+      shell: pwsh
+      env:
+        PIN: ${{ inputs.python-version }}
+        EXACT_HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: ./scripts/ci/windows_python_toolcache.ps1 -Mode Restore -Version $env:PIN
+
+    # Keep the original setup action in charge of PATH, pip, architecture,
+    # outputs and the normal download when no valid cache is available.
+    - name: Set up Python
+      id: python
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+        architecture: x64
+        cache: ${{ inputs.cache }}
+        cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+    - name: Verify the pristine main interpreter before any package installs
+      id: seal
+      if: >-
+        inputs.publish-cache == 'true' && github.repository == 'MyButtermilk/Scriber' &&
+        github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        steps.plan.outputs.source == 'install' && steps.restore.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        PIN: ${{ inputs.python-version }}
+      run: ./scripts/ci/windows_python_toolcache.ps1 -Mode Seal -Version $env:PIN
+
+    - name: Save the locked interpreter separately from packages
+      if: steps.seal.outcome == 'success'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ steps.plan.outputs.path }}
+        key: ${{ steps.plan.outputs.key }}

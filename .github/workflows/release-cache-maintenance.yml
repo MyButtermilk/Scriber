@@ -41,7 +41,8 @@ jobs:
       # an Actions cache in the original tag run would hide it from future tags.
       # Inspect only source-run metadata before checking out its trusted source;
       # downloaded dependency files are never executed by this workflow.
-      - name: Authorize the completed producer and locate its passive dependency snapshot
+      - &authorize-source
+        name: Authorize the completed producer and locate its passive dependency snapshot
         id: dependency-source
         shell: pwsh
         env:
@@ -123,7 +124,8 @@ jobs:
         if: steps.dependency-source.outputs.available == 'true'
         uses: actions/setup-python@v6
         with:
-          python-version: ${{ env.SCRIBER_RELEASE_PYTHON_VERSION }}
+          # Only reads stdlib tar/zstd archives. No product interpreter here.
+          python-version: "3.14"
 
       - name: Recompute immutable dependency cache identities
         if: steps.dependency-source.outputs.available == 'true'
@@ -384,6 +386,9 @@ jobs:
             Write-Warning "A newer successful tag release exists; this maintenance run will not mutate cache releases."
           }
 
+      # Apply the same run, annotated tag, main ancestry and publication
+      # checks before running any scripts or populating default-branch caches.
+      - *authorize-source
       - name: Checkout exact completed release source
         if: steps.handoff.outputs.current == 'true'
         uses: actions/checkout@v7
@@ -417,6 +422,15 @@ jobs:
             -UpdaterEndpoint $env:SCRIBER_TAURI_UPDATER_ENDPOINT `
             -OutlookClientId $env:SCRIBER_OUTLOOK_CLIENT_ID `
             -RustToolchain $env:SCRIBER_RELEASE_RUST_TOOLCHAIN
+
+      - name: Check default-branch frozen runtime
+        id: runtime-lookup
+        if: steps.handoff.outputs.current == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          lookup-only: true
+          path: build/tauri-sidecar-runtime-cache
+          key: scriber-backend-runtime-v1-${{ runner.os }}-python-${{ env.SCRIBER_RELEASE_PYTHON_VERSION }}-${{ hashFiles('build/cache-keys/backend-runtime.txt') }}
 
       - name: Stage the prevalidated passive payload under the checkout
         if: steps.handoff.outputs.current == 'true'
@@ -471,7 +485,27 @@ jobs:
             -PythonVersion $env:SCRIBER_RELEASE_PYTHON_VERSION `
             -HandoffRoot "build\release-cache-handoff"
 
+      # Cold transfers always include the runtime, even when it came from
+      # the durable ZIP. An embedded handoff only carries newly built layers.
+      - name: Recover missing embedded runtime from its exact release artifact
+        id: runtime-fallback
+        if: >-
+          steps.handoff.outputs.current == 'true' &&
+          steps.runtime-lookup.outputs.cache-hit != 'true' &&
+          steps.handoff.outputs.source-kind == 'embedded' &&
+          steps.handoff.outputs.publish-backend-runtime != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & .\scripts\ci\restore_release_cache_artifact.ps1 `
+            -Repo "${{ github.repository }}" `
+            -Tag $env:SCRIBER_BACKEND_RUNTIME_ARTIFACT_TAG `
+            -AssetName "scriber-backend-runtime-Windows-python-$($env:SCRIBER_RELEASE_PYTHON_VERSION)-${{ hashFiles('build/cache-keys/backend-runtime.txt') }}.zip" `
+            -DestinationPath build\tauri-sidecar-runtime-cache
+
       - name: Validate imported cache payload without executing it
+        id: validated-products
         if: steps.handoff.outputs.current == 'true'
         shell: pwsh
         run: |
@@ -481,10 +515,16 @@ jobs:
           if ("${{ steps.handoff.outputs.source-kind }}" -eq "embedded" -and "${{ steps.embedded-import.outputs.stage-ready }}" -ne "true") {
             throw "Embedded cache import did not complete."
           }
-          if ("${{ steps.handoff.outputs.publish-backend-runtime }}" -eq "true") {
+          if (
+            "${{ steps.handoff.outputs.publish-backend-runtime }}" -eq "true" -or
+            ("${{ steps.runtime-lookup.outputs.cache-hit }}" -ne "true" -and
+              ("${{ steps.cold-import.outputs.usable }}" -eq "true" -or
+               "${{ steps.runtime-fallback.outputs.restored }}" -eq "true"))
+          ) {
             & .\scripts\ci\validate_backend_runtime_cache.ps1 `
               -ExpectedWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}" `
               -FailIfUnusable
+            "runtime-ready=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
           if ("${{ steps.handoff.outputs.publish-backend }}" -eq "true") {
             & .\scripts\ci\validate_backend_sidecar_cache.ps1 -FailIfUnusable
@@ -518,6 +558,16 @@ jobs:
           if (-not $current) {
             Write-Warning "A newer successful release completed during validation; cache mutation is skipped."
           }
+
+      - name: Save validated frozen runtime on the default branch
+        if: >-
+          steps.mutation-guard.outputs.current == 'true' &&
+          steps.validated-products.outputs.runtime-ready == 'true' &&
+          steps.runtime-lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/tauri-sidecar-runtime-cache
+          key: ${{ steps.runtime-lookup.outputs.cache-primary-key }}
 
       - name: Publish validated finished caches in parallel
         id: publish-finished-caches

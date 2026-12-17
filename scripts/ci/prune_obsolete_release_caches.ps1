@@ -128,6 +128,7 @@ $rollingFamilies = @(
     [pscustomobject]@{ Name = 'shell-incremental'; Pattern = '^scriber-shell-incremental-v1-Windows-[0-9a-f]{64}-[0-9a-f]{64}$'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'rust-quality'; Pattern = '^scriber-rust-quality-v1-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'python-quality'; Pattern = '^scriber-python-quality-venv-v1-'; Retain = $RetainPerRollingFamily },
+    [pscustomobject]@{ Name = 'cpython'; Pattern = '^scriber-cpython-v1-Windows-X64-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'diarization'; Pattern = '^scriber-rust-diarization-sidecar-Windows-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'sherpa'; Pattern = '^scriber-sherpa-onnx-archive-Windows-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'ffmpeg'; Pattern = '^scriber-ffmpeg-profile-b-msys2-n7\.0-v4-Windows$'; Retain = $RetainPerRollingFamily },

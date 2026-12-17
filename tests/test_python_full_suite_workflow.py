@@ -180,7 +180,8 @@ def test_quality_environment_cache_is_exact_validated_and_only_saved_from_main()
     action = yaml.safe_load(SETUP.read_text(encoding="utf-8"))
     steps = {step["name"]: step for step in action["runs"]["steps"]}
     setup = steps["Set up Python"]
-    assert setup["uses"] == "actions/setup-python@v6"
+    assert setup["uses"] == "./.github/actions/setup-windows-python"
+    assert setup["with"]["publish-cache"] == "${{ inputs.publish-cache }}"
     assert setup["with"]["python-version"] == "${{ inputs.python-version }}"
     assert setup["with"]["cache"] == "pip"
     assert setup["with"]["cache-dependency-path"].splitlines() == [

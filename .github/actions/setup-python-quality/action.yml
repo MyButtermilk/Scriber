@@ -11,9 +11,10 @@ runs:
   using: composite
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: ./.github/actions/setup-windows-python
       with:
         python-version: ${{ inputs.python-version }}
+        publish-cache: ${{ inputs.publish-cache }}
         cache: pip
         cache-dependency-path: |
           requirements-base.txt
