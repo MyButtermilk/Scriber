@@ -235,7 +235,7 @@
   By default in a Chromium browser or Electron host, `auto` uses
   `runtime/windows_editor.py` to send printable UTF-16 units directly to the
   original `Chrome_WidgetWin_1`. Chromium can open the clipboard without a
-  reader HWND on a worker thread. Keep anonymous reads blocked. Revalidate
+  reader HWND on a worker thread. Keep anonymous reads blocked by default. Revalidate
   the target, revocation and focused native control before each bounded
   `WM_CHAR` call. Send no Enter or Tab commands. Represent line breaks with
   U+2028 and tabs with spaces in the editor only. A timeout or partial write
@@ -254,7 +254,7 @@
   With the explicit per-user `SCRIBER_FAST_CLIPBOARD_PASTE=1` setting,
   `auto` keeps native Office insertion first and uses one Ctrl+V for each
   ready block in all other editors. In this mode both `auto` and `paste`
-  allow anonymous and hidden helper reads for up to 350 ms after dispatch
+  allow anonymous, embedded child and hidden helper reads for up to 350 ms after dispatch
   only with the original native focus, process generation and window intact.
   A successful delayed render reports a handoff, not proof of editor content.
   Begin restoration on the first read as soon as the clipboard is released.

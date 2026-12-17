@@ -1016,7 +1016,7 @@ def _paste_dictation_locked(
     guard: DictationInsertion,
     on_marker: Callable[[str], None] | None,
 ) -> bool:
-    """Only release text to a verified reader, never to an eager clipboard."""
+    """Release text on an allowed read after dispatch, never on publication."""
     global _ACTIVE_CLIPBOARD_LEASE
     if sys.platform != "win32" or not guard.allows() or guard.target is None:
         return False
@@ -1581,7 +1581,10 @@ class TextInjector(FrameProcessor):
             return
         if method == "auto":
             result = try_insert_office_text(text, validate_target=guard.allows, on_marker=self._notify_injection_marker)
-            if result is DirectInsertOutcome.UNAVAILABLE and not Config.FAST_CLIPBOARD_PASTE:
+            # Older clients supply just the root window. They cannot opt into
+            # anonymous reads, so retain their direct Chromium delivery path.
+            fast_paste = Config.FAST_CLIPBOARD_PASTE and guard.target is not None and guard.target.focus_handle
+            if result is DirectInsertOutcome.UNAVAILABLE and not fast_paste:
                 result = try_insert_chromium_text(text, guard, on_marker=self._notify_injection_marker)
             if result is DirectInsertOutcome.INSERTED:
                 guard.delivered = True

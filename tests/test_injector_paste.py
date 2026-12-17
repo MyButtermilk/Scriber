@@ -31,6 +31,9 @@ def legacy_clipboard_path(monkeypatch):
     # focused Word or Outlook editor must never receive the test payload.
     monkeypatch.setattr("src.injector.try_insert_office_text", lambda *_a, **_kw: DirectInsertOutcome.UNAVAILABLE)
     monkeypatch.setattr("src.injector._send_paste_shortcut", MagicMock(side_effect=AssertionError("real Ctrl+V")))
+    monkeypatch.setattr("src.injector._send_input_text", MagicMock(side_effect=AssertionError("real keystrokes")))
+    monkeypatch.setattr("src.injector.keyboard", MagicMock())
+    monkeypatch.setattr("src.injector.pyautogui", MagicMock())
 
 
 def _snapshot() -> _ClipboardSnapshot:

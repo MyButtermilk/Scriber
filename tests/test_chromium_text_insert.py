@@ -110,11 +110,22 @@ def test_explicit_paste_does_not_change_methods(editor):
     editor.api.GetClassNameW.assert_not_called()
 
 
-def test_native_office_insertion_is_still_first(editor):
+@pytest.mark.parametrize("fast", [False, True])
+def test_native_office_insertion_is_still_first(editor, monkeypatch, fast):
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", fast)
+    editor.target = replace(TARGET, focus_handle=editor.focus)
+    editor.guard = DictationInsertion(editor.target)
     editor.office.return_value = OfficeInsertOutcome.INSERTED
     assert editor.inject()
     editor.paste.assert_not_called()
     editor.api.GetClassNameW.assert_not_called()
+
+
+def test_legacy_client_without_focus_retains_direct_browser_delivery(editor, monkeypatch):
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", True)
+    assert editor.inject("A")
+    assert editor.messages == [ord("A")]
+    editor.paste.assert_not_called()
 
 
 @pytest.mark.parametrize("root_class", ["Chrome_WidgetWin_1", "WinUIDesktopWin32WindowClass", "Other"])

@@ -508,11 +508,11 @@ class WindowsClipboardLease:
             self._reader_kind = "target"
             return True
         # Chromium calls OpenClipboard(NULL). Embedded WebViews may instead
-        # use an invisible broker from another process. Neither read proves
-        # identity. Only the opted-in, focus-bound path permits these reads.
+        # use a child of the target or an invisible broker in another process.
+        # These reads do not prove identity. Require opt-in and known focus.
         if (
             self._fast_paste
-            and (not reader or hidden)
+            and (not reader or hidden or root == guard.target.window_handle)
             and time.perf_counter() - self._dispatch_at < _FAST_PASTE_WINDOW_SECONDS
         ):
             self._reader_kind = "helper" if reader else "anonymous"

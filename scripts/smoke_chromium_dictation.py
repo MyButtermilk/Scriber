@@ -125,11 +125,15 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str, *, fast: bool) -> 
     markers: list[str] = []
     await cdp.evaluate("window.firstEdit = window.lastEdit = window.pastes = 0")
     ready_ms = time.time_ns() / 1e6
-    assert await injector.inject_text_once_async(
+    delivered = await injector.inject_text_once_async(
         text, target_guard=guard, injection_method="auto", on_injection_marker=markers.append
-    ), guard.reason
+    )
+    assert delivered, (guard.reason, markers, getattr(injector._ACTIVE_CLIPBOARD_LEASE, "status", None))
     dispatch_ms = time.time_ns() / 1e6 - ready_ms
-    assert markers == ["injection_target_validated", "paste_requested", "paste"]
+    expected_markers = ["injection_target_validated", "paste_requested", "paste"]
+    if fast:
+        expected_markers.insert(1, "clipboard_set")
+    assert markers == expected_markers, markers
     assert guard.delivered and guard.reason is None
     if fast:
         lease = injector._ACTIVE_CLIPBOARD_LEASE
@@ -178,7 +182,7 @@ async def main() -> None:
         browser = start_browser(resolve_browser_path(), port, Path(temp), headed=True)
         cdp = None
         try:
-            cdp = await connect_to_browser(port)
+            cdp = await connect_to_browser(port, timeout_sec=45)
             print("Fixture browser:", (await cdp.call("Browser.getVersion"))["product"])
             await cdp.evaluate(
                 """document.body.innerHTML = '<input id="probe"><input id="single" value="replace">'

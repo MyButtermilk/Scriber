@@ -148,6 +148,7 @@ def desktop(monkeypatch):
     monkeypatch.setattr(native, "capture_dictation_target", lambda: active.target)
     monkeypatch.setattr(injector.Config, "DISABLE_TEXT_INJECTION", False)
     monkeypatch.setattr(injector.Config, "INJECT_METHOD", "auto")
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", False)
     monkeypatch.setattr(injector, "HAS_GUI", True)
     monkeypatch.setattr(injector, "_ACTIVE_CLIPBOARD_LEASE", None)
     monkeypatch.setattr(injector.sys, "platform", "win32")
@@ -434,13 +435,15 @@ def test_outsiders_early_reads_and_destroy_never_receive_the_delayed_format(desk
     api.SetClipboardData.assert_called_once_with(13, 7)
 
 
-@pytest.mark.parametrize("reader, pid", [(None, 0), (999, 9999), (123, 321)])
+@pytest.mark.parametrize("reader, pid", [(None, 0), (999, 9999), (123, 321), (888, 8888)])
 def test_opted_in_fast_paste_releases_one_block_and_restores_without_fallback_delay(desktop, monkeypatch, reader, pid):
     desktop.target = replace(TARGET, focus_handle=101)
     desktop.guard = DictationInsertion(desktop.target)
     monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", True)
     desktop.user32.GetOpenClipboardWindow.return_value = reader
     desktop.user32.IsWindowVisible.return_value = pid != 9999
+    if reader == 999:  # Hidden broker, distinct from the visible WebView child.
+        desktop.user32.GetAncestor.return_value = 999
 
     def dispatch(count, *_):
         lease = injector._ACTIVE_CLIPBOARD_LEASE
@@ -473,6 +476,8 @@ def test_fast_paste_remains_bound_to_the_accepted_stop(desktop, monkeypatch, cas
     elif case == "cancelled":
         lease.finish(dispatched=False)
     reader, pid = (777, 999) if case == "foreign" else (None, 0)
+    if case == "foreign":
+        desktop.user32.GetAncestor.return_value = 777
     desktop.user32.GetOpenClipboardWindow.return_value = reader
     assert not lease._render(desktop.user32, desktop.kernel32, lambda _: 7, reader, pid)
     desktop.user32.SetClipboardData.assert_not_called()
