@@ -29,6 +29,7 @@ import { normalizeOverlayVisualizerStyle } from "@/lib/visualizer-settings";
 import { canUseLocalPolishing, mergeLocalPolishingProgress } from "@/lib/local-polishing";
 import { CleanupConfirmationMissing, SpeechConfirmationMissing } from "@/lib/settings-writer";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
+import type { TextDraftStore } from "@/lib/text-draft-store";
 import {
   API_CREDENTIAL_SPEC_BY_ID,
   DEFAULT_AZURE_MAI_MODEL,
@@ -130,6 +131,21 @@ function useOptimisticSetting<T>(state: SettingsState, current: T, select: (valu
 }
 
 type ModelSetting = "summarizationModel" | "postProcessingModel" | "postProcessingFallbackModel";
+
+function customModelHandler(
+  store: TextDraftStore,
+  setInvalid: (invalid: boolean) => void,
+  select: (model: string) => Promise<void>,
+) {
+  return async () => {
+    const canonical = canonicalCustomOpenRouterModelCode(store.get());
+    const invalid = !isCanonicalCustomOpenRouterModelCode(canonical);
+    setInvalid(invalid);
+    if (invalid) return;
+    store.set(canonical);
+    await select(canonical);
+  };
+}
 
 function useModelSelection(
   state: SettingsState,
@@ -591,27 +607,16 @@ export function useSettingsController() {
     t("Fallback model updated."),
   );
 
-  const handleCustomSummarizationModelUse = async () => {
-    const canonical = canonicalCustomOpenRouterModelCode(customSummarizationModelStore.get());
-    if (!isCanonicalCustomOpenRouterModelCode(canonical)) {
-      setCustomSummarizationModelInvalid(true);
-      return;
-    }
-    customSummarizationModelStore.set(canonical);
-    setCustomSummarizationModelInvalid(false);
-    await handleSummarizationModelChange(canonical);
-  };
-
-  const handleCustomPostProcessingModelUse = async () => {
-    const canonical = canonicalCustomOpenRouterModelCode(customPostProcessingModelStore.get());
-    if (!isCanonicalCustomOpenRouterModelCode(canonical)) {
-      setCustomPostProcessingModelInvalid(true);
-      return;
-    }
-    customPostProcessingModelStore.set(canonical);
-    setCustomPostProcessingModelInvalid(false);
-    await handlePostProcessingModelChange(canonical);
-  };
+  const handleCustomSummarizationModelUse = customModelHandler(
+    customSummarizationModelStore,
+    setCustomSummarizationModelInvalid,
+    handleSummarizationModelChange,
+  );
+  const handleCustomPostProcessingModelUse = customModelHandler(
+    customPostProcessingModelStore,
+    setCustomPostProcessingModelInvalid,
+    handlePostProcessingModelChange,
+  );
 
   const saveAutoSummary = useOptimisticSetting(state, state.autoSummarize, state.setAutoSummarize);
   const handleAutoSummarizeChange = (enabled: boolean) =>
@@ -837,6 +842,9 @@ export function useSettingsController() {
   const updateMeetingPreferences = async (patch: SettingsUpdatePayload) => {
     try {
       const updated = await updateSettings(patch);
+      if (patch.meetingAnalysisModel !== undefined && updated.meetingAnalysisModel !== patch.meetingAnalysisModel) {
+        throw new Error(t("The requested settings action failed."));
+      }
       setMeetingTranscriptionMode(updated.meetingTranscriptionMode === "final_only" ? "final_only" : "live_final");
       setMeetingFinalProvider(updated.meetingFinalProvider || meetingFinalProvider);
       setMeetingAnalysisModel(updated.meetingAnalysisModel || meetingAnalysisModel);
@@ -855,6 +863,21 @@ export function useSettingsController() {
       settingsError(error, t("Meeting settings could not be saved"), 5000);
     }
   };
+
+  const handleMeetingAnalysisModelChange = async (value: string) => {
+    const requirement = requiredCredentialForLanguageModel(value);
+    if (!state.isCredentialReady(requirement)) {
+      state.openCredentialDialog(requirement);
+      return;
+    }
+    state.setCustomMeetingAnalysisModelInvalid(false);
+    await updateMeetingPreferences({ meetingAnalysisModel: value });
+  };
+  const handleCustomMeetingAnalysisModelUse = customModelHandler(
+    state.customMeetingAnalysisModelStore,
+    state.setCustomMeetingAnalysisModelInvalid,
+    handleMeetingAnalysisModelChange,
+  );
 
   const refreshDiarizationComponent = useCallback(async () => {
     const response = await fetchWithTimeout(
@@ -1149,6 +1172,8 @@ export function useSettingsController() {
     handleSaveHotkey,
     handleSavePostProcessingHotkey,
     handleSaveMeetingHotkey,
+    handleMeetingAnalysisModelChange,
+    handleCustomMeetingAnalysisModelUse,
     updateMeetingPreferences,
     installDiarizationComponent,
     handleRecordingModeChange,

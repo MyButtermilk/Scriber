@@ -51,11 +51,12 @@ _MAX_JSON_SETTINGS_BYTES = 1024 * 1024
 DEFAULT_LIVE_MIC_HOTKEY = "ctrl+shift+d"
 DEFAULT_POST_PROCESSING_HOTKEY = "ctrl+shift+f"
 DEFAULT_MEETING_HOTKEY = "ctrl+shift+m"
+RETIRED_META_CONTRIBUTOR_MODELS = frozenset({"muse-spark-1.2-contributor", "muse-spark-1.3-contributor"})
 _RETIRED_BUILTIN_LANGUAGE_MODELS = {
     "z-ai/glm-5.2": "z-ai/glm-5.3-flash:nitro",
     "z-ai/glm-5.2:nitro": "z-ai/glm-5.3-flash:nitro",
     "muse-spark-1.2": "muse-spark-1.3",
-    "muse-spark-1.2-contributor": "muse-spark-1.3-contributor",
+    **dict.fromkeys(RETIRED_META_CONTRIBUTOR_MODELS, "muse-spark-1.3"),
 }
 DEFAULT_LOCAL_POLISHING_VARIANT = "qad_q4_0"
 _env_settings_migration_pending = False

@@ -2090,6 +2090,7 @@ def _recording_meeting_control_controller(monkeypatch, tmp_path, db_name):
         {"audioRetentionDays": "nope"},
         {"aecEnabled": "false"},
         {"voiceLibraryEnabled": 1},
+        {"analysisModel": "muse-spark-1.3-contributor"},
         {"processId": 1234},
     ],
 )

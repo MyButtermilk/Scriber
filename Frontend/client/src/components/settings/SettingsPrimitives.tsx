@@ -20,7 +20,6 @@ import { useI18n } from "@/i18n";
 import {
   API_KEY_HELP_LINKS,
   credentialAnchor,
-  META_MUSE_SPARK_CONTRIBUTOR_MODEL,
   PROVIDER_ICON_PATHS,
   LANGUAGE_OPTIONS,
   SONIOX_DATA_RESIDENCY_URL,
@@ -289,9 +288,7 @@ export const ModelChoice = memo(function ModelChoice({
         </span>
         <span className="model-radio" aria-hidden="true" />
       </button>
-      {!transcription && option.value === META_MUSE_SPARK_CONTRIBUTOR_MODEL ? (
-        <MetaContributorWarning active compact />
-      ) : note ? (
+      {note ? (
         <InfoTooltip label={option.label} compact className="mr-1 self-center">
           {note}
         </InfoTooltip>
@@ -299,32 +296,6 @@ export const ModelChoice = memo(function ModelChoice({
     </div>
   );
 });
-
-export function MetaContributorWarning({ active, compact = false }: { active: boolean; compact?: boolean }) {
-  const { t } = useI18n();
-  if (!active) {
-    return null;
-  }
-
-  return (
-    <InfoTooltip
-      label={t("Contributor data use")}
-      compact={compact}
-      className={compact ? "mr-1 self-center" : undefined}
-    >
-      <p>
-        {t(
-          "Meta may use prompts and responses sent with the Contributor model to improve future Meta models. This model is not recommended for sensitive or confidential content.",
-        )}
-      </p>
-      <p className="mt-1">
-        {t(
-          "Contributor availability depends on access for your Meta project. If Meta does not list this model for the project, use Muse Spark 1.3 Standard or request Contributor access in the Meta dashboard.",
-        )}
-      </p>
-    </InfoTooltip>
-  );
-}
 
 export function CustomOpenRouterModelForm({
   id,
@@ -385,6 +356,7 @@ export function CustomOpenRouterModelField({
   const { t } = useI18n();
   return (
     <FieldShell
+      controlId={id}
       label={t("Custom OpenRouter model")}
       detail={t("Enter a canonical author/model code. Scriber applies the OpenRouter Nitro route automatically.")}
     >
@@ -395,8 +367,8 @@ export function CustomOpenRouterModelField({
         </p>
       ) : null}
       {selectedModel ? (
-        <p className="flex items-center gap-1.5 text-ui-micro font-medium leading-4 text-info">
-          <ProviderIcon icon="openrouter" label="OpenRouter" className="h-5 w-5 rounded p-1" />
+        <p className="flex items-center gap-1.5 text-ui-micro font-medium leading-4 text-info [overflow-wrap:anywhere]">
+          <ProviderIcon icon="openrouter" label="OpenRouter" className="h-5 w-5 shrink-0 rounded p-1" />
           {t("Active custom model: {{model}}", { model: selectedModel })}
         </p>
       ) : null}

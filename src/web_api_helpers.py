@@ -589,7 +589,7 @@ def _meeting_llm_model_ready(model: str) -> bool:
         return bool(_wa().Config.GOOGLE_API_KEY)
     if normalized.startswith("cerebras/"):
         return bool(_wa().Config.CEREBRAS_API_KEY)
-    if normalized in {"muse-spark-1.3", "muse-spark-1.3-contributor"}:
+    if normalized == "muse-spark-1.3":
         return bool(getattr(_wa().Config, "MODEL_API_KEY", ""))
     if normalized == "celeris-1":
         return bool(_wa().Config.CELERIS_API_KEY)

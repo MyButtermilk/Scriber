@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
+import { toast } from "@/hooks/use-toast";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { COHERE_TRANSCRIBE_2 } from "@/lib/transcription-options";
@@ -27,6 +28,11 @@ const receive = () => vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];
 const profileReads = () => requests.mock.calls.filter(([url]) => url === "/api/meeting-profiles");
 const modelReads = () => requests.mock.calls.filter(([url]) => url === "/api/onnx/models");
 const trigger = () => screen.getByRole("combobox", { name: "Final meeting transcription model" });
+const summaryTrigger = () => screen.getByRole("combobox", { name: "Meeting summary model" });
+const settingsWrites = () =>
+  requests.mock.calls
+    .filter(([url, init]) => url === "/api/settings" && init?.method === "PUT")
+    .map(([, init]) => JSON.parse(String(init?.body)));
 
 beforeEach(() => {
   history.replaceState(null, "", "/settings#settings-meetings");
@@ -55,7 +61,7 @@ function openMeetings(settings: Record<string, unknown> = {}) {
     unavailableReason: missing,
     fiveHourSupported: true,
   };
-  requests.mockImplementation(async (url) => {
+  requests.mockImplementation(async (url, init) => {
     if (url === "/api/settings") {
       return Response.json({
         apiKeys: { soniox: "saved" },
@@ -66,6 +72,7 @@ function openMeetings(settings: Record<string, unknown> = {}) {
         meetingTranscriptionMode: "live_final",
         meetingAutoAnalyze: true,
         ...settings,
+        ...(init?.method === "PUT" ? JSON.parse(String(init.body)) : {}),
       });
     }
     if (url === "/api/meeting-profiles") return Response.json({ profiles: [], finalProviderOptions: [option] });
@@ -89,6 +96,85 @@ function openMeetings(settings: Record<string, unknown> = {}) {
   );
   return option;
 }
+
+it("offers the saved podcast model alongside a distinct meeting model, then lists the shared code only once", async () => {
+  openMeetings({
+    apiKeys: { openrouter: "saved" },
+    summarizationModel: "author/podcast",
+    meetingAnalysisModel: "author/meeting",
+  });
+  const field = await screen.findByRole("textbox", { name: "Custom OpenRouter model" });
+  expect(field).toHaveValue("author/meeting");
+  expect(summaryTrigger()).toHaveTextContent("author/meeting");
+  expect(settingsWrites()).toEqual([]);
+  fireEvent.keyDown(summaryTrigger(), { key: "ArrowDown" });
+  expect(await screen.findByRole("option", { name: "OpenRouter · author/meeting" })).toBeVisible();
+  fireEvent.keyDown(screen.getByRole("option", { name: "OpenRouter · author/podcast" }), { key: "Enter" });
+  expect(await screen.findByText("Active custom model: author/podcast")).toBeVisible();
+  expect(field).toHaveValue("author/podcast");
+  expect(settingsWrites()).toEqual([{ meetingAnalysisModel: "author/podcast" }]);
+  fireEvent.keyDown(summaryTrigger(), { key: "ArrowDown" });
+  expect(await screen.findAllByRole("option", { name: "OpenRouter · author/podcast" })).toHaveLength(1);
+});
+
+it("offers the podcast OpenRouter preset even when it is outside the suggested meeting models", async () => {
+  openMeetings({
+    apiKeys: { openrouter: "saved" },
+    summarizationModel: "minimax/minimax-m3:nitro",
+    meetingAnalysisModel: "gemini-flash-latest",
+  });
+  await screen.findByRole("textbox", { name: "Custom OpenRouter model" });
+  fireEvent.keyDown(summaryTrigger(), { key: "ArrowDown" });
+  const preset = await screen.findByRole("option", { name: "OpenRouter · minimax/minimax-m3" });
+  fireEvent.keyDown(preset, { key: "Enter" });
+  expect(await screen.findByText("Active custom model: minimax/minimax-m3")).toBeVisible();
+  expect(settingsWrites()).toEqual([{ meetingAnalysisModel: "minimax/minimax-m3" }]);
+});
+
+it("validates a new meeting model and saves its canonical code without changing podcast summaries", async () => {
+  openMeetings({ apiKeys: { openrouter: "saved" }, meetingAnalysisModel: "gemini-flash-latest" });
+  const field = await screen.findByRole("textbox", { name: "Custom OpenRouter model" });
+  const useModel = screen.getByRole("button", { name: "Use custom model" });
+  expect(useModel).toBeDisabled();
+  fireEvent.change(field, { target: { value: "https://example.org/model" } });
+  fireEvent.click(useModel);
+  expect(field).toHaveAttribute("aria-invalid", "true");
+  expect(settingsWrites()).toEqual([]);
+  fireEvent.change(field, { target: { value: " author/new-model:nitro " } });
+  expect(field).toHaveAttribute("aria-invalid", "false");
+  fireEvent.click(useModel);
+  expect(await screen.findByText("Active custom model: author/new-model")).toBeVisible();
+  expect(field).toHaveValue("author/new-model");
+  expect(summaryTrigger()).toHaveTextContent("author/new-model");
+  expect(settingsWrites()).toEqual([{ meetingAnalysisModel: "author/new-model" }]);
+});
+
+it("requires a saved OpenRouter credential for a custom meeting model", async () => {
+  openMeetings({ summarizationModel: "author/podcast", meetingAnalysisModel: "gemini-flash-latest" });
+  const field = await screen.findByRole("textbox", { name: "Custom OpenRouter model" });
+  fireEvent.keyDown(summaryTrigger(), { key: "ArrowDown" });
+  const podcast = await screen.findByRole("option", { name: "OpenRouter · author/podcast" });
+  expect(podcast).toHaveAttribute("aria-disabled", "true");
+  fireEvent.keyDown(podcast, { key: "Escape" });
+  fireEvent.change(field, { target: { value: "author/meeting" } });
+  fireEvent.click(screen.getByRole("button", { name: "Use custom model" }));
+  expect(await screen.findByRole("dialog")).toHaveTextContent("OpenRouter");
+  expect(settingsWrites()).toEqual([]);
+});
+
+it("keeps the previous selection and the editable draft when the server does not confirm the new code", async () => {
+  openMeetings({ apiKeys: { openrouter: "saved" }, meetingAnalysisModel: "author/original" });
+  const field = await screen.findByRole("textbox", { name: "Custom OpenRouter model" });
+  requests.mockResolvedValueOnce(Response.json({ meetingAnalysisModel: "author/original" }));
+  fireEvent.change(field, { target: { value: "author/retry" } });
+  fireEvent.click(screen.getByRole("button", { name: "Use custom model" }));
+  await waitFor(() =>
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Meeting settings could not be saved" })),
+  );
+  expect(summaryTrigger()).toHaveTextContent("author/original");
+  expect(field).toHaveValue("author/retry");
+  expect(settingsWrites()).toEqual([{ meetingAnalysisModel: "author/retry" }]);
+});
 
 it("keeps the saved local choice after restart, with a direct route to the missing model and no implicit changes", async () => {
   openMeetings();

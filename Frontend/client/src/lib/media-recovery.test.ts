@@ -285,7 +285,7 @@ test("summary errors never direct a user to import media, connect YouTube or tra
     check(context, "Unknown summarization model: custom", "Check the summary model", "settings-summary");
     check(
       context,
-      "Muse Spark 1.3 Contributor is not available for this Meta project.",
+      "Muse Spark 1.3 is not available for this Meta project.",
       "Check the summary model",
       "settings-summary",
     );

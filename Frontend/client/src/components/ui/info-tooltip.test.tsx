@@ -8,17 +8,17 @@ describe("InfoTooltip", () => {
 
   it("exposes the complete side note on focus and dismisses with Escape without activating the setting", () => {
     render(
-      <InfoTooltip label="Contributor data use">
-        <p>Prompts and responses may be used to improve models.</p>
-        <p>Choose Standard for confidential work.</p>
+      <InfoTooltip label="Benchmark notes">
+        <p>Benchmark scores compare models.</p>
+        <p>Higher scores indicate better results.</p>
       </InfoTooltip>,
     );
-    const trigger = screen.getByRole("button", { name: "Contributor data use" });
+    const trigger = screen.getByRole("button", { name: "Benchmark notes" });
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     fireEvent.focus(trigger);
     const tooltip = screen.getByRole("tooltip");
     expect(trigger).toHaveAttribute("aria-describedby", tooltip.id);
-    expect(tooltip).toHaveTextContent("Choose Standard for confidential work.");
+    expect(tooltip).toHaveTextContent("Higher scores indicate better results.");
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     expect(trigger).not.toHaveAttribute("aria-describedby");

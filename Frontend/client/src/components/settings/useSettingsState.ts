@@ -59,6 +59,7 @@ import {
   MISSING_CREDENTIAL_CTA,
   POST_PROCESSING_FALLBACK_MODEL_VALUES,
   TRANSCRIPTION_MODEL_OPTIONS,
+  createMeetingModelOptions,
   createPostProcessingModelOptions,
   createProviderModelOptions,
   createSummarizationModelOptions,
@@ -141,6 +142,8 @@ export function useSettingsState() {
   const [meetingTranscriptionMode, setMeetingTranscriptionMode] = useState<MeetingTranscriptionMode>("live_final");
   const [meetingFinalProvider, setMeetingFinalProvider] = useState("soniox_async");
   const [meetingAnalysisModel, setMeetingAnalysisModel] = useState(DEFAULT_SUMMARIZATION_MODEL);
+  const customMeetingAnalysisModelStore = useTextDraftStore();
+  const [customMeetingAnalysisModelInvalid, setCustomMeetingAnalysisModelInvalid] = useState(false);
   const [meetingSmartTurnEnabled, setMeetingSmartTurnEnabled] = useState(true);
   const [meetingAutoAnalyze, setMeetingAutoAnalyze] = useState(true);
   const [meetingAecEnabled, setMeetingAecEnabled] = useState(true);
@@ -361,10 +364,17 @@ export function useSettingsState() {
     postProcessingModel,
     postProcessingModelOptions,
   );
+  const meetingModelOptions = useMemo(
+    () => createMeetingModelOptions(localeTag, t, meetingAnalysisModel),
+    [localeTag, t, meetingAnalysisModel],
+  );
   const selectedCustomMeetingAnalysisModel = selectedCustomOpenRouterModelCode(
     meetingAnalysisModel,
-    summarizationModelOptions,
+    meetingModelOptions,
   );
+  useEffect(() => {
+    customMeetingAnalysisModelStore.set(selectedCustomMeetingAnalysisModel);
+  }, [customMeetingAnalysisModelStore, selectedCustomMeetingAnalysisModel]);
   const customLanguageModelOption = useCallback(
     (value: string): SummarizationModelOption => ({
       value,
@@ -380,9 +390,17 @@ export function useSettingsState() {
     (selectedCustomPostProcessingModel ? customLanguageModelOption(selectedCustomPostProcessingModel) : null);
   const selectedPostProcessingFallbackModelOption =
     postProcessingFallbackModelOptions.find((option) => option.value === postProcessingFallbackModel) ?? null;
-  const meetingAnalysisModelOptions = selectedCustomMeetingAnalysisModel
-    ? [...summarizationModelOptions, customLanguageModelOption(selectedCustomMeetingAnalysisModel)]
-    : summarizationModelOptions;
+  // Reuse a saved summary code without coupling the two defaults. Show each
+  // actual code in the compact selector so the choices remain distinguishable.
+  const customMeetingCodes = new Set([
+    selectedCustomMeetingAnalysisModel,
+    selectedCustomOpenRouterModelCode(summarizationModel, meetingModelOptions),
+  ]);
+  customMeetingCodes.delete("");
+  const meetingAnalysisModelOptions = [
+    ...Array.from(customMeetingCodes, (value) => ({ value, label: `OpenRouter · ${value}` })),
+    ...meetingModelOptions,
+  ];
   const selectedMeetingFinalOption =
     MEETING_FINAL_STT_OPTIONS.find((option) => option.value === meetingFinalProvider) ?? MEETING_FINAL_STT_OPTIONS[0];
   const selectedMeetingProfile =
@@ -1120,6 +1138,9 @@ export function useSettingsState() {
     setMeetingFinalProvider,
     meetingAnalysisModel,
     setMeetingAnalysisModel,
+    customMeetingAnalysisModelStore,
+    customMeetingAnalysisModelInvalid,
+    setCustomMeetingAnalysisModelInvalid,
     meetingSmartTurnEnabled,
     setMeetingSmartTurnEnabled,
     meetingAutoAnalyze,
@@ -1247,6 +1268,7 @@ export function useSettingsState() {
     missingPostProcessingCredentialRequirement,
     missingPostProcessingFallbackCredentialRequirement,
     selectedCustomSummarizationModel,
+    selectedCustomMeetingAnalysisModel,
     selectedCustomPostProcessingModel,
     selectedPostProcessingModelOption,
     selectedPostProcessingFallbackModelOption,

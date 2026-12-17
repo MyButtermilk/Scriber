@@ -5,6 +5,7 @@ import sys
 import traceback
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import ClientPayloadError
@@ -175,10 +176,21 @@ def test_openrouter_payload_normalizes_models_to_nitro():
     assert payload["reasoning"] == {"exclude": True, "effort": "medium"}
 
 
-def test_openrouter_payload_applies_nitro_to_custom_canonical_model_code():
-    payload = summarization._build_openrouter_payload("prompt", "acme-labs/custom-model-v2", 2048)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "acme-labs/custom-model-v2",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "minimax/minimax-m4",
+        "z-ai/glm-5.4",
+        "google/gemini-3.8-flash",
+    ],
+)
+def test_openrouter_payload_applies_nitro_to_custom_canonical_model_code(model):
+    payload = summarization._build_openrouter_payload("prompt", model, 2048)
 
-    assert payload["model"] == "acme-labs/custom-model-v2:nitro"
+    assert payload["model"] == f"{model}:nitro"
 
 
 def test_openrouter_payload_migrates_retired_glm_5_2_builtin_to_glm_5_3_flash():
@@ -253,11 +265,48 @@ def test_cerebras_summary_payload_can_omit_scriber_output_limit():
     }
 
 
-def test_meta_muse_models_are_direct_models_with_large_output_caps():
-    for model in ("muse-spark-1.3", "muse-spark-1.3-contributor"):
-        assert summarization._is_meta_model(model)
-        assert not summarization._is_openrouter_model(model)
-        assert summarization._MODEL_OUTPUT_TOKEN_CAPS[model] == 131_072
+def test_meta_muse_is_a_direct_model_with_a_large_output_cap():
+    model = "muse-spark-1.3"
+    assert summarization._is_meta_model(model)
+    assert not summarization._is_openrouter_model(model)
+    assert summarization._MODEL_OUTPUT_TOKEN_CAPS[model] == 131_072
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generate", [summarization.summarize_text, summarization.generate_meeting_analysis_text])
+async def test_retired_meta_model_never_dispatches_or_falls_back(monkeypatch: pytest.MonkeyPatch, generate):
+    retired = "muse-spark-1.3-contributor"
+    assert not summarization._is_meta_model(retired)
+    assert retired not in summarization._MODEL_OUTPUT_TOKEN_CAPS
+    monkeypatch.setenv("SCRIBER_SUMMARY_FALLBACK_TO_OPENROUTER", "1")
+    monkeypatch.setattr(summarization.Config, "OPENROUTER_API_KEY", "openrouter-test-key")
+    meta = AsyncMock()
+    fallback = AsyncMock()
+    monkeypatch.setattr(summarization, "_summarize_meta", meta)
+    monkeypatch.setattr(summarization, "_summarize_openrouter", fallback)
+
+    with pytest.raises(ValueError, match="Unsupported Meta model"):
+        await generate("Private content", model=retired)
+
+    meta.assert_not_awaited()
+    fallback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_meta_adapter_rejects_retired_model_before_posting(monkeypatch: pytest.MonkeyPatch):
+    post = AsyncMock()
+    monkeypatch.setattr(summarization.Config, "MODEL_API_KEY", "meta-test-key")
+    monkeypatch.setattr(summarization, "_post_meta_chat_completion", post)
+
+    with pytest.raises(ValueError, match="Unsupported Meta model"):
+        await summarization._summarize_meta("Private content", "muse-spark-1.3-contributor", None)
+    post.assert_not_awaited()
+
+
+def test_direct_meta_model_cannot_be_requested_as_an_openrouter_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SCRIBER_SUMMARY_OPENROUTER_FALLBACK_MODELS", "muse-spark-1.3-contributor")
+    with pytest.raises(ValueError, match="Unsupported Meta model"):
+        summarization._openrouter_fallback_models()
 
 
 @pytest.mark.asyncio
@@ -296,7 +345,7 @@ async def test_meta_muse_discards_output_marked_incomplete(monkeypatch: pytest.M
 
     async def _fake_post(_payload, _headers, _session):
         return {
-            "model": "muse-spark-1.3-contributor",
+            "model": "muse-spark-1.3",
             "choices": [
                 {
                     "finish_reason": "length",
@@ -308,16 +357,16 @@ async def test_meta_muse_discards_output_marked_incomplete(monkeypatch: pytest.M
     monkeypatch.setattr(summarization, "_post_meta_chat_completion", _fake_post)
 
     with pytest.raises(summarization.SummaryOutputLimitError, match="output limit"):
-        await summarization._summarize_meta("prompt", "muse-spark-1.3-contributor", 2048)
+        await summarization._summarize_meta("prompt", "muse-spark-1.3", 2048)
 
 
 @pytest.mark.asyncio
 async def test_meta_muse_routes_both_youtube_and_meeting_summary_workflows(monkeypatch: pytest.MonkeyPatch):
     calls: list[tuple[str, int | None]] = []
 
-    async def _fake_meta(_prompt: str, model: str, max_output_tokens: int | None) -> str:
+    async def _fake_meta(prompt: str, model: str, max_output_tokens: int | None) -> str:
         calls.append((model, max_output_tokens))
-        if model.endswith("contributor"):
+        if prompt == "Return meeting JSON":
             return '{"overview":"Meeting result"}'
         return "<section><h2>Video</h2><p>YouTube result</p></section>"
 
@@ -331,7 +380,7 @@ async def test_meta_muse_routes_both_youtube_and_meeting_summary_workflows(monke
     )
     meeting = await summarization.generate_meeting_analysis_text(
         "Return meeting JSON",
-        model="muse-spark-1.3-contributor",
+        model="muse-spark-1.3",
         max_output_tokens=2048,
     )
 
@@ -339,12 +388,11 @@ async def test_meta_muse_routes_both_youtube_and_meeting_summary_workflows(monke
     assert meeting == '{"overview":"Meeting result"}'
     assert calls == [
         ("muse-spark-1.3", None),
-        ("muse-spark-1.3-contributor", None),
+        ("muse-spark-1.3", None),
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["muse-spark-1.3", "muse-spark-1.3-contributor"])
 @pytest.mark.parametrize(
     ("failure_kind", "expected_error", "expected_message"),
     [
@@ -357,7 +405,6 @@ async def test_meta_muse_routes_both_youtube_and_meeting_summary_workflows(monke
 )
 async def test_direct_meta_summary_never_sends_transcript_to_openrouter_fallback(
     monkeypatch: pytest.MonkeyPatch,
-    model: str,
     failure_kind: str,
     expected_error: type[Exception],
     expected_message: str,
@@ -387,7 +434,7 @@ async def test_direct_meta_summary_never_sends_transcript_to_openrouter_fallback
     with pytest.raises(expected_error, match=expected_message):
         await summarization.summarize_text(
             "PRIVATE_META_TRANSCRIPT_SENTINEL",
-            model=model,
+            model="muse-spark-1.3",
         )
 
     assert openrouter_calls == []
@@ -395,29 +442,25 @@ async def test_direct_meta_summary_never_sends_transcript_to_openrouter_fallback
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "primary_error", "expected_error"),
+    ("primary_error", "expected_error"),
     [
-        ("muse-spark-1.3", TimeoutError(), RuntimeError),
+        (TimeoutError(), RuntimeError),
         (
-            "muse-spark-1.3",
             summarization.provider_transport_error("meta", "summarization", status=503),
             summarization.ProviderTransportError,
         ),
         (
-            "muse-spark-1.3-contributor",
             summarization.SummaryOutputLimitError("Meta reached its native output limit."),
             summarization.SummaryOutputLimitError,
         ),
         (
-            "muse-spark-1.3-contributor",
-            summarization.MetaContributorAccessError("Contributor access is unavailable."),
-            summarization.MetaContributorAccessError,
+            summarization.provider_transport_error("meta", "summarization", status=404),
+            summarization.ProviderTransportError,
         ),
     ],
 )
 async def test_direct_meta_meeting_analysis_never_sends_prompt_to_openrouter_fallback(
     monkeypatch: pytest.MonkeyPatch,
-    model: str,
     primary_error: Exception,
     expected_error: type[Exception],
 ):
@@ -438,7 +481,7 @@ async def test_direct_meta_meeting_analysis_never_sends_prompt_to_openrouter_fal
     with pytest.raises(expected_error):
         await summarization.generate_meeting_analysis_text(
             "PRIVATE_META_MEETING_PROMPT_SENTINEL",
-            model=model,
+            model="muse-spark-1.3",
         )
 
     assert openrouter_calls == []
@@ -1583,7 +1626,9 @@ def test_dynamic_length_instruction_keeps_word_count_advisory():
 
 
 @pytest.mark.asyncio
-async def test_openai_summary_request_can_omit_scriber_output_limit(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-6-luna", "gpt-6.2-sol"])
+@pytest.mark.parametrize("limit", [None, 2048])
+async def test_openai_summary_responses_request(monkeypatch: pytest.MonkeyPatch, model: str, limit: int | None):
     captured: dict[str, object] = {}
     monkeypatch.setattr(summarization.Config, "OPENAI_API_KEY", "openai-test-key")
 
@@ -1607,10 +1652,35 @@ async def test_openai_summary_request_can_omit_scriber_output_limit(monkeypatch:
     fake_openai = SimpleNamespace(AsyncOpenAI=_FakeClient, APIError=_FakeApiError)
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
 
-    result = await summarization._summarize_openai("prompt", "gpt-5-mini", None)
+    result = await summarization._summarize_with_model("prompt", model, limit)
 
     assert result == "complete summary"
-    assert captured == {"model": "gpt-5-mini", "input": "prompt"}
+    expected: dict[str, object] = {"model": model, "input": "prompt"}
+    if limit is not None:
+        expected["max_output_tokens"] = limit
+    assert captured == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gpt-4o", "gpt-5-mini", "gpt-6-luna", "gpt-6.2-sol"])
+async def test_openai_summary_chat_compatibility(monkeypatch: pytest.MonkeyPatch, model: str):
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(summarization.Config, "OPENAI_API_KEY", "openai-test-key")
+
+    async def create(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="complete summary"))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AsyncOpenAI=lambda **kwargs: client, APIError=Exception))
+
+    result = await summarization._summarize_openai("prompt", model, None)
+
+    assert result == "complete summary"
+    expected: dict[str, object] = {"model": model, "messages": [{"role": "user", "content": "prompt"}]}
+    if model == "gpt-4o":
+        expected["temperature"] = 0.3
+    assert captured == expected
 
 
 def test_normalize_summary_html_converts_markdown_drift():

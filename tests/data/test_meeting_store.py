@@ -140,9 +140,10 @@ def test_transcription_mode_is_first_class_and_validated(store: MeetingStore):
     ("stored_model", "expected_model"),
     [
         ("muse-spark-1.2", "muse-spark-1.3"),
-        ("muse-spark-1.2-contributor", "muse-spark-1.3-contributor"),
+        ("muse-spark-1.2-contributor", "muse-spark-1.3"),
         ("Muse-Spark-1.2", "muse-spark-1.3"),
-        ("muse-spark-1.3-contributor", "muse-spark-1.3-contributor"),
+        ("muse-spark-1.3-contributor", "muse-spark-1.3"),
+        ("  Muse-Spark-1.3-Contributor ", "muse-spark-1.3"),
         ("custom/muse-spark-1.2", "custom/muse-spark-1.2"),
         ("", ""),
     ],

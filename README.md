@@ -447,8 +447,9 @@ Provider credentials, transcription models, summary models, prompts, language be
 - Gemini, Meta Muse Spark, OpenRouter, OpenAI, Cerebras, and Celeris summary paths. Scriber does not send an
   application-defined maximum output-token value for File, YouTube, or Meeting summaries; the selected model
   decides the required response length, while incomplete provider responses are rejected instead of saved.
-- Muse Spark Contributor may allow Meta to use prompts and responses to improve future Meta models. Scriber
-  marks this tier clearly and does not recommend it for sensitive or confidential content.
+- Under Settings → Meetings, choose the saved OpenRouter podcast model or enter a
+  separate OpenRouter model code. Changing this setting leaves transcription
+  and podcast summaries unchanged.
 - Light, dark, and system theme support
 - Complete German and English interface with a persistent language switch in
   the app shell and Settings; transcription-language choices remain separate

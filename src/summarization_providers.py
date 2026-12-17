@@ -140,9 +140,8 @@ async def _summarize_openai(prompt: str, model: str, max_output_tokens: int | No
         client = openai.AsyncOpenAI(api_key=api_key)
 
     try:
-        # GPT-5 models are most reliable with the Responses API. Summary
-        # workflows omit max_output_tokens so the model chooses its own length.
-        if model.startswith("gpt-5") and hasattr(client, "responses"):
+        prefer_responses = model.startswith("gpt-5") or model in {"gpt-6-luna", "gpt-6.2-sol"}
+        if prefer_responses and hasattr(client, "responses"):
             response_kwargs: dict[str, Any] = {
                 "model": model,
                 "input": prompt,
@@ -172,7 +171,7 @@ async def _summarize_openai(prompt: str, model: str, max_output_tokens: int | No
         }
         if max_output_tokens is not None:
             chat_kwargs["max_tokens"] = max_output_tokens
-        if not model.startswith("gpt-5"):
+        if not prefer_responses:
             chat_kwargs["temperature"] = 0.3
         response = await client.chat.completions.create(**chat_kwargs)
         choice = response.choices[0]
@@ -862,11 +861,11 @@ async def _post_meta_chat_completion(
 async def _summarize_meta(prompt: str, model: str, max_output_tokens: int | None) -> str:
     """Generate text with Meta's OpenAI-compatible Model API."""
 
+    if not _is_meta_model(model):
+        raise ValueError(_sm()._UNSUPPORTED_META_MODEL)
     api_key = getattr(_sm().Config, "MODEL_API_KEY", "") or ""
     if not api_key:
         raise ValueError("Meta Model API key not configured. Please add it in Settings.")
-    if not _is_meta_model(model):
-        raise ValueError(f"Unsupported Meta model: {model}")
 
     payload: dict[str, Any] = {
         "model": model,
@@ -879,13 +878,8 @@ async def _summarize_meta(prompt: str, model: str, max_output_tokens: int | None
         "Content-Type": "application/json",
     }
 
-    try:
-        async with _summary_http_session("meta") as session:
-            data = await _sm()._post_meta_chat_completion(payload, headers, session)
-    except ProviderTransportError as exc:
-        if model == "muse-spark-1.3-contributor" and exc.status == 404:
-            raise _sm().MetaContributorAccessError(_sm()._META_CONTRIBUTOR_ACCESS_MESSAGE) from None
-        raise
+    async with _summary_http_session("meta") as session:
+        data = await _sm()._post_meta_chat_completion(payload, headers, session)
 
     content = _extract_openrouter_response_text(data).strip()
     choice = _openrouter_primary_choice(data)

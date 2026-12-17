@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from aiohttp import web
 
-from src.config import Config
+from src.config import RETIRED_META_CONTRIBUTOR_MODELS, Config
 from src.data.meeting_store import MeetingCreate
 
 _MEETING_TRANSCRIPTION_MODES = frozenset({"live_final", "final_only"})
@@ -62,6 +62,9 @@ class MeetingStartCommand:
         if transcription_mode not in _MEETING_TRANSCRIPTION_MODES:
             raise ValueError("Unsupported meeting transcription mode")
         final_provider = string("finalProvider", Config.MEETING_FINAL_PROVIDER)
+        analysis_model = string("analysisModel", Config.MEETING_ANALYSIS_MODEL)
+        if analysis_model.strip().casefold() in RETIRED_META_CONTRIBUTOR_MODELS:
+            raise ValueError("Unsupported meeting analysis model")
         return cls(
             title=string("title", "").strip(),
             language=string("language", "auto"),
@@ -70,7 +73,7 @@ class MeetingStartCommand:
             final_provider=final_provider,
             # Capture Settings before calendar lookup or native startup can yield.
             initial_onnx_model=Config.ONNX_MODEL if final_provider.strip().lower() == "onnx_local" else "",
-            analysis_model=string("analysisModel", Config.MEETING_ANALYSIS_MODEL),
+            analysis_model=analysis_model,
             aec_enabled=boolean("aecEnabled", bool(Config.MEETING_AEC_ENABLED)),
             voice_library_enabled=boolean("voiceLibraryEnabled", False),
             audio_retention_days=max(0, min(3650, retention)),

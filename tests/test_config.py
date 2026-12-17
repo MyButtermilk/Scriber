@@ -303,7 +303,7 @@ def test_builtin_language_model_migration_updates_only_exact_retired_models():
         "summarizationModel": "z-ai/glm-5.2:nitro",
         "meetingAnalysisModel": "muse-spark-1.2",
         "postProcessingModel": "z-ai/glm-5.2:nitro",
-        "postProcessingFallbackModel": "muse-spark-1.2-contributor",
+        "postProcessingFallbackModel": "muse-spark-1.3-contributor",
         "unrelated": "z-ai/glm-5.2:nitro",
     }
 
@@ -311,7 +311,7 @@ def test_builtin_language_model_migration_updates_only_exact_retired_models():
     assert settings["summarizationModel"] == "z-ai/glm-5.3-flash:nitro"
     assert settings["meetingAnalysisModel"] == "muse-spark-1.3"
     assert settings["postProcessingModel"] == "z-ai/glm-5.3-flash:nitro"
-    assert settings["postProcessingFallbackModel"] == "muse-spark-1.3-contributor"
+    assert settings["postProcessingFallbackModel"] == "muse-spark-1.3"
     assert settings["unrelated"] == "z-ai/glm-5.2:nitro"
 
 
@@ -322,7 +322,7 @@ def test_retired_mai_and_muse_models_migrate_and_persist_across_process_start(tm
     assert result == {
         "azure": "MAI-Transcribe-2.5",
         "summary": "muse-spark-1.3",
-        "meeting": "muse-spark-1.3-contributor",
+        "meeting": "muse-spark-1.3",
         "envPendingBefore": True,
         "jsonPendingBefore": True,
         "envPendingAfter": False,
@@ -332,7 +332,7 @@ def test_retired_mai_and_muse_models_migrate_and_persist_across_process_start(tm
     persisted_settings = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
     assert "SCRIBER_AZURE_MAI_MODEL=MAI-Transcribe-2.5" in persisted_env.splitlines()
     assert persisted_settings["summarizationModel"] == "muse-spark-1.3"
-    assert persisted_settings["meetingAnalysisModel"] == "muse-spark-1.3-contributor"
+    assert persisted_settings["meetingAnalysisModel"] == "muse-spark-1.3"
 
 
 @pytest.mark.parametrize("explicit_model", ["MAI-Transcribe-2", "mai-transcribe-1.5", "mai-transcribe-1"])

@@ -464,9 +464,16 @@ Validate accepted authentication with a real download before reporting sign-in r
   toast bridge suppresses a failed `session_finished` already reported by its
   session's `error` event, because one visible toast would otherwise replace
   the actionable provider message with the generic fallback.
-- Meta language-model choices are `muse-spark-1.3` and
-  `muse-spark-1.3-contributor`; exact persisted 1.2 built-in selections migrate
-  to their matching 1.3 tier without rewriting custom model codes. This also
+- Meeting analysis has its own short model list in `settings-catalog.ts`.
+  Offer the saved OpenRouter summary route and accept canonical OpenRouter
+  `author/model` codes just like podcast summaries. Keep direct provider
+  credentials separate and add routing suffixes only on dispatch. Changing
+  `meetingAnalysisModel` must not change the podcast model or STT provider.
+  When retiring a suggestion, preserve the current selection until changed.
+  Do not rewrite completed analyses or retry a paid job on a settings change.
+- The direct Meta language model is `muse-spark-1.3`. Migrate exact persisted
+  1.2 and retired Contributor built-ins to the standard 1.3 model without
+  rewriting custom model codes. Reject new Contributor selections. This also
   applies to stored Meeting analysis selections at database initialization;
   keep historical analysis output and model provenance unchanged.
 - AssemblyAI defaults to `assemblyai-stt-3-7` for async/batch and

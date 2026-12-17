@@ -5067,7 +5067,7 @@ async def test_youtube_auto_summary_failure_is_exposed_as_summary_state(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_youtube_meta_contributor_404_exposes_actionable_access_error_without_fallback(
+async def test_youtube_meta_404_redacts_provider_details_without_fallback(
     monkeypatch,
     tmp_path,
 ):
@@ -5079,7 +5079,7 @@ async def test_youtube_meta_contributor_404_exposes_actionable_access_error_with
         return_value="<section><h2>Fallback</h2><p>Must not replace the selected Meta model.</p></section>"
     )
 
-    async def _meta_contributor_not_available(*_args, **_kwargs):
+    async def _meta_not_available(*_args, **_kwargs):
         raise provider_transport_error(
             "meta",
             "summarization",
@@ -5088,7 +5088,7 @@ async def test_youtube_meta_contributor_404_exposes_actionable_access_error_with
         )
 
     monkeypatch.setattr(Config, "AUTO_SUMMARIZE", True)
-    monkeypatch.setattr(Config, "SUMMARIZATION_MODEL", "muse-spark-1.3-contributor")
+    monkeypatch.setattr(Config, "SUMMARIZATION_MODEL", "muse-spark-1.3")
     monkeypatch.setattr(Config, "MODEL_API_KEY", "meta-test-key", raising=False)
     monkeypatch.setattr(Config, "OPENROUTER_API_KEY", "openrouter-test-key", raising=False)
     monkeypatch.delenv("SCRIBER_SUMMARY_FALLBACK_TO_OPENROUTER", raising=False)
@@ -5096,8 +5096,8 @@ async def test_youtube_meta_contributor_404_exposes_actionable_access_error_with
     with (
         patch(
             "src.summarization._post_meta_chat_completion",
-            new=AsyncMock(side_effect=_meta_contributor_not_available),
-        ),
+            new=AsyncMock(side_effect=_meta_not_available),
+        ) as meta,
         patch("src.summarization._summarize_openrouter", new=openrouter_fallback),
         patch.object(ctl, "_save_transcript_to_db_async", new=AsyncMock()),
         patch.object(ctl, "_save_transcript_summary_state_async", new=AsyncMock()),
@@ -5114,12 +5114,8 @@ async def test_youtube_meta_contributor_404_exposes_actionable_access_error_with
     assert rec.status == "completed"
     assert rec.summary_status == "failed"
     assert rec.summary == ""
-    assert rec.summary_error == (
-        "Muse Spark 1.3 Contributor is not available for this Meta project. "
-        "Choose Muse Spark 1.3 Standard in Settings or request Contributor access "
-        "in the Meta dashboard, then try again."
-    )
-    assert "404" not in rec.summary_error
+    meta.assert_awaited_once()
+    assert rec.summary_error == "meta summarization failed (status=404)"
     assert "private provider detail" not in rec.summary_error
     openrouter_fallback.assert_not_awaited()
 

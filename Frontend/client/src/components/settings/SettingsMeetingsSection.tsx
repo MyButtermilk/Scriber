@@ -25,15 +25,14 @@ import { cn } from "@/lib/utils";
 import type { MeetingTranscriptionMode } from "@/lib/api-types";
 import {
   MEETING_FINAL_STT_OPTIONS,
-  META_MUSE_SPARK_CONTRIBUTOR_MODEL,
   formatMeetingHourlyCost,
   outlookSyncErrorMessage,
   requiredCredentialForLanguageModel,
   requiredCredentialForTranscriptionModel,
 } from "./settings-catalog";
 import {
+  CustomOpenRouterModelField,
   HotkeyCaptureDialog,
-  MetaContributorWarning,
   SectionPanel,
   SettingLine,
   SettingsSubsection,
@@ -504,17 +503,21 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               )}
             >
               <Select
-                value={meetingAnalysisModel}
-                onValueChange={(value) => void updateMeetingPreferences({ meetingAnalysisModel: value })}
+                value={ctrl.selectedCustomMeetingAnalysisModel || meetingAnalysisModel}
+                onValueChange={(value) => void ctrl.handleMeetingAnalysisModelChange(value)}
               >
-                <SelectTrigger className="h-9 w-[220px] max-w-full text-xs" aria-label={t("Meeting summary model")}>
+                <SelectTrigger
+                  className="h-9 w-[280px] max-w-full text-xs [overflow-wrap:anywhere]"
+                  aria-label={t("Meeting summary model")}
+                >
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className="max-w-[var(--radix-select-content-available-width)]">
                   {ctrl.meetingAnalysisModelOptions.map((option) => (
                     <SelectItem
                       key={option.value}
                       value={option.value}
+                      className="[overflow-wrap:anywhere]"
                       disabled={Boolean(ctrl.missingCredentialReason(requiredCredentialForLanguageModel(option.value)))}
                     >
                       {option.label}
@@ -522,8 +525,17 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                   ))}
                 </SelectContent>
               </Select>
-              <MetaContributorWarning active={meetingAnalysisModel === META_MUSE_SPARK_CONTRIBUTOR_MODEL} />
             </SettingLine>
+            <div className="min-w-0 py-2">
+              <CustomOpenRouterModelField
+                id="meeting-custom-openrouter-model"
+                store={ctrl.customMeetingAnalysisModelStore}
+                selectedModel={ctrl.selectedCustomMeetingAnalysisModel}
+                invalid={ctrl.customMeetingAnalysisModelInvalid}
+                onValueChange={() => ctrl.setCustomMeetingAnalysisModelInvalid(false)}
+                onUse={() => void ctrl.handleCustomMeetingAnalysisModelUse()}
+              />
+            </div>
             <SettingLine
               label={t("Create meeting brief automatically")}
               description={t("Creates the summary, decisions, and action items when transcription is finished.")}

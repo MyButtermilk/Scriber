@@ -526,7 +526,6 @@ _VALID_SUMMARIZATION_MODELS = frozenset(
     {
         "celeris-1",
         "muse-spark-1.3",
-        "muse-spark-1.3-contributor",
     }
 )
 

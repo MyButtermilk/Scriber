@@ -456,8 +456,6 @@ export const transcriptionTranslations = {
   "Summary generated": "Zusammenfassung erstellt",
   "Summary generation failed": "Zusammenfassung fehlgeschlagen",
   "Summary generation failed.": "Die Zusammenfassung konnte nicht erstellt werden.",
-  "Muse Spark 1.3 Contributor is not available for this Meta project. Choose Muse Spark 1.3 Standard in Settings or request Contributor access in the Meta dashboard, then try again.":
-    "Muse Spark 1.3 Contributor ist für dieses Meta-Projekt nicht verfügbar. Wähle in den Einstellungen Muse Spark 1.3 Standard oder beantrage im Meta-Dashboard Zugriff auf Contributor und versuche es anschließend erneut.",
   "Summary interrupted. Select “Summarize” in the header to retry.":
     "Die Zusammenfassung wurde unterbrochen. Wähle oben „Zusammenfassen“, um es erneut zu versuchen.",
   "Summary has been copied.": "Die Zusammenfassung wurde kopiert.",

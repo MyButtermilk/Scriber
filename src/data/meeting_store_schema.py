@@ -758,7 +758,8 @@ class _MeetingStoreSchemaMixin:
                 "UPDATE meetings SET analysis_model=? WHERE lower(trim(analysis_model))=?",
                 (
                     ("muse-spark-1.3", "muse-spark-1.2"),
-                    ("muse-spark-1.3-contributor", "muse-spark-1.2-contributor"),
+                    ("muse-spark-1.3", "muse-spark-1.2-contributor"),
+                    ("muse-spark-1.3", "muse-spark-1.3-contributor"),
                 ),
             )
             asset_columns = {row["name"] for row in conn.execute("PRAGMA table_info(meeting_audio_assets)")}

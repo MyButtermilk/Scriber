@@ -2,7 +2,7 @@ import { SettingsConfirmation } from "@/components/SettingsConfirmation";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
+import { LANGUAGE_STORAGE_KEY, LocaleProvider, translateNow } from "@/i18n";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import { resetSharedMicrophoneState } from "@/lib/microphone-state";
@@ -16,6 +16,10 @@ import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-sectio
 import { useSharedWebSocket } from "@/contexts/WebSocketContext";
 import {
   TRANSCRIPTION_MODEL_OPTIONS,
+  createMeetingModelOptions,
+  createPostProcessingModelOptions,
+  createSummarizationModelOptions,
+  requiredCredentialForLanguageModel,
   serviceToTranscriptionModel,
   transcriptionSettingsPatch,
 } from "@/components/settings/settings-catalog";
@@ -1475,6 +1479,36 @@ it("replaces a stored default cleanup prompt from another interface language onc
   const germanDefault = defaultPostProcessingPrompt("de");
   await waitFor(() => expect(settingsPuts()).toEqual([{ postProcessingPrompt: germanDefault }]));
   await waitFor(() => expect(cleanupPromptField("de").value).toBe(germanDefault));
+});
+
+it("offers only standard Muse Spark for summaries and meetings and keeps its direct Meta credentials", () => {
+  const standard = "muse-spark-1.3";
+  for (const options of [
+    createSummarizationModelOptions("en-US", translateNow),
+    createMeetingModelOptions("en-US", translateNow, standard),
+  ]) {
+    expect(options.filter((option) => option.group === "meta").map((option) => option.value)).toEqual([standard]);
+  }
+  expect(createPostProcessingModelOptions("en-US", translateNow).some((option) => option.group === "meta")).toBe(false);
+  expect(requiredCredentialForLanguageModel(standard)?.provider).toBe("Meta Model API");
+});
+
+it("offers current meeting routes and only carries older suggestions forward while selected", () => {
+  const options = createMeetingModelOptions("en-US", translateNow, "gemini-flash-latest");
+  const ids = options.map((option) => option.value);
+  expect(new Set(ids).size).toBe(ids.length);
+  expect(ids).toEqual(
+    expect.arrayContaining(["deepseek/deepseek-v4.1-flash-1214", "minimax/minimax-m4", "z-ai/glm-5.4"]),
+  );
+  for (const option of options.filter(({ group }) => group === "openrouter")) {
+    expect(option.label).toMatch(/^OpenRouter · /);
+    expect(requiredCredentialForLanguageModel(option.value)?.provider).toBe("OpenRouter");
+  }
+  for (const previous of ["gemini-3.1-flash-lite-preview", "cerebras/gemma-4-31b", "gemini-3.1-pro-preview"]) {
+    expect(ids).not.toContain(previous);
+    const saved = createMeetingModelOptions("en-US", translateNow, previous);
+    expect(saved.filter(({ value }) => value === previous)).toHaveLength(1);
+  }
 });
 
 it("custom OpenRouter model input updates its own action and saves the canonical code", async () => {

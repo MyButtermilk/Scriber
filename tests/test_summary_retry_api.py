@@ -487,7 +487,7 @@ async def test_summary_retry_failure_keeps_transcript_completed_and_persists_err
 
 
 @pytest.mark.asyncio
-async def test_summary_retry_preserves_safe_meta_contributor_access_guidance(
+async def test_summary_retry_rejects_retired_meta_model_without_sending_the_transcript(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ):
@@ -498,18 +498,15 @@ async def test_summary_retry_preserves_safe_meta_contributor_access_guidance(
     )
     record = _failed_summary_record()
     controller._add_to_history(record)
-    message = (
-        "Muse Spark 1.3 Contributor is not available for this Meta project. "
-        "Choose Muse Spark 1.3 Standard in Settings or request Contributor access "
-        "in the Meta dashboard, then try again."
-    )
-
-    async def fail_summary(*_args, **_kwargs) -> str:
-        raise summarization.MetaContributorAccessError(message)
-
+    monkeypatch.setattr(summarization.Config, "SUMMARIZATION_MODEL", "muse-spark-1.3-contributor")
+    monkeypatch.setattr(summarization.Config, "OPENROUTER_API_KEY", "openrouter-test-key")
+    monkeypatch.setenv("SCRIBER_SUMMARY_FALLBACK_TO_OPENROUTER", "1")
+    meta = AsyncMock()
+    fallback = AsyncMock()
+    monkeypatch.setattr(summarization, "_summarize_meta", meta)
+    monkeypatch.setattr(summarization, "_summarize_openrouter", fallback)
     save_state = AsyncMock()
     broadcast = AsyncMock()
-    monkeypatch.setattr("src.summarization.summarize_text", fail_summary)
     monkeypatch.setattr(controller, "_save_transcript_summary_state_async", save_state)
     monkeypatch.setattr(controller, "_broadcast_history_updated", broadcast)
 
@@ -522,10 +519,11 @@ async def test_summary_retry_preserves_safe_meta_contributor_access_guidance(
         await client.close()
 
     assert response.status == 400
-    assert payload == {"message": message}
+    meta.assert_not_awaited()
+    fallback.assert_not_awaited()
+    assert payload == {"message": "Unsupported Meta model. Choose a supported model in Settings."}
     assert record.summary_status == "failed"
-    assert record.summary_error == message
-    assert "404" not in record.summary_error
+    assert record.summary_error == payload["message"]
     assert record.status == "completed"
     assert record.content.startswith("This durable transcript")
     assert record.summary == "## Previous summary"

@@ -95,7 +95,6 @@ export const POST_PROCESSING_FALLBACK_MODEL_VALUES = new Set<string>([
   "z-ai/glm-5.3-flash:nitro",
 ]);
 export const META_MUSE_SPARK_STANDARD_MODEL = "muse-spark-1.3";
-export const META_MUSE_SPARK_CONTRIBUTOR_MODEL = "muse-spark-1.3-contributor";
 export const CANONICAL_OPENROUTER_MODEL_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
@@ -248,14 +247,6 @@ export function createSummarizationModelOptions(localeTag: string, t: Translate)
       icon: "meta",
     },
     {
-      value: META_MUSE_SPARK_CONTRIBUTOR_MODEL,
-      label: "Muse Spark 1.3 Contributor",
-      detail: aaLanguageBenchmarkDetail(0.0414, 61, localeTag, t),
-      note: t("Same Muse Spark checkpoint score · not separately benchmarked · Contributor data-use warning applies"),
-      group: "meta",
-      icon: "meta",
-    },
-    {
       value: "minimax/minimax-m3:nitro",
       label: "MiniMax M3 Nitro",
       detail: aaLanguageBenchmarkDetail(0.22, 44, localeTag, t),
@@ -291,6 +282,43 @@ export function createSummarizationModelOptions(localeTag: string, t: Translate)
       icon: "openai",
     },
   ];
+}
+
+// Text models for structured Meeting analysis. Keep the route explicit and
+// store canonical OpenRouter IDs. The backend applies its routing suffix.
+// Reviewed against the provider catalogs on 2026-12-17.
+const MEETING_MODELS = [
+  ["openrouter", "deepseek/deepseek-v4.1-flash-1214", "OpenRouter · DeepSeek V4.1 Flash 1214"],
+  ["openrouter", "minimax/minimax-m4", "OpenRouter · MiniMax M4"],
+  ["openrouter", "z-ai/glm-5.4", "OpenRouter · GLM 5.4"],
+  ["openrouter", "google/gemini-3.8-flash", "OpenRouter · Gemini 3.8 Flash"],
+  ["gemini", DEFAULT_SUMMARIZATION_MODEL, "Gemini Flash Latest"],
+  ["gemini", "gemini-3.8-flash", "Gemini 3.8 Flash"],
+  ["openai", "gpt-6-luna", "OpenAI GPT-6 Luna"],
+  ["openai", "gpt-6.2-sol", "OpenAI GPT-6.2 Sol"],
+  ["cerebras", "cerebras/qwen-3.8-27b", "Cerebras · Qwen 3.8 27B"],
+  ["meta", META_MUSE_SPARK_STANDARD_MODEL, "Meta · Muse Spark 1.3"],
+] as const;
+
+export function createMeetingModelOptions(
+  localeTag: string,
+  t: Translate,
+  currentModel: string,
+): readonly SummarizationModelOption[] {
+  const options: SummarizationModelOption[] = MEETING_MODELS.map(([group, value, label]) => ({
+    value,
+    label,
+    group,
+    icon: group,
+    detail: value,
+  }));
+  // Keep a saved older choice visible until the user actually switches.
+  // Custom OpenRouter codes are handled separately by the shared editor.
+  if (currentModel && !options.some((option) => option.value === currentModel)) {
+    const saved = createSummarizationModelOptions(localeTag, t).find((option) => option.value === currentModel);
+    if (saved) options.push(saved);
+  }
+  return options;
 }
 
 export function createPostProcessingModelOptions(localeTag: string, t: Translate): readonly SummarizationModelOption[] {
@@ -1095,7 +1123,7 @@ export function requiredCredentialForTranscriptionModel(model: string): Credenti
 }
 
 export function requiredCredentialForLanguageModel(model: string): CredentialRequirement | null {
-  if (model === META_MUSE_SPARK_STANDARD_MODEL || model === META_MUSE_SPARK_CONTRIBUTOR_MODEL) {
+  if (model === META_MUSE_SPARK_STANDARD_MODEL) {
     return { provider: "Meta Model API", label: "Meta Model API key", helpKey: "meta" };
   }
   if (model.startsWith("gpt-")) return { provider: "OpenAI", label: "OpenAI API key", helpKey: "openai" };

@@ -2015,17 +2015,37 @@ async def test_settings_round_trips_meta_muse_models_and_key(monkeypatch, tmp_pa
     settings = await ctl.update_settings(
         {
             "summarizationModel": "muse-spark-1.3",
-            "meetingAnalysisModel": "muse-spark-1.3-contributor",
+            "meetingAnalysisModel": "muse-spark-1.3",
             "apiKeys": {"meta": "meta-secret"},
         }
     )
 
     assert web_api.Config.SUMMARIZATION_MODEL == "muse-spark-1.3"
-    assert web_api.Config.MEETING_ANALYSIS_MODEL == "muse-spark-1.3-contributor"
+    assert web_api.Config.MEETING_ANALYSIS_MODEL == "muse-spark-1.3"
     assert web_api.Config.MODEL_API_KEY == "meta-secret"
     assert settings["summarizationModel"] == "muse-spark-1.3"
-    assert settings["meetingAnalysisModel"] == "muse-spark-1.3-contributor"
+    assert settings["meetingAnalysisModel"] == "muse-spark-1.3"
     assert settings["apiKeys"]["meta"] == "meta-secret"
+
+    for key in ("summarizationModel", "meetingAnalysisModel", "postProcessingModel"):
+        with pytest.raises(ValueError):
+            await ctl.update_settings({key: "muse-spark-1.3-contributor"})
+    assert not web_api._meeting_llm_model_ready("muse-spark-1.3-contributor")
+    for model in (
+        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "z-ai/glm-5.4",
+        "minimax/minimax-m4",
+        "google/gemini-3.8-flash",
+        "gemini-3.8-flash",
+        "cerebras/qwen-3.8-27b",
+        "gpt-6-luna",
+        "gpt-6.2-sol",
+    ):
+        updated = await ctl.update_settings({"meetingAnalysisModel": model})
+        assert updated["meetingAnalysisModel"] == model
+        assert updated["summarizationModel"] == "muse-spark-1.3"
+        assert updated["meetingFinalProvider"] == settings["meetingFinalProvider"]
 
     ctl.shutdown()
 

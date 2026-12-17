@@ -70,6 +70,14 @@ from src.summarization_providers import (
 from src.summary_html import normalize_summary_document_html
 
 BuiltInSummarizationModel = Literal[
+    "deepseek/deepseek-v4.1-flash-1214",
+    "minimax/minimax-m4",
+    "z-ai/glm-5.4",
+    "google/gemini-3.8-flash",
+    "cerebras/qwen-3.8-27b",
+    "gpt-6-luna",
+    "gpt-6.2-sol",
+    "gemini-3.8-flash",
     "gemini-flash-latest",
     "gemini-3.5-flash",
     "gemini-3-flash-preview",
@@ -83,7 +91,6 @@ BuiltInSummarizationModel = Literal[
     "gpt-5-mini",
     "gpt-5-nano",
     "muse-spark-1.3",
-    "muse-spark-1.3-contributor",
     "google/gemini-2.5-flash-lite:nitro",
     "minimax/minimax-m3:nitro",
     "openai/gpt-oss-120b",
@@ -107,15 +114,7 @@ class SummaryOutputLimitError(RuntimeError):
     meeting_analysis_error_code = "meeting_analysis_incomplete_response"
 
 
-class MetaContributorAccessError(ValueError):
-    """The selected Meta project does not expose the Contributor model."""
-
-
-_META_CONTRIBUTOR_ACCESS_MESSAGE = (
-    "Muse Spark 1.3 Contributor is not available for this Meta project. "
-    "Choose Muse Spark 1.3 Standard in Settings or request Contributor access "
-    "in the Meta dashboard, then try again."
-)
+_UNSUPPORTED_META_MODEL = "Unsupported Meta model. Choose a supported model in Settings."
 
 
 def _is_incomplete_summary_error(error: BaseException) -> bool:
@@ -145,7 +144,6 @@ _MODEL_OUTPUT_TOKEN_CAPS = {
     "gpt-5.5": 8192,
     "gpt-5.2": 8192,
     "muse-spark-1.3": 131_072,
-    "muse-spark-1.3-contributor": 131_072,
     "gemini-flash-latest": 65536,
     "gemini-3.5-flash": 65536,
     "gemini-3-flash-preview": 8192,
@@ -351,7 +349,20 @@ def _is_openrouter_model(model: str) -> bool:
 
 
 def _is_meta_model(model: str) -> bool:
-    return (model or "").strip() in {"muse-spark-1.3", "muse-spark-1.3-contributor"}
+    return (model or "").strip() == "muse-spark-1.3"
+
+
+def _is_direct_meta_id(model: str) -> bool:
+    return "/" not in model and model.strip().lower().startswith("muse-spark-")
+
+
+def _resolve_summary_model(model: str | None) -> str:
+    selected = model or getattr(Config, "SUMMARIZATION_MODEL", Config.DEFAULT_SUMMARIZATION_MODEL)
+    # Reject retired direct selections before the cross-provider fallback
+    # handler could forward their prompts to OpenRouter.
+    if _is_direct_meta_id(selected) and not _is_meta_model(selected):
+        raise ValueError(_UNSUPPORTED_META_MODEL)
+    return _openrouter_nitro_model(selected) if _is_openrouter_model(selected) else selected
 
 
 def _is_cerebras_model(model: str) -> bool:
@@ -365,6 +376,8 @@ def _cerebras_model_id(model: str) -> str:
 
 def _openrouter_nitro_model(model: str) -> str:
     raw = (model or "").strip()
+    if _is_direct_meta_id(raw):
+        raise ValueError(_UNSUPPORTED_META_MODEL)
     if not raw:
         return _OPENROUTER_DEFAULT_MODELS[0]
     base = raw.split(":", 1)[0]
@@ -955,9 +968,7 @@ async def summarize_text(
     if not text or not text.strip():
         return ""
 
-    model = model or getattr(Config, "SUMMARIZATION_MODEL", Config.DEFAULT_SUMMARIZATION_MODEL)
-    if _is_openrouter_model(model):
-        model = _openrouter_nitro_model(model)
+    model = _resolve_summary_model(model)
     base_prompt = Config.SUMMARIZATION_PROMPT or "Summarize the following transcript:"
     duration_seconds = _parse_duration_seconds(duration)
     input_words, target_words, output_tokens = _summary_budget_for_text(
@@ -1097,9 +1108,7 @@ async def generate_text_with_model(
     if not prompt or not prompt.strip():
         return ""
 
-    selected_model = model or getattr(Config, "SUMMARIZATION_MODEL", Config.DEFAULT_SUMMARIZATION_MODEL)
-    if _is_openrouter_model(selected_model):
-        selected_model = _openrouter_nitro_model(selected_model)
+    selected_model = _resolve_summary_model(model)
     output_tokens: int | None = None
     if max_output_tokens is not None:
         model_key = _openrouter_nitro_model(selected_model) if _is_openrouter_model(selected_model) else selected_model
