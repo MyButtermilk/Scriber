@@ -257,7 +257,9 @@
   allow anonymous, embedded child and hidden helper reads for up to 350 ms after dispatch
   only with the original native focus, process generation and window intact.
   A successful delayed render reports a handoff, not proof of editor content.
-  Begin restoration on the first read as soon as the clipboard is released.
+  Restore verified single-read Edit controls on release. Other readers get
+  40 ms from the first render for a second read, capped by the original deadline.
+  This runs on the clipboard owner thread, outside the delivery wait.
   Recheck the sequence under lock. Refuse to replace an incomplete snapshot,
   including a bitmap without a saved DIB or DIBV5. Do not retry unconfirmed
   writes with keystrokes or another paste.

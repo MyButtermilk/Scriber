@@ -34,6 +34,9 @@ _CF_UNICODETEXT = 13
 _SINGLE_READ_CONTROL_CLASSES = {"edit"}
 _HANDOFF_GRACE_SECONDS = 0.1
 _FAST_PASTE_WINDOW_SECONDS = 0.35
+# Chrome/WebView can close and reopen the clipboard between DOM paste and
+# the actual edit. Restoring on the first close loses that second read.
+_PASTE_REREAD_SECONDS = 0.04
 
 _WIN32_LOCK = threading.Lock()
 _WIN32_APIS: tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]] | None = None
@@ -400,6 +403,7 @@ class WindowsClipboardLease:
         self._restore_at: float | None = None
         self._consumed = False
         self._rendered = False
+        self._rendered_at: float | None = None
         self._published = False
         self._mutated = False
         self._sequence = 0
@@ -463,13 +467,19 @@ class WindowsClipboardLease:
             self._restore_at = min(self._restore_at, self._dispatch_at + _FAST_PASTE_WINDOW_SECONDS)
         self._wake_host()
 
+    def _restore_deadline(self) -> float | None:
+        deadline = self._restore_at
+        if deadline is None or self._rendered_at is None:
+            return deadline
+        if self._fast_paste:
+            # Only the owner thread waits. Never hold the injection worker
+            # after delivery, or extend the deadline for a late reader.
+            return min(deadline, self._rendered_at + _PASTE_REREAD_SECONDS)
+        return deadline if self._restore_delay else self._rendered_at
+
     def _restore_due(self) -> bool:
-        # With a zero delay, restore as soon as the reader releases the
-        # clipboard, including when it read synchronously before finish().
-        return self._restore_at is not None and (
-            (self._delivered and (self._fast_paste or not self._restore_delay))
-            or time.perf_counter() >= self._restore_at
-        )
+        deadline = self._restore_deadline()
+        return deadline is not None and time.perf_counter() >= deadline
 
     def wait(self, timeout: float) -> bool:
         return self._finished.wait(timeout)
@@ -532,6 +542,7 @@ class WindowsClipboardLease:
                 raise OSError("clipboardSetFailed")
             handle = None
             self._rendered = True
+            self._rendered_at = time.perf_counter()
             self._sequence = int(user32.GetClipboardSequenceNumber())
             self._delivered = True
             self._handoff.set()
@@ -583,7 +594,8 @@ class WindowsClipboardLease:
             return None
         if open_clipboard_busy:
             return min(2, max(1, math.ceil(remaining_secs * 1000)))
-        target = min(self._restore_at, hard_deadline) if self._restore_at is not None else hard_deadline
+        deadline = self._restore_deadline()
+        target = min(deadline, hard_deadline) if deadline is not None else hard_deadline
         wait_secs = target - now
         if wait_secs <= 0:
             return 0

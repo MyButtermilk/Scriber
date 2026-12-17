@@ -437,6 +437,8 @@ def test_outsiders_early_reads_and_destroy_never_receive_the_delayed_format(desk
 
 @pytest.mark.parametrize("reader, pid", [(None, 0), (999, 9999), (123, 321), (888, 8888)])
 def test_opted_in_fast_paste_releases_one_block_and_restores_without_fallback_delay(desktop, monkeypatch, reader, pid):
+    clock = SimpleNamespace(now=1.0)
+    monkeypatch.setattr(clipboard, "time", SimpleNamespace(perf_counter=lambda: clock.now))
     desktop.target = replace(TARGET, focus_handle=101)
     desktop.guard = DictationInsertion(desktop.target)
     monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", True)
@@ -455,7 +457,11 @@ def test_opted_in_fast_paste_releases_one_block_and_restores_without_fallback_de
     assert desktop.inject()
     desktop.user32.SendInput.assert_called_once()
     desktop.user32.SetClipboardData.assert_called_once_with(13, 7)
-    assert injector._ACTIVE_CLIPBOARD_LEASE._restore_due()
+    lease = injector._ACTIVE_CLIPBOARD_LEASE
+    assert not lease._restore_due()
+    assert 0 < lease._compute_wait_timeout_ms(now=clock.now, hard_deadline=3.0, open_clipboard_busy=False) <= 41
+    clock.now += 0.041
+    assert lease._restore_due()
 
 
 @pytest.mark.parametrize("case", ["no_focus", "early", "expired", "revoked", "focus", "foreign", "cancelled"])
